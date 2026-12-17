@@ -71,7 +71,8 @@ struct ColumnsScreen: View {
         handed: {
           [
             notices, arming, scanner, mermaidActions, mermaidStatusStands,
-            mermaidViewer = stack.mermaidViewer, visualViewer = stack.visualViewer
+            mermaidViewer = stack.mermaidViewer, visualViewer = stack.visualViewer,
+            visualLiveStore = stack.visualLiveStore
           ] screen in
           AnyView(
             screen
@@ -81,7 +82,8 @@ struct ColumnsScreen: View {
               .environment(\.mermaidActions, mermaidActions)
               .environment(\.mermaidStatusStands, mermaidStatusStands)
               .environment(\.mermaidViewer, mermaidViewer)
-              .environment(\.visualViewer, visualViewer))
+              .environment(\.visualViewer, visualViewer)
+              .environment(\.visualLiveStore, visualLiveStore))
         })
     )
     // Each column keeps its own screens clear of the display's edges and the keyboard.
@@ -104,8 +106,14 @@ struct ColumnsScreen: View {
       VisualViewerScreen(presentation: presentation) {
         stack.visualViewer.dismiss()
       }
+      .environment(\.visualLiveStore, stack.visualLiveStore)
     }
     .task { await model.follow(restoring: restoring) }
+    .task {
+      for await device in core.device.thisDevice() {
+        stack.visualLiveStore.setDisplayMode(device.visualDisplay.selected)
+      }
+    }
     .onChange(of: stack.openSession, initial: true) { _, route in
       core.setListingOpenSession(route?.within ?? route?.session)
     }

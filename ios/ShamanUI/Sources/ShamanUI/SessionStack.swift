@@ -33,6 +33,9 @@ final class SessionStack {
   /// Coordinates the expanded published visual viewer across Conversation, pushed Turn work, and Aside so it stays
   /// mounted across split-view rotation and `ConversationList` cell reuse.
   let visualViewer = VisualViewerCoordinator()
+  /// Window-scoped isolated interactive visual host pool (3-slot LRU offscreen cap, memory-pressure release,
+  /// same-instance reparenting across inline and expanded presentation).
+  let visualLiveStore = VisualLiveStore()
   /// The new-session screen the main view holds at rest, while nothing is open. Not on the path, it is not open.
   @ObservationIgnored private(set) var rest = LandingRoute()
   @ObservationIgnored private let core: any WindowCore
@@ -305,6 +308,7 @@ final class SessionStack {
     let landed = Set(path.compactMap { if case .landing(let route) = $0 { route } else { nil } })
     let pushed = Set(path.compactMap(\.route) + landed.compactMap { landings[$0]?.begun?.route })
     for (route, model) in models where !pushed.contains(route) {
+      visualLiveStore.releaseSession(route.session)
       model.close()
       models[route] = nil
     }

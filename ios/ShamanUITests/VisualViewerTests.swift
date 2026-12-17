@@ -47,10 +47,21 @@ final class VisualViewerTests: XCTestCase {
     let retryButton = app.buttons.matching(identifier: "visual.retry").firstMatch
     app.scrolled(to: retryButton).tap()
 
+    // Retry recovers both the still and live interactive visual; switching the recovered unplaced visual (first in
+    // transcript) to Show still reveals the truncated capture note.
+    let recoveredShowStill = app.buttons.matching(identifier: "visual.showStill").firstMatch
+    let retryGone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: retryButton)
+    XCTAssertEqual(
+      XCTWaiter.wait(for: [retryGone], timeout: 8),
+      .completed,
+      "retrying unplaced visual should clear the failure state")
+    app.scrolled(to: recoveredShowStill).tap()
+
     let truncatedNote = elements("visual.truncatedNote", in: app).firstMatch
+    app.scrolled(to: truncatedNote)
     XCTAssertTrue(
-      truncatedNote.waitForExistence(timeout: 5),
-      "retrying unplaced visual should load its still and show the truncated capture note")
+      truncatedNote.exists,
+      "switching recovered unplaced visual to still should show the truncated capture note")
 
     // Expand the placed visual into the full-screen still viewer.
     let placedExpand = app.buttons.matching(
@@ -65,6 +76,11 @@ final class VisualViewerTests: XCTestCase {
     let viewerDescription = element("visual.viewer.description", in: app)
     XCTAssertTrue(viewerDescription.waitForExistence(timeout: 5), "viewer should display accessible description")
     XCTAssertTrue(viewerDescription.label.contains("P95 request latency by region"), viewerDescription.label)
+
+    // Switch from live interactive view to still pan/zoom view to verify zoom/pan/fit/reset controls.
+    let showStill = element("visual.viewer.showStill", in: app)
+    XCTAssertTrue(showStill.waitForExistence(timeout: 5), "interactive viewer should offer Show still")
+    showStill.tap()
 
     let zoomLevel = element("visual.viewer.zoomLevel", in: app)
     let zoomIn = element("visual.viewer.zoomIn", in: app)
@@ -99,11 +115,134 @@ final class VisualViewerTests: XCTestCase {
     let afterFit = (canvas.value as? String) ?? ""
     XCTAssertFalse(afterFit.contains("offset "), "Fit should re-center offset: \(afterFit)")
 
+    // Switch back to interactive before closing.
+    let showInteractive = element("visual.viewer.showInteractive", in: app)
+    XCTAssertTrue(showInteractive.waitForExistence(timeout: 5))
+    showInteractive.tap()
+    XCTAssertTrue(showStill.waitForExistence(timeout: 5))
+
     // Dismissing returns cleanly to the originating message.
     let closeButton = element("visual.viewer.close", in: app)
     XCTAssertTrue(closeButton.exists)
     closeButton.tap()
     XCTAssertTrue(placedExpand.waitForExistence(timeout: 5), "closing viewer should return to message")
+  }
+
+  @MainActor
+  func testInteractiveVisualPreservesStateAcrossExpandAndResetsOnRestart() {
+    let app = launchVisualSession()
+
+    let placedExpand = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "visual.expand", "Gateway latency overview")
+    ).firstMatch
+    app.scrolled(to: placedExpand)
+
+    // Interact directly inside the inline isolated WKWebView.
+    let inlineIncrement = app.webViews.buttons["Increment counter"].firstMatch
+    XCTAssertTrue(inlineIncrement.waitForExistence(timeout: 8), "interactive DOM button should mount inline")
+    inlineIncrement.tap()
+    XCTAssertTrue(
+      app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5),
+      "tapping inline control should update live DOM state")
+
+    // Expand: exact same WKWebView instance must keep Count: 1 without resetting.
+    placedExpand.tap()
+    XCTAssertTrue(
+      app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5),
+      "expanded viewer must preserve inline JS state")
+
+    // Increment again inside expanded viewer -> Count: 2.
+    let expandedIncrement = app.webViews.buttons["Increment counter"].firstMatch
+    XCTAssertTrue(expandedIncrement.waitForExistence(timeout: 5))
+    expandedIncrement.tap()
+    XCTAssertTrue(
+      app.webViews.staticTexts["Count: 2"].firstMatch.waitForExistence(timeout: 5),
+      "expanded interactive controls should work live")
+
+    // Return to conversation: same WKWebView instance returns inline still showing Count: 2.
+    element("visual.viewer.close", in: app).tap()
+    XCTAssertTrue(
+      app.webViews.staticTexts["Count: 2"].firstMatch.waitForExistence(timeout: 5),
+      "returning to conversation must keep expanded JS state")
+
+    // Expand again and tap Restart -> resets Count back to 0.
+    placedExpand.tap()
+    let restart = element("visual.viewer.restart", in: app)
+    XCTAssertTrue(restart.waitForExistence(timeout: 5))
+    restart.tap()
+    XCTAssertTrue(
+      app.webViews.staticTexts["Count: 0"].firstMatch.waitForExistence(timeout: 8),
+      "Restart should reset interactive visual state to initial")
+
+    element("visual.viewer.close", in: app).tap()
+    XCTAssertTrue(placedExpand.waitForExistence(timeout: 5))
+  }
+
+  @MainActor
+  private func openDeviceSheet(_ app: XCUIApplication) {
+    let servers = app.buttons["home.servers"]
+    XCTAssertTrue(servers.waitForExistence(timeout: 10))
+    servers.tap()
+    XCTAssertTrue(app.navigationBars["Servers & device"].waitForExistence(timeout: 10))
+  }
+
+  @MainActor
+  private func closeDeviceSheet(_ app: XCUIApplication) {
+    let bar = app.navigationBars["Servers & device"]
+    bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+      .press(
+        forDuration: 0.1,
+        thenDragTo: app.point(across: 0.5, down: 0.98),
+        withVelocity: .fast,
+        thenHoldForDuration: 0)
+    let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: bar)
+    XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 10), .completed, "Servers & device sheet should close")
+  }
+
+  @MainActor
+  func testVisualDisplaySettingSwitchesBetweenInteractiveOnDemandAndStatic() {
+    let app = XCUIApplication()
+    app.launchArguments = ["--fake", "visuals", "--forget-scene"]
+    app.launch()
+
+    // Open Servers & device sheet and switch visual display to On demand.
+    openDeviceSheet(app)
+    let onDemand = element("device.visualDisplay.onDemand", in: app)
+    app.scrolled(to: onDemand).tap()
+    closeDeviceSheet(app)
+
+    // Open the visuals session: On-demand shows Load interactive until explicitly activated.
+    let sessionRow = app.staticTexts["Inspect gateway latency visuals"].firstMatch
+    XCTAssertTrue(sessionRow.waitForExistence(timeout: 5))
+    sessionRow.tap()
+
+    let loadInteractive = app.buttons.matching(identifier: "visual.loadInteractive").firstMatch
+    app.scrolled(to: loadInteractive)
+    XCTAssertTrue(loadInteractive.exists, "On-demand mode should show Load interactive control")
+    loadInteractive.tap()
+
+    XCTAssertTrue(
+      app.webViews.buttons["Increment counter"].firstMatch.waitForExistence(timeout: 8),
+      "tapping Load interactive should mount the live isolated visual")
+
+    // Return to listing, switch visual display to Static, and confirm no interactive controls or live web views mount.
+    app.navigationBars.buttons.element(boundBy: 0).tap()
+    openDeviceSheet(app)
+    let staticOption = element("device.visualDisplay.static", in: app)
+    app.scrolled(to: staticOption).tap()
+    closeDeviceSheet(app)
+
+    XCTAssertTrue(sessionRow.waitForExistence(timeout: 5))
+    sessionRow.tap()
+
+    let placedTitle = elements("visual.title", in: app).matching(
+      NSPredicate(format: "label == %@", "Gateway latency overview")
+    ).firstMatch
+    app.scrolled(to: placedTitle)
+    XCTAssertTrue(placedTitle.exists)
+    XCTAssertFalse(app.buttons.matching(identifier: "visual.loadInteractive").firstMatch.exists)
+    XCTAssertEqual(
+      app.webViews.count, 0, "Static mode must keep visuals on still + description without mounting WKWebView")
   }
 
   @MainActor

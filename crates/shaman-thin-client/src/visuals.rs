@@ -6,16 +6,111 @@
 //! Never grants access by content hash alone and never touches the creator's
 //! filesystem.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
+use serde::{Deserialize, Serialize};
 use shaman_client::{NotReached, PayloadTooLarge};
 use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
-    PeerCapability, PublishVisualResult, PublishedVisualSummary, SessionError, SessionErrorCode,
-    TOO_OLD_FOR_THIS, VisualAssetBinding, VisualId, VisualMeasurements,
+    MAX_PUBLISHED_VISUAL_BYTES, PeerCapability, PublishVisualResult, PublishedVisualSummary,
+    SessionError, SessionErrorCode, TOO_OLD_FOR_THIS, VisualAssetBinding, VisualId,
+    VisualMeasurements,
 };
 
 use crate::{behind::Behind, frame::GONE_REMOTE};
+
+/// How published HTML visuals are displayed on this device.
+///
+/// Persisted in `thin-client.json` inside the core's directory (never
+/// `UserDefaults`) and defaulted to [`Self::Interactive`] so visible published
+/// HTML visuals mount interactively in isolated native web views unless the
+/// reader chooses on-demand activation or static stills.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualDisplay {
+    /// Load visible published HTML visuals as live interactive pages
+    /// automatically.
+    #[default]
+    Interactive,
+    /// Show the still preview until the reader activates a visual.
+    OnDemand,
+    /// Keep the still preview and run no page scripts.
+    Static,
+}
+
+/// One selectable choice for [`VisualDisplay`] with core-authored words.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualDisplayOption {
+    pub mode: VisualDisplay,
+    pub label: String,
+    pub meaning: String,
+}
+
+/// Finished model for the device's visual display setting.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualDisplaySetting {
+    pub heading: String,
+    pub note: String,
+    pub selected: VisualDisplay,
+    pub options: Vec<VisualDisplayOption>,
+}
+
+impl VisualDisplaySetting {
+    /// Builds the finished visual display setting model for `selected`.
+    pub(crate) fn of(selected: VisualDisplay) -> Self {
+        Self {
+            heading: "Visual display".to_owned(),
+            note: "Whether published HTML visuals in the transcript start interactively, wait \
+                   for activation, or stay static stills."
+                .to_owned(),
+            selected,
+            options: vec![
+                VisualDisplayOption {
+                    mode: VisualDisplay::Interactive,
+                    label: "Interactive".to_owned(),
+                    meaning: "Load visible published HTML visuals as live interactive pages \
+                              automatically."
+                        .to_owned(),
+                },
+                VisualDisplayOption {
+                    mode: VisualDisplay::OnDemand,
+                    label: "On demand".to_owned(),
+                    meaning: "Show the still preview until you activate a visual.".to_owned(),
+                },
+                VisualDisplayOption {
+                    mode: VisualDisplay::Static,
+                    label: "Static".to_owned(),
+                    meaning: "Keep the still preview and run no page scripts.".to_owned(),
+                },
+            ],
+        }
+    }
+}
+
+/// Builds a [`VisualDisplaySetting`] with core-authored labels and descriptions.
+/// Exported so fakes present the exact same copy as the live core.
+#[uniffi::export]
+pub fn visual_display_setting(selected: VisualDisplay) -> VisualDisplaySetting {
+    VisualDisplaySetting::of(selected)
+}
+
+/// One captured asset (local image/data/stylesheet or pinned offline library
+/// file) bound to a published visual and validated for safe relative lookup.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualCapturedAsset {
+    pub key: String,
+    pub content_hash: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Complete, bounded, immutable document + captured asset bundle fetched over
+/// an authorized Pairing for isolated interactive presentation.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualDocumentBundle {
+    pub html: Vec<u8>,
+    pub assets: Vec<VisualCapturedAsset>,
+}
 
 /// Finished model for one published visual standing inline in a conversation
 /// or Turn work, with dimensions and core-authored accessible labels ready for
@@ -40,17 +135,34 @@ pub struct VisualPreview {
     pub truncated_note: Option<String>,
 }
 
-/// Reader-facing words for published visual previews and the full still viewer
-/// on thin clients, owned by the core so Swift never authors transcript prose
-/// or fallback wording.
+/// Reader-facing words for published visual previews, interactive isolated
+/// views, and the full viewer on thin clients, owned by the core so Swift never
+/// authors transcript prose or fallback wording.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct VisualWords {
     pub loading: String,
+    pub loading_interactive: String,
     pub retry: String,
     pub retry_hint: String,
     pub expand: String,
     pub expand_hint: String,
+    pub expand_interactive_hint: String,
     pub back_to_message: String,
+    pub return_to_conversation: String,
+    pub load_interactive: String,
+    pub load_interactive_hint: String,
+    pub show_still: String,
+    pub show_still_hint: String,
+    pub show_interactive: String,
+    pub show_interactive_hint: String,
+    pub restart: String,
+    pub restart_hint: String,
+    pub interact_inline: String,
+    pub interact_inline_hint: String,
+    pub scroll_conversation: String,
+    pub scroll_conversation_hint: String,
+    pub interactive_unavailable: String,
+    pub interactive_terminated: String,
     pub zoom_in: String,
     pub zoom_out: String,
     pub fit: String,
@@ -168,18 +280,43 @@ pub fn prepare_visual_preview(
     }
 }
 
-/// Core-authored reader-facing words for visual previews and the full still
-/// viewer.
+/// Core-authored reader-facing words for visual previews, interactive views,
+/// and the full viewer.
 #[uniffi::export]
 pub fn visual_words() -> VisualWords {
     VisualWords {
         loading: "Loading preview".to_owned(),
+        loading_interactive: "Loading interactive visual".to_owned(),
         retry: "Try again".to_owned(),
         retry_hint: "Loads this visual preview again".to_owned(),
         expand: "Expand".to_owned(),
         expand_hint: "Opens this visual in a larger viewer with pan, zoom and its description"
             .to_owned(),
+        expand_interactive_hint:
+            "Opens this interactive visual in a larger view while keeping its current state"
+                .to_owned(),
         back_to_message: "Back to message".to_owned(),
+        return_to_conversation: "Return to conversation".to_owned(),
+        load_interactive: "Load interactive".to_owned(),
+        load_interactive_hint: "Loads this visual as a live interactive page in an isolated view"
+            .to_owned(),
+        show_still: "Show still".to_owned(),
+        show_still_hint: "Switches back to the captured still preview".to_owned(),
+        show_interactive: "Show interactive".to_owned(),
+        show_interactive_hint: "Switches to the live interactive visual".to_owned(),
+        restart: "Restart".to_owned(),
+        restart_hint: "Reloads this interactive visual from its original published state"
+            .to_owned(),
+        interact_inline: "Interact".to_owned(),
+        interact_inline_hint:
+            "Lets you scroll inside this visual instead of scrolling the conversation".to_owned(),
+        scroll_conversation: "Done interacting".to_owned(),
+        scroll_conversation_hint: "Returns touch scrolling to the conversation".to_owned(),
+        interactive_unavailable:
+            "Interactive view could not be loaded safely. Showing the still preview instead."
+                .to_owned(),
+        interactive_terminated:
+            "Interactive view stopped unexpectedly. Showing the still preview instead.".to_owned(),
         zoom_in: "Zoom in".to_owned(),
         zoom_out: "Zoom out".to_owned(),
         fit: "Fit".to_owned(),
@@ -360,6 +497,105 @@ impl From<PublishedVisualSummary> for VisualSummary {
 
 const MISSING_VISUAL: &str = "This visual is no longer available on its server.";
 const UNREACHABLE_VISUAL: &str = "Could not reach the server to load this visual.";
+const UNSAFE_VISUAL_BUNDLE: &str = "This visual contains an unsafe asset reference.";
+
+/// Normalizes a relative asset key (for example `assets/abc.png` or
+/// `/libs/katex/katex.min.css`) and rejects path traversal (`..`), dot
+/// segments (`.`), backslashes, control characters, schemes, or empty segments.
+pub(crate) fn normalize_asset_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.bytes().any(|b| b == 0 || b < 0x20)
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        segments.push(part);
+    }
+    Some(segments.join("/"))
+}
+
+pub(crate) fn too_large_bundle() -> VisualFetchError {
+    VisualFetchError::TooLarge {
+        message: shaman_client_model::visuals::VisualStillFailure::TooLarge
+            .message()
+            .to_owned(),
+    }
+}
+
+pub(crate) fn unsafe_bundle() -> VisualFetchError {
+    VisualFetchError::Failed {
+        message: UNSAFE_VISUAL_BUNDLE.to_owned(),
+    }
+}
+
+/// Validates and assembles a bounded [`VisualDocumentBundle`] from fetched
+/// summary metadata, HTML document bytes, and an async asset fetcher,
+/// deduplicating repeated content hashes and enforcing `max_bytes` across
+/// the document plus unique captured assets.
+pub(crate) async fn assemble_document_bundle<F, Fut>(
+    summary: PublishedVisualSummary,
+    html: Vec<u8>,
+    max_bytes: usize,
+    mut fetch_asset: F,
+) -> Result<VisualDocumentBundle, VisualFetchError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Vec<u8>), VisualFetchError>>,
+{
+    if html.len() > max_bytes {
+        return Err(too_large_bundle());
+    }
+    let mut total_bytes = html.len();
+    let mut fetched_by_hash: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+    let mut assets = Vec::with_capacity(summary.assets.len());
+
+    for binding in summary.assets {
+        let Some(clean_key) = normalize_asset_path(&binding.key) else {
+            return Err(unsafe_bundle());
+        };
+        let content_hash = binding.content_hash.trim().to_owned();
+        if content_hash.is_empty() {
+            return Err(unsafe_bundle());
+        }
+        let (mime_type, bytes) = if let Some(existing) = fetched_by_hash.get(&content_hash) {
+            existing.clone()
+        } else {
+            let expected_bytes = usize::try_from(binding.byte_length).unwrap_or(usize::MAX);
+            if total_bytes.saturating_add(expected_bytes) > max_bytes {
+                return Err(too_large_bundle());
+            }
+            let (content_type, raw) = fetch_asset(content_hash.clone()).await?;
+            total_bytes = total_bytes.saturating_add(raw.len());
+            if total_bytes > max_bytes {
+                return Err(too_large_bundle());
+            }
+            let mime = if binding.mime_type.trim().is_empty() {
+                content_type
+            } else {
+                binding.mime_type.clone()
+            };
+            fetched_by_hash.insert(content_hash.clone(), (mime.clone(), raw.clone()));
+            (mime, raw)
+        };
+        assets.push(VisualCapturedAsset {
+            key: clean_key,
+            content_hash,
+            mime_type,
+            bytes,
+        });
+    }
+
+    Ok(VisualDocumentBundle { html, assets })
+}
+
+pub(crate) const MAX_VISUAL_BUNDLE_BYTES: usize = MAX_PUBLISHED_VISUAL_BYTES;
 
 pub(crate) fn missing_visual() -> VisualFetchError {
     VisualFetchError::NotFound {
@@ -529,5 +765,139 @@ mod tests {
         }
         assert!(words.server_too_old.contains("update Shaman there"));
         assert!(words.app_too_old.contains("update the app"));
+    }
+
+    #[test]
+    fn normalize_asset_path_accepts_safe_relative_keys_and_rejects_traversal_and_schemes() {
+        assert_eq!(
+            normalize_asset_path("assets/chart.png"),
+            Some("assets/chart.png".to_owned())
+        );
+        assert_eq!(
+            normalize_asset_path("/libs/katex/katex.min.css"),
+            Some("libs/katex/katex.min.css".to_owned())
+        );
+        assert_eq!(normalize_asset_path(""), None);
+        assert_eq!(normalize_asset_path("/"), None);
+        assert_eq!(normalize_asset_path("../secret.txt"), None);
+        assert_eq!(normalize_asset_path("assets/../secret.txt"), None);
+        assert_eq!(normalize_asset_path("./assets/a.png"), None);
+        assert_eq!(normalize_asset_path("assets//a.png"), None);
+        assert_eq!(normalize_asset_path("assets\\a.png"), None);
+        assert_eq!(normalize_asset_path("https://example.com/a.png"), None);
+        assert_eq!(normalize_asset_path("assets/a\0.png"), None);
+    }
+
+    #[test]
+    fn visual_display_setting_defaults_to_interactive_with_all_three_modes() {
+        assert_eq!(VisualDisplay::default(), VisualDisplay::Interactive);
+        let setting = visual_display_setting(VisualDisplay::OnDemand);
+        assert_eq!(setting.heading, "Visual display");
+        assert_eq!(setting.selected, VisualDisplay::OnDemand);
+        assert_eq!(
+            setting
+                .options
+                .iter()
+                .map(|option| (option.mode, option.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (VisualDisplay::Interactive, "Interactive"),
+                (VisualDisplay::OnDemand, "On demand"),
+                (VisualDisplay::Static, "Static"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn assemble_document_bundle_deduplicates_hashes_enforces_bounds_and_rejects_unsafe_keys()
+    {
+        let make_summary = |assets: Vec<VisualAssetBinding>| PublishedVisualSummary {
+            visual_id: VisualId::parse("vis_abc123").expect("valid visual id"),
+            title: "Interactive".to_owned(),
+            description: "Description".to_owned(),
+            measurements: VisualMeasurements {
+                viewport_width: 640,
+                content_width: 640,
+                content_height: 400,
+                captured_height: 400,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 20,
+            still_bytes: 10,
+            still_mime_type: "image/png".to_owned(),
+            still_width: 640,
+            still_height: 400,
+            assets,
+            created_at: shaman_protocol::SessionTimestamp::now(),
+        };
+
+        // Deduplicates repeated hashes across two keys.
+        let mut fetches = 0usize;
+        let bundle = assemble_document_bundle(
+            make_summary(vec![
+                VisualAssetBinding {
+                    key: "assets/a.png".to_owned(),
+                    content_hash: "h1".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    byte_length: 4,
+                },
+                VisualAssetBinding {
+                    key: "/assets/b.png".to_owned(),
+                    content_hash: "h1".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    byte_length: 4,
+                },
+            ]),
+            b"<main>ok</main>".to_vec(),
+            64,
+            |_| {
+                fetches += 1;
+                async { Ok(("image/png".to_owned(), vec![1, 2, 3, 4])) }
+            },
+        )
+        .await
+        .expect("bundle assembles");
+        assert_eq!(fetches, 1, "shared hash fetched once");
+        assert_eq!(bundle.assets.len(), 2);
+        assert_eq!(bundle.assets[0].key, "assets/a.png");
+        assert_eq!(bundle.assets[1].key, "assets/b.png");
+
+        // Enforces total byte bound across document + assets.
+        let too_large = assemble_document_bundle(
+            make_summary(vec![VisualAssetBinding {
+                key: "assets/big.bin".to_owned(),
+                content_hash: "h2".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                byte_length: 100,
+            }]),
+            b"<main>ok</main>".to_vec(),
+            32,
+            |_| async { Ok(("application/octet-stream".to_owned(), vec![0; 100])) },
+        )
+        .await
+        .expect_err("oversized bundle rejected");
+        assert!(matches!(too_large, VisualFetchError::TooLarge { .. }));
+
+        // Rejects unsafe traversal asset key before fetching.
+        let mut called = false;
+        let unsafe_err = assemble_document_bundle(
+            make_summary(vec![VisualAssetBinding {
+                key: "../etc/passwd".to_owned(),
+                content_hash: "h3".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                byte_length: 4,
+            }]),
+            b"<main>ok</main>".to_vec(),
+            64,
+            |_| {
+                called = true;
+                async { Ok(("text/plain".to_owned(), vec![1, 2, 3, 4])) }
+            },
+        )
+        .await
+        .expect_err("unsafe key rejected");
+        assert!(!called, "unsafe asset key must fail before fetching");
+        assert!(matches!(unsafe_err, VisualFetchError::Failed { .. }));
     }
 }

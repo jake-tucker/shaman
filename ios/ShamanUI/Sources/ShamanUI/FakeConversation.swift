@@ -126,6 +126,125 @@
       }
     }
 
+    /// Generates an interactive HTML + captured asset bundle for fake published visuals so iOS UI and hosted tests
+    /// exercise real `WKWebView` isolation, captured assets, theme CSS variables, and stateful DOM controls.
+    static func fakeVisualDocumentBundle(visualID: String, title: String, accent: UIColor) -> VisualDocumentBundle {
+      let badgePNG = fakeVisualPNG(title: "Badge", accent: accent, size: CGSize(width: 96, height: 48))
+      let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>\(title)</title>
+          <style>
+            * { box-sizing: border-box; }
+            body {
+              margin: 0;
+              padding: 12px;
+              font-family: var(--shaman-font-sans, system-ui, sans-serif);
+              background: var(--shaman-bg, #ffffff);
+              color: var(--shaman-fg, #111111);
+            }
+            .header {
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              gap: 8px;
+              flex-wrap: wrap;
+              margin-bottom: 10px;
+            }
+            .badge {
+              height: 24px;
+              border-radius: 4px;
+              border: 1px solid var(--shaman-border, #cccccc);
+            }
+            .controls {
+              display: flex;
+              gap: 8px;
+              flex-wrap: wrap;
+              align-items: center;
+              margin-bottom: 10px;
+            }
+            button {
+              font: inherit;
+              padding: 8px 12px;
+              border-radius: var(--shaman-radius-sm, 6px);
+              border: 1px solid var(--shaman-border, #cccccc);
+              background: var(--shaman-bg-subtle, #f2f2f7);
+              color: var(--shaman-fg, #111111);
+              cursor: pointer;
+            }
+            button.active {
+              background: var(--shaman-accent, #007aff);
+              color: #ffffff;
+              border-color: var(--shaman-accent, #007aff);
+            }
+            .panel {
+              padding: 10px;
+              border-radius: var(--shaman-radius-md, 8px);
+              border: 1px solid var(--shaman-border, #cccccc);
+              background: var(--shaman-bg-subtle, #f2f2f7);
+              font-size: 13px;
+            }
+          </style>
+        </head>
+        <body>
+          <div class="header">
+            <strong id="visual-heading">\(title)</strong>
+            <img id="captured-badge" class="badge" src="assets/badge.png" alt="Captured badge">
+          </div>
+          <div class="controls">
+            <button id="step-btn" type="button">Increment counter</button>
+            <span id="step-count" role="status">Count: 0</span>
+          </div>
+          <div class="controls" role="tablist" aria-label="Region filter">
+            <button class="region-tab active" data-region="All" type="button">All</button>
+            <button class="region-tab" data-region="US-East" type="button">US-East</button>
+            <button class="region-tab" data-region="EU-West" type="button">EU-West</button>
+          </div>
+          <div class="panel">
+            <div>Selected region: <strong id="selected-region">All</strong></div>
+            <div>Theme: <span id="theme-indicator">unknown</span></div>
+          </div>
+          <script>
+            let count = 0;
+            const countEl = document.getElementById('step-count');
+            const regionEl = document.getElementById('selected-region');
+            const themeEl = document.getElementById('theme-indicator');
+            const syncTheme = (appearance) => {
+              themeEl.textContent = appearance || (window.shaman && window.shaman.appearance) || 'unknown';
+            };
+            syncTheme(window.shaman && window.shaman.appearance);
+            window.addEventListener('shaman-theme-change', (event) => {
+              syncTheme(event.detail && event.detail.appearance);
+            });
+            document.getElementById('step-btn').addEventListener('click', () => {
+              count += 1;
+              countEl.textContent = 'Count: ' + count;
+            });
+            document.querySelectorAll('.region-tab').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                document.querySelectorAll('.region-tab').forEach((other) => other.classList.remove('active'));
+                btn.classList.add('active');
+                regionEl.textContent = btn.dataset.region;
+              });
+            });
+          </script>
+        </body>
+        </html>
+        """
+      return VisualDocumentBundle(
+        html: Data(html.utf8),
+        assets: [
+          VisualCapturedAsset(
+            key: "assets/badge.png",
+            contentHash: "fake-badge-\(visualID)",
+            mimeType: "image/png",
+            bytes: badgePNG)
+        ])
+    }
+
     static let mermaidAnswerMarkdown = """
       Here is how requests flow through the gateway:
 

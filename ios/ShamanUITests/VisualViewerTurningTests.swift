@@ -14,20 +14,33 @@ final class VisualViewerTurningTests: TurningTestCase {
 
     let title = app.descendants(matching: .any)["visual.viewer.title"]
     let description = app.descendants(matching: .any)["visual.viewer.description"]
-    let zoomLevel = app.descendants(matching: .any)["visual.viewer.zoomLevel"]
-    let zoomIn = app.descendants(matching: .any)["visual.viewer.zoomIn"]
+    let showStill = app.descendants(matching: .any)["visual.viewer.showStill"]
     let close = app.descendants(matching: .any)["visual.viewer.close"]
     XCTAssertTrue(title.waitForExistence(timeout: 5))
     XCTAssertTrue(description.waitForExistence(timeout: 5))
-    XCTAssertTrue(zoomLevel.waitForExistence(timeout: 5))
+    XCTAssertTrue(showStill.waitForExistence(timeout: 5))
 
-    // Rotate portrait -> landscape while viewer is open.
+    // Mutate interactive DOM state before rotating; live state must survive portrait <-> landscape rotation.
+    let increment = app.webViews.buttons["Increment counter"].firstMatch
+    XCTAssertTrue(increment.waitForExistence(timeout: 8))
+    increment.tap()
+    XCTAssertTrue(app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5))
+
+    // Rotate portrait -> landscape while interactive viewer is open.
     turn(.landscapeLeft, app)
     XCTAssertTrue(title.waitForExistence(timeout: 5), "viewer should stay open after rotating to landscape")
     XCTAssertTrue(description.waitForExistence(timeout: 5), "description should remain visible in landscape")
+    XCTAssertTrue(
+      app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5),
+      "interactive JS state should survive rotation to landscape")
+
+    // Switch to still viewer in landscape, zoom in, then rotate back to portrait; zoom should hold.
+    showStill.tap()
+    let zoomLevel = app.descendants(matching: .any)["visual.viewer.zoomLevel"]
+    let zoomIn = app.descendants(matching: .any)["visual.viewer.zoomIn"]
+    XCTAssertTrue(zoomLevel.waitForExistence(timeout: 5))
     XCTAssertTrue(zoomIn.waitForExistence(timeout: 5))
 
-    // Zoom in while in landscape, then rotate back to portrait; zoom should hold.
     let beforeZoom = zoomLevel.label
     zoomIn.tap()
     let zoomedLabel = zoomLevel.label

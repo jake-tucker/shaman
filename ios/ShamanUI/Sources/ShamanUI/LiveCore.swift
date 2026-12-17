@@ -49,6 +49,10 @@ public final class LiveCore: DeviceCore {
     try await acted { try await client.renameDevice(name: name) }
   }
 
+  public func setVisualDisplay(_ display: VisualDisplay) async throws(ActError) {
+    try await acted { try await client.setVisualDisplay(display: display) }
+  }
+
   public func dismissPairAgain() async throws(ActError) {
     try await acted { try await client.dismissPairAgain() }
   }
@@ -360,6 +364,10 @@ final class LiveOpenedSession: OpenedSession {
 
   func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
     try await visual { try await session.visualStill(visualId: visualID) }
+  }
+
+  func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle {
+    try await visual { try await session.visualDocumentBundle(visualId: visualID) }
   }
 
   private func visual<T>(_ fetch: () async throws -> T) async throws(VisualFetchError) -> T {

@@ -27,6 +27,7 @@ struct SessionScreen: View {
   @State private var chosen: String?
   @Environment(\.mermaidViewer) private var environmentMermaidViewer
   @Environment(\.visualViewer) private var environmentVisualViewer
+  @Environment(\.visualLiveStore) private var environmentVisualLiveStore
   @Environment(\.mermaidActions) private var mermaidActions
   @Environment(\.mermaidStatusStands) private var mermaidStatusStands
 
@@ -38,10 +39,15 @@ struct SessionScreen: View {
     environmentVisualViewer ?? stack?.visualViewer ?? model.visualViewer
   }
 
+  private var activeVisualLiveStore: VisualLiveStore {
+    environmentVisualLiveStore ?? stack?.visualLiveStore ?? model.fallbackVisualLiveStore
+  }
+
   var body: some View {
     ConversationView(
       model: model, turnInAside: { stack?.turnInAside(of: model) }, push: { pushed in stack?.lead(to: pushed) },
-      mermaidViewer: activeMermaidViewer, visualViewer: activeVisualViewer, mermaidActions: mermaidActions,
+      mermaidViewer: activeMermaidViewer, visualViewer: activeVisualViewer, visualLiveStore: activeVisualLiveStore,
+      mermaidActions: mermaidActions,
       mermaidStatusStands: mermaidStatusStands
     )
     .composerFoot(
@@ -200,8 +206,19 @@ struct SessionScreen: View {
       VisualViewerScreen(presentation: presentation) {
         model.visualViewer.dismiss()
       }
+      .environment(\.visualLiveStore, activeVisualLiveStore)
     }
     .task { await model.follow() }
+    .onChange(of: model.frame?.serverReachable) { was, now in
+      if was != true && now == true {
+        activeVisualLiveStore.retryFailures(forSession: model.session)
+      }
+    }
+    .onChange(of: model.frame?.sessionsReadable) { was, now in
+      if was != true && now == true {
+        activeVisualLiveStore.retryFailures(forSession: model.session)
+      }
+    }
   }
 
   /// Follows the bar's "Review" where it leads.
@@ -233,6 +250,7 @@ private struct ConversationView: View {
   let push: (Pushed) -> Void
   let mermaidViewer: MermaidViewerCoordinator
   let visualViewer: VisualViewerCoordinator
+  let visualLiveStore: VisualLiveStore
   let mermaidActions: MermaidActionHandlers
   let mermaidStatusStands: Duration
 
@@ -245,6 +263,7 @@ private struct ConversationView: View {
     let push = push
     let mermaidViewer = mermaidViewer
     let visualViewer = visualViewer
+    let visualLiveStore = visualLiveStore
     let mermaidActions = mermaidActions
     let mermaidStatusStands = mermaidStatusStands
     GeometryReader { column in
@@ -254,6 +273,7 @@ private struct ConversationView: View {
           ItemView(item: item, route: model.route, model: model, turnInAside: turnInAside, push: push)
             .environment(\.mermaidViewer, mermaidViewer)
             .environment(\.visualViewer, visualViewer)
+            .environment(\.visualLiveStore, visualLiveStore)
             .environment(\.mermaidActions, mermaidActions)
             .environment(\.mermaidStatusStands, mermaidStatusStands)
         case .queued(let queued):
@@ -606,7 +626,12 @@ private struct ItemView: View {
       }
     case .visual(let preview, _, let agentModel):
       VisualPreviewCard(
-        preview: preview, originID: item.id, stillStore: model.visualStills, model: agentModel)
+        preview: preview,
+        originID: item.id,
+        stillStore: model.visualStills,
+        model: agentModel,
+        sessionKey: model.session,
+        bundleFetcher: model.visualBundleFetcher)
     }
   }
 }
@@ -1135,8 +1160,12 @@ final class SessionModel {
   let mermaidViewer = MermaidViewerCoordinator()
   /// Bounded loader and cache for published visual still previews in this Session, fetched through `OpenedSession`.
   let visualStills: VisualStillStore
+  /// Authorized Pairing fetcher for immutable interactive visual document + captured asset bundles in this Session.
+  let visualBundleFetcher: VisualLiveStore.BundleFetcher
   /// Fallback visual viewer coordinator used when `SessionScreen` is hosted standalone without `ColumnsScreen`.
   let visualViewer = VisualViewerCoordinator()
+  /// Fallback live visual store used only when `SessionScreen` is hosted standalone without `ColumnsScreen`.
+  let fallbackVisualLiveStore = VisualLiveStore()
   /// What the composer's field holds, each change of which the core is handed, written over the version of the
   /// draft it last heard of.
   var text: String {
@@ -1207,6 +1236,9 @@ final class SessionModel {
     self.opened = opened
     self.visualStills = VisualStillStore { (visualID: String) async throws(VisualFetchError) in
       try await opened.visualStill(visualID)
+    }
+    self.visualBundleFetcher = { (visualID: String) async throws(VisualFetchError) in
+      try await opened.visualDocumentBundle(visualID)
     }
     let draft = core.draft(for: session)
     text = draft.text
@@ -1568,7 +1600,12 @@ final class SessionModel {
       }
       return false
     }), case .visual(let preview) = match.kind {
-      coordinator.open(originID: match.id, preview: preview, stillStore: visualStills)
+      coordinator.open(
+        originID: match.id,
+        preview: preview,
+        stillStore: visualStills,
+        sessionKey: session,
+        bundleFetcher: visualBundleFetcher)
       return
     }
     guard
@@ -1580,12 +1617,18 @@ final class SessionModel {
       }),
       case .visual(let preview, _, _) = match.kind
     else { return }
-    coordinator.open(originID: match.id, preview: preview, stillStore: visualStills)
+    coordinator.open(
+      originID: match.id,
+      preview: preview,
+      stillStore: visualStills,
+      sessionKey: session,
+      bundleFetcher: visualBundleFetcher)
   }
 
   /// Ends the Session in the core, as its screen is popped.
   func close() {
     visualStills.cancelAll()
+    fallbackVisualLiveStore.releaseSession(session)
     opened.close()
   }
 }

@@ -120,9 +120,10 @@ pub use session::{
 };
 pub use tree::{SubagentTree, TreeButton, TreeRow};
 pub use visuals::{
-    VisualAsset, VisualErrorWords, VisualFetchError, VisualPayload, VisualPreview, VisualSummary,
-    VisualWords, parse_visual_uri, prepare_visual_preview, visual_error_words,
-    visual_viewport_description, visual_words, visual_zoom_percent,
+    VisualAsset, VisualCapturedAsset, VisualDisplay, VisualDisplayOption, VisualDisplaySetting,
+    VisualDocumentBundle, VisualErrorWords, VisualFetchError, VisualPayload, VisualPreview,
+    VisualSummary, VisualWords, parse_visual_uri, prepare_visual_preview, visual_display_setting,
+    visual_error_words, visual_viewport_description, visual_words, visual_zoom_percent,
 };
 pub use window::ThinClientWindow;
 pub use work::{
@@ -677,6 +678,19 @@ impl ThinClient {
         let inner = self.inner.clone();
         self.run(async move { inner.change_record(move |record| record.name = name).await })
             .await?
+    }
+
+    /// Persists how published HTML visuals are displayed on this device inside
+    /// the core's directory (never `UserDefaults`), updating every open window
+    /// watching [`ThisDevice`].
+    pub async fn set_visual_display(&self, display: VisualDisplay) -> Result<(), ActError> {
+        let inner = self.inner.clone();
+        self.run(async move {
+            inner
+                .change_record(move |record| record.visual_display = display)
+                .await
+        })
+        .await?
     }
 
     /// Says no more that this phone must pair again.

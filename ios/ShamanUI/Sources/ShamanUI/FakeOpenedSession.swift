@@ -868,6 +868,38 @@
       }
     }
 
+    func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle {
+      try checkVisualAccess(visualID)
+      let errors = visualErrorWords()
+      switch visualID {
+      case FakeConversation.placedVisualID:
+        return FakeConversation.fakeVisualDocumentBundle(
+          visualID: visualID,
+          title: FakeConversation.placedVisualPreview.title,
+          accent: .systemBlue)
+      case FakeConversation.retryVisualID:
+        let attempt = visualAttempts.withLock { counts in
+          let next = (counts["doc:\(visualID)"] ?? 0) + 1
+          counts["doc:\(visualID)"] = next
+          return next
+        }
+        if attempt == 1 {
+          throw .Unreachable(message: errors.unreachable)
+        }
+        return FakeConversation.fakeVisualDocumentBundle(
+          visualID: visualID,
+          title: FakeConversation.retryVisualPreview.title,
+          accent: .systemTeal)
+      case FakeConversation.workVisualID:
+        return FakeConversation.fakeVisualDocumentBundle(
+          visualID: visualID,
+          title: FakeConversation.workVisualPreview.title,
+          accent: .systemIndigo)
+      default:
+        throw .NotFound(message: errors.notFound)
+      }
+    }
+
     private func checkVisualAccess(_ visualID: String) throws(VisualFetchError) {
       let errors = visualErrorWords()
       if unreachable {

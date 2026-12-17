@@ -1106,6 +1106,10 @@
       change { $0.name = name }
     }
 
+    public func setVisualDisplay(_ display: VisualDisplay) async throws(ActError) {
+      change { $0.visualDisplay = visualDisplaySetting(selected: display) }
+    }
+
     public func dismissPairAgain() async throws(ActError) {
       change { $0.pairAgain = nil }
     }
@@ -1423,7 +1427,8 @@
         identityState: .present,
         pairAgain: scenario == .pairAgain ? pairAgain : nil,
         lingeringAuthorityWarning: scenario == .pairAgain ? lingeringWarning : nil,
-        protocolVersion: 147)
+        protocolVersion: 147,
+        visualDisplay: visualDisplaySetting(selected: .interactive))
     }
   }
 
