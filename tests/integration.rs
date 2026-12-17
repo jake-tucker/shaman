@@ -61,6 +61,9 @@ mod preview_browser;
 #[path = "preview_browser_smoke.rs"]
 mod preview_browser_smoke;
 
+#[path = "visual_authoring_eval/main.rs"]
+mod visual_authoring_eval;
+
 #[path = "visual_preview_smoke.rs"]
 mod visual_preview_smoke;
 
