@@ -6374,7 +6374,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
     // events, in their order, and — anywhere among them — the one Workspace
     // listing the Session catalog's snapshot carries.
     let mut told = Vec::new();
-    for _ in 0..9 {
+    for _ in 0..10 {
         told.push(
             timeout(PROGRESS_DEADLINE, client.next())
                 .await
@@ -6398,6 +6398,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::ModelCatalog(_),
                 ManagedEvent::Relays(_),
                 ManagedEvent::ServingListener(ListenerState::Off),
+                ManagedEvent::ServingDirectAddresses(direct_addresses),
                 ManagedEvent::Onboarded(true),
                 ManagedEvent::Remotes(remotes),
                 ManagedEvent::Peers(peers),
@@ -6405,11 +6406,12 @@ async fn managed_client_connects_without_periodic_domain_events() {
                     backing: IdentityBacking::None,
                     ..
                 }),
-            ] if remotes.is_empty() && peers.is_empty()
+            ] if direct_addresses.is_empty() && remotes.is_empty() && peers.is_empty()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
-         Serving listener stands, whether it has been onboarded, the Remotes it is paired with, \
-         its Peers, and how its identity key stands, none made yet: {lifecycle:?}"
+         Serving listener stands, its current direct addresses, whether it has been onboarded, \
+         the Remotes it is paired with, its Peers, and how its identity key stands, none made \
+         yet: {lifecycle:?}"
     );
     assert!(
         timeout(Duration::from_millis(1_100), client.next())

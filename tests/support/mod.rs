@@ -260,6 +260,7 @@ pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
         match client.next().await {
             Some(
                 ManagedEvent::WorkspaceListing(_)
+                | ManagedEvent::ServingDirectAddresses(_)
                 | ManagedEvent::Remotes(_)
                 | ManagedEvent::Peers(_)
                 | ManagedEvent::OwnFingerprint(_)
@@ -415,7 +416,9 @@ pub async fn receive_identity_standing(
         loop {
             match client.next().await.expect("managed client remains open") {
                 ManagedEvent::IdentityStanding(standing) => return standing,
-                ManagedEvent::Peers(_) | ManagedEvent::WorkspaceListing(_) => {}
+                ManagedEvent::Peers(_)
+                | ManagedEvent::ServingDirectAddresses(_)
+                | ManagedEvent::WorkspaceListing(_) => {}
                 event if is_of_the_session_catalog(&event) => {}
                 event => panic!("expected how the identity key stands, got {event:?}"),
             }

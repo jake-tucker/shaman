@@ -210,7 +210,8 @@ pub const MODEL_CATALOG_EVENT: &str = "model_catalog";
 pub const SERVING_LISTENER_EVENT: &str = "serving_listener";
 /// Live direct TCP addresses observed by the Serving listener's read-only
 /// monitor, pushed to the Server's own Clients as a JSON array of socket
-/// addresses whenever they change so open invites detect staleness passively.
+/// addresses on every connect and whenever they change so open invites detect
+/// staleness passively.
 pub const SERVING_DIRECT_ADDRESSES_EVENT: &str = "serving_direct_addresses";
 /// Whether the Server has been onboarded, pushed to the Server's own Clients
 /// after how its Serving listener stands on every connect, and again the
@@ -3278,7 +3279,8 @@ pub struct ServingStanding {
     /// Whether LAN discovery advertising (`serving.discovery`) is enabled.
     pub discovery: bool,
     /// Whether enabling Serving opens a network-reachable TCP listener
-    /// (`serving.listener` is true and `serving.bind_address` is not loopback).
+    /// (`serving.listener` is true and `serving.bind_address` satisfies
+    /// [`ListenerState::reachable_by_others`]).
     pub opens_network_listener: bool,
 }
 

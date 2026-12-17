@@ -42,6 +42,7 @@ async fn hears_onboarded(client: &mut ManagedClient) {
             ManagedEvent::ModelCatalog(_)
             | ManagedEvent::Relays(_)
             | ManagedEvent::ServingListener(_)
+            | ManagedEvent::ServingDirectAddresses(_)
             | ManagedEvent::OwnFingerprint(_)
             | ManagedEvent::Remotes(_)
             | ManagedEvent::Peers(_)

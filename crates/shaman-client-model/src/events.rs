@@ -129,8 +129,9 @@ pub enum ManagedEvent {
     /// machine's own addresses in an Invite only while the listener listens.
     ServingListener(shaman_protocol::ListenerState),
     /// Live direct TCP addresses observed by the Serving listener's read-only
-    /// monitor whenever they change, so clients detect stale issued invites
-    /// passively without calling side-effecting preparation routes.
+    /// monitor: pushed after its listener state on every connect and again
+    /// whenever they change, so clients detect stale issued invites passively
+    /// without calling side-effecting preparation routes.
     ServingDirectAddresses(Vec<std::net::SocketAddr>),
     /// How the Server's identity key stands: pushed last on every connect,
     /// and again whenever that changes — where it is kept, what replacing
