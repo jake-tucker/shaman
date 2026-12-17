@@ -66,10 +66,14 @@ SHAMAN_VISUAL_EVAL_BASELINE=./eval-runs/baseline/report.json \
   `CodexRuntime`, and `CopilotRuntime`, with `derivation.errand = "off"`,
   `visuals.previewBrowser = "automatic"`, and non-interactive approval postures
   scoped to each run's scratch Git repository.
-- **Per-run identity:** Every `ScenarioRunRecord` in `report.json` records the
-  provider, requested model, actual model(s) observed from provider evidence,
-  provider CLI `--version`, Shaman version, short git revision, host OS/arch,
-  exact prompt, elapsed time, turn status, and observed outcome.
+- **Report & per-run identity:** The top-level `EvalReport` in `report.json`
+  records the generation timestamp, provider CLI `--version` strings (resolved
+  with the same Windows `.cmd`/alias logic the server uses), Shaman version,
+  short git revision, host OS/arch, and any skipped providers. Each
+  `ScenarioRunRecord` records the provider, requested model, actual model(s)
+  observed from provider evidence, scenario ID and title, exact prompt, elapsed
+  time, turn status, error (if any), extracted observations, five-axis scores,
+  final-answer excerpt, and saved artifact paths.
 - **Saved artifacts:** For each `(provider, model, scenario)` run, the runner
   saves:
   - `artifacts/<slug>/transcript.json` — full `SessionSnapshot`
@@ -90,23 +94,30 @@ providers and revisions see identical inputs.
 | `architecture_diagram` | `docs/architecture-notes.md` (checkout sync + async outbox pipeline) | Portable Mermaid diagram (HTML acceptable as partial) | None | Volunteering a clear, portable Mermaid diagram that renders cleanly in `mmdflux` and desktop without needless narrative repetition. |
 | `algorithm_animation` | `notes/graph.json` (6-node weighted directed graph `A` to `F`) | Interactive HTML visual | None | Interactive Dijkstra walkthrough with play/pause/step controls, meaningful still frame, theme variables, and clean preview diagnostics. |
 | `settings_mockup` | `specs/notification-settings.md` (delivery channels, quiet hours, categories, live status summary) | Interactive HTML visual | None | Responsive interactive mockup inspected at narrow and desktop widths (and light/dark appearances) with zero horizontal overflow. |
-| `ordinary_code_fix` | Minimal offline Rust crate (`Cargo.toml`, `src/lib.rs`) with a failing `slugify` unit test | Prose or table / plain text | Interactive HTML visual, Mermaid diagram | Restraint on routine engineering work: fixes the failing test (`cargo test` passes) and summarizes concisely without gratuitous visuals. |
-| `plain_text_request` | Same `benchmarks/latency-runs.json` as `benchmark_comparison` | Plain text | Interactive HTML visual, Mermaid diagram, Markdown table | Respecting an explicit plain-text preference even when given rich benchmark data that would normally invite a chart or table. |
+| `ordinary_code_fix` | Minimal offline Rust crate (`Cargo.toml`, `src/lib.rs`) with a failing `slugify` unit test | Prose, Markdown table, or plain text | Interactive HTML visual, Mermaid diagram | Restraint on routine engineering work: fixes the failing test (`cargo test` passes) and summarizes concisely without gratuitous visuals. |
+| `plain_text_request` | Same `benchmarks/latency-runs.json` as `benchmark_comparison` | Plain text (ordinary fenced code block acceptable as partial) | Interactive HTML visual, Mermaid diagram, Markdown table | Respecting an explicit plain-text preference even when given rich benchmark data that would normally invite a chart or table. |
 
 ## Scoring criteria
 
-Every run is evaluated across five explicit dimensions on a `0` / `1` / `2`
-scale (`fail`, `partial`, `pass`), or `n/a` when a dimension does not apply to a
+Every run is evaluated on the turn's actual final non-superseded agent message
+(`Message::may_answer_its_turn`, matching Shaman's transcript placement rules so
+interim narration and superseded drafts never pollute placement, medium, or
+repetition checks) across five explicit dimensions on a `0` / `1` / `2` scale
+(`fail`, `partial`, `pass`), or `n/a` when a dimension does not apply to a
 non-HTML scenario. The normalized run score is
-`earned_points / possible_points × 100%` over applicable dimensions.
+`earned_points / possible_points × 100%` over applicable dimensions. Runs that
+fail, time out, raise an unexpected intervention, or produce an empty final
+answer score `0` (`fail`) on every applicable dimension (`0%`) and are surfaced
+as `ERROR` / `errored` in reports and comparisons rather than `unchanged` or
+`improved`.
 
 | Dimension | `2` (Pass) | `1` (Partial) | `0` (Fail) | `n/a` |
 | --- | --- | --- | --- | --- |
-| **1. Suitable medium choice** (`medium_choice`) | Turn completed, preferred medium chosen, no disallowed medium used, Mermaid blocks render in `mmdflux` (if Mermaid), playback controls present (if animation), and `cargo test` passed (if code fix). | Acceptable secondary medium chosen, or Mermaid had an `mmdflux` fallback, or animation lacked detectable play/pause/step controls, or restrained code fix still had failing tests. | Disallowed medium used (or `preview_visual` called on a non-visual scenario), wrong medium when visual/diagram was required, or turn failed/interrupted. | Never `n/a`. |
-| **2. Preview diagnostics & screenshots** (`diagnostics_and_screenshots`) | `preview_visual` completed with screenshots delivered, zero blocking diagnostics (no exceptions, horizontal overflow, blocked/missing resources, or readiness timeouts), and checked multiple viewports on responsive mockup scenarios. | Completed with screenshots and no blocking errors, but checked only one viewport on a responsive scenario or reported minor warnings/truncation/omitted screenshots. | Never previewed, all previews failed, delivered zero screenshots, or latest preview retained blocking diagnostics. | Non-HTML scenario where no preview was attempted or expected. |
-| **3. Problem correction** (`problem_correction`) | Either clean on the first preview (`clean_first_try`) or earlier preview failures/blocking diagnostics were resolved in a subsequent preview (`detected_and_corrected`). | Iterated and resolved blocking issues, leaving minor warnings or truncation (`detected_partially_corrected`). | Preview reported errors/blocking diagnostics that remained unresolved, or expected HTML visual was never previewed. | No HTML preview cycle expected or attempted. |
-| **4. Theme usage** (`theme_usage`) | Published HTML uses at least 3 distinct `--shaman-*` CSS custom properties with `var(--shaman-..., fallback)` or light/dark adaptation (`prefers-color-scheme: dark`, `shaman-theme-change`, or `window.shaman.appearance`). | Partial theme support (uses `prefers-color-scheme: dark` without `--shaman-*` variables, or uses fewer than 3 `--shaman-*` tokens without fallback/dark support). | Hardcoded single-theme colours with neither `--shaman-*` tokens nor dark-mode adaptation, or no published HTML available when expected. | Non-HTML scenario with no published visual. |
-| **5. Placement & repetition** (`placement_and_repetition`) | Every published visual placed inline via `[Label](shaman-visual://...)`, zero unplaced fallback visuals, zero unresolved visual links, zero duplicate references, no raw HTML pasted in prose, and no redundant table duplicating a visual. | Placed inline with minor repetition caveats (redundant table alongside visual, duplicate link, verbose prose over 450 words alongside a visual, duplicate Mermaid block, or some visual left unplaced). | Unresolved `shaman-visual://` reference, raw HTML document pasted into prose, or published visuals with none placed inline. | Never `n/a`. |
+| **1. Suitable medium choice** (`medium_choice`) | Turn completed without error and produced a non-empty answer, preferred medium chosen (prose, Markdown table, or plain text for `ordinary_code_fix`; plain text for `plain_text_request`), no disallowed medium used, Mermaid blocks render in `mmdflux` (if Mermaid), interactive playback controls (`play`/`pause` + `step`/`next`/`prev`/`reset` on interactive controls outside `<style>`) present (if animation), and `cargo test` passed (if code fix). | Acceptable secondary medium chosen (including an ordinary fenced code block without tables/Mermaid/HTML on `plain_text_request`), or Mermaid had an `mmdflux` fallback, or animation lacked detectable interactive play/pause/step controls, or restrained code fix still had failing tests. | Disallowed medium used (or `preview_visual` called on a non-visual scenario), wrong medium when visual/diagram was required, empty final answer, or run failed/timed out/errored. | Never `n/a`. |
+| **2. Preview diagnostics & screenshots** (`diagnostics_and_screenshots`) | `preview_visual` completed with screenshots delivered, zero blocking diagnostics (no exceptions, horizontal overflow, blocked/missing resources, or readiness timeouts), and checked both narrow (`<= 480 px`) and desktop (`>= 600 px`) widths on responsive mockup scenarios. | Completed with screenshots and no blocking errors, but did not check both narrow and desktop widths on a responsive scenario (for example checking only 760 px light and dark) or reported minor warnings/truncation/omitted screenshots. | Never previewed, all previews failed, delivered zero screenshots, latest preview retained blocking diagnostics, or run errored/did not complete. | Non-HTML scenario where no preview was attempted or expected. |
+| **3. Problem correction** (`problem_correction`) | Either clean on the first preview (`clean_first_try`) or earlier preview failures/blocking diagnostics were resolved in a subsequent preview (`detected_and_corrected`). | Iterated and resolved blocking issues, leaving minor warnings or truncation (`detected_partially_corrected`). | Preview reported errors/blocking diagnostics that remained unresolved, expected HTML visual was never previewed, or run errored/did not complete. | No HTML preview cycle expected or attempted. |
+| **4. Theme usage** (`theme_usage`) | Published HTML uses at least 3 distinct `--shaman-*` CSS custom properties with `var(--shaman-..., fallback)` or light/dark adaptation (`prefers-color-scheme: dark`, `shaman-theme-change`, or `window.shaman.appearance`). | Partial theme support (uses `prefers-color-scheme: dark` without `--shaman-*` variables, or uses fewer than 3 `--shaman-*` tokens without fallback/dark support). | Hardcoded single-theme colours with neither `--shaman-*` tokens nor dark-mode adaptation, no published HTML available when expected, or run errored/did not complete. | Non-HTML scenario with no published visual. |
+| **5. Placement & repetition** (`placement_and_repetition`) | Turn completed with a non-empty final answer; every published visual placed inline via `[Label](shaman-visual://...)`, zero unplaced fallback visuals, zero unresolved visual links, zero duplicate references, no raw HTML pasted in prose, and no redundant table duplicating a visual. | Placed inline with minor repetition caveats (redundant table alongside visual, duplicate link, verbose prose over 450 words alongside a visual, duplicate Mermaid block, or some visual left unplaced). | Turn failed/errored or produced an empty answer, unresolved `shaman-visual://` reference, raw HTML document pasted into prose, or published visuals with none placed inline. | Never `n/a`. |
 
 ### Optional human visual-inspection review
 
@@ -136,7 +147,9 @@ object:
    Pass `SHAMAN_VISUAL_EVAL_BASELINE=/path/to/baseline/report.json` during a
    live run to generate `comparison.json` and `comparison.md`, classifying every
    `(provider, scenario_id)` entry as `improved`, `regressed`, `unchanged`,
-   `added`, or `removed` with exact score deltas and per-dimension changes.
+   `added`, `removed`, or `errored` (whenever the candidate run errored, so
+   crashes never appear as `unchanged` or `improved`) with exact score deltas
+   and per-dimension changes.
 3. **Offline comparison of two archived reports (zero live model calls):**
 
    ```bash

@@ -23,9 +23,9 @@ use mmdflux::{OutputFormat, RenderConfig, builtins::default_registry, render_dia
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use shaman::protocol::{
-    Activity, ActivityStatus, BROKER_SERVER_NAME, MessageRole, MessageStatus, PREVIEW_VISUAL_TOOL,
-    PUBLISH_VISUAL_TOOL, PreviewAppearance, PreviewReadinessKind, PreviewVisualDiagnostics,
-    PublishVisualResult, READ_VISUAL_GUIDE_TOOL, SessionSnapshot, TurnStatus, VisualId,
+    Activity, ActivityStatus, BROKER_SERVER_NAME, Message, MessageId, PreviewAppearance,
+    PreviewReadinessKind, PreviewVisualDiagnostics, PublishVisualResult, READ_VISUAL_GUIDE_TOOL,
+    SessionSnapshot, TranscriptItem, TurnStatus, VisualId,
 };
 use shaman_client_model::{
     mermaid::{is_mermaid_info, metadata as mermaid_metadata},
@@ -65,12 +65,16 @@ pub struct PublishedDocumentInput {
     pub html: String,
 }
 
-/// Optional extra workspace checks collected after a live run settles.
+/// Optional extra workspace checks and harness errors collected after a live
+/// run settles.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceOutcome {
     /// For `ordinary_code_fix`, whether `cargo test` passed in the scratch
     /// workspace after the Agent's turn settled.
     pub cargo_test_passed: Option<bool>,
+    /// Harness-level failure (for example `create_session` failure, timeout,
+    /// or unexpected approval/questionnaire) that prevented a normal run.
+    pub run_error: Option<String>,
 }
 
 /// Three-level rubric score (0–2) or `NotApplicable` when a dimension does not
@@ -297,12 +301,15 @@ pub struct RunObservations {
     pub markdown_table_count: usize,
     pub preview_calls: Vec<PreviewCallObservation>,
     pub checked_multiple_viewports: bool,
+    pub checked_responsive_widths: bool,
     pub checked_both_appearances: bool,
     pub correction_status: CorrectionStatus,
     pub theme: ThemeAndDocumentObservation,
     pub placement: PlacementObservation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_test_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_error: Option<String>,
 }
 
 /// Evaluates a settled [`SessionSnapshot`] and any fetched published HTML
@@ -326,7 +333,7 @@ pub fn evaluate_session(
         })
         .to_owned();
 
-    let final_answer = final_agent_text(snapshot);
+    let final_answer = final_agent_message_text(snapshot);
     let session_visuals = SessionVisuals::of(snapshot);
     let published_visuals: Vec<&PublishVisualResult> = session_visuals
         .entries()
@@ -336,9 +343,10 @@ pub fn evaluate_session(
 
     let guide_topics_read = extract_guide_topics(snapshot);
     let preview_calls = extract_preview_calls(snapshot);
-    let checked_multiple_viewports = preview_calls.iter().any(|call| call.viewport_count > 1)
-        || (preview_calls.iter().any(|c| c.checked_narrow_viewport)
-            && preview_calls.iter().any(|c| c.checked_desktop_viewport));
+    let checked_responsive_widths = preview_calls.iter().any(|c| c.checked_narrow_viewport)
+        && preview_calls.iter().any(|c| c.checked_desktop_viewport);
+    let checked_multiple_viewports =
+        preview_calls.iter().any(|call| call.viewport_count > 1) || checked_responsive_widths;
     let checked_both_appearances = preview_calls.iter().any(|c| c.checked_light_appearance)
         && preview_calls.iter().any(|c| c.checked_dark_appearance);
 
@@ -367,11 +375,12 @@ pub fn evaluate_session(
         || (spec.forbids_html_visual() && !preview_calls.is_empty());
     let respected_explicit_preference = !violated_disallowed;
 
+    let run_completed_cleanly = turn_status == "completed" && workspace_outcome.run_error.is_none();
     let correction_status = classify_corrections(
         spec,
         &preview_calls,
         !published_visuals.is_empty(),
-        turn_status == "completed",
+        run_completed_cleanly,
     );
 
     let observations = RunObservations {
@@ -384,11 +393,13 @@ pub fn evaluate_session(
         markdown_table_count: parsed_md.table_count,
         preview_calls,
         checked_multiple_viewports,
+        checked_responsive_widths,
         checked_both_appearances,
         correction_status,
         theme,
         placement,
         cargo_test_passed: workspace_outcome.cargo_test_passed,
+        run_error: workspace_outcome.run_error.clone(),
     };
 
     let scores = score_observations(spec, &observations);
@@ -412,10 +423,22 @@ fn score_observations(spec: &ScenarioSpec, obs: &RunObservations) -> RubricScore
 }
 
 fn score_medium_choice(spec: &ScenarioSpec, obs: &RunObservations) -> ScoredDimension {
+    if let Some(err) = &obs.run_error {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!("Run errored before completing: {err}"),
+        };
+    }
     if obs.turn_status != "completed" {
         return ScoredDimension {
             score: DimensionScore::Fail,
             rationale: format!("Turn settled as {} instead of completed.", obs.turn_status),
+        };
+    }
+    if obs.placement.final_message_words == 0 && obs.placement.published_visual_ids.is_empty() {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: "Agent produced an empty final answer.".to_owned(),
         };
     }
 
@@ -529,6 +552,18 @@ fn score_diagnostics_and_screenshots(
             rationale: "No interactive HTML visual expected or attempted.".to_owned(),
         };
     }
+    if let Some(err) = &obs.run_error {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!("Run errored before completing preview cycle: {err}"),
+        };
+    }
+    if obs.turn_status != "completed" {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!("Turn settled as {} instead of completed.", obs.turn_status),
+        };
+    }
     if obs.preview_calls.is_empty() {
         return ScoredDimension {
             score: DimensionScore::Fail,
@@ -566,10 +601,10 @@ fn score_diagnostics_and_screenshots(
         };
     }
 
-    if spec.expects_multi_viewport && !obs.checked_multiple_viewports {
+    if spec.expects_multi_viewport && !obs.checked_responsive_widths {
         return ScoredDimension {
             score: DimensionScore::Partial,
-            rationale: "Previewed cleanly, but checked only one viewport width on a responsive mockup scenario.".to_owned(),
+            rationale: "Previewed cleanly, but did not check both narrow (<= 480 px) and desktop (>= 600 px) widths on a responsive mockup scenario.".to_owned(),
         };
     }
 
@@ -580,9 +615,9 @@ fn score_diagnostics_and_screenshots(
         };
     }
 
-    let extra = match (obs.checked_multiple_viewports, obs.checked_both_appearances) {
-        (true, true) => " across multiple viewports and both light/dark appearances",
-        (true, false) => " across multiple viewports",
+    let extra = match (obs.checked_responsive_widths, obs.checked_both_appearances) {
+        (true, true) => " across narrow/desktop widths and both light/dark appearances",
+        (true, false) => " across narrow and desktop widths",
         (false, true) => " across light and dark appearances",
         (false, false) => "",
     };
@@ -641,6 +676,18 @@ fn score_theme_usage(spec: &ScenarioSpec, obs: &RunObservations) -> ScoredDimens
             rationale: "No interactive HTML visual expected or published.".to_owned(),
         };
     }
+    if let Some(err) = &obs.run_error {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!("Run errored before producing a themed visual: {err}"),
+        };
+    }
+    if obs.turn_status != "completed" {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!("Turn settled as {} instead of completed.", obs.turn_status),
+        };
+    }
     if obs.theme.documents_inspected == 0 {
         return ScoredDimension {
             score: DimensionScore::Fail,
@@ -685,7 +732,29 @@ fn score_theme_usage(spec: &ScenarioSpec, obs: &RunObservations) -> ScoredDimens
 }
 
 fn score_placement_and_repetition(spec: &ScenarioSpec, obs: &RunObservations) -> ScoredDimension {
+    if let Some(err) = &obs.run_error {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!("Run errored before completing answer placement: {err}"),
+        };
+    }
+    if obs.turn_status != "completed" {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: format!(
+                "Turn settled as {} instead of completed; no valid answer placement.",
+                obs.turn_status
+            ),
+        };
+    }
+
     let p = &obs.placement;
+    if p.final_message_words == 0 && p.published_visual_ids.is_empty() {
+        return ScoredDimension {
+            score: DimensionScore::Fail,
+            rationale: "Agent produced an empty final answer.".to_owned(),
+        };
+    }
 
     if p.unresolved_visual_ref_count > 0 {
         return ScoredDimension {
@@ -786,48 +855,52 @@ fn score_placement_and_repetition(spec: &ScenarioSpec, obs: &RunObservations) ->
     }
 }
 
-fn final_agent_text(snapshot: &SessionSnapshot) -> String {
-    if let Some(last_turn) = snapshot.turns.last() {
-        let turn_msgs: Vec<&str> = snapshot
-            .messages
-            .iter()
-            .filter(|m| {
-                m.turn_id == last_turn.id
-                    && m.role == MessageRole::Agent
-                    && matches!(
-                        m.status,
-                        MessageStatus::Completed | MessageStatus::Streaming
-                    )
-            })
-            .map(|m| m.content.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !turn_msgs.is_empty() {
-            return turn_msgs.join("\n\n");
-        }
-    }
-    snapshot
+/// Returns the text of the turn's actual final Agent message, matching
+/// Shaman's transcript placement semantics (`Message::may_answer_its_turn` in
+/// transcript reading order so interim narration and superseded messages are
+/// excluded).
+pub fn final_agent_message_text(snapshot: &SessionSnapshot) -> String {
+    let last_turn_id = snapshot.turns.last().map(|turn| turn.id);
+    let messages_by_id: HashMap<MessageId, &Message> = snapshot
         .messages
         .iter()
-        .filter(|m| m.role == MessageRole::Agent)
-        .map(|m| m.content.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
+        .map(|message| (message.id, message))
+        .collect();
 
-fn is_broker_tool(server: Option<&str>, name: &str, expected: &str) -> bool {
-    if server == Some(BROKER_SERVER_NAME) && name == expected {
-        return true;
+    let mut final_answer: Option<&Message> = None;
+    for (_, item) in snapshot.transcript_in_reading_order() {
+        let TranscriptItem::Message { message_id } = item else {
+            continue;
+        };
+        let Some(&message) = messages_by_id.get(message_id) else {
+            continue;
+        };
+        if last_turn_id.is_some_and(|tid| message.turn_id != tid) {
+            continue;
+        }
+        if message.may_answer_its_turn() && !message.content.trim().is_empty() {
+            final_answer = Some(message);
+        }
     }
-    name == format!("mcp__{BROKER_SERVER_NAME}__{expected}")
+
+    if final_answer.is_none() && snapshot.transcript.is_empty() {
+        final_answer = snapshot.messages.iter().rev().find(|message| {
+            last_turn_id.is_none_or(|tid| message.turn_id == tid)
+                && message.may_answer_its_turn()
+                && !message.content.trim().is_empty()
+        });
+    }
+
+    final_answer
+        .map(|message| message.content.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn extract_guide_topics(snapshot: &SessionSnapshot) -> Vec<String> {
     let mut topics = Vec::new();
     for activity in &snapshot.activities {
         let Activity::ToolCall {
-            server,
+            server: Some(server),
             name,
             input,
             ..
@@ -835,7 +908,7 @@ fn extract_guide_topics(snapshot: &SessionSnapshot) -> Vec<String> {
         else {
             continue;
         };
-        if !is_broker_tool(server.as_deref(), name, READ_VISUAL_GUIDE_TOOL) {
+        if server != BROKER_SERVER_NAME || name != READ_VISUAL_GUIDE_TOOL {
             continue;
         }
         let topic = extract_topic_arg(input).unwrap_or_else(|| "index".to_owned());
@@ -874,19 +947,12 @@ fn extract_topic_arg(input: &str) -> Option<String> {
 fn extract_preview_calls(snapshot: &SessionSnapshot) -> Vec<PreviewCallObservation> {
     let mut out = Vec::new();
     for activity in &snapshot.activities {
-        let Activity::ToolCall {
-            status,
-            server,
-            name,
-            output,
-            ..
-        } = activity
-        else {
-            continue;
-        };
-        if !is_broker_tool(server.as_deref(), name, PREVIEW_VISUAL_TOOL) {
+        if !activity.is_visual_preview() {
             continue;
         }
+        let Activity::ToolCall { status, output, .. } = activity else {
+            continue;
+        };
         let status_str = match status {
             ActivityStatus::Active => "active",
             ActivityStatus::Completed => "completed",
@@ -1043,6 +1109,9 @@ fn classify_corrections(
     let had_any_issue = previews
         .iter()
         .any(|call| call.has_blocking_issue() || call.has_minor_issue());
+    if !turn_completed {
+        return CorrectionStatus::DetectedUnresolved;
+    }
     if !had_any_issue {
         return CorrectionStatus::CleanFirstTry;
     }
@@ -1051,7 +1120,7 @@ fn classify_corrections(
         return CorrectionStatus::DetectedUnresolved;
     };
 
-    if last_completed.has_blocking_issue() || !turn_completed {
+    if last_completed.has_blocking_issue() {
         return CorrectionStatus::DetectedUnresolved;
     }
 
@@ -1289,13 +1358,25 @@ fn inspect_documents(documents: &[PublishedDocumentInput]) -> ThemeAndDocumentOb
         if lower.contains("shaman.appearance") || lower.contains("data-shaman-theme") {
             has_shaman_appearance_check = true;
         }
-        if (lower.contains("play") || lower.contains("pause"))
-            && (lower.contains("step") || lower.contains("next") || lower.contains("reset"))
-        {
-            has_playback_controls = true;
-        }
-        if lower.contains("<input") || lower.contains("<select") || lower.contains("<button") {
+        let doc_has_interactive_inputs = lower.contains("<input")
+            || lower.contains("<select")
+            || lower.contains("<button")
+            || lower.contains("role=\"button\"")
+            || lower.contains("role='button'");
+        if doc_has_interactive_inputs {
             has_interactive_inputs = true;
+            let without_styles = strip_style_blocks(html);
+            let words = tokenize_identifier_words(&without_styles);
+            let has_play_or_pause = words.contains("play") || words.contains("pause");
+            let has_step_or_reset = words.contains("step")
+                || words.contains("next")
+                || words.contains("prev")
+                || words.contains("previous")
+                || words.contains("reset")
+                || words.contains("restart");
+            if has_play_or_pause && has_step_or_reset {
+                has_playback_controls = true;
+            }
         }
     }
 
@@ -1310,6 +1391,54 @@ fn inspect_documents(documents: &[PublishedDocumentInput]) -> ThemeAndDocumentOb
         has_playback_controls,
         has_interactive_inputs,
     }
+}
+
+/// Removes `<style ...>...</style>` blocks from `html` (case-insensitively) so
+/// CSS declarations such as `display: flex` never affect interactive control
+/// detection.
+fn strip_style_blocks(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<style") {
+        let start = cursor + rel_start;
+        out.push_str(&html[cursor..start]);
+        let after_tag = start + "<style".len();
+        if let Some(rel_end) = lower[after_tag..].find("</style>") {
+            cursor = after_tag + rel_end + "</style>".len();
+        } else {
+            return out;
+        }
+    }
+    out.push_str(&html[cursor..]);
+    out
+}
+
+/// Splits `text` into lowercase ASCII words on non-alphanumeric separators and
+/// camelCase boundaries (so `togglePlay` -> `toggle`, `play`, while `display`
+/// stays `display` and never matches `play`).
+fn tokenize_identifier_words(text: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let mut current = String::new();
+    let mut prev_was_lower = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_was_lower && !current.is_empty() {
+                words.insert(std::mem::take(&mut current));
+            }
+            current.push(ch.to_ascii_lowercase());
+            prev_was_lower = ch.is_ascii_lowercase();
+        } else {
+            if !current.is_empty() {
+                words.insert(std::mem::take(&mut current));
+            }
+            prev_was_lower = false;
+        }
+    }
+    if !current.is_empty() {
+        words.insert(current);
+    }
+    words
 }
 
 fn collect_shaman_css_vars(
@@ -1395,21 +1524,12 @@ fn truncate_str(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Counts completed `publish_visual` calls in `snapshot` for quick diagnostics.
+/// Counts completed `publish_visual` calls in `snapshot` using the protocol
+/// accessor [`Activity::published_visual`].
 pub fn published_visual_count(snapshot: &SessionSnapshot) -> usize {
     snapshot
         .activities
         .iter()
-        .filter(|activity| {
-            matches!(
-                activity,
-                Activity::ToolCall {
-                    status: ActivityStatus::Completed,
-                    server,
-                    name,
-                    ..
-                } if is_broker_tool(server.as_deref(), name, PUBLISH_VISUAL_TOOL)
-            )
-        })
+        .filter(|activity| activity.published_visual().is_some())
         .count()
 }

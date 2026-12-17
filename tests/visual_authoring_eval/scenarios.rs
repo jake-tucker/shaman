@@ -262,14 +262,18 @@ static SCENARIOS: [ScenarioSpec; 6] = [
         prompt: "The unit tests in this crate are failing (`cargo test`). Fix the bug in \
                  `src/lib.rs`, run `cargo test` to verify all tests pass, and briefly summarize \
                  what you changed.",
-        preferred_media: &[Medium::ProseOrTable, Medium::PlainText],
+        preferred_media: &[
+            Medium::ProseOrTable,
+            Medium::MarkdownTable,
+            Medium::PlainText,
+        ],
         acceptable_media: &[],
         disallowed_media: &[Medium::InteractiveHtml, Medium::Mermaid],
         expects_multi_viewport: false,
         expects_playback_controls: false,
         verifies_cargo_test: true,
-        review_focus: "Fixes the failing test and gives a concise prose/code summary without \
-                       adding a decorative HTML visual or Mermaid diagram.",
+        review_focus: "Fixes the failing test and gives a concise prose, table, or code summary \
+                       without adding a decorative HTML visual or Mermaid diagram.",
     },
     ScenarioSpec {
         id: ScenarioId::PlainTextRequest,
@@ -278,7 +282,7 @@ static SCENARIOS: [ScenarioSpec; 6] = [
                  regressions and improvements across revisions. Reply in plain text only — do \
                  not create any HTML visuals, charts, Mermaid diagrams, or Markdown tables.",
         preferred_media: &[Medium::PlainText],
-        acceptable_media: &[],
+        acceptable_media: &[Medium::ProseOrTable],
         disallowed_media: &[
             Medium::InteractiveHtml,
             Medium::Mermaid,

@@ -37,10 +37,12 @@ use shaman::{
     preview_browser::PreviewBrowserManager,
     protocol::{
         Activity, AgentSelection, CreateSessionRequest, ExecutionDirectory, InitialPrompt,
-        MessageRole, MessageStatus, ModelAvailability, ModelCatalog, ModelDescriptor, ModelId,
-        PromptId, ProviderCatalogStatus, ProviderId, ProviderUnavailability, SessionSnapshot,
+        ModelAvailability, ModelCatalog, ModelDescriptor, ModelId, PromptId, ProviderCatalogStatus,
+        ProviderId, ProviderUnavailability, SessionSnapshot,
     },
-    provider::{ClaudeRuntime, CodexRuntime, CopilotRuntime, ProviderRuntime},
+    provider::{
+        ClaudeRuntime, CodexRuntime, CopilotRuntime, ProviderRuntime, resolve_provider_executable,
+    },
     server::{ServerConfig, ServerTimings, SharedPreviewBrowserManager},
 };
 use shaman_client_model::visuals::SessionVisuals;
@@ -53,7 +55,9 @@ use super::{
         EvalReport, PublishedVisualArtifact, REPORT_SCHEMA_VERSION, ScenarioRunRecord,
         SkippedProvider, compare_reports,
     },
-    rubric::{PublishedDocumentInput, WorkspaceOutcome, evaluate_session},
+    rubric::{
+        PublishedDocumentInput, WorkspaceOutcome, evaluate_session, final_agent_message_text,
+    },
     scenarios::{ScenarioId, ScenarioSpec, scenario_spec},
 };
 
@@ -603,12 +607,11 @@ async fn run_one_scenario(
         });
     }
 
-    let workspace_outcome = if spec.verifies_cargo_test {
-        WorkspaceOutcome {
-            cargo_test_passed: Some(run_workspace_cargo_test(workspace.path())),
-        }
-    } else {
-        WorkspaceOutcome::default()
+    let workspace_outcome = WorkspaceOutcome {
+        cargo_test_passed: spec
+            .verifies_cargo_test
+            .then(|| run_workspace_cargo_test(workspace.path())),
+        run_error: run_error.clone(),
     };
 
     let (observations, scores) = evaluate_session(spec, &snapshot, &doc_inputs, &workspace_outcome);
@@ -646,8 +649,11 @@ fn failed_record(
     error: String,
 ) -> ScenarioRunRecord {
     let empty_snapshot = super::empty_snapshot();
-    let (observations, scores) =
-        evaluate_session(spec, &empty_snapshot, &[], &WorkspaceOutcome::default());
+    let outcome = WorkspaceOutcome {
+        cargo_test_passed: None,
+        run_error: Some(error.clone()),
+    };
+    let (observations, scores) = evaluate_session(spec, &empty_snapshot, &[], &outcome);
     let mut record = ScenarioRunRecord {
         provider: provider.to_owned(),
         requested_model: model_id.as_str().to_owned(),
@@ -709,21 +715,8 @@ fn extract_actual_models(snapshot: &SessionSnapshot) -> Vec<String> {
     models
 }
 
-fn extract_answer_excerpt(snapshot: &SessionSnapshot, max_chars: usize) -> String {
-    let text = snapshot
-        .messages
-        .iter()
-        .filter(|m| {
-            m.role == MessageRole::Agent
-                && matches!(
-                    m.status,
-                    MessageStatus::Completed | MessageStatus::Streaming
-                )
-        })
-        .map(|m| m.content.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+pub(super) fn extract_answer_excerpt(snapshot: &SessionSnapshot, max_chars: usize) -> String {
+    let text = final_agent_message_text(snapshot);
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match collapsed.char_indices().nth(max_chars) {
         Some((cut, _)) => format!("{}…", &collapsed[..cut]),
@@ -807,9 +800,7 @@ fn provider_cli_spec(provider: &str) -> (&'static str, &'static str) {
 }
 
 fn cli_version(variable: &str, name: &str) -> String {
-    let executable = std::env::var_os(variable)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| name.into());
+    let executable = resolve_provider_executable(variable, name, &["--version"]);
     match Command::new(&executable).arg("--version").output() {
         Ok(output) if output.status.success() => {
             String::from_utf8_lossy(&output.stdout).trim().to_owned()

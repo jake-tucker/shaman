@@ -92,15 +92,10 @@ pub struct ScenarioRunRecord {
 }
 
 impl ScenarioRunRecord {
-    /// Display label combining provider and resolved model (falling back to
-    /// requested model).
+    /// Display label combining provider and actual model (falling back to
+    /// requested model when the provider reported no actual model evidence).
     pub fn provider_model_label(&self) -> String {
-        let model = self
-            .actual_models
-            .first()
-            .map(String::as_str)
-            .filter(|m| !m.is_empty())
-            .unwrap_or(self.requested_model.as_str());
+        let model = actual_model_name(self);
         format!("{}/{model}", self.provider)
     }
 
@@ -199,14 +194,22 @@ impl EvalReport {
                         .iter()
                         .find(|r| r.scenario_id == scenario_id && r.provider_model_label() == *col)
                     {
-                        let _ = write!(
-                            out,
-                            " {}/{} ({:.0}%) · {} |",
-                            run.score_earned,
-                            run.score_possible,
-                            run.score_percent,
-                            run.observations.primary_medium.label()
-                        );
+                        if run.error.is_some() {
+                            let _ = write!(
+                                out,
+                                " ERROR · {}/{} ({:.0}%) |",
+                                run.score_earned, run.score_possible, run.score_percent
+                            );
+                        } else {
+                            let _ = write!(
+                                out,
+                                " {}/{} ({:.0}%) · {} |",
+                                run.score_earned,
+                                run.score_possible,
+                                run.score_percent,
+                                run.observations.primary_medium.label()
+                            );
+                        }
                     } else {
                         let _ = write!(out, " — |");
                     }
@@ -228,15 +231,21 @@ impl EvalReport {
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
         );
         for run in &self.runs {
-            let model = run
-                .actual_models
-                .first()
-                .map(String::as_str)
-                .filter(|m| !m.is_empty())
-                .unwrap_or(run.requested_model.as_str());
+            let model = actual_model_name(run);
+            let total_cell = if run.error.is_some() {
+                format!(
+                    "{}/{} ({:.0}%) · ERROR",
+                    run.score_earned, run.score_possible, run.score_percent
+                )
+            } else {
+                format!(
+                    "{}/{} ({:.0}%)",
+                    run.score_earned, run.score_possible, run.score_percent
+                )
+            };
             let _ = writeln!(
                 out,
-                "| {} | `{}` | {} | {} ({}) | {} | {} | {} | {} | {}/{} ({:.0}%) | {:.1}s |",
+                "| {} | `{}` | {} | {} ({}) | {} | {} | {} | {} | {} | {:.1}s |",
                 run.provider,
                 model,
                 run.scenario_id.as_str(),
@@ -246,9 +255,7 @@ impl EvalReport {
                 run.scores.problem_correction.score.short_label(),
                 run.scores.theme_usage.score.short_label(),
                 run.scores.placement_and_repetition.score.short_label(),
-                run.score_earned,
-                run.score_possible,
-                run.score_percent,
+                total_cell,
                 run.elapsed_ms as f64 / 1000.0,
             );
         }
@@ -376,6 +383,7 @@ pub enum ComparisonTrend {
     Unchanged,
     Added,
     Removed,
+    Errored,
 }
 
 impl ComparisonTrend {
@@ -386,6 +394,7 @@ impl ComparisonTrend {
             Self::Unchanged => "unchanged",
             Self::Added => "added",
             Self::Removed => "removed",
+            Self::Errored => "errored",
         }
     }
 }
@@ -410,6 +419,10 @@ pub struct ScenarioComparisonEntry {
     pub candidate_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimension_changes: Vec<String>,
 }
@@ -425,6 +438,8 @@ pub struct ReportComparison {
     pub unchanged: usize,
     pub added: usize,
     pub removed: usize,
+    #[serde(default)]
+    pub errored: usize,
     pub entries: Vec<ScenarioComparisonEntry>,
 }
 
@@ -449,6 +464,7 @@ pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> ReportC
     let mut unchanged = 0usize;
     let mut added = 0usize;
     let mut removed = 0usize;
+    let mut errored = 0usize;
     let mut entries = Vec::with_capacity(keys.len());
 
     for (provider, scenario_id) in keys {
@@ -458,7 +474,16 @@ pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> ReportC
         ) {
             (Some(base), Some(cand)) => {
                 let delta = cand.score_percent - base.score_percent;
-                let trend = if delta > 0.05 {
+                let mut dimension_changes = diff_dimensions(&base.scores, &cand.scores);
+                let trend = if let Some(err) = &cand.error {
+                    errored += 1;
+                    dimension_changes.push(format!("candidate error: {err}"));
+                    ComparisonTrend::Errored
+                } else if base.error.is_some() {
+                    improved += 1;
+                    dimension_changes.push("recovered from baseline error".to_owned());
+                    ComparisonTrend::Improved
+                } else if delta > 0.05 {
                     improved += 1;
                     ComparisonTrend::Improved
                 } else if delta < -0.05 {
@@ -468,35 +493,46 @@ pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> ReportC
                     unchanged += 1;
                     ComparisonTrend::Unchanged
                 };
-                let dimension_changes = diff_dimensions(&base.scores, &cand.scores);
                 entries.push(ScenarioComparisonEntry {
                     provider,
                     scenario_id,
                     trend,
-                    baseline_model: Some(resolved_model_name(base)),
-                    candidate_model: Some(resolved_model_name(cand)),
+                    baseline_model: Some(actual_model_name(base)),
+                    candidate_model: Some(actual_model_name(cand)),
                     baseline_medium: Some(base.observations.primary_medium),
                     candidate_medium: Some(cand.observations.primary_medium),
                     baseline_percent: Some(base.score_percent),
                     candidate_percent: Some(cand.score_percent),
                     delta_percent: Some(delta),
+                    baseline_error: base.error.clone(),
+                    candidate_error: cand.error.clone(),
                     dimension_changes,
                 });
             }
             (None, Some(cand)) => {
-                added += 1;
+                let mut dimension_changes = Vec::new();
+                let trend = if let Some(err) = &cand.error {
+                    errored += 1;
+                    dimension_changes.push(format!("candidate error: {err}"));
+                    ComparisonTrend::Errored
+                } else {
+                    added += 1;
+                    ComparisonTrend::Added
+                };
                 entries.push(ScenarioComparisonEntry {
                     provider,
                     scenario_id,
-                    trend: ComparisonTrend::Added,
+                    trend,
                     baseline_model: None,
-                    candidate_model: Some(resolved_model_name(cand)),
+                    candidate_model: Some(actual_model_name(cand)),
                     baseline_medium: None,
                     candidate_medium: Some(cand.observations.primary_medium),
                     baseline_percent: None,
                     candidate_percent: Some(cand.score_percent),
                     delta_percent: None,
-                    dimension_changes: Vec::new(),
+                    baseline_error: None,
+                    candidate_error: cand.error.clone(),
+                    dimension_changes,
                 });
             }
             (Some(base), None) => {
@@ -505,13 +541,15 @@ pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> ReportC
                     provider,
                     scenario_id,
                     trend: ComparisonTrend::Removed,
-                    baseline_model: Some(resolved_model_name(base)),
+                    baseline_model: Some(actual_model_name(base)),
                     candidate_model: None,
                     baseline_medium: Some(base.observations.primary_medium),
                     candidate_medium: None,
                     baseline_percent: Some(base.score_percent),
                     candidate_percent: None,
                     delta_percent: None,
+                    baseline_error: base.error.clone(),
+                    candidate_error: None,
                     dimension_changes: Vec::new(),
                 });
             }
@@ -527,6 +565,7 @@ pub fn compare_reports(baseline: &EvalReport, candidate: &EvalReport) -> ReportC
         unchanged,
         added,
         removed,
+        errored,
         entries,
     }
 }
@@ -542,8 +581,8 @@ impl ReportComparison {
         let _ = writeln!(out, "- **Candidate:** {}", self.candidate_revision);
         let _ = writeln!(
             out,
-            "- **Summary:** {} improved, {} regressed, {} unchanged, {} added, {} removed",
-            self.improved, self.regressed, self.unchanged, self.added, self.removed
+            "- **Summary:** {} improved, {} regressed, {} unchanged, {} added, {} removed, {} errored",
+            self.improved, self.regressed, self.unchanged, self.added, self.removed, self.errored
         );
         let _ = writeln!(out);
         let _ = writeln!(
@@ -566,15 +605,27 @@ impl ReportComparison {
                 (Some(a), None) => a.label().to_owned(),
                 (None, None) => "—".to_owned(),
             };
-            let score_col = match (
-                entry.baseline_percent,
-                entry.candidate_percent,
-                entry.delta_percent,
-            ) {
-                (Some(a), Some(b), Some(d)) => format!("{a:.0}% -> {b:.0}% ({d:+.0}%)"),
-                (None, Some(b), _) => format!("{b:.0}%"),
-                (Some(a), None, _) => format!("{a:.0}%"),
-                _ => "—".to_owned(),
+            let score_col = if entry.candidate_error.is_some() {
+                match entry.baseline_percent {
+                    Some(a) => format!("{a:.0}% -> ERROR"),
+                    None => "ERROR".to_owned(),
+                }
+            } else if entry.baseline_error.is_some() {
+                match entry.candidate_percent {
+                    Some(b) => format!("ERROR -> {b:.0}%"),
+                    None => "ERROR".to_owned(),
+                }
+            } else {
+                match (
+                    entry.baseline_percent,
+                    entry.candidate_percent,
+                    entry.delta_percent,
+                ) {
+                    (Some(a), Some(b), Some(d)) => format!("{a:.0}% -> {b:.0}% ({d:+.0}%)"),
+                    (None, Some(b), _) => format!("{b:.0}%"),
+                    (Some(a), None, _) => format!("{a:.0}%"),
+                    _ => "—".to_owned(),
+                }
             };
             let dims = if entry.dimension_changes.is_empty() {
                 "—".to_owned()
@@ -597,7 +648,7 @@ impl ReportComparison {
     }
 }
 
-fn resolved_model_name(run: &ScenarioRunRecord) -> String {
+fn actual_model_name(run: &ScenarioRunRecord) -> String {
     run.actual_models
         .first()
         .filter(|m| !m.is_empty())

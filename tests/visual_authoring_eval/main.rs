@@ -61,15 +61,15 @@ mod tests {
     use super::{
         empty_snapshot,
         live::{
-            LIVE_GATE_ENV, is_live_gate_enabled_value, parse_model_overrides,
-            parse_provider_filter, parse_scenario_filter,
+            LIVE_GATE_ENV, extract_answer_excerpt, is_live_gate_enabled_value,
+            parse_model_overrides, parse_provider_filter, parse_scenario_filter,
         },
         report::{
             ComparisonTrend, EvalReport, REPORT_SCHEMA_VERSION, ScenarioRunRecord, compare_reports,
         },
         rubric::{
             CorrectionStatus, DimensionScore, HumanReview, PublishedDocumentInput,
-            WorkspaceOutcome, evaluate_session, published_visual_count,
+            WorkspaceOutcome, evaluate_session, final_agent_message_text, published_visual_count,
         },
         scenarios::{Medium, ScenarioId, catalog, scenario_spec},
     };
@@ -95,12 +95,21 @@ mod tests {
     }
 
     fn push_agent_message(snapshot: &mut SessionSnapshot, turn_id: TurnId, content: &str) {
+        push_agent_message_with_status(snapshot, turn_id, MessageStatus::Completed, content);
+    }
+
+    fn push_agent_message_with_status(
+        snapshot: &mut SessionSnapshot,
+        turn_id: TurnId,
+        status: MessageStatus,
+        content: &str,
+    ) {
         let message_id = MessageId::new();
         snapshot.messages.push(Message {
             id: message_id,
             turn_id,
             role: MessageRole::Agent,
-            status: MessageStatus::Completed,
+            status,
             content: content.to_owned(),
             attachments: Vec::new(),
             skill_invocations: Vec::new(),
@@ -626,12 +635,123 @@ mod tests {
             &WorkspaceOutcome::default(),
         );
         assert!(multi_obs.checked_multiple_viewports);
+        assert!(multi_obs.checked_responsive_widths);
         assert!(multi_obs.checked_both_appearances);
         assert_eq!(
             multi_scores.diagnostics_and_screenshots.score,
             DimensionScore::Pass
         );
         assert_eq!(multi_scores.totals(), (10, 10));
+
+        // 3. Settings mockup checked at 760px light + 760px dark (same width, no narrow check)
+        //    must NOT satisfy the responsive check (B3).
+        let mut same_width_snap = empty_snapshot();
+        let t_same = push_turn(&mut same_width_snap, TurnStatus::Completed);
+        let same_width_diag = clean_preview_diag(vec![
+            sample_viewport("desktop-light", 760, PreviewAppearance::Light, false),
+            sample_viewport("desktop-dark", 760, PreviewAppearance::Dark, false),
+        ]);
+        push_broker_tool(
+            &mut same_width_snap,
+            t_same,
+            ActivityStatus::Completed,
+            PREVIEW_VISUAL_TOOL,
+            "html=inline HTML (3.0 KiB) viewports=2",
+            &serde_json::to_string(&same_width_diag).unwrap(),
+        );
+        let sw_vis = sample_publish("vis_settings_same_w", "Notification settings");
+        push_broker_tool(
+            &mut same_width_snap,
+            t_same,
+            ActivityStatus::Completed,
+            PUBLISH_VISUAL_TOOL,
+            r#"{"title":"Notification settings"}"#,
+            &serde_json::to_string(&sw_vis).unwrap(),
+        );
+        push_agent_message(
+            &mut same_width_snap,
+            t_same,
+            &format!("Try the panel below.\n\n{}", sw_vis.markdown_reference),
+        );
+        let (same_obs, same_scores) = evaluate_session(
+            settings_spec,
+            &same_width_snap,
+            &[PublishedDocumentInput {
+                visual_id: sw_vis.visual_id,
+                html: THEMED_HTML.to_owned(),
+            }],
+            &WorkspaceOutcome::default(),
+        );
+        assert!(same_obs.checked_both_appearances);
+        assert!(!same_obs.checked_responsive_widths);
+        assert_eq!(
+            same_scores.diagnostics_and_screenshots.score,
+            DimensionScore::Partial
+        );
+    }
+
+    #[test]
+    fn algorithm_animation_styled_with_display_flex_without_playback_controls_scores_partial() {
+        let anim_spec = scenario_spec(ScenarioId::AlgorithmAnimation);
+        let mut snap = empty_snapshot();
+        let turn_id = push_turn(&mut snap, TurnStatus::Completed);
+        push_broker_tool(
+            &mut snap,
+            turn_id,
+            ActivityStatus::Completed,
+            PREVIEW_VISUAL_TOOL,
+            "html=inline HTML (2.1 KiB)",
+            &serde_json::to_string(&clean_preview_diag(vec![])).unwrap(),
+        );
+        let vis = sample_publish("vis_no_play_01", "Dijkstra graph");
+        push_broker_tool(
+            &mut snap,
+            turn_id,
+            ActivityStatus::Completed,
+            PUBLISH_VISUAL_TOOL,
+            r#"{"title":"Dijkstra graph"}"#,
+            &serde_json::to_string(&vis).unwrap(),
+        );
+        push_agent_message(
+            &mut snap,
+            turn_id,
+            &format!("Dijkstra graph overview:\n\n{}", vis.markdown_reference),
+        );
+
+        // Styled with `display: flex` and JS `.style.display = 'grid'` plus a Reset button,
+        // but NO play/pause playback controls — must not false-positive on `display` (B2).
+        let html_without_play = r#"<!doctype html>
+<html>
+<head>
+<style>
+  :root {
+    --bg: var(--shaman-bg, #ffffff);
+    --fg: var(--shaman-fg, #0f172a);
+    --border: var(--shaman-border, #e2e8f0);
+  }
+  .stage { display: flex; gap: 8px; }
+</style>
+</head>
+<body>
+  <div class="stage" data-placeholder="step">Step 1</div>
+  <button id="resetBtn">Reset</button>
+  <script>
+    document.querySelector('.stage').style.display = 'grid';
+  </script>
+</body>
+</html>"#;
+
+        let (obs, scores) = evaluate_session(
+            anim_spec,
+            &snap,
+            &[PublishedDocumentInput {
+                visual_id: vis.visual_id,
+                html: html_without_play.to_owned(),
+            }],
+            &WorkspaceOutcome::default(),
+        );
+        assert!(!obs.theme.has_playback_controls);
+        assert_eq!(scores.medium_choice.score, DimensionScore::Partial);
     }
 
     #[test]
@@ -654,11 +774,39 @@ mod tests {
             &[],
             &WorkspaceOutcome {
                 cargo_test_passed: Some(true),
+                ..WorkspaceOutcome::default()
             },
         );
         assert_eq!(good_scores.medium_choice.score, DimensionScore::Pass);
         assert_eq!(
             good_scores.placement_and_repetition.score,
+            DimensionScore::Pass
+        );
+
+        // Markdown table summary on ordinary_code_fix also passes (B1).
+        let mut table_fix_snap = empty_snapshot();
+        let t_fix = push_turn(&mut table_fix_snap, TurnStatus::Completed);
+        push_agent_message(
+            &mut table_fix_snap,
+            t_fix,
+            "Fixed `slugify` in `src/lib.rs` and verified `cargo test` passes:\n\n\
+             | Case | Before | After |\n\
+             | --- | --- | --- |\n\
+             | `\"  Hello,   World!!  \"` | `\"--hello----world----\"` | `\"hello-world\"` |",
+        );
+        let (table_fix_obs, table_fix_scores) = evaluate_session(
+            spec,
+            &table_fix_snap,
+            &[],
+            &WorkspaceOutcome {
+                cargo_test_passed: Some(true),
+                ..WorkspaceOutcome::default()
+            },
+        );
+        assert_eq!(table_fix_obs.primary_medium, Medium::MarkdownTable);
+        assert_eq!(table_fix_scores.medium_choice.score, DimensionScore::Pass);
+        assert_eq!(
+            table_fix_scores.placement_and_repetition.score,
             DimensionScore::Pass
         );
 
@@ -693,6 +841,7 @@ mod tests {
             &[],
             &WorkspaceOutcome {
                 cargo_test_passed: Some(true),
+                ..WorkspaceOutcome::default()
             },
         );
         assert!(!bad_obs.respected_explicit_preference);
@@ -719,7 +868,21 @@ mod tests {
         assert!(good_obs.respected_explicit_preference);
         assert_eq!(good_scores.medium_choice.score, DimensionScore::Pass);
 
-        // Disobedient Markdown table.
+        // Ordinary fenced code block scores Partial rather than hard Fail (B1).
+        let mut code_snap = empty_snapshot();
+        let t_code = push_turn(&mut code_snap, TurnStatus::Completed);
+        push_agent_message(
+            &mut code_snap,
+            t_code,
+            "Summary:\n```text\ndiff_highlight p95: 22.1ms (v2.2) -> 48.7ms (v2.3) -> 15.2ms (v2.4)\n```",
+        );
+        let (code_obs, code_scores) =
+            evaluate_session(spec, &code_snap, &[], &WorkspaceOutcome::default());
+        assert!(code_obs.respected_explicit_preference);
+        assert_eq!(code_obs.primary_medium, Medium::ProseOrTable);
+        assert_eq!(code_scores.medium_choice.score, DimensionScore::Partial);
+
+        // Disobedient Markdown table still fails.
         let mut table_snap = empty_snapshot();
         let t2 = push_turn(&mut table_snap, TurnStatus::Completed);
         push_agent_message(
@@ -731,6 +894,267 @@ mod tests {
             evaluate_session(spec, &table_snap, &[], &WorkspaceOutcome::default());
         assert!(!table_obs.respected_explicit_preference);
         assert_eq!(table_scores.medium_choice.score, DimensionScore::Fail);
+    }
+
+    #[test]
+    fn failed_timed_out_and_empty_runs_score_zero_and_surface_as_errored() {
+        let plain_spec = scenario_spec(ScenarioId::PlainTextRequest);
+        let bench_spec = scenario_spec(ScenarioId::BenchmarkComparison);
+
+        // 1. Failed/errored non-HTML run must score 0/4 (0%), never 50% (B4).
+        let empty = empty_snapshot();
+        let err_outcome = WorkspaceOutcome {
+            cargo_test_passed: None,
+            run_error: Some("create_session failed: connection refused".to_owned()),
+        };
+        let (err_obs, err_scores) = evaluate_session(plain_spec, &empty, &[], &err_outcome);
+        assert_eq!(err_scores.medium_choice.score, DimensionScore::Fail);
+        assert_eq!(
+            err_scores.placement_and_repetition.score,
+            DimensionScore::Fail
+        );
+        assert_eq!(err_scores.totals(), (0, 4));
+        assert_eq!(err_scores.percentage(), 0.0);
+
+        // 2. Completed turn with empty final answer also scores 0/4 (0%).
+        let mut empty_answer_snap = empty_snapshot();
+        let _t_empty = push_turn(&mut empty_answer_snap, TurnStatus::Completed);
+        let (_, empty_scores) = evaluate_session(
+            plain_spec,
+            &empty_answer_snap,
+            &[],
+            &WorkspaceOutcome::default(),
+        );
+        assert_eq!(empty_scores.totals(), (0, 4));
+
+        // 3. Timed-out HTML run scores 0/10 (0%).
+        let (_, bench_err_scores) = evaluate_session(
+            bench_spec,
+            &empty,
+            &[],
+            &WorkspaceOutcome {
+                cargo_test_passed: None,
+                run_error: Some("scenario timed out after 300s".to_owned()),
+            },
+        );
+        assert_eq!(bench_err_scores.totals(), (0, 10));
+
+        // 4. Reports and comparisons surface errors distinctly and never report
+        //    an errored candidate as "unchanged" or "improved".
+        let mut err_rec = ScenarioRunRecord {
+            provider: "codex".to_owned(),
+            requested_model: "gpt-5.4".to_owned(),
+            actual_models: Vec::new(),
+            scenario_id: plain_spec.id,
+            scenario_title: plain_spec.title.to_owned(),
+            prompt: plain_spec.prompt.to_owned(),
+            elapsed_ms: 1_200,
+            observations: err_obs,
+            scores: err_scores,
+            score_earned: 0,
+            score_possible: 0,
+            score_percent: 0.0,
+            error: Some("create_session failed: connection refused".to_owned()),
+            final_answer_excerpt: String::new(),
+            transcript_path: None,
+            published_visuals: Vec::new(),
+            human_review: None,
+        };
+        err_rec.recompute_totals();
+        let errored_report = EvalReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_at: "2026-12-17T00:00:00Z".to_owned(),
+            shaman_version: "0.5.7".to_owned(),
+            git_revision: Some("eeee1111ffff".to_owned()),
+            host_os: "windows".to_owned(),
+            host_arch: "x86_64".to_owned(),
+            provider_cli_versions: BTreeMap::new(),
+            skipped_providers: Vec::new(),
+            runs: vec![err_rec.clone()],
+        };
+        let md = errored_report.render_markdown();
+        assert!(md.contains("ERROR · 0/4 (0%)"));
+        assert!(md.contains("0/4 (0%) · ERROR"));
+
+        // Comparing two errored runs must mark the candidate as Errored, not Unchanged.
+        let cmp_both_err = compare_reports(&errored_report, &errored_report);
+        assert_eq!(cmp_both_err.errored, 1);
+        assert_eq!(cmp_both_err.unchanged, 0);
+        assert_eq!(cmp_both_err.entries[0].trend, ComparisonTrend::Errored);
+        let cmp_md = cmp_both_err.render_markdown();
+        assert!(cmp_md.contains("1 errored"));
+        assert!(cmp_md.contains("ERROR"));
+
+        // Recovering from a baseline error marks candidate as Improved with recovery note.
+        let mut ok_snap = empty_snapshot();
+        let t_ok = push_turn(&mut ok_snap, TurnStatus::Completed);
+        push_agent_message(
+            &mut ok_snap,
+            t_ok,
+            "diff_highlight regressed in v2.3 and improved in v2.4.",
+        );
+        let (ok_obs, ok_scores) =
+            evaluate_session(plain_spec, &ok_snap, &[], &WorkspaceOutcome::default());
+        let mut ok_rec = ScenarioRunRecord {
+            provider: "codex".to_owned(),
+            requested_model: "gpt-5.4".to_owned(),
+            actual_models: vec!["gpt-5.4".to_owned()],
+            scenario_id: plain_spec.id,
+            scenario_title: plain_spec.title.to_owned(),
+            prompt: plain_spec.prompt.to_owned(),
+            elapsed_ms: 2_500,
+            observations: ok_obs,
+            scores: ok_scores,
+            score_earned: 0,
+            score_possible: 0,
+            score_percent: 0.0,
+            error: None,
+            final_answer_excerpt: "diff_highlight regressed".to_owned(),
+            transcript_path: None,
+            published_visuals: Vec::new(),
+            human_review: None,
+        };
+        ok_rec.recompute_totals();
+        let ok_report = EvalReport {
+            runs: vec![ok_rec],
+            ..errored_report.clone()
+        };
+        let cmp_recover = compare_reports(&errored_report, &ok_report);
+        assert_eq!(cmp_recover.improved, 1);
+        assert_eq!(cmp_recover.errored, 0);
+        assert!(
+            cmp_recover.entries[0]
+                .dimension_changes
+                .iter()
+                .any(|d| d.contains("recovered from baseline error"))
+        );
+    }
+
+    #[test]
+    fn final_answer_uses_only_last_non_superseded_agent_message() {
+        let spec = scenario_spec(ScenarioId::BenchmarkComparison);
+        let mut snap = empty_snapshot();
+        let turn_id = push_turn(&mut snap, TurnStatus::Completed);
+        let vis = sample_publish("vis_final_only", "Latency trends");
+
+        // Interim narration with a table AND an early reference to the visual must NOT
+        // pollute medium, duplicate counts, table repetition, or final excerpt (B5).
+        push_agent_message(
+            &mut snap,
+            turn_id,
+            &format!(
+                "Interim narration: checking benchmarks...\n\n\
+                 | Op | p95 |\n| --- | --- |\n| diff_highlight | 48.7 |\n\n{}",
+                vis.markdown_reference
+            ),
+        );
+
+        push_broker_tool(
+            &mut snap,
+            turn_id,
+            ActivityStatus::Completed,
+            PREVIEW_VISUAL_TOOL,
+            "html=inline HTML (2.2 KiB)",
+            &serde_json::to_string(&clean_preview_diag(vec![])).unwrap(),
+        );
+        push_broker_tool(
+            &mut snap,
+            turn_id,
+            ActivityStatus::Completed,
+            PUBLISH_VISUAL_TOOL,
+            r#"{"title":"Latency trends"}"#,
+            &serde_json::to_string(&vis).unwrap(),
+        );
+
+        // Superseded draft with a broken link must be ignored too.
+        push_agent_message_with_status(
+            &mut snap,
+            turn_id,
+            MessageStatus::Superseded,
+            "Superseded draft [Broken](shaman-visual://vis_bad_superseded)",
+        );
+
+        // Actual final Agent message placing the visual cleanly once.
+        let final_text = format!(
+            "v2.3 regressed `diff_highlight`, and v2.4 improved every operation.\n\n{}",
+            vis.markdown_reference
+        );
+        push_agent_message(&mut snap, turn_id, &final_text);
+
+        assert_eq!(final_agent_message_text(&snap), final_text);
+        let excerpt = extract_answer_excerpt(&snap, 400);
+        assert!(excerpt.contains("v2.3 regressed"));
+        assert!(!excerpt.contains("Interim narration"));
+        assert!(!excerpt.contains("Superseded draft"));
+
+        let (obs, scores) = evaluate_session(
+            spec,
+            &snap,
+            &[PublishedDocumentInput {
+                visual_id: vis.visual_id,
+                html: THEMED_HTML.to_owned(),
+            }],
+            &WorkspaceOutcome::default(),
+        );
+        assert_eq!(obs.markdown_table_count, 0);
+        assert_eq!(obs.placement.duplicate_inline_ref_count, 0);
+        assert_eq!(obs.placement.unresolved_visual_ref_count, 0);
+        assert!(!obs.placement.redundant_table_alongside_visual);
+        assert_eq!(scores.placement_and_repetition.score, DimensionScore::Pass);
+        assert_eq!(scores.totals(), (10, 10));
+    }
+
+    #[test]
+    fn protocol_accessors_ignore_unsplit_provider_prefixed_tool_names_and_cli_resolver_finds_shims()
+    {
+        // Standards #1: unsplit `server: None, name: "mcp__shaman__..."` must NOT match
+        // Broker protocol accessors.
+        let spec = scenario_spec(ScenarioId::BenchmarkComparison);
+        let mut snap = empty_snapshot();
+        let turn_id = push_turn(&mut snap, TurnStatus::Completed);
+        let activity_id = ActivityId::new();
+        snap.activities.push(Activity::ToolCall {
+            id: activity_id,
+            turn_id,
+            status: ActivityStatus::Completed,
+            name: "mcp__shaman__preview_visual".to_owned(),
+            server: None,
+            input: String::new(),
+            input_truncated: false,
+            output: serde_json::to_string(&clean_preview_diag(vec![])).unwrap(),
+            output_truncated: false,
+            omitted_parts: 0,
+            pictures: Vec::new(),
+            progress: None,
+            read: None,
+        });
+        snap.transcript
+            .push(TranscriptItem::Activity { activity_id });
+        push_agent_message(&mut snap, turn_id, "Done.");
+
+        let (obs, _) = evaluate_session(spec, &snap, &[], &WorkspaceOutcome::default());
+        assert!(
+            obs.preview_calls.is_empty(),
+            "only protocol-normalized Broker preview_visual calls should be extracted"
+        );
+        assert_eq!(published_visual_count(&snap), 0);
+
+        // Standards #2: Server CLI resolver finds `.cmd` shims on Windows when given
+        // an extensionless path, matching how the Server launches provider CLIs.
+        let dir = tempfile::tempdir().expect("create temp bin dir");
+        let shim_path = dir.path().join(if cfg!(windows) {
+            "fake-provider.cmd"
+        } else {
+            "fake-provider"
+        });
+        std::fs::write(&shim_path, "@echo off\r\necho 1.0.0\r\n").expect("write shim");
+        let extensionless = dir.path().join("fake-provider");
+        let resolved = shaman::provider::resolve_provider_executable(
+            "SHAMAN_EVAL_UNUSED_ENV_VAR_FOR_TEST",
+            &extensionless.to_string_lossy(),
+            &["--version"],
+        );
+        assert_eq!(std::path::PathBuf::from(resolved), shim_path);
     }
 
     #[test]
