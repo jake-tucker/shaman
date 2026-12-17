@@ -243,14 +243,15 @@ final class SessionStack {
   /// A confirmed swipe on the tree's row leaves the whole tree. A late
   /// answer cannot close a newer route, even to the same session.
   func settled(_ session: String, whileViewing open: SessionRoute?) {
+    if let open, openSession == open, (open.within ?? open.session) == session {
+      path = []
+    }
+    guard !path.contains(where: { shows($0, session) }) else { return }
     visualLiveStore.releaseSession(session)
-    guard let open, openSession == open, (open.within ?? open.session) == session else { return }
-    path = []
   }
 
   /// Leaves the Session pushed as `route`, which turned out gone, with whatever is pushed over it.
   func leave(_ route: SessionRoute) {
-    visualLiveStore.releaseSession(route.session)
     guard
       let pushed = path.firstIndex(where: {
         switch $0 {
@@ -261,6 +262,9 @@ final class SessionStack {
       })
     else { return }
     path.removeSubrange(pushed...)
+    if !path.contains(where: { shows($0, route.session) }) {
+      visualLiveStore.releaseSession(route.session)
+    }
   }
 
   /// Shows the Session `session` names, chosen in the tree of the Session pushed as `route`: nothing more where it is

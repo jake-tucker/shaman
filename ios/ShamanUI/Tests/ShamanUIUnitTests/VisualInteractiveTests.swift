@@ -329,37 +329,11 @@ struct VisualInteractiveTests {
   @Test("FakeCore setVisualDisplay updates ThisDevice.visualDisplay live for observers")
   func fakeCoreVisualDisplayStreamUpdates() async throws {
     let core = FakeCore(.visuals)
-    let (subscribed, markSubscribed) = AsyncStream<Void>.makeStream()
-    let task = Task<[VisualDisplay], Never> {
-      var seen: [VisualDisplay] = []
-      for await device in core.thisDevice() {
-        seen.append(device.visualDisplay.selected)
-        if seen.count == 1 {
-          markSubscribed.yield()
-          markSubscribed.finish()
-        }
-        if seen.count == 3 { break }
-      }
-      return seen
-    }
-    defer { task.cancel() }
-
-    // Wait deterministically for the initial emission before writing updates.
-    for await _ in subscribed { break }
+    var devices = core.thisDevice().makeAsyncIterator()
+    #expect(await devices.next()?.visualDisplay.selected == .interactive)
     try await core.setVisualDisplay(.onDemand)
+    #expect(await devices.next()?.visualDisplay.selected == .onDemand)
     try await core.setVisualDisplay(.static)
-
-    let seen = try await withThrowingTaskGroup(of: [VisualDisplay].self) { group in
-      group.addTask { await task.value }
-      group.addTask {
-        try await Task.sleep(for: .seconds(5))
-        throw CancellationError()
-      }
-      let result = try await group.next() ?? []
-      group.cancelAll()
-      return result
-    }
-
-    #expect(seen == [.interactive, .onDemand, .static])
+    #expect(await devices.next()?.visualDisplay.selected == .static)
   }
 }
