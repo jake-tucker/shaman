@@ -183,8 +183,12 @@ jobs:
         with:
           key: pairing-floor-x86_64-unknown-linux-gnu
           cache-on-failure: true
-      - name: Build current binary and floor harness
-        run: cargo build --locked --package shaman --bin shaman --example pairing_floor_harness
+      - name: Check pairing wire schema and pinned floor manifest
+        run: |
+          cargo run --locked -p shaman-pairing-wire -- check
+          cargo run --locked -p shaman-pairing-wire -- check-floor
+      - name: Build current binary, floor harness, and baseline checker
+        run: cargo build --locked --package shaman --bin shaman --example pairing_floor_harness --example release_baselines
       - name: Build pinned floor binary and run bidirectional cross-release checks
         run: |
           set -euo pipefail
@@ -211,6 +215,17 @@ jobs:
             --current-bin target/debug/shaman \
             --manifest "$manifest" \
             "${extra_args[@]}"
+      - name: Verify validation reports, fixtures, and baselines are public-safe
+        run: |
+          set -euo pipefail
+          target/debug/examples/release_baselines check-public-safe \
+            docs/validation/1169-pairing-floor-and-baselines.md \
+            docs/validation/1175-ios-lan-discovery-checklist.md \
+            docs/validation/1177-phase-1-pairing-cutover.md \
+            docs/validation/phase-1-addressing-and-discovery.md \
+            docs/validation/templates/phase-validation-report.md \
+            docs/validation/fixtures/*.json \
+            docs/validation/baselines/*.json
 
   # Checks and downloadable archives run independently on the same five targets.
   # A tagged release builds only the archives, with the existing signing and attestation steps.
@@ -336,6 +351,20 @@ jobs:
         run: |
           cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
             -E 'test(all_16_ordered_strategies) | test(all_16_ordered_strategy_pairs) | (package(shaman-relay) & binary(unstable_2))'
+
+      # Explicitly require Phase 1 addressing, exact invite/binary fixtures, native desktop discovery
+      # (MdnsSdBackend), thin-client permission/window discovery, WSL preference, privacy, wake, and
+      # repeatable 100-pass/seeded real-socket scenarios on every desktop target (Spec #1168, #1178).
+      - name: Verify Phase 1 addressing, native discovery, and invite fixtures
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
+            -E '(package(shaman-pairing-wire) & (binary(binary_fixtures) | binary(floor_compatibility))) | (package(shaman-pairing) & (binary(invite_v2) | binary(interactive_v1) | binary(hostname_dial) | binary(pairing_updates) | binary(phase_1_system))) | (package(shaman-thin-client) & test(lan_discovery)) | (package(shaman) & test(/lan_discovery::tests::/))'
+
+      - name: Run repeatable Phase 1 system and seeded verification harness
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          cargo run --locked --target "$TARGET" --example phase_1_verification -- --runs 100 --seeds 100 --markdown
 
       # Explicitly require Windows Software KSP, DPAPI, and no-TPM probe checks on both Windows
       # architectures (x86_64 and aarch64) alongside fake CNG custody tests run in Test above.

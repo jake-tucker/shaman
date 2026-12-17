@@ -29,11 +29,11 @@ final class PairingTests: XCTestCase {
     paste.tap()
   }
 
-  /// The hostname the confirmation screen shows.
+  /// The hostname the confirmation screen shows, scrolled into view where a shorter display (such as a closed Duo) has
+  /// scrolled the confirmation Form toward its foot.
   @MainActor
   private func hostname(in app: XCUIApplication) -> String? {
-    let hostname = app.descendants(matching: .any)["confirm.hostname"]
-    XCTAssertTrue(hostname.waitForExistence(timeout: 10))
+    let hostname = shown("confirm.hostname", in: app)
     return hostname.value as? String
   }
 

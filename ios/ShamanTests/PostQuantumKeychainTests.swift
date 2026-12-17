@@ -129,19 +129,106 @@ import Testing
     #expect(loaded.verify(message: message, signature: signature))
   }
 
-  /// Encodes a deterministic `shaman-v2-` invite pointing at `127.0.0.1:<port>` for simulator
-  /// pairing tests (zero real secrets).
-  private static func encodeLoopbackInviteV2(port: UInt16) -> String {
+  /// Eligible non-loopback local address discovered on the host/simulator stack so
+  /// `ClientHelloProbeServer` is reachable under production `DirectAddressPolicy::STANDARD`
+  /// without relaxing loopback filtering.
+  private enum ProbeAddress {
+    case ipv4(in_addr, [UInt8])
+    case ipv6(in6_addr, [UInt8])
+  }
+
+  private static func selectEligibleProbeAddress() -> ProbeAddress? {
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
+    defer { freeifaddrs(first) }
+
+    var fallbackV4: ProbeAddress?
+    var fallbackV6: ProbeAddress?
+
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let entry = cursor {
+      defer { cursor = entry.pointee.ifa_next }
+      let flags = entry.pointee.ifa_flags
+      guard (flags & UInt32(IFF_UP)) != 0,
+        (flags & UInt32(IFF_LOOPBACK)) == 0,
+        let sa = entry.pointee.ifa_addr
+      else { continue }
+
+      if sa.pointee.sa_family == sa_family_t(AF_INET) {
+        let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+        let raw = sin.sin_addr.s_addr.bigEndian
+        let octets: [UInt8] = [
+          UInt8((raw >> 24) & 0xff),
+          UInt8((raw >> 16) & 0xff),
+          UInt8((raw >> 8) & 0xff),
+          UInt8(raw & 0xff),
+        ]
+        // Match DirectAddressPolicy::STANDARD exclusions: unspecified, loopback, link-local,
+        // multicast, and broadcast.
+        if octets[0] == 0
+          || octets[0] == 127
+          || (octets[0] == 169 && octets[1] == 254)
+          || (octets[0] & 0xf0) == 0xe0
+          || octets == [255, 255, 255, 255]
+        {
+          continue
+        }
+        let candidate = ProbeAddress.ipv4(sin.sin_addr, octets)
+        let isRfc1918 =
+          octets[0] == 10
+          || (octets[0] == 172 && (16...31).contains(octets[1]))
+          || (octets[0] == 192 && octets[1] == 168)
+        if isRfc1918 {
+          return candidate
+        }
+        if fallbackV4 == nil {
+          fallbackV4 = candidate
+        }
+      } else if sa.pointee.sa_family == sa_family_t(AF_INET6) {
+        let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+        let octets = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
+        guard octets.count == 16 else { continue }
+        let isUnspecified = octets.allSatisfy { $0 == 0 }
+        let isLoopback = octets[..<15].allSatisfy { $0 == 0 } && octets[15] == 1
+        let isLinkLocal = octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80
+        let isMulticast = octets[0] == 0xff
+        let isMappedV4 =
+          octets[..<10].allSatisfy { $0 == 0 } && octets[10] == 0xff && octets[11] == 0xff
+        if isUnspecified || isLoopback || isLinkLocal || isMulticast || isMappedV4 {
+          continue
+        }
+        if fallbackV6 == nil {
+          fallbackV6 = ProbeAddress.ipv6(sin6.sin6_addr, octets)
+        }
+      }
+    }
+
+    return fallbackV4 ?? fallbackV6
+  }
+
+  /// Encodes a deterministic `shaman-v2-` invite pointing at an eligible non-loopback local probe
+  /// address for simulator pairing tests (zero real secrets).
+  private static func encodeDirectInviteV2(address: ProbeAddress, port: UInt16) -> String {
     var payload = Data()
     payload.append(contentsOf: Array(repeating: UInt8(0x11), count: 32))  // serving pin
     payload.append(contentsOf: Array(repeating: UInt8(0x22), count: 32))  // invite token
     let host = Data("desk".utf8)
     payload.append(UInt8(host.count))
     payload.append(host)
-    // Way type 1 = IPv4 (4 bytes) + big-endian u16 port (2 bytes) => length 6.
-    payload.append(0x01)
-    payload.append(0x06)
-    payload.append(contentsOf: [127, 0, 0, 1, UInt8(port >> 8), UInt8(port & 0xff)])
+    switch address {
+    case .ipv4(_, let octets):
+      // Way type 1 = Automatic IPv4 (4 bytes) + big-endian u16 port (2 bytes) => length 6.
+      payload.append(0x01)
+      payload.append(0x06)
+      payload.append(contentsOf: octets)
+      payload.append(contentsOf: [UInt8(port >> 8), UInt8(port & 0xff)])
+    case .ipv6(_, let octets):
+      // Way type 2 = Automatic IPv6 (16 bytes) + big-endian u16 port (2 bytes) => length 18.
+      payload.append(0x02)
+      payload.append(0x12)
+      payload.append(contentsOf: octets)
+      payload.append(contentsOf: [UInt8(port >> 8), UInt8(port & 0xff)])
+    }
     return "shaman-v2-" + base32UppercaseUnpadded(payload)
   }
 
@@ -166,48 +253,91 @@ import Testing
     return out
   }
 
-  /// Minimal loopback TCP listener that captures the first TLS ClientHello received from
-  /// `LiveWindow.confirmPairing` and closes cleanly.
+  /// Minimal local TCP listener on an eligible non-loopback host address that captures the first
+  /// TLS ClientHello received from `LiveWindow.confirmPairing` and closes cleanly.
   private final class ClientHelloProbeServer: @unchecked Sendable {
     private let listenFd: Int32
+    let address: ProbeAddress
     let port: UInt16
     private let captured = Mutex<Data?>(nil)
     private let stopped = Atomic<Bool>(false)
 
     init() throws {
-      let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-      guard fd >= 0 else {
-        throw POSIXError(.EIO)
+      guard let selected = PostQuantumKeychainTests.selectEligibleProbeAddress() else {
+        throw POSIXError(.ENETUNREACH)
       }
-      var yes: Int32 = 1
-      _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-      var addr = sockaddr_in()
-      addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-      addr.sin_family = sa_family_t(AF_INET)
-      addr.sin_port = 0
-      addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-      let bindResult = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      self.address = selected
+
+      let fd: Int32
+      let boundPort: UInt16
+      switch selected {
+      case .ipv4(let inAddr, _):
+        fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = inAddr
+        let bindResult = withUnsafePointer(to: &addr) {
+          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+          }
         }
-      }
-      guard bindResult == 0, Darwin.listen(fd, 8) == 0 else {
-        Darwin.close(fd)
-        throw POSIXError(.EADDRINUSE)
-      }
-      var bound = sockaddr_in()
-      var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-      let nameResult = withUnsafeMutablePointer(to: &bound) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-          Darwin.getsockname(fd, $0, &boundLen)
+        guard bindResult == 0, Darwin.listen(fd, 8) == 0 else {
+          Darwin.close(fd)
+          throw POSIXError(.EADDRINUSE)
         }
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) {
+          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.getsockname(fd, $0, &boundLen)
+          }
+        }
+        guard nameResult == 0 else {
+          Darwin.close(fd)
+          throw POSIXError(.EIO)
+        }
+        boundPort = UInt16(bigEndian: bound.sin_port)
+
+      case .ipv6(let in6Addr, _):
+        fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = 0
+        addr.sin6_addr = in6Addr
+        let bindResult = withUnsafePointer(to: &addr) {
+          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+          }
+        }
+        guard bindResult == 0, Darwin.listen(fd, 8) == 0 else {
+          Darwin.close(fd)
+          throw POSIXError(.EADDRINUSE)
+        }
+        var bound = sockaddr_in6()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) {
+          $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.getsockname(fd, $0, &boundLen)
+          }
+        }
+        guard nameResult == 0 else {
+          Darwin.close(fd)
+          throw POSIXError(.EIO)
+        }
+        boundPort = UInt16(bigEndian: bound.sin6_port)
       }
-      guard nameResult == 0 else {
-        Darwin.close(fd)
-        throw POSIXError(.EIO)
-      }
+
       self.listenFd = fd
-      self.port = UInt16(bigEndian: bound.sin_port)
+      self.port = boundPort
 
       DispatchQueue.global(qos: .userInitiated).async { [weak self] in
         self?.acceptLoop()
@@ -263,7 +393,7 @@ import Testing
 
       let probe = try ClientHelloProbeServer()
       defer { probe.stop() }
-      let invite = Self.encodeLoopbackInviteV2(port: probe.port)
+      let invite = Self.encodeDirectInviteV2(address: probe.address, port: probe.port)
 
       // 1. Passive open on a fresh directory creates no key.
       let core = try LiveCore(
@@ -274,7 +404,7 @@ import Testing
       )
       #expect(core.isInvite(invite))
       guard case .readable(let read) = core.readInvite(invite) else {
-        Issue.record("expected loopback v2 invite to read cleanly for ML-DSA-\(label)")
+        Issue.record("expected direct v2 invite to read cleanly for ML-DSA-\(label)")
         continue
       }
       #expect(read.hostname == "desk")
