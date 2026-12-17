@@ -649,6 +649,8 @@ impl Window {
             SemanticCommandId::VisualSaveHtml => self.run_visual_save_html_command(tx),
             SemanticCommandId::VisualViewSource => self.run_visual_view_source_command(),
             SemanticCommandId::VisualCopySource => self.run_visual_copy_source_command(tx),
+            SemanticCommandId::VisualCopyImage => self.run_visual_copy_image_command(tx),
+            SemanticCommandId::VisualSavePng => self.run_visual_save_png_command(tx),
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

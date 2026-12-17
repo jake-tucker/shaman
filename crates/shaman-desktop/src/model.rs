@@ -212,6 +212,8 @@ impl Window {
         self.pictures.clear_in_flight();
         self.forge_media.end_run();
         self.visuals.end_run();
+        self.notices
+            .withdraw_kind(&crate::notice_strip::StripNoticeKind::VisualCaptureFailure);
         self.mermaid.close_viewer_quietly();
         self.abandon_all_uploads();
         self.composer_attachments.drop_veil = None;
@@ -1092,6 +1094,7 @@ impl Window {
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);
             self.visuals.rename_origins(&renames);
+            self.notices.rename_origins(&renames);
             self.mermaid.rename_origins(&renames);
             self.metrics.rename_origins(&renames);
         }

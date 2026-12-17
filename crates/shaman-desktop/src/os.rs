@@ -430,6 +430,11 @@ pub(crate) enum VisualInstanceEvent {
     WheelDelta { dx: f32, dy: f32 },
     /// Isolation enforcement or web content execution failed; fail closed to the stored still preview.
     Failed(String),
+    /// Asynchronous result of a live viewport PNG capture requested via [`HostedVisual::capture_png`].
+    Captured {
+        request_id: u64,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// Immutable payload and initial configuration handed to [`VisualHost::mount`].
@@ -477,12 +482,32 @@ pub(crate) trait HostedVisual {
 
     /// Reloads the captured published document from its initial authored state.
     fn restart(&mut self, theme: &VisualThemeCss);
+
+    /// Requests a live PNG snapshot of the current rendered viewport (including
+    /// interactive controls, filters, SVG, Canvas, and WebGL state, excluding
+    /// Shaman chrome) without replaying JavaScript.
+    ///
+    /// Delivers the outcome asynchronously via [`VisualInstanceEvent::Captured`]
+    /// carrying `request_id` and invokes the mount's `wake` callback. Returns
+    /// `Err` immediately when capture cannot start (e.g. unsupported or hidden).
+    fn capture_png(&mut self, _request_id: u64) -> Result<(), String> {
+        Err("Live visual capture is unavailable on this host.".to_owned())
+    }
 }
 
 /// OS service mounting isolated interactive visuals into Rune [`NativeView`] slots (`Services::visual_host`).
 pub(crate) trait VisualHost {
     /// Whether this host can enforce isolation and mount interactive visuals.
     fn availability(&self) -> VisualHostAvailability;
+
+    /// Whether this host reliably captures the current live viewport as a PNG
+    /// image without replaying JavaScript or losing content.
+    ///
+    /// Defaults to `false` so hosts without verified live capture omit image
+    /// copy/save actions.
+    fn supports_live_capture(&self) -> bool {
+        false
+    }
 
     /// Whether `slot`'s platform container has been attached and sized in the window so mounting gets its real
     /// non-zero measured dimensions instead of a detached 0×0 frame.
@@ -959,18 +984,23 @@ pub(crate) struct RecordedMountedVisual {
     pub(crate) suspend_transitions: Vec<bool>,
     pub(crate) input_capture: bool,
     pub(crate) input_capture_transitions: Vec<bool>,
+    pub(crate) capture_requests: Vec<u64>,
     pub(crate) dropped: bool,
 }
 
 #[cfg(any(debug_assertions, test))]
 struct RecordingVisualHostInner {
     availability: VisualHostAvailability,
+    capture_supported: bool,
+    defer_captures: bool,
     fail_mounts: Option<String>,
     auto_ready: bool,
     memory_pressure: bool,
     mounts: Vec<RecordedMountedVisual>,
     queues: Vec<Vec<VisualInstanceEvent>>,
     wakers: Vec<Arc<dyn Fn() + Send + Sync>>,
+    capture_results: HashMap<usize, VecDeque<Result<Vec<u8>, String>>>,
+    sticky_capture_results: HashMap<usize, Result<Vec<u8>, String>>,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -978,12 +1008,16 @@ impl Default for RecordingVisualHostInner {
     fn default() -> Self {
         Self {
             availability: VisualHostAvailability::Available,
+            capture_supported: true,
+            defer_captures: false,
             fail_mounts: None,
             auto_ready: false,
             memory_pressure: false,
             mounts: Vec::new(),
             queues: Vec::new(),
             wakers: Vec::new(),
+            capture_results: HashMap::new(),
+            sticky_capture_results: HashMap::new(),
         }
     }
 }
@@ -1008,6 +1042,35 @@ impl RecordedVisualHost {
     /// Poses the host's availability (e.g. `Unavailable(...)` to verify still fallback on unsupported/unsafe hosts).
     pub(crate) fn set_availability(&self, availability: VisualHostAvailability) {
         self.inner.borrow_mut().availability = availability;
+    }
+
+    /// Controls whether this host reports reliable live viewport PNG capture.
+    pub(crate) fn set_capture_supported(&self, supported: bool) {
+        self.inner.borrow_mut().capture_supported = supported;
+    }
+
+    /// When `true`, [`HostedVisual::capture_png`] records the request without emitting
+    /// [`VisualInstanceEvent::Captured`] until the test resolves it via [`Self::emit`].
+    pub(crate) fn set_defer_captures(&self, defer: bool) {
+        self.inner.borrow_mut().defer_captures = defer;
+    }
+
+    /// Sets the sticky live capture result returned for `mount_id`.
+    pub(crate) fn set_capture_result(&self, mount_id: usize, result: Result<Vec<u8>, String>) {
+        self.inner
+            .borrow_mut()
+            .sticky_capture_results
+            .insert(mount_id, result);
+    }
+
+    /// Queues a one-shot live capture result consumed before any sticky result for `mount_id`.
+    pub(crate) fn push_capture_result(&self, mount_id: usize, result: Result<Vec<u8>, String>) {
+        self.inner
+            .borrow_mut()
+            .capture_results
+            .entry(mount_id)
+            .or_default()
+            .push_back(result);
     }
 
     /// Causes subsequent [`VisualHost::mount`] calls to fail closed with `reason`.
@@ -1127,6 +1190,35 @@ impl HostedVisual for RecordingHostedVisual {
             queue.push(VisualInstanceEvent::Ready);
         }
     }
+
+    fn capture_png(&mut self, request_id: u64) -> Result<(), String> {
+        let wake = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.availability != VisualHostAvailability::Available || !inner.capture_supported {
+                return Err("Live visual capture is unavailable on this host.".to_owned());
+            }
+            if let Some(mount) = inner.mounts.get_mut(self.id) {
+                mount.capture_requests.push(request_id);
+            }
+            if inner.defer_captures {
+                return Ok(());
+            }
+            let result = inner
+                .capture_results
+                .get_mut(&self.id)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| inner.sticky_capture_results.get(&self.id).cloned())
+                .unwrap_or_else(|| Err("Live visual capture produced no image data.".to_owned()));
+            if let Some(queue) = inner.queues.get_mut(self.id) {
+                queue.push(VisualInstanceEvent::Captured { request_id, result });
+            }
+            inner.wakers.get(self.id).cloned()
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -1143,6 +1235,11 @@ impl Drop for RecordingHostedVisual {
 impl VisualHost for RecordingVisualHost {
     fn availability(&self) -> VisualHostAvailability {
         self.recorded.inner.borrow().availability.clone()
+    }
+
+    fn supports_live_capture(&self) -> bool {
+        let inner = self.recorded.inner.borrow();
+        inner.availability == VisualHostAvailability::Available && inner.capture_supported
     }
 
     fn ready_to_mount(&self, _slot: &NativeView) -> bool {
@@ -1177,6 +1274,7 @@ impl VisualHost for RecordingVisualHost {
             suspend_transitions: Vec::new(),
             input_capture: false,
             input_capture_transitions: Vec::new(),
+            capture_requests: Vec::new(),
             dropped: false,
         });
         let initial_events = if inner.auto_ready {

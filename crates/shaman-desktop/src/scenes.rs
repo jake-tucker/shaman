@@ -778,6 +778,7 @@ pub(crate) const SCENES: &[Scene] = &[
             visual: published,
             show_source: false,
             status: None,
+            status_offer_html: false,
             returns_to: Some(crate::visuals::inline_expand_key(&msg_unit, 0)),
         });
     }),

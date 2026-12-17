@@ -801,6 +801,10 @@ pub enum SemanticCommandId {
     VisualViewSource,
     /// Copies the authored HTML source of the currently viewed published visual.
     VisualCopySource,
+    /// Copies the current live interactive visual viewport as a PNG image to the clipboard.
+    VisualCopyImage,
+    /// Saves the current live interactive visual viewport as a PNG image file.
+    VisualSavePng,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1300,6 +1304,8 @@ impl SemanticCommandId {
             Self::VisualSaveHtml => "visual.export.html",
             Self::VisualViewSource => "visual.source.view",
             Self::VisualCopySource => "visual.source.copy",
+            Self::VisualCopyImage => "visual.copy.image",
+            Self::VisualSavePng => "visual.export.png",
         }
     }
 }

@@ -49,6 +49,7 @@ use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::host::{
     VISUAL_CONTENT_RULE_LIST_JSON, VISUAL_DOCUMENT_SCHEME, VISUAL_DOCUMENT_URL,
     VisualResourceResolver, VisualResourceResponse, allow_navigation, allow_navigation_response,
+    validate_png_bytes,
 };
 use super::theme_css::VisualThemeCss;
 use crate::os::{
@@ -73,6 +74,8 @@ const WK_NAVIGATION_RESPONSE_ALLOW: isize = 1;
 const NS_URL_ERROR_CANCELLED: isize = -999;
 /// `NSURLErrorResourceUnavailable`.
 const NS_URL_ERROR_RESOURCE_UNAVAILABLE: isize = -1008;
+/// `NSBitmapImageFileTypePNG` (`NSUInteger`).
+const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
 
 /// Identifier under which Shaman's allowlist-only content rule list is compiled
 /// in `WKContentRuleListStore`.
@@ -93,6 +96,7 @@ struct WebKitClasses {
     user_script: &'static AnyClass,
     content_world: &'static AnyClass,
     rule_list_store: &'static AnyClass,
+    snapshot_configuration: Option<&'static AnyClass>,
 }
 
 impl WebKitClasses {
@@ -107,6 +111,7 @@ impl WebKitClasses {
             user_script: get(c"WKUserScript", "WKUserScript")?,
             content_world: get(c"WKContentWorld", "WKContentWorld")?,
             rule_list_store: get(c"WKContentRuleListStore", "WKContentRuleListStore")?,
+            snapshot_configuration: AnyClass::get(c"WKSnapshotConfiguration"),
         })
     }
 }
@@ -620,6 +625,35 @@ fn query_macos_memory_pressure() -> bool {
     rc == 0 && level >= 2
 }
 
+/// Encodes an AppKit `NSImage` returned by `WKWebView::takeSnapshotWithConfiguration:`
+/// into lossless PNG bytes using `NSBitmapImageRep`.
+fn nsimage_to_png(image: &AnyObject) -> Result<Vec<u8>, String> {
+    let bitmap_cls = AnyClass::get(c"NSBitmapImageRep")
+        .ok_or_else(|| "AppKit NSBitmapImageRep class is unavailable.".to_owned())?;
+    // SAFETY: `image` is a live `NSImage` on the AppKit main thread; `TIFFRepresentation` ->
+    // `NSBitmapImageRep::imageRepWithData:` -> `representationUsingType:properties:` produces
+    // PNG bytes at the snapshot's backing resolution without mutating the web view.
+    let png_data: Option<Retained<NSData>> = unsafe {
+        let tiff: Option<Retained<NSData>> = msg_send![image, TIFFRepresentation];
+        let tiff = tiff.ok_or_else(|| "Snapshot image had no TIFF representation.".to_owned())?;
+        let bitmap_rep: Option<Retained<AnyObject>> =
+            msg_send![bitmap_cls, imageRepWithData: &*tiff];
+        let bitmap_rep = bitmap_rep
+            .ok_or_else(|| "Could not construct NSBitmapImageRep from snapshot.".to_owned())?;
+        let properties: Retained<NSDictionary<NSString, NSString>> = NSDictionary::new();
+        msg_send![
+            &*bitmap_rep,
+            representationUsingType: NS_BITMAP_IMAGE_FILE_TYPE_PNG,
+            properties: &*properties
+        ]
+    };
+    let png_data =
+        png_data.ok_or_else(|| "Could not encode WKWebView snapshot as PNG.".to_owned())?;
+    let bytes = png_data.to_vec();
+    validate_png_bytes(&bytes)?;
+    Ok(bytes)
+}
+
 /// Live isolated `WKWebView` attached to one Rune [`NativeView`] container.
 struct MacOsHostedVisual {
     wrapper: Retained<KeyCaptureView>,
@@ -736,6 +770,73 @@ impl HostedVisual for MacOsHostedVisual {
         if self.rules_installed.load(Ordering::Acquire) {
             let _ = load_visual_document(&self.web_view);
         }
+    }
+
+    fn capture_png(&mut self, request_id: u64) -> Result<(), String> {
+        if MainThreadMarker::new().is_none() {
+            return Err("Interactive visual capture requires the macOS main thread.".to_owned());
+        }
+        if self.suspended || !self.revealed {
+            return Err("The live visual is not currently visible to capture.".to_owned());
+        }
+        let classes = WebKitClasses::resolve()?;
+        let config_cls = classes.snapshot_configuration.ok_or_else(|| {
+            "WebKit WKSnapshotConfiguration is unavailable on this host.".to_owned()
+        })?;
+        // SAFETY: main-thread selector check and `WKSnapshotConfiguration` creation.
+        // Leaving `rect` at its default (`CGRectNull`) captures the exact visible viewport
+        // of the `WKWebView` without any surrounding Shaman chrome.
+        let config: Retained<AnyObject> = unsafe {
+            let responds: Bool = msg_send![
+                &*self.web_view,
+                respondsToSelector: sel!(takeSnapshotWithConfiguration:completionHandler:)
+            ];
+            if !responds.as_bool() {
+                return Err("WKWebView live snapshot API is unavailable on this host.".to_owned());
+            }
+            let config: Option<Retained<AnyObject>> = msg_send![config_cls, new];
+            let config = config
+                .ok_or_else(|| "WKSnapshotConfiguration initialization failed.".to_owned())?;
+            let responds_after: Bool =
+                msg_send![&*config, respondsToSelector: sel!(setAfterScreenUpdates:)];
+            if responds_after.as_bool() {
+                let _: () = msg_send![&*config, setAfterScreenUpdates: true];
+            }
+            config
+        };
+
+        let sink = Arc::clone(&self.sink);
+        let alive = Arc::clone(&self.alive);
+        let completion = RcBlock::new(move |image: *mut AnyObject, error: *mut NSError| {
+            drop(catch_unwind(AssertUnwindSafe(|| {
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = if !error.is_null() {
+                    // SAFETY: `error` is a non-null `NSError` supplied by WebKit on the main thread.
+                    let detail = unsafe { error.as_ref() }
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "WKWebView snapshot failed.".to_owned());
+                    Err(detail)
+                } else if let Some(image_ref) = unsafe { image.as_ref() } {
+                    nsimage_to_png(image_ref)
+                } else {
+                    Err("WKWebView returned an empty snapshot.".to_owned())
+                };
+                sink.push(VisualInstanceEvent::Captured { request_id, result });
+            })));
+        });
+
+        // SAFETY: main-thread `WKWebView::takeSnapshotWithConfiguration:completionHandler:` call
+        // matching `(WKSnapshotConfiguration *, void (^)(NSImage *, NSError *))`.
+        unsafe {
+            let _: () = msg_send![
+                &*self.web_view,
+                takeSnapshotWithConfiguration: &*config,
+                completionHandler: &*completion
+            ];
+        }
+        Ok(())
     }
 }
 
@@ -1016,6 +1117,13 @@ impl VisualHost for MacOsVisualHost {
         }
     }
 
+    fn supports_live_capture(&self) -> bool {
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
+        WebKitClasses::resolve().is_ok_and(|classes| classes.snapshot_configuration.is_some())
+    }
+
     fn ready_to_mount(&self, slot: &NativeView) -> bool {
         slot.in_window()
     }
@@ -1110,12 +1218,40 @@ fn wait_for_ready(hosted: &mut MacOsHostedVisual, timeout: Duration) -> Result<(
             match ev {
                 VisualInstanceEvent::Ready => return Ok(()),
                 VisualInstanceEvent::Failed(err) => return Err(format!("WKWebView failed: {err}")),
-                VisualInstanceEvent::EscapePressed | VisualInstanceEvent::WheelDelta { .. } => {}
+                VisualInstanceEvent::EscapePressed
+                | VisualInstanceEvent::WheelDelta { .. }
+                | VisualInstanceEvent::Captured { .. } => {}
             }
         }
         pump_run_loop(0.05);
     }
     Err("WKWebView did not emit Ready before deadline".to_owned())
+}
+
+#[cfg(debug_assertions)]
+fn capture_live_png_sync(
+    hosted: &mut MacOsHostedVisual,
+    request_id: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    hosted.capture_png(request_id)?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ev in hosted.poll_events() {
+            match ev {
+                VisualInstanceEvent::Captured {
+                    request_id: got_id,
+                    result,
+                } if got_id == request_id => return result,
+                VisualInstanceEvent::Failed(err) => {
+                    return Err(format!("WKWebView failed during capture: {err}"));
+                }
+                _ => {}
+            }
+        }
+        pump_run_loop(0.05);
+    }
+    Err("WKWebView live capture timed out".to_owned())
 }
 
 #[cfg(debug_assertions)]
@@ -1162,6 +1298,9 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
             host.availability()
         ));
     }
+    if !host.supports_live_capture() {
+        return Err("expected MacOsVisualHost::supports_live_capture() == true".to_owned());
+    }
 
     let slot = NativeView::new();
     let container_ptr = match slot
@@ -1185,23 +1324,40 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
         });
     }
 
-    let html = br#"<!doctype html>
+    let html = br##"<!doctype html>
 <html>
-<body>
-  <button id="inc" onclick="this.textContent = String(Number(this.textContent) + 1)">0</button>
+<body style="margin:0;background:#2040a0;">
+  <button id="inc" onclick="this.textContent = String(Number(this.textContent) + 1); document.body.style.background = '#20a050'; document.getElementById('svg-bar').setAttribute('fill', '#e6c820'); window.__drawLive && window.__drawLive(true);">0</button>
+  <svg width="80" height="40"><rect id="svg-bar" x="0" y="0" width="80" height="40" fill="#2060d0"/></svg>
+  <canvas id="c2d" width="80" height="40"></canvas>
+  <canvas id="cgl" width="80" height="40"></canvas>
   <img id="local-img" src="assets/pixel.png">
   <img id="ext-img" src="https://example.com/blocked.png" onerror="window.__extImgBlocked = true">
   <a id="ext-link" href="https://example.com/escape">Escape</a>
   <script>
+    window.__bootCount = (window.__bootCount || 0) + 1;
     window.__initialSize = window.innerWidth + 'x' + window.innerHeight;
     window.__extFetchBlocked = false;
     fetch('https://example.com/exfil').then(
       () => { window.__extFetchBlocked = false; },
       () => { window.__extFetchBlocked = true; }
     );
+    window.__drawLive = function(mutated) {
+      const ctx = document.getElementById('c2d').getContext('2d');
+      ctx.fillStyle = mutated ? '#ee7820' : '#20c8d0';
+      ctx.fillRect(0, 0, 80, 40);
+      const cgl = document.getElementById('cgl');
+      const gl = cgl.getContext('webgl') || cgl.getContext('experimental-webgl');
+      if (gl) {
+        gl.clearColor(mutated ? 0.57 : 0.1, mutated ? 0.18 : 0.55, mutated ? 0.78 : 0.51, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.finish();
+      }
+    };
+    window.__drawLive(false);
   </script>
 </body>
-</html>"#;
+</html>"##;
     let bundle = VisualDocumentBundle {
         html: Arc::from(html.to_vec()),
         assets: Arc::from(vec![VisualCapturedAsset {
@@ -1244,6 +1400,13 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
     // Let async fetch rejection and image load/onerror settle.
     pump_run_loop(0.2);
 
+    // Live PNG snapshot before interactive mutation.
+    let initial_snapshot_png = capture_live_png_sync(&mut hosted, 1, Duration::from_secs(10))?;
+    let (init_w, init_h) = validate_png_bytes(&initial_snapshot_png)?;
+    if init_w == 0 || init_h == 0 {
+        return Err("WKWebView initial snapshot had zero dimensions".to_owned());
+    }
+
     check_eq(
         "initial measured dimensions",
         &eval_js_string(&hosted.web_view, "window.__initialSize")?,
@@ -1263,6 +1426,25 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
             &hosted.web_view,
             "document.getElementById('inc').click(); document.getElementById('inc').textContent",
         )?,
+        "1",
+    )?;
+    pump_run_loop(0.15);
+
+    // Live PNG snapshot after interactive DOM/SVG/Canvas/WebGL mutation must reflect live state
+    // without replaying document JS.
+    let mutated_snapshot_png = capture_live_png_sync(&mut hosted, 2, Duration::from_secs(10))?;
+    let (mut_w, mut_h) = validate_png_bytes(&mutated_snapshot_png)?;
+    if mut_w == 0 || mut_h == 0 {
+        return Err("WKWebView mutated snapshot had zero dimensions".to_owned());
+    }
+    if mutated_snapshot_png == initial_snapshot_png {
+        return Err(
+            "expected mutated WKWebView snapshot PNG to differ from initial snapshot".to_owned(),
+        );
+    }
+    check_eq(
+        "live snapshot did not replay JS",
+        &eval_js_string(&hosted.web_view, "String(window.__bootCount)")?,
         "1",
     )?;
     check_eq(
@@ -1528,5 +1710,6 @@ mod tests {
             host.availability(),
             VisualHostAvailability::Unavailable(_)
         ));
+        assert!(!host.supports_live_capture());
     }
 }

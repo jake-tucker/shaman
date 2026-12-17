@@ -65,12 +65,12 @@ use rune::NativeView;
 use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use uuid::Uuid;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT, COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, CreateCoreWebView2EnvironmentWithOptions,
@@ -83,9 +83,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DownloadStartingEventHandler, MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
+    CapturePreviewCompletedHandler, ContextMenuRequestedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
+    MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
     TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
@@ -95,7 +96,9 @@ use windows::Win32::Foundation::{
     HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, IStream, STREAM_SEEK_SET,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
@@ -120,7 +123,7 @@ use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use super::host::{
     VISUAL_HTTPS_CSP_HEADER, VISUAL_HTTPS_DOCUMENT_ORIGIN, VISUAL_HTTPS_DOCUMENT_URL,
-    VisualResourceResolver, VisualResourceResponse, allow_navigation_for_url,
+    VisualResourceResolver, VisualResourceResponse, allow_navigation_for_url, validate_png_bytes,
 };
 use super::theme_css::VisualThemeCss;
 use crate::os::{
@@ -1127,6 +1130,9 @@ fn push_input_capture_script(webview: &ICoreWebView2, capture: bool) {
     }
 }
 
+/// Upper bound on live PNG snapshot bytes read out of a WebView2 `IStream`.
+const MAX_CAPTURE_PNG_BYTES: usize = 64 * 1024 * 1024;
+
 fn create_memory_stream(bytes: &[u8]) -> Result<IStream, String> {
     if u32::try_from(bytes.len()).is_err() {
         return Err("Captured visual resource exceeds 32-bit IStream limit.".to_owned());
@@ -1135,6 +1141,38 @@ fn create_memory_stream(bytes: &[u8]) -> Result<IStream, String> {
     // SAFETY: `SHCreateMemStream` copies `bytes` into a COM-owned `IStream`.
     unsafe { SHCreateMemStream(init) }
         .ok_or_else(|| "SHCreateMemStream failed to allocate response stream.".to_owned())
+}
+
+fn read_png_from_stream(stream: &IStream) -> Result<Vec<u8>, String> {
+    // SAFETY: `stream` is our COM-owned `IStream` populated by `CapturePreview`.
+    unsafe {
+        stream
+            .Seek(0, STREAM_SEEK_SET, None)
+            .map_err(|err| format!("Could not rewind WebView2 capture stream: {err}"))?;
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: `buf` is a live writable buffer of `buf.len()` bytes.
+        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
+        if hr.is_err() {
+            return Err(format!(
+                "Could not read WebView2 capture stream (HRESULT 0x{:08x}).",
+                hr.0 as u32
+            ));
+        }
+        let n = read as usize;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > MAX_CAPTURE_PNG_BYTES {
+            return Err("Captured visual PNG exceeded maximum supported size.".to_owned());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    validate_png_bytes(&out)?;
+    Ok(out)
 }
 
 fn configure_webview_settings(webview: &ICoreWebView2) -> Result<(), String> {
@@ -1883,6 +1921,59 @@ impl HostedVisual for WindowsHostedVisual {
             install_bootstrap_script(&self.state, &webview, theme, true);
         }
     }
+
+    fn capture_png(&mut self, request_id: u64) -> Result<(), String> {
+        let (webview, alive, revealed, suspended) = {
+            let state = self.state.borrow();
+            (
+                state.webview.clone(),
+                state.alive,
+                state.revealed,
+                state.suspended || state.webview_suspended,
+            )
+        };
+        if !alive || suspended || !revealed {
+            return Err("The live visual is not currently visible to capture.".to_owned());
+        }
+        let Some(webview) = webview else {
+            return Err("WebView2 is not ready to capture yet.".to_owned());
+        };
+        // SAFETY: allocates an empty COM-owned memory `IStream` for `CapturePreview`.
+        let stream = unsafe { SHCreateMemStream(None) }
+            .ok_or_else(|| "SHCreateMemStream failed to allocate capture stream.".to_owned())?;
+        let stream_for_cb = stream.clone();
+        let state_weak = Rc::downgrade(&self.state);
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+            let _ = catch_unwind(AssertUnwindSafe(move || {
+                let Some(state_rc) = state_weak.upgrade() else {
+                    return;
+                };
+                let (alive, sink) = {
+                    let state = state_rc.borrow();
+                    (state.alive, Arc::clone(&state.sink))
+                };
+                if !alive {
+                    return;
+                }
+                let result = match hr {
+                    Ok(()) => read_png_from_stream(&stream_for_cb),
+                    Err(err) => Err(format!("WebView2 live capture failed: {err}")),
+                };
+                sink.push(VisualInstanceEvent::Captured { request_id, result });
+            }));
+            Ok(())
+        }));
+        // SAFETY: UI-thread COM call capturing the current rendered WebView2 viewport as PNG.
+        unsafe {
+            webview
+                .CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &handler,
+                )
+                .map_err(|err| format!("Could not start WebView2 live capture: {err}"))
+        }
+    }
 }
 
 impl Drop for WindowsHostedVisual {
@@ -2190,6 +2281,10 @@ impl VisualHost for WindowsVisualHost {
         self.availability.clone()
     }
 
+    fn supports_live_capture(&self) -> bool {
+        self.availability == VisualHostAvailability::Available
+    }
+
     fn ready_to_mount(&self, slot: &NativeView) -> bool {
         self.availability == VisualHostAvailability::Available && slot.in_window()
     }
@@ -2330,7 +2425,9 @@ fn wait_for_ready(hosted: &mut WindowsHostedVisual, timeout: Duration) -> Result
                 VisualInstanceEvent::Failed(err) => {
                     return Err(format!("Windows WebView2 failed: {err}"));
                 }
-                VisualInstanceEvent::EscapePressed | VisualInstanceEvent::WheelDelta { .. } => {}
+                VisualInstanceEvent::EscapePressed
+                | VisualInstanceEvent::WheelDelta { .. }
+                | VisualInstanceEvent::Captured { .. } => {}
             }
         }
         pump_win32_messages(Duration::from_millis(25));
@@ -3578,6 +3675,403 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+fn capture_live_png_sync(
+    hosted: &mut WindowsHostedVisual,
+    request_id: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    hosted.capture_png(request_id)?;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ev in hosted.poll_events() {
+            match ev {
+                VisualInstanceEvent::Captured {
+                    request_id: got_id,
+                    result,
+                } if got_id == request_id => return result,
+                VisualInstanceEvent::Failed(err) => {
+                    return Err(format!("Windows WebView2 failed during capture: {err}"));
+                }
+                _ => {}
+            }
+        }
+        pump_win32_messages(Duration::from_millis(20));
+    }
+    Err("Windows WebView2 live capture timed out".to_owned())
+}
+
+/// UI-thread native Windows WebView2 live PNG capture verification (`#1239`).
+///
+/// Renders a four-quadrant interactive visual containing a live filter control,
+/// an `<svg>`, a 2D `<canvas>`, and a WebGL `<canvas>` (with 2D fallback if GPU
+/// WebGL is unavailable on a headless runner) inside a distinctive magenta
+/// parent Win32 window representing surrounding Shaman chrome. Captures the
+/// initial viewport, mutates all four regions without replaying JavaScript,
+/// captures the mutated viewport, confirms hidden views refuse capture cleanly,
+/// and verifies a second independent window captures the unmutated initial
+/// state.
+#[cfg(debug_assertions)]
+pub(crate) fn verify_webview2_live_capture_on_ui_thread()
+-> Result<crate::LiveCaptureVerification, String> {
+    use shaman_client_model::visuals::VisualDocumentBundle;
+    use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetParent, SW_SHOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetParent,
+        SetWindowPos, WS_OVERLAPPEDWINDOW,
+    };
+
+    use crate::theme::{self, Form, Theme};
+    use crate::visuals::VisualKey;
+
+    ensure_sta_com()?;
+    // SAFETY: best-effort Per-Monitor V2 DPI awareness matching `shaman-desktop`'s manifest.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let mut host = WindowsVisualHost::new();
+    if host.availability() != VisualHostAvailability::Available {
+        return Err(format!(
+            "WindowsVisualHost was not available: {:?}",
+            host.availability()
+        ));
+    }
+    if !host.supports_live_capture() {
+        return Err("expected WindowsVisualHost::supports_live_capture() == true".to_owned());
+    }
+
+    // SAFETY: `GetModuleHandleW(None)` returns this executable's module handle.
+    let hinstance =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+    const CAPTURE_WIN_CLASS: &[u16] = &[
+        b'S' as u16,
+        b'h' as u16,
+        b'a' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b'n' as u16,
+        b'W' as u16,
+        b'v' as u16,
+        b'2' as u16,
+        b'C' as u16,
+        b'a' as u16,
+        b'p' as u16,
+        0,
+    ];
+    unsafe extern "system" fn capture_win_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: plain default window procedure for our verification top-level window.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    // Paint the parent window vivid magenta (`RGB(255, 0, 255)`) so the test can prove
+    // `CapturePreview` captures ONLY the WebView2 viewport and excludes Shaman chrome.
+    let magenta_brush = unsafe { CreateSolidBrush(COLORREF(0x00FF_00FF)) };
+    struct OwnedBrush(windows::Win32::Graphics::Gdi::HBRUSH);
+    impl Drop for OwnedBrush {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
+                }
+            }
+        }
+    }
+    let _brush_guard = OwnedBrush(magenta_brush);
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(capture_win_wndproc),
+        hInstance: HINSTANCE(hinstance.0),
+        hbrBackground: magenta_brush,
+        lpszClassName: PCWSTR::from_raw(CAPTURE_WIN_CLASS.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    struct OwnedWindow(HWND);
+    impl Drop for OwnedWindow {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() && unsafe { IsWindow(Some(self.0)).as_bool() } {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    let top_hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR::from_raw(CAPTURE_WIN_CLASS.as_ptr()),
+            w!("Shaman WebView2 Capture Verification"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            -2000,
+            -2000,
+            800,
+            600,
+            None,
+            None,
+            Some(HINSTANCE(hinstance.0)),
+            None,
+        )
+    }
+    .map_err(|e| format!("Could not create capture Win32 window: {e}"))?;
+    let _top_guard = OwnedWindow(top_hwnd);
+    unsafe {
+        let _ = ShowWindow(top_hwnd, SW_SHOW);
+    }
+
+    let dpi = unsafe { GetDpiForWindow(top_hwnd) };
+    let scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
+    let phys = |css_px: f64| (css_px * scale).round() as i32;
+
+    let attach_slot = |slot: &NativeView, x: f64, y: f64, w: f64, h: f64| -> Result<(), String> {
+        let container_hwnd = match slot
+            .window_handle()
+            .map_err(|err| format!("expected Win32 container handle: {err:?}"))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(win32) => HWND(win32.hwnd.get() as *mut c_void),
+            other => return Err(format!("expected Win32 handle, got {other:?}")),
+        };
+        let clip_hwnd = unsafe { GetParent(container_hwnd) }
+            .map_err(|e| format!("Could not read Rune clip_hwnd parent: {e}"))?;
+        unsafe {
+            let _ = SetParent(clip_hwnd, Some(top_hwnd));
+            let _ = SetWindowPos(
+                clip_hwnd,
+                None,
+                phys(x),
+                phys(y),
+                phys(w),
+                phys(h),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            let _ = ShowWindow(clip_hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                container_hwnd,
+                None,
+                0,
+                0,
+                phys(w),
+                phys(h),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            let _ = ShowWindow(container_hwnd, SW_SHOWNOACTIVATE);
+        }
+        Ok(())
+    };
+
+    let html = br#"<!doctype html>
+<html>
+<head>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  .grid { display: grid; grid-template-columns: 50% 50%; grid-template-rows: 50% 50%; width: 100%; height: 100%; }
+  #filter-panel { width: 100%; height: 100%; background: rgb(220, 40, 40); display: flex; align-items: flex-start; justify-content: flex-start; }
+  #filter-panel[data-mode="mutated"] { background: rgb(30, 190, 60); }
+  #filter-select { width: 12px; height: 12px; opacity: 0.05; }
+  svg, canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+  <div class="grid">
+    <div id="filter-panel" data-mode="initial">
+      <select id="filter-select" aria-label="Series filter">
+        <option value="initial" selected>Initial</option>
+        <option value="mutated">Mutated</option>
+      </select>
+    </div>
+    <svg id="chart-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+      <rect id="svg-rect" x="0" y="0" width="100" height="100" fill="rgb(32, 96, 208)" />
+    </svg>
+    <canvas id="canvas-2d" width="200" height="150"></canvas>
+    <canvas id="canvas-gl" width="200" height="150"></canvas>
+  </div>
+  <script>
+    window.__bootCount = (window.__bootCount || 0) + 1;
+    const panel = document.getElementById('filter-panel');
+    const select = document.getElementById('filter-select');
+    const svgRect = document.getElementById('svg-rect');
+    const c2d = document.getElementById('canvas-2d');
+    const ctx2d = c2d.getContext('2d');
+    const cgl = document.getElementById('canvas-gl');
+    const gl = cgl.getContext('webgl') || cgl.getContext('experimental-webgl');
+    window.__webglActive = Boolean(gl);
+
+    function draw2d(color) {
+      ctx2d.fillStyle = color;
+      ctx2d.fillRect(0, 0, c2d.width, c2d.height);
+    }
+
+    function drawGl(r, g, b) {
+      if (gl) {
+        gl.viewport(0, 0, cgl.width, cgl.height);
+        gl.clearColor(r / 255, g / 255, b / 255, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.finish();
+      } else {
+        const fb = cgl.getContext('2d');
+        if (fb) {
+          fb.fillStyle = `rgb(${r}, ${g}, ${b})`;
+          fb.fillRect(0, 0, cgl.width, cgl.height);
+        }
+      }
+    }
+
+    function renderMode(mode) {
+      panel.dataset.mode = mode;
+      select.value = mode;
+      if (mode === 'mutated') {
+        svgRect.setAttribute('fill', 'rgb(230, 200, 32)');
+        draw2d('rgb(238, 120, 32)');
+        drawGl(145, 45, 200);
+      } else {
+        svgRect.setAttribute('fill', 'rgb(32, 96, 208)');
+        draw2d('rgb(32, 200, 208)');
+        drawGl(25, 140, 130);
+      }
+      window.__paintSeq = (window.__paintSeq || 0) + 1;
+    }
+
+    select.addEventListener('change', () => renderMode(select.value));
+    window.applyMutation = () => {
+      select.value = 'mutated';
+      select.dispatchEvent(new Event('change'));
+      return select.value + '|' + window.__bootCount;
+    };
+    renderMode('initial');
+  </script>
+</body>
+</html>"#;
+
+    let bundle = VisualDocumentBundle {
+        html: Arc::from(html.to_vec()),
+        assets: Arc::from(Vec::new()),
+    };
+    let light_theme = VisualThemeCss::from_styles(
+        &theme::styles(Theme::NEUTRAL, Form::Light),
+        Theme::NEUTRAL,
+        Form::Light,
+    );
+    let visual_id = VisualId::parse("vis_fedcba9876543210fedcba9876543210")
+        .ok_or_else(|| "parse capture visual id".to_owned())?;
+    let request_key = VisualKey {
+        session: SessionReference::new(Outlook::Local, SessionId::new()),
+        visual_id,
+    };
+
+    let slot1 = NativeView::new();
+    attach_slot(&slot1, 80.0, 80.0, 400.0, 300.0)?;
+    let mut hosted1 = host.mount_inner(
+        &slot1,
+        VisualMountRequest {
+            key: request_key.clone(),
+            title: "Capture chart 1".to_owned(),
+            bundle: bundle.clone(),
+            theme: light_theme.clone(),
+            initial_size: [400.0, 300.0],
+        },
+        Arc::new(|| {}),
+    )?;
+    wait_for_ready(&mut hosted1, Duration::from_secs(20))?;
+    hosted1.set_revealed(true);
+    let udf_dir1 = host.shared_env.current_udf_dir();
+    let webview1 = hosted1
+        .state
+        .borrow()
+        .webview
+        .clone()
+        .ok_or_else(|| "expected live ICoreWebView2 for capture window 1".to_owned())?;
+    pump_win32_messages(Duration::from_millis(350));
+
+    let webgl_active =
+        eval_js_string(&webview1, "String(window.__webglActive === true)")? == "true";
+    let initial_png = capture_live_png_sync(&mut hosted1, 1, Duration::from_secs(10))?;
+
+    // Mutate interactive filter, SVG, 2D Canvas, and WebGL Canvas without replaying JS.
+    check_eq(
+        "apply live mutation without JS replay",
+        &eval_js_string(&webview1, "window.applyMutation()")?,
+        "mutated|1",
+    )?;
+    pump_win32_messages(Duration::from_millis(300));
+
+    let mutated_png = capture_live_png_sync(&mut hosted1, 2, Duration::from_secs(10))?;
+    check_eq(
+        "capture did not replay document JS",
+        &eval_js_string(&webview1, "String(window.__bootCount)")?,
+        "1",
+    )?;
+    if initial_png == mutated_png {
+        return Err("expected mutated live capture PNG to differ from initial capture".to_owned());
+    }
+
+    // Hidden visual refuses capture cleanly without substituting anything.
+    hosted1.set_revealed(false);
+    if hosted1.capture_png(99).is_ok() {
+        return Err("expected hidden WebView2 visual to refuse live capture".to_owned());
+    }
+    hosted1.set_revealed(true);
+    pump_win32_messages(Duration::from_millis(100));
+
+    // Second independent window mounting the SAME visual captures the unmutated initial state.
+    let mut host2 = WindowsVisualHost::new();
+    let slot2 = NativeView::new();
+    attach_slot(&slot2, 120.0, 120.0, 400.0, 300.0)?;
+    let mut hosted2 = host2.mount_inner(
+        &slot2,
+        VisualMountRequest {
+            key: request_key,
+            title: "Capture chart 2".to_owned(),
+            bundle,
+            theme: light_theme,
+            initial_size: [400.0, 300.0],
+        },
+        Arc::new(|| {}),
+    )?;
+    wait_for_ready(&mut hosted2, Duration::from_secs(20))?;
+    hosted2.set_revealed(true);
+    let udf_dir2 = host2.shared_env.current_udf_dir();
+    pump_win32_messages(Duration::from_millis(350));
+
+    let window2_png = capture_live_png_sync(&mut hosted2, 3, Duration::from_secs(10))?;
+
+    drop(hosted2);
+    drop(host2);
+    drop(webview1);
+    drop(hosted1);
+    drop(host);
+    for udf in [udf_dir1, udf_dir2].into_iter().flatten() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while udf.exists() && Instant::now() < deadline {
+            pump_win32_messages(Duration::from_millis(50));
+            let _ = std::fs::remove_dir_all(&udf);
+        }
+    }
+
+    Ok(crate::LiveCaptureVerification {
+        initial_png,
+        mutated_png,
+        window2_png,
+        webgl_active,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3665,6 +4159,7 @@ mod tests {
             host.availability(),
             VisualHostAvailability::Unavailable("WebView2 runtime missing".to_owned())
         );
+        assert!(!host.supports_live_capture());
 
         let slot = NativeView::new();
         assert!(!host.ready_to_mount(&slot));
@@ -3730,5 +4225,23 @@ mod tests {
         assert_eq!(wheel_delta_points(WM_MOUSEWHEEL, 120), Some((0.0, 100.0)));
         assert_eq!(wheel_delta_points(WM_MOUSEHWHEEL, 120), Some((-100.0, 0.0)));
         assert_eq!(wheel_delta_points(WM_MOUSEWHEEL, 0), None);
+    }
+
+    #[test]
+    fn read_png_from_stream_validates_png_header_and_rejects_empty_or_invalid_streams() {
+        let mut valid_png = Vec::new();
+        valid_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        valid_png.extend_from_slice(&13u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IHDR");
+        valid_png.extend_from_slice(&64u32.to_be_bytes());
+        valid_png.extend_from_slice(&48u32.to_be_bytes());
+        let stream = create_memory_stream(&valid_png).expect("create memory stream");
+        assert_eq!(read_png_from_stream(&stream).expect("read PNG"), valid_png);
+
+        let empty = create_memory_stream(&[]).expect("create empty stream");
+        assert!(read_png_from_stream(&empty).is_err());
+
+        let garbage = create_memory_stream(b"not-a-png").expect("create garbage stream");
+        assert!(read_png_from_stream(&garbage).is_err());
     }
 }

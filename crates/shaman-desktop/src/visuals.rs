@@ -53,8 +53,10 @@ use shaman_protocol::{
     VisualId, VisualMeasurements, suggested_visual_export_filename,
 };
 
+use self::host::validate_png_bytes;
 use self::theme_css::VisualThemeCss;
 use crate::chords::is_mac_quit_or_close;
+use crate::notice_strip::{NoticeAction, StripNotice, StripNoticeId, StripNoticeKind};
 use crate::os::{
     HostedVisual, SaveFileRequest, SaveOutcome, VisualHost, VisualHostAvailability,
     VisualInstanceEvent, VisualMountRequest,
@@ -249,12 +251,23 @@ pub(crate) const VIEWER_RESTART_KEY: &str = "visual-viewer-restart";
 pub(crate) const VIEWER_MORE_KEY: &str = "visual-viewer-more";
 pub(crate) const VIEWER_CLOSE_KEY: &str = "visual-viewer-close";
 pub(crate) const VIEWER_SAVE_HTML_KEY: &str = "visual-viewer-save-html";
+pub(crate) const VIEWER_COPY_IMAGE_KEY: &str = "visual-viewer-copy-image";
+pub(crate) const VIEWER_SAVE_PNG_KEY: &str = "visual-viewer-save-png";
 pub(crate) const VIEWER_VIEW_SOURCE_KEY: &str = "visual-viewer-view-source";
 pub(crate) const VIEWER_COPY_SOURCE_KEY: &str = "visual-viewer-copy-source";
 pub(crate) const VIEWER_SOURCE_KEY: &str = "visual-viewer-source";
 pub(crate) const VIEWER_SOURCE_ERROR_KEY: &str = "visual-viewer-source-error";
 pub(crate) const VIEWER_SOURCE_RETRY_KEY: &str = "visual-viewer-source-retry";
 pub(crate) const VIEWER_STATUS_KEY: &str = "visual-viewer-status";
+pub(crate) const VIEWER_STATUS_SAVE_HTML_KEY: &str = "visual-viewer-status-save-html";
+
+/// Derives a cross-platform safe `.png` filename from a visual's title using
+/// the same sanitization rules as standalone HTML export.
+pub(crate) fn suggested_visual_png_filename(title: &str) -> String {
+    let html = suggested_visual_export_filename(title);
+    let stem = html.strip_suffix(".html").unwrap_or("visual");
+    format!("{stem}.png")
+}
 
 /// Session-scoped identity for one cached published visual still.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -289,6 +302,9 @@ pub(crate) struct VisualViewer {
     /// Brief polite or assertive status feedback inside the viewer (e.g. save
     /// confirmation or error).
     pub(crate) status: Option<String>,
+    /// When `true`, renders an explicit `"Save as HTML"` fallback button beside
+    /// [`Self::status`] (used after a live PNG capture fails at runtime).
+    pub(crate) status_offer_html: bool,
     /// Element key to return keyboard focus to when the viewer closes.
     pub(crate) returns_to: Option<String>,
 }
@@ -326,6 +342,25 @@ struct PendingVisualExport {
     visual_id: VisualId,
     title: String,
     in_viewer: bool,
+}
+
+/// Destination for a window-local live visual PNG snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VisualCaptureDestination {
+    CopyImage,
+    SavePng,
+}
+
+/// In-flight native live viewport PNG capture owned strictly by this window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingVisualCapture {
+    request_id: u64,
+    session: SessionReference,
+    visual: PublishVisualResult,
+    instance_key: String,
+    title: String,
+    in_viewer: bool,
+    destination: VisualCaptureDestination,
 }
 
 /// Estimates the initial live viewport dimensions when mounting directly inside
@@ -382,6 +417,8 @@ pub(crate) struct PollLiveOutcome {
     pub(crate) escaped: Vec<String>,
     pub(crate) wheel_deltas: Vec<(String, f32, f32)>,
     pub(crate) failed_activations: Vec<String>,
+    pub(crate) failed_instances: Vec<(String, String)>,
+    pub(crate) captured: Vec<(String, u64, Result<Vec<u8>, String>)>,
     pub(crate) focus_expanded_live: bool,
 }
 
@@ -401,6 +438,9 @@ pub(crate) struct VisualStore {
     doc_failures: HashMap<VisualKey, (String, bool)>,
     pending_exports: HashMap<VisualExportRequest, PendingVisualExport>,
     next_export_request: u64,
+    pending_captures: HashMap<u64, PendingVisualCapture>,
+    next_capture_request: u64,
+    capture_failure_notices: u64,
     visible_cards: Vec<VisibleVisualCard>,
     display_mode: VisualDisplayMode,
     activated_cards: HashMap<String, VisualKey>,
@@ -446,6 +486,9 @@ impl VisualStore {
             doc_failures: HashMap::new(),
             pending_exports: HashMap::new(),
             next_export_request: 1,
+            pending_captures: HashMap::new(),
+            next_capture_request: 1,
+            capture_failure_notices: 0,
             visible_cards: Vec::new(),
             display_mode: VisualDisplayMode::default(),
             activated_cards: HashMap::new(),
@@ -600,6 +643,42 @@ impl VisualStore {
         self.pending_exports.len() != before
     }
 
+    /// Drops any in-flight live viewport PNG captures whose Session is no
+    /// longer open.
+    fn cancel_captures_not_in(&mut self, open: Option<&SessionReference>) -> bool {
+        let before = self.pending_captures.len();
+        self.pending_captures
+            .retain(|_, pending| open.is_some_and(|session| session == &pending.session));
+        self.pending_captures.len() != before
+    }
+
+    /// Drops any in-flight live viewport PNG captures belonging to `instance_key`.
+    fn cancel_captures_for_instance(&mut self, instance_key: &str) {
+        self.pending_captures
+            .retain(|_, pending| pending.instance_key != instance_key);
+    }
+
+    /// Drops any in-flight live viewport PNG captures initiated from the expanded viewer.
+    fn cancel_viewer_captures(&mut self) {
+        self.pending_captures
+            .retain(|_, pending| !pending.in_viewer);
+    }
+
+    /// Removes and returns every in-flight live viewport PNG capture belonging
+    /// to `instance_key` (used when an instance fails closed mid-capture).
+    fn drain_captures_for_instance(&mut self, instance_key: &str) -> Vec<PendingVisualCapture> {
+        let matching: Vec<u64> = self
+            .pending_captures
+            .iter()
+            .filter(|(_, pending)| pending.instance_key == instance_key)
+            .map(|(&id, _)| id)
+            .collect();
+        matching
+            .into_iter()
+            .filter_map(|id| self.pending_captures.remove(&id))
+            .collect()
+    }
+
     pub(crate) fn state_of(&self, key: &VisualKey) -> PictureState<'_> {
         self.held.state_of(key)
     }
@@ -630,6 +709,16 @@ impl VisualStore {
         instances
             .get(card_key)
             .is_some_and(|instance| matches!(instance.status, LiveVisualStatus::Ready))
+    }
+
+    /// Whether `card_key` currently has a ready, non-suspended live viewport
+    /// that can be snapshotted without replaying JavaScript or substituting the
+    /// stored still.
+    pub(crate) fn has_live_capturable_instance(&self, card_key: &str) -> bool {
+        let instances = self.live_instances.borrow();
+        instances.get(card_key).is_some_and(|instance| {
+            matches!(instance.status, LiveVisualStatus::Ready) && !instance.suspended
+        })
     }
 
     /// Whether `card_key` has been activated on demand or already has a live
@@ -667,6 +756,7 @@ impl VisualStore {
                 // page scripts.
                 self.live_instances.borrow_mut().clear();
                 self.activated_cards.clear();
+                self.pending_captures.clear();
                 self.interactive_focus = None;
                 self.cancel_inline_document_fetches();
             }
@@ -1055,6 +1145,8 @@ impl VisualStore {
                 escaped,
                 wheel_deltas: Vec::new(),
                 failed_activations,
+                failed_instances: Vec::new(),
+                captured: Vec::new(),
                 focus_expanded_live: false,
             };
         }
@@ -1071,6 +1163,7 @@ impl VisualStore {
             let shrunk = instances.len() != before;
             drop(instances);
             if shrunk {
+                self.pending_captures.clear();
                 self.interactive_focus = None;
                 self.bump_live_revision();
                 changed = true;
@@ -1080,6 +1173,8 @@ impl VisualStore {
                 escaped,
                 wheel_deltas: Vec::new(),
                 failed_activations,
+                failed_instances: Vec::new(),
+                captured: Vec::new(),
                 focus_expanded_live: false,
             };
         }
@@ -1395,11 +1490,13 @@ impl VisualStore {
             changed = true;
         }
 
-        // Drain readiness / escape / wheel / failure events from mounted web views.
+        // Drain readiness / escape / wheel / capture / failure events from mounted web views.
         let mut status_changed = false;
         let mut failed_on_demand_cards: Vec<(String, String)> = Vec::new();
+        let mut failed_instances: Vec<(String, String)> = Vec::new();
         let mut failed_keys: Vec<String> = Vec::new();
         let mut wheel_deltas: Vec<(String, f32, f32)> = Vec::new();
+        let mut captured: Vec<(String, u64, Result<Vec<u8>, String>)> = Vec::new();
         {
             let mut instances = self.live_instances.borrow_mut();
             for (card_key, instance) in instances.iter_mut() {
@@ -1437,9 +1534,13 @@ impl VisualStore {
                         VisualInstanceEvent::WheelDelta { dx, dy } => {
                             wheel_deltas.push((card_key.clone(), dx, dy));
                         }
+                        VisualInstanceEvent::Captured { request_id, result } => {
+                            captured.push((card_key.clone(), request_id, result));
+                        }
                         VisualInstanceEvent::Failed(reason) => {
                             // Fail closed: tear down the native web view and fall back to the still.
                             instance.hosted = None;
+                            failed_instances.push((card_key.clone(), reason.clone()));
                             if display_mode == VisualDisplayMode::OnDemand {
                                 failed_on_demand_cards.push((card_key.clone(), reason));
                             } else {
@@ -1474,6 +1575,8 @@ impl VisualStore {
             escaped,
             wheel_deltas,
             failed_activations,
+            failed_instances,
+            captured,
             focus_expanded_live,
         }
     }
@@ -1508,6 +1611,7 @@ impl VisualStore {
             }
         };
         if restarted {
+            self.cancel_captures_for_instance(card_key);
             if !expanded && self.interactive_focus.as_deref() == Some(card_key) {
                 self.interactive_focus = None;
             }
@@ -1525,6 +1629,7 @@ impl VisualStore {
         self.doc_pending_keys.clear();
         self.doc_failures.retain(|_, (_, transient)| !*transient);
         self.pending_exports.clear();
+        self.pending_captures.clear();
         self.activated_cards.clear();
         self.open_session_for_activations = None;
         self.pending_activate = None;
@@ -1578,6 +1683,7 @@ impl VisualStore {
 
     pub(crate) fn close_viewer_quietly(&mut self) {
         if let Some(viewer) = self.viewer.take() {
+            self.cancel_viewer_captures();
             self.viewer_zoom.reset();
             if let Some(instance) = self
                 .live_instances
@@ -1645,6 +1751,9 @@ impl VisualStore {
             renames.apply_reference(&mut instance.key.session);
         }
         for pending in self.pending_exports.values_mut() {
+            renames.apply_reference(&mut pending.session);
+        }
+        for pending in self.pending_captures.values_mut() {
             renames.apply_reference(&mut pending.session);
         }
         for key in self.activated_cards.values_mut() {
@@ -1758,6 +1867,15 @@ impl Window {
         self.model.settings().visuals.display
     }
 
+    /// Whether `instance_key` currently has a live, visible, non-suspended
+    /// viewport whose native host reliably captures live PNG snapshots.
+    pub(crate) fn can_capture_live_visual(&self, instance_key: &str) -> bool {
+        self.services.visual_host.availability() == VisualHostAvailability::Available
+            && self.services.visual_host.supports_live_capture()
+            && self.visual_display_mode() != VisualDisplayMode::Static
+            && self.visuals.has_live_capturable_instance(instance_key)
+    }
+
     /// Whether inline card `card_key` currently offers an on-demand activation
     /// action (mode is `OnDemand`, platform host is available, and the card is
     /// not yet activated or mounted).
@@ -1855,9 +1973,24 @@ impl Window {
             instance_key,
             show_source: false,
             status: None,
+            status_offer_html: false,
             returns_to,
         });
         let _ = self.run_command(SemanticCommandId::VisualOpen, tx);
+    }
+
+    /// Stages `target` and dispatches [`SemanticCommandId::VisualCopyImage`]
+    /// through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_copy_image(&mut self, target: VisualActionTarget, tx: &mut Tx) {
+        self.visuals.pending_action = Some(target);
+        let _ = self.run_command(SemanticCommandId::VisualCopyImage, tx);
+    }
+
+    /// Stages `target` and dispatches [`SemanticCommandId::VisualSavePng`]
+    /// through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_save_png(&mut self, target: VisualActionTarget, tx: &mut Tx) {
+        self.visuals.pending_action = Some(target);
+        let _ = self.run_command(SemanticCommandId::VisualSavePng, tx);
     }
 
     /// Stages `visual` in `session` and dispatches
@@ -2073,7 +2206,11 @@ impl Window {
         {
             viewer.show_source = !viewer.show_source;
             viewer.status = None;
+            viewer.status_offer_html = false;
             let show_source = viewer.show_source;
+            if show_source {
+                self.visuals.cancel_viewer_captures();
+            }
             let key = VisualKey {
                 session: target.session,
                 visual_id: target.visual.visual_id,
@@ -2118,6 +2255,240 @@ impl Window {
         self.services.clipboard.copy(tx, source_text);
         self.report_visual_feedback("Copied source", true, false, tx);
         true
+    }
+
+    /// Executes [`SemanticCommandId::VisualCopyImage`]: captures the current
+    /// live viewport of the staged (or expanded) interactive visual as a PNG
+    /// image and writes it to this machine's clipboard. Never substitutes the
+    /// published still.
+    pub(crate) fn run_visual_copy_image_command(&mut self, tx: &mut Tx) -> bool {
+        self.run_visual_capture_command(VisualCaptureDestination::CopyImage, tx)
+    }
+
+    /// Executes [`SemanticCommandId::VisualSavePng`]: captures the current live
+    /// viewport of the staged (or expanded) interactive visual as a PNG image
+    /// and saves it on this viewing device via the native Save dialog. Never
+    /// substitutes the published still.
+    pub(crate) fn run_visual_save_png_command(&mut self, tx: &mut Tx) -> bool {
+        self.run_visual_capture_command(VisualCaptureDestination::SavePng, tx)
+    }
+
+    fn run_visual_capture_command(
+        &mut self,
+        destination: VisualCaptureDestination,
+        tx: &mut Tx,
+    ) -> bool {
+        let target = self.visuals.pending_action.take().or_else(|| {
+            self.visuals
+                .viewer
+                .as_ref()
+                .filter(|viewer| !viewer.show_source)
+                .map(|viewer| VisualActionTarget {
+                    session: viewer.session.clone(),
+                    visual: viewer.visual.clone(),
+                    display_title: viewer.display_title.clone(),
+                    instance_key: viewer.instance_key.clone(),
+                    returns_to: viewer.returns_to.clone(),
+                    in_viewer: true,
+                })
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        if self.model.open().reference() != Some(&target.session) {
+            return false;
+        }
+        if target.in_viewer
+            && self.visuals.viewer.as_ref().is_none_or(|viewer| {
+                viewer.show_source || viewer.instance_key != target.instance_key
+            })
+        {
+            return false;
+        }
+        if !self.can_capture_live_visual(&target.instance_key) {
+            return false;
+        }
+
+        let request_id = self.visuals.next_capture_request;
+        self.visuals.next_capture_request =
+            self.visuals.next_capture_request.wrapping_add(1).max(1);
+        let pending = PendingVisualCapture {
+            request_id,
+            session: target.session.clone(),
+            visual: target.visual.clone(),
+            instance_key: target.instance_key.clone(),
+            title: target.visual.title.clone(),
+            in_viewer: target.in_viewer,
+            destination,
+        };
+
+        let start_result = {
+            let mut instances = self.visuals.live_instances.borrow_mut();
+            match instances.get_mut(&target.instance_key) {
+                Some(instance)
+                    if matches!(instance.status, LiveVisualStatus::Ready)
+                        && !instance.suspended =>
+                {
+                    match instance.hosted.as_mut() {
+                        Some(hosted) => hosted.capture_png(request_id),
+                        None => Err("Live visual capture is unavailable on this host.".to_owned()),
+                    }
+                }
+                _ => Err("The live visual is not currently visible to capture.".to_owned()),
+            }
+        };
+
+        match start_result {
+            Ok(()) => {
+                self.notices
+                    .withdraw_kind(&StripNoticeKind::VisualCaptureFailure);
+                if target.in_viewer
+                    && let Some(viewer) = self.visuals.viewer.as_mut()
+                {
+                    viewer.status_offer_html = false;
+                }
+                self.visuals.pending_captures.insert(request_id, pending);
+                true
+            }
+            Err(err) => {
+                self.handle_visual_capture_failure(&pending, err, tx);
+                true
+            }
+        }
+    }
+
+    fn finish_live_visual_capture(
+        &mut self,
+        card_key: &str,
+        request_id: u64,
+        result: Result<Vec<u8>, String>,
+        tx: &mut Tx,
+    ) {
+        let Some(pending) = self.visuals.pending_captures.remove(&request_id) else {
+            return;
+        };
+        if pending.instance_key != card_key
+            || self.model.open().reference() != Some(&pending.session)
+        {
+            return;
+        }
+        if pending.in_viewer
+            && self.visuals.viewer.as_ref().is_none_or(|viewer| {
+                viewer.show_source
+                    || viewer.session != pending.session
+                    || viewer.instance_key != pending.instance_key
+            })
+        {
+            return;
+        }
+        let png = match result.and_then(|bytes| validate_png_bytes(&bytes).map(|_| bytes)) {
+            Ok(png) => png,
+            Err(err) => {
+                self.handle_visual_capture_failure(&pending, err, tx);
+                return;
+            }
+        };
+
+        self.notices
+            .withdraw_kind(&StripNoticeKind::VisualCaptureFailure);
+        if pending.in_viewer
+            && let Some(viewer) = self.visuals.viewer.as_mut()
+        {
+            viewer.status_offer_html = false;
+        }
+
+        match pending.destination {
+            VisualCaptureDestination::CopyImage => {
+                self.services.clipboard.copy_image(tx, png);
+                let msg = if pending.in_viewer {
+                    "Copied image"
+                } else {
+                    "Copied visual image"
+                };
+                self.report_visual_feedback(msg, pending.in_viewer, false, tx);
+            }
+            VisualCaptureDestination::SavePng => {
+                let save_request = SaveFileRequest {
+                    title: "Save visual as PNG".to_owned(),
+                    file_name: suggested_visual_png_filename(&pending.title),
+                    filter_name: "PNG image".to_owned(),
+                    extension: "png".to_owned(),
+                };
+                let in_viewer = pending.in_viewer;
+                let immediate = self.services.save_file.save(
+                    tx,
+                    save_request,
+                    png,
+                    Box::new(move |window, outcome, tx| {
+                        window.finish_visual_png_save(outcome, in_viewer, tx);
+                    }),
+                );
+                if let Some(outcome) = immediate {
+                    self.finish_visual_png_save(outcome, in_viewer, tx);
+                }
+            }
+        }
+    }
+
+    fn finish_visual_png_save(&mut self, outcome: SaveOutcome, in_viewer: bool, tx: &mut Tx) {
+        match outcome {
+            SaveOutcome::Saved(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("visual.png");
+                self.report_visual_feedback(format!("Saved {name}"), in_viewer, false, tx);
+            }
+            SaveOutcome::Cancelled => {
+                if in_viewer && let Some(viewer) = self.visuals.viewer.as_mut() {
+                    viewer.status = None;
+                    viewer.status_offer_html = false;
+                }
+            }
+            SaveOutcome::Failed(err) => {
+                self.report_visual_feedback(
+                    format!("Could not save visual PNG: {err}"),
+                    in_viewer,
+                    true,
+                    tx,
+                );
+            }
+        }
+    }
+
+    fn handle_visual_capture_failure(
+        &mut self,
+        pending: &PendingVisualCapture,
+        err: String,
+        tx: &mut Tx,
+    ) {
+        let message =
+            format!("Could not capture live visual: {err} Save as standalone HTML instead.");
+        if pending.in_viewer
+            && let Some(viewer) = self.visuals.viewer.as_mut()
+            && viewer.session == pending.session
+            && viewer.instance_key == pending.instance_key
+        {
+            viewer.status = Some(message.clone());
+            viewer.status_offer_html = true;
+            self.visuals.bump_live_revision();
+            tx.announce(message, LiveRegion::Assertive);
+            return;
+        }
+        self.visuals.capture_failure_notices =
+            self.visuals.capture_failure_notices.saturating_add(1);
+        let id = self.visuals.capture_failure_notices;
+        self.notices.raise(StripNotice {
+            kind: StripNoticeKind::VisualCaptureFailure,
+            id: StripNoticeId::VisualCaptureFailure(id),
+            severity: shaman_client_model::notice::NoticeSeverity::Warning,
+            text: message.clone(),
+            action: Some(NoticeAction::SaveVisualHtml {
+                session: pending.session.clone(),
+                visual: Box::new(pending.visual.clone()),
+            }),
+        });
+        tx.announce(message, LiveRegion::Assertive);
     }
 
     /// Executes [`SemanticCommandId::VisualViewerClose`] if the visual viewer
@@ -2234,6 +2605,7 @@ impl Window {
             instance_key,
             show_source,
             status: None,
+            status_offer_html: false,
             returns_to,
         });
         self.visuals.bump_live_revision();
@@ -2357,13 +2729,14 @@ impl Window {
         let can_activate = !in_viewer
             && !target.instance_key.starts_with("viewer-")
             && self.can_activate_visual_card(&target.instance_key);
-        let source_label = if in_viewer
+        let showing_source = in_viewer
             && self
                 .visuals
                 .viewer
                 .as_ref()
-                .is_some_and(|viewer| viewer.show_source)
-        {
+                .is_some_and(|viewer| viewer.show_source);
+        let can_capture = !showing_source && self.can_capture_live_visual(&target.instance_key);
+        let source_label = if showing_source {
             "View preview"
         } else {
             "View source"
@@ -2395,6 +2768,17 @@ impl Window {
                 SemanticCommandId::VisualRestart.as_str(),
                 "Restart",
             ));
+        }
+        if can_capture {
+            menu = menu
+                .item(PopupItem::new(
+                    SemanticCommandId::VisualCopyImage.as_str(),
+                    "Copy image",
+                ))
+                .item(PopupItem::new(
+                    SemanticCommandId::VisualSavePng.as_str(),
+                    "Save as PNG",
+                ));
         }
         menu = menu
             .item(PopupItem::new(
@@ -2454,6 +2838,10 @@ impl Window {
                 );
             } else if id == SemanticCommandId::VisualRestart.as_str() {
                 window.dispatch_visual_restart(target.instance_key.clone(), tx);
+            } else if id == SemanticCommandId::VisualCopyImage.as_str() {
+                window.dispatch_visual_copy_image(target.clone(), tx);
+            } else if id == SemanticCommandId::VisualSavePng.as_str() {
+                window.dispatch_visual_save_png(target.clone(), tx);
             } else if id == SemanticCommandId::VisualSaveHtml.as_str() {
                 window.dispatch_visual_save_html(
                     target.session.clone(),
@@ -2598,6 +2986,7 @@ impl Window {
             SaveOutcome::Cancelled => {
                 if in_viewer && let Some(viewer) = self.visuals.viewer.as_mut() {
                     viewer.status = None;
+                    viewer.status_offer_html = false;
                 }
             }
             SaveOutcome::Failed(err) => {
@@ -2626,6 +3015,7 @@ impl Window {
         };
         if in_viewer && let Some(viewer) = self.visuals.viewer.as_mut() {
             viewer.status = Some(message.clone());
+            viewer.status_offer_html = false;
         } else {
             self.model.say(message.clone());
         }
@@ -2639,6 +3029,7 @@ impl Window {
         let Some(viewer) = self.visuals.viewer.take() else {
             return;
         };
+        self.visuals.cancel_viewer_captures();
         self.visuals.viewer_zoom.reset();
         if let Some(instance) = self
             .visuals
@@ -2679,6 +3070,11 @@ impl Window {
         if self.visuals.cancel_exports_not_in(open_session.as_ref()) {
             changed = true;
         }
+        if self.visuals.cancel_captures_not_in(open_session.as_ref()) {
+            changed = true;
+        }
+        self.notices
+            .withdraw_visual_capture_not_in(open_session.as_ref());
         let fallback_form = self.pinned().unwrap_or(Form::Light);
         let display_mode = self.visual_display_mode();
         let row_count = self.model.transcript_rows().map_or(0, |rows| rows.len());
@@ -2699,6 +3095,16 @@ impl Window {
             self.viewport,
         );
         changed |= outcome.changed;
+        for (card_key, reason) in outcome.failed_instances {
+            for pending in self.visuals.drain_captures_for_instance(&card_key) {
+                self.handle_visual_capture_failure(&pending, reason.clone(), tx);
+                changed = true;
+            }
+        }
+        for (card_key, request_id, result) in outcome.captured {
+            self.finish_live_visual_capture(&card_key, request_id, result, tx);
+            changed = true;
+        }
         for reason in outcome.failed_activations {
             self.report_visual_feedback(
                 format!("Could not load interactive visual: {reason}"),
@@ -3413,7 +3819,8 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
     if !viewer_state.show_source
         && let Some((slot, ready)) = window.visuals.live_slot(&viewer_state.instance_key)
     {
-        let header = live_viewer_header(viewer_state, ready, &viewer_target, kit);
+        let can_capture = ready && window.can_capture_live_visual(&viewer_state.instance_key);
+        let header = live_viewer_header(viewer_state, ready, can_capture, &viewer_target, kit);
         let body = if ready {
             el().key(VIEWER_LIVE_KEY)
                 .w_full()
@@ -3782,10 +4189,13 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
 }
 
 /// Prominent header inside the expanded live interactive viewer showing title,
-/// description, dimensions, Restart, Save as HTML, View source, More, and Close.
+/// description, dimensions, Restart, optional Copy image & Save as PNG (only
+/// when the native host reliably captures the current viewport), Save as HTML,
+/// View source, More, and Close.
 fn live_viewer_header(
     viewer_state: &VisualViewer,
     ready: bool,
+    can_capture: bool,
     target: &VisualActionTarget,
     kit: &Kit,
 ) -> El {
@@ -3879,6 +4289,31 @@ fn live_viewer_header(
             .label(format!("Restart visual: {display_title}"));
         top = top.child(restart);
     }
+    if can_capture {
+        let copy_target = target.clone();
+        let copy_img = Button::new("Copy image")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.dispatch_visual_copy_image(copy_target.clone(), tx);
+            })
+            .build(kit)
+            .key(VIEWER_COPY_IMAGE_KEY)
+            .label(format!("Copy image, {display_title}"));
+
+        let save_png_target = target.clone();
+        let save_png = Button::new("Save as PNG")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.dispatch_visual_save_png(save_png_target.clone(), tx);
+            })
+            .build(kit)
+            .key(VIEWER_SAVE_PNG_KEY)
+            .label(format!("Save as PNG, {display_title}"));
+
+        top = top.child(copy_img).child(save_png);
+    }
     top = top
         .child(save_btn)
         .child(source_btn)
@@ -3907,16 +4342,58 @@ fn live_viewer_header(
                 .wrap()
                 .min_w(0.0),
         );
-    if let Some(status) = viewer_state.status.as_ref() {
-        card = card.child(
+    if let Some(status_row) = viewer_status_row(viewer_state, kit) {
+        card = card.child(status_row);
+    }
+    card
+}
+
+fn viewer_status_row(viewer_state: &VisualViewer, kit: &Kit) -> Option<El> {
+    let status = viewer_state.status.as_ref()?;
+    if viewer_state.status_offer_html {
+        let save_session = viewer_state.session.clone();
+        let save_visual = viewer_state.visual.clone();
+        let display_title = &viewer_state.display_title;
+        let offer_btn = Button::new("Save as HTML")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.dispatch_visual_save_html(
+                    save_session.clone(),
+                    save_visual.clone(),
+                    true,
+                    tx,
+                );
+            })
+            .build(kit)
+            .key(VIEWER_STATUS_SAVE_HTML_KEY)
+            .label(format!("Save as HTML instead, {display_title}"));
+        Some(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(status.clone())
+                        .key(VIEWER_STATUS_KEY)
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(offer_btn),
+        )
+    } else {
+        Some(
             text(status.clone())
                 .key(VIEWER_STATUS_KEY)
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .wrap(),
-        );
+        )
     }
-    card
 }
 
 /// Prominent header card pinned over the visual still preview showing the
@@ -4057,14 +4534,8 @@ fn header_card_inner(
                 .wrap()
                 .min_w(0.0),
         );
-    if let Some(status) = viewer_state.status.as_ref() {
-        card = card.child(
-            text(status.clone())
-                .key(VIEWER_STATUS_KEY)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap(),
-        );
+    if let Some(status_row) = viewer_status_row(viewer_state, kit) {
+        card = card.child(status_row);
     }
     card
 }

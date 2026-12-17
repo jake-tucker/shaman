@@ -297,6 +297,24 @@ fn normalize_asset_path(raw: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
+/// Validates that `bytes` begins with a complete PNG signature and `IHDR` header
+/// describing non-zero image dimensions `(width, height)`.
+pub(crate) fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE {
+        return Err("Snapshot did not contain valid PNG image data.".to_owned());
+    }
+    if &bytes[12..16] != b"IHDR" {
+        return Err("Snapshot PNG header was malformed.".to_owned());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err("Snapshot PNG had zero dimensions.".to_owned());
+    }
+    Ok((width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +501,23 @@ mod tests {
             VISUAL_HTTPS_DOCUMENT_URL,
             false
         ));
+    }
+
+    #[test]
+    fn validate_png_bytes_accepts_valid_png_and_rejects_empty_or_corrupt_data() {
+        let mut valid = Vec::new();
+        valid.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        valid.extend_from_slice(&13u32.to_be_bytes());
+        valid.extend_from_slice(b"IHDR");
+        valid.extend_from_slice(&320u32.to_be_bytes());
+        valid.extend_from_slice(&180u32.to_be_bytes());
+        assert_eq!(validate_png_bytes(&valid), Ok((320, 180)));
+
+        assert!(validate_png_bytes(&[]).is_err());
+        assert!(validate_png_bytes(b"not a png").is_err());
+
+        let mut zero_w = valid.clone();
+        zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(validate_png_bytes(&zero_w).is_err());
     }
 }

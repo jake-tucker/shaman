@@ -377,6 +377,7 @@ fn rename_origins_rekeys_cached_stills_in_flight_fetches_and_open_viewer() {
         visual: published,
         show_source: false,
         status: None,
+        status_offer_html: false,
         returns_to: None,
     });
 
@@ -4781,4 +4782,693 @@ fn native_wheel_delta_events_scroll_transcript_repeatedly_when_unfocused_and_ign
         (y_after_expanded - y_before_expanded).abs() < 0.5,
         "expanded visual must not scroll the transcript ({y_before_expanded} -> {y_after_expanded})"
     );
+}
+
+/// Opens a Session with one placed published visual, completes its still +
+/// document fetches, and waits until its live interactive instance is mounted
+/// and `Ready`.
+fn open_with_live_visual(
+    origin: Outlook,
+    still_png: &[u8],
+) -> (
+    Opened,
+    Replies,
+    SessionReference,
+    String,
+    PublishVisualResult,
+    usize,
+) {
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+        }),
+    );
+    asked(&mut replies);
+
+    let published = sample_published();
+    let activity_id = ActivityId::new();
+    let output_json = serde_json::to_string(&published).expect("serialize published");
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(origin, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Visual capture session");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    snapshot.activities.push(Activity::ToolCall {
+        id: activity_id,
+        turn_id,
+        status: ActivityStatus::Completed,
+        name: PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(BROKER_SERVER_NAME.to_owned()),
+        input: "{\"preview_id\":\"pv_test\",\"title\":\"Build latency\"}".to_owned(),
+        input_truncated: false,
+        output: output_json,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    });
+    snapshot
+        .transcript
+        .push(TranscriptItem::Activity { activity_id });
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "Here is the chart:\n\n{}\n\nDone.",
+            published.markdown_reference
+        ),
+    );
+    let listed = fixtures::listed(&session, "Visual capture session");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+
+    // Feed still + document bundle fetches issued for the visible placed card.
+    let pending = asked(&mut replies);
+    let mut still_reqs = Vec::new();
+    let mut doc_reqs = Vec::new();
+    for ask in pending {
+        match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => {
+                still_reqs.push(request);
+            }
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) => {
+                doc_reqs.push(request);
+            }
+            _ => {}
+        }
+    }
+    for req in still_reqs {
+        hand(
+            &mut opened.rt,
+            RuntimeEvent::VisualStillFetched {
+                request: req,
+                result: Ok(VisualStillBytes(Arc::from(still_png.to_vec()))),
+            },
+        );
+    }
+    for req in doc_reqs {
+        hand(
+            &mut opened.rt,
+            RuntimeEvent::VisualDocumentFetched {
+                request: req,
+                result: Ok(VisualDocumentBundle {
+                    html: Arc::from(b"<!doctype html><html><body>Live</body></html>".to_vec()),
+                    assets: Arc::from(Vec::new()),
+                }),
+            },
+        );
+    }
+    settle(&mut opened.rt);
+    asked(&mut replies);
+
+    let mounts = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts.len(), 1, "expected one mounted live visual");
+    assert!(
+        opened.rt.state.visuals.has_live_instance(&card_key),
+        "expected mounted visual to reach Ready"
+    );
+    (
+        opened,
+        replies,
+        session_ref,
+        card_key,
+        published,
+        mounts[0].id,
+    )
+}
+
+#[test]
+fn suggested_visual_png_filename_sanitizes_titles_and_reserved_names() {
+    assert_eq!(
+        super::suggested_visual_png_filename("Build latency"),
+        "build-latency.png"
+    );
+    assert_eq!(
+        super::suggested_visual_png_filename("Latency [p95] / Comparison"),
+        "latency-p95-comparison.png"
+    );
+    assert_eq!(
+        super::suggested_visual_png_filename("../../../etc/passwd"),
+        "etc-passwd.png"
+    );
+    assert_eq!(super::suggested_visual_png_filename("CON"), "visual.png");
+    assert_eq!(
+        super::suggested_visual_png_filename("   !!!   "),
+        "visual.png"
+    );
+}
+
+#[test]
+fn live_visual_inline_and_expanded_actions_copy_and_save_live_png_never_substituting_still() {
+    let still_png = solid_png(8, 8, [0x11, 0x22, 0x33]);
+    let live_inline_png = solid_png(16, 12, [0xdd, 0x44, 0x22]);
+    let live_expanded_png = solid_png(24, 18, [0x22, 0xcc, 0x66]);
+    assert_ne!(still_png, live_inline_png);
+    assert_ne!(live_inline_png, live_expanded_png);
+
+    // Use a remote Outlook to confirm live capture stays strictly local to this window
+    // and never issues any server/runtime request.
+    let (mut opened, mut replies, _session_ref, card_key, _published, mount_id) =
+        open_with_live_visual(Outlook::Remote("studio".to_owned()), &still_png);
+    opened
+        .recorded
+        .visual_host
+        .set_capture_result(mount_id, Ok(live_inline_png.clone()));
+
+    // 1. Inline More menu offers Copy image & Save as PNG alongside Restart and Save as HTML.
+    let more_key = inline_more_key(&card_key);
+    press(&mut opened.rt, &more_key);
+    let inline_items = popup_items(&opened.rt);
+    assert!(
+        inline_items.contains(&(
+            SemanticCommandId::VisualCopyImage.as_str().to_owned(),
+            "Copy image".to_owned()
+        )),
+        "inline More menu must offer Copy image when live capture is available: {inline_items:?}"
+    );
+    assert!(
+        inline_items.contains(&(
+            SemanticCommandId::VisualSavePng.as_str().to_owned(),
+            "Save as PNG".to_owned()
+        )),
+        "inline More menu must offer Save as PNG when live capture is available: {inline_items:?}"
+    );
+
+    // Copy image from inline More menu writes the LIVE PNG (never the published still) with zero runtime requests.
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("resolve inline Copy image");
+    settle(&mut opened.rt);
+    assert!(
+        asked(&mut replies).is_empty(),
+        "live visual capture must stay local to the desktop window"
+    );
+    assert_eq!(
+        opened.recorded.copied_images.borrow().as_slice(),
+        std::slice::from_ref(&live_inline_png)
+    );
+    assert_ne!(opened.recorded.copied_images.borrow()[0], still_png);
+
+    // 2. Save as PNG from inline secondary-press context menu saves the LIVE PNG locally without auto-opening.
+    let png_path = std::env::temp_dir().join("build-latency.png");
+    opened
+        .recorded
+        .posed_saves
+        .borrow_mut()
+        .push_back(Ok(Some(png_path)));
+    secondary_press(&mut opened.rt, &card_key);
+    assert!(
+        popup_item_ids(&opened.rt).contains(&SemanticCommandId::VisualSavePng.as_str().to_owned())
+    );
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualSavePng.as_str()))
+        .expect("resolve inline Save as PNG");
+    settle(&mut opened.rt);
+    assert!(asked(&mut replies).is_empty());
+    {
+        let saves = opened.recorded.save_requests.borrow();
+        assert_eq!(saves.len(), 1);
+        assert_eq!(saves[0].request.title, "Save visual as PNG");
+        assert_eq!(saves[0].request.file_name, "build-latency.png");
+        assert_eq!(saves[0].request.filter_name, "PNG image");
+        assert_eq!(saves[0].request.extension, "png");
+        assert_eq!(saves[0].bytes, live_inline_png);
+        assert_ne!(saves[0].bytes, still_png);
+    }
+    assert!(opened.recorded.opened.borrow().is_empty());
+    assert!(opened.recorded.revealed.borrow().is_empty());
+
+    // 3. Expand into the full-window live viewer: Copy image and Save as PNG buttons carry accessible roles + labels.
+    let expand_key = super::inline_expand_key_for_card(&card_key);
+    press(&mut opened.rt, &expand_key);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    let copy_btn = element(&opened.rt, super::VIEWER_COPY_IMAGE_KEY);
+    assert_eq!(copy_btn.role, "button");
+    assert_eq!(copy_btn.label.as_deref(), Some("Copy image, Build latency"));
+    let save_png_btn = element(&opened.rt, super::VIEWER_SAVE_PNG_KEY);
+    assert_eq!(save_png_btn.role, "button");
+    assert_eq!(
+        save_png_btn.label.as_deref(),
+        Some("Save as PNG, Build latency")
+    );
+
+    // Expanded More menu also offers Copy image and Save as PNG.
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    let viewer_items = popup_items(&opened.rt);
+    assert!(viewer_items.contains(&(
+        SemanticCommandId::VisualCopyImage.as_str().to_owned(),
+        "Copy image".to_owned()
+    )));
+    assert!(viewer_items.contains(&(
+        SemanticCommandId::VisualSavePng.as_str().to_owned(),
+        "Save as PNG".to_owned()
+    )));
+    opened
+        .rt
+        .resolve_popup(None)
+        .expect("dismiss viewer More menu");
+    settle(&mut opened.rt);
+
+    // Update live state in the expanded viewport and capture via expanded buttons.
+    opened
+        .recorded
+        .visual_host
+        .set_capture_result(mount_id, Ok(live_expanded_png.clone()));
+    press(&mut opened.rt, super::VIEWER_COPY_IMAGE_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.copied_images.borrow().len(), 2);
+    assert_eq!(opened.recorded.copied_images.borrow()[1], live_expanded_png);
+    assert_eq!(text_of(&opened.rt, VIEWER_STATUS_KEY), "Copied image");
+
+    let expanded_png_path = std::env::temp_dir().join("expanded-latency.png");
+    opened
+        .recorded
+        .posed_saves
+        .borrow_mut()
+        .push_back(Ok(Some(expanded_png_path)));
+    press(&mut opened.rt, super::VIEWER_SAVE_PNG_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.save_requests.borrow().len(), 2);
+    assert_eq!(
+        opened.recorded.save_requests.borrow()[1].bytes,
+        live_expanded_png
+    );
+    assert_eq!(
+        text_of(&opened.rt, VIEWER_STATUS_KEY),
+        "Saved expanded-latency.png"
+    );
+
+    // 4. Switching the expanded viewer to View source omits image capture buttons and menu items.
+    press(&mut opened.rt, VIEWER_VIEW_SOURCE_KEY);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_COPY_IMAGE_KEY).is_none());
+    assert!(find(&opened.rt, super::VIEWER_SAVE_PNG_KEY).is_none());
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    let source_menu_ids = popup_item_ids(&opened.rt);
+    assert!(!source_menu_ids.contains(&SemanticCommandId::VisualCopyImage.as_str().to_owned()));
+    assert!(!source_menu_ids.contains(&SemanticCommandId::VisualSavePng.as_str().to_owned()));
+    opened.rt.resolve_popup(None).expect("dismiss source menu");
+}
+
+#[test]
+fn visual_image_actions_are_omitted_when_host_unavailable_unreliable_or_static_mode() {
+    let still_png = solid_png(8, 8, [0x44, 0x55, 0x66]);
+
+    // Case A: Host reports live capture unreliable (`supports_live_capture() == false`) even while live view runs.
+    let (mut opened, _replies, _session_ref, card_key, _published, _mount_id) =
+        open_with_live_visual(Outlook::Local, &still_png);
+    opened.recorded.visual_host.set_capture_supported(false);
+    settle(&mut opened.rt);
+
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    let unreliable_inline = popup_item_ids(&opened.rt);
+    assert!(!unreliable_inline.contains(&SemanticCommandId::VisualCopyImage.as_str().to_owned()));
+    assert!(!unreliable_inline.contains(&SemanticCommandId::VisualSavePng.as_str().to_owned()));
+    assert!(unreliable_inline.contains(&SemanticCommandId::VisualSaveHtml.as_str().to_owned()));
+    opened.rt.resolve_popup(None).expect("dismiss inline menu");
+    settle(&mut opened.rt);
+
+    // Expanded live viewer also omits Copy image and Save as PNG when capture is unsupported.
+    press(
+        &mut opened.rt,
+        &super::inline_expand_key_for_card(&card_key),
+    );
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+    assert!(find(&opened.rt, super::VIEWER_COPY_IMAGE_KEY).is_none());
+    assert!(find(&opened.rt, super::VIEWER_SAVE_PNG_KEY).is_none());
+    assert!(find(&opened.rt, VIEWER_SAVE_HTML_KEY).is_some());
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    let unreliable_viewer = popup_item_ids(&opened.rt);
+    assert!(!unreliable_viewer.contains(&SemanticCommandId::VisualCopyImage.as_str().to_owned()));
+    assert!(!unreliable_viewer.contains(&SemanticCommandId::VisualSavePng.as_str().to_owned()));
+    opened.rt.resolve_popup(None).expect("dismiss viewer menu");
+
+    // Programmatic command dispatch refuses cleanly and never substitutes the published still.
+    let mut ran_copy = true;
+    let mut ran_save = true;
+    opened.rt.update(|window, tx| {
+        ran_copy = window.run_command(SemanticCommandId::VisualCopyImage, tx);
+        ran_save = window.run_command(SemanticCommandId::VisualSavePng, tx);
+    });
+    assert!(!ran_copy);
+    assert!(!ran_save);
+    assert!(opened.recorded.copied_images.borrow().is_empty());
+    assert!(opened.recorded.save_requests.borrow().is_empty());
+
+    // Case B: Switching to Static mode tears down live view and omits image actions inline and expanded.
+    opened.recorded.visual_host.set_capture_supported(true);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::Static;
+        }),
+    );
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_COPY_IMAGE_KEY).is_none());
+    assert!(find(&opened.rt, super::VIEWER_SAVE_PNG_KEY).is_none());
+    press(&mut opened.rt, VIEWER_CLOSE_KEY);
+    settle(&mut opened.rt);
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    let static_items = popup_item_ids(&opened.rt);
+    assert!(!static_items.contains(&SemanticCommandId::VisualCopyImage.as_str().to_owned()));
+    assert!(!static_items.contains(&SemanticCommandId::VisualSavePng.as_str().to_owned()));
+    opened.rt.resolve_popup(None).expect("dismiss static menu");
+
+    // Case C: Unavailable host omits image actions everywhere.
+    let (mut unavail, _unavail_replies, _s, unavail_card, _pub) =
+        open_with_placed_visual(Outlook::Local);
+    unavail
+        .recorded
+        .visual_host
+        .set_availability(crate::os::VisualHostAvailability::Unavailable(
+            "No live web view on this host".to_owned(),
+        ));
+    settle(&mut unavail.rt);
+    press(&mut unavail.rt, &inline_more_key(&unavail_card));
+    let unavail_items = popup_item_ids(&unavail.rt);
+    assert!(!unavail_items.contains(&SemanticCommandId::VisualCopyImage.as_str().to_owned()));
+    assert!(!unavail_items.contains(&SemanticCommandId::VisualSavePng.as_str().to_owned()));
+    unavail
+        .rt
+        .resolve_popup(None)
+        .expect("dismiss unavailable menu");
+}
+
+#[test]
+fn live_capture_cancellation_handles_save_dialog_cancel_viewer_close_restart_and_session_switch() {
+    let still_png = solid_png(8, 8, [0x20, 0x20, 0x20]);
+    let live_png = solid_png(16, 16, [0xee, 0x88, 0x11]);
+
+    let (mut opened, _replies, _session_ref, card_key, _published, mount_id) =
+        open_with_live_visual(Outlook::Local, &still_png);
+    opened
+        .recorded
+        .visual_host
+        .set_capture_result(mount_id, Ok(live_png.clone()));
+
+    // 1. Cancelling the Save PNG dialog leaves no error status and raises no HTML fallback notice.
+    opened.recorded.posed_saves.borrow_mut().push_back(Ok(None));
+    press(
+        &mut opened.rt,
+        &super::inline_expand_key_for_card(&card_key),
+    );
+    settle(&mut opened.rt);
+    press(&mut opened.rt, super::VIEWER_SAVE_PNG_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.save_requests.borrow().len(), 1);
+    assert!(find(&opened.rt, VIEWER_STATUS_KEY).is_none());
+    assert!(find(&opened.rt, super::VIEWER_STATUS_SAVE_HTML_KEY).is_none());
+    assert!(opened.rt.state.notices.current().is_none());
+
+    // 2. Closing the expanded viewer while a viewer-initiated capture is in flight cancels it.
+    opened.recorded.visual_host.set_defer_captures(true);
+    press(&mut opened.rt, super::VIEWER_COPY_IMAGE_KEY);
+    settle(&mut opened.rt);
+    let viewer_req = *opened.recorded.visual_host.mounts()[mount_id]
+        .capture_requests
+        .last()
+        .expect("recorded viewer capture request");
+    press(&mut opened.rt, VIEWER_CLOSE_KEY);
+    settle(&mut opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::Captured {
+            request_id: viewer_req,
+            result: Ok(live_png.clone()),
+        },
+    );
+    settle(&mut opened.rt);
+    assert!(
+        opened.recorded.copied_images.borrow().is_empty(),
+        "late capture completion after closing viewer must be ignored"
+    );
+
+    // 3. Restarting a visual while an inline capture is in flight cancels the stale pre-restart capture.
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("start inline Copy image");
+    settle(&mut opened.rt);
+    let restart_req = *opened.recorded.visual_host.mounts()[mount_id]
+        .capture_requests
+        .last()
+        .expect("recorded pre-restart capture request");
+    opened.rt.update({
+        let key = card_key.clone();
+        move |window, tx| window.dispatch_visual_restart(key, tx)
+    });
+    settle(&mut opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::Captured {
+            request_id: restart_req,
+            result: Ok(live_png.clone()),
+        },
+    );
+    settle(&mut opened.rt);
+    assert!(
+        opened.recorded.copied_images.borrow().is_empty(),
+        "stale capture from before Restart must be ignored"
+    );
+
+    // 4. Leaving the Session while a capture is in flight cancels it cleanly.
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("start inline Copy image before leaving session");
+    settle(&mut opened.rt);
+    let switch_req = *opened.recorded.visual_host.mounts()[mount_id]
+        .capture_requests
+        .last()
+        .expect("recorded pre-switch capture request");
+    let other_session = SessionReference::new(Outlook::Local, fixtures::session().id);
+    opened.rt.update(move |window, _| {
+        window.open_session(other_session);
+    });
+    settle(&mut opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::Captured {
+            request_id: switch_req,
+            result: Ok(live_png),
+        },
+    );
+    settle(&mut opened.rt);
+    assert!(
+        opened.recorded.copied_images.borrow().is_empty(),
+        "stale capture from a left Session must be ignored"
+    );
+}
+
+#[test]
+fn runtime_capture_failure_explains_failure_offers_html_and_never_substitutes_still() {
+    let still_png = solid_png(8, 8, [0x10, 0x30, 0x50]);
+
+    let (mut opened, mut replies, session_ref, card_key, published, mount_id) =
+        open_with_live_visual(Outlook::Local, &still_png);
+
+    // 1. Inline runtime capture failure raises an explanatory notice offering Save as HTML
+    //    and NEVER substitutes the published still.
+    opened.recorded.visual_host.push_capture_result(
+        mount_id,
+        Err("GPU compositor surface unavailable.".to_owned()),
+    );
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("resolve inline Copy image failure");
+    settle(&mut opened.rt);
+
+    assert!(
+        opened.recorded.copied_images.borrow().is_empty(),
+        "runtime capture failure must never write the published still to clipboard"
+    );
+    assert!(opened.recorded.save_requests.borrow().is_empty());
+    let notice_text = text_of(&opened.rt, "notice-strip-text");
+    assert!(
+        notice_text.contains("GPU compositor surface unavailable") && notice_text.contains("HTML"),
+        "notice must explain capture failure and mention HTML fallback, got: {notice_text:?}"
+    );
+    let notice_action = element(&opened.rt, "notice-strip-action");
+    assert_eq!(notice_action.role, "button");
+    assert_eq!(notice_action.label.as_deref(), Some("Save as HTML"));
+
+    // Pressing the offered "Save as HTML" action withdraws the failure notice and exports HTML.
+    press(&mut opened.rt, "notice-strip-action");
+    settle(&mut opened.rt);
+    assert!(opened.rt.state.notices.current().is_none());
+    let exports = visual_export_fetches(&mut replies);
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].1, session_ref);
+    assert_eq!(exports[0].2, published.visual_id);
+
+    // 2. Corrupt/non-PNG payload from native host is rejected as a failure (never written to clipboard or disk).
+    opened
+        .recorded
+        .visual_host
+        .push_capture_result(mount_id, Ok(b"not-a-valid-png".to_vec()));
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualSavePng.as_str()))
+        .expect("resolve inline Save as PNG with corrupt payload");
+    settle(&mut opened.rt);
+    assert!(opened.recorded.save_requests.borrow().is_empty());
+    assert!(
+        text_of(&opened.rt, "notice-strip-text").contains("PNG"),
+        "corrupt PNG payload must report a failure notice"
+    );
+
+    // 3. Expanded viewer runtime failure explains the failure and offers an accessible Save as HTML button.
+    opened
+        .recorded
+        .visual_host
+        .push_capture_result(mount_id, Err("Snapshot timed out.".to_owned()));
+    press(
+        &mut opened.rt,
+        &super::inline_expand_key_for_card(&card_key),
+    );
+    settle(&mut opened.rt);
+    press(&mut opened.rt, super::VIEWER_SAVE_PNG_KEY);
+    settle(&mut opened.rt);
+
+    assert!(opened.recorded.save_requests.borrow().is_empty());
+    let status = text_of(&opened.rt, VIEWER_STATUS_KEY);
+    assert!(
+        status.contains("Snapshot timed out") && status.contains("HTML"),
+        "viewer status must explain capture failure and offer HTML, got: {status:?}"
+    );
+    let offer_html_btn = element(&opened.rt, super::VIEWER_STATUS_SAVE_HTML_KEY);
+    assert_eq!(offer_html_btn.role, "button");
+    assert_eq!(
+        offer_html_btn.label.as_deref(),
+        Some("Save as HTML instead, Build latency")
+    );
+    press(&mut opened.rt, super::VIEWER_STATUS_SAVE_HTML_KEY);
+    settle(&mut opened.rt);
+    let viewer_exports = visual_export_fetches(&mut replies);
+    assert_eq!(viewer_exports.len(), 1);
+    assert_eq!(viewer_exports[0].2, published.visual_id);
+
+    // 4. Mid-capture renderer termination fails cleanly and offers HTML even after viewer falls back to still.
+    opened.recorded.visual_host.set_defer_captures(true);
+    press(&mut opened.rt, super::VIEWER_COPY_IMAGE_KEY);
+    settle(&mut opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::Failed("Visual web content process terminated.".to_owned()),
+    );
+    settle(&mut opened.rt);
+    assert!(opened.recorded.copied_images.borrow().is_empty());
+    assert!(
+        text_of(&opened.rt, VIEWER_STATUS_KEY).contains("process terminated"),
+        "mid-capture crash must explain failure in viewer status"
+    );
+    assert!(find(&opened.rt, super::VIEWER_STATUS_SAVE_HTML_KEY).is_some());
+}
+
+#[test]
+fn two_independent_windows_capture_different_live_states_locally() {
+    let still_png = solid_png(8, 8, [0x33, 0x33, 0x33]);
+    let win1_live_png = solid_png(16, 12, [0xee, 0x22, 0x22]);
+    let win2_live_png = solid_png(16, 12, [0x22, 0x44, 0xee]);
+
+    let (mut win1, mut replies1, _s1, card1, _pub1, mount1) =
+        open_with_live_visual(Outlook::Local, &still_png);
+    let (mut win2, mut replies2, _s2, card2, _pub2, mount2) =
+        open_with_live_visual(Outlook::Local, &still_png);
+
+    win1.recorded
+        .visual_host
+        .set_capture_result(mount1, Ok(win1_live_png.clone()));
+    win2.recorded
+        .visual_host
+        .set_capture_result(mount2, Ok(win2_live_png.clone()));
+
+    // Window 1 captures its own live state via Copy image & Save as PNG.
+    press(&mut win1.rt, &inline_more_key(&card1));
+    win1.rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("win1 Copy image");
+    settle(&mut win1.rt);
+    win1.recorded
+        .posed_saves
+        .borrow_mut()
+        .push_back(Ok(Some(std::env::temp_dir().join("win1.png"))));
+    press(&mut win1.rt, &inline_more_key(&card1));
+    win1.rt
+        .resolve_popup(Some(SemanticCommandId::VisualSavePng.as_str()))
+        .expect("win1 Save as PNG");
+    settle(&mut win1.rt);
+
+    assert_eq!(
+        win1.recorded.copied_images.borrow().as_slice(),
+        std::slice::from_ref(&win1_live_png)
+    );
+    assert_eq!(win1.recorded.save_requests.borrow().len(), 1);
+    assert_eq!(win1.recorded.save_requests.borrow()[0].bytes, win1_live_png);
+    assert!(win2.recorded.copied_images.borrow().is_empty());
+    assert!(win2.recorded.save_requests.borrow().is_empty());
+
+    // Window 2 independently captures its own distinct live state.
+    press(&mut win2.rt, &inline_more_key(&card2));
+    win2.rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("win2 Copy image");
+    settle(&mut win2.rt);
+    win2.recorded
+        .posed_saves
+        .borrow_mut()
+        .push_back(Ok(Some(std::env::temp_dir().join("win2.png"))));
+    press(&mut win2.rt, &inline_more_key(&card2));
+    win2.rt
+        .resolve_popup(Some(SemanticCommandId::VisualSavePng.as_str()))
+        .expect("win2 Save as PNG");
+    settle(&mut win2.rt);
+
+    assert_eq!(
+        win2.recorded.copied_images.borrow().as_slice(),
+        std::slice::from_ref(&win2_live_png)
+    );
+    assert_eq!(win2.recorded.save_requests.borrow().len(), 1);
+    assert_eq!(win2.recorded.save_requests.borrow()[0].bytes, win2_live_png);
+    // Neither window substituted the published still or emitted server requests.
+    assert_ne!(win1.recorded.copied_images.borrow()[0], still_png);
+    assert_ne!(win2.recorded.copied_images.borrow()[0], still_png);
+    assert_ne!(
+        win1.recorded.copied_images.borrow()[0],
+        win2.recorded.copied_images.borrow()[0]
+    );
+    assert!(asked(&mut replies1).is_empty());
+    assert!(asked(&mut replies2).is_empty());
 }

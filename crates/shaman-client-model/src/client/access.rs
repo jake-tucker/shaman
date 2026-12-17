@@ -412,6 +412,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::VisualSaveHtml
         | Id::VisualViewSource
         | Id::VisualCopySource
+        | Id::VisualCopyImage
+        | Id::VisualSavePng
         | Id::TextSelectionCopy
         | Id::TextSelectionClear
         | Id::TextSelectionWord
