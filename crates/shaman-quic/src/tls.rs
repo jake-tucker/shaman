@@ -1,0 +1,774 @@
+//! Fallible QUIC v1 TLS 1.3 configuration builders, validators, and `noq-proto`
+//! crypto session implementation under Shaman's mutual TLS policy.
+
+use std::{
+    any::Any,
+    fmt, io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use noq_proto::{
+    ConnectError, ConnectionId, Side, TransportError, TransportErrorCode,
+    crypto::{self, EncryptionLevel, ExportKeyingMaterialError, KeyPair, Keys, UnsupportedVersion},
+    transport_parameters::TransportParameters,
+};
+use rustls::{
+    CipherSuite, ClientConfig as RustlsClientConfig, NamedGroup,
+    ServerConfig as RustlsServerConfig,
+    client::{ResolvesClientCert, Resumption},
+    crypto::CryptoProvider,
+    pki_types::ServerName,
+    quic::{
+        ClientConnection as RustlsQuicClientConnection, Connection as RustlsQuicConnection,
+        KeyChange, Secrets, ServerConnection as RustlsQuicServerConnection, Space, Suite, Version,
+    },
+    server::{NoServerSessionStorage, ResolvesServerCert},
+    sign::SingleCertAndKey,
+};
+use shaman_identity::{Fingerprint, IdentitySigner};
+use shaman_pairing::{
+    invite_v2::InviteToken,
+    pq::tls::{
+        ClientEligibility, PqClientVerifier, PqPinnedServerVerifier, certified_client_leaf,
+        certified_server_leaf,
+    },
+};
+use shaman_tls::{PQ_SIGNATURE_SCHEMES, pq_pairing_provider};
+
+use crate::{
+    facts::{
+        CompletedQuicTlsFacts, H3_ALPN, QuicConnectionAuthError, QuicNegotiatedSuite,
+        extract_completed_facts_from_rustls_quic,
+    },
+    initial_retry::{
+        derive_initial_keys, interpret_quic_v1, quic_v1_initial_suite, quic_v1_retry_tag,
+        verify_quic_v1_retry_tag, wrap_rustls_keys, wrap_rustls_packet_keys,
+    },
+};
+
+/// Selects which of Shaman's 256-bit TLS 1.3 AEAD suites are enabled for
+/// negotiated QUIC traffic. AES-128 is never selectable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicCipherSuitePolicy {
+    /// Shaman's production default (`shaman_tls::pq_pairing_provider()`):
+    /// `TLS13_AES_256_GCM_SHA384` preferred, `TLS13_CHACHA20_POLY1305_SHA256` allowed.
+    #[default]
+    Standard,
+    /// Restricts negotiation strictly to `TLS13_AES_256_GCM_SHA384`.
+    Aes256GcmOnly,
+    /// Restricts negotiation strictly to `TLS13_CHACHA20_POLY1305_SHA256`.
+    ChaCha20Poly1305Only,
+}
+
+impl QuicCipherSuitePolicy {
+    pub fn single(suite: QuicNegotiatedSuite) -> Self {
+        match suite {
+            QuicNegotiatedSuite::Aes256GcmSha384 => Self::Aes256GcmOnly,
+            QuicNegotiatedSuite::ChaCha20Poly1305Sha256 => Self::ChaCha20Poly1305Only,
+        }
+    }
+
+    pub fn provider(self) -> Arc<CryptoProvider> {
+        let base = pq_pairing_provider();
+        match self {
+            Self::Standard => base,
+            Self::Aes256GcmOnly => filter_pq_provider(&base, CipherSuite::TLS13_AES_256_GCM_SHA384),
+            Self::ChaCha20Poly1305Only => {
+                filter_pq_provider(&base, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+            }
+        }
+    }
+}
+
+fn filter_pq_provider(base: &CryptoProvider, only_suite: CipherSuite) -> Arc<CryptoProvider> {
+    let cipher_suites = base
+        .cipher_suites
+        .iter()
+        .copied()
+        .filter(|cs| cs.suite() == only_suite)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cipher_suites.len(),
+        1,
+        "pq_pairing_provider must contain {only_suite:?}"
+    );
+    Arc::new(CryptoProvider {
+        cipher_suites,
+        kx_groups: base.kx_groups.clone(),
+        signature_verification_algorithms: base.signature_verification_algorithms,
+        secure_random: base.secure_random,
+        key_provider: base.key_provider,
+    })
+}
+
+/// Fallible validation failure when constructing a Shaman QUIC TLS config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuicTlsConfigError {
+    /// `rustls` rejected the QUIC configuration or separate Initial suite.
+    RustlsValidation(String),
+    /// Negotiated `CryptoProvider::cipher_suites` was empty.
+    EmptyCipherSuites,
+    /// Negotiated `CryptoProvider::cipher_suites` illegally enabled AES-128.
+    Aes128EnabledForNegotiation,
+    /// Negotiated `CryptoProvider::cipher_suites` contained a non-256-bit or TLS 1.2 suite.
+    DisallowedCipherSuite(CipherSuite),
+    /// Key exchange groups were not strictly `[X25519MLKEM768]`.
+    DisallowedKeyExchangeGroups(Vec<NamedGroup>),
+    /// `X25519MLKEM768` group exposed a classical hybrid fallback component.
+    ClassicalKeyShareFallbackEnabled,
+    /// Signature verification schemes did not match Shaman's PQ-only scheme set.
+    DisallowedSignatureSchemes,
+    /// ALPN protocols were not strictly `[b"h3"]`.
+    InvalidAlpnProtocols(Vec<Vec<u8>>),
+    /// Early data (0-RTT) was enabled.
+    EarlyDataEnabled,
+    /// Server TLS 1.3 resumption tickets were enabled (`send_tls13_tickets != 0`).
+    ResumptionTicketsEnabled { count: usize },
+    /// Client SNI was enabled (Shaman pairing disables SNI).
+    SniEnabled,
+    /// Initial suite was not RFC 9001 `TLS13_AES_128_GCM_SHA256`.
+    InvalidInitialSuite(CipherSuite),
+}
+
+impl fmt::Display for QuicTlsConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RustlsValidation(err) => write!(f, "rustls QUIC validation failed: {err}"),
+            Self::EmptyCipherSuites => f.write_str("QUIC cipher suite list is empty"),
+            Self::Aes128EnabledForNegotiation => {
+                f.write_str("AES-128 must never be enabled for negotiated QUIC traffic")
+            }
+            Self::DisallowedCipherSuite(suite) => {
+                write!(f, "disallowed negotiated QUIC cipher suite: {suite:?}")
+            }
+            Self::DisallowedKeyExchangeGroups(groups) => {
+                write!(
+                    f,
+                    "QUIC key exchange groups must be strictly [X25519MLKEM768], got {groups:?}"
+                )
+            }
+            Self::ClassicalKeyShareFallbackEnabled => {
+                f.write_str("QUIC X25519MLKEM768 group must not emit a classical fallback share")
+            }
+            Self::DisallowedSignatureSchemes => {
+                f.write_str("QUIC signature verification schemes must be Shaman PQ-only schemes")
+            }
+            Self::InvalidAlpnProtocols(alpns) => {
+                write!(
+                    f,
+                    "QUIC ALPN protocols must be strictly [\"h3\"], got {alpns:?}"
+                )
+            }
+            Self::EarlyDataEnabled => f.write_str("QUIC early data (0-RTT) must be disabled"),
+            Self::ResumptionTicketsEnabled { count } => {
+                write!(
+                    f,
+                    "QUIC server TLS 1.3 resumption tickets must be 0, got {count}"
+                )
+            }
+            Self::SniEnabled => f.write_str("QUIC client SNI must be disabled"),
+            Self::InvalidInitialSuite(suite) => {
+                write!(
+                    f,
+                    "QUIC v1 Initial suite must be TLS13_AES_128_GCM_SHA256, got {suite:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for QuicTlsConfigError {}
+
+fn validate_shared_provider(
+    provider: &CryptoProvider,
+    alpn_protocols: &[Vec<u8>],
+    initial: Suite,
+) -> Result<(), QuicTlsConfigError> {
+    if initial.suite.common.suite != CipherSuite::TLS13_AES_128_GCM_SHA256 {
+        return Err(QuicTlsConfigError::InvalidInitialSuite(
+            initial.suite.common.suite,
+        ));
+    }
+
+    if provider.cipher_suites.is_empty() {
+        return Err(QuicTlsConfigError::EmptyCipherSuites);
+    }
+    for cs in &provider.cipher_suites {
+        let suite = cs.suite();
+        if matches!(
+            suite,
+            CipherSuite::TLS13_AES_128_GCM_SHA256
+                | CipherSuite::TLS13_AES_128_CCM_SHA256
+                | CipherSuite::TLS13_AES_128_CCM_8_SHA256
+                | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        ) {
+            return Err(QuicTlsConfigError::Aes128EnabledForNegotiation);
+        }
+        if QuicNegotiatedSuite::from_rustls(suite).is_none() {
+            return Err(QuicTlsConfigError::DisallowedCipherSuite(suite));
+        }
+    }
+
+    let kx_names: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+    if kx_names != [NamedGroup::X25519MLKEM768] {
+        return Err(QuicTlsConfigError::DisallowedKeyExchangeGroups(kx_names));
+    }
+    let started = provider.kx_groups[0]
+        .start()
+        .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
+    if started.hybrid_component().is_some() {
+        return Err(QuicTlsConfigError::ClassicalKeyShareFallbackEnabled);
+    }
+
+    if provider
+        .signature_verification_algorithms
+        .supported_schemes()
+        != PQ_SIGNATURE_SCHEMES
+    {
+        return Err(QuicTlsConfigError::DisallowedSignatureSchemes);
+    }
+
+    if alpn_protocols != [H3_ALPN] {
+        return Err(QuicTlsConfigError::InvalidAlpnProtocols(
+            alpn_protocols.to_vec(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Fallibly validates a `rustls::ClientConfig` + separate QUIC v1 Initial suite
+/// against Shaman's QUIC mutual TLS 1.3 policy without enabling AES-128 for
+/// negotiated traffic.
+pub fn validate_client_rustls_config(
+    config: &RustlsClientConfig,
+    initial: Suite,
+) -> Result<(), QuicTlsConfigError> {
+    validate_shared_provider(config.crypto_provider(), &config.alpn_protocols, initial)?;
+    if config.enable_early_data {
+        return Err(QuicTlsConfigError::EarlyDataEnabled);
+    }
+    if config.enable_sni {
+        return Err(QuicTlsConfigError::SniEnabled);
+    }
+    config
+        .check_quic_with_initial(initial)
+        .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
+    Ok(())
+}
+
+/// Fallibly validates a `rustls::ServerConfig` + separate QUIC v1 Initial suite
+/// against Shaman's QUIC mutual TLS 1.3 policy without enabling AES-128 for
+/// negotiated traffic.
+pub fn validate_server_rustls_config(
+    config: &RustlsServerConfig,
+    initial: Suite,
+) -> Result<(), QuicTlsConfigError> {
+    validate_shared_provider(config.crypto_provider(), &config.alpn_protocols, initial)?;
+    if config.max_early_data_size != 0 {
+        return Err(QuicTlsConfigError::EarlyDataEnabled);
+    }
+    if config.send_tls13_tickets != 0 {
+        return Err(QuicTlsConfigError::ResumptionTicketsEnabled {
+            count: config.send_tls13_tickets,
+        });
+    }
+    config
+        .check_quic_with_initial(initial)
+        .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
+    Ok(())
+}
+
+/// Handshake metadata exposed through `noq::Connection::handshake_data()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicHandshakeData {
+    pub protocol: Option<Vec<u8>>,
+    pub negotiated_key_exchange_group: Option<NamedGroup>,
+}
+
+/// Reusable client policy factory that constructs an isolated, per-attempt
+/// [`QuicTlsClientAttempt`] with its own fresh [`PqPinnedServerVerifier`].
+///
+/// Mirrors `shaman_pairing::PinnedTls::for_attempt`: no verifier is shared
+/// across dial attempts.
+#[derive(Clone)]
+pub struct QuicPinnedClient {
+    expected_pin: Fingerprint,
+    resolver: Arc<dyn ResolvesClientCert>,
+    suite_policy: QuicCipherSuitePolicy,
+    initial: Suite,
+}
+
+impl QuicPinnedClient {
+    /// Creates a validated client factory pinning `expected_pin`, proving
+    /// `signer`, and carrying `enrollment_token` only during enrolment.
+    pub fn new(
+        expected_pin: Fingerprint,
+        signer: &IdentitySigner,
+        enrollment_token: Option<&InviteToken>,
+        suite_policy: QuicCipherSuitePolicy,
+    ) -> Result<Self, QuicTlsConfigError> {
+        let resolver: Arc<dyn ResolvesClientCert> = Arc::new(SingleCertAndKey::from(
+            certified_client_leaf(signer, enrollment_token),
+        ));
+        Self::with_resolver(expected_pin, resolver, suite_policy)
+    }
+
+    /// Creates a validated client factory with an explicit client certificate
+    /// resolver (used by tests observing client certificate disclosure).
+    pub fn with_resolver(
+        expected_pin: Fingerprint,
+        resolver: Arc<dyn ResolvesClientCert>,
+        suite_policy: QuicCipherSuitePolicy,
+    ) -> Result<Self, QuicTlsConfigError> {
+        let factory = Self {
+            expected_pin,
+            resolver,
+            suite_policy,
+            initial: quic_v1_initial_suite(),
+        };
+        // Validate fallibly right away so bad policies fail at construction.
+        let _ = factory.for_attempt()?;
+        Ok(factory)
+    }
+
+    /// Builds a fresh, single-attempt QUIC TLS client config with a brand-new
+    /// per-attempt [`PqPinnedServerVerifier`].
+    pub fn for_attempt(&self) -> Result<QuicTlsClientAttempt, QuicTlsConfigError> {
+        let verifier = Arc::new(PqPinnedServerVerifier::new(self.expected_pin));
+        let mut tls = RustlsClientConfig::builder_with_provider(self.suite_policy.provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_client_cert_resolver(self.resolver.clone());
+        tls.resumption = Resumption::disabled();
+        tls.enable_early_data = false;
+        tls.enable_sni = false;
+        tls.alpn_protocols = vec![H3_ALPN.to_vec()];
+
+        validate_client_rustls_config(&tls, self.initial)?;
+        let inner = Arc::new(tls);
+
+        Ok(QuicTlsClientAttempt {
+            config: Arc::new(QuicTlsClientConfig {
+                inner,
+                initial: self.initial,
+                expected_pin: self.expected_pin,
+                started: AtomicBool::new(false),
+            }),
+            verifier,
+        })
+    }
+}
+
+/// A single-attempt QUIC TLS client configuration paired with its own
+/// unshared [`PqPinnedServerVerifier`] for structured per-attempt diagnostics.
+pub struct QuicTlsClientAttempt {
+    pub config: Arc<QuicTlsClientConfig>,
+    pub verifier: Arc<PqPinnedServerVerifier>,
+}
+
+impl QuicTlsClientAttempt {
+    /// Wraps this attempt's validated TLS configuration into a `noq::ClientConfig`.
+    pub fn into_noq_client_config(self) -> (noq::ClientConfig, Arc<PqPinnedServerVerifier>) {
+        (noq::ClientConfig::new(self.config), self.verifier)
+    }
+}
+
+/// Validated, single-attempt QUIC v1 client TLS configuration implementing
+/// [`noq_proto::crypto::ClientConfig`].
+pub struct QuicTlsClientConfig {
+    inner: Arc<RustlsClientConfig>,
+    initial: Suite,
+    expected_pin: Fingerprint,
+    started: AtomicBool,
+}
+
+impl QuicTlsClientConfig {
+    /// Builds a validated `QuicTlsClientConfig` from an explicitly constructed
+    /// `rustls::ClientConfig`, verifying every Shaman QUIC invariant fallibly.
+    pub fn from_validated_rustls_config(
+        inner: Arc<RustlsClientConfig>,
+        initial: Suite,
+        expected_pin: Fingerprint,
+    ) -> Result<Self, QuicTlsConfigError> {
+        validate_client_rustls_config(&inner, initial)?;
+        Ok(Self {
+            inner,
+            initial,
+            expected_pin,
+            started: AtomicBool::new(false),
+        })
+    }
+
+    pub fn rustls_config(&self) -> &Arc<RustlsClientConfig> {
+        &self.inner
+    }
+
+    pub const fn expected_pin(&self) -> Fingerprint {
+        self.expected_pin
+    }
+}
+
+impl crypto::ClientConfig for QuicTlsClientConfig {
+    fn start_session(
+        &self,
+        version: u32,
+        server_name: &str,
+        params: &TransportParameters,
+    ) -> Result<Box<dyn crypto::Session>, ConnectError> {
+        let quic_version = interpret_quic_v1(version)?;
+        // Enforce one-attempt-per-verifier so a single-attempt config cannot be
+        // accidentally reused across multiple connection attempts.
+        if self.started.swap(true, Ordering::AcqRel) {
+            return Err(ConnectError::EndpointStopping);
+        }
+        let server_name = ServerName::try_from(server_name)
+            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?
+            .to_owned();
+        let conn = RustlsQuicClientConnection::new_with_initial(
+            self.inner.clone(),
+            quic_version,
+            server_name,
+            encode_transport_parameters(params),
+            self.initial,
+        )
+        .map_err(|_| ConnectError::EndpointStopping)?;
+
+        Ok(Box::new(ShamanQuicTlsSession::new_client(
+            conn,
+            self.initial,
+            self.expected_pin,
+        )))
+    }
+}
+
+/// Validated QUIC v1 server TLS configuration implementing
+/// [`noq_proto::crypto::ServerConfig`].
+#[derive(Clone)]
+pub struct QuicTlsServerConfig {
+    inner: Arc<RustlsServerConfig>,
+    initial: Suite,
+    verifier: Arc<PqClientVerifier>,
+}
+
+impl QuicTlsServerConfig {
+    /// Builds and fallibly validates a fresh-mTLS QUIC v1 server TLS config
+    /// proving `signer` and enforcing mandatory client authentication.
+    pub fn new(
+        signer: &IdentitySigner,
+        eligibility: Arc<dyn ClientEligibility>,
+        suite_policy: QuicCipherSuitePolicy,
+    ) -> Result<Self, QuicTlsConfigError> {
+        let certified = certified_server_leaf(signer);
+        let resolver: Arc<dyn ResolvesServerCert> = Arc::new(SingleCertAndKey::from(certified));
+        Self::with_resolver(resolver, eligibility, suite_policy)
+    }
+
+    /// Builds and fallibly validates a QUIC v1 server TLS config with an
+    /// explicit server certificate resolver (for negative leaf/declaration tests).
+    pub fn with_resolver(
+        cert_resolver: Arc<dyn ResolvesServerCert>,
+        eligibility: Arc<dyn ClientEligibility>,
+        suite_policy: QuicCipherSuitePolicy,
+    ) -> Result<Self, QuicTlsConfigError> {
+        let initial = quic_v1_initial_suite();
+        let verifier = Arc::new(PqClientVerifier::new(eligibility));
+        let mut tls = RustlsServerConfig::builder_with_provider(suite_policy.provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?
+            .with_client_cert_verifier(verifier.clone())
+            .with_cert_resolver(cert_resolver);
+        tls.session_storage = Arc::new(NoServerSessionStorage {});
+        tls.send_tls13_tickets = 0;
+        tls.max_early_data_size = 0;
+        tls.alpn_protocols = vec![H3_ALPN.to_vec()];
+
+        validate_server_rustls_config(&tls, initial)?;
+        let inner = Arc::new(tls);
+
+        // Dry-run session initialization fallibly at config creation time so
+        // `crypto::ServerConfig::start_session` cannot fail on QUIC v1.
+        RustlsQuicServerConnection::new_with_initial(
+            inner.clone(),
+            Version::V1,
+            Vec::new(),
+            initial,
+        )
+        .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
+
+        Ok(Self {
+            inner,
+            initial,
+            verifier,
+        })
+    }
+
+    pub fn rustls_config(&self) -> &Arc<RustlsServerConfig> {
+        &self.inner
+    }
+
+    /// Returns the server's `PqClientVerifier` for aggregate metrics only.
+    /// Per-connection authentication facts must ALWAYS be extracted via
+    /// [`crate::extract_completed_peer_facts`], never from this shared verifier.
+    pub fn verifier(&self) -> &Arc<PqClientVerifier> {
+        &self.verifier
+    }
+
+    /// Wraps this validated TLS configuration into a `noq::ServerConfig`.
+    pub fn into_noq_server_config(self) -> noq::ServerConfig {
+        noq::ServerConfig::with_crypto(Arc::new(self))
+    }
+}
+
+impl crypto::ServerConfig for QuicTlsServerConfig {
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: ConnectionId,
+    ) -> Result<Keys, UnsupportedVersion> {
+        let _ = interpret_quic_v1(version)?;
+        Ok(derive_initial_keys(dst_cid, Side::Server, &self.initial))
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
+        let _ = interpret_quic_v1(version)
+            .expect("noq-proto never calls retry_tag if initial_keys rejected version");
+        quic_v1_retry_tag(&orig_dst_cid, packet)
+    }
+
+    fn start_session(
+        &self,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        let quic_version = interpret_quic_v1(version)
+            .expect("noq-proto never calls start_session if initial_keys rejected version");
+        let conn = RustlsQuicServerConnection::new_with_initial(
+            self.inner.clone(),
+            quic_version,
+            encode_transport_parameters(params),
+            self.initial,
+        )
+        .expect("QuicTlsServerConfig validated server QUIC session creation at construction time");
+        Box::new(ShamanQuicTlsSession::new_server(conn, self.initial))
+    }
+}
+
+/// Per-connection QUIC v1 TLS 1.3 session implementing
+/// [`noq_proto::crypto::Session`].
+///
+/// Enforces:
+/// - Explicit encryption level tracking and forwarding to
+///   `rustls::quic::Connection::read_hs_in_space`, rejecting wrong levels.
+/// - Zero early data (`early_crypto() == None`).
+/// - Immutable completed connection facts extracted directly from `self.inner`.
+pub struct ShamanQuicTlsSession {
+    got_handshake_data: bool,
+    handshake_keys_emitted: bool,
+    next_secrets: Option<Secrets>,
+    inner: RustlsQuicConnection,
+    initial: Suite,
+    expected_server_pin: Option<Fingerprint>,
+}
+
+impl ShamanQuicTlsSession {
+    pub(crate) fn new_client(
+        conn: RustlsQuicClientConnection,
+        initial: Suite,
+        expected_pin: Fingerprint,
+    ) -> Self {
+        Self {
+            got_handshake_data: false,
+            handshake_keys_emitted: false,
+            next_secrets: None,
+            inner: RustlsQuicConnection::Client(conn),
+            initial,
+            expected_server_pin: Some(expected_pin),
+        }
+    }
+
+    pub(crate) fn new_server(conn: RustlsQuicServerConnection, initial: Suite) -> Self {
+        Self {
+            got_handshake_data: false,
+            handshake_keys_emitted: false,
+            next_secrets: None,
+            inner: RustlsQuicConnection::Server(conn),
+            initial,
+            expected_server_pin: None,
+        }
+    }
+
+    fn side(&self) -> Side {
+        match self.inner {
+            RustlsQuicConnection::Client(_) => Side::Client,
+            RustlsQuicConnection::Server(_) => Side::Server,
+        }
+    }
+
+    /// Returns the sole QUIC encryption level legally permitted for incoming
+    /// TLS handshake data at this point in the RFC 9001 state machine.
+    pub fn expected_read_level(&self) -> EncryptionLevel {
+        if !self.handshake_keys_emitted {
+            EncryptionLevel::Initial
+        } else if self.inner.is_handshaking() {
+            EncryptionLevel::Handshake
+        } else {
+            EncryptionLevel::ApplicationData
+        }
+    }
+
+    /// Extracts immutable completed connection facts directly from this
+    /// session's own `rustls::quic::Connection`.
+    pub fn extract_completed_facts(
+        &self,
+    ) -> Result<CompletedQuicTlsFacts, QuicConnectionAuthError> {
+        extract_completed_facts_from_rustls_quic(&self.inner, self.expected_server_pin.as_ref())
+    }
+}
+
+impl crypto::Session for ShamanQuicTlsSession {
+    fn initial_keys(&self, dst_cid: ConnectionId, side: Side) -> Keys {
+        derive_initial_keys(dst_cid, side, &self.initial)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        if !self.got_handshake_data {
+            return None;
+        }
+        Some(Box::new(QuicHandshakeData {
+            protocol: self.inner.alpn_protocol().map(<[u8]>::to_vec),
+            negotiated_key_exchange_group: self
+                .inner
+                .negotiated_key_exchange_group()
+                .map(|kx| kx.name()),
+        }))
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        Some(Box::new(self.extract_completed_facts()))
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn crypto::HeaderKey>, Box<dyn crypto::PacketKey>)> {
+        // 0-RTT / early data is unconditionally forbidden by Shaman policy.
+        None
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        match self.inner {
+            RustlsQuicConnection::Client(ref conn) => Some(conn.is_early_data_accepted()),
+            RustlsQuicConnection::Server(_) => None,
+        }
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, _buf: &[u8]) -> Result<bool, TransportError> {
+        Err(TransportError::new(
+            TransportErrorCode::PROTOCOL_VIOLATION,
+            "CRYPTO handshake read requires explicit QUIC encryption level".to_owned(),
+        ))
+    }
+
+    fn read_handshake_in_space(
+        &mut self,
+        buf: &[u8],
+        level: EncryptionLevel,
+    ) -> Result<bool, TransportError> {
+        let expected = self.expected_read_level();
+        if level != expected {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                format!(
+                    "CRYPTO data at unexpected encryption level {level:?} (expected {expected:?})"
+                ),
+            ));
+        }
+
+        let space = match level {
+            EncryptionLevel::Initial => Space::Initial,
+            EncryptionLevel::Handshake => Space::Handshake,
+            EncryptionLevel::ApplicationData => Space::ApplicationData,
+        };
+
+        self.inner.read_hs_in_space(buf, space).map_err(|err| {
+            if let Some(alert) = self.inner.alert() {
+                let mut transport_err =
+                    TransportError::new(TransportErrorCode::crypto(alert.into()), err.to_string());
+                transport_err.crypto = Some(Arc::new(err));
+                transport_err
+            } else {
+                TransportError::new(
+                    TransportErrorCode::PROTOCOL_VIOLATION,
+                    format!("TLS error: {err}"),
+                )
+            }
+        })?;
+
+        if !self.got_handshake_data
+            && (self.inner.alpn_protocol().is_some() || !self.inner.is_handshaking())
+        {
+            self.got_handshake_data = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        match self.inner.quic_transport_parameters() {
+            None => Ok(None),
+            Some(buf) => match TransportParameters::read(self.side(), &mut io::Cursor::new(buf)) {
+                Ok(params) => Ok(Some(params)),
+                Err(err) => Err(err.into()),
+            },
+        }
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        let keys = match self.inner.write_hs(buf)? {
+            KeyChange::Handshake { keys } => {
+                self.handshake_keys_emitted = true;
+                keys
+            }
+            KeyChange::OneRtt { keys, next } => {
+                self.next_secrets = Some(next);
+                keys
+            }
+        };
+        Some(wrap_rustls_keys(keys))
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
+        let secrets = self.next_secrets.as_mut()?;
+        Some(wrap_rustls_packet_keys(secrets.next_packet_keys()))
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        verify_quic_v1_retry_tag(&orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        self.inner
+            .export_keying_material(output, label, Some(context))
+            .map_err(|_| ExportKeyingMaterialError)?;
+        Ok(())
+    }
+}
+
+fn encode_transport_parameters(params: &TransportParameters) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    params.write(&mut bytes);
+    bytes
+}

@@ -1,0 +1,29 @@
+[package]
+name = "shaman-quic"
+# Never published; staged in isolation outside shipping binaries until direct HTTP/3 integration.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Production QUIC v1 mutual TLS 1.3 boundary over `noq` and `noq-proto` under Shaman's
+# post-quantum identity, cipher-suite, and fresh-handshake policy (ADRs 0108, 0115-0118, 0121).
+
+[dependencies]
+bytes = "1.12.1"
+noq = { version = "=1.7.0", default-features = false, features = ["runtime-tokio", "ring", "bloom"] }
+noq-proto = { version = "=1.7.0", default-features = false, features = ["ring", "bloom"] }
+ring = "0.17.14"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+shaman-identity = { path = "../shaman-identity" }
+shaman-pairing = { path = "../shaman-pairing" }
+shaman-tls = { path = "../shaman-tls" }
+
+[dev-dependencies]
+# Enables `noq-proto`'s stock `rustls` adapter in tests alone so regression tests can reproduce
+# both stock QUIC configuration failures directly alongside Shaman's production TLS boundary.
+noq-proto = { version = "=1.7.0", default-features = false, features = ["rustls-ring", "bloom"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
+shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
+shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
+tokio = { version = "1.47.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
