@@ -333,8 +333,7 @@ impl Window {
             return true;
         }
         if !surface.is_modal() && self.visuals.has_interactive_focus() {
-            self.release_active_visual_focus(tx);
-            return true;
+            return self.run_command(SemanticCommandId::VisualFocusRelease, tx);
         }
         match surface {
             KeySurface::CommandPalette
@@ -641,6 +640,11 @@ impl Window {
             SemanticCommandId::VisualOpen => self.run_visual_open_command(tx),
             SemanticCommandId::VisualActivate => self.run_visual_activate_command(),
             SemanticCommandId::VisualRestart => self.run_visual_restart_command(),
+            SemanticCommandId::VisualFocus => self.run_visual_focus_command(tx),
+            SemanticCommandId::VisualFocusRelease => self.run_visual_focus_release_command(tx),
+            SemanticCommandId::VisualCopyDescription => {
+                self.run_visual_copy_description_command(tx)
+            }
             SemanticCommandId::VisualViewerClose => self.run_visual_viewer_close_command(tx),
             SemanticCommandId::VisualSaveHtml => self.run_visual_save_html_command(tx),
             SemanticCommandId::VisualViewSource => self.run_visual_view_source_command(),

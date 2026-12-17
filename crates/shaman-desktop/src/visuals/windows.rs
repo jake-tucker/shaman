@@ -51,7 +51,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -104,13 +104,17 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SHCreateMemStream, SetWindowSubclass,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, GetClientRect,
-    GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    ShowWindow, WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GW_CHILD, GetAncestor,
+    GetClientRect, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, HHOOK, IsChild,
+    IsWindow, IsWindowVisible, MSLLHOOKSTRUCT, PostMessageW, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY,
+    WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_TABSTOP, WindowFromPoint,
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -170,6 +174,10 @@ const HOST_CLASS_NAME: &[u16] = &[
     0,
 ];
 
+/// Subclass identifier for intercepting `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` on
+/// WebView2's direct in-process child window (`Chrome_WidgetWin_0`).
+const WEBVIEW_CHILD_WHEEL_SUBCLASS_ID: usize = 0x5348_5748; // "SHWH"
+
 thread_local! {
     /// Thread-local map from our `ShamanVisualWebViewHost` `HWND` (`usize`) to the
     /// live single-threaded [`VisualState`] so `host_wndproc` can synchronize bounds,
@@ -177,6 +185,213 @@ thread_local! {
     /// Holds only `Weak` dispatch pointers; ownership stays with the window's `HostedVisual`.
     static HOST_STATES: RefCell<HashMap<usize, Weak<RefCell<VisualState>>>> =
         RefCell::new(HashMap::new());
+    /// Scoped `WH_MOUSE_LL` hook installed only while at least one live visual host
+    /// exists on this UI thread, forwarding hardware mouse-wheel events over unfocused
+    /// WebView2 child HWNDs (including out-of-process `Chrome_RenderWidgetHostHWND`)
+    /// directly to Rune's top-level window while keeping hover, clicks, and drag immediate.
+    static WHEEL_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+}
+
+fn ensure_wheel_hook_installed() {
+    WHEEL_HOOK.with(|slot| {
+        if slot.get().is_some() {
+            return;
+        }
+        // SAFETY: installs a panic-shielded `WH_MOUSE_LL` callback scoped to the lifetime
+        // of live visual hosts on this UI thread and removed as soon as the last host drops.
+        if let Ok(hook) =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_wheel_proc), None, 0) }
+        {
+            slot.set(Some(hook));
+        }
+    });
+}
+
+fn remove_wheel_hook_if_idle() {
+    let is_empty = HOST_STATES
+        .try_with(|map| map.borrow().is_empty())
+        .unwrap_or(true);
+    if !is_empty {
+        return;
+    }
+    let _ = WHEEL_HOOK.try_with(|slot| {
+        if let Some(hook) = slot.take() {
+            // SAFETY: unhooks the `HHOOK` previously returned by `SetWindowsHookExW`.
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+    });
+}
+
+fn pack_wheel_wparam(wheel_delta: i16) -> WPARAM {
+    let mut keys: u16 = 0;
+    // SAFETY: `GetKeyState` reads synchronous virtual-key state on the UI thread.
+    unsafe {
+        if (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 {
+            keys |= 0x0008; // MK_CONTROL
+        }
+        if (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 {
+            keys |= 0x0004; // MK_SHIFT
+        }
+    }
+    WPARAM(((wheel_delta as u16 as usize) << 16) | usize::from(keys))
+}
+
+fn pack_wheel_lparam(pt: POINT) -> LPARAM {
+    let x = (pt.x as i16 as u16) as isize;
+    let y = (pt.y as i16 as u16) as isize;
+    LPARAM((y << 16) | x)
+}
+
+unsafe extern "system" fn low_level_wheel_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+            let intercepted = catch_unwind(AssertUnwindSafe(|| {
+                let info = unsafe { (lparam.0 as *const MSLLHOOKSTRUCT).as_ref() }?;
+                let pt = info.pt;
+                let hit = unsafe { WindowFromPoint(pt) };
+                if hit.0.is_null() {
+                    return None;
+                }
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0.is_null() {
+                    return None;
+                }
+                let target_root = HOST_STATES
+                    .try_with(|map| {
+                        for (&host_raw, weak) in map.borrow().iter() {
+                            let Some(state_rc) = weak.upgrade() else {
+                                continue;
+                            };
+                            let (alive, revealed, suspended, input_capture) = {
+                                let st = state_rc.borrow();
+                                (st.alive, st.revealed, st.suspended, st.input_capture)
+                            };
+                            if !alive || !revealed || suspended || input_capture {
+                                continue;
+                            }
+                            let host_hwnd = HWND(host_raw as *mut _);
+                            if !unsafe { IsWindowVisible(host_hwnd).as_bool() } {
+                                continue;
+                            }
+                            if hit != host_hwnd && !unsafe { IsChild(host_hwnd, hit).as_bool() } {
+                                continue;
+                            }
+                            let root = unsafe { GetAncestor(host_hwnd, GA_ROOT) };
+                            if !root.0.is_null() && root != host_hwnd && root == fg {
+                                return Some(root);
+                            }
+                        }
+                        None
+                    })
+                    .ok()
+                    .flatten()?;
+                let wheel_delta = ((info.mouseData >> 16) & 0xFFFF) as i16;
+                let fwd_wparam = pack_wheel_wparam(wheel_delta);
+                let fwd_lparam = pack_wheel_lparam(pt);
+                // SAFETY: `target_root` is our live foreground top-level Rune HWND.
+                let _ = unsafe { PostMessageW(Some(target_root), msg, fwd_wparam, fwd_lparam) };
+                Some(())
+            }));
+            if matches!(intercepted, Ok(Some(()))) {
+                return LRESULT(1);
+            }
+        }
+    }
+    // SAFETY: forwards unhandled events along the Windows hook chain.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn webview_child_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let handled = catch_unwind(AssertUnwindSafe(|| {
+        match msg {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let host_hwnd = HWND(ref_data as *mut _);
+                if let Some(state_rc) = lookup_host_state(host_hwnd)
+                    && !state_rc.borrow().input_capture
+                {
+                    let root = unsafe { GetAncestor(host_hwnd, GA_ROOT) };
+                    if !root.0.is_null() && root != host_hwnd {
+                        // SAFETY: forwards wheel events from WebView2's child HWND to Rune's
+                        // top-level window while unfocused so transcript scrolling stays responsive.
+                        let _ = unsafe { PostMessageW(Some(root), msg, wparam, lparam) };
+                        return Some(LRESULT(0));
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                let host_hwnd = HWND(ref_data as *mut _);
+                if let Some(state_rc) = lookup_host_state(host_hwnd) {
+                    let mut state = state_rc.borrow_mut();
+                    if state.subclassed_child == Some(hwnd) {
+                        state.subclassed_child = None;
+                    }
+                }
+                // SAFETY: detaches our subclass before the child HWND is destroyed.
+                let _ = unsafe {
+                    RemoveWindowSubclass(
+                        hwnd,
+                        Some(webview_child_subclass_proc),
+                        WEBVIEW_CHILD_WHEEL_SUBCLASS_ID,
+                    )
+                };
+            }
+            _ => {}
+        }
+        None
+    }));
+
+    match handled {
+        Ok(Some(ret)) => ret,
+        Ok(None) | Err(_) => {
+            // SAFETY: chains unhandled messages to WebView2's original child window procedure.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn attach_webview_child_wheel_subclass(state_rc: &Rc<RefCell<VisualState>>, host_hwnd: HWND) {
+    if host_hwnd.0.is_null() || !unsafe { IsWindow(Some(host_hwnd)).as_bool() } {
+        return;
+    }
+    // SAFETY: inspects the direct child HWND created by `CreateCoreWebView2Controller(host_hwnd)`.
+    let Ok(child) = (unsafe { GetWindow(host_hwnd, GW_CHILD) }) else {
+        return;
+    };
+    if child.0.is_null() {
+        return;
+    }
+    let mut child_pid: u32 = 0;
+    let _ = unsafe { GetWindowThreadProcessId(child, Some(&mut child_pid)) };
+    if child_pid != unsafe { GetCurrentProcessId() } {
+        return;
+    }
+    // SAFETY: `child` belongs to our process/UI thread; `ref_data` carries our `host_hwnd`
+    // for safe lookup in `HOST_STATES` (no raw Rust pointer owned by the subclass).
+    if unsafe {
+        SetWindowSubclass(
+            child,
+            Some(webview_child_subclass_proc),
+            WEBVIEW_CHILD_WHEEL_SUBCLASS_ID,
+            host_hwnd.0 as usize,
+        )
+        .as_bool()
+    } {
+        state_rc.borrow_mut().subclassed_child = Some(child);
+    }
 }
 
 fn register_host_hwnd(hwnd: HWND, state: &Rc<RefCell<VisualState>>) {
@@ -185,6 +400,7 @@ fn register_host_hwnd(hwnd: HWND, state: &Rc<RefCell<VisualState>>) {
             map.borrow_mut()
                 .insert(hwnd.0 as usize, Rc::downgrade(state));
         });
+        ensure_wheel_hook_installed();
     }
 }
 
@@ -193,6 +409,7 @@ fn unregister_host_hwnd(hwnd: HWND) {
         let _ = HOST_STATES.try_with(|map| {
             map.borrow_mut().remove(&(hwnd.0 as usize));
         });
+        remove_wheel_hook_if_idle();
     }
 }
 
@@ -828,6 +1045,7 @@ struct VisualState {
     alive: bool,
     hwnd_alive: bool,
     host_hwnd: HWND,
+    subclassed_child: Option<HWND>,
     slot: NativeView,
     revealed: bool,
     suspended: bool,
@@ -1482,6 +1700,7 @@ fn finish_controller_setup(
     } else {
         sync_controller_position(state_rc, true);
     }
+    attach_webview_child_wheel_subclass(state_rc, host_hwnd);
 
     // Align the per-visual InPrivate profile's `PreferredColorScheme` with Shaman's active form
     // before initial document navigation, then install the document-start bootstrap script.
@@ -1662,12 +1881,30 @@ impl HostedVisual for WindowsHostedVisual {
 
 impl Drop for WindowsHostedVisual {
     fn drop(&mut self) {
-        let (controller, host_hwnd, hwnd_alive) = {
+        let (controller, host_hwnd, subclassed_child, hwnd_alive) = {
             let mut state = self.state.borrow_mut();
             state.alive = false;
             state.webview = None;
-            (state.controller.take(), state.host_hwnd, state.hwnd_alive)
+            (
+                state.controller.take(),
+                state.host_hwnd,
+                state.subclassed_child.take(),
+                state.hwnd_alive,
+            )
         };
+        if let Some(child) = subclassed_child
+            && !child.0.is_null()
+            && unsafe { IsWindow(Some(child)).as_bool() }
+        {
+            // SAFETY: removes our wheel-forwarding subclass before closing the controller.
+            let _ = unsafe {
+                RemoveWindowSubclass(
+                    child,
+                    Some(webview_child_subclass_proc),
+                    WEBVIEW_CHILD_WHEEL_SUBCLASS_ID,
+                )
+            };
+        }
         if let Some(controller) = controller {
             // SAFETY: closes the WebView2 controller and releases its in-private profile on the UI thread.
             unsafe {
@@ -1809,6 +2046,7 @@ impl WindowsVisualHost {
             alive: true,
             hwnd_alive: true,
             host_hwnd,
+            subclassed_child: None,
             slot: slot.clone(),
             revealed: false,
             suspended: false,
@@ -2168,12 +2406,21 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         b't' as u16,
         0,
     ];
+    thread_local! {
+        static TEST_ROOT_WHEEL_COUNT: Cell<u32> = const { Cell::new(0) };
+    }
+    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+
     unsafe extern "system" fn test_window_wndproc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+            TEST_ROOT_WHEEL_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+            return LRESULT(0);
+        }
         // SAFETY: plain default window procedure for our verification top-level window.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
@@ -2880,11 +3127,35 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         }
     }
 
-    // 10b. Wheel input-capture gating (#1231): unfocused inline visual blocks page wheel
-    //      handlers; deliberate focus (`set_input_capture(true)`) delivers wheel events;
-    //      releasing focus blocks them again.
+    // 10b. Native Win32 + JS wheel routing (#1231):
+    //      - While unfocused (`input_capture=false`), dispatching a real `WM_MOUSEWHEEL` to
+    //        WebView2's child HWND forwards to the parent/root HWND (`top_hwnd`) AND blocks
+    //        page wheel handlers (`__wheelCount == 0`).
+    //      - Once deliberately focused (`input_capture=true`), `WM_MOUSEWHEEL` on WebView2's
+    //        child HWND is NOT forwarded to `top_hwnd`, and JS wheel events reach the visual.
+    let webview_child = unsafe { GetWindow(host_hwnd, GW_CHILD) }
+        .map_err(|e| format!("expected WebView2 child HWND under host_hwnd: {e}"))?;
+    if webview_child.0.is_null() {
+        return Err("WebView2 child HWND was null".to_owned());
+    }
+    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            webview_child,
+            WM_MOUSEWHEEL,
+            Some(pack_wheel_wparam(-120)),
+            Some(pack_wheel_lparam(POINT { x: 100, y: 100 })),
+        );
+    }
+    pump_win32_messages(Duration::from_millis(80));
+    let root_wheels_unfocused = TEST_ROOT_WHEEL_COUNT.with(Cell::get);
+    if root_wheels_unfocused != 1 {
+        return Err(format!(
+            "expected unfocused WM_MOUSEWHEEL on WebView2 child HWND to forward to top_hwnd (got {root_wheels_unfocused})"
+        ));
+    }
     check_eq(
-        "wheel blocked while unfocused (input_capture=false)",
+        "wheel blocked in JS while unfocused (input_capture=false)",
         &eval_js_string(
             &webview,
             "window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true })); String(window.__wheelCount)",
@@ -2893,8 +3164,24 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     )?;
     hosted.set_input_capture(true);
     pump_win32_messages(Duration::from_millis(120));
+    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            webview_child,
+            WM_MOUSEWHEEL,
+            Some(pack_wheel_wparam(-120)),
+            Some(pack_wheel_lparam(POINT { x: 100, y: 100 })),
+        );
+    }
+    pump_win32_messages(Duration::from_millis(80));
+    let root_wheels_focused = TEST_ROOT_WHEEL_COUNT.with(Cell::get);
+    if root_wheels_focused != 0 {
+        return Err(format!(
+            "expected focused WM_MOUSEWHEEL on WebView2 child HWND NOT to forward to top_hwnd (got {root_wheels_focused})"
+        ));
+    }
     check_eq(
-        "wheel delivered once focused (input_capture=true)",
+        "wheel delivered in JS once focused (input_capture=true)",
         &eval_js_string(
             &webview,
             "window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true })); String(window.__wheelCount)",
@@ -2903,8 +3190,24 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     )?;
     hosted.set_input_capture(false);
     pump_win32_messages(Duration::from_millis(120));
+    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+            webview_child,
+            WM_MOUSEWHEEL,
+            Some(pack_wheel_wparam(-120)),
+            Some(pack_wheel_lparam(POINT { x: 100, y: 100 })),
+        );
+    }
+    pump_win32_messages(Duration::from_millis(80));
+    let root_wheels_released = TEST_ROOT_WHEEL_COUNT.with(Cell::get);
+    if root_wheels_released != 1 {
+        return Err(format!(
+            "expected WM_MOUSEWHEEL to forward to top_hwnd again after focus release (got {root_wheels_released})"
+        ));
+    }
     check_eq(
-        "wheel blocked again after focus release",
+        "wheel blocked again in JS after focus release",
         &eval_js_string(
             &webview,
             "window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true })); String(window.__wheelCount)",

@@ -787,6 +787,12 @@ pub enum SemanticCommandId {
     VisualActivate,
     /// Restarts an interactive visual to its published initial state.
     VisualRestart,
+    /// Deliberately focuses an inline interactive visual so wheel and keyboard input route to it.
+    VisualFocus,
+    /// Releases deliberate focus from an inline interactive visual back to the transcript.
+    VisualFocusRelease,
+    /// Copies the accessible description of a published visual to the clipboard.
+    VisualCopyDescription,
     /// Closes the published visual preview viewer and restores focus.
     VisualViewerClose,
     /// Exports a published visual as a standalone offline HTML file.
@@ -1287,6 +1293,9 @@ impl SemanticCommandId {
             Self::VisualOpen => "visual.open",
             Self::VisualActivate => "visual.activate",
             Self::VisualRestart => "visual.restart",
+            Self::VisualFocus => "visual.focus",
+            Self::VisualFocusRelease => "visual.focus.release",
+            Self::VisualCopyDescription => "visual.copy.description",
             Self::VisualViewerClose => "visual.viewer.close",
             Self::VisualSaveHtml => "visual.export.html",
             Self::VisualViewSource => "visual.source.view",

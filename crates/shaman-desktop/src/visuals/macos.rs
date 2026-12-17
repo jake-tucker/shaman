@@ -23,17 +23,17 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::CStr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Bool};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
@@ -428,12 +428,15 @@ define_class!(
 
 struct KeyCaptureIvars {
     sink: Arc<SharedEventSink>,
+    input_capture: Cell<bool>,
 }
 
 define_class!(
     /// Lightweight `NSView` wrapper between Rune's container view and `WKWebView`
     /// that intercepts bare `Escape` (`cancelOperation:`) on the AppKit responder
-    /// chain so Escape releases inline visual focus or closes the expanded viewer.
+    /// chain so Escape releases inline visual focus or closes the expanded viewer,
+    /// and holds the synchronous `input_capture` flag consulted by our `WKWebView`
+    /// subclass's `scrollWheel:` override.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[name = "ShamanVisualKeyCaptureView"]
     #[ivars = KeyCaptureIvars]
@@ -448,6 +451,65 @@ define_class!(
         }
     }
 );
+
+/// Dynamically registers (once per process) a `WKWebView` subclass whose
+/// `scrollWheel:` override forwards scroll events directly to the parent
+/// AppKit responder chain (Rune's transcript scroller) while unfocused
+/// (`!input_capture`), keeping hover, clicks, and drag immediate.
+fn visual_web_view_class(superclass: &'static AnyClass) -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        if let Some(existing) = AnyClass::get(c"ShamanVisualWKWebView") {
+            return existing;
+        }
+        let mut builder = ClassBuilder::new(c"ShamanVisualWKWebView", superclass)
+            .expect("ShamanVisualWKWebView class registration");
+
+        unsafe extern "C-unwind" fn scroll_wheel(
+            this: &AnyObject,
+            _cmd: Sel,
+            event: *mut AnyObject,
+        ) {
+            drop(catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `this` is a live `ShamanVisualWKWebView` (`NSView`) on the main thread.
+                let superview: *mut AnyObject = unsafe { msg_send![this, superview] };
+                let capture = unsafe { superview.as_ref() }
+                    .and_then(|sv| sv.downcast_ref::<KeyCaptureView>())
+                    .is_some_and(|wrapper| wrapper.ivars().input_capture.get());
+                if capture {
+                    if let Some(wk_cls) = AnyClass::get(c"WKWebView") {
+                        // SAFETY: `this` inherits directly from `WKWebView`.
+                        unsafe {
+                            let _: () = msg_send![super(this, wk_cls), scrollWheel: event];
+                        }
+                    }
+                } else {
+                    // Prioritize transcript scrolling while unfocused: pass the wheel event
+                    // up the responder chain to Rune's content view instead of letting
+                    // `WKWebView` consume it.
+                    // SAFETY: main-thread `NSResponder` / `NSView` message send.
+                    unsafe {
+                        let next: *mut AnyObject = msg_send![this, nextResponder];
+                        if let Some(next_ref) = next.as_ref() {
+                            let _: () = msg_send![next_ref, scrollWheel: event];
+                        } else if let Some(sv_ref) = superview.as_ref() {
+                            let _: () = msg_send![sv_ref, scrollWheel: event];
+                        }
+                    }
+                }
+            })));
+        }
+
+        // SAFETY: `scrollWheel:` matches `-[NSResponder scrollWheel:(NSEvent *)]` (`v@:@`).
+        unsafe {
+            builder.add_method(
+                sel!(scrollWheel:),
+                scroll_wheel as unsafe extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        builder.register()
+    })
+}
 
 /// Reads `NSURL.absoluteString` as a Rust `String`, returning an empty string
 /// for null pointers.
@@ -633,6 +695,7 @@ impl HostedVisual for MacOsHostedVisual {
         }
         self.input_capture = capture;
         if MainThreadMarker::new().is_some() {
+            self.wrapper.ivars().input_capture.set(capture);
             push_input_capture_js(&self.web_view, capture);
         }
     }
@@ -828,13 +891,15 @@ impl MacOsVisualHost {
                     mtm.alloc::<KeyCaptureView>()
                         .set_ivars(KeyCaptureIvars {
                             sink: Arc::clone(&sink),
+                            input_capture: Cell::new(false),
                         })
                 ),
                 initWithFrame: frame
             ];
             wrapper.setAutoresizingMask(AUTORESIZE_WIDTH_HEIGHT);
 
-            let alloc: Allocated<AnyObject> = msg_send![classes.web_view, alloc];
+            let web_view_cls = visual_web_view_class(classes.web_view);
+            let alloc: Allocated<AnyObject> = msg_send![web_view_cls, alloc];
             let web_view: Option<Retained<AnyObject>> =
                 msg_send![alloc, initWithFrame: wrapper.bounds(), configuration: &*config];
             let web_view = web_view.ok_or_else(|| "WKWebView initialization failed.".to_owned())?;
@@ -1166,10 +1231,11 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
             visual_id,
         },
         title: "Native macOS chart".to_owned(),
-        bundle,
+        bundle: bundle.clone(),
         theme: light_theme.clone(),
         initial_size: [640.0, 360.0],
     };
+    let request_key = request.key.clone();
 
     let mut hosted = host.mount_inner(&slot, request, Arc::new(|| {}))?;
     wait_for_ready(&mut hosted, Duration::from_secs(10))?;
@@ -1318,6 +1384,61 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
         "1",
     )?;
 
+    // Second independent window mounting the exact same visual starts at the published
+    // initial state without sharing JS state with Window 1 (#1231).
+    let mut host2 = MacOsVisualHost::new();
+    let slot2 = NativeView::new();
+    let container2_ptr = match slot2
+        .window_handle()
+        .map_err(|err| format!("expected AppKit container handle for window 2: {err:?}"))?
+        .as_raw()
+    {
+        RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<NSView>(),
+        other => {
+            return Err(format!(
+                "expected AppKit handle for window 2, got {other:?}"
+            ));
+        }
+    };
+    unsafe {
+        let container2: &NSView = &*container2_ptr;
+        container2.setFrame(CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 480.0,
+                height: 280.0,
+            },
+        });
+    }
+    let request2 = VisualMountRequest {
+        key: request_key.clone(),
+        title: "Native macOS chart (window 2)".to_owned(),
+        bundle: bundle.clone(),
+        theme: light_theme,
+        initial_size: [480.0, 280.0],
+    };
+    let mut hosted2 = host2.mount_inner(&slot2, request2, Arc::new(|| {}))?;
+    wait_for_ready(&mut hosted2, Duration::from_secs(10))?;
+    hosted2.set_revealed(true);
+    check_eq(
+        "second window starts from published initial state",
+        &eval_js_string(
+            &hosted2.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "0",
+    )?;
+    check_eq(
+        "window 1 keeps its mutated state independently of window 2",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "1",
+    )?;
+    drop(hosted2);
+    drop(host2);
+
     // Restart reloads the document from its initial state while preserving the active theme.
     hosted.restart(&dark_theme);
     wait_for_ready(&mut hosted, Duration::from_secs(10))?;
@@ -1334,6 +1455,60 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
         "restart preserves dark appearance",
         &eval_js_string(&hosted.web_view, "window.shaman.appearance")?,
         "dark",
+    )?;
+
+    // Eviction (drop) followed by remounting the same visual restores published initial state (#1231).
+    check_eq(
+        "mutate state before eviction",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').click(); document.getElementById('inc').textContent",
+        )?,
+        "1",
+    )?;
+    drop(hosted);
+    pump_run_loop(0.1);
+
+    let slot3 = NativeView::new();
+    let container3_ptr = match slot3
+        .window_handle()
+        .map_err(|err| format!("expected AppKit container handle after eviction: {err:?}"))?
+        .as_raw()
+    {
+        RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<NSView>(),
+        other => {
+            return Err(format!(
+                "expected AppKit handle after eviction, got {other:?}"
+            ));
+        }
+    };
+    unsafe {
+        let container3: &NSView = &*container3_ptr;
+        container3.setFrame(CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 640.0,
+                height: 360.0,
+            },
+        });
+    }
+    let request3 = VisualMountRequest {
+        key: request_key,
+        title: "Native macOS chart (reloaded after eviction)".to_owned(),
+        bundle,
+        theme: dark_theme,
+        initial_size: [640.0, 360.0],
+    };
+    let mut hosted3 = host.mount_inner(&slot3, request3, Arc::new(|| {}))?;
+    wait_for_ready(&mut hosted3, Duration::from_secs(10))?;
+    hosted3.set_revealed(true);
+    check_eq(
+        "eviction and reload restore published initial state",
+        &eval_js_string(
+            &hosted3.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "0",
     )?;
 
     Ok(())

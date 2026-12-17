@@ -694,6 +694,93 @@ pub(crate) const SCENES: &[Scene] = &[
             crate::pictures::assets::solid_png(760, 360, [0x24, 0x5c, 0x99]),
         );
     }),
+    // The expanded live interactive visual modal reusing the seeded live NativeView slot alongside
+    // prominent title, description, Restart, More, and Close controls.
+    ("visual-viewer-live", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let placed_id =
+            shaman_protocol::VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap();
+        let published = shaman_protocol::PublishVisualResult {
+            visual_id: placed_id.clone(),
+            title: "Build latency explorer".to_owned(),
+            description: "Interactive chart comparing p50 and p95 build times across targets."
+                .to_owned(),
+            markdown_reference: placed_id.markdown_reference("Build latency explorer"),
+            measurements: shaman_protocol::VisualMeasurements {
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 360,
+                captured_height: 360,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 4096,
+            still_bytes: 24576,
+            assets: Vec::new(),
+        };
+        let output = format!(
+            concat!(
+                "{{\"visual_id\":\"{id}\",\"title\":\"Build latency explorer\",",
+                "\"description\":\"Interactive chart comparing p50 and p95 build times across targets.\",",
+                "\"markdown_reference\":\"[Build latency explorer](shaman-visual://{id})\",",
+                "\"measurements\":{{\"viewport_width\":760,\"content_width\":760,",
+                "\"content_height\":360,\"captured_height\":360}},",
+                "\"document_bytes\":4096,\"still_bytes\":24576}}"
+            ),
+            id = placed_id,
+        );
+        let activity = shaman_protocol::Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            status: shaman_protocol::ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: r#"{"title":"Build latency explorer"}"#.to_owned(),
+            input_truncated: false,
+            output,
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        };
+        fixtures::act(&mut snapshot, activity);
+        let msg_id = fixtures::say(
+            &mut snapshot,
+            turn_id,
+            shaman_protocol::MessageRole::Agent,
+            shaman_protocol::MessageStatus::Completed,
+            &format!(
+                "Explore each target's warm and cold build timings below:\n\n{}",
+                placed_id.markdown_reference("Build latency explorer")
+            ),
+        );
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        w.visuals.seed_ready(
+            session_ref.clone(),
+            placed_id.clone(),
+            crate::pictures::assets::solid_png(760, 360, [0x24, 0x5c, 0x99]),
+        );
+        let msg_unit = shaman_client_model::transcript::UnitKey::Message(msg_id).to_string();
+        let card_key = crate::visuals::inline_card_key(&msg_unit, 0);
+        w.visuals
+            .seed_live_scene(card_key.clone(), session_ref.clone(), placed_id);
+        w.visuals.viewer = Some(crate::visuals::VisualViewer {
+            session: session_ref,
+            display_title: published.title.clone(),
+            instance_key: card_key,
+            visual: published,
+            show_source: false,
+            status: None,
+            returns_to: Some(crate::visuals::inline_expand_key(&msg_unit, 0)),
+        });
+    }),
     // A settled Turn's work behind its fold, between its Prompt and its answer.
     ("fold-shut", |w| {
         worked(w);

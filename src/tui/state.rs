@@ -11381,6 +11381,9 @@ impl Application {
             | SemanticCommandId::VisualOpen
             | SemanticCommandId::VisualActivate
             | SemanticCommandId::VisualRestart
+            | SemanticCommandId::VisualFocus
+            | SemanticCommandId::VisualFocusRelease
+            | SemanticCommandId::VisualCopyDescription
             | SemanticCommandId::VisualViewerClose
             | SemanticCommandId::VisualViewSource
             | SemanticCommandId::VisualCopySource => Ok(ApplicationTransition::Continue),

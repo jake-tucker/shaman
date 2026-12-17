@@ -253,11 +253,6 @@ pub(crate) const VIEWER_SOURCE_ERROR_KEY: &str = "visual-viewer-source-error";
 pub(crate) const VIEWER_SOURCE_RETRY_KEY: &str = "visual-viewer-source-retry";
 pub(crate) const VIEWER_STATUS_KEY: &str = "visual-viewer-status";
 
-/// Context-menu / More-menu action identifiers beside the semantic command IDs.
-pub(crate) const VISUAL_FOCUS_ACTION: &str = "visual.focus";
-pub(crate) const VISUAL_RELEASE_FOCUS_ACTION: &str = "visual.focus.release";
-pub(crate) const VISUAL_COPY_DESCRIPTION_ACTION: &str = "visual.copy.description";
-
 /// Session-scoped identity for one cached published visual still.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct VisualKey {
@@ -410,6 +405,8 @@ pub(crate) struct VisualStore {
     pending_activate: Option<VisualActivateTarget>,
     pending_restart: Option<String>,
     pending_action: Option<VisualActionTarget>,
+    pending_focus: Option<String>,
+    pending_copy_description: Option<String>,
 }
 
 impl Default for VisualStore {
@@ -452,6 +449,8 @@ impl VisualStore {
             pending_activate: None,
             pending_restart: None,
             pending_action: None,
+            pending_focus: None,
+            pending_copy_description: None,
         }
     }
 
@@ -1005,7 +1004,7 @@ impl VisualStore {
     /// instances under memory pressure, staging and mounting newly visible
     /// documents, and draining lifecycle events.
     ///
-    /// Returns `(changed, escape_pressed_keys, failed_on_demand_activations)`.
+    /// Returns `(changed, escape_pressed_keys, failed_on_demand_activations, focus_expanded_live)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_live(
         &mut self,
@@ -1016,11 +1015,12 @@ impl VisualStore {
         theme: Theme,
         fallback_form: Form,
         window_viewport: [f32; 2],
-    ) -> (bool, Vec<String>, Vec<String>) {
+    ) -> (bool, Vec<String>, Vec<String>, bool) {
         let mut changed = self.apply_display_mode(display_mode);
         changed |= self.sync_open_session(open_session);
         let mut escaped = Vec::new();
         let mut failed_activations = Vec::new();
+        let mut focus_expanded_live = false;
 
         if display_mode == VisualDisplayMode::Static {
             let mut instances = self.live_instances.borrow_mut();
@@ -1031,7 +1031,7 @@ impl VisualStore {
                 self.bump_live_revision();
                 changed = true;
             }
-            return (changed, escaped, failed_activations);
+            return (changed, escaped, failed_activations, false);
         }
 
         if host.availability() != VisualHostAvailability::Available {
@@ -1050,7 +1050,7 @@ impl VisualStore {
                 self.bump_live_revision();
                 changed = true;
             }
-            return (changed, escaped, failed_activations);
+            return (changed, escaped, failed_activations, false);
         }
 
         // Build the exact set of currently visible/active live placement keys:
@@ -1378,6 +1378,10 @@ impl VisualStore {
                 for event in events {
                     match event {
                         VisualInstanceEvent::Ready => {
+                            let is_expanded = expanded_key.as_deref() == Some(card_key.as_str());
+                            if is_expanded {
+                                instance.input_capture = true;
+                            }
                             if let Some(hosted) = instance.hosted.as_mut() {
                                 if instance.suspended {
                                     hosted.set_revealed(false);
@@ -1390,6 +1394,9 @@ impl VisualStore {
                             if !matches!(instance.status, LiveVisualStatus::Ready) {
                                 instance.status = LiveVisualStatus::Ready;
                                 status_changed = true;
+                                if is_expanded && !instance.suspended {
+                                    focus_expanded_live = true;
+                                }
                             }
                         }
                         VisualInstanceEvent::EscapePressed => {
@@ -1427,7 +1434,7 @@ impl VisualStore {
             changed = true;
         }
 
-        (changed, escaped, failed_activations)
+        (changed, escaped, failed_activations, focus_expanded_live)
     }
 
     /// Restarts the mounted live visual at `card_key`, hiding the native web
@@ -2177,6 +2184,7 @@ impl Window {
             }
         };
 
+        let is_live_ready = self.visuals.has_live_instance(&instance_key);
         self.visuals.viewer_zoom.reset();
         self.visuals.viewer = Some(VisualViewer {
             session,
@@ -2211,6 +2219,7 @@ impl Window {
 
         if let Some(tx) = tx
             && has_live_slot
+            && is_live_ready
         {
             // Expanded views receive input immediately without requiring a click-in.
             self.composer.focused = false;
@@ -2220,11 +2229,22 @@ impl Window {
         }
     }
 
-    /// Deliberately focuses inline interactive visual `card_key` so wheel and
-    /// keyboard input route to the visual until Escape releases focus.
-    pub(crate) fn focus_inline_visual(&mut self, card_key: String, tx: &mut Tx) {
+    /// Stages `card_key` and dispatches [`SemanticCommandId::VisualFocus`]
+    /// through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_focus(&mut self, card_key: String, tx: &mut Tx) {
+        self.visuals.pending_focus = Some(card_key);
+        let _ = self.run_command(SemanticCommandId::VisualFocus, tx);
+    }
+
+    /// Executes [`SemanticCommandId::VisualFocus`], deliberately focusing the
+    /// staged inline interactive visual so wheel and keyboard input route to it
+    /// until `Escape` releases focus.
+    pub(crate) fn run_visual_focus_command(&mut self, tx: &mut Tx) -> bool {
+        let Some(card_key) = self.visuals.pending_focus.take() else {
+            return false;
+        };
         if !self.visuals.has_live_instance(&card_key) {
-            return;
+            return false;
         }
         self.composer.focused = false;
         self.queue.focused = false;
@@ -2232,14 +2252,16 @@ impl Window {
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Transcript);
         self.visuals.set_interactive_focus(&card_key, true);
         tx.focus_when_shown(inline_live_key(&card_key), false);
+        true
     }
 
-    /// Releases deliberate interactive focus from the active inline visual,
-    /// returning wheel scrolling to the Transcript and keyboard focus back to
-    /// the visual card's controls in Rune.
-    pub(crate) fn release_active_visual_focus(&mut self, tx: &mut Tx) {
+    /// Executes [`SemanticCommandId::VisualFocusRelease`], releasing deliberate
+    /// interactive focus from the active inline visual and returning wheel
+    /// scrolling to the Transcript and keyboard focus back to the visual card's
+    /// controls in Rune.
+    pub(crate) fn run_visual_focus_release_command(&mut self, tx: &mut Tx) -> bool {
         let Some(card_key) = self.visuals.interactive_focus.take() else {
-            return;
+            return false;
         };
         {
             let mut instances = self.visuals.live_instances.borrow_mut();
@@ -2258,6 +2280,26 @@ impl Window {
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Transcript);
         self.visuals.bump_live_revision();
         tx.focus_when_shown(inline_expand_key_for_card(&card_key), true);
+        true
+    }
+
+    /// Stages `description` and dispatches
+    /// [`SemanticCommandId::VisualCopyDescription`] through
+    /// [`Window::run_command`].
+    pub(crate) fn dispatch_visual_copy_description(&mut self, description: String, tx: &mut Tx) {
+        self.visuals.pending_copy_description = Some(description);
+        let _ = self.run_command(SemanticCommandId::VisualCopyDescription, tx);
+    }
+
+    /// Executes [`SemanticCommandId::VisualCopyDescription`], copying the
+    /// staged visual description to the clipboard.
+    pub(crate) fn run_visual_copy_description_command(&mut self, tx: &mut Tx) -> bool {
+        let Some(description) = self.visuals.pending_copy_description.take() else {
+            return false;
+        };
+        self.services.clipboard.copy(tx, description);
+        tx.announce("Copied visual description", LiveRegion::Polite);
+        true
     }
 
     /// Opens the visual context / More actions menu anchored to a secondary
@@ -2328,13 +2370,16 @@ impl Window {
             ));
         if !in_viewer && has_live {
             menu = menu.separator().item(if is_focused {
-                PopupItem::new(VISUAL_RELEASE_FOCUS_ACTION, "Release visual focus")
+                PopupItem::new(
+                    SemanticCommandId::VisualFocusRelease.as_str(),
+                    "Release visual focus",
+                )
             } else {
-                PopupItem::new(VISUAL_FOCUS_ACTION, "Focus visual")
+                PopupItem::new(SemanticCommandId::VisualFocus.as_str(), "Focus visual")
             });
         }
         menu = menu.separator().item(PopupItem::new(
-            VISUAL_COPY_DESCRIPTION_ACTION,
+            SemanticCommandId::VisualCopyDescription.as_str(),
             "Copy description",
         ));
         if in_viewer {
@@ -2389,16 +2434,12 @@ impl Window {
                 );
             } else if id == SemanticCommandId::VisualViewerClose.as_str() {
                 let _ = window.run_command(SemanticCommandId::VisualViewerClose, tx);
-            } else if id == VISUAL_FOCUS_ACTION {
-                window.focus_inline_visual(target.instance_key.clone(), tx);
-            } else if id == VISUAL_RELEASE_FOCUS_ACTION {
-                window.release_active_visual_focus(tx);
-            } else if id == VISUAL_COPY_DESCRIPTION_ACTION {
-                window
-                    .services
-                    .clipboard
-                    .copy(tx, target.visual.description.clone());
-                tx.announce("Copied visual description", LiveRegion::Polite);
+            } else if id == SemanticCommandId::VisualFocus.as_str() {
+                window.dispatch_visual_focus(target.instance_key.clone(), tx);
+            } else if id == SemanticCommandId::VisualFocusRelease.as_str() {
+                let _ = window.run_command(SemanticCommandId::VisualFocusRelease, tx);
+            } else if id == SemanticCommandId::VisualCopyDescription.as_str() {
+                window.dispatch_visual_copy_description(target.visual.description.clone(), tx);
             }
         });
     }
@@ -2613,15 +2654,16 @@ impl Window {
                     .exact_visible_row_range(session, row_count)
                     .is_none()
         });
-        let (live_changed, escaped, failed_activations) = self.visuals.poll_live(
-            open_session.as_ref(),
-            display_mode,
-            awaiting_session_rows,
-            self.services.visual_host.as_mut(),
-            self.theme,
-            fallback_form,
-            self.viewport,
-        );
+        let (live_changed, escaped, failed_activations, focus_expanded_live) =
+            self.visuals.poll_live(
+                open_session.as_ref(),
+                display_mode,
+                awaiting_session_rows,
+                self.services.visual_host.as_mut(),
+                self.theme,
+                fallback_form,
+                self.viewport,
+            );
         changed |= live_changed;
         for reason in failed_activations {
             self.report_visual_feedback(
@@ -2630,6 +2672,12 @@ impl Window {
                 true,
                 tx,
             );
+        }
+        if focus_expanded_live {
+            self.composer.focused = false;
+            self.queue.focused = false;
+            self.sidebar.search.focused = false;
+            tx.focus_when_shown(VIEWER_LIVE_KEY, false);
         }
         for escaped_key in escaped {
             if self
@@ -2641,7 +2689,7 @@ impl Window {
                 let _ = self.run_command(SemanticCommandId::VisualViewerClose, tx);
                 changed = true;
             } else if self.visuals.interactive_focus.as_deref() == Some(escaped_key.as_str()) {
-                self.release_active_visual_focus(tx);
+                let _ = self.run_command(SemanticCommandId::VisualFocusRelease, tx);
                 changed = true;
             }
         }
@@ -3069,7 +3117,7 @@ pub(crate) fn inline_card(
                 }
                 if ev.key == Key::Escape && ev.mods == Mods::default() {
                     if !tx.key_repeat() {
-                        window.release_active_visual_focus(tx);
+                        let _ = window.run_command(SemanticCommandId::VisualFocusRelease, tx);
                     }
                     return true;
                 }

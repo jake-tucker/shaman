@@ -2439,7 +2439,7 @@ fn inline_frame_menu_and_context_menu_offer_save_as_html_and_view_source_with_sa
                 "View source".to_owned(),
             ),
             (
-                super::VISUAL_COPY_DESCRIPTION_ACTION.to_owned(),
+                SemanticCommandId::VisualCopyDescription.as_str().to_owned(),
                 "Copy description".to_owned(),
             ),
         ]
@@ -2924,6 +2924,12 @@ fn expanded_viewer_resizes_same_live_view_prominently_shows_metadata_and_collaps
         text_of(&opened.rt, VIEWER_DESCRIPTION_KEY)
             .contains("Interactive chart comparing build latencies")
     );
+    let viewer_live = element(&opened.rt, super::VIEWER_LIVE_KEY);
+    assert_eq!(viewer_live.role, "region");
+    assert_eq!(
+        viewer_live.label.as_deref(),
+        Some("Latency chart — Interactive chart comparing build latencies across commits.")
+    );
     let viewer_restart = element(&opened.rt, super::VIEWER_RESTART_KEY);
     assert_eq!(viewer_restart.role, "button");
     assert_eq!(
@@ -2995,6 +3001,11 @@ fn expanded_viewer_resizes_same_live_view_prominently_shows_metadata_and_collaps
     assert!(!opened.rt.native_views()[0].inert);
     assert!(opened.recorded.visual_host.mounts()[0].revealed);
     assert!(opened.recorded.visual_host.mounts()[0].input_capture);
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(super::VIEWER_LIVE_KEY),
+        "restarting inside the expanded viewer restores immediate focus to the live view on Ready"
+    );
 
     // Closing collapses the exact same live view back into the inline card without reloading.
     press(&mut opened.rt, VIEWER_CLOSE_KEY);
@@ -3138,12 +3149,26 @@ fn inline_visual_controls_reveal_on_hover_and_focus_and_open_context_menu_via_mo
                 .to_owned()
         )
     );
-    assert!(items.contains(&super::VISUAL_FOCUS_ACTION.to_owned()));
-    assert!(items.contains(&super::VISUAL_COPY_DESCRIPTION_ACTION.to_owned()));
+    assert!(
+        items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualFocus
+                .as_str()
+                .to_owned()
+        )
+    );
+    assert!(
+        items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualCopyDescription
+                .as_str()
+                .to_owned()
+        )
+    );
 
     opened
         .rt
-        .resolve_popup(Some(super::VISUAL_COPY_DESCRIPTION_ACTION))
+        .resolve_popup(Some(
+            shaman_client_model::commands::SemanticCommandId::VisualCopyDescription.as_str(),
+        ))
         .expect("copy description menu item");
     settle(&mut opened.rt);
     assert_eq!(
@@ -3185,7 +3210,13 @@ fn inline_visual_controls_reveal_on_hover_and_focus_and_open_context_menu_via_mo
                 .to_owned()
         )
     );
-    assert!(viewer_items.contains(&super::VISUAL_COPY_DESCRIPTION_ACTION.to_owned()));
+    assert!(
+        viewer_items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualCopyDescription
+                .as_str()
+                .to_owned()
+        )
+    );
     assert!(
         viewer_items.contains(
             &shaman_client_model::commands::SemanticCommandId::VisualViewerClose
@@ -3342,7 +3373,7 @@ fn inline_visual_prioritizes_transcript_scroll_until_deliberate_focus_and_escape
     // Native EscapePressed from inside WebView2/WKWebView also releases inline focus.
     opened.rt.update({
         let card = card_key.clone();
-        move |window, tx| window.focus_inline_visual(card, tx)
+        move |window, tx| window.dispatch_visual_focus(card, tx)
     });
     step_frames(&mut opened.rt, 4);
     assert!(opened.recorded.visual_host.mounts()[0].input_capture);
@@ -3619,12 +3650,118 @@ fn two_desktop_windows_keep_visual_instances_and_state_independent() {
     // Focusing Window 2 does not affect Window 1.
     win2.rt.update({
         let card = card2.clone();
-        move |window, tx| window.focus_inline_visual(card, tx)
+        move |window, tx| window.dispatch_visual_focus(card, tx)
     });
     settle(&mut win2.rt);
     assert!(win2.rt.state.visuals.is_interactively_focused(&card2));
     assert!(!win1.rt.state.visuals.is_interactively_focused(&card1));
     assert!(win2.recorded.visual_host.mounts()[0].input_capture);
+}
+
+#[test]
+fn expanded_viewer_opened_from_publication_row_and_restarted_focuses_live_view_immediately_on_ready()
+ {
+    let (mut opened, mut replies, _, activity_id, _) =
+        open_with_published_activity(TurnStatus::Active);
+    opened.recorded.visual_host.set_auto_ready(false);
+    let unit = UnitKey::Activity(activity_id).to_string();
+    let open_key = open_button_key(&unit);
+
+    // Opening from a compact publication row starts fetching the still + document asynchronously
+    // before any live NativeView exists yet.
+    press(&mut opened.rt, &open_key);
+    settle(&mut opened.rt);
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+
+    let mounts = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts.len(), 1);
+    assert!(
+        opened.rt.native_views()[0].inert,
+        "expanded live view stays inert over the stored still until Ready"
+    );
+
+    // Once Ready arrives asynchronously, the expanded live view receives immediate keyboard focus
+    // and wheel/keyboard input capture without requiring an extra click.
+    opened
+        .recorded
+        .visual_host
+        .emit(mounts[0].id, crate::os::VisualInstanceEvent::Ready);
+    settle(&mut opened.rt);
+
+    let viewer_live = element(&opened.rt, super::VIEWER_LIVE_KEY);
+    assert_eq!(viewer_live.role, "region");
+    assert_eq!(
+        viewer_live.label.as_deref(),
+        Some("Build latency — Bar chart comparing p50 and p95 build durations across releases.")
+    );
+    assert!(!opened.rt.native_views()[0].inert);
+    assert!(opened.recorded.visual_host.mounts()[0].input_capture);
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(super::VIEWER_LIVE_KEY),
+        "asynchronously mounted expanded viewer focuses VIEWER_LIVE_KEY immediately on Ready"
+    );
+
+    // Pressing Restart inside the expanded viewer moves focus onto the Restart button while
+    // reloading, then immediately restores focus and input capture to VIEWER_LIVE_KEY on Ready.
+    press(&mut opened.rt, super::VIEWER_RESTART_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts()[0].restarts.len(), 1);
+    assert!(opened.rt.native_views()[0].inert);
+
+    opened
+        .recorded
+        .visual_host
+        .emit(mounts[0].id, crate::os::VisualInstanceEvent::Ready);
+    settle(&mut opened.rt);
+    assert!(!opened.rt.native_views()[0].inert);
+    assert!(opened.recorded.visual_host.mounts()[0].input_capture);
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(super::VIEWER_LIVE_KEY),
+        "restarted expanded viewer regains immediate focus on VIEWER_LIVE_KEY once Ready"
+    );
+}
+
+#[test]
+fn visual_viewer_live_debug_scene_draws_expanded_live_viewer_with_metadata_and_controls() {
+    let mut opened = crate::testing::opened();
+    opened
+        .recorded
+        .visual_host
+        .set_availability(crate::os::VisualHostAvailability::Unavailable(
+            "scene-only".to_owned(),
+        ));
+    pose(&mut opened.rt, "visual-viewer-live");
+    settle(&mut opened.rt);
+
+    let dialog = element(&opened.rt, super::VIEWER_DIALOG_KEY);
+    assert_eq!(dialog.role, "dialog");
+    assert_eq!(dialog.label.as_deref(), Some("Build latency explorer"));
+    assert_eq!(
+        text_of(&opened.rt, VIEWER_TITLE_KEY),
+        "Build latency explorer"
+    );
+    assert!(
+        text_of(&opened.rt, VIEWER_DESCRIPTION_KEY)
+            .contains("Interactive chart comparing p50 and p95")
+    );
+    let viewer_live = element(&opened.rt, super::VIEWER_LIVE_KEY);
+    assert_eq!(viewer_live.role, "region");
+    assert_eq!(
+        viewer_live.label.as_deref(),
+        Some(
+            "Build latency explorer — Interactive chart comparing p50 and p95 build times across targets."
+        )
+    );
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(!opened.rt.native_views()[0].inert);
+    assert_eq!(
+        element(&opened.rt, super::VIEWER_RESTART_KEY).role,
+        "button"
+    );
+    assert_eq!(element(&opened.rt, super::VIEWER_MORE_KEY).role, "button");
+    assert_eq!(element(&opened.rt, VIEWER_CLOSE_KEY).role, "button");
 }
 
 #[test]
