@@ -502,6 +502,10 @@ fn transcript(
         .px(INSET)
         .items_center()
         .scroll(ScrollSpec::stick_bottom())
+        .on_scroll_offset({
+            let scroll = window.visuals.transcript_scroll_observer();
+            move |pos| scroll.set((f64::from(pos.offset[1]), f64::from(pos.max[1])))
+        })
         // A press on a row, or on the space between, leaves the keys in the composer (or Subagent bar).
         .preserve_focus_on_press(true)
         .on_press(|window: &mut Window, tx: &mut Tx| window.focus_main_foot(tx))

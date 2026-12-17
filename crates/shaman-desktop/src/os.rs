@@ -411,7 +411,7 @@ pub(crate) enum VisualHostAvailability {
 }
 
 /// Lifecycle event reported by a mounted [`HostedVisual`] back to the window.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows", test)),
     allow(dead_code)
@@ -421,6 +421,10 @@ pub(crate) enum VisualInstanceEvent {
     Ready,
     /// Bare `Escape` was pressed while the hosted native web view held keyboard focus.
     EscapePressed,
+    /// Mouse-wheel scroll delta (in logical points, matching Rune's `WheelEvent` sign convention:
+    /// negative `dy` scrolls down, positive `dy` scrolls up) forwarded from an unfocused inline
+    /// native web view so the host Transcript viewport scrolls reliably.
+    WheelDelta { dx: f32, dy: f32 },
     /// Isolation enforcement or web content execution failed; fail closed to the stored still preview.
     Failed(String),
 }

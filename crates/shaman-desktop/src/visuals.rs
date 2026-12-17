@@ -19,8 +19,9 @@ pub(crate) mod theme_css;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{
@@ -374,6 +375,14 @@ struct LiveVisualInstance {
     scene_seeded: bool,
 }
 
+pub(crate) struct PollLiveOutcome {
+    pub(crate) changed: bool,
+    pub(crate) escaped: Vec<String>,
+    pub(crate) wheel_deltas: Vec<(String, f32, f32)>,
+    pub(crate) failed_activations: Vec<String>,
+    pub(crate) focus_expanded_live: bool,
+}
+
 /// Window-owned published visual still cache, immutable document bundle cache,
 /// live interactive web view instances (with offscreen suspension and LRU
 /// retention), in-flight export tracking, and full-window viewer state.
@@ -407,6 +416,7 @@ pub(crate) struct VisualStore {
     pending_action: Option<VisualActionTarget>,
     pending_focus: Option<String>,
     pending_copy_description: Option<String>,
+    transcript_scroll: Rc<Cell<(f64, f64)>>,
 }
 
 impl Default for VisualStore {
@@ -451,7 +461,16 @@ impl VisualStore {
             pending_action: None,
             pending_focus: None,
             pending_copy_description: None,
+            transcript_scroll: Rc::new(Cell::new((0.0, 0.0))),
         }
+    }
+
+    /// Shared per-window observer updated by the Transcript viewport's
+    /// `on_scroll_offset` hook so native [`VisualInstanceEvent::WheelDelta`]
+    /// events forwarded from unfocused inline web views scroll the Transcript
+    /// directly.
+    pub(crate) fn transcript_scroll_observer(&self) -> Rc<Cell<(f64, f64)>> {
+        Rc::clone(&self.transcript_scroll)
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -1003,8 +1022,6 @@ impl VisualStore {
     /// per window across scrolling and session changes, evicting offscreen
     /// instances under memory pressure, staging and mounting newly visible
     /// documents, and draining lifecycle events.
-    ///
-    /// Returns `(changed, escape_pressed_keys, failed_on_demand_activations, focus_expanded_live)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn poll_live(
         &mut self,
@@ -1015,7 +1032,7 @@ impl VisualStore {
         theme: Theme,
         fallback_form: Form,
         window_viewport: [f32; 2],
-    ) -> (bool, Vec<String>, Vec<String>, bool) {
+    ) -> PollLiveOutcome {
         let mut changed = self.apply_display_mode(display_mode);
         changed |= self.sync_open_session(open_session);
         let mut escaped = Vec::new();
@@ -1031,7 +1048,13 @@ impl VisualStore {
                 self.bump_live_revision();
                 changed = true;
             }
-            return (changed, escaped, failed_activations, false);
+            return PollLiveOutcome {
+                changed,
+                escaped,
+                wheel_deltas: Vec::new(),
+                failed_activations,
+                focus_expanded_live: false,
+            };
         }
 
         if host.availability() != VisualHostAvailability::Available {
@@ -1050,7 +1073,13 @@ impl VisualStore {
                 self.bump_live_revision();
                 changed = true;
             }
-            return (changed, escaped, failed_activations, false);
+            return PollLiveOutcome {
+                changed,
+                escaped,
+                wheel_deltas: Vec::new(),
+                failed_activations,
+                focus_expanded_live: false,
+            };
         }
 
         // Build the exact set of currently visible/active live placement keys:
@@ -1364,10 +1393,11 @@ impl VisualStore {
             changed = true;
         }
 
-        // Drain readiness / escape / failure events from mounted web views.
+        // Drain readiness / escape / wheel / failure events from mounted web views.
         let mut status_changed = false;
         let mut failed_on_demand_cards: Vec<(String, String)> = Vec::new();
         let mut failed_keys: Vec<String> = Vec::new();
+        let mut wheel_deltas: Vec<(String, f32, f32)> = Vec::new();
         {
             let mut instances = self.live_instances.borrow_mut();
             for (card_key, instance) in instances.iter_mut() {
@@ -1402,6 +1432,9 @@ impl VisualStore {
                         VisualInstanceEvent::EscapePressed => {
                             escaped.push(card_key.clone());
                         }
+                        VisualInstanceEvent::WheelDelta { dx, dy } => {
+                            wheel_deltas.push((card_key.clone(), dx, dy));
+                        }
                         VisualInstanceEvent::Failed(reason) => {
                             // Fail closed: tear down the native web view and fall back to the still.
                             instance.hosted = None;
@@ -1434,7 +1467,13 @@ impl VisualStore {
             changed = true;
         }
 
-        (changed, escaped, failed_activations, focus_expanded_live)
+        PollLiveOutcome {
+            changed,
+            escaped,
+            wheel_deltas,
+            failed_activations,
+            focus_expanded_live,
+        }
     }
 
     /// Restarts the mounted live visual at `card_key`, hiding the native web
@@ -2246,10 +2285,8 @@ impl Window {
         if !self.visuals.has_live_instance(&card_key) {
             return false;
         }
-        self.composer.focused = false;
         self.queue.focused = false;
-        self.sidebar.search.focused = false;
-        self.set_model_focus(shaman_client_model::keys::FocusedSurface::Transcript);
+        self.surface_entered_from_view(shaman_client_model::keys::FocusedSurface::Transcript);
         self.visuals.set_interactive_focus(&card_key, true);
         tx.focus_when_shown(inline_live_key(&card_key), false);
         true
@@ -2274,10 +2311,8 @@ impl Window {
                 }
             }
         }
-        self.composer.focused = false;
         self.queue.focused = false;
-        self.sidebar.search.focused = false;
-        self.set_model_focus(shaman_client_model::keys::FocusedSurface::Transcript);
+        self.surface_entered_from_view(shaman_client_model::keys::FocusedSurface::Transcript);
         self.visuals.bump_live_revision();
         tx.focus_when_shown(inline_expand_key_for_card(&card_key), true);
         true
@@ -2616,10 +2651,8 @@ impl Window {
         }
         self.visuals.bump_live_revision();
         if let Some(key) = viewer.returns_to {
-            self.composer.focused = false;
             self.queue.focused = false;
-            self.sidebar.search.focused = false;
-            self.set_model_focus(shaman_client_model::keys::FocusedSurface::Transcript);
+            self.surface_entered_from_view(shaman_client_model::keys::FocusedSurface::Transcript);
             tx.focus_when_shown(key, true);
         } else {
             self.focus_main_foot(tx);
@@ -2654,18 +2687,17 @@ impl Window {
                     .exact_visible_row_range(session, row_count)
                     .is_none()
         });
-        let (live_changed, escaped, failed_activations, focus_expanded_live) =
-            self.visuals.poll_live(
-                open_session.as_ref(),
-                display_mode,
-                awaiting_session_rows,
-                self.services.visual_host.as_mut(),
-                self.theme,
-                fallback_form,
-                self.viewport,
-            );
-        changed |= live_changed;
-        for reason in failed_activations {
+        let outcome = self.visuals.poll_live(
+            open_session.as_ref(),
+            display_mode,
+            awaiting_session_rows,
+            self.services.visual_host.as_mut(),
+            self.theme,
+            fallback_form,
+            self.viewport,
+        );
+        changed |= outcome.changed;
+        for reason in outcome.failed_activations {
             self.report_visual_feedback(
                 format!("Could not load interactive visual: {reason}"),
                 false,
@@ -2673,13 +2705,36 @@ impl Window {
                 tx,
             );
         }
-        if focus_expanded_live {
+        if outcome.focus_expanded_live {
             self.composer.focused = false;
             self.queue.focused = false;
             self.sidebar.search.focused = false;
             tx.focus_when_shown(VIEWER_LIVE_KEY, false);
         }
-        for escaped_key in escaped {
+        if !self.visuals.viewer_open()
+            && let Some(session) = open_session.as_ref()
+        {
+            let mut total_dy = 0.0_f64;
+            for (card_key, _dx, dy) in outcome.wheel_deltas {
+                if !self.visuals.is_expanded_instance(&card_key)
+                    && !self.visuals.is_interactively_focused(&card_key)
+                {
+                    total_dy += f64::from(dy);
+                }
+            }
+            if total_dy != 0.0 {
+                let (cur_y, max_y) = self.visuals.transcript_scroll.get();
+                let next_y = (cur_y - total_dy).clamp(0.0, max_y);
+                self.visuals.transcript_scroll.set((next_y, max_y));
+                let vp = crate::transcript::viewport_key(session);
+                if total_dy > 0.0 {
+                    tx.release_stick_bottom(vp.clone());
+                }
+                tx.scroll_to_y_f64(vp, next_y);
+                changed = true;
+            }
+        }
+        for escaped_key in outcome.escaped {
             if self
                 .visuals
                 .viewer

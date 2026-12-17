@@ -1110,7 +1110,7 @@ fn wait_for_ready(hosted: &mut MacOsHostedVisual, timeout: Duration) -> Result<(
             match ev {
                 VisualInstanceEvent::Ready => return Ok(()),
                 VisualInstanceEvent::Failed(err) => return Err(format!("WKWebView failed: {err}")),
-                VisualInstanceEvent::EscapePressed => {}
+                VisualInstanceEvent::EscapePressed | VisualInstanceEvent::WheelDelta { .. } => {}
             }
         }
         pump_run_loop(0.05);

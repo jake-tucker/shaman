@@ -4639,3 +4639,146 @@ fn on_demand_activation_recovers_and_retries_after_document_fetch_or_mount_failu
     assert!(find(&opened.rt, &activate_key).is_none());
     assert!(find(&opened.rt, &restart_key).is_some());
 }
+
+#[test]
+fn native_wheel_delta_events_scroll_transcript_repeatedly_when_unfocused_and_ignore_when_focused_or_expanded()
+ {
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+        }),
+    );
+    asked(&mut replies);
+
+    let (session, session_ref, snapshot, msg_id, _) = build_visual_session_snapshot(
+        "Native wheel delta session",
+        "vis_12121212121212121212121212121212",
+        "Native wheel chart",
+        18,
+    );
+    let listed = fixtures::listed(&session, "Native wheel delta session");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    let expand_key = inline_expand_key(&msg_unit, 0);
+    let viewport = crate::transcript::viewport_key(&session_ref);
+
+    // Scroll up to the placed visual at the top of the Transcript so it mounts and becomes live.
+    scroll_until_found(&mut opened.rt, &viewport, &card_key, 400.0);
+    fulfill_visual_asks_frames(&mut opened.rt, &mut replies, true, true);
+
+    let mount_id = opened.recorded.visual_host.mounts()[0].id;
+    assert!(!opened.recorded.visual_host.mounts()[0].input_capture);
+
+    let scroll_y =
+        |rt: &rune::Runtime<Window>| rt.state.visuals.transcript_scroll_observer().get().0;
+
+    // Two consecutive native WheelDelta notches at the exact same state must advance the
+    // Transcript scroll offset twice (avoiding Win32/winit duplicate-position drop issues).
+    let y0 = scroll_y(&opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::WheelDelta { dx: 0.0, dy: -80.0 },
+    );
+    step_frames(&mut opened.rt, 4);
+    let y1 = scroll_y(&opened.rt);
+    assert!(
+        y1 > y0 + 40.0,
+        "first unfocused WheelDelta must scroll transcript down ({y0} -> {y1})"
+    );
+
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::WheelDelta { dx: 0.0, dy: -80.0 },
+    );
+    step_frames(&mut opened.rt, 4);
+    let y2 = scroll_y(&opened.rt);
+    assert!(
+        y2 > y1 + 40.0,
+        "second unfocused WheelDelta at the same state must advance transcript scroll again ({y1} -> {y2})"
+    );
+
+    // Upward WheelDelta detaches stick-bottom and scrolls back toward the top so the card stays onscreen.
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::WheelDelta { dx: 0.0, dy: 160.0 },
+    );
+    step_frames(&mut opened.rt, 4);
+    let y3 = scroll_y(&opened.rt);
+    assert!(
+        y3 < y2 - 80.0,
+        "upward unfocused WheelDelta must scroll transcript up ({y2} -> {y3})"
+    );
+    assert!(
+        find(&opened.rt, &card_key).is_some(),
+        "visual card should remain onscreen after scrolling back up"
+    );
+
+    // While the inline visual is deliberately focused, WheelDelta events must NOT scroll the Transcript.
+    opened.rt.update({
+        let card = card_key.clone();
+        move |window, tx| window.dispatch_visual_focus(card, tx)
+    });
+    step_frames(&mut opened.rt, 4);
+    assert!(opened.rt.state.visuals.is_interactively_focused(&card_key));
+    let y_before_focused = scroll_y(&opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::WheelDelta {
+            dx: 0.0,
+            dy: -100.0,
+        },
+    );
+    step_frames(&mut opened.rt, 4);
+    let y_after_focused = scroll_y(&opened.rt);
+    assert!(
+        (y_after_focused - y_before_focused).abs() < 0.5,
+        "focused inline visual must not scroll the transcript ({y_before_focused} -> {y_after_focused})"
+    );
+
+    // Release focus and expand the visual: WheelDelta events must NOT scroll the Transcript while expanded.
+    opened.rt.update(|window, tx| {
+        let _ = window.run_command(
+            shaman_client_model::commands::SemanticCommandId::VisualFocusRelease,
+            tx,
+        );
+    });
+    step_frames(&mut opened.rt, 4);
+    press(&mut opened.rt, &expand_key);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    let y_before_expanded = scroll_y(&opened.rt);
+    opened.recorded.visual_host.emit(
+        mount_id,
+        crate::os::VisualInstanceEvent::WheelDelta {
+            dx: 0.0,
+            dy: -100.0,
+        },
+    );
+    step_frames(&mut opened.rt, 4);
+    let y_after_expanded = scroll_y(&opened.rt);
+    assert!(
+        (y_after_expanded - y_before_expanded).abs() < 0.5,
+        "expanded visual must not scroll the transcript ({y_before_expanded} -> {y_after_expanded})"
+    );
+}
