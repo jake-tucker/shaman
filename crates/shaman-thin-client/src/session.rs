@@ -1853,6 +1853,8 @@ enum Relisted {
 fn refusal(refused: &SessionStreamError, ended: bool, other_key: impl FnOnce() -> String) -> Ended {
     if refused.deleted_session().is_some() {
         Ended::Gone(GONE_SESSION.to_owned())
+    } else if refused.is_remote_removed() {
+        Ended::Gone(GONE_REMOTE.to_owned())
     } else if let Some(refusal) = refused.forbidden() {
         Ended::Forbidden(refusal.clone())
     } else if refused.remote_status() == Some(shaman_protocol::RemoteStatus::Revoked) {

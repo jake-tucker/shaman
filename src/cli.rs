@@ -322,13 +322,6 @@ impl InviteArguments {
         if self.no_relays && !self.relay.is_empty() {
             return Err("--no-relays offers no relay, and --relay names one to offer".to_owned());
         }
-        if has_direct_extras {
-            return Err(
-                "custom --hostname and --address invite options are not yet supported by this \
-                 server; omit them to issue an invite with this server's current ways"
-                    .to_owned(),
-            );
-        }
         Ok(OfferInviteRequest {
             addresses: !self.no_addresses,
             relays: if self.no_relays {
@@ -339,6 +332,8 @@ impl InviteArguments {
                 InviteRelays::Only(self.relay.clone())
             },
             wsl: self.wsl.then_some(true),
+            hostnames: self.hostname.clone(),
+            manual_addresses: self.address.clone(),
             grant: self.grant.stated(),
         })
     }
@@ -1118,6 +1113,10 @@ fn printed_way(way: &Way) -> PrintedWay {
             kind: "direct",
             address: address.to_string(),
         },
+        Way::Hostname { host, port } => PrintedWay {
+            kind: "hostname",
+            address: format!("{host}:{port}"),
+        },
         Way::Relay(address) => PrintedWay {
             kind: "relay",
             address: address.clone(),
@@ -1169,7 +1168,10 @@ fn print_invite(
     // Emit fallback post-issuance disclosure only if it was not already
     // printed before `offer_invite` AND the listener was not opted out
     // (unless direct ways were actually issued).
-    let has_direct_way = issued.ways.iter().any(|way| matches!(way, Way::Direct(_)));
+    let has_direct_way = issued
+        .ways
+        .iter()
+        .any(|way| matches!(way, Way::Direct(_) | Way::Hostname { .. }));
     let should_disclose_after = match pre_disclosure {
         PreInviteDisclosure::PrintedBefore => false,
         PreInviteDisclosure::ListenerOptedOut => has_direct_way,
@@ -1554,13 +1556,14 @@ mod tests {
             json: false,
             identity: None,
         };
-        // Live pre-cutover request keeps unavailable wire features out until #1177
-        // using plain user-facing wording (no internal planning jargon).
-        let err = args.request().unwrap_err();
-        assert!(err.contains("not yet supported"), "{err}");
-        assert!(!err.to_ascii_lowercase().contains("phase 1"), "{err}");
-        assert!(!err.to_ascii_lowercase().contains("cutover"), "{err}");
-        assert!(!err.to_ascii_lowercase().contains("staged"), "{err}");
+        // Live Phase 1 cutover request forwards repeatable --hostname and --address
+        // options directly to the server (#1177).
+        let req = args
+            .request()
+            .expect("repeatable --hostname and --address accepted live");
+        assert!(!req.addresses);
+        assert_eq!(req.hostnames, args.hostname);
+        assert_eq!(req.manual_addresses, args.address);
 
         // Staged offer accepts repeatable --hostname + --address with --no-addresses.
         let offer = args

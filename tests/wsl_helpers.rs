@@ -650,6 +650,8 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     let win_invite = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),
@@ -724,6 +726,8 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     let win_invite_2 = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),
@@ -812,6 +816,8 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
     let win2_invite = match win2_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),

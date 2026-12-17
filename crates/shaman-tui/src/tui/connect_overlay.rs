@@ -1894,7 +1894,7 @@ impl ConnectOverlay {
                     .iter()
                     .filter_map(|way| match way {
                         Way::Relay(address) => Some(address.as_str()),
-                        Way::Direct(_) | Way::Wsl { .. } => None,
+                        Way::Direct(_) | Way::Hostname { .. } | Way::Wsl { .. } => None,
                         Way::Unknown => None,
                     })
                     .collect()

@@ -1,10 +1,6 @@
-//! Staged Phase 1 authenticated `PairingUpdate` stream contract, validation,
+//! Live Phase 1 authenticated `PairingUpdate` stream contract, validation,
 //! 64 KiB NDJSON framing, and persistent `remotes.json` direct-way provenance
-//! model (Spec #1168, ADR-0119, ADR-0120, #507).
-//!
-//! Kept behind internal staged interfaces until the coordinated Phase 1 wire
-//! cutover (#1177); the live floor-147 `GET /v1/pairing/offered-relays` route,
-//! `OfferedRelays`, `PairingHealth`, and `pairing-wire.json` remain unchanged.
+//! model (Spec #1168, ADR-0119, ADR-0120, #507, #1177).
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -25,8 +21,9 @@ use crate::{
     discovery::{DiscoverySecret, opt_secret_base64url},
 };
 
-/// Staged authenticated NDJSON route replacing `/v1/pairing/offered-relays` at
-/// the Phase 1 cutover (#1177).
+/// Authenticated NDJSON route delivering complete [`PairingUpdate`] snapshots
+/// to every enrolled peer, including paused and relay-only peers (ADR-0119,
+/// ADR-0120, #1177).
 pub const PAIRING_UPDATES_PATH: &str = "/v1/pairing/updates";
 
 /// Hard upper bound on a single serialized `PairingUpdate` NDJSON line,
@@ -54,6 +51,26 @@ pub enum TransportFeature {
     Unknown,
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TransportFeature {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "TransportFeature".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Deterministic wire schema independent of test-only synthetic variants:
+        // Phase 1 advertises no operational optional transport features, and
+        // unknown future feature names are tolerated and skipped by readers.
+        serde_json::json!({
+            "type": "string",
+            "enum": ["unknown"],
+            "x-unknown-kinds": "tolerated"
+        })
+        .try_into()
+        .expect("TransportFeature schema is a valid JSON Schema object")
+    }
+}
+
 /// Default-empty set of supported transport features, independent of grants
 /// (Spec #1168).
 ///
@@ -63,6 +80,17 @@ pub enum TransportFeature {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TransportSupport {
     features: BTreeSet<TransportFeature>,
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for TransportSupport {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "TransportSupport".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <Vec<TransportFeature> as schemars::JsonSchema>::json_schema(generator)
+    }
 }
 
 impl TransportSupport {
@@ -125,6 +153,7 @@ impl<'de> Deserialize<'de> for TransportSupport {
 /// [`DirectPorts`] (`tcp` required nonzero, `udp` optional and omitted in
 /// Phase 1).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DirectIpOffer {
     pub ip: IpAddr,
     #[serde(flatten)]
@@ -199,6 +228,7 @@ impl DirectIpOffer {
 /// Preserves the original user display spelling on `host` while comparing by
 /// canonical UTS #46 ASCII form (preserving trailing `.`) plus effective ports.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DirectHostnameOffer {
     pub host: DirectHostname,
     #[serde(flatten)]
@@ -250,6 +280,8 @@ impl DirectHostnameOffer {
 ///   (possibly empty, which explicitly withdraws automatic IPs) and
 ///   authoritative configured hostnames.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum DirectListenerOffer {
     #[default]
@@ -279,6 +311,11 @@ pub enum DirectListenerOffer {
         /// list withdraws previously learned configured hostnames.
         hostnames: Vec<DirectHostnameOffer>,
     },
+    /// A listener state kind this build does not know, from a side newer than
+    /// it. Preserves previously learned direct ways without suspending or
+    /// withdrawing them.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Deserializes an `Option<Vec<DirectHostnameOffer>>` while requiring the field
@@ -305,27 +342,29 @@ impl DirectListenerOffer {
             Self::Closed => Some(&[]),
             Self::OpenUnavailable { hostnames } => hostnames.as_deref(),
             Self::Open { hostnames, .. } => Some(hostnames.as_slice()),
+            Self::Unknown => None,
         }
     }
 
-    /// Authoritative automatic IP endpoints, or `None` when closed or
-    /// unavailable.
+    /// Authoritative automatic IP endpoints, or `None` when closed,
+    /// unavailable, or of an unknown newer state.
     pub fn authoritative_addresses(&self) -> Option<&[DirectIpOffer]> {
         match self {
             Self::Open { addresses, .. } => Some(addresses.as_slice()),
-            Self::Closed | Self::OpenUnavailable { .. } => None,
+            Self::Closed | Self::OpenUnavailable { .. } | Self::Unknown => None,
         }
     }
 }
 
-/// Staged Phase 1 authenticated `PairingUpdate` snapshot replacing
-/// `OfferedRelays` on `GET /v1/pairing/updates` at cutover (#1177).
+/// Authenticated `PairingUpdate` snapshot streamed as NDJSON on
+/// `GET /v1/pairing/updates` (Spec #1168, ADR-0119, ADR-0120, #1177).
 ///
 /// Sent immediately upon subscription and again whenever any component changes
 /// (or when the peer's grant is edited, even with an equal final grant).
 /// Every enrolled peer — including paused and relay-only peers — may subscribe.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub struct StagedPairingUpdate {
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PairingUpdate {
     /// Current direct listener state, automatic IP endpoints, and configured
     /// hostnames. Required on every `PairingUpdate` (omission is rejected so a
     /// malformed payload cannot silently default to `Closed` and suspend manual
@@ -348,6 +387,7 @@ pub struct StagedPairingUpdate {
         skip_serializing_if = "Option::is_none",
         with = "opt_secret_base64url"
     )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub discovery_secret: Option<DiscoverySecret>,
     /// Independent default-empty set of supported transport features, separate
     /// from grants (unknown entries skipped on deserialization).
@@ -355,9 +395,15 @@ pub struct StagedPairingUpdate {
     pub transport_support: TransportSupport,
 }
 
-impl fmt::Debug for StagedPairingUpdate {
+/// Compatibility alias for internal tests written during Phase 1 staging.
+pub type StagedPairingUpdate = PairingUpdate;
+
+/// Compatibility alias for internal tests written during Phase 1 staging.
+pub type StagedPairingHealth = crate::PairingHealth;
+
+impl fmt::Debug for PairingUpdate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StagedPairingUpdate")
+        f.debug_struct("PairingUpdate")
             .field("direct", &self.direct)
             .field("relays", &self.relays)
             .field("offer", &self.offer)
@@ -369,22 +415,6 @@ impl fmt::Debug for StagedPairingUpdate {
             .field("transport_support", &self.transport_support)
             .finish()
     }
-}
-
-/// Staged Phase 1 `PairingHealth` shape carrying the independent default-empty
-/// [`TransportSupport`] set (Spec #1168).
-///
-/// Explicitly excludes ports, discovery secrets, and temporary traversal
-/// candidates. Kept staged behind internal interfaces until cutover (#1177).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct StagedPairingHealth {
-    pub protocol_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<shaman_protocol::RemoteHostInfo>,
-    #[serde(flatten)]
-    pub grant: StatedGrant,
-    #[serde(default)]
-    pub transport_support: TransportSupport,
 }
 
 /// Why an incoming `StagedPairingUpdate` NDJSON line was rejected during
@@ -509,7 +539,7 @@ pub fn validate_pairing_update(
     }
 
     match &update.direct {
-        DirectListenerOffer::Closed => {}
+        DirectListenerOffer::Closed | DirectListenerOffer::Unknown => {}
         DirectListenerOffer::OpenUnavailable { hostnames } => {
             if let Some(hostnames) = hostnames {
                 validate_hostnames(hostnames)?;
@@ -961,6 +991,11 @@ impl StoredDirectWays {
                 self.configured_hostnames =
                     reconcile_hostnames(&self.configured_hostnames, hostnames);
             }
+            DirectListenerOffer::Unknown => {
+                // Unknown future listener state from a newer server: preserve
+                // existing listener state and direct ways without falsely
+                // suspending or withdrawing them.
+            }
         }
 
         // Prune withdrawn entries from `answered_direct`, retaining surviving
@@ -1084,6 +1119,69 @@ impl StoredDirectWays {
         for addr in active_addrs {
             if emitted.insert(addr) {
                 projected.push(addr);
+            }
+        }
+        projected
+    }
+
+    /// Active (non-suspended) direct hostnames deduplicated by canonical key,
+    /// ordered with surviving `previous_ways` order first, then any newly
+    /// active configured and invite-only hostnames deterministically.
+    pub fn active_direct_hostnames(&self, previous_ways: &[Way]) -> Vec<Way> {
+        if self.is_suspended() {
+            return Vec::new();
+        }
+        let mut active: Vec<DirectHostnameOffer> = Vec::new();
+        let mut seen = HashSet::new();
+        for host in self
+            .configured_hostnames
+            .iter()
+            .chain(self.invite_only_hostnames.iter())
+        {
+            if seen.insert(host.key()) {
+                active.push(host.clone());
+            }
+        }
+        let by_key: std::collections::HashMap<(String, u16), DirectHostnameOffer> = active
+            .iter()
+            .map(|offer| {
+                (
+                    (
+                        offer.host.canonical_ascii().to_owned(),
+                        offer.ports.tcp.get(),
+                    ),
+                    offer.clone(),
+                )
+            })
+            .collect();
+
+        let mut projected = Vec::with_capacity(active.len());
+        let mut emitted = HashSet::new();
+        for way in previous_ways {
+            if let Way::Hostname { host, port } = way
+                && let Ok(parsed) = DirectHostname::parse_exact(host)
+            {
+                let key = (parsed.canonical_ascii().to_owned(), *port);
+                if let Some(offer) = by_key.get(&key)
+                    && emitted.insert(key)
+                {
+                    projected.push(Way::Hostname {
+                        host: offer.host.display().to_owned(),
+                        port: offer.ports.tcp.get(),
+                    });
+                }
+            }
+        }
+        for offer in active {
+            let key = (
+                offer.host.canonical_ascii().to_owned(),
+                offer.ports.tcp.get(),
+            );
+            if emitted.insert(key) {
+                projected.push(Way::Hostname {
+                    host: offer.host.display().to_owned(),
+                    port: offer.ports.tcp.get(),
+                });
             }
         }
         projected

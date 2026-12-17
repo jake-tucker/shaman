@@ -1,10 +1,6 @@
 //! Desktop per-interface mDNS/DNS-SD adapter, LAN advertiser, and independent
 //! LAN browser for macOS, Windows, and Linux (including headless Linux without
-//! Avahi/D-Bus) (Spec #1168, ADR-0120, #1174).
-//!
-//! Staged behind internal interfaces for the coordinated Phase 1 cutover
-//! (`#1177`): nothing here is auto-started in production server startup yet,
-//! and the live floor-147 pairing wire remains unchanged.
+//! Avahi/D-Bus) (Spec #1168, ADR-0120, #1174, #1177).
 //!
 //! Architecture:
 //! - [`MdnsBackend`] separates the per-interface mDNS transport seam so
@@ -35,8 +31,6 @@
 //!   recovery probes sharing one 4-attempt direct budget per remote, and evicts
 //!   immediately on wake, expiry, network/interface/policy change, goodbye, or
 //!   membership change.
-
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -472,12 +466,14 @@ impl MdnsSdBackend {
 
     /// Overrides the bounded async wait used for best-effort goodbye and
     /// daemon shutdown confirmations (injectable in tests).
+    #[cfg(test)]
     pub(crate) fn with_goodbye_timeout(mut self, timeout: Duration) -> Self {
         self.goodbye_timeout = timeout.max(Duration::from_millis(1));
         self
     }
 
     /// Number of currently live per-interface `ServiceDaemon` instances.
+    #[cfg(test)]
     pub(crate) fn active_daemon_count(&self) -> usize {
         self.daemons
             .lock()
@@ -1048,12 +1044,14 @@ impl LanAdvertiser {
     /// Rotates every active per-interface announcement (fresh instance name and
     /// ephemeral SRV target per interface) with best-effort goodbyes for old
     /// records.
+    #[cfg(test)]
     pub(crate) async fn rotate_now(&self) {
         self.reconcile(true).await;
     }
 
     /// Handles system wake: rotates all active announcements with fresh
     /// instance and target names and goodbyes for pre-sleep records.
+    #[allow(dead_code)]
     pub(crate) async fn on_wake(&self) {
         self.reconcile(true).await;
     }
@@ -1082,6 +1080,7 @@ impl LanAdvertiser {
 
     /// Snapshot of currently active advertised records (for status and test
     /// inspection).
+    #[cfg(test)]
     pub(crate) fn active_records(&self) -> Vec<AdvertisedLanRecord> {
         self.lock_state()
             .active
@@ -1503,6 +1502,7 @@ impl LanBrowser {
     /// Handles system wake: evicts cached LAN candidates, bumps browse
     /// generation to fence stale callbacks, tears down old browsers, and
     /// restarts browsing if eligible paired remotes exist.
+    #[allow(dead_code)]
     pub(crate) async fn on_wake(&self) {
         self.redeemer.note_system_wake();
         {
@@ -1527,6 +1527,7 @@ impl LanBrowser {
     /// Handles proxy or discovery policy change: evicts cached LAN candidates,
     /// bumps browse generation, tears down old browsers, and restarts browsing
     /// if policy remains enabled and eligible remotes exist.
+    #[allow(dead_code)]
     pub(crate) async fn on_policy_change(&self) {
         self.redeemer.note_lan_discovery_policy_change();
         {
@@ -1548,6 +1549,7 @@ impl LanBrowser {
     }
 
     /// Currently actively browsed interface indices (for diagnostics & tests).
+    #[cfg(test)]
     pub(crate) fn active_interfaces(&self) -> Vec<u32> {
         self.lock_state().active.keys().copied().collect()
     }
@@ -1642,10 +1644,19 @@ async fn drive_interface_browse(
                                 .probe_suspended_remote_via_lan(&remote_name)
                                 .await;
                         });
-                    } else {
-                        // Coalesced bounded upgrade ONLY if actively on Relay;
-                        // never probes idle remotes.
-                        let _ = redeemer.trigger_lan_upgrade_on_active_relay(&remote_name);
+                    } else if !redeemer.trigger_lan_upgrade_on_active_relay(&remote_name)
+                        && redeemer.is_remote_unavailable(&remote_name)
+                    {
+                        // Coalesced bounded LAN recovery probe for a non-suspended
+                        // unreachable remote (e.g. relay-less remote whose LAN IP
+                        // changed — ADR-0120, #1175). Never probes idle Available
+                        // remotes.
+                        let redeemer_probe = redeemer.clone();
+                        tokio::spawn(async move {
+                            let _ = redeemer_probe
+                                .probe_unreachable_remote_via_lan(&remote_name)
+                                .await;
+                        });
                     }
                 }
             }
@@ -1664,8 +1675,118 @@ async fn drive_interface_browse(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic FakeMdnsBackend & Comprehensive Regression Tests
+/// Live desktop LAN discovery coordinator pairing one [`LanAdvertiser`] and
+/// one independent [`LanBrowser`] over a shared [`MdnsSdBackend`] (#1177).
+pub(crate) struct LiveLanDiscovery {
+    advertiser: Arc<LanAdvertiser>,
+    browser: Arc<LanBrowser>,
+    driver: JoinHandle<()>,
+}
+
+impl LiveLanDiscovery {
+    /// Starts live per-interface LAN advertising and independent LAN browsing
+    /// for `controller`.
+    pub(crate) async fn start(controller: &crate::serving::ServingController) -> Self {
+        let backend: Arc<dyn MdnsBackend> = Arc::new(MdnsSdBackend::new());
+        let scanner: Arc<dyn LanInterfaceScanner> = Arc::new(OsLanInterfaceScanner);
+        let policy = controller.offered_direct_address_policy();
+
+        let advertiser = LanAdvertiser::new(
+            Arc::clone(&scanner),
+            Arc::clone(&backend),
+            policy,
+            DEFAULT_DISCOVERY_ROTATION_INTERVAL,
+        );
+        let browser = LanBrowser::new(
+            controller.redeemer().clone(),
+            Arc::clone(&scanner),
+            Arc::clone(&backend),
+            policy,
+        );
+
+        let mut discovery_enabled_rx = controller.subscribe_discovery_enabled();
+        let mut direct_addresses_rx = controller.direct_addresses_monitor().subscribe();
+        let mut peers_rx = controller.peer_changes();
+        let mut publication_rx = controller.subscribe_discovery_publication();
+
+        // Seed initial state before starting the periodic rotation timer and
+        // background driver.
+        let initial_enabled = *discovery_enabled_rx.borrow_and_update();
+        advertiser.set_discovery_enabled(initial_enabled).await;
+        advertiser
+            .set_listener(controller.direct_addresses_monitor().open_listener())
+            .await;
+        advertiser.set_enrolled_peers(controller.peer_count()).await;
+        let initial_publication = publication_rx.borrow_and_update().clone();
+        advertiser.set_publication(initial_publication).await;
+        advertiser.start_rotation_timer();
+
+        browser.start_eligibility_watcher();
+        browser.sync().await;
+
+        let advertiser_bg = Arc::clone(&advertiser);
+        let browser_bg = Arc::clone(&browser);
+        let controller_bg = controller.clone();
+        let driver = tokio::spawn(async move {
+            let mut last_listener = controller_bg.direct_addresses_monitor().open_listener();
+            loop {
+                tokio::select! {
+                    changed = discovery_enabled_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let enabled = *discovery_enabled_rx.borrow_and_update();
+                        advertiser_bg.set_discovery_enabled(enabled).await;
+                    }
+                    changed = direct_addresses_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        direct_addresses_rx.borrow_and_update();
+                        let current_listener = controller_bg.direct_addresses_monitor().open_listener();
+                        if current_listener != last_listener {
+                            last_listener = current_listener;
+                            advertiser_bg.set_listener(current_listener).await;
+                        } else {
+                            // Interface IP set changed while listener stayed open:
+                            // rotate per-interface ads and refresh browser interfaces.
+                            advertiser_bg.on_network_change().await;
+                            browser_bg.on_network_change().await;
+                        }
+                    }
+                    changed = peers_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        peers_rx.borrow_and_update();
+                        advertiser_bg.set_enrolled_peers(controller_bg.peer_count()).await;
+                    }
+                    changed = publication_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let publication = publication_rx.borrow_and_update().clone();
+                        advertiser_bg.set_publication(publication).await;
+                    }
+                }
+            }
+        });
+
+        Self {
+            advertiser,
+            browser,
+            driver,
+        }
+    }
+
+    /// Stops live LAN advertising (with best-effort goodbyes) and browsing
+    /// cleanly.
+    pub(crate) async fn stop(self) {
+        self.driver.abort();
+        self.advertiser.stop().await;
+        self.browser.stop().await;
+    }
+}
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2536,6 +2657,7 @@ mod tests {
                         host: None,
                         grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
                             .into(),
+                        transport_support: shaman_pairing::TransportSupport::empty(),
                     })
                     .unwrap();
                     axum::http::Response::builder()

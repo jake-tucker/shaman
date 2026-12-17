@@ -1672,6 +1672,8 @@ async fn the_server_says_why_an_invite_cannot_be_issued_in_no_clients_words() {
     }
     let offer = |addresses, relays| OfferInviteRequest {
         addresses,
+        hostnames: Vec::new(),
+        manual_addresses: Vec::new(),
         relays,
         wsl: None,
         grant: Default::default(),
@@ -2152,6 +2154,8 @@ async fn picker_and_cli_share_live_direct_addresses_without_polling_when_closed(
         .client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: Some(false),
             grant: Default::default(),
@@ -2197,6 +2201,8 @@ async fn picker_and_cli_share_live_direct_addresses_without_polling_when_closed(
         .client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(false),
             grant: Default::default(),
@@ -2222,6 +2228,8 @@ async fn picker_and_cli_share_live_direct_addresses_without_polling_when_closed(
         .client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(false),
             grant: Default::default(),
@@ -2270,6 +2278,8 @@ async fn picker_and_cli_share_live_direct_addresses_without_polling_when_closed(
         .client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(false),
             grant: Default::default(),
@@ -2422,6 +2432,8 @@ async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failu
         .client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: Some(true),
             grant: Default::default(),
@@ -2485,6 +2497,8 @@ async fn picker_and_cli_preserve_wsl_and_relays_on_overflow_and_first_scan_failu
         .client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: Some(true),
             grant: Default::default(),

@@ -193,6 +193,8 @@ impl SimulatedWslDistro {
         match client
             .offer_invite(OfferInviteRequest {
                 addresses: false,
+                hostnames: Vec::new(),
+                manual_addresses: Vec::new(),
                 relays: InviteRelays::None,
                 wsl: Some(true),
                 grant: Default::default(),
@@ -502,6 +504,8 @@ async fn pair_wsl_back_to_windows(
     let win_invite = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),

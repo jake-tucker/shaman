@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "synthetic_fixture": true,
+  "protocol_floor": 148,
+  "notes": "Zero-secret synthetic fixtures for Pairing floor 148 compatibility, omitted-field tolerance, unknown-kind fallbacks, live PairingUpdate snapshots, and binary v2 invite / LAN discovery vectors (Spec #1168, Issue #1177). Uses RFC 5737 documentation IPv4/IPv6, .example.com hosts, and deterministic dummy pins/tokens/secrets.",
+  "synthetic_addresses": {
+    "ipv4_direct": "192.0.2.10:8443",
+    "ipv6_direct": "[2001:db8::10]:8443",
+    "configured_hostname": "workstation.example.com:8443",
+    "https_relay": "https://relay.example.com",
+    "hostname": "synthetic-host"
+  },
+  "synthetic_invite_v2_golden": {
+    "serving_pin_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "token_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "binary_hex": "111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222220c666978747572652d686f73740106c000020a20fb031172656c61792e6578616d706c652e636f6d",
+    "invite_text": "shaman-v2-CEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEISEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIQMMZUXQ5DVOJSS22DPON2ACBWAAABAUIH3AMIXEZLMMF4S4ZLYMFWXA3DFFZRW63I",
+    "appended_unknown_way_hex": "6304deadbeef"
+  },
+  "omitted_and_future_fields": {
+    "pairing_health_minimal_with_future": {
+      "protocol_version": 148,
+      "transport_support": ["h3", "future-carrier"],
+      "future_extension": { "nested": true }
+    },
+    "pairing_update_minimal_with_future": {
+      "direct": {
+        "state": "open",
+        "addresses": [{ "ip": "192.0.2.10", "tcp": 8443 }],
+        "hostnames": [{ "host": "workstation.example.com", "tcp": 8443 }]
+      },
+      "relays": ["https://relay.example.com"],
+      "transport_support": ["h3", "future-carrier"],
+      "future_extension": { "nested": true }
+    },
+    "pairing_update_unknown_direct_state": {
+      "direct": {
+        "state": "future_direct_mode",
+        "extra": 123
+      },
+      "relays": []
+    },
+    "enrollment_response_minimal_with_future": {
+      "hostname": "synthetic-server",
+      "protocol_version": 148,
+      "discovery_secret": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo",
+      "future_extension": "ignored"
+    }
+  },
+  "unknown_kinds": {
+    "direct_listener_offer": {
+      "state": "future_listener_state",
+      "opaque": true
+    },
+    "activity": {
+      "kind": "future_quantum_tool",
+      "id": "00000000-0000-4000-8000-000000000002",
+      "turn_id": "00000000-0000-4000-8000-000000000004",
+      "status": "running"
+    },
+    "session_change": {
+      "type": "future_stream_event",
+      "payload": { "x": 1 }
+    },
+    "session_catalog_change": {
+      "type": "future_catalog_event",
+      "extra": true
+    },
+    "session_error": {
+      "code": "future_error_code",
+      "message": "Synthetic future refusal message"
+    },
+    "remote_health": {
+      "protocol_version": null,
+      "status": "future_remote_status",
+      "unreachable": { "reason": "future_unreachable_reason", "extra": 9 }
+    },
+    "session_listing": [
+      {
+        "readability": "future_readability_variant",
+        "id": "00000000-0000-4000-8000-000000000003"
+      }
+    ],
+    "transcript_item": {
+      "type": "future_transcript_item",
+      "opaque": [1, 2, 3]
+    }
+  }
+}

@@ -144,6 +144,8 @@ async fn two_real_servers_pair_pair_back_and_rebind_vm_id_over_way_wsl() {
     let wsl_invite = match wsl_client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),
@@ -339,6 +341,8 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
     let default_invite = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),
@@ -363,6 +367,8 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
     let with_wsl = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: Some(true),
             grant: Default::default(),
@@ -379,6 +385,8 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
     let wsl_only_invite = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),
@@ -419,6 +427,8 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
     let lan_invite = match lan_client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: None,
             grant: Default::default(),
@@ -479,6 +489,8 @@ async fn invite_inclusion_rules_distinguish_wsl_flag_opt_in_and_pair_back_peers(
     let wsl_invite = match wsl_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),
@@ -575,6 +587,8 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
     let win_wsl_invite = match win_client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),
@@ -600,6 +614,8 @@ async fn pair_back_identifies_wsl_peer_via_arrived_from_wsl() {
     let wsl_direct_invite = match wsl_client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(false),
             grant: Default::default(),
@@ -695,6 +711,8 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
     let no_addresses = client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),
@@ -716,6 +734,8 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
     let loopback_only = client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),
@@ -740,6 +760,8 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
     let explicit_wsl = match client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: Some(true),
             grant: Default::default(),
@@ -768,6 +790,8 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
     let no_relays = client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::None,
             wsl: None,
             grant: Default::default(),
@@ -794,6 +818,8 @@ async fn offer_invite_does_not_auto_include_wsl_when_other_ways_are_enabled() {
     let wsl_only_invite = match client
         .offer_invite(OfferInviteRequest {
             addresses: true,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),

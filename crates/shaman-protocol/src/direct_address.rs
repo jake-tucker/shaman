@@ -149,12 +149,23 @@ impl DirectAddressPolicy {
         self.normalize_socket_addr(address).is_ok()
     }
 
-    /// Normalizes a direct way or skips it when ineligible, leaving Relay and
-    /// WSL ways untouched (so local WSL and relay loopback exceptions are
-    /// preserved).
+    /// Normalizes a direct way or skips it when ineligible, leaving valid
+    /// hostname, Relay, and WSL ways intact (preserving local WSL and relay
+    /// loopback exceptions).
     pub fn sanitize_way(self, way: &Way) -> Option<Way> {
         match way {
             Way::Direct(address) => self.normalize_socket_addr(*address).ok().map(Way::Direct),
+            Way::Hostname { host, port } => {
+                if *port == 0 {
+                    return None;
+                }
+                crate::DirectHostname::parse_exact(host)
+                    .ok()
+                    .map(|valid| Way::Hostname {
+                        host: valid.display().to_owned(),
+                        port: *port,
+                    })
+            }
             Way::Relay(_) | Way::Wsl { .. } => Some(way.clone()),
             Way::Unknown => None,
         }
@@ -164,12 +175,19 @@ impl DirectAddressPolicy {
     /// discarding other ways, and deduplicates in first-seen order.
     pub fn sanitize_ways(self, ways: &[Way]) -> Vec<Way> {
         let mut seen = HashSet::with_capacity(ways.len());
+        let mut seen_hostnames = HashSet::new();
         let mut kept = Vec::with_capacity(ways.len());
         for way in ways {
-            if let Some(clean) = self.sanitize_way(way)
-                && seen.insert(clean.clone())
-            {
-                kept.push(clean);
+            if let Some(clean) = self.sanitize_way(way) {
+                if let Way::Hostname { host, port } = &clean {
+                    if let Ok(valid) = crate::DirectHostname::parse_exact(host)
+                        && seen_hostnames.insert((valid.canonical_ascii().to_owned(), *port))
+                    {
+                        kept.push(clean);
+                    }
+                } else if seen.insert(clean.clone()) {
+                    kept.push(clean);
+                }
             }
         }
         kept

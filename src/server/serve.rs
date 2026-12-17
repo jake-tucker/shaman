@@ -440,10 +440,26 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         None => wsl_only_enabled,
     };
     let wsl_can_offer = wsl_enabled && include_wsl;
-    if chosen.ways.is_empty() && !wsl_can_offer {
-        let addresses = request
-            .addresses
-            .then(|| addresses_cannot_be_offered(&state, &settings));
+    let has_direct_extras = !request.hostnames.is_empty() || !request.manual_addresses.is_empty();
+    let has_configured_hostnames = request.addresses && !settings.hostnames.is_empty();
+    if has_direct_extras && !settings.listener {
+        return answer(InviteOfferAnswer::Failed {
+            serving: None,
+            message: "the Serving listener is off, so an Invite offers no direct hostnames or \
+                      manual addresses; offer the Relays it Serves through, or turn the listener \
+                      on"
+            .to_owned(),
+            identity_problem: None,
+        });
+    }
+    if chosen.ways.is_empty() && !wsl_can_offer && !has_direct_extras {
+        let addresses = request.addresses.then(|| {
+            if has_configured_hostnames && settings.listener {
+                None
+            } else {
+                addresses_cannot_be_offered(&state, &settings)
+            }
+        });
         if let None | Some(Some(_)) = addresses {
             let mut why: Vec<WayLeftOut> = addresses
                 .flatten()
@@ -466,10 +482,20 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
     let wsl_listener = state.serving.wsl_listener().borrow().clone();
     let mut left_out = Vec::new();
     let mut ways = Vec::new();
+    let listener_open = matches!(listener, ListenerState::Open { .. });
+    let configured_hostnames = if request.addresses && listener_open {
+        settings.hostnames.clone()
+    } else {
+        Vec::new()
+    };
     if request.addresses {
         match addresses_offered(&state, &listener, prepared.not_adopted.as_ref()).await {
             Ok(addresses) => ways = addresses,
-            Err(why) => left_out.push(why),
+            Err(why) => {
+                if configured_hostnames.is_empty() {
+                    left_out.push(why);
+                }
+            }
         }
     }
     // Include `Way::Wsl` when explicitly asked (`--wsl`), or automatically
@@ -512,12 +538,18 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
         left_out.extend(chosen.left_out);
     }
     ways.extend(chosen.ways);
-    let nothing_to_ask = ways.is_empty();
+    let nothing_to_ask = ways.is_empty()
+        && configured_hostnames.is_empty()
+        && request.hostnames.is_empty()
+        && request.manual_addresses.is_empty();
     answer(
         match state
             .serving
             .issue_invite_granting(IssueInviteRequest {
                 ways,
+                configured_hostnames,
+                invite_only_hostnames: request.hostnames,
+                manual_addresses: request.manual_addresses,
                 grant: request.grant,
             })
             .await

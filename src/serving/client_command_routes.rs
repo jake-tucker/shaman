@@ -106,6 +106,8 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             addresses: true,
             relays: InviteRelays::Every,
             wsl: None,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             grant: Default::default(),
         }).await,
         "preview_invite" => administration.preview_invite(invite()).await,

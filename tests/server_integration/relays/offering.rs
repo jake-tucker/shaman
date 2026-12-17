@@ -274,8 +274,8 @@ async fn a_remote_whose_listener_is_turned_off_is_carried_through_a_relay_it_lea
     assert_eq!(paired.probe_why().await, (RemoteStatus::Available, None));
     assert_eq!(
         paired.laptop.remote_ways().await,
-        [direct, relayed],
-        "the Relays told of are as they were"
+        [relayed],
+        "turning the workstation's listener off suspends its direct way while keeping the relay"
     );
 
     drop(catalog);

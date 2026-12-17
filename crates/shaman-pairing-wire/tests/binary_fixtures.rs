@@ -12,16 +12,22 @@
 //! (not round-trip identity alone) so any accidental wire-format drift fails
 //! CI immediately.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use shaman_identity::{
     CanonicalIdentity, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_87_PUBLIC_KEY_LEN, P256PublicKey,
     TlsSignatureScheme,
 };
 use shaman_pairing::{
+    DirectAddressPolicy, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts,
+    HostnameProvenance, IpProvenance, StagedDirectWay, StagedWay,
+    discovery::{DISCOVERY_INSTANCE_LEN, DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
+    format_discovery_txt_records,
     invite_v2::{
-        IdentityPin, InviteToken, InviteV2, decode_invite_v2_binary, encode_invite_v2,
-        encode_invite_v2_binary, parse_invite_v2,
+        IdentityPin, InviteToken, InviteV2, StagedInviteV2, decode_invite_v2_binary,
+        decode_staged_invite_v2_binary, encode_invite_v2, encode_invite_v2_binary,
+        encode_live_invite_v2_with_policy, encode_staged_invite_v2_binary_with_policy,
+        parse_invite_v2,
     },
     pq::{
         interactive::{
@@ -310,4 +316,146 @@ fn interactive_pairing_v1_frames_match_golden_vectors() {
     let decoded_invite =
         decode_invite_frame(&golden_invite_frame).expect("decode golden invite frame");
     assert_eq!(decoded_invite.as_str(), GOLDEN_DELIVERED_INVITE);
+}
+
+#[test]
+fn phase1_invite_v2_tcp_and_dual_port_binary_vectors() {
+    let pin = IdentityPin::from_bytes([0x11_u8; 32]);
+    let token = InviteToken::from_bytes([0x22_u8; 32]);
+    let tcp_port = std::num::NonZeroU16::new(8443).unwrap();
+    let udp_port = std::num::NonZeroU16::new(8444).unwrap();
+    let policy = DirectAddressPolicy::STANDARD;
+
+    // 1. Live Phase 1 writer emits ONLY TCP forms (types 1, 2, 6, 7, 8, 9) and
+    //    matches exact pinned binary bytes.
+    let tcp_only = StagedInviteV2 {
+        serving_pin: pin,
+        token: token.clone(),
+        hostname: "fixture-host".to_owned(),
+        ways: vec![
+            StagedWay::Direct(StagedDirectWay::Ip(
+                DirectIpEndpoint::new(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8443),
+                    None,
+                    IpProvenance::Automatic,
+                    policy,
+                )
+                .unwrap(),
+            )),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse("workstation.example.com").unwrap(),
+                ports: DirectPorts::tcp_only(tcp_port),
+                provenance: HostnameProvenance::Persistent,
+                follows_listener: false,
+            })),
+            StagedWay::Direct(StagedDirectWay::Ip(
+                DirectIpEndpoint::new(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)), 9443),
+                    None,
+                    IpProvenance::Manual,
+                    policy,
+                )
+                .unwrap(),
+            )),
+            StagedWay::Direct(StagedDirectWay::Ip(
+                DirectIpEndpoint::new(
+                    SocketAddr::new(
+                        IpAddr::V6("2001:db8::20".parse::<Ipv6Addr>().unwrap()),
+                        9443,
+                    ),
+                    None,
+                    IpProvenance::Manual,
+                    policy,
+                )
+                .unwrap(),
+            )),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse("edge.example.com").unwrap(),
+                ports: DirectPorts::tcp_only(tcp_port),
+                provenance: HostnameProvenance::InviteOnly,
+                follows_listener: false,
+            })),
+        ],
+    };
+
+    const GOLDEN_PHASE1_TCP_HEX: &str = "\
+        1111111111111111111111111111111111111111111111111111111111111111\
+        2222222222222222222222222222222222222222222222222222222222222222\
+        0c666978747572652d686f7374\
+        0106c000020a20fb\
+        0619776f726b73746174696f6e2e6578616d706c652e636f6d20fb\
+        0706c633641424e3\
+        081220010db800000000000000000000002024e3\
+        0912656467652e6578616d706c652e636f6d20fb";
+
+    let encoded_bin = encode_staged_invite_v2_binary_with_policy(&tcp_only, policy)
+        .expect("encode phase1 TCP binary");
+    assert_eq!(hex_encode(&encoded_bin), GOLDEN_PHASE1_TCP_HEX);
+    assert!(encode_live_invite_v2_with_policy(&tcp_only, policy).is_ok());
+
+    // 2. Dual-port inputs (types 10..=15) are REFUSED by live Phase 1 writer
+    //    and ACCEPTED by Phase 1 readers using TCP.
+    let dual_port = StagedInviteV2 {
+        serving_pin: pin,
+        token,
+        hostname: "fixture-host".to_owned(),
+        ways: vec![
+            StagedWay::Direct(StagedDirectWay::Ip(
+                DirectIpEndpoint::new(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 8443),
+                    Some(udp_port),
+                    IpProvenance::Automatic,
+                    policy,
+                )
+                .unwrap(),
+            )),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse("dual.example.com").unwrap(),
+                ports: DirectPorts::dual(tcp_port, udp_port),
+                provenance: HostnameProvenance::Persistent,
+                follows_listener: false,
+            })),
+        ],
+    };
+    assert!(
+        encode_live_invite_v2_with_policy(&dual_port, policy).is_err(),
+        "live Phase 1 writer must never emit dual-port records (types 10..=15)"
+    );
+    let dual_bin = encode_staged_invite_v2_binary_with_policy(&dual_port, policy)
+        .expect("encode dual-port binary fixture");
+    let decoded_staged = decode_staged_invite_v2_binary(&dual_bin).expect("decode dual-port");
+    assert_eq!(decoded_staged, dual_port);
+    let projected = decode_invite_v2_binary(&dual_bin).expect("project dual-port to TCP Ways");
+    assert_eq!(
+        projected.ways,
+        vec![
+            Way::Direct("192.0.2.10:8443".parse().unwrap()),
+            Way::Hostname {
+                host: "dual.example.com".to_owned(),
+                port: 8443,
+            },
+        ]
+    );
+}
+
+#[test]
+fn phase1_lan_discovery_instance_and_empty_txt_golden_vector() {
+    let secret = DiscoverySecret::from_bytes([0x5A; 32]);
+    let pin = IdentityPin::from_bytes([0x11; 32]);
+    let nonce = DiscoveryNonce::from_bytes([0x22; 16]);
+    let instance = DiscoveryInstance::for_announcement(&secret, &pin, nonce);
+    let encoded = instance.encode();
+    assert_eq!(encoded.len(), DISCOVERY_INSTANCE_LEN);
+    assert_eq!(
+        DiscoveryInstance::parse(&encoded).expect("round-trip instance"),
+        instance
+    );
+    assert_eq!(
+        instance.ephemeral_srv_target(),
+        "eirceirceirceirceirceircei.local."
+    );
+    assert!(
+        format_discovery_txt_records(None).is_empty(),
+        "Phase 1 LAN discovery advertisements must emit empty TXT with no `q`"
+    );
 }

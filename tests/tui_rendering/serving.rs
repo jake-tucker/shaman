@@ -1283,17 +1283,16 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         "all-peer disclosure must remain visible at 80×24 with many addresses: {picker_80x24}"
     );
     assert!(
-        picker_80x24.contains("Automatic direct ways (4 addresses)"),
-        "live pre-cutover picker must not show unactivated configured hostnames as offered: {picker_80x24}"
+        picker_80x24.contains("Automatic direct ways (4 addresses, 1 configured hostname)"),
+        "live Phase 1 picker shows configured hostnames alongside automatic addresses: {picker_80x24}"
     );
     assert!(
-        !picker_80x24.contains("1 configured hostname"),
-        "pre-cutover live picker must not display silently dropped hostnames: {picker_80x24}"
+        picker_80x24.contains("workstation.home.arpa"),
+        "live Phase 1 picker shows configured hostnames: {picker_80x24}"
     );
 
-    // Staged Phase 1 `/serve` seam enables configured hostnames, invite-only
+    // Live Phase 1 `/serve` enables configured hostnames, invite-only
     // hostnames, and manual IP endpoints through `StagedInviteDraft` -> `StagedOffer::build`.
-    application.set_staged_serve_direct_ways(true);
     application
         .add_staged_serve_hostname("edge.home.arpa:8443")
         .expect("add invite-only hostname");
@@ -1338,22 +1337,8 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
             .iter()
             .any(|w| w.address == "198.51.100.10:8443")
     );
-    // Pressing Enter while staged extras are present refuses explicitly rather
-    // than silently dropping them before cutover wires staged issuance.
-    assert_eq!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::Continue
-    );
-    let staged_refusal = rendered_application_rows_at(&application, 120, 26)
-        .join(" ")
-        .replace('│', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert!(
-        staged_refusal.contains("not yet supported by this server"),
-        "{staged_refusal}"
-    );
+    // Disable staged extras on this picker instance to exercise the
+    // automatic-direct-only omission path below.
     application.set_staged_serve_direct_ways(false);
 
     // Omitting automatic direct ways with no relay/WSL leaves no usable ways.

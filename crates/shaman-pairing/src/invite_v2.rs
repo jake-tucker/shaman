@@ -29,14 +29,15 @@
 //!     big-endian `u16` for `>= 255`)
 //!   - `L` bytes: value
 //!
-//! Live writers stay on types `1`–`5` until the coordinated Phase 1 cutover
-//! (#1177); the expanded Phase 1 codec (`StagedInviteV2`, types `1`–`15`) is
-//! staged behind internal interfaces here (#1172).
+//! Live Phase 1 readers understand record types `1..=15` (TCP-only and
+//! dual-port, using TCP in Phase 1) and enforce the 64-IP / 16-hostname /
+//! 16-relay / 1-WSL / 32 KiB bounds; live Phase 1 writers emit only TCP-only
+//! forms (`1..=9`, never dual-port `10..=15`) (#1172, #1177).
 
 use std::{
     collections::HashSet,
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     num::NonZeroU16,
     ops::Deref,
     sync::atomic::{Ordering, compiler_fence},
@@ -703,14 +704,54 @@ pub fn encode_invite_v2_binary_with_policy(
     let mut seen = HashSet::with_capacity(invite.ways.len());
     let mut encoded_ways = Vec::with_capacity(invite.ways.len());
     let mut total_binary_len = base_len;
+    let mut ip_count = 0usize;
+    let mut hostname_count = 0usize;
+    let mut relay_count = 0usize;
+    let mut wsl_count = 0usize;
 
     for way in &invite.ways {
         let (canonical, record) = prepare_way(way, policy)?;
         if !seen.insert(canonical) {
             return Err(InviteEncodeError::DuplicateWay);
         }
+        match way {
+            Way::Direct(_) => ip_count += 1,
+            Way::Hostname { .. } => hostname_count += 1,
+            Way::Relay(_) => relay_count += 1,
+            Way::Wsl { .. } => wsl_count += 1,
+            Way::Unknown => {}
+        }
         total_binary_len = total_binary_len.saturating_add(record.wire_len());
         encoded_ways.push(record);
+    }
+
+    if ip_count > MAX_DIRECT_ADDRESSES {
+        return Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+            kind: WayLimitKind::DirectAddresses,
+            count: ip_count,
+            limit: MAX_DIRECT_ADDRESSES,
+        }));
+    }
+    if hostname_count > MAX_DIRECT_HOSTNAMES {
+        return Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+            kind: WayLimitKind::Hostnames,
+            count: hostname_count,
+            limit: MAX_DIRECT_HOSTNAMES,
+        }));
+    }
+    if relay_count > MAX_RELAYS {
+        return Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+            kind: WayLimitKind::Relays,
+            count: relay_count,
+            limit: MAX_RELAYS,
+        }));
+    }
+    if wsl_count > MAX_WSL_WAYS {
+        return Err(InviteEncodeError::TooManyWays(WayLimitOverflow {
+            kind: WayLimitKind::Wsl,
+            count: wsl_count,
+            limit: MAX_WSL_WAYS,
+        }));
     }
 
     if total_binary_len > MAX_INVITE_BINARY_BYTES {
@@ -928,53 +969,63 @@ fn read_framed_record<'a>(
     Ok((way_type, value))
 }
 
-/// Decodes a compact binary version 2 Invite payload.
+/// Decodes a compact binary version 2 Invite payload, understanding all Phase 1
+/// record types (`1..=15`, TCP and dual-port, using TCP in Phase 1).
 ///
 /// Enforces [`MAX_INVITE_BINARY_BYTES`], minimal way record lengths, canonical
-/// relay addresses, nonzero ports, unique known ways, hostname validation and
+/// relay addresses, nonzero ports, per-origin uniqueness (preserving cross-
+/// origin overlaps and deduplicating endpoints on projection), per-category
+/// bounds (64 IPs, 16 hostnames, 16 Relays, 1 WSL), hostname validation and
 /// skipping of well-framed unknown way types.
 pub fn decode_invite_v2_binary(bytes: &[u8]) -> Result<InviteV2, InviteDecodeError> {
-    let (serving_pin, token, hostname, ways_start) = decode_v2_header(bytes)?;
+    let staged = decode_staged_invite_v2_binary(bytes)?;
+    Ok(InviteV2 {
+        serving_pin: staged.serving_pin,
+        token: staged.token,
+        hostname: staged.hostname,
+        ways: project_staged_ways(&staged.ways),
+    })
+}
 
-    let mut cursor = ways_start;
-    let mut ways = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total_records = 0_usize;
-
-    while cursor < bytes.len() {
-        let (way_type, value) = read_framed_record(bytes, &mut cursor)?;
-        total_records += 1;
-
-        if let Some(way) = decode_way(way_type, value)? {
-            if !seen.insert(way.clone()) {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
+/// Projects full-provenance [`StagedWay`] entries to deduplicated [`Way`]
+/// values for display/client surfaces, preserving first-seen order and using
+/// the TCP port for dual-port endpoints.
+pub fn project_staged_ways(staged_ways: &[StagedWay]) -> Vec<Way> {
+    let mut ways = Vec::with_capacity(staged_ways.len());
+    let mut seen_ips = HashSet::new();
+    let mut seen_hostnames = HashSet::new();
+    let mut seen_relays = HashSet::new();
+    let mut seen_wsl = HashSet::new();
+    for way in staged_ways {
+        match way {
+            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                let addr = ip.tcp_socket_addr();
+                if seen_ips.insert(addr) {
+                    ways.push(Way::Direct(addr));
+                }
             }
-            ways.push(way);
+            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                let key = (host.host.canonical_ascii().to_owned(), host.ports.tcp.get());
+                if seen_hostnames.insert(key) {
+                    ways.push(Way::Hostname {
+                        host: host.host.display().to_owned(),
+                        port: host.ports.tcp.get(),
+                    });
+                }
+            }
+            StagedWay::Relay(relay) => {
+                if seen_relays.insert(relay.clone()) {
+                    ways.push(Way::Relay(relay.clone()));
+                }
+            }
+            StagedWay::Wsl { port } => {
+                if seen_wsl.insert(*port) {
+                    ways.push(Way::Wsl { port: *port });
+                }
+            }
         }
     }
-
-    if total_records == 0 {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::Malformed,
-            "Invite addresses are malformed",
-        ));
-    }
-    if ways.is_empty() {
-        return Err(InviteDecodeError::new(
-            InviteErrorKind::NewerVersion,
-            NEWER_INVITE_WAYS_MESSAGE,
-        ));
-    }
-
-    Ok(InviteV2 {
-        serving_pin,
-        token,
-        hostname,
-        ways,
-    })
+    ways
 }
 
 enum VersionClass {
@@ -1013,6 +1064,7 @@ fn valid_hostname(hostname: &str) -> bool {
 enum PreparedWay<'a> {
     Ipv4([u8; 6]),
     Ipv6([u8; 18]),
+    InviteOnlyHostname(Vec<u8>),
     HttpsRelay(&'a [u8]),
     LoopbackHttpRelay(&'a [u8]),
     Wsl([u8; 4]),
@@ -1023,6 +1075,7 @@ impl PreparedWay<'_> {
         match self {
             Self::Ipv4(_) => WAY_TYPE_IPV4,
             Self::Ipv6(_) => WAY_TYPE_IPV6,
+            Self::InviteOnlyHostname(_) => WAY_TYPE_INVITE_ONLY_HOSTNAME,
             Self::HttpsRelay(_) => WAY_TYPE_HTTPS_RELAY,
             Self::LoopbackHttpRelay(_) => WAY_TYPE_LOOPBACK_HTTP_RELAY,
             Self::Wsl(_) => WAY_TYPE_WSL,
@@ -1033,6 +1086,7 @@ impl PreparedWay<'_> {
         match self {
             Self::Ipv4(bytes) => bytes,
             Self::Ipv6(bytes) => bytes,
+            Self::InviteOnlyHostname(bytes) => bytes,
             Self::HttpsRelay(bytes) | Self::LoopbackHttpRelay(bytes) => bytes,
             Self::Wsl(bytes) => bytes,
         }
@@ -1067,6 +1121,7 @@ impl PreparedWay<'_> {
 enum CanonicalWay<'a> {
     Ipv4(SocketAddrV4),
     Ipv6(Ipv6Addr, u16),
+    Hostname(String, u16),
     Relay(&'a str),
     Wsl(u32),
 }
@@ -1097,6 +1152,20 @@ fn prepare_way(
                     ))
                 }
             }
+        }
+        Way::Hostname { host, port } => {
+            let parsed = DirectHostname::parse_exact(host)
+                .map_err(|err| InviteEncodeError::InvalidWay(err.to_string()))?;
+            let tcp = NonZeroU16::new(*port).ok_or_else(|| {
+                InviteEncodeError::InvalidWay("Invite hostname port must be nonzero".to_owned())
+            })?;
+            let mut value = Vec::with_capacity(parsed.display().len() + 2);
+            value.extend_from_slice(parsed.display().as_bytes());
+            value.extend_from_slice(&tcp.get().to_be_bytes());
+            Ok((
+                CanonicalWay::Hostname(parsed.canonical_ascii().to_owned(), tcp.get()),
+                PreparedWay::InviteOnlyHostname(value),
+            ))
         }
         Way::Relay(relay) => {
             let record = prepare_relay_way(relay)?;
@@ -1161,77 +1230,6 @@ fn prepare_relay_way(relay: &str) -> Result<PreparedWay<'_>, InviteEncodeError> 
     } else {
         Ok(PreparedWay::LoopbackHttpRelay(rest.as_bytes()))
     }
-}
-
-fn decode_way(way_type: u8, value: &[u8]) -> Result<Option<Way>, InviteDecodeError> {
-    match way_type {
-        WAY_TYPE_IPV4 => {
-            let Ok(raw) = <[u8; 6]>::try_from(value) else {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
-            };
-            let ip = Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]);
-            let port = u16::from_be_bytes([raw[4], raw[5]]);
-            if port == 0 {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
-            }
-            Ok(Some(Way::Direct(SocketAddr::V4(SocketAddrV4::new(
-                ip, port,
-            )))))
-        }
-        WAY_TYPE_IPV6 => {
-            let Ok(raw) = <[u8; 18]>::try_from(value) else {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
-            };
-            let octets: [u8; 16] = raw[..16].try_into().expect("16 IPv6 octets");
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([raw[16], raw[17]]);
-            if port == 0 {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
-            }
-            let socket = match ip.to_ipv4_mapped() {
-                Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
-                None => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)),
-            };
-            Ok(Some(Way::Direct(socket)))
-        }
-        WAY_TYPE_HTTPS_RELAY => decode_relay_way("https://", value).map(Some),
-        WAY_TYPE_LOOPBACK_HTTP_RELAY => decode_relay_way("http://", value).map(Some),
-        WAY_TYPE_WSL => {
-            let Ok(raw) = <[u8; 4]>::try_from(value) else {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
-            };
-            let port = u32::from_be_bytes(raw);
-            if port == 0 {
-                return Err(InviteDecodeError::new(
-                    InviteErrorKind::Malformed,
-                    "Invite addresses are malformed",
-                ));
-            }
-            Ok(Some(Way::Wsl { port }))
-        }
-        // Well-framed unknown way types are skipped; if no known ways remain,
-        // the caller requests a local update.
-        _ => Ok(None),
-    }
-}
-
-fn decode_relay_way(scheme: &str, value: &[u8]) -> Result<Way, InviteDecodeError> {
-    decode_relay_url(scheme, value).map(Way::Relay)
 }
 
 fn decode_relay_url(scheme: &str, value: &[u8]) -> Result<String, InviteDecodeError> {
@@ -1568,6 +1566,25 @@ impl fmt::Debug for StagedInviteV2 {
 /// allocating the output payload. Never drops or truncates ways to fit.
 pub fn encode_staged_invite_v2(invite: &StagedInviteV2) -> Result<InviteText, InviteEncodeError> {
     encode_staged_invite_v2_with_policy(invite, DirectAddressPolicy::STANDARD)
+}
+
+/// Live Phase 1 writer helper: encodes `invite` using ONLY TCP-only record
+/// types (`1..=9`), explicitly rejecting any dual-port (`udp: Some(_)`) entry
+/// so Phase 1 live writers never emit dual-port records (`10..=15`).
+pub fn encode_live_invite_v2_with_policy(
+    invite: &StagedInviteV2,
+    policy: DirectAddressPolicy,
+) -> Result<InviteText, InviteEncodeError> {
+    for way in &invite.ways {
+        if let StagedWay::Direct(direct) = way
+            && direct.ports().has_udp()
+        {
+            return Err(InviteEncodeError::InvalidWay(
+                "Phase 1 live invites emit TCP-only direct ways (never dual-port)".to_owned(),
+            ));
+        }
+    }
+    encode_staged_invite_v2_with_policy(invite, policy)
 }
 
 /// Like [`encode_staged_invite_v2`], enforcing direct-address eligibility with

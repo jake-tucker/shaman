@@ -18,13 +18,11 @@
 use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize};
 use shaman_identity::Fingerprint;
-use shaman_protocol::StatedGrant;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-pub use crate::updates::StagedPairingUpdate;
+pub use crate::updates::{PairingUpdate, StagedPairingUpdate};
 
 /// DNS-SD service type advertised and browsed on the local network (ADR-0120).
 pub const DISCOVERY_SERVICE_TYPE: &str = "_shaman._tcp.local.";
@@ -508,71 +506,12 @@ impl DiscoveryInstance {
     }
 }
 
-/// Staged Phase 1 enrolment response carrying an optional [`DiscoverySecret`]
-/// exclusively on successful [`crate::EnrollmentPhase::Commit`] (ADR-0120).
-///
-/// Kept staged behind internal interfaces until the coordinated cutover
-/// (#1177); the live floor-147 [`crate::EnrollmentResponse`] wire type remains
-/// unchanged.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub struct StagedEnrollmentResponse {
-    pub hostname: String,
-    pub protocol_version: u32,
-    #[serde(flatten)]
-    pub grant: StatedGrant,
-    /// Present ONLY on successful `Commit` when serving discovery state is
-    /// active; always `None` (omitted from JSON) on `Prepare` and when serving
-    /// discovery is suppressed.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "opt_secret_base64url"
-    )]
-    pub discovery_secret: Option<DiscoverySecret>,
-}
+/// Compatibility alias for internal tests written during Phase 1 staging:
+/// the live [`crate::EnrollmentResponse`] now carries `discovery_secret`
+/// directly on successful `Commit` (ADR-0120, #1177).
+pub type StagedEnrollmentResponse = crate::EnrollmentResponse;
 
-impl StagedEnrollmentResponse {
-    /// Builds a staged `Prepare` response, which NEVER carries a discovery secret.
-    pub fn prepare(hostname: String, protocol_version: u32, grant: StatedGrant) -> Self {
-        Self {
-            hostname,
-            protocol_version,
-            grant,
-            discovery_secret: None,
-        }
-    }
-
-    /// Builds a staged `Commit` response carrying `discovery_secret` when active.
-    pub fn commit(
-        hostname: String,
-        protocol_version: u32,
-        grant: StatedGrant,
-        discovery_secret: Option<DiscoverySecret>,
-    ) -> Self {
-        Self {
-            hostname,
-            protocol_version,
-            grant,
-            discovery_secret,
-        }
-    }
-}
-
-impl fmt::Debug for StagedEnrollmentResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StagedEnrollmentResponse")
-            .field("hostname", &self.hostname)
-            .field("protocol_version", &self.protocol_version)
-            .field("grant", &self.grant)
-            .field(
-                "discovery_secret",
-                &self.discovery_secret.as_ref().map(|_| "[redacted]"),
-            )
-            .finish()
-    }
-}
-
-// `StagedPairingUpdate` lives in `crate::updates` and is re-exported above.
+// `PairingUpdate` / `StagedPairingUpdate` live in `crate::updates` and are re-exported above.
 
 /// Encodes exactly 16 bytes into 26 lowercase unpadded RFC 4648 Base32 chars.
 fn encode_base32_16(bytes: &[u8; 16]) -> String {
@@ -955,9 +894,10 @@ mod tests {
 
         // Health and v2 Invites NEVER carry discovery_secret.
         let health = PairingHealth {
-            protocol_version: 147,
+            protocol_version: crate::protocol::PROTOCOL_VERSION,
             host: None,
             grant: paused_grant.into(),
+            transport_support: crate::updates::TransportSupport::empty(),
         };
         let health_json = serde_json::to_string(&health).unwrap();
         assert!(!health_json.contains("discovery_secret"));

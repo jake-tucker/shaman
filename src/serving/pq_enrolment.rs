@@ -32,8 +32,8 @@ use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityAlgorithm, IdentitySigner, IdentityStrategy,
 };
 use shaman_pairing::{
-    Behind, ByteStream, EnrollmentPhase, EnrollmentResponse, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH,
-    PairingFailure, PairingHealth, PairingProtocol, WslListener,
+    Behind, ByteStream, EnrollmentPhase, MULTIPLEXED, PAIRING_WITHDRAWAL_PATH, PairingFailure,
+    PairingHealth, PairingProtocol, WslListener,
     invite_v2::{
         InviteDecodeError, InviteErrorKind, InviteToken, InviteV2, encode_invite_v2_with_policy,
         parse_user_invite_v2,
@@ -1259,13 +1259,8 @@ async fn pq_enroll_handler(
     axum::Extension(ConnectInfo(conn)): axum::Extension<ConnectInfo<AuthenticatedPeerConnection>>,
     Json(request): Json<EnrollmentRequestV2>,
 ) -> Response {
-    match core.enroll(&conn, request) {
-        Ok(grant) => Json(EnrollmentResponse {
-            hostname: core.hostname.clone(),
-            protocol_version: core.protocol.version,
-            grant: grant.into(),
-        })
-        .into_response(),
+    match core.enroll_staged(&conn, request) {
+        Ok(resp) => Json(resp).into_response(),
         Err(failure) => failure_response(failure),
     }
 }
@@ -1281,6 +1276,7 @@ async fn pq_health_handler(
         protocol_version: core.protocol.version,
         host: None,
         grant: peer.grant.into(),
+        transport_support: shaman_pairing::TransportSupport::empty(),
     })
     .into_response()
 }
@@ -1838,8 +1834,7 @@ mod tests {
         let err =
             dial_enroll_prepare_direct(server.addr(), &invite, &peer_b, PairingProtocol::CURRENT)
                 .await
-                .err()
-                .expect("replayed spent token must fail");
+                .expect_err("replayed spent token must fail");
         assert_eq!(err.code, SessionErrorCode::InviteSpent);
 
         let health_on_spent = send_fresh_direct_request(
@@ -1991,8 +1986,7 @@ mod tests {
         let err =
             dial_enroll_prepare_direct(server.addr(), &invite1, &client, PairingProtocol::CURRENT)
                 .await
-                .err()
-                .expect("superseded invite must fail Prepare");
+                .expect_err("superseded invite must fail Prepare");
         assert_eq!(err.code, SessionErrorCode::InviteSuperseded);
 
         // 2. Expiry between Prepare and Commit (deterministic injected clock):
@@ -2007,8 +2001,7 @@ mod tests {
         let err =
             dial_enroll_prepare_direct(server.addr(), &invite2, &client, PairingProtocol::CURRENT)
                 .await
-                .err()
-                .expect("invite2 must be superseded by short_invite");
+                .expect_err("invite2 must be superseded by short_invite");
         assert_eq!(err.code, SessionErrorCode::InviteSuperseded);
 
         ok_or_panic(
@@ -2030,8 +2023,7 @@ mod tests {
             None,
         )
         .await
-        .err()
-        .expect("expired invite must fail Commit even after Prepare succeeded");
+        .expect_err("expired invite must fail Commit even after Prepare succeeded");
         assert_eq!(err.code, SessionErrorCode::InviteExpired);
         assert_eq!(server.core().commit_writes(), 0);
         assert!(server.core().list_peers().is_empty());
@@ -2571,8 +2563,7 @@ mod tests {
             PairingProtocol::CURRENT,
         )
         .await
-        .err()
-        .expect("wrong pin must fail prepare");
+        .expect_err("wrong pin must fail prepare");
         assert_eq!(
             prepare_err.code,
             SessionErrorCode::PairingAuthenticationFailed
@@ -2626,8 +2617,7 @@ mod tests {
             PairingProtocol::CURRENT,
         )
         .await
-        .err()
-        .expect("unsupported format must fail prepare");
+        .expect_err("unsupported format must fail prepare");
         assert_eq!(prepare_err.code, SessionErrorCode::PairingPeerBehind);
         assert_eq!(
             prepare_err.message,
@@ -2811,8 +2801,8 @@ mod tests {
         assert_eq!(newer.code, SessionErrorCode::UnsupportedInviteVersion);
         assert_eq!(newer.message, NEWER_INVITE_VERSION_MESSAGE);
 
-        // Unknown-only ways also ask to update here.
-        let unknown_only = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEDAGAICAPEAO4LVNFRS25RS";
+        // Unknown-only ways (types 16 and 200) also ask to update here.
+        let unknown_only = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEIAGAICAPEAO4LVNFRS25RS";
         let unknown_err = peer_core
             .preview_invite_v2(unknown_only)
             .expect_err("unknown-only-ways v2 invite must fail");

@@ -825,30 +825,32 @@ async fn a_peer_says_nothing_of_another_peers_offer_and_hears_nothing_of_one() {
     let (status, told) = hostile
         .ask_first_line(
             Request::builder()
-                .uri("/v1/pairing/offered-relays")
+                .uri("/v1/pairing/updates")
                 .header("x-shaman-protocol-version", PROTOCOL_VERSION)
                 .body(Full::new(axum::body::Bytes::new()))
                 .unwrap(),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
-        serde_json::json!({
-            "relays": [],
-            "capabilities": [
-                "sessions:read",
-                "sessions:operate",
-                "filesystem:read",
-                "usage:read",
-                "forge:read",
-                "forge:write",
-                "agents:remote",
-            ],
-            "posture_ceiling": "unrestricted",
-        }),
-        "told nothing of the laptop's"
+    let told: serde_json::Value = serde_json::from_slice(&told).unwrap();
+    assert_eq!(told["relays"], serde_json::json!([]));
+    assert!(
+        told.get("offer").is_none(),
+        "told nothing of the laptop's: {told}"
     );
+    assert_eq!(
+        told["capabilities"],
+        serde_json::json!([
+            "sessions:read",
+            "sessions:operate",
+            "filesystem:read",
+            "usage:read",
+            "forge:read",
+            "forge:write",
+            "agents:remote",
+        ])
+    );
+    assert_eq!(told["posture_ceiling"], "unrestricted");
 
     workstation.shutdown().await;
     laptop.shutdown().await;

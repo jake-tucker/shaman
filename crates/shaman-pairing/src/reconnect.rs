@@ -278,7 +278,7 @@ impl ReconnectMetrics {
 
     fn record_win(&self, way: &Way) {
         match way {
-            Way::Direct(_) => {
+            Way::Direct(_) | Way::Hostname { .. } => {
                 self.direct_wins.fetch_add(1, Ordering::AcqRel);
             }
             Way::Wsl { .. } => {

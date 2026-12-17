@@ -109,7 +109,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 150;
+pub const PROTOCOL_VERSION: u32 = 151;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -126,10 +126,11 @@ pub const FORGE_CAPABILITIES_SINCE: u32 = 145;
 /// Pairing: a Peer or a Serving Server stating one at or above it is
 /// accepted, and one stating less is refused as behind (ADR-0078). Raising
 /// it is a deliberate, recorded act, made only where a change to the wire
-/// cannot be made by addition: it last rose at the post-quantum identity and
-/// pairing break (ADR-0117). The loopback wire is not held to it: a
-/// machine's own Client and Server match [`PROTOCOL_VERSION`] exactly.
-pub const PROTOCOL_FLOOR: u32 = 147;
+/// cannot be made by addition: it last rose at the Phase 1 dynamic direct
+/// addressing and LAN discovery cutover (Spec #1168, ADRs 0119–0120, #1177).
+/// The loopback wire is not held to it: a machine's own Client and Server
+/// match [`PROTOCOL_VERSION`] exactly.
+pub const PROTOCOL_FLOOR: u32 = 151;
 
 /// Whether a count is none, which a field holding one leaves unsaid.
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -3100,9 +3101,10 @@ impl BrokerForgeWrites {
 #[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Way {
     /// At an address of the Serving Server's own listener, dialled directly.
-    /// It is a concrete socket address because the Pairing transport has no
-    /// discovery or name-resolution contract of its own.
     Direct(std::net::SocketAddr),
+    /// At a direct hostname and TCP port, resolved afresh via the OS on every
+    /// dial (ADR-0119).
+    Hostname { host: String, port: u16 },
     /// Through the Relay at this address, written the one way a Relay's
     /// address is, which the Serving Server Serves through: the Relay joins
     /// the redeeming Server there to the Serving Server whose identity the
@@ -3122,10 +3124,12 @@ reads_unknown_kinds!(Way);
 
 impl std::fmt::Display for Way {
     /// How a way reads wherever one is shown: a direct way as its address,
-    /// a WSL way as its vsock port, and a Relay way as the Relay's.
+    /// a hostname way as `host:port`, a WSL way as its vsock port, and a
+    /// Relay way as the Relay's.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Direct(address) => address.fmt(formatter),
+            Self::Hostname { host, port } => write!(formatter, "{host}:{port}"),
             Self::Relay(address) => write!(formatter, "Relay {address}"),
             Self::Wsl { port } => write!(formatter, "WSL vsock {port}"),
             Self::Unknown => formatter.write_str("a way this build does not know"),
@@ -3190,6 +3194,18 @@ impl PartialEq<&str> for InviteText {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IssueInviteRequest {
     pub ways: Vec<Way>,
+    /// Persistent configured hostnames (`HOST` or `HOST:PORT`) included from
+    /// `serving.hostnames` (type `6`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configured_hostnames: Vec<String>,
+    /// Explicit invite-only hostnames (`HOST` or `HOST:PORT`) added for this
+    /// invite alone (type `9`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invite_only_hostnames: Vec<String>,
+    /// Explicit manual direct IP endpoints (`IP:PORT` or `[IPV6]:PORT`) added
+    /// for this invite alone (types `7`/`8`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_addresses: Vec<String>,
     /// What whoever redeems it may do here. Each part left out is as
     /// [`PeerGrantPreset::Operate`] gives it, and no Capability listed enrolls
     /// it paused.
@@ -3203,6 +3219,9 @@ impl IssueInviteRequest {
     pub fn offering(ways: Vec<Way>) -> Self {
         Self {
             ways,
+            configured_hostnames: Vec::new(),
+            invite_only_hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             grant: StatedGrant::default(),
         }
     }
@@ -3342,7 +3361,8 @@ pub struct EnableWslServingResponse {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OfferInviteRequest {
-    /// Whether it offers this machine's own addresses.
+    /// Whether it offers this machine's automatic direct ways (listener
+    /// addresses and configured persistent hostnames).
     pub addresses: bool,
     pub relays: InviteRelays,
     /// Whether it offers the host-only WSL way: `Some(true)` explicitly asks
@@ -3351,6 +3371,14 @@ pub struct OfferInviteRequest {
     /// only enabled way).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wsl: Option<bool>,
+    /// Explicit invite-only hostnames (`HOST` or `HOST:PORT`, e.g. from
+    /// `shaman serve invite --hostname`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hostnames: Vec<String>,
+    /// Explicit manual direct IP endpoints (`IP:PORT` or `[IPV6]:PORT`, e.g.
+    /// from `shaman serve invite --address`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_addresses: Vec<String>,
     /// What whoever redeems it may do here, as [`IssueInviteRequest::grant`]
     /// says it.
     #[serde(flatten)]

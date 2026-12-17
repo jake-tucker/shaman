@@ -70,7 +70,7 @@ public protocol DeviceCore: AnyObject, Sendable {
   @discardableResult
   func noteSystemWake() -> LanDiscoveryDirective
 
-  /// Enables or disables staged Phase 1 LAN discovery activation. Defaults to false until coordinated cutover (#1177).
+  /// Enables or disables Phase 1 LAN discovery activation. Defaults to true after the coordinated cutover (#1177).
   @discardableResult
   func setLanDiscoveryStagedEnabled(_ enabled: Bool) -> LanDiscoveryDirective
 

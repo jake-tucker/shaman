@@ -43,6 +43,7 @@ pub const MAX_HOSTNAME_INPUT_BYTES: usize = 1024;
 /// explicit TCP port means TCP-only (`udp: None`) unless an explicit UDP port
 /// is supplied; a manual endpoint never infers UDP forwarding.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DirectPorts {
     pub tcp: NonZeroU16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,6 +227,17 @@ impl std::error::Error for EndpointParseError {}
 pub struct DirectHostname {
     display: String,
     canonical_ascii: String,
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for DirectHostname {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "DirectHostname".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as schemars::JsonSchema>::json_schema(generator)
+    }
 }
 
 impl TryFrom<String> for DirectHostname {

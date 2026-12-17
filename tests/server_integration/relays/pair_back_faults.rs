@@ -345,8 +345,10 @@ async fn stand_in_health(State(stand_in): State<AcceptingStandIn>) -> Json<serde
 
 async fn stand_in_tells(State(stand_in): State<AcceptingStandIn>) -> Body {
     let told = serde_json::json!({
+        "direct": { "state": "open_unavailable", "hostnames": null },
         "relays": [],
         "offer": { "id": stand_in.id, "accepted": true },
+        "transport_support": [],
     });
     Body::from_stream(
         stream::once(async move {
@@ -396,7 +398,7 @@ async fn no_invite_or_token_of_an_offer_reaches_a_log() {
         &workstation.identity(),
         Router::new()
             .route("/health", get(stand_in_health))
-            .route("/v1/pairing/offered-relays", get(stand_in_tells))
+            .route("/v1/pairing/updates", get(stand_in_tells))
             .route("/v1/pairing/offer", post(stand_in_hears))
             .with_state(stand_in.clone()),
     )
@@ -591,10 +593,35 @@ async fn an_invite_offering_more_ways_than_a_server_can_is_refused_undialled() {
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let ways = (0..40)
-        .map(|index| Way::Direct(format!("127.0.0.{}:{port}", index + 2).parse().unwrap()))
-        .collect::<Vec<_>>();
-    let invite = invite_offering(&laptop.identity(), ways);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(laptop.identity().fingerprint().as_bytes());
+    raw.extend_from_slice(&[9_u8; InviteToken::LEN]);
+    let host = b"stand-in";
+    raw.push(host.len() as u8);
+    raw.extend_from_slice(host);
+    // 65 IPv4 records exceed the Phase 1 64-direct-IP bound.
+    for index in 0..65_u8 {
+        raw.push(1); // WAY_TYPE_IPV4
+        raw.push(6);
+        raw.extend_from_slice(&[127, 0, 0, index + 2]);
+        raw.extend_from_slice(&port.to_be_bytes());
+    }
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut b32 = String::new();
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in &raw {
+        acc = (acc << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            b32.push(ALPHABET[((acc >> bits) & 0x1F) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        b32.push(ALPHABET[((acc << (5 - bits)) & 0x1F) as usize] as char);
+    }
+    let invite = format!("shaman-v2-{b32}");
 
     let told = saying(&laptop, &workstation, invite, offer.id)
         .await

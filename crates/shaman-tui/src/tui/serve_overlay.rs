@@ -188,7 +188,7 @@ pub(super) struct ServeIdentityKeys {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ServeRequest(u64);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct ServeOverlay {
     state: ServeOverlayState,
     /// The Invite this Client last issued, kept while it stands whether or not
@@ -209,11 +209,26 @@ pub(super) struct ServeOverlay {
     /// Most recently observed eligible automatic direct addresses from the
     /// Server, used to detect when an already-issued invite has gone stale.
     live_direct_addresses: Vec<SocketAddr>,
-    /// Whether staged Phase 1 direct ways (configured hostnames, invite-only
+    /// Whether Phase 1 direct ways (configured hostnames, invite-only
     /// hostnames, manual IP endpoints) are exposed in the `/serve` picker.
-    /// Defaults to `false` so live pre-cutover flows never promise ways that
-    /// floor-147 invite issuance cannot encode (#1176, #1177).
+    /// Defaults to `true` after the coordinated Phase 1 cutover (#1177).
     staged_direct_ways: bool,
+}
+
+impl Default for ServeOverlay {
+    fn default() -> Self {
+        Self {
+            state: ServeOverlayState::default(),
+            invite: None,
+            interactive: None,
+            interactive_replacement: None,
+            window: ListWindow::default(),
+            last_request: 0,
+            statement_drawn: RefCell::new(None),
+            live_direct_addresses: Vec::new(),
+            staged_direct_ways: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -568,7 +583,7 @@ impl Choice {
                         .normalize_socket_addr(stamped)
                         .ok()
                 }
-                Way::Relay(_) | Way::Wsl { .. } | Way::Unknown => None,
+                Way::Hostname { .. } | Way::Relay(_) | Way::Wsl { .. } | Way::Unknown => None,
             })
             .collect::<Vec<_>>();
         out.sort_unstable();
@@ -1896,30 +1911,43 @@ impl ServeOverlay {
         let ServeOverlayState::Choosing(choice) = &mut self.state else {
             return None;
         };
-        if self.staged_direct_ways
-            && (!choice.invite_only_hostnames.is_empty() || !choice.manual_ips.is_empty())
-        {
-            choice.error = Some(
-                "Custom hostnames and manual IP endpoints are not yet supported by this server; \
-                 omit them to issue an invite with this server's current ways."
-                    .to_owned(),
-            );
-            return None;
-        }
         let mut chosen = Vec::new();
+        let mut configured_hostnames = Vec::new();
         for candidate in choice.candidates(ways, self.staged_direct_ways) {
             if !candidate.chosen {
                 continue;
             }
             match candidate.kind {
-                CandidateKind::AutomaticDirect { addresses, .. } => {
+                CandidateKind::AutomaticDirect {
+                    addresses,
+                    configured_hostnames: hostnames,
+                } => {
                     chosen.extend(addresses.into_iter().map(Way::Direct));
+                    configured_hostnames.extend(hostnames);
                 }
                 CandidateKind::StagedExtra { .. } => {}
                 CandidateKind::Way(way) => chosen.push(way),
             }
         }
-        if chosen.is_empty() {
+        let invite_only_hostnames = if self.staged_direct_ways {
+            choice
+                .invite_only_hostnames
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let manual_addresses = if self.staged_direct_ways {
+            choice.manual_ips.iter().map(ToString::to_string).collect()
+        } else {
+            Vec::new()
+        };
+        if chosen.is_empty()
+            && configured_hostnames.is_empty()
+            && invite_only_hostnames.is_empty()
+            && manual_addresses.is_empty()
+        {
             // Where nothing at all can be offered, the picker says so already.
             if nothing_to_offer.is_none() {
                 choice.error = Some("Choose at least one way to offer".to_owned());
@@ -1928,7 +1956,13 @@ impl ServeOverlay {
         }
         let choice = std::mem::take(choice);
         let request = self.issue();
-        let issuance = IssueInviteRequest::offering(chosen).granting(choice.grant.grant());
+        let issuance = IssueInviteRequest {
+            ways: chosen,
+            configured_hostnames,
+            invite_only_hostnames,
+            manual_addresses,
+            grant: choice.grant.grant().into(),
+        };
         self.state = ServeOverlayState::Issuing { request, choice };
         Some((request, issuance))
     }
@@ -1944,7 +1978,10 @@ impl ServeOverlay {
         let fingerprint = self.fingerprint_for_invite(&invite, ways);
         if let Some((awaited, grant)) = self.interactive_replacement.take() {
             if awaited == request {
-                let included_direct = invite.ways.iter().any(|w| matches!(w, Way::Direct(_)));
+                let included_direct = invite
+                    .ways
+                    .iter()
+                    .any(|w| matches!(w, Way::Direct(_) | Way::Hostname { .. }));
                 let fixed =
                     FixedIssuedInvite::new(invite.invite.0.clone(), fingerprint, included_direct);
                 self.invite = Some(ShownInvite {
@@ -2439,21 +2476,13 @@ mod tests {
             live_candidates[0].kind,
             CandidateKind::AutomaticDirect {
                 addresses: vec![addr_b, addr_a],
-                configured_hostnames: Vec::new(),
-            }
-        );
-
-        // Staged mode enables configured hostnames, invite-only hostnames, and
-        // manual IP endpoints through the shared `StagedInviteDraft` -> `StagedOffer::build` seam.
-        overlay.set_staged_direct_ways(true);
-        let staged_candidates = overlay.candidates(ways);
-        assert_eq!(
-            staged_candidates[0].kind,
-            CandidateKind::AutomaticDirect {
-                addresses: vec![addr_b, addr_a],
                 configured_hostnames: hostnames.clone(),
             }
         );
+
+        // Phase 1 direct ways are enabled by default in `/serve`: configured
+        // hostnames, invite-only hostnames, and manual IP endpoints flow into
+        // both the `StagedInviteDraft` and live `IssueInviteRequest` (#1177).
         overlay
             .add_staged_invite_hostname("edge.example:443")
             .unwrap();
@@ -2467,7 +2496,6 @@ mod tests {
         );
         assert!(offered.iter().any(|w| w.address == "edge.example:443"));
         assert!(offered.iter().any(|w| w.address == "198.51.100.10:8443"));
-        overlay.set_staged_direct_ways(false);
 
         // Toggling omits all automatic direct ways from this invite alone and explains why.
         overlay.toggle_selected(ways);
@@ -2479,14 +2507,27 @@ mod tests {
                 .iter()
                 .any(|note| note.text == OMIT_AUTOMATIC_DIRECT_NOTE)
         );
-        assert!(overlay.issue_request(ways).is_none());
+        // With invite-only hostname + manual IP still present, issuing succeeds even with automatic direct omitted.
+        let mut omitted_only_overlay = overlay.clone();
+        omitted_only_overlay.set_staged_direct_ways(false);
+        assert!(omitted_only_overlay.issue_request(ways).is_none());
 
-        // Toggling back on issues all live eligible addresses together.
+        // Toggling back on issues all live eligible addresses, configured hostnames,
+        // invite-only hostnames, and manual addresses together.
         overlay.toggle_selected(ways);
         let (issue_req, issuance) = overlay.issue_request(ways).unwrap();
         assert_eq!(
             issuance.ways,
             vec![Way::Direct(addr_b), Way::Direct(addr_a)]
+        );
+        assert_eq!(issuance.configured_hostnames, hostnames);
+        assert_eq!(
+            issuance.invite_only_hostnames,
+            vec!["edge.example:443".to_owned()]
+        );
+        assert_eq!(
+            issuance.manual_addresses,
+            vec!["198.51.100.10:8443".to_owned()]
         );
 
         let fixed_string = "shaman-v2-FIXEDINVITE".to_owned();

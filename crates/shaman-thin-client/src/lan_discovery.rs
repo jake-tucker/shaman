@@ -11,8 +11,8 @@
 //!   `DNSServiceResolve` + `DNSServiceGetAddrInfo` for Rust-matched instances,
 //!   OS interface prefix inspection, and device/window lifecycle & path events.
 //! - Secrets never cross UniFFI, and no unpaired-device picker is ever exposed.
-//! - Staged behind `staged_enabled` (default `false`) so live app launch does
-//!   not activate LAN discovery until the coordinated Phase 1 cutover (#1177).
+//! - Enabled by default after the coordinated Phase 1 cutover (#1177);
+//!   `set_staged_enabled(false)` remains available for diagnostics and tests.
 
 use std::{net::IpAddr, sync::Mutex, time::Duration};
 
@@ -193,7 +193,7 @@ pub(crate) struct LanDiscoveryController {
 impl LanDiscoveryController {
     pub fn new(redeemer: Redeemer) -> Self {
         let initial_state = ControllerState {
-            staged_enabled: false,
+            staged_enabled: true,
             is_foreground: false,
             has_network_path: true,
             last_network_path: None,
@@ -227,9 +227,8 @@ impl LanDiscoveryController {
         self.lock().staged_enabled
     }
 
-    /// Enables or disables the staged Phase 1 discovery gate. Live app launch
-    /// leaves this `false` until the coordinated cutover (#1177); tests enable
-    /// it explicitly.
+    /// Enables or disables LAN discovery (enabled by default after the
+    /// coordinated Phase 1 cutover, #1177).
     pub fn set_staged_enabled(&self, enabled: bool) -> LanDiscoveryDirective {
         let mut state = self.lock();
         if state.staged_enabled != enabled {
@@ -387,6 +386,7 @@ impl LanDiscoveryController {
         &self,
         service: LanResolvedService,
         runtime: &Handle,
+        on_recovered: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
     ) -> LanIngestReport {
         {
             let state = self.lock();
@@ -438,7 +438,7 @@ impl LanDiscoveryController {
         };
 
         let outcome = self.redeemer.ingest_lan_discovery(&observed);
-        self.schedule_followups(&outcome, runtime);
+        self.schedule_followups(&outcome, runtime, on_recovered);
 
         let total_skipped_ineligible = outcome
             .skipped_ineligible_or_off_link
@@ -490,18 +490,49 @@ impl LanDiscoveryController {
         u32::try_from(evicted).unwrap_or(u32::MAX)
     }
 
-    fn schedule_followups(&self, outcome: &LanDiscoveryIngestOutcome, runtime: &Handle) {
+    fn schedule_followups(
+        &self,
+        outcome: &LanDiscoveryIngestOutcome,
+        runtime: &Handle,
+        on_recovered: Option<std::sync::Arc<dyn Fn(String) + Send + Sync>>,
+    ) {
         for (remote_name, _, _) in &outcome.changed_remotes {
             if self.redeemer.is_direct_suspended(remote_name) {
                 let redeemer = self.redeemer.clone();
                 let remote_name = remote_name.clone();
+                let on_recovered = on_recovered.clone();
                 runtime.spawn(async move {
-                    let _ = redeemer.probe_suspended_remote_via_lan(&remote_name).await;
+                    if matches!(
+                        redeemer.probe_suspended_remote_via_lan(&remote_name).await,
+                        shaman_pairing::LanSuspendedProbeOutcome::Proved { .. }
+                    ) && let Some(cb) = on_recovered
+                    {
+                        cb(remote_name);
+                    }
                 });
-            } else {
-                let _ = self
-                    .redeemer
-                    .trigger_lan_upgrade_on_active_relay(remote_name);
+            } else if !self
+                .redeemer
+                .trigger_lan_upgrade_on_active_relay(remote_name)
+                && self.redeemer.is_remote_unavailable(remote_name)
+            {
+                // Bounded coalesced LAN recovery probe for an unreachable
+                // non-suspended remote (e.g. relay-less remote whose LAN IP
+                // changed — ADR-0120, #1175). Never probes idle Available
+                // remotes.
+                let redeemer = self.redeemer.clone();
+                let remote_name = remote_name.clone();
+                let on_recovered = on_recovered.clone();
+                runtime.spawn(async move {
+                    if matches!(
+                        redeemer
+                            .probe_unreachable_remote_via_lan(&remote_name)
+                            .await,
+                        shaman_pairing::LanSuspendedProbeOutcome::Proved { .. }
+                    ) && let Some(cb) = on_recovered
+                    {
+                        cb(remote_name);
+                    }
+                });
             }
         }
     }

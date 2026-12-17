@@ -339,6 +339,7 @@ pub async fn resolve_hostname_for_dial(
 /// A winning staged dial: the winning [`StagedWay`], the ephemeral resolved
 /// socket address (when direct), optional interface-confined LAN discovery key,
 /// and the authenticated HTTP/2 [`Carrier`].
+#[derive(Clone)]
 pub struct StagedDialWinner {
     pub way: StagedWay,
     /// Ephemeral socket address that answered on this dial (`None` for WSL or
@@ -370,6 +371,10 @@ pub struct StagedDialInput {
     pub lan_candidates: Vec<LanDiscoveryCandidate>,
     pub unproven_direct: Vec<StagedDirectWay>,
     pub relays: Vec<String>,
+    /// When `true` (enrolment only), allows dialling Relays that are not yet
+    /// in `dialer.relays.chosen(..)` so the Relay layer can return an
+    /// actionable `RelayLoginNeeded` refusal for an Invite's offered Relay.
+    pub allow_unchosen_relays: bool,
 }
 
 impl StagedDialInput {
@@ -434,16 +439,34 @@ impl StagedDialInput {
                     })
                     .collect();
                 for way in remote.dialling_order(policy) {
-                    if let Way::Direct(addr) = way
-                        && let Ok(offer) = crate::DirectIpOffer::from_socket_addr(addr, policy)
-                    {
-                        let direct =
-                            StagedDirectWay::Ip(offer.into_endpoint(IpProvenance::Automatic));
-                        if answered_addrs.contains(&addr) {
-                            input.recent_direct.push(direct);
-                        } else {
-                            input.unproven_direct.push(direct);
+                    match way {
+                        Way::Direct(addr) => {
+                            if let Ok(offer) = crate::DirectIpOffer::from_socket_addr(addr, policy)
+                            {
+                                let direct = StagedDirectWay::Ip(
+                                    offer.into_endpoint(IpProvenance::Automatic),
+                                );
+                                if answered_addrs.contains(&addr) {
+                                    input.recent_direct.push(direct);
+                                } else {
+                                    input.unproven_direct.push(direct);
+                                }
+                            }
                         }
+                        Way::Hostname { host, port } => {
+                            if let (Ok(parsed), Some(tcp)) =
+                                (DirectHostname::parse_exact(&host), NonZeroU16::new(port))
+                            {
+                                let direct = StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                                    host: parsed,
+                                    ports: crate::DirectPorts::tcp_only(tcp),
+                                    provenance: crate::HostnameProvenance::InviteOnly,
+                                    follows_listener: false,
+                                });
+                                input.unproven_direct.push(direct);
+                            }
+                        }
+                        Way::Wsl { .. } | Way::Relay(_) | Way::Unknown => {}
                     }
                 }
             }
@@ -452,7 +475,7 @@ impl StagedDialInput {
             match way {
                 Way::Wsl { port } => input.wsl_ports.push(port),
                 Way::Relay(relay) => input.relays.push(relay),
-                Way::Direct(_) | Way::Unknown => {}
+                Way::Direct(_) | Way::Hostname { .. } | Way::Unknown => {}
             }
         }
         input
@@ -535,154 +558,158 @@ pub async fn dial_staged_input_with_permits(
     wanted: Wanted,
     shared_permits: Option<Arc<Semaphore>>,
 ) -> Result<StagedDialWinner, StagedDialFailed> {
-    if !wanted.still() {
-        return Err(StagedDialFailed {
-            failures: AttemptFailures::default(),
-            cancelled: true,
-            timed_out: false,
-        });
-    }
-
-    let wsl_ports: Vec<u32> = if dialer.wsl.can_dial() {
-        let mut seen = HashSet::new();
-        input
-            .wsl_ports
-            .into_iter()
-            .filter(|port| seen.insert(*port))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut seen_saved_keys = HashSet::new();
-    let mut recent_ips = Vec::new();
-    let mut recent_hostnames = Vec::new();
-    for way in input.recent_direct {
-        if !seen_saved_keys.insert(way.key()) {
-            continue;
-        }
-        match way {
-            StagedDirectWay::Ip(ip) => {
-                if dialer
-                    .direct_address_policy
-                    .is_eligible_socket_addr(ip.tcp_socket_addr())
-                {
-                    recent_ips.push(ip);
-                }
-            }
-            StagedDirectWay::Hostname(host) => recent_hostnames.push(host),
-        }
-    }
-
-    let mut unproven_ips = Vec::new();
-    let mut unproven_hostnames = Vec::new();
-    for way in input.unproven_direct {
-        if !seen_saved_keys.insert(way.key()) {
-            continue;
-        }
-        match way {
-            StagedDirectWay::Ip(ip) => {
-                if dialer
-                    .direct_address_policy
-                    .is_eligible_socket_addr(ip.tcp_socket_addr())
-                {
-                    unproven_ips.push(ip);
-                }
-            }
-            StagedDirectWay::Hostname(host) => unproven_hostnames.push(host),
-        }
-    }
-
-    // Filter LAN discovery candidates strictly: must have valid interface
-    // confinement, eligible normalized address, and NO proxy interception.
-    let mut seen_lan = HashSet::new();
-    let mut lan_candidates = Vec::new();
-    for candidate in input.lan_candidates {
-        if candidate.interface_index == 0 || candidate.interface_name.is_empty() {
-            continue;
-        }
-        let Ok(addr) = dialer
-            .direct_address_policy
-            .normalize_socket_addr(candidate.tcp_socket_addr())
-        else {
-            continue;
-        };
-        if dialer.proxies.for_address(addr).is_some() {
-            continue;
-        }
-        if seen_lan.insert((candidate.interface_index, addr)) {
-            lan_candidates.push(candidate);
-        }
-    }
-
-    let mut seen_relays = HashSet::new();
-    let mut relay_ways = Vec::new();
-    for relay in input.relays {
-        if canonical_relay(&relay)
-            && dialer
-                .relays
-                .get()
-                .is_some_and(|relays| relays.chosen(&relay))
-            && seen_relays.insert(relay.clone())
-        {
-            relay_ways.push(relay);
-        }
-    }
-
-    let failures = Arc::new(StdMutex::new(AttemptFailures::default()));
-    let (local_interest_tx, _) = watch::channel(());
-    let local_interest = Arc::new(local_interest_tx);
-    let ctx = DialContext {
-        tls,
-        dialer: dialer.clone(),
-        failures: Arc::clone(&failures),
-        dial_interest: Arc::clone(&local_interest),
-    };
-
-    let direct_future = dial_direct_side(
-        wsl_ports,
-        recent_ips,
-        lan_candidates,
-        unproven_ips,
-        recent_hostnames,
-        unproven_hostnames,
-        &ctx,
-        resolver,
-        limits,
-        shared_permits,
-    );
-    let relay_future = dial_relay_side(relay_ways, &ctx);
-
-    let mut caller_interest = wanted.0;
-    let racing = race(direct_future, relay_future, dialer.direct_head_start);
-    let result = tokio::select! {
-        biased;
-        () = async { while caller_interest.changed().await.is_ok() {} } => {
-            Err(StagedDialFailed {
-                failures: failures.lock().expect("failures lock not poisoned").clone(),
+    Box::pin(async move {
+        if !wanted.still() {
+            return Err(StagedDialFailed {
+                failures: AttemptFailures::default(),
                 cancelled: true,
                 timed_out: false,
-            })
+            });
         }
-        timed = tokio::time::timeout(dialer.handshake_timeout, racing) => match timed {
-            Ok(Some(winner)) => Ok(winner),
-            Ok(None) => Err(StagedDialFailed {
-                failures: failures.lock().expect("failures lock not poisoned").clone(),
-                cancelled: false,
-                timed_out: false,
-            }),
-            Err(_) => Err(StagedDialFailed {
-                failures: failures.lock().expect("failures lock not poisoned").clone(),
-                cancelled: false,
-                timed_out: true,
-            }),
-        }
-    };
 
-    // Dropping `local_interest` signals cancellation to any lingering spawned
-    // lookup or socket attempt.
-    drop(local_interest);
-    result
+        let wsl_ports: Vec<u32> = if dialer.wsl.can_dial() {
+            let mut seen = HashSet::new();
+            input
+                .wsl_ports
+                .into_iter()
+                .filter(|port| seen.insert(*port))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut seen_saved_keys = HashSet::new();
+        let mut recent_ips = Vec::new();
+        let mut recent_hostnames = Vec::new();
+        for way in input.recent_direct {
+            if !seen_saved_keys.insert(way.key()) {
+                continue;
+            }
+            match way {
+                StagedDirectWay::Ip(ip) => {
+                    if dialer
+                        .direct_address_policy
+                        .is_eligible_socket_addr(ip.tcp_socket_addr())
+                    {
+                        recent_ips.push(ip);
+                    }
+                }
+                StagedDirectWay::Hostname(host) => recent_hostnames.push(host),
+            }
+        }
+
+        let mut unproven_ips = Vec::new();
+        let mut unproven_hostnames = Vec::new();
+        for way in input.unproven_direct {
+            if !seen_saved_keys.insert(way.key()) {
+                continue;
+            }
+            match way {
+                StagedDirectWay::Ip(ip) => {
+                    if dialer
+                        .direct_address_policy
+                        .is_eligible_socket_addr(ip.tcp_socket_addr())
+                    {
+                        unproven_ips.push(ip);
+                    }
+                }
+                StagedDirectWay::Hostname(host) => unproven_hostnames.push(host),
+            }
+        }
+
+        // Filter LAN discovery candidates strictly: must have valid interface
+        // confinement, eligible normalized address, and NO proxy interception.
+        let mut seen_lan = HashSet::new();
+        let mut lan_candidates = Vec::new();
+        for candidate in input.lan_candidates {
+            if candidate.interface_index == 0 || candidate.interface_name.is_empty() {
+                continue;
+            }
+            let Ok(addr) = dialer
+                .direct_address_policy
+                .normalize_socket_addr(candidate.tcp_socket_addr())
+            else {
+                continue;
+            };
+            if dialer.proxies.for_address(addr).is_some() {
+                continue;
+            }
+            if seen_lan.insert((candidate.interface_index, addr)) {
+                lan_candidates.push(candidate);
+            }
+        }
+
+        let mut seen_relays = HashSet::new();
+        let mut relay_ways = Vec::new();
+        for relay in input.relays {
+            if canonical_relay(&relay)
+                && (input.allow_unchosen_relays
+                    || dialer
+                        .relays
+                        .get()
+                        .is_some_and(|relays| relays.chosen(&relay)))
+                && seen_relays.insert(relay.clone())
+            {
+                relay_ways.push(relay);
+            }
+        }
+
+        let failures = Arc::new(StdMutex::new(AttemptFailures::default()));
+        let (local_interest_tx, _) = watch::channel(());
+        let local_interest = Arc::new(local_interest_tx);
+        let ctx = DialContext {
+            tls,
+            dialer: dialer.clone(),
+            failures: Arc::clone(&failures),
+            dial_interest: Arc::clone(&local_interest),
+        };
+
+        let direct_future = dial_direct_side(
+            wsl_ports,
+            recent_ips,
+            lan_candidates,
+            unproven_ips,
+            recent_hostnames,
+            unproven_hostnames,
+            &ctx,
+            resolver,
+            limits,
+            shared_permits,
+        );
+        let relay_future = dial_relay_side(relay_ways, &ctx);
+
+        let mut caller_interest = wanted.0;
+        let racing = race(direct_future, relay_future, dialer.direct_head_start);
+        let result = tokio::select! {
+            biased;
+            () = async { while caller_interest.changed().await.is_ok() {} } => {
+                Err(StagedDialFailed {
+                    failures: failures.lock().expect("failures lock not poisoned").clone(),
+                    cancelled: true,
+                    timed_out: false,
+                })
+            }
+            timed = tokio::time::timeout(dialer.handshake_timeout, racing) => match timed {
+                Ok(Some(winner)) => Ok(winner),
+                Ok(None) => Err(StagedDialFailed {
+                    failures: failures.lock().expect("failures lock not poisoned").clone(),
+                    cancelled: false,
+                    timed_out: false,
+                }),
+                Err(_) => Err(StagedDialFailed {
+                    failures: failures.lock().expect("failures lock not poisoned").clone(),
+                    cancelled: false,
+                    timed_out: true,
+                }),
+            }
+        };
+
+        // Dropping `local_interest` signals cancellation to any lingering spawned
+        // lookup or socket attempt.
+        drop(local_interest);
+        result
+    })
+    .await
 }
 
 struct DialContext {

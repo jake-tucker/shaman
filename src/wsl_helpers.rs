@@ -296,6 +296,8 @@ async fn run_wsl_enable_serving_io(
             addresses: false,
             relays: InviteRelays::None,
             wsl: Some(true),
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             // The Windows machine runs this distro and could do anything in it
             // without Shaman, so it and its Agents are held to nothing here
             // (ADR-0106).

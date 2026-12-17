@@ -375,7 +375,7 @@ fn unknown_only_mixed_and_empty_way_offers() {
 
     // Mixed unknown + malformed known way -> Malformed (not NewerVersion).
     let mut mixed_bad = raw_header("workstation");
-    mixed_bad.extend_from_slice(&[6, 3, 1, 2, 3]);
+    mixed_bad.extend_from_slice(&[16, 3, 1, 2, 3]);
     mixed_bad.extend_from_slice(&[WAY_TYPE_IPV4, 6, 192, 168, 1, 20, 0, 0]); // port 0
     assert_eq!(
         decode_invite_v2_binary(&mixed_bad).unwrap_err().kind(),
@@ -385,7 +385,7 @@ fn unknown_only_mixed_and_empty_way_offers() {
     // Mixed known + truncated unknown way -> Malformed.
     let mut mixed_trunc = raw_header("workstation");
     mixed_trunc.extend_from_slice(&[WAY_TYPE_IPV4, 6, 192, 168, 1, 20, 0x1e, 0x61]);
-    mixed_trunc.extend_from_slice(&[6, 5, 1, 2, 3]); // claims 5 bytes, only 3 present
+    mixed_trunc.extend_from_slice(&[16, 5, 1, 2, 3]); // claims 5 bytes, only 3 present
     assert_eq!(
         decode_invite_v2_binary(&mixed_trunc).unwrap_err().kind(),
         InviteErrorKind::Malformed
@@ -1133,15 +1133,30 @@ fn thirty_two_kib_boundaries_on_encode_and_decode() {
         })
     );
 
-    // Multi-way oversize invite refuses explicitly rather than dropping any way.
-    let mut many_ways = Vec::new();
-    for i in 0_u16..3000 {
-        many_ways.push(Way::Direct(
+    // More than 64 direct IP ways refuses explicitly via category bound rather than truncating.
+    let mut too_many_ips = Vec::new();
+    for i in 0_u16..65 {
+        too_many_ips.push(Way::Direct(
             format!("192.0.2.{}:{}", (i % 250) + 1, 1000 + i)
                 .parse()
                 .unwrap(),
         ));
     }
+    assert!(matches!(
+        encode_invite_v2(&sample_invite(too_many_ips)),
+        Err(InviteEncodeError::TooManyWays(_))
+    ));
+
+    // Multi-way oversize invite within category counts (16 long relays > 32 KiB)
+    // refuses explicitly with TooLarge rather than dropping any way.
+    let many_ways: Vec<Way> = (0..16)
+        .map(|i| {
+            Way::Relay(format!(
+                "https://relay{i}.example.com/{}",
+                "r".repeat(2_200)
+            ))
+        })
+        .collect();
     assert!(matches!(
         encode_invite_v2(&sample_invite(many_ways)),
         Err(InviteEncodeError::TooLarge { .. })

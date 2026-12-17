@@ -81,6 +81,8 @@ impl PairArguments {
                 InviteRelays::Only(self.relay.clone())
             },
             wsl: self.wsl.then_some(true),
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             grant: self.grant.stated(),
         }
     }

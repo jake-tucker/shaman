@@ -416,6 +416,8 @@ impl WslHost for PairedBootstrapHost {
                 .administration()
                 .offer_invite(OfferInviteRequest {
                     addresses: false,
+                    hostnames: Vec::new(),
+                    manual_addresses: Vec::new(),
                     relays: InviteRelays::None,
                     wsl: Some(true),
                     grant: Default::default(),

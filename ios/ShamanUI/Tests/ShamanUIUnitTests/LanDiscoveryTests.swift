@@ -347,14 +347,9 @@ private enum SyntheticVector1 {
     let window1 = ObjectIdentifier(scene1)
     let window2 = ObjectIdentifier(scene2)
 
-    // Staged OFF by default: live launch starts ZERO browsers even in foreground.
+    // Phase 1 cutover enables LAN discovery by default: foreground window 1
+    // starts the single shared NWBrowser immediately.
     front.scene(window1, became: .active)
-    try await Task.sleep(for: .milliseconds(30))
-    #expect(browserFactory.startCount == 0)
-    #expect(!coordinator.isBrowsing)
-
-    // Enable staged cutover gate -> single shared NWBrowser starts for window 1.
-    _ = core.setLanDiscoveryStagedEnabled(true)
     try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
     let firstBrowser = try #require(browserFactory.latest)
 
@@ -718,10 +713,15 @@ private enum SyntheticVector1 {
     let core = try LiveCore(
       directory: tempDir, enclave: enclave, store: store, legacyKeychainAccount: nil)
 
-    // 1. Default live launch keeps staged LAN discovery disabled until #1177.
+    // 1. Live Phase 1 launch has LAN discovery enabled by default (#1177);
+    //    browsing starts in foreground with an eligible paired Remote and pauses in background.
     #expect(!core.lanDiscoveryDirective().shouldBrowse)
     core.cameToFront()
+    #expect(core.lanDiscoveryDirective().shouldBrowse)
+    core.leftFront()
     #expect(!core.lanDiscoveryDirective().shouldBrowse)
+    core.cameToFront()
+    #expect(core.lanDiscoveryDirective().shouldBrowse)
 
     // Dual-family resolver returning an off-link IPv4 alongside an on-link IPv6 (simulating DualFamilyAddressCollector).
     let browserFactory = FakeBrowserFactory()
@@ -749,8 +749,7 @@ private enum SyntheticVector1 {
     coordinator.follow(core)
     defer { coordinator.stop() }
 
-    // 2. Enable staged cutover gate -> single foreground NWBrowser starts with serviceType `_shaman._tcp`.
-    _ = core.setLanDiscoveryStagedEnabled(true)
+    // 2. Single foreground NWBrowser starts automatically with serviceType `_shaman._tcp`.
     try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
     let browser = try #require(browserFactory.latest)
     #expect(browser.serviceType == "_shaman._tcp")
@@ -877,7 +876,7 @@ private enum SyntheticVector1 {
 
     try await until { model.servers != nil }
     let initial = try #require(model.servers)
-    #expect(initial.discoveryStatus == "not active yet")
+    #expect(initial.discoveryStatus == "idle")
     #expect(initial.discoveryRemedy == nil)
     #expect(!initial.discoveryStatus.lowercased().contains("udp"))
 

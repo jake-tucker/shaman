@@ -78,16 +78,19 @@ mod tests {
         );
     }
 
-    /// The floor rose to 147 at the deliberate post-quantum pairing break
-    /// (ADR-0117, predecessor 146), retiring legacy P-256 trust, SPAKE2 short
-    /// codes, `shaman-v1-` Invites, and the duplicate HTTP enrolment token in
-    /// one cutover. Additive compatibility in both directions resumes from
-    /// this floor. Raising it again requires a recorded decision.
+    /// The floor rose to 151 at the deliberate Phase 1 dynamic direct
+    /// addressing and LAN discovery cutover (Spec #1168, ADRs 0119–0120, #1177,
+    /// predecessor 147), replacing `GET /v1/pairing/offered-relays`
+    /// (`OfferedRelays`) with `GET /v1/pairing/updates` (`PairingUpdate`),
+    /// adding `discovery_secret` on Commit and `transport_support` on
+    /// `PairingHealth`, and activating live direct ways and LAN discovery.
+    /// Additive compatibility in both directions resumes from this floor.
+    /// Raising it again requires a recorded decision.
     #[test]
-    fn the_floor_stands_where_post_quantum_identities_raised_it() {
+    fn the_floor_stands_where_phase_one_direct_addressing_raised_it() {
         use shaman_protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION};
 
-        assert_eq!(PROTOCOL_FLOOR, 147);
+        assert_eq!(PROTOCOL_FLOOR, 151);
         const { assert!(PROTOCOL_VERSION >= PROTOCOL_FLOOR) };
         let committed: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(SCHEMA_FILE).expect("the schema is committed"),

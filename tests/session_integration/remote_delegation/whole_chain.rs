@@ -141,7 +141,7 @@ struct Telling(hyper::body::Incoming);
 
 impl Telling {
     async fn over(connection: &mut Multiplexed) -> Self {
-        let offered = stated(Method::GET, "/v1/pairing/offered-relays");
+        let offered = stated(Method::GET, "/v1/pairing/updates");
         Self(connection.open(offered).await)
     }
 

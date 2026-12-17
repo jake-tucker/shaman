@@ -165,7 +165,7 @@ pub(crate) fn known_wsl_remote_ports(redeemer: &Redeemer) -> HashSet<u32> {
         .flat_map(|stored| stored.remote.ways)
         .filter_map(|way| match way {
             Way::Wsl { port } => Some(port),
-            Way::Direct(_) | Way::Relay(_) | Way::Unknown => None,
+            Way::Direct(_) | Way::Hostname { .. } | Way::Relay(_) | Way::Unknown => None,
         })
         .collect()
 }

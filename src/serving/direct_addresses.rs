@@ -44,11 +44,6 @@ use crate::{
 /// open (Spec #1168, ADR-0119).
 pub const DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Active pre-cutover direct way limit matching floor-147 pair-back receivers'
-/// 33-way bound (`16 + 1 + 16`) until the coordinated Phase 1 cutover (#1177)
-/// removes that bound and switches active writers to the staged 64-IP offers.
-pub(crate) const PRE_CUTOVER_DIRECT_WAY_LIMIT: usize = 16;
-
 /// One network interface address observed on the host OS.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterfaceAddress {
@@ -194,37 +189,27 @@ impl DirectAddressSnapshot {
         }
     }
 
-    /// Active pre-cutover direct `SocketAddr`s (capped at
-    /// [`PRE_CUTOVER_DIRECT_WAY_LIMIT`], empty when closed or unavailable) for
-    /// read-only client pushes and stale-invite detection.
+    /// Active direct `SocketAddr`s (up to [`MAX_DIRECT_ADDRESSES`] = 64, empty
+    /// when closed or unavailable) for read-only client pushes and stale-invite
+    /// detection.
     pub(crate) fn active_direct_addresses(&self) -> Vec<SocketAddr> {
         match self {
             Self::Closed | Self::OpenUnavailable { .. } => Vec::new(),
-            Self::Open { addresses, .. } => addresses
-                .iter()
-                .take(PRE_CUTOVER_DIRECT_WAY_LIMIT)
-                .copied()
-                .collect(),
+            Self::Open { addresses, .. } => addresses.clone(),
         }
     }
 
-    /// Active pre-cutover direct ways shared consistently across `/serve`, CLI
-    /// `shaman serve invite`, and pair-back delivery.
-    ///
-    /// Before the Phase 1 cutover (#1177) removes the floor-147 33-way
-    /// pair-back limit, active offers cap at [`PRE_CUTOVER_DIRECT_WAY_LIMIT`]
-    /// (16) while the staged snapshot holds up to [`MAX_DIRECT_ADDRESSES`] (64)
-    /// and rejects `> 64` with [`DirectScanFailure::Overflow`].
+    /// Active direct ways shared consistently across `/serve`, CLI
+    /// `shaman serve invite`, and pair-back delivery (up to
+    /// [`MAX_DIRECT_ADDRESSES`] = 64; rejects `> 64` with
+    /// [`DirectScanFailure::Overflow`]).
     pub(crate) fn active_offered_ways(&self) -> Result<Vec<Way>, DirectScanFailure> {
         match self {
             Self::Closed => Ok(Vec::new()),
             Self::OpenUnavailable { reason, .. } => Err(reason.clone()),
-            Self::Open { addresses, .. } => Ok(addresses
-                .iter()
-                .take(PRE_CUTOVER_DIRECT_WAY_LIMIT)
-                .copied()
-                .map(Way::Direct)
-                .collect()),
+            Self::Open { addresses, .. } => {
+                Ok(addresses.iter().copied().map(Way::Direct).collect())
+            }
         }
     }
 
@@ -329,6 +314,14 @@ impl DirectAddressMonitor {
     /// Current snapshot without triggering a new scan.
     pub(crate) fn snapshot(&self) -> DirectAddressSnapshot {
         self.snapshot.borrow().clone()
+    }
+
+    /// Current open TCP listener metadata, or `None` when closed.
+    pub(crate) fn open_listener(&self) -> Option<OpenTcpListener> {
+        self.state
+            .lock()
+            .expect("direct address monitor state lock is not poisoned")
+            .open
     }
 
     /// Subscribes to live changes in the direct-address snapshot.
@@ -1164,14 +1157,13 @@ mod tests {
         );
         assert!(monitor.snapshot().staged_ways().is_err());
 
-        // Exactly 64 IPs succeeds in full in the staged snapshot while active pre-cutover
-        // offers stay bounded until #1177 cutover.
+        // Exactly 64 IPs succeeds in full across live active and staged offers (#1177).
         let snap = monitor.refresh().await;
         let staged = snap.staged_ways().expect("64 IPs fit staged bound");
         assert_eq!(staged.len(), MAX_DIRECT_ADDRESSES);
         let active = snap.active_offered_ways().expect("active ways succeed");
-        assert_eq!(active.len(), PRE_CUTOVER_DIRECT_WAY_LIMIT);
-        assert_eq!(&active[..], &staged[..PRE_CUTOVER_DIRECT_WAY_LIMIT]);
+        assert_eq!(active.len(), MAX_DIRECT_ADDRESSES);
+        assert_eq!(active, staged);
 
         // Overflow after a good scan retains the 64-IP last good set with last_error = Overflow.
         let snap = monitor.refresh().await;

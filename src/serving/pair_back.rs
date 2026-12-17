@@ -44,18 +44,19 @@ use shaman_pairing::{
     StagedOfferInput,
     invite_v2::{
         InviteEncodeError, InviteToken, StagedInviteV2, WayLimitOverflow,
-        encode_staged_invite_v2_with_policy, parse_staged_invite_v2,
+        encode_live_invite_v2_with_policy, parse_staged_invite_v2,
     },
 };
 use tokio::sync::watch;
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::invite_text;
 use super::{
     DirectAddressMonitor, DirectAddressSnapshot, DirectScanFailure, GivenRelays, IdentityKey,
     InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE, PairingFailure, PeerRecords,
     ServingConnectionInfo, ServingController, ServingState, ServingStretch, StoredPeer, TokenState,
-    Way, WslListenerState, direct_addresses::PRE_CUTOVER_DIRECT_WAY_LIMIT, failure_response,
-    internal_pairing_failure, invite_text, machine_hostname, new_token, parse_invite,
+    Way, WslListenerState, failure_response, internal_pairing_failure, machine_hostname, new_token,
 };
 use crate::{
     pairing::{
@@ -74,33 +75,23 @@ use crate::{
 /// Where a Peer speaks of its own offer to pair back.
 pub(super) const OFFER_PATH: &str = "/v1/pairing/offer";
 
-/// The most ways an Invite sent for an offer may offer, and be dialled: as many
-/// as a Server sends before the Phase 1 cutover (#1177) removes the 33-way bound.
-/// Past it the Invite is refused undialled, since each way is one more address
-/// another machine could have this one dial in turn.
-const MOST_WAYS_DIALLED: usize =
-    PRE_CUTOVER_DIRECT_WAY_LIMIT + 1 + crate::protocol::MAX_TOLD_RELAYS;
-
-/// Staged Phase 1 total pair-back way ceiling (`64` IPs + `16` hostnames + `16`
+/// Phase 1 total pair-back way ceiling (`64` IPs + `16` hostnames + `16`
 /// Relays + `1` WSL way = `97`, subject to per-category bounds and 32 KiB
-/// encoded; Spec #1168, ADR-0119, #1172), activated across live writers and
-/// receivers at the coordinated cutover (#1177).
+/// encoded; Spec #1168, ADR-0119, #1172, #1177).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const STAGED_MOST_WAYS_DIALLED: usize =
     MAX_DIRECT_ADDRESSES + MAX_DIRECT_HOSTNAMES + MAX_RELAYS + MAX_WSL_WAYS;
 
-/// Why building a staged Phase 1 pair-back offer failed locally without
-/// truncating or changing Serving/listener/Relay enablement (#1172).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Why building a Phase 1 pair-back offer failed locally without truncating or
+/// changing Serving/listener/Relay enablement (#1172, #1177).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum StagedPairBackOfferError {
     CannotOffer(CannotOffer),
     Offer(StagedOfferError),
 }
 
-/// Why validating an incoming staged Phase 1 bound pair-back Invite failed
-/// undialled (#1172).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Why validating an incoming Phase 1 bound pair-back Invite failed undialled
+/// (#1172, #1177).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum StagedOfferedInviteError {
     Malformed,
@@ -109,7 +100,6 @@ pub(super) enum StagedOfferedInviteError {
 }
 
 impl StagedOfferedInviteError {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) const fn as_offer_failure(&self) -> (OfferAnswer, RedemptionFailure) {
         match self {
             Self::Malformed => (OfferAnswer::NotFormed, RedemptionFailure::Malformed),
@@ -119,12 +109,11 @@ impl StagedOfferedInviteError {
     }
 }
 
-/// Validates an incoming staged Phase 1 bound pair-back Invite on the receiving
-/// side: enforces the 32 KiB ceiling, strict v2 framing (types `1..=15`, skipping
+/// Validates an incoming Phase 1 bound pair-back Invite on the receiving side:
+/// enforces the 32 KiB ceiling, strict v2 framing (types `1..=15`, skipping
 /// unknown records, rejecting unknown-only and per-origin duplicates),
 /// per-category bounds (`64` IPs, `16` hostnames, `16` Relays, `1` WSL way),
 /// and full 32-byte fingerprint binding to `expected_pin`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn validate_staged_offered_invite(
     invite: &InviteText,
     expected_pin: Fingerprint,
@@ -239,6 +228,7 @@ pub(super) struct Offering {
     pub(super) listening: watch::Sender<ListenerState>,
     pub(super) direct_addresses: Arc<DirectAddressMonitor>,
     pub(super) direct_address_policy: DirectAddressPolicy,
+    pub(super) configured_hostnames: Arc<watch::Sender<Vec<HostnameSpec>>>,
     pub(super) wsl_listening: watch::Sender<WslListenerState>,
     pub(super) wsl_peers: Arc<StdMutex<HashSet<Fingerprint>>>,
     pub(super) serving: watch::Sender<ServingStretch>,
@@ -598,21 +588,25 @@ impl PairBack {
             ));
         }
         let for_wsl_peer = self.is_wsl_peer(server_pin, ways);
-        self.offerable_ways(for_wsl_peer).map_err(|why| {
-            PairingFailure::new(
-                SessionErrorCode::PairBackNotOfferable,
-                match why {
-                    CannotOffer::ServingOff => {
+        let configured_hostnames = self.offering.configured_hostnames.borrow().clone();
+        self.staged_offerable_ways(for_wsl_peer, &configured_hostnames)
+            .map_err(|why| match why {
+                StagedPairBackOfferError::CannotOffer(CannotOffer::ServingOff) => {
+                    PairingFailure::new(
+                        SessionErrorCode::PairBackNotOfferable,
                         "This machine is not Serving, so it cannot offer to be reached; /serve \
-                         turns Serving on"
-                    }
-                    CannotOffer::NoWay => {
-                        "This machine has no way to offer: turn its Serving listener on, or have \
-                         it Serve through a Relay"
-                    }
-                },
-            )
-        })?;
+                         turns Serving on",
+                    )
+                }
+                StagedPairBackOfferError::CannotOffer(CannotOffer::NoWay) => PairingFailure::new(
+                    SessionErrorCode::PairBackNotOfferable,
+                    "This machine has no way to offer: turn its Serving listener on, or have it \
+                     Serve through a Relay",
+                ),
+                StagedPairBackOfferError::Offer(err) => {
+                    PairingFailure::new(SessionErrorCode::PairBackNotOfferable, err.to_string())
+                }
+            })?;
         Ok(StoredMadeOffer {
             id: Uuid::new_v4(),
             made_at: SessionTimestamp::now(),
@@ -627,52 +621,12 @@ impl PairBack {
             || self.offering.arrived_from_wsl(peer_pin)
     }
 
-    /// Every way this Server can offer now: its listener's addresses, its
-    /// host-only WSL way (when `for_wsl_peer` is true or WSL serving is the
-    /// only enabled way), and each Relay it Serves through with a Login not
-    /// known to need renewing. Turning any of those on is not done here.
-    fn offerable_ways(&self, for_wsl_peer: bool) -> std::result::Result<Vec<Way>, CannotOffer> {
-        let offering = &self.offering;
-        if !offering.serving.borrow().serving {
-            return Err(CannotOffer::ServingOff);
-        }
-        let mut ways = offering
-            .direct_addresses
-            .active_offered_ways()
-            .unwrap_or_default();
-        let relays: Vec<Way> = offering
-            .relays
-            .get()
-            .map(|relays| {
-                offering
-                    .offered_relays
-                    .borrow()
-                    .iter()
-                    .filter_map(|relay| relays.served_through(relay))
-                    .map(Way::Relay)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let wsl_only = ways.is_empty() && relays.is_empty();
-        if (for_wsl_peer || wsl_only)
-            && let Some(wsl_way) = offering.wsl_listening.borrow().open_way()
-        {
-            ways.push(wsl_way);
-        }
-        ways.extend(relays);
-        if ways.is_empty() {
-            return Err(CannotOffer::NoWay);
-        }
-        Ok(ways)
-    }
-
-    /// Staged Phase 1 full pair-back offer builder: uses the full live
-    /// direct-address snapshot (up to 64 IPs), configured persistent hostnames
-    /// (up to 16), offered Relays with live Logins (up to 16), and at most one
-    /// applicable host-only WSL way. Never emits dual-port offers in Phase 1,
-    /// never truncates on overflow, and never alters Serving/listener/Relay
-    /// enablement (#1172, Spec #1168).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Full Phase 1 pair-back offer builder: uses the full live direct-address
+    /// snapshot (up to 64 IPs), configured persistent hostnames (up to 16),
+    /// offered Relays with live Logins (up to 16), and at most one applicable
+    /// host-only WSL way. Never emits dual-port offers in Phase 1, never
+    /// truncates on overflow, and never alters Serving/listener/Relay
+    /// enablement (#1172, #1177, Spec #1168).
     pub(super) fn staged_offerable_ways(
         &self,
         for_wsl_peer: bool,
@@ -873,6 +827,7 @@ impl PairBack {
         let mut wsl_listening = self.offering.wsl_listening.subscribe();
         let mut relays = self.offering.offered_relays.subscribe();
         let mut serving = self.offering.serving.subscribe();
+        let mut configured_hostnames = self.offering.configured_hostnames.subscribe();
         loop {
             let telling = told.borrow_and_update().clone();
             listening.borrow_and_update();
@@ -880,6 +835,7 @@ impl PairBack {
                 .borrow_and_update()
                 .addresses()
                 .map(<[std::net::SocketAddr]>::to_vec);
+            configured_hostnames.borrow_and_update();
             wsl_listening.borrow_and_update();
             relays.borrow_and_update();
             serving.borrow_and_update();
@@ -916,6 +872,7 @@ impl PairBack {
                         .map(<[std::net::SocketAddr]>::to_vec)
                         != prev_addresses
                 }
+                _ = configured_hostnames.changed() => true,
                 _ = wsl_listening.changed() => true,
                 _ = relays.changed() => true,
                 _ = serving.changed() => true,
@@ -1002,17 +959,25 @@ impl PairBack {
         }
         let _ = self.offering.direct_addresses.refresh().await;
         let for_wsl_peer = self.is_wsl_peer(pin, &told.remote.remote.ways);
-        let ways = match self.offerable_ways(for_wsl_peer) {
-            Ok(ways) => ways,
-            Err(why) => {
+        let configured_hostnames = self.offering.configured_hostnames.borrow().clone();
+        let offer = match self.staged_offerable_ways(for_wsl_peer, &configured_hostnames) {
+            Ok(offer) => offer,
+            Err(StagedPairBackOfferError::CannotOffer(why)) => {
                 self.note_held_up(redeemer, id, why.into());
                 let _ = self
                     .say(redeemer, told, client, &OfferWord::CannotOffer { id, why })
                     .await;
                 return Settled::TryAgain;
             }
+            Err(StagedPairBackOfferError::Offer(error)) => {
+                tracing::warn!("could not assemble a pair-back offer: {error}");
+                return Settled::TryAgain;
+            }
         };
-        let (token, invite) = match self.issue_bound_invite(redeemer, pin, id, &ways).await {
+        let (token, invite) = match self
+            .issue_staged_bound_invite(redeemer, pin, id, &offer)
+            .await
+        {
             Ok(issued) => issued,
             Err(error) => {
                 tracing::warn!("could not issue an Invite for an offer: {}", error.message);
@@ -1099,6 +1064,7 @@ impl PairBack {
     /// supersedes nothing, and is issued only while the offer stands
     /// unwithdrawn; issuing it ends any other bound to `pin`, so at most
     /// one is alive for a pin.
+    #[cfg(test)]
     pub(super) async fn issue_bound_invite(
         &self,
         redeemer: &Redeemer,
@@ -1118,11 +1084,10 @@ impl PairBack {
         Ok((token, invite.into()))
     }
 
-    /// Staged Phase 1 counterpart to [`Self::issue_bound_invite`]: encodes a
-    /// full [`StagedOffer`] (up to 64 IPs, 16 hostnames, 16 Relays, 1 WSL way,
-    /// subject to 32 KiB encoded) into a fixed `shaman-v2-` string bound to
-    /// `pin` alone, never truncating or modifying ledger/enablement on error.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Encodes a full [`StagedOffer`] (up to 64 IPs, 16 hostnames, 16 Relays,
+    /// 1 WSL way, TCP-only types `1..=9`, subject to 32 KiB encoded) into a
+    /// fixed `shaman-v2-` string bound to `pin` alone, never truncating or
+    /// modifying ledger/enablement on error.
     pub(super) async fn issue_staged_bound_invite(
         &self,
         redeemer: &Redeemer,
@@ -1137,7 +1102,7 @@ impl PairBack {
             .await
             .map_err(super::identity_failure)?;
         let token = new_token();
-        let invite = encode_staged_invite_v2_with_policy(
+        let invite = encode_live_invite_v2_with_policy(
             &StagedInviteV2 {
                 serving_pin: identity.fingerprint(),
                 token: token.clone(),
@@ -1415,17 +1380,14 @@ impl PairBack {
         if self.next_try(id).is_some() {
             return OfferAnswer::TooSoon;
         }
-        let parsed = match parse_invite(&invite) {
-            Ok(parsed) => parsed,
-            Err(_) => return self.not_redeemed(redeemer, id, RedemptionFailure::Malformed),
+        let parsed = match validate_staged_offered_invite(&invite, pin) {
+            Ok(staged) => shaman_pairing::ParsedInvite::from(staged),
+            Err(err) => {
+                let (answer, failure) = err.as_offer_failure();
+                self.not_redeemed(redeemer, id, failure);
+                return answer;
+            }
         };
-        if parsed.server_pin != pin {
-            self.not_redeemed(redeemer, id, RedemptionFailure::WrongKey);
-            return OfferAnswer::WrongKey;
-        }
-        if parsed.ways.len() > MOST_WAYS_DIALLED {
-            return self.not_redeemed(redeemer, id, RedemptionFailure::TooManyWays);
-        }
         let begun = self.change_held(redeemer, id, |offer| {
             let offer = offer.as_mut()?;
             let Standing::Accepted { name } = &offer.standing else {
@@ -1704,6 +1666,7 @@ fn offer_not_found() -> PairingFailure {
 mod tests {
     use super::*;
     use crate::protocol::IssueInviteRequest;
+    use shaman_pairing::parse_invite;
 
     fn made(id: u128, withdrawn: bool) -> StoredMadeOffer {
         StoredMadeOffer {
@@ -2296,7 +2259,13 @@ mod tests {
             "IPv4 wildcard offers only eligible IPv4 at actual bound port"
         );
         assert_eq!(
-            controller.pair_back.offerable_ways(false).unwrap(),
+            shaman_pairing::invite_v2::project_staged_ways(
+                &controller
+                    .pair_back
+                    .staged_offerable_ways(false, &[])
+                    .unwrap()
+                    .ways
+            ),
             expected,
             "pair-back uses the exact same live direct addresses as picker and CLI"
         );
@@ -3473,26 +3442,22 @@ mod tests {
             OfferAnswer::TooSoon
         );
 
-        // Reset throttle and send > MOST_WAYS_DIALLED ways -> NotFormed with
-        // RedemptionFailure::TooManyWays (undialled!).
+        // Reset throttle and send > MAX_DIRECT_ADDRESSES (65) raw IPv4 ways ->
+        // NotFormed with RedemptionFailure::TooManyWays (undialled!).
         b.pair_back.start_afresh(offer_id);
-        let too_many_ways: Vec<Way> = (1..=(MOST_WAYS_DIALLED as u16 + 1))
-            .map(|i| {
-                Way::Direct(
-                    format!("198.51.100.{}:{}", (i % 200) + 1, 7000 + i)
-                        .parse()
-                        .unwrap(),
-                )
-            })
-            .collect();
-        let over_invite =
-            shaman_pairing::invite_v2::encode_invite_v2(&shaman_pairing::invite_v2::InviteV2 {
-                serving_pin: peer_pin,
-                token: InviteToken::from_bytes([0x33; 32]),
-                hostname: "peer-a".to_owned(),
-                ways: too_many_ways,
-            })
-            .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(peer_pin.as_bytes());
+        raw.extend_from_slice(&[0x33; 32]);
+        let host = b"peer-a";
+        raw.push(host.len() as u8);
+        raw.extend_from_slice(host);
+        for i in 1..=(MAX_DIRECT_ADDRESSES as u16 + 1) {
+            raw.push(1); // WAY_TYPE_IPV4
+            raw.push(6);
+            raw.extend_from_slice(&[198, 51, 100, ((i % 200) + 1) as u8]);
+            raw.extend_from_slice(&(7000 + i).to_be_bytes());
+        }
+        let over_invite: InviteText = format!("shaman-v2-{}", base32_test_encode(&raw)).into();
         assert_eq!(
             b.pair_back
                 .take_word(

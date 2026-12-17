@@ -45,10 +45,9 @@ use tokio_rustls::TlsConnector;
 
 use super::{
     BoxError, ByteStream, CONNECTION_WINDOW, EnrollmentRequest, EnrollmentResponse, GivenRelays,
-    GivenUpUnlessKept, IdentityMaterial, Keepalive, Liveness, MULTIPLEXED, OFFERED_RELAYS_PATH,
-    PAIRING_UPDATES_PATH, PairingFailure, PairingHealth, PairingProtocol, Preface, RelayRefusal,
-    SERVING_IDENTITY_NAME, STREAM_WINDOW, STREAMS_AT_ONCE, Wanted, WslTransport,
-    internal_pairing_failure,
+    GivenUpUnlessKept, IdentityMaterial, Keepalive, Liveness, MULTIPLEXED, PAIRING_UPDATES_PATH,
+    PairingFailure, PairingHealth, PairingProtocol, Preface, RelayRefusal, SERVING_IDENTITY_NAME,
+    STREAM_WINDOW, STREAMS_AT_ONCE, Wanted, WslTransport, internal_pairing_failure,
     invite_v2::InviteToken,
     no_longer_wanted,
     pq::{
@@ -61,9 +60,12 @@ use super::{
 use crate::{
     DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectHostname,
     DiscoveryCandidateKey, HostResolver, HostnameKey, MAX_CONCURRENT_DIRECT_ATTEMPTS,
-    StagedDialInput, StagedDirectWay, StagedWay, canonical_relay, dial_staged_input_with_permits,
+    StagedDialInput, StagedDialWinner, StagedDirectWay, StagedWay, canonical_relay,
+    dial_staged_input_with_permits,
     protocol::{SessionError, SessionErrorCode, Way},
 };
+#[cfg(test)]
+use crate::{OsHostResolver, way_to_default_staged_way};
 
 /// The body of every request a redeeming Server asks: each is whole before
 /// it is asked, so it can be asked again by another way.
@@ -386,6 +388,10 @@ pub async fn open_connection(
             )
             .await
         }
+        Way::Hostname { .. } => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "hostname direct ways are dialled through the staged direct resolver",
+        )),
         Way::Wsl { port } => {
             if !dialer.wsl.can_dial() {
                 return Err(std::io::Error::new(
@@ -525,6 +531,7 @@ pub fn enrollment_outcome_unknown() -> PairingFailure {
 /// only when delivery provably did not reach the wire; any lost reply after
 /// possible delivery returns [`SessionErrorCode::PairingOutcomeUnknown`] with
 /// no retry.
+#[cfg(test)]
 pub async fn dial_enrollment(
     ways: &[Way],
     server_pin: Fingerprint,
@@ -534,8 +541,42 @@ pub async fn dial_enrollment(
     protocol: crate::PairingProtocol,
     enrollment: &EnrollmentRequest,
 ) -> std::result::Result<(EnrollmentResponse, CanonicalIdentity), PairingFailure> {
+    let staged_ways: Vec<StagedWay> = ways.iter().filter_map(way_to_default_staged_way).collect();
+    dial_enrollment_staged(
+        &staged_ways,
+        server_pin,
+        enrollment_token,
+        identity,
+        dialer,
+        Arc::new(OsHostResolver::default()),
+        DirectDialLimits::default(),
+        protocol,
+        enrollment,
+    )
+    .await
+}
+
+/// Like [`dial_enrollment`], dialling structured v2 [`StagedWay`] entries
+/// (direct IPs, hostnames resolved per dial via `resolver`, WSL, and Relays)
+/// using the shared direct-dial scheduler with `allow_unchosen_relays` enabled
+/// so unchosen Invite Relays still report actionable `RelayLoginNeeded`
+/// refusals.
+#[allow(clippy::too_many_arguments)]
+pub async fn dial_enrollment_staged(
+    ways: &[StagedWay],
+    server_pin: Fingerprint,
+    enrollment_token: &InviteToken,
+    identity: &IdentityMaterial,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    protocol: crate::PairingProtocol,
+    enrollment: &EnrollmentRequest,
+) -> std::result::Result<(EnrollmentResponse, CanonicalIdentity), PairingFailure> {
     let client = paired_http_client(server_pin, identity, Some(enrollment_token), dialer)
         .map_err(internal_pairing_failure)?;
+    let mut input = StagedDialInput::from_staged_ways_and_lan(ways, Vec::new());
+    input.allow_unchosen_relays = true;
     let policy = DeliveryPolicy::for_enrollment(enrollment.phase);
     let enrollment = serde_json::to_vec(enrollment).expect("an enrollment request always encodes");
     let asking = || {
@@ -546,29 +587,42 @@ pub async fn dial_enrollment(
         request.headers_mut().extend(protocol.stated());
         request
     };
-    let enrolled = first_answer_with_policy(&client, ways, policy, asking, |answer| async move {
-        match answer {
-            Ok(response) if response.status().is_success() => match small_answer(response).await {
-                Some(enrolled) => WayAttempt::Answered(enrolled),
-                None => match policy.on_lost_response() {
-                    DeliveryDecision::OutcomeUncertain => {
-                        WayAttempt::Rejected(enrollment_outcome_unknown())
+    let enrolled = first_answer_staged_with_policy(
+        &client,
+        &input,
+        &resolver,
+        limits,
+        policy,
+        asking,
+        |answer| async move {
+            match answer {
+                Ok(response) if response.status().is_success() => {
+                    match small_answer(response).await {
+                        Some(enrolled) => WayAttempt::Answered(enrolled),
+                        None => match policy.on_lost_response() {
+                            DeliveryDecision::OutcomeUncertain => {
+                                WayAttempt::Rejected(enrollment_outcome_unknown())
+                            }
+                            DeliveryDecision::FallbackAllowed => {
+                                WayAttempt::Rejected(PairingFailure::new(
+                                    SessionErrorCode::PairingConnectionFailed,
+                                    "Serving server returned an invalid enrollment response",
+                                ))
+                            }
+                        },
                     }
-                    DeliveryDecision::FallbackAllowed => WayAttempt::Rejected(PairingFailure::new(
-                        SessionErrorCode::PairingConnectionFailed,
-                        "Serving server returned an invalid enrollment response",
-                    )),
-                },
-            },
-            Ok(response) => {
-                WayAttempt::Rejected(decode_enrollment_response(response, policy).await)
+                }
+                Ok(response) => {
+                    WayAttempt::Rejected(decode_enrollment_response(response, policy).await)
+                }
+                // `first_answer_staged_with_policy` already intercepts
+                // `OutcomeUncertain` before invoking the judge, so any `Err`
+                // reaching here is safe to fall back from (repeatable Prepare,
+                // or provably unsent Commit).
+                Err(_) => WayAttempt::TryNext,
             }
-            // `first_answer_with_policy` already intercepts `OutcomeUncertain`
-            // before invoking the judge, so any `Err` reaching here is safe to
-            // fall back from (repeatable Prepare, or provably unsent Commit).
-            Err(_) => WayAttempt::TryNext,
-        }
-    })
+        },
+    )
     .await;
     match enrolled {
         Ok(answered) => Ok((answered.value, answered.server.identity().clone())),
@@ -625,12 +679,12 @@ pub struct PairingHttpClient {
     /// Ephemeral standing direct HTTP/2 connection established via hostname
     /// resolution (never persisted to `remotes.json`), cleared when direct ways
     /// are suspended (`Closed`) or the hostname is withdrawn.
-    pub standing_direct_hostname: StdMutex<Option<(HostnameKey, SocketAddr, Carrier)>>,
+    pub standing_direct_hostname: Arc<StdMutex<Option<(HostnameKey, SocketAddr, Carrier)>>>,
     /// Ephemeral standing direct HTTP/2 connection established via a fresh
     /// interface-confined LAN discovery match (never persisted to
     /// `remotes.json`), cleared on wake, network/interface/policy change,
     /// listener closure, or membership change.
-    pub standing_direct_lan: StdMutex<Option<(DiscoveryCandidateKey, Carrier)>>,
+    pub standing_direct_lan: Arc<StdMutex<Option<(DiscoveryCandidateKey, Carrier)>>>,
     /// Coalesced in-flight guard and single follow-up latch for bounded LAN
     /// recovery probes while a Remote's listener is suspended (`Closed`).
     pub suspended_lan_probe: Arc<StdMutex<SuspendedLanProbeState>>,
@@ -641,6 +695,9 @@ pub struct PairingHttpClient {
     /// same ways snapshot for this remote, preserving the direct/WSL head start
     /// racing relay ways without aborting concurrent single-way probes.
     pub in_flight_dial: Arc<StdMutex<Vec<InFlightRemoteDial>>>,
+    /// In-flight staged direct/LAN/WSL/Relay dials coalesced across concurrent
+    /// callers sharing the same candidate set for this remote.
+    pub in_flight_staged_dial: Arc<StdMutex<Vec<InFlightStagedDial>>>,
     /// Monotonic identifier for remote-wide coalesced dials.
     pub remote_dials_started: AtomicU64,
     /// How many concurrent callers coalesced onto an in-flight remote dial.
@@ -682,6 +739,70 @@ pub struct RemoteDialOutcome {
     pub winner: Option<(Way, Carrier)>,
     pub failed: Vec<Way>,
     pub failures: AttemptFailures,
+}
+
+/// Key identifying a coalesced staged remote dial across concurrent callers.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StagedDialKey {
+    pub wsl_ports: Vec<u32>,
+    pub recent_direct: Vec<StagedDirectWay>,
+    pub lan_keys: Vec<DiscoveryCandidateKey>,
+    pub unproven_direct: Vec<StagedDirectWay>,
+    pub relays: Vec<String>,
+    pub allow_unchosen_relays: bool,
+}
+
+impl StagedDialKey {
+    pub fn from_input(input: &StagedDialInput) -> Self {
+        Self {
+            wsl_ports: input.wsl_ports.clone(),
+            recent_direct: input.recent_direct.clone(),
+            lan_keys: input.lan_candidates.iter().map(|c| c.key()).collect(),
+            unproven_direct: input.unproven_direct.clone(),
+            relays: input.relays.clone(),
+            allow_unchosen_relays: input.allow_unchosen_relays,
+        }
+    }
+}
+
+/// Outcome of one coalesced staged remote dial.
+#[derive(Clone, Default)]
+pub struct StagedDialOutcome {
+    pub winner: Option<StagedDialWinner>,
+    pub failures: AttemptFailures,
+}
+
+/// A staged remote dial shared across concurrent callers asking for the same
+/// remote.
+pub struct InFlightStagedDial {
+    pub id: u64,
+    pub key: StagedDialKey,
+    pub outcome: Shared<BoxFuture<'static, StagedDialOutcome>>,
+    pub waiting: Weak<watch::Sender<()>>,
+    pub abort: tokio::task::AbortHandle,
+}
+
+struct WaitingOnStagedDial {
+    in_flight: Arc<StdMutex<Vec<InFlightStagedDial>>>,
+    id: u64,
+    waiting: Option<Arc<watch::Sender<()>>>,
+}
+
+impl Drop for WaitingOnStagedDial {
+    fn drop(&mut self) {
+        drop(self.waiting.take());
+        let mut current = self
+            .in_flight
+            .lock()
+            .expect("in-flight staged dial lock is not poisoned");
+        if let Some(pos) = current
+            .iter()
+            .position(|flight| flight.id == self.id && flight.waiting.strong_count() == 0)
+        {
+            let flight = current.remove(pos);
+            flight.abort.abort();
+        }
+    }
 }
 
 /// A remote-wide way-race dial shared across concurrent callers asking for the
@@ -1019,6 +1140,460 @@ impl PairingHttpClient {
         for flight in current.drain(..) {
             flight.abort.abort();
         }
+        drop(current);
+        let mut staged = self
+            .in_flight_staged_dial
+            .lock()
+            .expect("in-flight staged dial lock is not poisoned");
+        for flight in staged.drain(..) {
+            flight.abort.abort();
+        }
+    }
+
+    /// Checks any currently in-flight coalesced staged dials within `deadline`,
+    /// mirroring [`Connection::check`]: one that finishes with a winner within
+    /// `deadline` reports [`CheckedConnection::Answered`], while one still
+    /// hanging at `deadline` is removed, aborted, and reported as
+    /// [`CheckedConnection::Abandoned`].
+    pub async fn check_in_flight_staged_dials(
+        &self,
+        deadline: tokio::time::Duration,
+    ) -> Vec<CheckedConnection> {
+        let flights: Vec<(u64, Shared<BoxFuture<'static, StagedDialOutcome>>)> = {
+            let mut staged = self
+                .in_flight_staged_dial
+                .lock()
+                .expect("in-flight staged dial lock is not poisoned");
+            staged.retain(|flight| {
+                if flight.waiting.strong_count() == 0 {
+                    flight.abort.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+            staged
+                .iter()
+                .map(|flight| (flight.id, flight.outcome.clone()))
+                .collect()
+        };
+        let checks = flights.into_iter().map(|(id, outcome)| async move {
+            match tokio::time::timeout(deadline, outcome).await {
+                Ok(result) if result.winner.is_some() => CheckedConnection::Answered,
+                Ok(_) => CheckedConnection::NoneStanding,
+                Err(_) => {
+                    let mut staged = self
+                        .in_flight_staged_dial
+                        .lock()
+                        .expect("in-flight staged dial lock is not poisoned");
+                    let mut removed = false;
+                    staged.retain(|flight| {
+                        if flight.id == id {
+                            flight.abort.abort();
+                            removed = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if removed {
+                        CheckedConnection::Abandoned
+                    } else {
+                        CheckedConnection::NoneStanding
+                    }
+                }
+            }
+        });
+        futures_util::future::join_all(checks).await
+    }
+
+    /// Selects a standing carrier or runs the shared staged direct/LAN/WSL/Relay
+    /// scheduler for `input`, returning `(winning_way, persistent_direct_key, carrier)`.
+    ///
+    /// Ephemeral LAN matches, WSL ways, and Relays always return `direct_key = None`
+    /// so they are never persisted into `answered_direct`.
+    pub async fn carrier_staged(
+        &self,
+        input: &StagedDialInput,
+        resolver: &Arc<dyn HostResolver>,
+        limits: DirectDialLimits,
+        asked: &mut Asked,
+    ) -> Option<(Way, Option<DirectEndpointKey>, Carrier)> {
+        // 1. Standing WSL connection.
+        for &port in &input.wsl_ports {
+            let way = Way::Wsl { port };
+            if !asked.failed.contains(&way)
+                && self.dialer.dials(&way)
+                && let Some(standing) = self.over(&way).standing()
+            {
+                return Some((way, None, standing));
+            }
+        }
+
+        // 2. Standing saved direct IP connection (recent successes first).
+        for direct in input
+            .recent_direct
+            .iter()
+            .chain(input.unproven_direct.iter())
+        {
+            if let StagedDirectWay::Ip(ip) = direct {
+                let way = Way::Direct(ip.tcp_socket_addr());
+                if !asked.failed.contains(&way)
+                    && self.dialer.dials(&way)
+                    && let Some(standing) = self.over(&way).standing()
+                {
+                    return Some((way, Some(ip.direct_key()), standing));
+                }
+            }
+        }
+
+        // 3. Standing ephemeral hostname connection (only while that hostname
+        //    is still present in this dial input).
+        if let Some((host_key, _addr, standing)) = self.standing_hostname_direct_with_key() {
+            let still_offered = input
+                .recent_direct
+                .iter()
+                .chain(input.unproven_direct.iter())
+                .any(
+                    |direct| matches!(direct, StagedDirectWay::Hostname(h) if h.key() == host_key),
+                );
+            if still_offered {
+                let way = Way::Hostname {
+                    host: host_key.canonical_ascii.clone(),
+                    port: host_key.ports.tcp.get(),
+                };
+                if !asked.failed.contains(&way) {
+                    return Some((way, Some(DirectEndpointKey::Hostname(host_key)), standing));
+                }
+            }
+        }
+
+        // 4. Standing ephemeral interface-confined LAN connection.
+        if let Some((lan_key, standing)) = self.standing_lan_direct() {
+            let way = Way::Direct(lan_key.tcp_socket_addr());
+            if !asked.failed.contains(&way) {
+                return Some((way, None, standing));
+            }
+        }
+
+        // 5. Standing Relay connection (triggering periodic background direct
+        //    retry when any direct/WSL/LAN candidates are available).
+        let filtered = filter_staged_input_for_asked(input, &asked.failed);
+        for relay in &filtered.relays {
+            let way = Way::Relay(relay.clone());
+            if (filtered.allow_unchosen_relays || self.dialer.dials(&way))
+                && let Some(standing) = self.over(&way).standing()
+            {
+                self.retry_direct_staged(&filtered, resolver, limits);
+                return Some((way, None, standing));
+            }
+        }
+
+        let has_any = !filtered.wsl_ports.is_empty()
+            || !filtered.recent_direct.is_empty()
+            || !filtered.lan_candidates.is_empty()
+            || !filtered.unproven_direct.is_empty()
+            || !filtered.relays.is_empty();
+        if !has_any {
+            return None;
+        }
+
+        if asked.failed.is_empty() {
+            let (id, outcome, waiting) = self.coalesced_staged_dial(&filtered, resolver, limits);
+            let _guard = WaitingOnStagedDial {
+                in_flight: Arc::clone(&self.in_flight_staged_dial),
+                id,
+                waiting: Some(waiting),
+            };
+            let result = outcome.await;
+            asked.failures.merge(&result.failures);
+            let winner = result.winner?;
+            return Some(self.install_staged_winner(winner));
+        }
+
+        let permits = self.direct_attempt_permits(limits.max_concurrent_direct_attempts);
+        match dial_staged_input_with_permits(
+            filtered,
+            self.tls.clone(),
+            self.dialer.clone(),
+            Arc::clone(resolver),
+            limits,
+            Wanted(self.interest.subscribe()),
+            Some(permits),
+        )
+        .await
+        {
+            Ok(winner) => Some(self.install_staged_winner(winner)),
+            Err(failed) => {
+                asked.failures.merge(&failed.failures);
+                None
+            }
+        }
+    }
+
+    fn install_staged_winner(
+        &self,
+        winner: StagedDialWinner,
+    ) -> (Way, Option<DirectEndpointKey>, Carrier) {
+        if let Some(lan_key) = winner.lan_candidate {
+            let way = Way::Direct(lan_key.tcp_socket_addr());
+            let mut slot = self
+                .standing_direct_lan
+                .lock()
+                .expect("standing LAN direct lock is not poisoned");
+            let already_live = slot
+                .as_ref()
+                .is_some_and(|(_, existing)| !existing.sender.is_closed());
+            if !already_live {
+                *slot = Some((lan_key, winner.carrier.clone()));
+            }
+            return (way, None, winner.carrier);
+        }
+        match winner.way {
+            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                let way = Way::Direct(ip.tcp_socket_addr());
+                let shared = self.over(&way);
+                if shared.standing().is_none() {
+                    shared.install_standing(winner.carrier.clone());
+                }
+                (way, Some(ip.direct_key()), winner.carrier)
+            }
+            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                let key = host.key();
+                let way = Way::Hostname {
+                    host: key.canonical_ascii.clone(),
+                    port: key.ports.tcp.get(),
+                };
+                if let Some(resolved_addr) = winner.resolved_address {
+                    let mut slot = self
+                        .standing_direct_hostname
+                        .lock()
+                        .expect("standing hostname direct lock is not poisoned");
+                    let already_live = slot
+                        .as_ref()
+                        .is_some_and(|(_, _, existing)| !existing.sender.is_closed());
+                    if !already_live {
+                        *slot = Some((key, resolved_addr, winner.carrier.clone()));
+                    }
+                }
+                (way, Some(host.direct_key()), winner.carrier)
+            }
+            StagedWay::Wsl { port } => {
+                let way = Way::Wsl { port };
+                let shared = self.over(&way);
+                if shared.standing().is_none() {
+                    shared.install_standing(winner.carrier.clone());
+                }
+                (way, None, winner.carrier)
+            }
+            StagedWay::Relay(relay) => {
+                let way = Way::Relay(relay);
+                let shared = self.over(&way);
+                if shared.standing().is_none() {
+                    shared.install_standing(winner.carrier.clone());
+                }
+                (way, None, winner.carrier)
+            }
+        }
+    }
+
+    fn coalesced_staged_dial(
+        &self,
+        input: &StagedDialInput,
+        resolver: &Arc<dyn HostResolver>,
+        limits: DirectDialLimits,
+    ) -> (
+        u64,
+        Shared<BoxFuture<'static, StagedDialOutcome>>,
+        Arc<watch::Sender<()>>,
+    ) {
+        let key = StagedDialKey::from_input(input);
+        let mut current = self
+            .in_flight_staged_dial
+            .lock()
+            .expect("in-flight staged dial lock is not poisoned");
+        current.retain(|flight| {
+            if flight.waiting.strong_count() == 0 {
+                flight.abort.abort();
+                false
+            } else {
+                true
+            }
+        });
+        if let Some((id, outcome, waiting)) = current.iter().find_map(|flight| {
+            (flight.key == key)
+                .then(|| {
+                    flight
+                        .waiting
+                        .upgrade()
+                        .map(|w| (flight.id, flight.outcome.clone(), w))
+                })
+                .flatten()
+        }) {
+            self.remote_dials_coalesced.fetch_add(1, Ordering::AcqRel);
+            return (id, outcome, waiting);
+        }
+        let id = self.remote_dials_started.fetch_add(1, Ordering::AcqRel) + 1;
+        let dial_input = input.clone();
+        let tls = self.tls.clone();
+        let dialer = self.dialer.clone();
+        let resolver = Arc::clone(resolver);
+        let permits = self.direct_attempt_permits(limits.max_concurrent_direct_attempts);
+        let waiting = Arc::new(watch::Sender::new(()));
+        let interest = waiting.subscribe();
+        let in_flight = Arc::clone(&self.in_flight_staged_dial);
+        let task = tokio::spawn(async move {
+            let outcome = match dial_staged_input_with_permits(
+                dial_input,
+                tls,
+                dialer,
+                resolver,
+                limits,
+                Wanted(interest),
+                Some(permits),
+            )
+            .await
+            {
+                Ok(winner) => StagedDialOutcome {
+                    winner: Some(winner),
+                    failures: AttemptFailures::default(),
+                },
+                Err(failed) => StagedDialOutcome {
+                    winner: None,
+                    failures: failed.failures,
+                },
+            };
+            {
+                let mut slot = in_flight
+                    .lock()
+                    .expect("in-flight staged dial lock is not poisoned");
+                slot.retain(|flight| flight.id != id);
+            }
+            outcome
+        });
+        let abort = task.abort_handle();
+        let outcome: Shared<BoxFuture<'static, StagedDialOutcome>> =
+            async move { task.await.unwrap_or_default() }
+                .boxed()
+                .shared();
+        current.push(InFlightStagedDial {
+            id,
+            key,
+            outcome: outcome.clone(),
+            waiting: Arc::downgrade(&waiting),
+            abort,
+        });
+        (id, outcome, waiting)
+    }
+
+    /// Periodic background direct retry triggered when requests ride a
+    /// standing Relay, throttled by `direct_retry_interval` and running through
+    /// the shared staged direct scheduler (direct/WSL/LAN only, never relays).
+    fn retry_direct_staged(
+        &self,
+        input: &StagedDialInput,
+        resolver: &Arc<dyn HostResolver>,
+        limits: DirectDialLimits,
+    ) {
+        let mut direct_only = input.clone();
+        direct_only.relays.clear();
+        let has_direct = !direct_only.wsl_ports.is_empty()
+            || !direct_only.recent_direct.is_empty()
+            || !direct_only.lan_candidates.is_empty()
+            || !direct_only.unproven_direct.is_empty();
+        if !has_direct {
+            return;
+        }
+        {
+            let mut retry = self
+                .direct_retry
+                .lock()
+                .expect("direct retry lock is not poisoned");
+            let now = tokio::time::Instant::now();
+            let lately = retry
+                .tried
+                .is_some_and(|tried| now < tried + self.dialer.direct_retry_interval);
+            if retry.trying || lately {
+                return;
+            }
+            *retry = DirectRetry {
+                tried: Some(now),
+                trying: true,
+            };
+        }
+        let retry = Arc::clone(&self.direct_retry);
+        let tls = self.tls.clone();
+        let dialer = self.dialer.clone();
+        let resolver = Arc::clone(resolver);
+        let permits = self.direct_attempt_permits(limits.max_concurrent_direct_attempts);
+        let interest = self.interest.subscribe();
+        // Pre-resolve SharedConnection handles for IP/WSL ways so a winning
+        // carrier can be installed directly without holding `Arc<Self>`.
+        let mut ip_and_wsl_conns: HashMap<Way, Arc<SharedConnection>> = HashMap::new();
+        for &port in &direct_only.wsl_ports {
+            let way = Way::Wsl { port };
+            ip_and_wsl_conns.insert(way.clone(), self.over(&way));
+        }
+        for direct in direct_only
+            .recent_direct
+            .iter()
+            .chain(direct_only.unproven_direct.iter())
+        {
+            if let StagedDirectWay::Ip(ip) = direct {
+                let way = Way::Direct(ip.tcp_socket_addr());
+                ip_and_wsl_conns.insert(way.clone(), self.over(&way));
+            }
+        }
+        let standing_hostname = self.standing_direct_hostname.clone();
+        let standing_lan = self.standing_direct_lan.clone();
+        tokio::spawn(async move {
+            if let Ok(winner) = dial_staged_input_with_permits(
+                direct_only,
+                tls,
+                dialer,
+                resolver,
+                limits,
+                Wanted(interest),
+                Some(permits),
+            )
+            .await
+            {
+                if let Some(lan_key) = winner.lan_candidate {
+                    *standing_lan
+                        .lock()
+                        .expect("standing LAN direct lock is not poisoned") =
+                        Some((lan_key, winner.carrier));
+                } else {
+                    match winner.way {
+                        StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                            let way = Way::Direct(ip.tcp_socket_addr());
+                            if let Some(shared) = ip_and_wsl_conns.get(&way) {
+                                shared.install_standing(winner.carrier);
+                            }
+                        }
+                        StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                            if let Some(resolved) = winner.resolved_address {
+                                *standing_hostname
+                                    .lock()
+                                    .expect("standing hostname direct lock is not poisoned") =
+                                    Some((host.key(), resolved, winner.carrier));
+                            }
+                        }
+                        StagedWay::Wsl { port } => {
+                            let way = Way::Wsl { port };
+                            if let Some(shared) = ip_and_wsl_conns.get(&way) {
+                                shared.install_standing(winner.carrier);
+                            }
+                        }
+                        StagedWay::Relay(_) => {}
+                    }
+                }
+            }
+            retry
+                .lock()
+                .expect("direct retry lock is not poisoned")
+                .trying = false;
+        });
     }
 
     /// Tries the direct ways `direct` again in the background, one after
@@ -1075,12 +1650,21 @@ impl PairingHttpClient {
     /// Returns a live ephemeral standing direct connection established via
     /// hostname resolution, clearing it if closed.
     pub fn standing_hostname_direct(&self) -> Option<(SocketAddr, Carrier)> {
+        self.standing_hostname_direct_with_key()
+            .map(|(_, addr, carrier)| (addr, carrier))
+    }
+
+    /// Returns a live ephemeral standing direct connection established via
+    /// hostname resolution along with its canonical [`HostnameKey`], clearing
+    /// it if closed.
+    pub fn standing_hostname_direct_with_key(&self) -> Option<(HostnameKey, SocketAddr, Carrier)> {
         let mut slot = self
             .standing_direct_hostname
             .lock()
             .expect("standing hostname direct lock is not poisoned");
         match slot.as_ref() {
-            Some((_, addr, carrier)) if !carrier.sender.is_closed() => Some((
+            Some((key, addr, carrier)) if !carrier.sender.is_closed() => Some((
+                key.clone(),
                 *addr,
                 Carrier {
                     standing: true,
@@ -1205,6 +1789,56 @@ impl PairingHttpClient {
             if slot
                 .as_ref()
                 .is_some_and(|(_, _, current)| Arc::ptr_eq(&current.places, &checked_places))
+            {
+                *slot = None;
+            }
+        }
+        if let Some(liveness) = liveness {
+            liveness.give_up();
+        }
+        CheckedConnection::GivenUp
+    }
+
+    /// Checks the ephemeral standing LAN discovery direct connection, if any,
+    /// within `deadline`, keeping it if it answers and evicting + giving it up
+    /// if not.
+    pub async fn check_standing_lan(
+        &self,
+        request: Request<RequestBody>,
+        deadline: tokio::time::Duration,
+    ) -> CheckedConnection {
+        let Some(carrier) = ({
+            let mut slot = self
+                .standing_direct_lan
+                .lock()
+                .expect("standing LAN direct lock is not poisoned");
+            match slot.as_ref() {
+                Some((_, carrier)) if !carrier.sender.is_closed() => Some(carrier.clone()),
+                Some(_) => {
+                    *slot = None;
+                    None
+                }
+                None => None,
+            }
+        }) else {
+            return CheckedConnection::NoneStanding;
+        };
+        let checked_places = Arc::clone(&carrier.places);
+        let liveness = carrier.liveness.clone();
+        if matches!(
+            tokio::time::timeout(deadline, carrier.send(request)).await,
+            Ok(Ok(_))
+        ) {
+            return CheckedConnection::Answered;
+        }
+        {
+            let mut slot = self
+                .standing_direct_lan
+                .lock()
+                .expect("standing LAN direct lock is not poisoned");
+            if slot
+                .as_ref()
+                .is_some_and(|(_, current)| Arc::ptr_eq(&current.places, &checked_places))
             {
                 *slot = None;
             }
@@ -1730,12 +2364,10 @@ impl Carrier {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
-        // The stream the Relays / PairingUpdates are told over takes the place
-        // kept for it; anything else waits its turn for one of the rest, and is
-        // never asked once the connection has ended.
-        let place = if path_and_query.path() == OFFERED_RELAYS_PATH
-            || path_and_query.path() == PAIRING_UPDATES_PATH
-        {
+        // The stream PairingUpdates are told over takes the place kept for it;
+        // anything else waits its turn for one of the rest, and is never asked
+        // once the connection has ended.
+        let place = if path_and_query.path() == PAIRING_UPDATES_PATH {
             None
         } else {
             let Ok(place) = places.acquire_owned().await else {
@@ -2424,6 +3056,7 @@ impl WayDialer {
     pub fn dials(&self, way: &Way) -> bool {
         match way {
             Way::Direct(address) => self.direct_address_policy.is_eligible_socket_addr(*address),
+            Way::Hostname { host, port } => *port != 0 && DirectHostname::parse(host).is_ok(),
             Way::Wsl { .. } => self.wsl.can_dial(),
             Way::Relay(relay) => {
                 canonical_relay(relay)
@@ -2627,6 +3260,9 @@ pub struct Asked {
 /// What a Serving Server answered over one proven connection.
 pub struct Answered<T> {
     pub way: Way,
+    /// Persistent direct endpoint key when `way` was a saved direct IP or
+    /// hostname (never set for ephemeral LAN discovery matches, WSL, or Relay).
+    pub direct_key: Option<DirectEndpointKey>,
     pub server: AuthenticatedServerConnection,
     pub observation: u64,
     pub value: T,
@@ -2709,6 +3345,7 @@ where
             WayAttempt::Answered(value) => {
                 return Ok(Answered {
                     way,
+                    direct_key: None,
                     server,
                     observation,
                     value,
@@ -2725,6 +3362,118 @@ where
         }
     }
     Err(NoAnswer::Unreached(asked.failures))
+}
+
+/// Like [`first_answer_with_policy`], choosing carriers via
+/// [`PairingHttpClient::carrier_staged`] so direct IPs, per-dial OS hostnames,
+/// fresh interface-confined LAN matches, WSL, and Relays all use the shared
+/// direct-dial scheduler.
+pub async fn first_answer_staged_with_policy<T, F, Fut>(
+    client: &PairingHttpClient,
+    input: &StagedDialInput,
+    resolver: &Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    policy: DeliveryPolicy,
+    mut asking: impl FnMut() -> Request<RequestBody>,
+    mut judging: F,
+) -> std::result::Result<Answered<T>, NoAnswer>
+where
+    F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
+    Fut: Future<Output = WayAttempt<T>>,
+{
+    let mut asked = Asked::default();
+    while let Some((way, direct_key, carrier)) = client
+        .carrier_staged(input, resolver, limits, &mut asked)
+        .await
+    {
+        let server = carrier.server.clone();
+        let observation = client.next_observation();
+        let answer = carrier.send(asking()).await;
+        match &answer {
+            Err(unanswered) if unanswered.stale => {
+                debug_assert!(!unanswered.delivered);
+                continue;
+            }
+            Err(unanswered)
+                if policy.on_unanswered(unanswered.delivered)
+                    == DeliveryDecision::OutcomeUncertain =>
+            {
+                return Err(NoAnswer::Uncertain);
+            }
+            _ => {}
+        }
+        let reached_server = answer.is_ok();
+        match judging(answer).await {
+            WayAttempt::Answered(value) => {
+                return Ok(Answered {
+                    way,
+                    direct_key,
+                    server,
+                    observation,
+                    value,
+                });
+            }
+            WayAttempt::TryNext => {
+                if reached_server && policy.on_lost_response() == DeliveryDecision::OutcomeUncertain
+                {
+                    return Err(NoAnswer::Uncertain);
+                }
+                asked.failed.push(way);
+            }
+            WayAttempt::Rejected(failure) => return Err(NoAnswer::Refused(failure)),
+        }
+    }
+    Err(NoAnswer::Unreached(asked.failures))
+}
+
+fn filter_staged_input_for_asked(input: &StagedDialInput, failed: &[Way]) -> StagedDialInput {
+    if failed.is_empty() {
+        return input.clone();
+    }
+    let keep_direct = |direct: &StagedDirectWay| match direct {
+        StagedDirectWay::Ip(ip) => !failed.contains(&Way::Direct(ip.tcp_socket_addr())),
+        StagedDirectWay::Hostname(host) => !failed.iter().any(|way| {
+            matches!(
+                way,
+                Way::Hostname { host: failed_host, port }
+                    if *port == host.ports.tcp.get()
+                        && failed_host.eq_ignore_ascii_case(host.host.canonical_ascii())
+            )
+        }),
+    };
+    StagedDialInput {
+        wsl_ports: input
+            .wsl_ports
+            .iter()
+            .copied()
+            .filter(|port| !failed.contains(&Way::Wsl { port: *port }))
+            .collect(),
+        recent_direct: input
+            .recent_direct
+            .iter()
+            .filter(|direct| keep_direct(direct))
+            .cloned()
+            .collect(),
+        lan_candidates: input
+            .lan_candidates
+            .iter()
+            .filter(|cand| !failed.contains(&Way::Direct(cand.tcp_socket_addr())))
+            .cloned()
+            .collect(),
+        unproven_direct: input
+            .unproven_direct
+            .iter()
+            .filter(|direct| keep_direct(direct))
+            .cloned()
+            .collect(),
+        relays: input
+            .relays
+            .iter()
+            .filter(|relay| !failed.contains(&Way::Relay((*relay).clone())))
+            .cloned()
+            .collect(),
+        allow_unchosen_relays: input.allow_unchosen_relays,
+    }
 }
 
 pub fn paired_http_client(
@@ -2802,14 +3551,15 @@ impl PairingHttpClient {
             tls,
             dialer,
             over_ways: StdMutex::default(),
-            standing_direct_hostname: StdMutex::default(),
-            standing_direct_lan: StdMutex::default(),
+            standing_direct_hostname: Arc::default(),
+            standing_direct_lan: Arc::default(),
             suspended_lan_probe: Arc::default(),
             direct_attempt_permits: StdMutex::new((
                 MAX_CONCURRENT_DIRECT_ATTEMPTS,
                 Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DIRECT_ATTEMPTS)),
             )),
             in_flight_dial: Arc::default(),
+            in_flight_staged_dial: Arc::default(),
             remote_dials_started: AtomicU64::default(),
             remote_dials_coalesced: AtomicU64::default(),
             interest: watch::Sender::new(()),
@@ -2896,6 +3646,7 @@ pub mod test_enrollment_stand_in {
     struct SharedState {
         hostname: String,
         protocol: PairingProtocol,
+        discovery_secret: crate::discovery::DiscoverySecret,
         ledger: StdMutex<LedgerState>,
         drop_reply_after_spend: AtomicBool,
         connections: AtomicU64,
@@ -2949,6 +3700,8 @@ pub mod test_enrollment_stand_in {
             let state = Arc::new(SharedState {
                 hostname: hostname.into(),
                 protocol: PairingProtocol::CURRENT,
+                discovery_secret: crate::discovery::DiscoverySecret::generate()
+                    .expect("generate stand-in discovery secret"),
                 ledger: StdMutex::default(),
                 drop_reply_after_spend: AtomicBool::new(false),
                 connections: AtomicU64::new(0),
@@ -3025,6 +3778,10 @@ pub mod test_enrollment_stand_in {
             .expect("encode stand-in invite")
             .0;
             let parsed = crate::ParsedInvite {
+                staged_ways: ways
+                    .iter()
+                    .filter_map(crate::way_to_default_staged_way)
+                    .collect(),
                 ways,
                 server_pin: self.identity.fingerprint(),
                 token,
@@ -3161,6 +3918,7 @@ pub mod test_enrollment_stand_in {
                                     protocol_version: state.protocol.version,
                                     host: None,
                                     grant: PeerGrantPreset::Full.grant().into(),
+                                    transport_support: crate::TransportSupport::empty(),
                                 };
                                 return Ok(json_response(StatusCode::OK, &health));
                             }
@@ -3240,10 +3998,19 @@ pub mod test_enrollment_stand_in {
                                 drop_signal.notify_one();
                                 std::future::pending::<()>().await;
                             }
-                            let resp = EnrollmentResponse {
-                                hostname: state.hostname.clone(),
-                                protocol_version: state.protocol.version,
-                                grant: PeerGrantPreset::Full.grant().into(),
+                            let resp = if matches!(enroll.phase, EnrollmentPhase::Commit) {
+                                EnrollmentResponse::commit(
+                                    state.hostname.clone(),
+                                    state.protocol.version,
+                                    PeerGrantPreset::Full.grant().into(),
+                                    Some(state.discovery_secret.clone()),
+                                )
+                            } else {
+                                EnrollmentResponse::prepare(
+                                    state.hostname.clone(),
+                                    state.protocol.version,
+                                    PeerGrantPreset::Full.grant().into(),
+                                )
                             };
                             Ok(json_response(StatusCode::OK, &resp))
                         }
@@ -4729,8 +5496,7 @@ mod tests {
             },
         )
         .await
-        .err()
-        .expect("enrolment against all wrong pins is refused");
+        .expect_err("enrolment against all wrong pins is refused");
         assert_eq!(refused.code, SessionErrorCode::PairingAuthenticationFailed);
     }
 
@@ -4923,8 +5689,7 @@ mod tests {
             &commit,
         )
         .await
-        .err()
-        .expect("lost reply after Commit delivery must fail");
+        .expect_err("lost reply after Commit delivery must fail");
 
         assert_eq!(
             err.code,
@@ -5156,8 +5921,7 @@ mod tests {
             &commit,
         )
         .await
-        .err()
-        .expect("lost reply over WSL must fail as uncertain");
+        .expect_err("lost reply over WSL must fail as uncertain");
 
         assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
         assert_eq!(wsl.asked.load(Ordering::Acquire), 1, "WSL saw one Commit");
@@ -5376,8 +6140,7 @@ mod tests {
             &commit,
         )
         .await
-        .err()
-        .expect("truncated 200 body on Commit must fail as uncertain");
+        .expect_err("truncated 200 body on Commit must fail as uncertain");
 
         assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
         assert_eq!(backup.counts(), (0, 0), "backup way was never dialled");
@@ -5483,8 +6246,7 @@ mod tests {
             &commit,
         )
         .await
-        .err()
-        .expect("lost Commit reply over Relay byte join must fail as uncertain");
+        .expect_err("lost Commit reply over Relay byte join must fail as uncertain");
 
         assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
         assert_eq!(

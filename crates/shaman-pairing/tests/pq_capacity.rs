@@ -1388,7 +1388,7 @@ async fn per_remote_coalescing_backoff_and_explicit_retry_preserve_way_races() {
             ReconnectTrigger::ExplicitUserRetry,
             |way, _cancel| async move {
                 match way {
-                    Way::Direct(_) => Ok("direct-recovered"),
+                    Way::Direct(_) | Way::Hostname { .. } => Ok("direct-recovered"),
                     Way::Wsl { .. } => Ok("wsl"),
                     Way::Relay(_) => Ok("relay"),
                     Way::Unknown => Err("unknown".to_owned()),

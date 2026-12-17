@@ -11,7 +11,9 @@ use std::{
 
 use serde_json::json;
 use shaman_pairing::{
-    Behind, EnrollmentRequest, EnrollmentResponse, OfferedRelays, PairingHealth,
+    Behind, DirectListenerOffer, EnrollmentRequest, EnrollmentResponse, PairingHealth,
+    PairingUpdate, TransportSupport,
+    discovery::DiscoverySecret,
     invite_v2::{
         IdentityPin, InviteErrorKind, InviteToken, InviteV2, NEWER_INVITE_WAYS_MESSAGE,
         OLD_INVITE_MESSAGE, decode_invite_v2_binary, encode_invite_v2_binary, parse_invite_v2,
@@ -71,8 +73,21 @@ fn committed_floor_manifest_matches_current_floor_and_is_reproducible() {
 
 #[test]
 fn rebind_floor_retains_preceding_build_and_supports_pending_cutover_pinning() {
-    let current =
+    let loaded =
         load_floor_manifest(Path::new(FLOOR_MANIFEST_FILE)).expect("pairing-floor.json loads");
+    // If the committed manifest is currently in a pending-cutover ("HEAD") state,
+    // verify pinning it first so the outgoing floor has a concrete 40-hex SHA
+    // before exercising a subsequent floor cutover rebind.
+    let current = if loaded.current_floor.revision == PENDING_CUTOVER_REVISION {
+        pin_cutover_revision(
+            &loaded,
+            "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            None,
+        )
+        .expect("pinning committed pending-cutover manifest succeeds")
+    } else {
+        loaded
+    };
     let next_num = current.current_floor.protocol_version + 1;
 
     // 1. Concrete commit SHA rebind shifts outgoing floor into preceding_floor.
@@ -142,10 +157,10 @@ fn rebind_floor_retains_preceding_build_and_supports_pending_cutover_pinning() {
 
 #[test]
 fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
-    // Minimal PairingHealth (omitting `host`, `capabilities`, `posture_ceiling`) + future fields.
+    // Minimal PairingHealth (omitting `host`, `capabilities`, `posture_ceiling`) + future transport features.
     let health: PairingHealth = serde_json::from_value(json!({
         "protocol_version": PROTOCOL_FLOOR,
-        "supported_transports": ["h3", "future-carrier"],
+        "transport_support": ["h3", "future-carrier"],
         "future_extension": { "nested": true }
     }))
     .expect("minimal PairingHealth with unknown future fields deserializes");
@@ -153,27 +168,48 @@ fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
     assert!(health.host.is_none());
     assert!(health.grant.capabilities.is_none());
     assert!(health.grant.posture_ceiling.is_none());
+    assert_eq!(health.transport_support, TransportSupport::empty());
 
-    // Minimal OfferedRelays (omitting `offer` and grant fields) + future direct ways.
-    let updates: OfferedRelays = serde_json::from_value(json!({
+    // Minimal PairingUpdate (omitting `offer`, `discovery_secret`, and grant fields) + future fields & transports.
+    let updates: PairingUpdate = serde_json::from_value(json!({
+        "direct": {
+            "state": "open",
+            "addresses": [{ "ip": "192.0.2.10", "tcp": 7777 }],
+            "hostnames": [{ "host": "workstation.example.com", "tcp": 7777 }]
+        },
         "relays": ["https://relay.example.com"],
-        "direct_ways": ["192.0.2.10:7777"],
-        "supported_transports": ["h3"]
+        "transport_support": ["h3", "future-carrier"],
+        "future_extension": true
     }))
-    .expect("minimal OfferedRelays with unknown future fields deserializes");
+    .expect("minimal PairingUpdate with unknown future fields deserializes");
     assert_eq!(updates.relays, vec!["https://relay.example.com"]);
     assert!(updates.offer.is_none());
     assert!(updates.grant.capabilities.is_none());
+    assert!(updates.discovery_secret.is_none());
+    assert_eq!(updates.transport_support, TransportSupport::empty());
 
-    // Minimal EnrollmentResponse + future discovery_secret field.
-    let enrolled: EnrollmentResponse = serde_json::from_value(json!({
+    // Minimal EnrollmentResponse (Prepare omits discovery_secret; Commit includes valid 43-char base64url secret).
+    let prepare_resp: EnrollmentResponse = serde_json::from_value(json!({
         "hostname": "synthetic-server",
         "protocol_version": PROTOCOL_FLOOR,
-        "discovery_secret": "synthetic-ignored-field"
+        "future_extension": "ignored"
     }))
-    .expect("EnrollmentResponse tolerates omitted grant and unknown future fields");
-    assert_eq!(enrolled.hostname, "synthetic-server");
-    assert_eq!(enrolled.protocol_version, PROTOCOL_FLOOR);
+    .expect(
+        "EnrollmentResponse tolerates omitted grant/discovery_secret and unknown future fields",
+    );
+    assert_eq!(prepare_resp.hostname, "synthetic-server");
+    assert_eq!(prepare_resp.protocol_version, PROTOCOL_FLOOR);
+    assert!(prepare_resp.discovery_secret.is_none());
+
+    let synthetic_secret = DiscoverySecret::from_bytes([0xAA; 32]);
+    let commit_resp: EnrollmentResponse = serde_json::from_value(json!({
+        "hostname": "synthetic-server",
+        "protocol_version": PROTOCOL_FLOOR,
+        "discovery_secret": synthetic_secret.to_base64url(),
+        "future_extension": "ignored"
+    }))
+    .expect("Commit EnrollmentResponse parses valid base64url discovery_secret");
+    assert_eq!(commit_resp.discovery_secret, Some(synthetic_secret));
 
     // Minimal EnrollmentRequest (Prepare omits `hostname` and `offer`) + future field.
     let prepare: EnrollmentRequest = serde_json::from_value(json!({
@@ -209,6 +245,13 @@ fn pairing_payloads_tolerate_omitted_optional_and_extra_future_fields() {
 
 #[test]
 fn wire_enums_fall_back_cleanly_on_invented_future_kinds() {
+    let direct_offer: DirectListenerOffer = serde_json::from_value(json!({
+        "state": "future_listener_state",
+        "opaque": true
+    }))
+    .expect("unknown DirectListenerOffer falls back to Unknown");
+    assert_eq!(direct_offer, DirectListenerOffer::Unknown);
+
     let activity: Activity = serde_json::from_value(json!({
         "kind": "future_quantum_tool",
         "id": "00000000-0000-4000-8000-000000000002",
@@ -558,8 +601,10 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
         .expect("workspace root");
     let files = [
         "docs/validation/1169-pairing-floor-and-baselines.md",
+        "docs/validation/1177-phase-1-pairing-cutover.md",
         "docs/validation/templates/phase-validation-report.md",
         "docs/validation/fixtures/synthetic-floor-147.json",
+        "docs/validation/fixtures/synthetic-floor-148.json",
         "docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json",
         "docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json",
     ];
@@ -573,28 +618,41 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
         );
     }
 
-    // Verify the committed synthetic fixture JSON deserializes cleanly through the
-    // real wire types for omitted fields, future fields, and unknown kinds.
+    // Verify the committed floor-148 synthetic fixture JSON deserializes cleanly
+    // through the live wire types for omitted fields, future fields, and unknown kinds.
     let fixture_raw = std::fs::read_to_string(
-        repo_root.join("docs/validation/fixtures/synthetic-floor-147.json"),
+        repo_root.join("docs/validation/fixtures/synthetic-floor-148.json"),
     )
-    .expect("read synthetic-floor-147.json");
+    .expect("read synthetic-floor-148.json");
     let fixture: serde_json::Value =
-        serde_json::from_str(&fixture_raw).expect("parse synthetic-floor-147.json");
+        serde_json::from_str(&fixture_raw).expect("parse synthetic-floor-148.json");
     assert_eq!(fixture["synthetic_fixture"], json!(true));
+    assert_eq!(fixture["protocol_floor"], json!(PROTOCOL_FLOOR));
 
-    let _: PairingHealth = serde_json::from_value(
+    let health: PairingHealth = serde_json::from_value(
         fixture["omitted_and_future_fields"]["pairing_health_minimal_with_future"].clone(),
     )
     .expect("fixture PairingHealth parses");
-    let _: OfferedRelays = serde_json::from_value(
-        fixture["omitted_and_future_fields"]["offered_relays_minimal_with_future"].clone(),
+    assert_eq!(health.transport_support, TransportSupport::empty());
+    let update: PairingUpdate = serde_json::from_value(
+        fixture["omitted_and_future_fields"]["pairing_update_minimal_with_future"].clone(),
     )
-    .expect("fixture OfferedRelays parses");
-    let _: EnrollmentResponse = serde_json::from_value(
+    .expect("fixture PairingUpdate parses");
+    assert_eq!(update.transport_support, TransportSupport::empty());
+    let unknown_direct_update: PairingUpdate = serde_json::from_value(
+        fixture["omitted_and_future_fields"]["pairing_update_unknown_direct_state"].clone(),
+    )
+    .expect("fixture PairingUpdate with unknown direct state parses");
+    assert_eq!(unknown_direct_update.direct, DirectListenerOffer::Unknown);
+    let enrolled: EnrollmentResponse = serde_json::from_value(
         fixture["omitted_and_future_fields"]["enrollment_response_minimal_with_future"].clone(),
     )
     .expect("fixture EnrollmentResponse parses");
+    assert!(enrolled.discovery_secret.is_some());
+    let unknown_offer: DirectListenerOffer =
+        serde_json::from_value(fixture["unknown_kinds"]["direct_listener_offer"].clone())
+            .expect("fixture unknown DirectListenerOffer parses");
+    assert_eq!(unknown_offer, DirectListenerOffer::Unknown);
     let _: Activity = serde_json::from_value(fixture["unknown_kinds"]["activity"].clone())
         .expect("fixture unknown Activity parses");
     let _: SessionChange =

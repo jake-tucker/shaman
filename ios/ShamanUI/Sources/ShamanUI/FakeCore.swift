@@ -136,7 +136,7 @@
     let toldOfFront = Mutex<[Bool]>([])
     /// Synthetic LAN discovery state held by the fake core.
     private struct FakeLanDiscoveryState: Sendable {
-      var stagedEnabled = false
+      var stagedEnabled = true
       var isForeground = false
       var hasPath = true
       var lastNetworkPath: NetworkPathUpdate?

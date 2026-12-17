@@ -278,6 +278,10 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
         vec![
             Way::Direct(legacy_ip_b),
             Way::Direct(ip_c),
+            Way::Hostname {
+                host: "Laptop.Example".to_owned(),
+                port: 7443,
+            },
             Way::Wsl { port: 9001 },
             Way::Relay("https://relay-a.example.com".to_owned()),
             Way::Relay("https://relay-b.example.com".to_owned()),
@@ -861,6 +865,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
                                             PostureCeiling::Ask,
                                         )
                                         .into(),
+                                        transport_support: TransportSupport::empty(),
                                     })
                                     .unwrap();
                                     return Ok::<_, Infallible>(
@@ -1054,6 +1059,9 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
         .unwrap();
 
     let mut told_changes = redeemer.told_changes();
+    // Claim the single updates-stream slot for this test's explicit follower task
+    // so live `keep_up` does not open a second concurrent stream on the single-use rx.
+    assert!(client.begin_following());
     let follow_redeemer = redeemer.clone();
     let follow_client = Arc::clone(&client);
     let follow_task = tokio::spawn(async move {
@@ -1290,6 +1298,7 @@ async fn rapid_changed_offers_coalesce_into_one_active_direct_retry_and_follow_u
                                 host: None,
                                 grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask)
                                     .into(),
+                                transport_support: TransportSupport::empty(),
                             })
                             .unwrap();
                             Ok::<_, Infallible>(
@@ -1379,7 +1388,10 @@ async fn rapid_changed_offers_coalesce_into_one_active_direct_retry_and_follow_u
     );
 
     // Establish an active standing Relay connection first via `/health` probe.
+    // Claim `begin_following()` so background `keep_up` does not bump the
+    // stream generation fence while this test drives `apply_staged_pairing_update` directly.
     let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    assert!(client.begin_following());
     let probe = unwrap_ok(redeemer.probe_remote("laptop").await);
     assert_eq!(probe.status, RemoteStatus::Available);
     assert!(client.has_standing_relay(&[Way::Relay(relay_addr.clone())]));
@@ -1527,6 +1539,7 @@ async fn hostname_only_changed_offer_via_relay_triggers_direct_retry_and_upgrade
                                             PostureCeiling::Ask,
                                         )
                                         .into(),
+                                        transport_support: TransportSupport::empty(),
                                     })
                                     .unwrap();
                                     return Ok::<_, Infallible>(
@@ -1831,6 +1844,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
                                         PostureCeiling::Ask,
                                     )
                                     .into(),
+                                    transport_support: TransportSupport::empty(),
                                 })
                                 .unwrap();
                                 Ok::<_, Infallible>(
@@ -2051,6 +2065,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
                                 host: None,
                                 grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask)
                                     .into(),
+                                transport_support: TransportSupport::empty(),
                             })
                             .unwrap();
                             Ok::<_, Infallible>(
@@ -2149,6 +2164,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
     );
 
     let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    assert!(client.begin_following());
     assert_eq!(
         unwrap_ok(redeemer.probe_remote("laptop").await).status,
         RemoteStatus::Available
@@ -2264,6 +2280,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
         },
     );
     let closed_client = unwrap_ok(redeemer2.staged_pairing_client(&closed_stored).await);
+    assert!(closed_client.begin_following());
     assert_eq!(
         unwrap_ok(redeemer2.probe_remote("desktop").await).status,
         RemoteStatus::Available
@@ -2680,6 +2697,7 @@ async fn standing_hostname_503_falls_back_to_relay_without_looping() {
                                         PostureCeiling::Ask,
                                     )
                                     .into(),
+                                    transport_support: TransportSupport::empty(),
                                 })
                                 .unwrap();
                                 Ok::<_, Infallible>(
@@ -2879,6 +2897,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
                                 host: None,
                                 grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask)
                                     .into(),
+                                transport_support: TransportSupport::empty(),
                             })
                             .unwrap();
                             Ok::<_, Infallible>(
@@ -2977,6 +2996,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
     );
 
     let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    assert!(client.begin_following());
     assert_eq!(
         unwrap_ok(redeemer.probe_remote("laptop").await).status,
         RemoteStatus::Available
@@ -3126,6 +3146,7 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
                                         PostureCeiling::Ask,
                                     )
                                     .into(),
+                                    transport_support: TransportSupport::empty(),
                                 })
                                 .unwrap();
                                 Ok::<_, Infallible>(

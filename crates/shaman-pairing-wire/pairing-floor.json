@@ -1,6 +1,26 @@
 {
   "schema_version": 1,
   "current_floor": {
+    "protocol_floor": 151,
+    "protocol_version": 151,
+    "package_version": "0.5.17",
+    "revision": "HEAD",
+    "toolchain": "1.99.1",
+    "cargo_lock_sha256": "771f7773eced37cd6617f24bfcf917750d9b5a9b4f44078d7fc03130b8a46df2",
+    "build_command": [
+      "cargo",
+      "build",
+      "--locked",
+      "--profile",
+      "release",
+      "--package",
+      "shaman",
+      "--bin",
+      "shaman"
+    ],
+    "notes": "Phase 1 dynamic direct addressing and LAN discovery cutover (Spec #1168, #1177); pin exact merged commit SHA via pin-floor after merge to main."
+  },
+  "preceding_floor": {
     "protocol_floor": 147,
     "protocol_version": 147,
     "package_version": "0.5.15",
@@ -19,6 +39,5 @@
       "shaman"
     ],
     "notes": "Post-quantum pairing floor 147 (ADR-0117, Spec #1130). Reproducible from pinned v0.5.15 with locked dependencies; retained as the live floor until the coordinated Layer 1 cutover (#1177)."
-  },
-  "preceding_floor": null
+  }
 }

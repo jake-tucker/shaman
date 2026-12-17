@@ -121,7 +121,7 @@ pub use redeemer::{
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{
     DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, EncodedPairingUpdateLine,
-    MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingUpdateEncodeError,
+    MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingUpdate, PairingUpdateEncodeError,
     PairingUpdateStream, PairingUpdateStreamError, PairingUpdateValidationError,
     StagedPairingHealth, StagedPairingUpdate, StoredDirectWays, StoredListenerState,
     TransportFeature, TransportSupport, encode_pairing_update_line,
@@ -221,11 +221,6 @@ pub const PEER_API_PREFIX: &str = "/v1/pairing/proxy";
 /// Where a Peer says it is withdrawing, so removing a Remote can end the
 /// Pairing on the Serving side as well as this one.
 pub const PAIRING_WITHDRAWAL_PATH: &str = "/v1/pairing/withdrawal";
-
-/// Where a Peer asks which Relays its Serving Server Serves through, and is
-/// told so at once and again whenever that changes, for as long as it holds
-/// the answer open.
-pub const OFFERED_RELAYS_PATH: &str = "/v1/pairing/offered-relays";
 
 /// The most this Server reads of an answer the Pairing's own exchanges give —
 /// a health check, an enrollment, a refusal, a conflict the proxy looks into
@@ -401,19 +396,72 @@ pub fn relay_refusal<'error>(
 #[derive(Clone)]
 pub struct ParsedInvite {
     pub ways: Vec<Way>,
+    /// Full-provenance Phase 1 ways decoded from the v2 Invite (types `1..=15`,
+    /// preserving automatic vs manual IPs, configured vs invite-only hostnames,
+    /// cross-origin overlaps, and dual-port TCP+UDP metadata).
+    pub staged_ways: Vec<StagedWay>,
     pub server_pin: Fingerprint,
     pub token: invite_v2::InviteToken,
     pub hostname: String,
 }
 
-impl From<invite_v2::InviteV2> for ParsedInvite {
-    fn from(invite: invite_v2::InviteV2) -> Self {
+impl From<invite_v2::StagedInviteV2> for ParsedInvite {
+    fn from(invite: invite_v2::StagedInviteV2) -> Self {
+        let ways = invite_v2::project_staged_ways(&invite.ways);
         Self {
-            ways: invite.ways,
+            ways,
+            staged_ways: invite.ways,
             server_pin: invite.serving_pin,
             token: invite.token,
             hostname: invite.hostname,
         }
+    }
+}
+
+impl From<invite_v2::InviteV2> for ParsedInvite {
+    fn from(invite: invite_v2::InviteV2) -> Self {
+        let staged_ways = invite
+            .ways
+            .iter()
+            .filter_map(way_to_default_staged_way)
+            .collect();
+        Self {
+            ways: invite.ways,
+            staged_ways,
+            server_pin: invite.serving_pin,
+            token: invite.token,
+            hostname: invite.hostname,
+        }
+    }
+}
+
+/// Projects a [`Way`] to a default TCP-only [`StagedWay`] when explicit
+/// per-origin provenance is not otherwise known.
+pub fn way_to_default_staged_way(way: &Way) -> Option<StagedWay> {
+    match way {
+        Way::Direct(addr) => {
+            let tcp = std::num::NonZeroU16::new(addr.port())?;
+            Some(StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: addr.ip().to_canonical(),
+                ports: DirectPorts::tcp_only(tcp),
+                provenance: IpProvenance::Automatic,
+            })))
+        }
+        Way::Hostname { host, port } => {
+            let tcp = std::num::NonZeroU16::new(*port)?;
+            let parsed = DirectHostname::parse_exact(host).ok()?;
+            Some(StagedWay::Direct(StagedDirectWay::Hostname(
+                DirectHostnameEndpoint {
+                    host: parsed,
+                    ports: DirectPorts::tcp_only(tcp),
+                    provenance: HostnameProvenance::InviteOnly,
+                    follows_listener: false,
+                },
+            )))
+        }
+        Way::Relay(relay) => Some(StagedWay::Relay(relay.clone())),
+        Way::Wsl { port } => Some(StagedWay::Wsl { port: *port }),
+        Way::Unknown => None,
     }
 }
 
@@ -450,7 +498,7 @@ pub enum EnrollmentPhase {
     Commit,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EnrollmentResponse {
     pub hostname: String,
@@ -459,12 +507,64 @@ pub struct EnrollmentResponse {
     /// Grants (ADR-0106).
     #[serde(flatten)]
     pub grant: StatedGrant,
+    /// Private LAN discovery secret shared ONLY on successful `Commit` when
+    /// serving discovery state is active; always omitted on `Prepare` and when
+    /// serving discovery is suppressed (ADR-0120, #1177).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "discovery::opt_secret_base64url"
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub discovery_secret: Option<discovery::DiscoverySecret>,
+}
+
+impl EnrollmentResponse {
+    /// Builds a `Prepare` response, which NEVER carries a discovery secret.
+    pub fn prepare(hostname: String, protocol_version: u32, grant: StatedGrant) -> Self {
+        Self {
+            hostname,
+            protocol_version,
+            grant,
+            discovery_secret: None,
+        }
+    }
+
+    /// Builds a `Commit` response carrying `discovery_secret` when active.
+    pub fn commit(
+        hostname: String,
+        protocol_version: u32,
+        grant: StatedGrant,
+        discovery_secret: Option<discovery::DiscoverySecret>,
+    ) -> Self {
+        Self {
+            hostname,
+            protocol_version,
+            grant,
+            discovery_secret,
+        }
+    }
+}
+
+impl std::fmt::Debug for EnrollmentResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollmentResponse")
+            .field("hostname", &self.hostname)
+            .field("protocol_version", &self.protocol_version)
+            .field("grant", &self.grant)
+            .field(
+                "discovery_secret",
+                &self.discovery_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 /// What a Serving Server answers a Peer asking whether it answers: the
 /// version it speaks, so the Peer judges it against its own floor, where it
-/// has not refused the Peer as behind.
-#[derive(Deserialize, Serialize)]
+/// has not refused the Peer as behind. Explicitly excludes ports, discovery
+/// secrets, and temporary traversal candidates (Spec #1168).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PairingHealth {
     pub protocol_version: u32,
@@ -474,24 +574,10 @@ pub struct PairingHealth {
     /// Grants (ADR-0106).
     #[serde(flatten)]
     pub grant: StatedGrant,
-}
-
-/// What a Serving Server tells a Peer of the Relays it Serves through, and of
-/// what the Peer may do there, a line of the answer each time it tells it:
-/// the whole of both each time, and again whenever the Peer's Grant is
-/// edited, so a Peer refused something hears it may ask again.
-#[derive(Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct OfferedRelays {
-    pub relays: Vec<String>,
-    /// How the offer to pair back this very Peer made stands, where it made
-    /// one. Nothing is told here of any other Peer's.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub offer: Option<ToldOffer>,
-    /// What the Peer asking may do there, unsaid by a Serving Server older than
-    /// Grants (ADR-0106).
-    #[serde(flatten)]
-    pub grant: StatedGrant,
+    /// Independent default-empty set of supported transport features, separate
+    /// from grants (unknown entries skipped on deserialization; Spec #1168).
+    #[serde(default)]
+    pub transport_support: TransportSupport,
 }
 
 /// How a Peer's own offer to pair back stands, as the Server it made it to
@@ -1100,7 +1186,7 @@ pub fn has_invite_form(text: &str) -> bool {
 /// (update Shaman on the other machine) and future versions (update Shaman on
 /// this machine).
 pub fn parse_invite(invite: &str) -> std::result::Result<ParsedInvite, PairingFailure> {
-    invite_v2::parse_user_invite_v2(invite)
+    invite_v2::parse_staged_user_invite_v2(invite)
         .map(ParsedInvite::from)
         .map_err(invite_v2_decode_failure)
 }
@@ -1127,6 +1213,7 @@ pub fn ways_are_unique_and_nonempty(ways: &[Way]) -> bool {
 pub fn well_formed(way: &Way) -> bool {
     match way {
         Way::Direct(address) => DirectAddressPolicy::STANDARD.is_eligible_socket_addr(*address),
+        Way::Hostname { host, port } => *port != 0 && DirectHostname::parse_exact(host).is_ok(),
         Way::Relay(relay) => canonical_relay(relay),
         Way::Wsl { port } => *port != 0,
         Way::Unknown => false,
@@ -1237,7 +1324,7 @@ mod tests {
     use http::StatusCode;
     use http_body_util::Full;
 
-    use super::{redeemer::told_relays, *};
+    use super::*;
 
     #[test]
     fn a_machine_is_named_by_its_hostname_up_to_the_first_dot() {
@@ -1375,17 +1462,25 @@ mod tests {
         .expect("an enrollment's answer from a newer Server is read");
         assert_eq!(enrolled.hostname, "workstation");
 
-        let health = br#"{"protocol_version": 900, "floor": 117}"#.to_vec();
+        let health =
+            br#"{"protocol_version": 900, "floor": 117, "transport_support": ["future_h3"]}"#
+                .to_vec();
         assert!(
             small_answer::<PairingHealth>(answering(StatusCode::OK, health))
                 .await
-                .is_some_and(|health| health.protocol_version == 900),
-            "a newer Server's health is read"
+                .is_some_and(|health| {
+                    health.protocol_version == 900 && health.transport_support.is_empty()
+                }),
+            "a newer Server's health is read and unknown transport features are skipped"
         );
 
-        let told = told_relays(br#"{"relays": ["https://relay.example.com"], "weather": "clear"}"#)
-            .expect("the Relays a newer Server says it Serves through are read");
+        let told = parse_pairing_update_line(
+            br#"{"direct":{"state":"future_listener_state","extra":1},"relays":["https://relay.example.com"],"transport_support":["future_h3"],"weather":"clear"}"#,
+        )
+        .expect("a newer Server's PairingUpdate with unknown direct state and transport features is read");
+        assert_eq!(told.direct, DirectListenerOffer::Unknown);
         assert_eq!(told.relays, ["https://relay.example.com"]);
+        assert!(told.transport_support.is_empty());
     }
 
     /// What each answer says of a Peer's Grant: nothing, from a Server older
@@ -1417,9 +1512,11 @@ mod tests {
                     grant.clone(),
                     |said| said.grant.grant(),
                 ),
-                stated::<OfferedRelays>(serde_json::json!({ "relays": [] }), grant, |said| {
-                    said.grant.grant()
-                }),
+                stated::<PairingUpdate>(
+                    serde_json::json!({ "direct": { "state": "closed" }, "relays": [] }),
+                    grant,
+                    |said| said.grant.grant(),
+                ),
             ]
         };
 
@@ -1446,6 +1543,7 @@ mod tests {
             protocol_version: 7,
             host: None,
             grant: StatedGrant::default(),
+            transport_support: TransportSupport::empty(),
         })
         .expect("encode a health answer");
         assert!(

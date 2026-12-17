@@ -359,6 +359,9 @@ pub struct ServerTimings {
     /// Injectable OS interface scanner for the Serving TCP listener's live
     /// direct addresses (`None` uses the production `if_addrs` scanner).
     pub direct_address_scanner: Option<SharedInterfaceScanner>,
+    /// Whether live desktop LAN discovery (per-interface mDNS advertiser +
+    /// independent browser) starts with the Server (defaults to `true`).
+    pub enable_lan_discovery: bool,
     /// The protocol the Server speaks across its Pairings, as a Peer and as
     /// a Serving Server: its version and its floor, injectable so a test can
     /// stand a Server at any release.
@@ -589,6 +592,7 @@ impl Default for ServerTimings {
             direct_address_refresh_interval:
                 crate::serving::DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL,
             direct_address_scanner: None,
+            enable_lan_discovery: true,
             pairing_protocol: PairingProtocol::CURRENT,
             direct_proxies: DirectProxies::from_environment(),
             identity_store_timeout: crate::serving::IDENTITY_STORE_TIMEOUT,
@@ -2410,6 +2414,9 @@ async fn started(
     if let Err(error) = settings_adoption.adopt(&opening_settings).await {
         tracing::error!("could not adopt Serving settings at startup: {error:#}");
         identity_admin.note_startup_failure(&error);
+    }
+    if timings.enable_lan_discovery {
+        serving.start_lan_discovery().await;
     }
 
     let (lifecycle, _) = watch::channel(LifecycleState::Starting);

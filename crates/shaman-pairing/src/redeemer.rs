@@ -38,16 +38,15 @@ use super::{
     Behind, BoxError, DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectIpOffer,
     EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER,
     GivenRelays, HostResolver, HostnameKey, Identity, IdentityMaterial, IpProvenance, Keepalive,
-    OFFERED_RELAYS_PATH, OfferedRelays, OsHostResolver, PAIRING_ANSWER_BUDGET,
-    PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth,
-    PairingProtocol, PairingUpdateStream, PairingUpdateStreamError, ParsedInvite, RelayWays,
-    STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays, ToldOffer, TransportSupport,
-    WslTransport, author_header, canonical_relay,
+    OsHostResolver, PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH,
+    PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol, PairingUpdateStream,
+    PairingUpdateStreamError, ParsedInvite, RelayWays, STREAMS_AT_ONCE, StagedDirectWay, StagedWay,
+    StoredDirectWays, ToldOffer, TransportSupport, WslTransport, author_header,
     client::{
         Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
         DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
         PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
-        dial_enrollment, first_answer, next_observation,
+        dial_enrollment_staged, first_answer, first_answer_staged_with_policy, next_observation,
     },
     compression::{self, Gunzipped},
     discovery::{
@@ -62,13 +61,12 @@ use super::{
     machine_hostname, parse_invite, passed_on, platform_wsl_transport,
     pq::AuthenticatedServerConnection,
     read_records, remove_hop_by_hop_headers, small_answer, stated_version, undelivered_or_lost,
-    validate_pairing_update, validate_remote_name, write_private_json,
+    validate_pairing_update, validate_remote_name, way_to_default_staged_way, write_private_json,
 };
 use crate::protocol::{
-    AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, MAX_TOLD_RELAY_LEN,
-    MAX_TOLD_RELAYS, PeerCapability, PeerGrant, RedeemInviteRequest, Remote, RemoteHealth,
-    RemoteRemoval, RemoteStatus, SavedIdentityDetails, SessionError, SessionErrorCode,
-    SessionTimestamp, Way,
+    AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, PeerCapability, PeerGrant,
+    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SavedIdentityDetails,
+    SessionError, SessionErrorCode, SessionTimestamp, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
@@ -461,6 +459,13 @@ impl Redeemer {
             .collect();
         let discovery =
             RemoteDiscoveryStore::load(data_dir, local_identity_pin, &committed_remotes);
+        let mut direct_dial_limits = DirectDialLimits::default();
+        direct_dial_limits.direct_attempt_timeout = direct_dial_limits
+            .direct_attempt_timeout
+            .min(timings.handshake_timeout);
+        direct_dial_limits.address_attempt_stagger = direct_dial_limits
+            .address_attempt_stagger
+            .min(timings.direct_head_start);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             protocol,
@@ -488,7 +493,7 @@ impl Redeemer {
             awaited_body_bytes: AWAITED_BODY_BYTES,
             direct_proxies: DirectProxies::from_environment(),
             host_resolver: Arc::new(OsHostResolver::default()),
-            direct_dial_limits: DirectDialLimits::default(),
+            direct_dial_limits,
             asks_gzip: true,
             relays: GivenRelays::default(),
             wsl_transport: platform_wsl_transport(),
@@ -717,6 +722,17 @@ impl Redeemer {
             .iter()
             .find(|stored| !stored.uncommitted && stored.remote.name == remote_name)
             .is_some_and(StoredRemote::direct_ways_suspended)
+    }
+
+    /// Returns whether the committed Remote `remote_name` is currently
+    /// marked [`RemoteStatus::Unavailable`].
+    pub fn is_remote_unavailable(&self, remote_name: &str) -> bool {
+        self.remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| !stored.uncommitted && stored.remote.name == remote_name)
+            .is_some_and(|stored| stored.remote.status == RemoteStatus::Unavailable)
     }
 
     /// Opens or reuses the pinned [`PairingHttpClient`] for `remote`, exposed
@@ -959,16 +975,25 @@ impl Redeemer {
             }
         }
 
-        let mut new_ways =
-            Vec::with_capacity(active_direct_ips.len() + wsl_ways.len() + reconciled_relays.len());
+        let active_direct_hostnames = stored
+            .direct_ways
+            .active_direct_hostnames(&before_remote.ways);
+
+        let mut new_ways = Vec::with_capacity(
+            active_direct_ips.len()
+                + active_direct_hostnames.len()
+                + wsl_ways.len()
+                + reconciled_relays.len(),
+        );
         new_ways.extend(active_direct_ips);
+        new_ways.extend(active_direct_hostnames);
         new_ways.extend(wsl_ways);
         new_ways.extend(reconciled_relays);
         stored.remote.ways = new_ways;
 
         // Prune withdrawn ways from `answered` while restoring surviving direct
-        // IP success order from `direct_ways.answered_direct` (for example when
-        // manual ways unsuspend after listener Close -> Open).
+        // IP and hostname success order from `direct_ways.answered_direct` (for
+        // example when manual ways unsuspend after listener Close -> Open).
         let mut new_answered = Vec::new();
         for way in &stored.answered {
             if stored.remote.ways.contains(way) && !new_answered.contains(way) {
@@ -977,11 +1002,15 @@ impl Redeemer {
         }
         if !stored.direct_ways.is_suspended() {
             for direct_key in &stored.direct_ways.answered_direct {
-                if let DirectEndpointKey::Ip(ip_key) = direct_key {
-                    let way = Way::Direct(ip_key.tcp_socket_addr());
-                    if stored.remote.ways.contains(&way) && !new_answered.contains(&way) {
-                        new_answered.push(way);
-                    }
+                let way = match direct_key {
+                    DirectEndpointKey::Ip(ip_key) => Way::Direct(ip_key.tcp_socket_addr()),
+                    DirectEndpointKey::Hostname(host_key) => Way::Hostname {
+                        host: host_key.canonical_ascii.clone(),
+                        port: host_key.ports.tcp.get(),
+                    },
+                };
+                if stored.remote.ways.contains(&way) && !new_answered.contains(&way) {
+                    new_answered.push(way);
                 }
             }
         }
@@ -1087,8 +1116,7 @@ impl Redeemer {
                 strong_client.cancel_direct_retry(true);
                 false
             } else {
-                strong_client.prune_standing_hostname(&active_hostname_keys);
-                if direct_candidates_changed {
+                let triggered = if direct_candidates_changed {
                     let active_relays: Vec<Way> = dialling_ways
                         .iter()
                         .filter(|way| matches!(way, Way::Relay(_)))
@@ -1113,7 +1141,11 @@ impl Redeemer {
                     )
                 } else {
                     false
-                }
+                };
+                // Prune withdrawn standing hostnames AFTER `retry_direct_on_changed_offer_with_lan`
+                // has atomically superseded or cancelled any in-flight retry pass (#507).
+                strong_client.prune_standing_hostname(&active_hostname_keys);
+                triggered
             }
         } else {
             false
@@ -1203,13 +1235,14 @@ impl Redeemer {
                 request.headers_mut().extend(protocol.stated());
                 request
             };
-            let answer = first_remote_answer(&*remote, &client, asking, |answer| async move {
-                match answer {
-                    Ok(response) => WayAttempt::Answered(response),
-                    Err(_) => WayAttempt::TryNext,
-                }
-            })
-            .await;
+            let answer = self
+                .ask_remote_staged(&*remote, &client, asking, |answer| async move {
+                    match answer {
+                        Ok(response) => WayAttempt::Answered(response),
+                        Err(_) => WayAttempt::TryNext,
+                    }
+                })
+                .await;
             let Ok(answered) = answer else {
                 return Err(Followed::Lost);
             };
@@ -1704,9 +1737,13 @@ impl Redeemer {
         // newer candidate is not lost if the current pass fails.
         struct SuspendedLanProbeGuard {
             state: Arc<StdMutex<crate::client::SuspendedLanProbeState>>,
+            released: bool,
         }
         impl Drop for SuspendedLanProbeGuard {
             fn drop(&mut self) {
+                if self.released {
+                    return;
+                }
                 let mut state = self
                     .state
                     .lock()
@@ -1727,8 +1764,9 @@ impl Redeemer {
             state.in_flight = true;
             state.pending_followup = false;
         }
-        let _probe_guard = SuspendedLanProbeGuard {
+        let mut probe_guard = SuspendedLanProbeGuard {
             state: Arc::clone(&client.suspended_lan_probe),
+            released: false,
         };
 
         let mut client_interest = client.interest.subscribe();
@@ -1822,6 +1860,10 @@ impl Redeemer {
                                     .lock()
                                     .expect("recovered LAN clients lock is not poisoned")
                                     .insert(PairingKey::of(&pass_remote), Arc::clone(&client));
+                                // Open `GET /v1/pairing/updates` over the proved LAN
+                                // carrier so an authenticated `Open` snapshot lands
+                                // promptly without waiting for a separate user action.
+                                self.keep_up_with(&pass_remote, &client);
                                 LanSuspendedProbeOutcome::Proved {
                                     candidate: lan_key,
                                     health: Box::new(health),
@@ -1841,40 +1883,48 @@ impl Redeemer {
                 }
             };
 
-            let outcome = tokio::select! {
+            let (outcome, client_dropped) = tokio::select! {
                 biased;
                 () = async { while client_interest.changed().await.is_ok() {} } => {
                     drop(wanted_tx);
-                    LanSuspendedProbeOutcome::Superseded
+                    (LanSuspendedProbeOutcome::Superseded, true)
                 }
                 timed = tokio::time::timeout_at(deadline, probing) => {
                     drop(wanted_tx);
-                    timed.unwrap_or_else(|_| LanSuspendedProbeOutcome::Unreached(AttemptFailures::default()))
+                    (
+                        timed.unwrap_or_else(|_| LanSuspendedProbeOutcome::Unreached(AttemptFailures::default())),
+                        false,
+                    )
                 }
             };
 
-            if matches!(
-                outcome,
-                LanSuspendedProbeOutcome::Proved { .. }
-                    | LanSuspendedProbeOutcome::Revoked
-                    | LanSuspendedProbeOutcome::Superseded
-            ) {
+            if client_dropped
+                || matches!(
+                    outcome,
+                    LanSuspendedProbeOutcome::Proved { .. } | LanSuspendedProbeOutcome::Revoked
+                )
+            {
                 return outcome;
             }
 
-            let run_followup = if !followup_used {
+            // Check `pending_followup` and release `in_flight` under ONE lock
+            // so a fresh LAN match arriving at the end of a pass (including a
+            // generation-superseded pass while the client is still alive) can
+            // never be lost between check and guard Drop (#1174).
+            let run_followup = {
                 let mut state = client
                     .suspended_lan_probe
                     .lock()
                     .expect("suspended LAN probe state lock is not poisoned");
-                if state.pending_followup {
+                if !followup_used && state.pending_followup {
                     state.pending_followup = false;
                     true
                 } else {
+                    state.in_flight = false;
+                    state.pending_followup = false;
+                    probe_guard.released = true;
                     false
                 }
-            } else {
-                false
             };
             if !run_followup {
                 return outcome;
@@ -1898,6 +1948,278 @@ impl Redeemer {
                 return outcome;
             };
             if self.is_withdrawing(&refreshed_remote) || !refreshed_remote.direct_ways_suspended() {
+                return outcome;
+            }
+            let refreshed_candidates = self.fresh_lan_candidates_for(&refreshed_remote);
+            if refreshed_candidates.is_empty() {
+                return outcome;
+            }
+            current_remote = refreshed_remote;
+            current_candidates = refreshed_candidates;
+        }
+    }
+
+    /// Runs ONE coalesced, bounded, interface-confined LAN recovery probe for a
+    /// non-suspended Remote that is currently [`RemoteStatus::Unavailable`]
+    /// (for example a relay-less Remote whose LAN IP changed — ADR-0120,
+    /// #1175).
+    ///
+    /// Guarantees:
+    /// - NEVER probes idle [`RemoteStatus::Available`] remotes or remotes that
+    ///   already have a standing direct or Relay connection.
+    /// - Shares the per-client coalesced probe latch and 4-attempt direct
+    ///   concurrency budget with [`Self::probe_suspended_remote_via_lan`].
+    /// - Installs a winning LAN carrier strictly in memory (never persisting to
+    ///   `remotes.json`), marks the Remote [`RemoteStatus::Available`], and
+    ///   opens `GET /v1/pairing/updates` over it so authoritative addresses
+    ///   refresh immediately.
+    pub async fn probe_unreachable_remote_via_lan(
+        &self,
+        remote_name: &str,
+    ) -> LanSuspendedProbeOutcome {
+        let Some(remote) = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| {
+                !stored.uncommitted
+                    && stored.remote.name == remote_name
+                    && stored.remote.status == RemoteStatus::Unavailable
+            })
+            .cloned()
+        else {
+            return LanSuspendedProbeOutcome::NotEligible;
+        };
+        if self.is_withdrawing(&remote) || remote.direct_ways_suspended() {
+            return LanSuspendedProbeOutcome::NotEligible;
+        }
+        let lan_candidates = self.fresh_lan_candidates_for(&remote);
+        if lan_candidates.is_empty() {
+            return LanSuspendedProbeOutcome::NoFreshCandidates;
+        }
+        let Ok(client) = self.pairing_client(&remote).await else {
+            return LanSuspendedProbeOutcome::NotEligible;
+        };
+        let dial_input = self.staged_dial_input_for(&remote);
+        let active_relays: Vec<Way> = remote
+            .dialling_order(self.timings.direct_address_policy)
+            .into_iter()
+            .filter(|way| matches!(way, Way::Relay(_)))
+            .collect();
+        if client.has_standing_direct_for_input(&dial_input)
+            || client.has_standing_relay(&active_relays)
+        {
+            return LanSuspendedProbeOutcome::NotEligible;
+        }
+
+        struct UnreachableLanProbeGuard {
+            state: Arc<StdMutex<crate::client::SuspendedLanProbeState>>,
+            released: bool,
+        }
+        impl Drop for UnreachableLanProbeGuard {
+            fn drop(&mut self) {
+                if self.released {
+                    return;
+                }
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("suspended LAN probe state lock is not poisoned");
+                state.in_flight = false;
+                state.pending_followup = false;
+            }
+        }
+        {
+            let mut state = client
+                .suspended_lan_probe
+                .lock()
+                .expect("suspended LAN probe state lock is not poisoned");
+            if state.in_flight {
+                state.pending_followup = true;
+                return LanSuspendedProbeOutcome::AlreadyInFlight;
+            }
+            state.in_flight = true;
+            state.pending_followup = false;
+        }
+        let mut probe_guard = UnreachableLanProbeGuard {
+            state: Arc::clone(&client.suspended_lan_probe),
+            released: false,
+        };
+
+        let mut client_interest = client.interest.subscribe();
+        let mut followup_used = false;
+        let mut current_remote = remote;
+        let mut current_candidates = lan_candidates;
+
+        loop {
+            let probe_network_gen = self.network_generation();
+            let probe_browse_gen = self.lan_discovery_cache.browse_generation();
+            let observation = client.next_observation();
+            let deadline = tokio::time::Instant::now() + client.dialer.handshake_timeout;
+            let (wanted_tx, wanted_rx) = watch::channel(());
+
+            let permits = client
+                .direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
+            let pass_remote = current_remote.clone();
+            let pass_candidates = current_candidates;
+            let probing = async {
+                let winner = crate::dial_staged_input_with_permits(
+                    crate::StagedDialInput::lan_only(pass_candidates),
+                    client.tls.clone(),
+                    client.dialer.clone(),
+                    Arc::clone(&self.host_resolver),
+                    self.direct_dial_limits,
+                    crate::Wanted(wanted_rx),
+                    Some(permits),
+                )
+                .await;
+                let winner = match winner {
+                    Ok(winner) => winner,
+                    Err(failed) => {
+                        return LanSuspendedProbeOutcome::Unreached(failed.failures);
+                    }
+                };
+                let Some(lan_key) = winner.lan_candidate else {
+                    winner.carrier.give_up();
+                    return LanSuspendedProbeOutcome::Unreached(AttemptFailures::default());
+                };
+
+                let mut health_req = Request::get("/health")
+                    .body(RequestBody::default())
+                    .expect("health request is well formed");
+                health_req.headers_mut().extend(self.protocol.stated());
+                match winner.carrier.clone().send(health_req).await {
+                    Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                        let revoked = self.record_authenticated_revocation(
+                            &pass_remote,
+                            &winner.carrier.server,
+                            None,
+                            observation,
+                        );
+                        winner.carrier.give_up();
+                        if revoked {
+                            self.hooked(|hooks| hooks.refused(self, pass_remote.server_pin));
+                        }
+                        LanSuspendedProbeOutcome::Revoked
+                    }
+                    Ok(response)
+                        if response.status().is_success()
+                            && self.protocol.speaks_with_stated(response.headers()) =>
+                    {
+                        match small_answer::<PairingHealth>(response).await {
+                            Some(health) if self.protocol.speaks_with(health.protocol_version) => {
+                                let still_valid = self.network_generation() == probe_network_gen
+                                    && self.lan_discovery_cache.browse_generation()
+                                        == probe_browse_gen
+                                    && !self.is_withdrawing(&pass_remote)
+                                    && self
+                                        .remotes
+                                        .read()
+                                        .expect("Remote record lock is not poisoned")
+                                        .iter()
+                                        .any(|stored| {
+                                            !stored.uncommitted
+                                                && same_pairing(stored, &pass_remote)
+                                                && stored.remote.status != RemoteStatus::Revoked
+                                        });
+                                if !still_valid {
+                                    winner.carrier.give_up();
+                                    return LanSuspendedProbeOutcome::Superseded;
+                                }
+                                client.install_standing_lan(lan_key, winner.carrier.clone());
+                                self.recovered_lan_clients
+                                    .lock()
+                                    .expect("recovered LAN clients lock is not poisoned")
+                                    .insert(PairingKey::of(&pass_remote), Arc::clone(&client));
+                                // Mark Available (without persisting LAN way) and
+                                // open `GET /v1/pairing/updates` over it.
+                                let _ = self.answered(
+                                    &pass_remote,
+                                    &client,
+                                    Way::Direct(lan_key.tcp_socket_addr()),
+                                    None,
+                                    RemoteStatus::Available,
+                                    observation,
+                                );
+                                LanSuspendedProbeOutcome::Proved {
+                                    candidate: lan_key,
+                                    health: Box::new(health),
+                                    carrier: Box::new(winner.carrier),
+                                }
+                            }
+                            _ => {
+                                winner.carrier.give_up();
+                                LanSuspendedProbeOutcome::IncompatibleOrRejected
+                            }
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        winner.carrier.give_up();
+                        LanSuspendedProbeOutcome::IncompatibleOrRejected
+                    }
+                }
+            };
+
+            let (outcome, client_dropped) = tokio::select! {
+                biased;
+                () = async { while client_interest.changed().await.is_ok() {} } => {
+                    drop(wanted_tx);
+                    (LanSuspendedProbeOutcome::Superseded, true)
+                }
+                timed = tokio::time::timeout_at(deadline, probing) => {
+                    drop(wanted_tx);
+                    (
+                        timed.unwrap_or_else(|_| LanSuspendedProbeOutcome::Unreached(AttemptFailures::default())),
+                        false,
+                    )
+                }
+            };
+
+            if client_dropped
+                || matches!(
+                    outcome,
+                    LanSuspendedProbeOutcome::Proved { .. } | LanSuspendedProbeOutcome::Revoked
+                )
+            {
+                return outcome;
+            }
+
+            let run_followup = {
+                let mut state = client
+                    .suspended_lan_probe
+                    .lock()
+                    .expect("suspended LAN probe state lock is not poisoned");
+                if !followup_used && state.pending_followup {
+                    state.pending_followup = false;
+                    true
+                } else {
+                    state.in_flight = false;
+                    state.pending_followup = false;
+                    probe_guard.released = true;
+                    false
+                }
+            };
+            if !run_followup {
+                return outcome;
+            }
+            followup_used = true;
+
+            let Some(refreshed_remote) = self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned")
+                .iter()
+                .find(|stored| {
+                    !stored.uncommitted
+                        && same_pairing(stored, &current_remote)
+                        && stored.remote.status == RemoteStatus::Unavailable
+                })
+                .cloned()
+            else {
+                return outcome;
+            };
+            if self.is_withdrawing(&refreshed_remote) || refreshed_remote.direct_ways_suspended() {
                 return outcome;
             }
             let refreshed_candidates = self.fresh_lan_candidates_for(&refreshed_remote);
@@ -2087,6 +2409,13 @@ impl Redeemer {
             chosen
         };
         let ways = ordered_ways(&offered, &chosen)?;
+        let raw_staged: Vec<StagedWay> = if invite.staged_ways.is_empty() {
+            ways.iter().filter_map(way_to_default_staged_way).collect()
+        } else {
+            invite.staged_ways.clone()
+        };
+        let staged_ways = reorder_staged_ways_to_match(&raw_staged, &ways);
+        let initial_direct_ways = StoredDirectWays::from_staged_ways(&staged_ways, policy);
         let replaced = redemption.replacing.then_some(invite.server_pin);
         if let Some(name) = request.name.as_deref() {
             validate_remote_name(name)?;
@@ -2106,12 +2435,14 @@ impl Redeemer {
             hostname: None,
             offer: None,
         };
-        let (enrolled, prepared_identity) = dial_enrollment(
-            &ways,
+        let (enrolled, prepared_identity) = dial_enrollment_staged(
+            &staged_ways,
             invite.server_pin,
             &invite.token,
             &identity,
             self.way_dialer(invite.server_pin),
+            Arc::clone(&self.host_resolver),
+            self.direct_dial_limits,
             self.protocol,
             &prepare,
         )
@@ -2142,7 +2473,14 @@ impl Redeemer {
         // startup `drop_uncommitted` discards it cleanly (ADR-0066 as amended
         // by #1171).
         let offer_id = offer.as_ref().map(|offer| offer.id);
-        let generation = self.persist_remote(&remote, invite.server_pin, offer, replaced, epoch)?;
+        let generation = self.persist_remote(
+            &remote,
+            invite.server_pin,
+            offer,
+            replaced,
+            epoch,
+            initial_direct_ways,
+        )?;
 
         let commit = EnrollmentRequest {
             protocol_version: self.protocol.version,
@@ -2150,12 +2488,14 @@ impl Redeemer {
             hostname: Some(redemption.peer_name.unwrap_or_else(machine_hostname)),
             offer: offer_id,
         };
-        let (enrolled, committed_identity) = match dial_enrollment(
-            &remote.ways,
+        let (enrolled, committed_identity) = match dial_enrollment_staged(
+            &staged_ways,
             invite.server_pin,
             &invite.token,
             &identity,
             self.way_dialer(invite.server_pin),
+            Arc::clone(&self.host_resolver),
+            self.direct_dial_limits,
             self.protocol,
             &commit,
         )
@@ -2175,6 +2515,19 @@ impl Redeemer {
         // stands, and is answered as made — unless the key it was made under
         // was given up meanwhile, which took its record with it.
         let replaced = self.committed(generation, replaced, epoch, grant, saved_identity)?;
+        let committed_stored = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .find(|stored| {
+                stored.generation == generation && stored.server_pin == invite.server_pin
+            })
+            .cloned();
+        if let Some(committed_stored) = committed_stored {
+            let seq = self.next_discovery_update_seq();
+            let _ = self.apply_staged_commit_discovery(&committed_stored, epoch, seq, &enrolled);
+        }
         self.keep_only_offer(invite.server_pin, offer_id);
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
@@ -2344,16 +2697,20 @@ impl Redeemer {
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         let protocol = self.protocol;
+        let resolver = Arc::clone(&self.host_resolver);
+        let mut dial_limits = self.direct_dial_limits;
+        dial_limits.direct_attempt_timeout = dial_limits.direct_attempt_timeout.min(deadline);
         let direct_budget = Arc::new(tokio::sync::Semaphore::new(max_concurrent_direct.max(1)));
         let deadline_at = tokio::time::Instant::now() + deadline;
         let probes = remote.remote.ways.iter().map(|way| {
             let client = Arc::clone(&client);
             let direct_budget = Arc::clone(&direct_budget);
+            let resolver = Arc::clone(&resolver);
             async move {
                 if !client.dialer.dials(way) {
                     return (way.clone(), WayStanding::NotDialled);
                 }
-                let _permit = if matches!(way, Way::Direct(_)) {
+                let _permit = if matches!(way, Way::Direct(_) | Way::Hostname { .. }) {
                     match tokio::time::timeout_at(deadline_at, direct_budget.acquire_owned()).await
                     {
                         Ok(Ok(permit)) => Some(permit),
@@ -2369,30 +2726,54 @@ impl Redeemer {
                     request.headers_mut().extend(protocol.stated());
                     request
                 };
-                let probe =
-                    first_answer(&client, std::slice::from_ref(way), asking, |answer| async {
-                        match answer {
-                            Ok(response) if response.status().is_success() => {
-                                match small_answer::<PairingHealth>(response).await {
-                                    Some(_) => WayAttempt::Answered(()),
-                                    None => WayAttempt::TryNext,
-                                }
+                let judge = |answer: std::result::Result<Answer, Unanswered>| async {
+                    match answer {
+                        Ok(response) if response.status().is_success() => {
+                            match small_answer::<PairingHealth>(response).await {
+                                Some(_) => WayAttempt::Answered(()),
+                                None => WayAttempt::TryNext,
                             }
-                            // The way reaches the Serving Server, which
-                            // refused one side as behind: that is the
-                            // Remote's standing, not the way's.
-                            Ok(response) if response.status() == StatusCode::CONFLICT => {
-                                match small_answer::<SessionError>(response).await {
-                                    Some(error) if behind_status(error.code).is_some() => {
-                                        WayAttempt::Answered(())
-                                    }
-                                    _ => WayAttempt::TryNext,
-                                }
-                            }
-                            Ok(_) | Err(_) => WayAttempt::TryNext,
                         }
-                    });
-                let standing = match tokio::time::timeout_at(deadline_at, probe).await {
+                        // The way reaches the Serving Server, which
+                        // refused one side as behind: that is the
+                        // Remote's standing, not the way's.
+                        Ok(response) if response.status() == StatusCode::CONFLICT => {
+                            match small_answer::<SessionError>(response).await {
+                                Some(error) if behind_status(error.code).is_some() => {
+                                    WayAttempt::Answered(())
+                                }
+                                _ => WayAttempt::TryNext,
+                            }
+                        }
+                        Ok(_) | Err(_) => WayAttempt::TryNext,
+                    }
+                };
+                let probe_result = if let Some(staged) = way_to_default_staged_way(way)
+                    && matches!(way, Way::Hostname { .. })
+                {
+                    let input =
+                        crate::StagedDialInput::from_staged_ways_and_lan(&[staged], Vec::new());
+                    tokio::time::timeout_at(
+                        deadline_at,
+                        first_answer_staged_with_policy(
+                            &client,
+                            &input,
+                            &resolver,
+                            dial_limits,
+                            DeliveryPolicy::Repeatable,
+                            asking,
+                            judge,
+                        ),
+                    )
+                    .await
+                } else {
+                    tokio::time::timeout_at(
+                        deadline_at,
+                        first_answer(&client, std::slice::from_ref(way), asking, judge),
+                    )
+                    .await
+                };
+                let standing = match probe_result {
                     Ok(Ok(_)) => WayStanding::Answering,
                     Ok(Err(NoAnswer::Unreached(failures)))
                         if matches!(failures.primary(), PrimaryUnreached::WrongPin) =>
@@ -2498,8 +2879,8 @@ impl Redeemer {
             *request.headers_mut() = parts.headers.clone();
             passed_on(request, added.clone())
         };
-        let answered =
-            first_remote_answer_with_policy(&remote, &client, policy, asking, |answer| {
+        let answered = self
+            .ask_remote_staged_with_policy(&remote, &client, policy, asking, |answer| {
                 let client = client.clone();
                 async move { judge_carried(answer, policy, client) }
             })
@@ -2644,7 +3025,7 @@ impl Redeemer {
             request.headers_mut().extend(protocol.stated());
             request
         };
-        let withdrawal = first_remote_answer(remote, &client, asking, |answer| async move {
+        let withdrawal = self.ask_remote_staged(remote, &client, asking, |answer| async move {
             match answer {
                 Ok(response) if response.status().is_success() => WayAttempt::Answered(()),
                 Ok(_) | Err(_) => WayAttempt::TryNext,
@@ -3032,7 +3413,7 @@ impl Redeemer {
         status: RemoteStatus,
         observation: u64,
     ) -> bool {
-        self.record_remote_state(remote, status, None, observation)
+        self.record_remote_state(remote, status, None, None, observation)
     }
 
     fn record_remote_connection(
@@ -3040,9 +3421,10 @@ impl Redeemer {
         remote: &StoredRemote,
         status: RemoteStatus,
         way: Way,
+        direct_key: Option<DirectEndpointKey>,
         observation: u64,
     ) -> bool {
-        self.record_remote_state(remote, status, Some(way), observation)
+        self.record_remote_state(remote, status, Some(way), direct_key, observation)
     }
 
     /// Records an authenticated revocation ONLY when proven to come from the
@@ -3061,7 +3443,8 @@ impl Redeemer {
         if server.fingerprint() != remote.server_pin {
             return false;
         }
-        let revoked = self.record_remote_state(remote, RemoteStatus::Revoked, way, observation);
+        let revoked =
+            self.record_remote_state(remote, RemoteStatus::Revoked, way, None, observation);
         if revoked {
             self.discovery
                 .lock()
@@ -3088,23 +3471,21 @@ impl Redeemer {
         remote: &StoredRemote,
         client: &Arc<PairingHttpClient>,
         way: Way,
+        direct_key: Option<DirectEndpointKey>,
         status: RemoteStatus,
         observation: u64,
     ) -> bool {
-        let current = self.record_remote_connection(remote, status, way, observation);
+        let current = self.record_remote_connection(remote, status, way, direct_key, observation);
         if current && status == RemoteStatus::Available {
             self.keep_up_with(remote, client);
         }
         current
     }
 
-    /// Follows over `client`, where nothing follows it there yet, what the
-    /// Remote `remote` tells of the Relays it Serves through: its Relay ways
-    /// keep up with what it tells, as it is connected to and then each time
-    /// that changes, for as long as anything asks the Remote through
-    /// `client`. Where following ends because the answer it rode ended, or
-    /// no way carried it, it is followed again once the Remote next answers,
-    /// at once where it has answered meanwhile.
+    /// Follows over `client`, where nothing follows it there yet, the Remote's
+    /// live `GET /v1/pairing/updates` stream: its direct ways, hostnames,
+    /// Relays, grant, pair-back offer, and discovery secret keep up with every
+    /// change for as long as anything asks the Remote through `client`.
     fn keep_up_with(&self, remote: &StoredRemote, client: &Arc<PairingHttpClient>) {
         client.answers.fetch_add(1, Ordering::SeqCst);
         if !client.begin_following() {
@@ -3115,7 +3496,6 @@ impl Redeemer {
 
     async fn keep_up(self, mut remote: StoredRemote, client: Arc<PairingHttpClient>) {
         let held = Arc::downgrade(&client);
-        let mut interest = client.interest.subscribe();
         let mut asking = Some(client);
         while let Some(client) = asking.take() {
             let answers = client.answers.load(Ordering::SeqCst);
@@ -3123,7 +3503,7 @@ impl Redeemer {
                 return;
             }
             match self
-                .follow_told(&mut remote, client, &held, &mut interest)
+                .follow_staged_pairing_updates(&mut remote, client)
                 .await
             {
                 Followed::LetGo => return,
@@ -3145,171 +3525,6 @@ impl Redeemer {
                 asking = Some(client);
             }
         }
-    }
-
-    /// Asks the Remote `remote` through `client` which Relays it Serves
-    /// through, and takes up what it tells: first holding `client` until the
-    /// Remote has told it once — as it does at once, so within the handshake
-    /// timeout — so what it tells as it is connected to is taken up however
-    /// soon what connected lets it go; and then, holding nothing, each change
-    /// it tells, until nothing asks the Remote through the client any longer
-    /// (`interest`) or its Pairing no longer stands as it did. Renamed
-    /// meanwhile, it is followed on under its new name.
-    async fn follow_told(
-        &self,
-        remote: &mut StoredRemote,
-        client: Arc<PairingHttpClient>,
-        held: &Weak<PairingHttpClient>,
-        interest: &mut watch::Receiver<()>,
-    ) -> Followed {
-        let protocol = self.protocol;
-        // `client`, and with it the interest in the Remote that keeps its
-        // connections, is held no longer than this: a probe that lets the
-        // Remote go at once leaves it in view for the handshake timeout at
-        // most, and over a connection already standing, for no longer than
-        // its answer takes.
-        let first = tokio::time::timeout(self.timings.handshake_timeout, async {
-            let asking = || {
-                let mut request = Request::get(OFFERED_RELAYS_PATH)
-                    .body(RequestBody::default())
-                    .expect("asking which Relays are offered is well formed");
-                request.headers_mut().extend(protocol.stated());
-                request
-            };
-            let answer = first_remote_answer(&*remote, &client, asking, |answer| async move {
-                match answer {
-                    Ok(response) => WayAttempt::Answered(response),
-                    Err(_) => WayAttempt::TryNext,
-                }
-            })
-            .await;
-            let Ok(answered) = answer else {
-                return Err(Followed::Lost);
-            };
-            let response = answered.value;
-            if response.status() == StatusCode::UNAUTHORIZED
-                && self.record_authenticated_revocation(
-                    remote,
-                    &answered.server,
-                    Some(answered.way),
-                    answered.observation,
-                )
-            {
-                self.refused_by(remote);
-            }
-            // Nothing is taken up of a Remote too old to be spoken with, nor
-            // of one that refuses this side as too old for it.
-            if !response.status().is_success() || !protocol.speaks_with_stated(response.headers()) {
-                return Err(Followed::Refused);
-            }
-            // What the Remote grants is read as the version it speaks says.
-            let spoken =
-                crate::speaking::stated_version(response.headers()).unwrap_or(protocol.version);
-            let mut told = Telling::new(response.into_body());
-            let relays = told.next().await?;
-            Ok((told, relays, spoken))
-        })
-        .await;
-        let (mut told, said, spoken) = match first {
-            Ok(Ok(first)) => first,
-            Ok(Err(followed)) => return followed,
-            Err(_) => return Followed::Lost,
-        };
-        if !self.take_up_told(remote, held, &said, spoken) {
-            return Followed::LetGo;
-        }
-        self.hooked(|hooks| hooks.told(self, &*remote, &client, said.offer));
-        drop(client);
-        let mut pairings = self.pairing_changes();
-        loop {
-            tokio::select! {
-                biased;
-                () = async { while interest.changed().await.is_ok() {} } => return Followed::LetGo,
-                changed = pairings.changed() => {
-                    if changed.is_err() || !self.still_followed(remote, held) {
-                        return Followed::LetGo;
-                    }
-                }
-                said = told.next() => match said {
-                    Ok(said) if self.take_up_told(remote, held, &said, spoken) => {
-                        if let Some(client) = held.upgrade() {
-                            self.hooked(|hooks| hooks.told(self, &*remote, &client, said.offer));
-                        }
-                    }
-                    Ok(_) => return Followed::LetGo,
-                    Err(followed) => return followed,
-                },
-            }
-        }
-    }
-
-    /// Takes up what the Remote `followed` `said`, as it told over `client`:
-    /// its Relay ways come to be those it Serves through — each it
-    /// had already where it was, and the rest after them — its direct ways
-    /// stay as its Invite gave them, the ways that last answered are
-    /// those of them that still stand, and this Server may do there what it
-    /// says it may. Taken up only while `client` is the
-    /// one this Server asks the Remote through and the Remote's Pairing
-    /// stands as it did, answering whether they do: what was told over an
-    /// earlier client, or under an earlier Pairing, is never taken up after
-    /// what was told since, since following over one client ends before the
-    /// next is made. It holds at once, and is stored soon after
-    /// ([`Self::store_told_soon`]).
-    fn take_up_told(
-        &self,
-        followed: &mut StoredRemote,
-        client: &Weak<PairingHttpClient>,
-        said: &OfferedRelays,
-        spoken: u32,
-    ) -> bool {
-        let _changing = self.changing();
-        let clients = self
-            .remote_clients
-            .lock()
-            .expect("Remote client lock is not poisoned");
-        let mut remotes = self
-            .remotes
-            .write()
-            .expect("Remote record lock is not poisoned");
-        let Some(index) = renamed_followed_at(&clients, &remotes, followed, client) else {
-            return false;
-        };
-        let stored = &mut remotes[index];
-        let before = stored.remote.clone();
-        stored.remote.ways = kept_up_with_policy(
-            &before.ways,
-            &said.relays,
-            self.timings.direct_address_policy,
-        );
-        stored.remote.hear_grant(said.grant.grant_spoken_at(spoken));
-        let StoredRemote {
-            remote, answered, ..
-        } = stored;
-        answered.retain(|way| remote.ways.contains(way));
-        let changed = *remote != before;
-        *followed = stored.clone();
-        drop((remotes, clients));
-        {
-            let mut told = self
-                .grants_told
-                .lock()
-                .expect("Grant told epoch lock is not poisoned");
-            let epoch = told.entry(PairingKey::of(followed)).or_default();
-            *epoch = epoch.wrapping_add(1);
-        }
-        if changed {
-            self.told.unstored.store(true, Ordering::SeqCst);
-        }
-        drop(_changing);
-        self.note_grant_said();
-        if !changed {
-            return true;
-        }
-        self.told_changes
-            .send_modify(|changes| *changes = changes.wrapping_add(1));
-        self.note_listing_change();
-        self.schedule_told_store();
-        true
     }
 
     /// Takes up what the Remote `remote` said, answering a probe begun at
@@ -3522,8 +3737,14 @@ impl Redeemer {
         remote: &StoredRemote,
         status: RemoteStatus,
         answered: Option<Way>,
+        direct_key: Option<DirectEndpointKey>,
         observation: u64,
     ) -> bool {
+        // Ephemeral LAN matches carry `Way::Direct(_)` with `direct_key: None`
+        // and MUST never be persisted to `stored.answered` or `answered_direct`.
+        let persistent_answered = answered.filter(|way| {
+            !(matches!(way, Way::Direct(_) | Way::Hostname { .. }) && direct_key.is_none())
+        });
         // A Remote this Server is removing or has removed takes no more status writes.
         if self.is_withdrawing(remote) {
             return false;
@@ -3542,9 +3763,13 @@ impl Redeemer {
                 Some(stored) => (
                     true,
                     stored.remote.status == status
-                        && answered.as_ref().is_none_or(|way| {
+                        && persistent_answered.as_ref().is_none_or(|way| {
                             !stored.remote.ways.contains(way)
                                 || stored.answered.first() == Some(way)
+                        })
+                        && direct_key.as_ref().is_none_or(|dk| {
+                            !stored.direct_ways.tracked
+                                || stored.direct_ways.answered_direct.first() == Some(dk)
                         }),
                 ),
             }
@@ -3602,16 +3827,14 @@ impl Redeemer {
             stored.remote.status = status;
             // A way the Remote no longer offers — dropped as it answered — is
             // remembered as answering no longer.
-            if let Some(way) = answered.filter(|way| stored.remote.ways.contains(way)) {
+            if let Some(way) = persistent_answered.filter(|way| stored.remote.ways.contains(way)) {
                 stored.answered.retain(|known| *known != way);
-                stored.answered.insert(0, way.clone());
-                if let Way::Direct(addr) = way
-                    && stored.direct_ways.tracked
-                    && let Ok(offer) =
-                        DirectIpOffer::from_socket_addr(addr, self.timings.direct_address_policy)
-                {
-                    stored.direct_ways.note_direct_success(offer.direct_key());
-                }
+                stored.answered.insert(0, way);
+            }
+            if let Some(dk) = direct_key.clone()
+                && stored.direct_ways.tracked
+            {
+                stored.direct_ways.note_direct_success(dk);
             }
             applied = true;
             Ok(())
@@ -3655,68 +3878,73 @@ impl Redeemer {
             },
             Revoked,
         }
-        let ways = remote
-            .dialling_order(client.dialer.direct_address_policy)
-            .into_iter()
-            .filter(|way| client.dialer.dials(way))
-            .collect::<Vec<_>>();
-        let answered = first_answer(&client, &ways, asking, |answer| async {
-            match answer {
-                Ok(response) if response.status().is_success() => {
-                    match small_answer::<PairingHealth>(response).await {
-                        // Judged against this side's floor, as the Remote
-                        // judged this side against its own in answering.
-                        Some(health) => {
-                            let (status, grant) = if protocol.speaks_with(health.protocol_version) {
-                                (
-                                    RemoteStatus::Available,
-                                    health.grant.grant_spoken_at(health.protocol_version),
-                                )
-                            } else {
-                                (RemoteStatus::Behind, None)
-                            };
-                            WayAttempt::Answered(ProbeAnswer::Health {
+        let input = self.staged_dial_input_for(remote);
+        let answered = first_answer_staged_with_policy(
+            &client,
+            &input,
+            &self.host_resolver,
+            self.direct_dial_limits,
+            DeliveryPolicy::Repeatable,
+            asking,
+            |answer| async {
+                match answer {
+                    Ok(response) if response.status().is_success() => {
+                        match small_answer::<PairingHealth>(response).await {
+                            // Judged against this side's floor, as the Remote
+                            // judged this side against its own in answering.
+                            Some(health) => {
+                                let (status, grant) =
+                                    if protocol.speaks_with(health.protocol_version) {
+                                        (
+                                            RemoteStatus::Available,
+                                            health.grant.grant_spoken_at(health.protocol_version),
+                                        )
+                                    } else {
+                                        (RemoteStatus::Behind, None)
+                                    };
+                                WayAttempt::Answered(ProbeAnswer::Health {
+                                    health: Box::new(RemoteHealth {
+                                        protocol_version: Some(health.protocol_version),
+                                        status,
+                                        unreachable: None,
+                                        host: health.host,
+                                        wrong_pin: false,
+                                    }),
+                                    grant,
+                                })
+                            }
+                            None => WayAttempt::Rejected(PairingFailure::new(
+                                SessionErrorCode::PairingConnectionFailed,
+                                "Remote returned an invalid health response",
+                            )),
+                        }
+                    }
+                    Ok(response) if response.status() == StatusCode::CONFLICT => {
+                        let stated = stated_version(response.headers());
+                        let status = small_answer::<SessionError>(response)
+                            .await
+                            .and_then(|error| behind_status(error.code));
+                        match status {
+                            Some(status) => WayAttempt::Answered(ProbeAnswer::Health {
                                 health: Box::new(RemoteHealth {
-                                    protocol_version: Some(health.protocol_version),
+                                    protocol_version: stated,
                                     status,
                                     unreachable: None,
-                                    host: health.host,
+                                    host: None,
                                     wrong_pin: false,
                                 }),
-                                grant,
-                            })
-                        }
-                        None => WayAttempt::Rejected(PairingFailure::new(
-                            SessionErrorCode::PairingConnectionFailed,
-                            "Remote returned an invalid health response",
-                        )),
-                    }
-                }
-                Ok(response) if response.status() == StatusCode::CONFLICT => {
-                    let stated = stated_version(response.headers());
-                    let status = small_answer::<SessionError>(response)
-                        .await
-                        .and_then(|error| behind_status(error.code));
-                    match status {
-                        Some(status) => WayAttempt::Answered(ProbeAnswer::Health {
-                            health: Box::new(RemoteHealth {
-                                protocol_version: stated,
-                                status,
-                                unreachable: None,
-                                host: None,
-                                wrong_pin: false,
+                                grant: None,
                             }),
-                            grant: None,
-                        }),
-                        None => WayAttempt::TryNext,
+                            None => WayAttempt::TryNext,
+                        }
                     }
+                    Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
+                        WayAttempt::Answered(ProbeAnswer::Revoked)
+                    }
+                    Ok(_) | Err(_) => WayAttempt::TryNext,
                 }
-                Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
-                    WayAttempt::Answered(ProbeAnswer::Revoked)
-                }
-                Ok(_) | Err(_) => WayAttempt::TryNext,
-            }
-        })
+            },
+        )
         .await
         .map_err(|no_answer| match no_answer {
             NoAnswer::Refused(failure) => ProbeConnectionError::Failure(failure),
@@ -3764,6 +3992,7 @@ impl Redeemer {
                     remote,
                     &client,
                     answered.way,
+                    answered.direct_key,
                     health.status,
                     answered.observation,
                 ) && health.status == RemoteStatus::Available
@@ -3888,12 +4117,17 @@ impl Redeemer {
         let checks = connections
             .iter()
             .map(|connection| connection.check(health_request(), deadline));
-        let (mut checked, hostname_checked) = futures_util::future::join(
-            futures_util::future::join_all(checks),
-            client.check_standing_hostname(health_request(), deadline),
-        )
-        .await;
+        let (mut checked, hostname_checked, lan_checked, staged_dials_checked) =
+            futures_util::future::join4(
+                futures_util::future::join_all(checks),
+                client.check_standing_hostname(health_request(), deadline),
+                client.check_standing_lan(health_request(), deadline),
+                client.check_in_flight_staged_dials(deadline),
+            )
+            .await;
         checked.push(hostname_checked);
+        checked.push(lan_checked);
+        checked.extend(staged_dials_checked);
         let count = |kind| checked.iter().filter(|checked| **checked == kind).count();
         let abandoned = count(CheckedConnection::Abandoned);
         if abandoned > 0 {
@@ -3914,6 +4148,7 @@ impl Redeemer {
     ) -> std::result::Result<http::Response<RemoteBody>, PairingFailure> {
         let Answered {
             way,
+            direct_key,
             server,
             observation,
             value: response,
@@ -3952,11 +4187,25 @@ impl Redeemer {
         // floor this side states has refused already, doing nothing; this
         // is for one that does not.
         if !self.protocol.speaks_with_stated(response.headers()) {
-            self.answered(remote, client, way, RemoteStatus::Behind, observation);
+            self.answered(
+                remote,
+                client,
+                way,
+                direct_key,
+                RemoteStatus::Behind,
+                observation,
+            );
             return Err(Behind::Server.refusal());
         }
         if response.status() != StatusCode::CONFLICT {
-            self.answered(remote, client, way, RemoteStatus::Available, observation);
+            self.answered(
+                remote,
+                client,
+                way,
+                direct_key,
+                RemoteStatus::Available,
+                observation,
+            );
             return Ok(response);
         }
         let (parts, body) = response.into_parts();
@@ -3974,7 +4223,7 @@ impl Redeemer {
             .ok()
             .and_then(|error| behind_status(error.code))
             .unwrap_or(RemoteStatus::Available);
-        self.answered(remote, client, way, status, observation);
+        self.answered(remote, client, way, direct_key, status, observation);
         Ok(http::Response::from_parts(parts, RemoteBody::whole(body)))
     }
 
@@ -3988,6 +4237,7 @@ impl Redeemer {
         offer: Option<StoredMadeOffer>,
         replaced: Option<Fingerprint>,
         epoch: u64,
+        direct_ways: StoredDirectWays,
     ) -> std::result::Result<u64, PairingFailure> {
         let generation = self.change_remotes(|remotes| {
             if self.identity_epoch.load(Ordering::Acquire) != epoch {
@@ -4007,7 +4257,7 @@ impl Redeemer {
                 generation,
                 offer,
                 uncommitted: true,
-                direct_ways: StoredDirectWays::default(),
+                direct_ways,
             });
             Ok(generation)
         })?;
@@ -4196,8 +4446,9 @@ impl Redeemer {
         Ok(())
     }
 
-    /// Asks the Remote `remote` through `client`, as [`first_remote_answer`]
-    /// does, for whatever attaches to the redeemer to say over the Pairing.
+    /// Asks the Remote `remote` through `client`, using the shared staged
+    /// direct/LAN/WSL/Relay scheduler, for whatever attaches to the redeemer to
+    /// say over the Pairing.
     pub async fn ask_over<T, F, Fut>(
         &self,
         remote: &StoredRemote,
@@ -4209,10 +4460,88 @@ impl Redeemer {
         F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
         Fut: Future<Output = WayAttempt<T>>,
     {
-        first_remote_answer(remote, client, asking, judging)
+        self.ask_remote_staged(remote, client, asking, judging)
             .await
             .map(|answered| (answered.way, answered.value))
     }
+
+    async fn ask_remote_staged<T, F, Fut>(
+        &self,
+        remote: &StoredRemote,
+        client: &PairingHttpClient,
+        asking: impl FnMut() -> Request<RequestBody>,
+        judging: F,
+    ) -> std::result::Result<Answered<T>, PairingFailure>
+    where
+        F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
+        Fut: Future<Output = WayAttempt<T>>,
+    {
+        self.ask_remote_staged_with_policy(
+            remote,
+            client,
+            DeliveryPolicy::Repeatable,
+            asking,
+            judging,
+        )
+        .await
+    }
+
+    async fn ask_remote_staged_with_policy<T, F, Fut>(
+        &self,
+        remote: &StoredRemote,
+        client: &PairingHttpClient,
+        policy: DeliveryPolicy,
+        asking: impl FnMut() -> Request<RequestBody>,
+        judging: F,
+    ) -> std::result::Result<Answered<T>, PairingFailure>
+    where
+        F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
+        Fut: Future<Output = WayAttempt<T>>,
+    {
+        let input = self.staged_dial_input_for(remote);
+        match first_answer_staged_with_policy(
+            client,
+            &input,
+            &self.host_resolver,
+            self.direct_dial_limits,
+            policy,
+            asking,
+            judging,
+        )
+        .await
+        {
+            Ok(answered) => Ok(answered),
+            Err(NoAnswer::Refused(failure)) => Err(failure),
+            Err(NoAnswer::Uncertain) => Err(undelivered_or_lost(false)),
+            Err(NoAnswer::Unreached(failures)) => Err(remote_unreached_failure(&failures)),
+        }
+    }
+}
+
+fn reorder_staged_ways_to_match(staged: &[StagedWay], ordered: &[Way]) -> Vec<StagedWay> {
+    let mut remaining = staged.to_vec();
+    let mut out = Vec::with_capacity(staged.len());
+    for way in ordered {
+        if let Some(pos) = remaining
+            .iter()
+            .position(|candidate| match (candidate, way) {
+                (StagedWay::Direct(StagedDirectWay::Ip(ip)), Way::Direct(addr)) => {
+                    ip.tcp_socket_addr() == *addr
+                }
+                (StagedWay::Direct(StagedDirectWay::Hostname(h)), Way::Hostname { host, port }) => {
+                    h.ports.tcp.get() == *port
+                        && h.host.canonical_ascii().eq_ignore_ascii_case(host)
+                }
+                (StagedWay::Wsl { port: a }, Way::Wsl { port: b }) => a == b,
+                (StagedWay::Relay(a), Way::Relay(b)) => a == b,
+                _ => false,
+            })
+        {
+            out.push(remaining.remove(pos));
+        }
+    }
+    out.extend(remaining);
+    out
 }
 
 /// How many requests this Server asks of one Remote at once, by default,
@@ -4370,7 +4699,7 @@ impl StoredRemote {
             match way {
                 Way::Wsl { port } => out.push(StagedWay::Wsl { port }),
                 Way::Relay(relay) => out.push(StagedWay::Relay(relay)),
-                Way::Direct(_) | Way::Unknown => {}
+                Way::Direct(_) | Way::Hostname { .. } | Way::Unknown => {}
             }
         }
         out
@@ -4461,7 +4790,7 @@ pub enum PairingUpdateApplyOutcome {
 
 fn direct_ways_of(ways: &[Way]) -> Vec<Way> {
     ways.iter()
-        .filter(|way| matches!(way, Way::Direct(_)))
+        .filter(|way| matches!(way, Way::Direct(_) | Way::Hostname { .. }))
         .cloned()
         .collect()
 }
@@ -4514,62 +4843,6 @@ pub enum Followed {
     Lost,
 }
 
-/// What a Serving Server tells of the Relays it Serves through, over the
-/// answer it holds open: a line for each telling.
-pub struct Telling<B = AnswerBody> {
-    answer: B,
-    /// What has come of the next telling so far.
-    coming: Vec<u8>,
-}
-
-impl<B: http_body::Body<Data = Bytes> + Unpin> Telling<B> {
-    fn new(answer: B) -> Self {
-        Self {
-            answer,
-            coming: Vec::new(),
-        }
-    }
-
-    /// What is told next, once the whole of the telling has come. Let go of
-    /// before then, it loses nothing of what is coming.
-    async fn next(&mut self) -> std::result::Result<OfferedRelays, Followed> {
-        loop {
-            // A telling ends within the budget, or not at all.
-            let within = self.coming.len().min(PAIRING_ANSWER_BUDGET + 1);
-            if let Some(end) = self.coming[..within].iter().position(|byte| *byte == b'\n') {
-                let told = self.coming.drain(..=end).collect::<Vec<_>>();
-                return told_relays(&told[..end]).ok_or(Followed::Refused);
-            }
-            if self.coming.len() > PAIRING_ANSWER_BUDGET {
-                return Err(Followed::Refused);
-            }
-            match self.answer.frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        self.coming.extend_from_slice(&data);
-                    }
-                }
-                Some(Err(_)) | None => return Err(Followed::Lost),
-            }
-        }
-    }
-}
-
-/// What `told` says of the Relays a Serving Server Serves through, where it
-/// says so as one does: no more than [`MAX_TOLD_RELAYS`] of them, each once,
-/// each address no longer than [`MAX_TOLD_RELAY_LEN`] and written the one way
-/// a Relay's address is.
-pub fn told_relays(told: &[u8]) -> Option<OfferedRelays> {
-    let said: OfferedRelays = serde_json::from_slice(told).ok()?;
-    let well_told = said.relays.len() <= MAX_TOLD_RELAYS
-        && said.relays.iter().collect::<HashSet<_>>().len() == said.relays.len()
-        && said
-            .relays
-            .iter()
-            .all(|relay| relay.len() <= MAX_TOLD_RELAY_LEN && canonical_relay(relay));
-    well_told.then_some(said)
-}
-
 /// A Remote's `ways` keeping up with `relays`, the Relays its Serving Server
 /// says it Serves through: its eligible direct ways normalized under
 /// [`DirectAddressPolicy::STANDARD`], WSL ways as they are, each Relay way
@@ -4581,6 +4854,7 @@ pub fn kept_up(ways: &[Way], relays: &[String]) -> Vec<Way> {
 
 /// Like [`kept_up`], applying `policy` when normalizing and filtering direct
 /// ways.
+#[cfg(test)]
 pub fn kept_up_with_policy(
     ways: &[Way],
     relays: &[String],
@@ -4731,54 +5005,7 @@ fn remote_unreached_failure(failures: &AttemptFailures) -> PairingFailure {
     }
 }
 
-/// Asks `remote` as [`first_answer`] does, by those of its ways this Server
-/// dials ([`WayDialer::dials`]), in the order each kind is dialled in.
-///
-/// Failed identity checks during connection attempts (wrong pin, unsupported
-/// identity strategy, or failed proof) stay local to those attempts and report
-/// `PairingConnectionFailed` when no way succeeds — never
-/// `PairingAuthenticationFailed` — so only an authenticated HTTP 401 from the
-/// pinned Serving Server can mark a Pairing revoked.
-pub async fn first_remote_answer<T, F, Fut>(
-    remote: &StoredRemote,
-    client: &PairingHttpClient,
-    asking: impl FnMut() -> Request<RequestBody>,
-    judging: F,
-) -> std::result::Result<Answered<T>, PairingFailure>
-where
-    F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
-    Fut: Future<Output = WayAttempt<T>>,
-{
-    first_remote_answer_with_policy(remote, client, DeliveryPolicy::Repeatable, asking, judging)
-        .await
-}
-
-/// Like [`first_remote_answer`], enforcing `policy` between connecting and
-/// delivering via [`super::client::first_answer_with_policy`].
-pub async fn first_remote_answer_with_policy<T, F, Fut>(
-    remote: &StoredRemote,
-    client: &PairingHttpClient,
-    policy: DeliveryPolicy,
-    asking: impl FnMut() -> Request<RequestBody>,
-    judging: F,
-) -> std::result::Result<Answered<T>, PairingFailure>
-where
-    F: FnMut(std::result::Result<Answer, Unanswered>) -> Fut,
-    Fut: Future<Output = WayAttempt<T>>,
-{
-    let ways = remote
-        .dialling_order(client.dialer.direct_address_policy)
-        .into_iter()
-        .filter(|way| client.dialer.dials(way))
-        .collect::<Vec<_>>();
-    match super::client::first_answer_with_policy(client, &ways, policy, asking, judging).await {
-        Ok(answered) => Ok(answered),
-        Err(NoAnswer::Refused(failure)) => Err(failure),
-        Err(NoAnswer::Uncertain) => Err(undelivered_or_lost(false)),
-        Err(NoAnswer::Unreached(failures)) => Err(remote_unreached_failure(&failures)),
-    }
-}
-
+/// Ordered ways for an Invite redemption.
 pub fn ordered_ways(
     offered: &[Way],
     chosen: &[Way],
@@ -5126,8 +5353,10 @@ mod tests {
 
     /// The Invite of `serving`, offering `way`.
     fn invited(serving: &IdentityMaterial, way: Way) -> ParsedInvite {
+        let staged_ways = way_to_default_staged_way(&way).into_iter().collect();
         ParsedInvite {
             ways: vec![way],
+            staged_ways,
             server_pin: serving.fingerprint(),
             token: crate::invite_v2::InviteToken::from_bytes([7; 32]),
             hostname: "workstation".to_owned(),
@@ -5556,8 +5785,14 @@ mod tests {
     #[test]
     fn only_relays_told_as_a_serving_server_tells_them_are_taken_up() {
         let told = |relays: serde_json::Value| {
-            told_relays(&serde_json::to_vec(&serde_json::json!({ "relays": relays })).unwrap())
-                .map(|said| said.relays)
+            let line = serde_json::to_vec(&serde_json::json!({
+                "direct": { "state": "open_unavailable", "hostnames": null },
+                "relays": relays,
+            }))
+            .unwrap();
+            let update: crate::PairingUpdate = serde_json::from_slice(&line).ok()?;
+            validate_pairing_update(&update).ok()?;
+            Some(update.relays)
         };
         assert_eq!(
             told(serde_json::json!(["https://relay.example.com"])),
@@ -5587,38 +5822,43 @@ mod tests {
             None,
             "a Relay told twice"
         );
-        let many = (0..=MAX_TOLD_RELAYS)
+        let many = (0..=crate::protocol::MAX_TOLD_RELAYS)
             .map(|relay| format!("https://relay{relay}.example.com"))
             .collect::<Vec<_>>();
-        assert!(told(serde_json::json!(many[..MAX_TOLD_RELAYS])).is_some());
+        assert!(told(serde_json::json!(many[..crate::protocol::MAX_TOLD_RELAYS])).is_some());
         assert_eq!(told(serde_json::json!(many)), None, "too many Relays told");
         let long = format!(
             "https://relay.example.com/{}",
-            "a".repeat(MAX_TOLD_RELAY_LEN)
+            "a".repeat(crate::protocol::MAX_TOLD_RELAY_LEN)
         );
         assert_eq!(told(serde_json::json!([long])), None, "too long an address");
-        assert_eq!(
-            told_relays(br#"{"relays":[],"ways":["192.0.2.1:7000"]}"#).map(|said| said.relays),
-            Some(Vec::new()),
-            "nothing but Relays is taken up: what else a newer Server tells is passed over"
+        let with_extra: crate::PairingUpdate = serde_json::from_slice(
+            br#"{"direct":{"state":"open_unavailable","hostnames":null},"relays":[],"future_field":["192.0.2.1:7000"]}"#,
+        )
+        .unwrap();
+        assert!(validate_pairing_update(&with_extra).is_ok());
+        assert_eq!(with_extra.relays, Vec::<String>::new());
+        assert!(
+            serde_json::from_slice::<crate::PairingUpdate>(b"not what a Serving Server says")
+                .is_err()
         );
-        assert!(told_relays(b"not what a Serving Server says").is_none());
     }
 
-    /// Nothing a Serving Server tells of its Relays is taken in past the
+    /// Nothing a Serving Server tells in a PairingUpdate is taken in past the
     /// budget, however it comes: in one piece or across several, ending its
     /// line or not.
     #[tokio::test]
     async fn no_telling_is_taken_in_past_the_budget() {
         let telling = |pieces: Vec<Vec<u8>>| {
-            Telling::new(http_body_util::StreamBody::new(stream::iter(
+            PairingUpdateStream::new(http_body_util::StreamBody::new(stream::iter(
                 pieces.into_iter().map(|piece| {
                     Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from(piece)))
                 }),
             )))
         };
-        let told = br#"{"relays":["https://relay.example.com"]}"#;
-        let mut whole = vec![b' '; PAIRING_ANSWER_BUDGET - told.len()];
+        let told =
+            br#"{"direct":{"state":"open_unavailable","hostnames":null},"relays":["https://relay.example.com"]}"#;
+        let mut whole = vec![b' '; PAIRING_ANSWER_BUDGET - told.len() - 1];
         whole.extend_from_slice(told);
         whole.push(b'\n');
         let (first, rest) = whole.split_at(PAIRING_ANSWER_BUDGET / 2);
@@ -5633,17 +5873,23 @@ mod tests {
         );
 
         let mut past = vec![b' '; PAIRING_ANSWER_BUDGET];
-        past.extend_from_slice(b"{\"relays\":[]}\n");
+        past.extend_from_slice(
+            b"{\"direct\":{\"state\":\"open_unavailable\",\"hostnames\":null},\"relays\":[]}\n",
+        );
         for pieces in [
             vec![
                 vec![b' '; PAIRING_ANSWER_BUDGET],
-                b"{\"relays\":[]}\n".to_vec(),
+                b"{\"direct\":{\"state\":\"open_unavailable\",\"hostnames\":null},\"relays\":[]}\n"
+                    .to_vec(),
             ],
             vec![past],
             vec![vec![b' '; PAIRING_ANSWER_BUDGET + 1]],
         ] {
             assert!(
-                matches!(telling(pieces).next().await, Err(Followed::Refused)),
+                matches!(
+                    telling(pieces).next().await,
+                    Err(PairingUpdateStreamError::Invalid(_))
+                ),
                 "a telling past the budget is refused"
             );
         }
@@ -5712,6 +5958,7 @@ mod tests {
                     &client,
                     Answered {
                         way: way.clone(),
+                        direct_key: None,
                         server: server_auth.clone(),
                         observation: obs1,
                         value: conflict(mismatch),
@@ -5728,6 +5975,7 @@ mod tests {
                 &client,
                 Answered {
                     way,
+                    direct_key: None,
                     server: server_auth,
                     observation: obs2,
                     value: conflict(vec![b' '; PAIRING_ANSWER_BUDGET + 1]),
@@ -5860,7 +6108,7 @@ mod tests {
             .with_direct_proxies(DirectProxies::given("", ""))
             .way_dialer(serving.fingerprint());
         let enrollment_token = crate::invite_v2::InviteToken::from_bytes([9; 32]);
-        let _ = dial_enrollment(
+        let _ = crate::client::dial_enrollment(
             &[way],
             serving.fingerprint(),
             &enrollment_token,
@@ -5947,7 +6195,7 @@ mod tests {
                         PAIRING_PROTOCOL_HEADER,
                         PairingProtocol::CURRENT.header_value(),
                     );
-                    if request.uri().path() == OFFERED_RELAYS_PATH {
+                    if request.uri().path() == PAIRING_UPDATES_PATH {
                         let telling = stream::unfold(
                             (says.subscribe(), true),
                             |(mut says, first)| async move {
@@ -5955,6 +6203,7 @@ mod tests {
                                     says.changed().await.ok()?;
                                 }
                                 let mut told = says.borrow_and_update().clone()?;
+                                told["direct"] = serde_json::json!({ "state": "open_unavailable", "hostnames": null });
                                 told["relays"] = serde_json::json!([]);
                                 let line = http_body::Frame::data(Bytes::from(format!("{told}\n")));
                                 Some((Ok::<_, BoxError>(line), (says, false)))
@@ -6427,7 +6676,7 @@ mod tests {
                         PAIRING_PROTOCOL_HEADER,
                         PairingProtocol::CURRENT.header_value(),
                     );
-                    if request.uri().path() == OFFERED_RELAYS_PATH {
+                    if request.uri().path() == PAIRING_UPDATES_PATH {
                         let telling = stream::unfold(
                             (says.subscribe(), true),
                             |(mut says, first)| async move {
@@ -6435,6 +6684,7 @@ mod tests {
                                     says.changed().await.ok()?;
                                 }
                                 let mut told = says.borrow_and_update().clone()?;
+                                told["direct"] = serde_json::json!({ "state": "open_unavailable", "hostnames": null });
                                 told["relays"] = serde_json::json!([]);
                                 let line = http_body::Frame::data(Bytes::from(format!("{told}\n")));
                                 Some((Ok::<_, BoxError>(line), (says, false)))
@@ -6607,10 +6857,10 @@ mod tests {
                     .body(Full::new(Bytes::from(body.to_string())))
                     .unwrap();
             }
-            if request.uri().path() == OFFERED_RELAYS_PATH {
+            if request.uri().path() == PAIRING_UPDATES_PATH {
                 return answer
                     .body(Full::new(Bytes::from(
-                        "{\"relays\":[],\"capabilities\":[\"sessions:read\",\"sessions:operate\"],\"posture_ceiling\":\"ask\"}\n",
+                        "{\"direct\":{\"state\":\"open_unavailable\",\"hostnames\":null},\"relays\":[],\"capabilities\":[\"sessions:read\",\"sessions:operate\"],\"posture_ceiling\":\"ask\"}\n",
                     )))
                     .unwrap();
             }
@@ -6803,9 +7053,11 @@ mod tests {
                     .body(Full::new(Bytes::from(body.to_string())))
                     .unwrap();
             }
-            if request.uri().path() == OFFERED_RELAYS_PATH {
+            if request.uri().path() == PAIRING_UPDATES_PATH {
                 return answer
-                    .body(Full::new(Bytes::from_static(b"{\"relays\":[]}\n")))
+                    .body(Full::new(Bytes::from_static(
+                        b"{\"direct\":{\"state\":\"open_unavailable\",\"hostnames\":null},\"relays\":[]}\n",
+                    )))
                     .unwrap();
             }
             answer.body(Full::new(Bytes::from_static(b"ok"))).unwrap()
@@ -7246,11 +7498,11 @@ mod tests {
                             .body(Full::new(Bytes::from(body.to_string())))
                             .unwrap();
                     }
-                    if request.uri().path() == OFFERED_RELAYS_PATH {
+                    if request.uri().path() == PAIRING_UPDATES_PATH {
                         return base
                             .status(StatusCode::OK)
                             .body(Full::new(Bytes::from_static(
-                                b"{\"relays\":[],\"capabilities\":[],\"posture_ceiling\":\"ask\"}\n",
+                                b"{\"direct\":{\"state\":\"open_unavailable\",\"hostnames\":null},\"relays\":[],\"capabilities\":[],\"posture_ceiling\":\"ask\"}\n",
                             )))
                             .unwrap();
                     }
@@ -8326,6 +8578,7 @@ mod tests {
             hostname: "workstation".to_owned(),
             server_pin: serving.fingerprint(),
             token: crate::new_token(),
+            staged_ways: Vec::new(),
             ways: vec![
                 Way::Direct("[fe80::1]:7777".parse().unwrap()),
                 Way::Direct("169.254.1.2:7777".parse().unwrap()),
@@ -8397,6 +8650,7 @@ mod tests {
             hostname: "workstation".to_owned(),
             server_pin: serving.fingerprint(),
             token: crate::new_token(),
+            staged_ways: Vec::new(),
             ways: vec![
                 Way::Direct("[fe80::1]:7777".parse().unwrap()),
                 Way::Direct("169.254.1.2:7777".parse().unwrap()),
@@ -8553,6 +8807,7 @@ mod tests {
                     crate::protocol::PostureCeiling::Ask,
                 )
                 .into(),
+                transport_support: TransportSupport::empty(),
             })
             .unwrap(),
         )
@@ -8950,7 +9205,7 @@ mod tests {
         assert_eq!(
             redeemer
                 .ingest_lan_discovery(&ObservedLanService {
-                    instance_name: inst,
+                    instance_name: inst.clone(),
                     tcp_port: lan_addr.port(),
                     udp_port: None,
                     addresses: vec![lan_addr.ip()],
@@ -9081,7 +9336,7 @@ mod tests {
         assert_eq!(
             redeemer
                 .ingest_lan_discovery(&ObservedLanService {
-                    instance_name: inst,
+                    instance_name: inst.clone(),
                     tcp_port: lan_addr.port(),
                     udp_port: None,
                     addresses: vec![lan_addr.ip()],
@@ -9120,6 +9375,7 @@ mod tests {
                 }),
             ],
             relays: vec![],
+            allow_unchosen_relays: false,
         };
 
         let client = redeemer.pairing_client(&stored).await.ok().unwrap();
@@ -9318,7 +9574,7 @@ mod tests {
         assert_eq!(
             redeemer
                 .ingest_lan_discovery(&ObservedLanService {
-                    instance_name: inst,
+                    instance_name: inst.clone(),
                     tcp_port: lan_addr.port(),
                     udp_port: None,
                     addresses: vec![lan_addr.ip()],
@@ -9330,13 +9586,17 @@ mod tests {
             1
         );
 
-        // 1. Idle remote (no standing Relay connection): MUST NOT start a probe!
+        // 1. Idle remote (no standing Relay connection): MUST NOT start a probe
+        //    even when a fresh LAN candidate is present!
         assert!(
             !redeemer.trigger_lan_upgrade_on_active_relay("workstation"),
             "idle remote must not be probed"
         );
 
-        // 2. Establish an active standing Relay connection by asking the Remote.
+        // 2. Clear the LAN cache temporarily so the initial request establishes
+        //    an active standing Relay connection, then ingest the fresh LAN match
+        //    while the Relay is standing.
+        redeemer.lan_discovery_cache.on_interface_removed(lo.index);
         let Carried::Answered(first_resp) = redeemer
             .ask_remote(
                 "workstation",
@@ -9354,6 +9614,22 @@ mod tests {
         };
         assert_eq!(first_resp.status(), StatusCode::OK);
         assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+
+        let browse_gen = redeemer.lan_discovery_cache.browse_generation();
+        assert_eq!(
+            redeemer
+                .ingest_lan_discovery(&ObservedLanService {
+                    instance_name: inst,
+                    tcp_port: lan_addr.port(),
+                    udp_port: None,
+                    addresses: vec![lan_addr.ip()],
+                    interface: lo.clone(),
+                    ttl: tokio::time::Duration::from_secs(60),
+                    browse_generation: browse_gen,
+                })
+                .admitted,
+            1
+        );
 
         // 3. Now trigger LAN upgrade on active Relay -> MUST start ONE bounded pass
         //    and promote future requests onto the ephemeral LAN carrier!
@@ -9703,7 +9979,7 @@ mod tests {
         assert_eq!(
             redeemer
                 .ingest_lan_discovery(&ObservedLanService {
-                    instance_name: inst,
+                    instance_name: inst.clone(),
                     tcp_port: lan_addr.port(),
                     udp_port: None,
                     addresses: vec![lan_addr.ip()],
@@ -9843,6 +10119,7 @@ mod tests {
                 })
                 .collect(),
             relays: vec![],
+            allow_unchosen_relays: false,
         };
 
         let (tx1, rx1) = watch::channel(());
@@ -10108,8 +10385,9 @@ mod tests {
                 .contains_key(&PairingKey::of(&stored))
         );
 
-        // 4. An authenticated reopening PairingUpdate releases the strong
-        //    recovered_lan_clients entry cleanly.
+        // 4. An authenticated reopening PairingUpdate on the active stream
+        //    releases the strong recovered_lan_clients entry cleanly.
+        let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
         let reopen_update = StagedPairingUpdate {
             direct: crate::DirectListenerOffer::Open {
                 addresses: vec![

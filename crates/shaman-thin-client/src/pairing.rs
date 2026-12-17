@@ -218,7 +218,7 @@ pub(crate) async fn confirm(
     remote_name: &str,
     device_name: &str,
 ) -> PairingOutcome {
-    let mut invite = match shaman_pairing::invite_v2::parse_user_invite_v2(text) {
+    let mut invite = match shaman_pairing::invite_v2::parse_staged_user_invite_v2(text) {
         Ok(invite) => ParsedInvite::from(invite),
         Err(error) => {
             return PairingOutcome::Failed {
@@ -259,6 +259,9 @@ pub(crate) async fn confirm(
         .into_iter()
         .filter(|way| dialled(way, policy))
         .collect();
+    invite
+        .staged_ways
+        .retain(|way| !matches!(way, shaman_pairing::StagedWay::Wsl { .. }));
     if invite.ways.is_empty() {
         return PairingOutcome::Failed {
             message: "This invite offers no way a phone can dial.".to_owned(),
@@ -549,6 +552,9 @@ fn held_as(inner: &Inner, invite: &ParsedInvite) -> Option<String> {
 fn dialled(way: &Way, policy: DirectAddressPolicy) -> bool {
     match way {
         Way::Direct(address) => policy.is_eligible_socket_addr(*address),
+        Way::Hostname { host, port } => {
+            *port != 0 && shaman_pairing::DirectHostname::parse(host).is_ok()
+        }
         Way::Relay(_) => true,
         Way::Wsl { .. } | Way::Unknown => false,
     }
@@ -682,9 +688,9 @@ mod tests {
                         .to_owned(),
             }
         );
-        // Frozen unknown-only-ways v2 invite (types 6 and 200) must also yield
+        // Frozen unknown-only-ways v2 invite (types 16 and 200) must also yield
         // NewerVersion with the phone's local-update message.
-        let unknown_only_v2 = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEDAGAICAPEAO4LVNFRS25RS";
+        let unknown_only_v2 = "shaman-v2-GMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZUIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRALMZ2XI5LSMUWW63TMPEIAGAICAPEAO4LVNFRS25RS";
         assert_eq!(
             read_categorised(&core.inner, unknown_only_v2),
             CategorisedInviteReading::Unreadable {

@@ -450,9 +450,8 @@ impl ThinClient {
         directive
     }
 
-    /// Enables or disables staged Phase 1 LAN discovery activation. Default is
-    /// `false` until the coordinated cutover (#1177); tests enable it
-    /// explicitly.
+    /// Enables or disables Phase 1 LAN discovery (defaults to `true` after
+    /// the coordinated cutover, #1177).
     pub fn set_lan_discovery_staged_enabled(&self, enabled: bool) -> LanDiscoveryDirective {
         self.inner.lan_discovery.set_staged_enabled(enabled)
     }
@@ -497,9 +496,22 @@ impl ThinClient {
     /// scheduling bounded coalesced upgrade or suspended-listener recovery
     /// where changed.
     pub fn report_lan_discovery_resolved(&self, service: LanResolvedService) -> LanIngestReport {
-        self.inner
-            .lan_discovery
-            .ingest_resolved(service, self.runtime().handle())
+        let handle = self.runtime().handle().clone();
+        let inner = Arc::clone(&self.inner);
+        let on_recovered: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |remote_name| {
+            let inner = Arc::clone(&inner);
+            handle.spawn(async move {
+                let _ = inner
+                    .listing
+                    .try_again(&remote_name, inner.timings.check_deadline)
+                    .await;
+            });
+        });
+        self.inner.lan_discovery.ingest_resolved(
+            service,
+            self.runtime().handle(),
+            Some(on_recovered),
+        )
     }
 
     /// Handles a Bonjour service removal / goodbye callback, fenced by
@@ -915,10 +927,12 @@ impl ThinClient {
                 let now = told_ways(&inner.remotes.held());
                 inner.remotes.refresh();
                 inner.listing.records_changed();
-                for (name, ways) in &now {
-                    if seen.get(name) != Some(ways) {
-                        // Expire prior check results when a Remote's ways
-                        // change rather than running automatic probes
+                for (name, (generation, ways)) in &now {
+                    if seen.get(name).is_some_and(|(prior_gen, prior_ways)| {
+                        prior_gen == generation && prior_ways != ways
+                    }) {
+                        // Expire prior check results when an existing Remote's
+                        // ways change rather than running automatic probes
                         // (ADR-0124).
                         inner.remotes.forget_ways(name);
                     }
@@ -1116,9 +1130,16 @@ fn discovery_state(
 }
 
 /// The ways of each Remote of `held`, by its name.
-fn told_ways(held: &[shaman_pairing::StoredRemote]) -> HashMap<String, Vec<shaman_protocol::Way>> {
+fn told_ways(
+    held: &[shaman_pairing::StoredRemote],
+) -> HashMap<String, (u64, Vec<shaman_protocol::Way>)> {
     held.iter()
-        .map(|stored| (stored.remote.name.clone(), stored.remote.ways.clone()))
+        .map(|stored| {
+            (
+                stored.remote.name.clone(),
+                (stored.generation, stored.remote.ways.clone()),
+            )
+        })
         .collect()
 }
 
@@ -2694,13 +2715,17 @@ mod tests {
             DiscoveryApplyOutcome::Applied
         );
 
-        // Even with an eligible Remote and foreground active, staged_enabled=false keeps browsing off.
+        // With an eligible Remote and foreground active, Phase 1 cutover enables browsing by default.
         core.came_to_front();
-        assert!(!core.lan_discovery_directive().should_browse);
+        let d_active = core.lan_discovery_directive();
+        assert!(d_active.should_browse);
+        let gen1 = d_active.browse_generation;
 
-        // 3. Enable staged discovery: directive instructs Swift to browse now.
+        // Disabling via set_lan_discovery_staged_enabled(false) stops browsing cleanly, and re-enabling resumes.
+        assert!(!core.set_lan_discovery_staged_enabled(false).should_browse);
         let d_active = core.set_lan_discovery_staged_enabled(true);
         assert!(d_active.should_browse);
+        assert!(d_active.browse_generation > gen1);
         let gen1 = d_active.browse_generation;
 
         // 4. Match before resolve: valid instance matches (case-insensitively),

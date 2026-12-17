@@ -382,7 +382,7 @@ fn shaman_pairing_wire_routes() -> BTreeSet<String> {
 }
 
 fn offered_relays() -> Request<Full<axum::body::Bytes>> {
-    stated(Method::GET, "/v1/pairing/offered-relays")
+    stated(Method::GET, "/v1/pairing/updates")
 }
 
 #[tokio::test]

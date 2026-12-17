@@ -404,6 +404,7 @@ pub(crate) fn only_local(ways: &[Way], dialled_relay: impl Fn(&str) -> bool) -> 
         Way::Direct(address) => {
             shaman_pairing::DirectAddressPolicy::STANDARD.is_eligible_socket_addr(*address)
         }
+        Way::Hostname { .. } => true,
         Way::Relay(relay) => dialled_relay(relay),
         Way::Wsl { .. } | Way::Unknown => false,
     });

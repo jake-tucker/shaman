@@ -270,7 +270,6 @@ pub(super) fn staged_pairing_updates_stream_with_limit(
 /// protocol version compatibility, refuses non-enrolled peers with `401`, and
 /// streams complete `application/x-ndjson` `StagedPairingUpdate` lines bounded
 /// to 64 KiB.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn tell_staged_pairing_updates(
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
@@ -511,10 +510,7 @@ mod tests {
         ways: Vec<Way>,
     ) {
         let issued = serving
-            .issue_invite(IssueInviteRequest {
-                ways,
-                grant: grant.into(),
-            })
+            .issue_invite(IssueInviteRequest::offering(ways).granting(grant))
             .await
             .unwrap_or_else(|e| panic!("issue invite failed: {}", e.message));
         let parsed = parse_invite(&issued.invite)
@@ -648,14 +644,8 @@ mod tests {
         let secret_v1 = first.discovery_secret.clone().unwrap();
 
         // 4. Open wildcard TCP listener on port 0 + configure a bare hostname
-        // and an explicit-port hostname -> Peer A receives Open snapshot with
-        // actual bound port!
-        serving
-            .set_staged_configured_hostnames(vec![
-                HostnameSpec::parse("Workstation.Example").unwrap(),
-                HostnameSpec::parse("Edge.Example:8443").unwrap(),
-            ])
-            .unwrap();
+        // and an explicit-port hostname via ServingSettings -> Peer A receives
+        // Open snapshot with actual bound port!
         serving
             .adopt(ServingSettings {
                 enabled: true,
@@ -663,6 +653,10 @@ mod tests {
                 port: 0,
                 bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 relays: Vec::new(),
+                hostnames: vec![
+                    "Workstation.Example".to_owned(),
+                    "Edge.Example:8443".to_owned(),
+                ],
                 ..ServingSettings::default()
             })
             .await

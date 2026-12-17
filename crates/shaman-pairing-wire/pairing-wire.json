@@ -1,6 +1,6 @@
 {
-  "protocol_version": 150,
-  "protocol_floor": 147,
+  "protocol_version": 151,
+  "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
       "encoding": "text",
@@ -113,10 +113,10 @@
         }
       }
     },
-    "GET /v1/pairing/offered-relays": {
+    "GET /v1/pairing/updates": {
       "answer": {
         "lines": {
-          "$ref": "#/$defs/OfferedRelays"
+          "$ref": "#/$defs/PairingUpdate"
         }
       }
     },
@@ -4802,6 +4802,144 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "DirectHostname": {
+      "type": "string"
+    },
+    "DirectHostnameOffer": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/DirectHostname"
+        },
+        "tcp": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "udp": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "host",
+        "tcp"
+      ]
+    },
+    "DirectIpOffer": {
+      "type": "object",
+      "properties": {
+        "ip": {
+          "type": "string",
+          "format": "ip"
+        },
+        "tcp": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "udp": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "ip",
+        "tcp"
+      ]
+    },
+    "DirectListenerOffer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "closed"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hostnames": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/DirectHostnameOffer"
+              }
+            },
+            "state": {
+              "type": "string",
+              "const": "open_unavailable"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "x-always-written": [
+            "state",
+            "hostnames"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "addresses": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DirectIpOffer"
+              }
+            },
+            "hostnames": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DirectHostnameOffer"
+              }
+            },
+            "state": {
+              "type": "string",
+              "const": "open"
+            }
+          },
+          "required": [
+            "state",
+            "addresses",
+            "hostnames"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DirectoryListing": {
       "type": "object",
       "properties": {
@@ -4988,6 +5126,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "discovery_secret": {
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -9921,49 +10065,6 @@
         }
       ]
     },
-    "OfferedRelays": {
-      "type": "object",
-      "properties": {
-        "relays": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "offer": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ToldOffer"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "capabilities": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/PeerCapability"
-          }
-        },
-        "posture_ceiling": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/PostureCeiling"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "relays"
-      ]
-    },
     "PairingHealth": {
       "type": "object",
       "properties": {
@@ -10000,10 +10101,80 @@
               "type": "null"
             }
           ]
+        },
+        "transport_support": {
+          "$ref": "#/$defs/TransportSupport",
+          "default": []
         }
       },
       "required": [
         "protocol_version"
+      ],
+      "x-always-written": [
+        "protocol_version",
+        "transport_support"
+      ]
+    },
+    "PairingUpdate": {
+      "type": "object",
+      "properties": {
+        "direct": {
+          "$ref": "#/$defs/DirectListenerOffer"
+        },
+        "relays": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "offer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToldOffer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/PeerCapability"
+          }
+        },
+        "posture_ceiling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostureCeiling"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "discovery_secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transport_support": {
+          "$ref": "#/$defs/TransportSupport",
+          "default": []
+        }
+      },
+      "required": [
+        "direct",
+        "relays"
+      ],
+      "x-always-written": [
+        "direct",
+        "relays",
+        "transport_support"
       ]
     },
     "PathStyle": {
@@ -18841,6 +19012,19 @@
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "TransportFeature": {
+      "type": "string",
+      "enum": [
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "TransportSupport": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TransportFeature"
+      }
     },
     "Turn": {
       "type": "object",

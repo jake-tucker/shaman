@@ -187,29 +187,28 @@ async fn a_stored_plain_relay_elsewhere_is_kept_undialled_and_offered_to_nobody_
         .await
         .ask_first_line(
             Request::builder()
-                .uri("/v1/pairing/offered-relays")
+                .uri("/v1/pairing/updates")
                 .header("x-shaman-protocol-version", PROTOCOL_VERSION)
                 .body(Full::new(axum::body::Bytes::new()))
                 .unwrap(),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    let told: serde_json::Value = serde_json::from_slice(&told).unwrap();
+    assert_eq!(told["relays"], json!([relay.address()]));
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&told).unwrap(),
-        json!({
-            "relays": [relay.address()],
-            "capabilities": [
-                "sessions:read",
-                "sessions:operate",
-                "filesystem:read",
-                "usage:read",
-                "forge:read",
-                "forge:write",
-                "agents:remote",
-            ],
-            "posture_ceiling": "unrestricted",
-        })
+        told["capabilities"],
+        json!([
+            "sessions:read",
+            "sessions:operate",
+            "filesystem:read",
+            "usage:read",
+            "forge:read",
+            "forge:write",
+            "agents:remote",
+        ])
     );
+    assert_eq!(told["posture_ceiling"], "unrestricted");
     laptop.wait_for_remote(RemoteStatus::Available).await;
     elsewhere.assert_never_dialled().await;
 
@@ -264,6 +263,8 @@ async fn an_invite_of_every_relay_leaves_a_stored_plain_one_out() {
         .client
         .offer_invite(OfferInviteRequest {
             addresses: false,
+            hostnames: Vec::new(),
+            manual_addresses: Vec::new(),
             relays: InviteRelays::Every,
             wsl: None,
             grant: Default::default(),
@@ -333,6 +334,7 @@ async fn a_pairing_stored_with_a_plain_relay_way_stands_and_is_reached_by_its_ot
         .restart_having_stored("remotes.json", |stored| {
             stored[0]["ways"] = json!([ways[0]]);
             stored[0]["answered"] = json!([ways[0]]);
+            stored[0].as_object_mut().unwrap().remove("direct_ways");
         })
         .await;
     let health = laptop.client.probe_remote(REMOTE).await.unwrap();

@@ -54,7 +54,7 @@ use shaman_identity::{
 };
 use shaman_pairing::{
     DirectAddressPolicy, MAX_DIRECT_ADDRESSES,
-    invite_v2::{InviteToken, InviteV2, encode_invite_v2_with_policy},
+    invite_v2::InviteToken,
     pq::{
         AuthenticatedPeerConnection, ClientEligibility,
         interactive::{CanonicalRelayAddress, DesktopInteractiveCoordinator, INTERACTIVE_ALPN},
@@ -73,9 +73,9 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use crate::{
     pairing::{
         Behind, ByteStream, CONNECTION_WINDOW, Carried, EnrollmentPhase, EnrollmentRequest,
-        EnrollmentResponse, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, ForwardedPeer,
-        GivenRelays, IdentityMaterial, Keepalive, Liveness, MAX_PEER_NAME_CHARS, MULTIPLEXED,
-        OFFERED_RELAYS_PATH, OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER,
+        FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, ForwardedPeer, GivenRelays,
+        IdentityMaterial, Keepalive, Liveness, MAX_PEER_NAME_CHARS, MULTIPLEXED,
+        PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH,
         PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol,
         ParsedInvite, Preface, Redeemer, RelayWays, STREAM_WINDOW, STREAMS_IN_ALL, VmId,
         WslListener, WslTransport, author_header, compression, internal_pairing_failure,
@@ -265,14 +265,18 @@ pub(crate) struct ServingController {
     /// through and it has logged in at, as its Relays last said, which it
     /// tells its Peers of.
     offered_relays: Arc<watch::Sender<Vec<String>>>,
-    /// Staged persistent configured hostnames (`serving.hostnames` / `/serve`,
-    /// ADR-0119, #506/#507/#1176) advertised independently of automatic IP
-    /// scans in `StagedPairingUpdate`.
+    /// Persistent configured hostnames (`serving.hostnames` / `/serve`,
+    /// ADR-0119, #506/#507/#1176/#1177) advertised independently of automatic IP
+    /// scans in `PairingUpdate` and pair-back offers.
     configured_hostnames: Arc<watch::Sender<Vec<shaman_pairing::HostnameSpec>>>,
-    /// Staged independent transport feature support set advertised on
-    /// `StagedPairingUpdate` (always empty in Phase 1 production, separate from
-    /// grants; Spec #1168).
+    /// Independent transport feature support set advertised on `PairingUpdate`
+    /// and `/health` (always empty in Phase 1 production, separate from grants;
+    /// Spec #1168).
     transport_support: Arc<watch::Sender<shaman_pairing::TransportSupport>>,
+    /// Live `serving.discovery` flag controlling LAN advertisement (ADR-0120).
+    discovery_enabled: Arc<watch::Sender<bool>>,
+    /// Running desktop LAN advertiser + independent browser coordinator.
+    lan_discovery: Arc<Mutex<Option<crate::lan_discovery::LiveLanDiscovery>>>,
     /// The offer to pair back: what is under way of the offers this Server
     /// holds and has made, beside the records of them on its Peers and
     /// Remotes, attached to the redeemer by its hooks.
@@ -1272,6 +1276,7 @@ impl ServingController {
             ceilings,
         };
         let relays = redeemer.relays();
+        let configured_hostnames = Arc::new(watch::channel(Vec::new()).0);
         let offering = pair_back::Offering {
             invites: invites.clone(),
             peers: peers.clone(),
@@ -1279,6 +1284,7 @@ impl ServingController {
             listening: listening.clone(),
             direct_addresses: direct_addresses.clone(),
             direct_address_policy,
+            configured_hostnames: configured_hostnames.clone(),
             wsl_listening: wsl_listening.clone(),
             wsl_peers: wsl_peers.clone(),
             serving: serving.clone(),
@@ -1324,10 +1330,12 @@ impl ServingController {
             awaiting_revocation: Arc::default(),
             forwarded_author_proof: URL_SAFE_NO_PAD.encode(new_token().as_bytes()).into(),
             offered_relays,
-            configured_hostnames: Arc::new(watch::channel(Vec::new()).0),
+            configured_hostnames,
             transport_support: Arc::new(
                 watch::channel(shaman_pairing::TransportSupport::empty()).0,
             ),
+            discovery_enabled: Arc::new(watch::channel(true).0),
+            lan_discovery: Arc::new(Mutex::new(None)),
             pair_back,
             offered_direct_address_policy,
             channel: None,
@@ -1544,6 +1552,7 @@ impl ServingController {
             wsl_peers: self.wsl_peers.clone(),
             serving: self.serving.clone(),
             offered_relays: self.offered_relays.clone(),
+            configured_hostnames: self.configured_hostnames.clone(),
             relays: self.relays.clone(),
             protocol: self.protocol,
         }
@@ -1791,6 +1800,93 @@ impl ServingController {
             let _ = self.direct_addresses.refresh().await;
         }
         let wsl_listening = self.wsl_listening.borrow().clone();
+
+        let has_structured_extras = !request.configured_hostnames.is_empty()
+            || !request.invite_only_hostnames.is_empty()
+            || !request.manual_addresses.is_empty();
+        if has_structured_extras {
+            let mut automatic_ips = Vec::new();
+            let mut relays = Vec::new();
+            let mut wsl_port = None;
+            for way in &request.ways {
+                if let Some(offered) = self.offered(way, &listening, &wsl_listening)? {
+                    match offered {
+                        Way::Direct(addr) => automatic_ips.push(addr),
+                        Way::Relay(relay) => relays.push(relay),
+                        Way::Wsl { port } => wsl_port = Some(port),
+                        Way::Hostname { .. } | Way::Unknown => {}
+                    }
+                }
+            }
+            let listener_ports = match &listening {
+                ListenerState::Open { address, .. } => std::num::NonZeroU16::new(address.port())
+                    .map(shaman_pairing::DirectPorts::tcp_only),
+                ListenerState::Off => {
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::InvalidInviteWays,
+                        "the serving listener is off, so an invite offers no direct hostnames \
+                         or manual addresses; offer the relays it serves through, or turn the \
+                         listener on",
+                    ));
+                }
+                ListenerState::Failed { reason } => {
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::InvalidInviteWays,
+                        format!(
+                            "the serving listener is not listening ({reason}), so an invite \
+                             offers no direct hostnames or manual addresses; offer the relays it \
+                             serves through"
+                        ),
+                    ));
+                }
+            };
+            let parse_hostnames = |raw: &[String]| -> std::result::Result<
+                Vec<shaman_pairing::HostnameSpec>,
+                PairingFailure,
+            > {
+                raw.iter()
+                    .map(|entry| {
+                        shaman_pairing::HostnameSpec::parse(entry).map_err(|err| {
+                            PairingFailure::new(
+                                SessionErrorCode::InvalidInviteWays,
+                                format!("invalid hostname `{entry}`: {err}"),
+                            )
+                        })
+                    })
+                    .collect()
+            };
+            let persistent_hostnames = parse_hostnames(&request.configured_hostnames)?;
+            let invite_only_hostnames = parse_hostnames(&request.invite_only_hostnames)?;
+            let manual_ips = request
+                .manual_addresses
+                .iter()
+                .map(|entry| {
+                    shaman_pairing::ManualIpEndpoint::parse(entry, self.direct_address_policy)
+                        .map_err(|err| {
+                            PairingFailure::new(
+                                SessionErrorCode::InvalidInviteWays,
+                                format!("invalid direct address `{entry}`: {err}"),
+                            )
+                        })
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let offer = shaman_pairing::StagedOffer::build(&shaman_pairing::StagedOfferInput {
+                listener_ports,
+                automatic_ips,
+                persistent_hostnames,
+                omit_automatic_direct: false,
+                invite_only_hostnames,
+                manual_ips,
+                relays,
+                wsl_port,
+                policy: self.direct_address_policy,
+            })
+            .map_err(|err| {
+                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+            })?;
+            return self.issue_invite_offer(&offer, grant).await;
+        }
+
         let mut ways = Vec::with_capacity(request.ways.len());
         for way in &request.ways {
             if let Some(offered) = self.offered(way, &listening, &wsl_listening)? {
@@ -1820,7 +1916,85 @@ impl ServingController {
 
         let identity = self.identity().await.map_err(identity_failure)?;
         let token = new_token();
-        let invite = invite_text(&ways, &identity, &token, self.direct_address_policy)?;
+        let active_automatic: HashSet<SocketAddr> = self
+            .direct_addresses
+            .snapshot()
+            .active_direct_addresses()
+            .into_iter()
+            .collect();
+        let mut staged_ways = Vec::with_capacity(ways.len());
+        for way in &ways {
+            match way {
+                Way::Direct(addr) => {
+                    let provenance = if active_automatic.contains(addr) {
+                        shaman_pairing::IpProvenance::Automatic
+                    } else {
+                        shaman_pairing::IpProvenance::Manual
+                    };
+                    let ep = shaman_pairing::DirectIpEndpoint::new(
+                        *addr,
+                        None,
+                        provenance,
+                        self.direct_address_policy,
+                    )
+                    .map_err(|err| {
+                        PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+                    })?;
+                    staged_ways.push(shaman_pairing::StagedWay::Direct(
+                        shaman_pairing::StagedDirectWay::Ip(ep),
+                    ));
+                }
+                Way::Hostname { host, port } => {
+                    let parsed = shaman_pairing::DirectHostname::parse(host).map_err(|err| {
+                        PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+                    })?;
+                    let tcp = std::num::NonZeroU16::new(*port).ok_or_else(|| {
+                        PairingFailure::new(
+                            SessionErrorCode::InvalidInviteWays,
+                            "direct hostname port must be non-zero",
+                        )
+                    })?;
+                    staged_ways.push(shaman_pairing::StagedWay::Direct(
+                        shaman_pairing::StagedDirectWay::Hostname(
+                            shaman_pairing::DirectHostnameEndpoint {
+                                host: parsed,
+                                ports: shaman_pairing::DirectPorts::tcp_only(tcp),
+                                provenance: shaman_pairing::HostnameProvenance::InviteOnly,
+                                follows_listener: false,
+                            },
+                        ),
+                    ));
+                }
+                Way::Relay(relay) => {
+                    staged_ways.push(shaman_pairing::StagedWay::Relay(relay.clone()))
+                }
+                Way::Wsl { port } => {
+                    staged_ways.push(shaman_pairing::StagedWay::Wsl { port: *port });
+                }
+                Way::Unknown => {}
+            }
+        }
+        let invite = shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
+            &shaman_pairing::invite_v2::StagedInviteV2 {
+                serving_pin: identity.fingerprint(),
+                token: token.clone(),
+                hostname: machine_hostname(),
+                ways: staged_ways,
+            },
+            self.direct_address_policy,
+        )
+        .map_err(|err| match err {
+            shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
+            | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
+            | shaman_pairing::invite_v2::InviteEncodeError::DuplicateWay
+            | shaman_pairing::invite_v2::InviteEncodeError::EmptyWays
+            | shaman_pairing::invite_v2::InviteEncodeError::InvalidWay(_) => {
+                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+            }
+            other => {
+                internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {other}"))
+            }
+        })?;
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let serial = {
             let mut invites = self
@@ -1842,11 +2016,89 @@ impl ServingController {
             invites.issuing(expires_at)
         };
         let issued = IssuedInvite {
-            invite: invite.into(),
+            invite,
             serial,
             ways,
         };
         Ok((issued, grant))
+    }
+
+    /// Issues an Invite encoding a validated Phase 1 [`shaman_pairing::StagedOffer`]
+    /// (up to 64 IPs, 16 hostnames, 16 Relays, 1 WSL way, TCP-only types `1..=9`,
+    /// 32 KiB bound) with `grant`.
+    pub(crate) async fn issue_invite_offer(
+        &self,
+        offer: &shaman_pairing::StagedOffer,
+        grant: PeerGrant,
+    ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
+        {
+            let mut active = self.active.lock().await;
+            if active.is_none() {
+                let Some(settings) = self.unstarted().clone() else {
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::ServingListenerFailed,
+                        "Serving is disabled",
+                    ));
+                };
+                if let Err(error) = self.adopt_held(&mut active, settings).await
+                    && active.is_none()
+                {
+                    return Err(identity_failure(error));
+                }
+            }
+        }
+        let identity = self.identity().await.map_err(identity_failure)?;
+        let token = new_token();
+        let invite = shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
+            &shaman_pairing::invite_v2::StagedInviteV2 {
+                serving_pin: identity.fingerprint(),
+                token: token.clone(),
+                hostname: machine_hostname(),
+                ways: offer.ways.clone(),
+            },
+            self.direct_address_policy,
+        )
+        .map_err(|err| match err {
+            shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
+            | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
+            | shaman_pairing::invite_v2::InviteEncodeError::DuplicateWay
+            | shaman_pairing::invite_v2::InviteEncodeError::EmptyWays
+            | shaman_pairing::invite_v2::InviteEncodeError::InvalidWay(_) => {
+                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+            }
+            other => {
+                internal_pairing_failure(anyhow::anyhow!("could not encode v2 Invite: {other}"))
+            }
+        })?;
+        let ways = shaman_pairing::invite_v2::project_staged_ways(&offer.ways);
+        let expires_at = tokio::time::Instant::now() + self.invite_ttl;
+        let serial = {
+            let mut invites = self
+                .invites
+                .lock()
+                .expect("Invite ledger lock is not poisoned");
+            for issued in &mut invites.issued {
+                if matches!(issued.state, TokenState::Outstanding) && issued.bound_to.is_none() {
+                    issued.state = TokenState::Superseded;
+                }
+            }
+            invites.issued.push(IssuedToken {
+                token,
+                expires_at,
+                state: TokenState::Outstanding,
+                bound_to: None,
+                grant: grant.clone(),
+            });
+            invites.issuing(expires_at)
+        };
+        Ok((
+            IssuedInvite {
+                invite,
+                serial,
+                ways,
+            },
+            grant,
+        ))
     }
 
     /// How this Server's latest Invite to be shown stands, moving on as that
@@ -1891,6 +2143,35 @@ impl ServingController {
                         "the Serving listener is not listening ({reason}), so an Invite offers \
                          none of this Server's own addresses, {address} among them; offer the \
                          Relays it Serves through"
+                    ),
+                )),
+            },
+            Way::Hostname { host, port } => match listening {
+                ListenerState::Open { .. } => {
+                    if *port == 0 || shaman_pairing::DirectHostname::parse(host).is_err() {
+                        return Err(PairingFailure::new(
+                            SessionErrorCode::InvalidInviteWays,
+                            format!("invalid direct hostname `{host}:{port}`"),
+                        ));
+                    }
+                    Ok(Some(Way::Hostname {
+                        host: host.clone(),
+                        port: *port,
+                    }))
+                }
+                ListenerState::Off => Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    format!(
+                        "the Serving listener is off, so an Invite offers no direct hostname \
+                         ({host}:{port}); offer the Relays it Serves through, or turn the \
+                         listener on"
+                    ),
+                )),
+                ListenerState::Failed { reason } => Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    format!(
+                        "the Serving listener is not listening ({reason}), so an Invite offers \
+                         no direct hostname ({host}:{port}); offer the Relays it Serves through"
                     ),
                 )),
             },
@@ -2281,12 +2562,28 @@ impl ServingController {
             .can_publish(generation, self.peer_count() > 0)
     }
 
-    /// Builds the staged Phase 1 enrolment response (kept internal until #1177).
-    ///
-    /// Includes the serving discovery secret ONLY on successful `Commit` for an
-    /// enrolled Peer (including paused grants) when discovery state is active;
-    /// ALWAYS omits it on `Prepare` or when discovery is suppressed.
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subscribe_discovery_enabled(&self) -> watch::Receiver<bool> {
+        self.discovery_enabled.subscribe()
+    }
+
+    pub(crate) fn direct_addresses_monitor(&self) -> &Arc<DirectAddressMonitor> {
+        &self.direct_addresses
+    }
+
+    /// Starts live per-interface LAN advertising and independent LAN browsing
+    /// (Spec #1168, ADR-0120, #1177). Safe to call once; no-op if already
+    /// started.
+    pub(crate) async fn start_lan_discovery(&self) {
+        let mut slot = self.lan_discovery.lock().await;
+        if slot.is_none() {
+            *slot = Some(Box::pin(crate::lan_discovery::LiveLanDiscovery::start(self)).await);
+        }
+    }
+
+    /// Builds the live Phase 1 enrolment response: includes the serving
+    /// discovery secret ONLY on successful `Commit` for an enrolled Peer
+    /// (including paused grants) when discovery state is active; ALWAYS omits
+    /// it on `Prepare` or when discovery is suppressed.
     pub(crate) fn staged_enrollment_response(
         &self,
         phase: EnrollmentPhase,
@@ -2422,6 +2719,32 @@ impl ServingController {
         active: &mut Option<ActiveServing>,
         settings: ServingSettings,
     ) -> Result<()> {
+        self.discovery_enabled.send_if_modified(|current| {
+            if *current == settings.discovery {
+                false
+            } else {
+                *current = settings.discovery;
+                true
+            }
+        });
+        let mut parsed_hostnames = Vec::with_capacity(settings.hostnames.len());
+        let mut seen_hostnames = HashSet::with_capacity(settings.hostnames.len());
+        for raw in &settings.hostnames {
+            match shaman_pairing::HostnameSpec::parse(raw) {
+                Ok(spec) => {
+                    let key = (spec.host.canonical_ascii().to_owned(), spec.port_mode);
+                    if seen_hostnames.insert(key) {
+                        parsed_hostnames.push(spec);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("ignoring invalid serving.hostnames entry `{raw}`: {error}");
+                }
+            }
+        }
+        if let Err(error) = self.set_staged_configured_hostnames(parsed_hostnames) {
+            tracing::warn!("could not adopt serving.hostnames: {error}");
+        }
         if !settings.enabled {
             *self.unstarted() = None;
             self.stop_carrying();
@@ -2661,6 +2984,9 @@ impl ServingController {
     }
 
     pub(crate) async fn shutdown(&self) {
+        if let Some(lan) = self.lan_discovery.lock().await.take() {
+            lan.stop().await;
+        }
         let mut active = self.active.lock().await;
         *self.unstarted() = None;
         self.stop_carrying();
@@ -3645,7 +3971,10 @@ fn listener_routes() -> Routes<ServingState> {
         .get("/health", serving_health)
         .post("/v1/pairing/enroll", enroll_peer)
         .post(PAIRING_WITHDRAWAL_PATH, withdraw_peer)
-        .get(OFFERED_RELAYS_PATH, tell_offered_relays)
+        .get(
+            PAIRING_UPDATES_PATH,
+            pairing_updates::tell_staged_pairing_updates,
+        )
         .on_layered(Method::POST, OFFER_PATH, take_offer_word, |route| {
             route.layer(axum::extract::DefaultBodyLimit::max(PAIRING_ANSWER_BUDGET))
         })
@@ -3851,6 +4180,7 @@ async fn serving_health(
         protocol_version: state.protocol.version,
         host: Some(state.controller.host_info()),
         grant: peer.grant.into(),
+        transport_support: state.controller.transport_support.borrow().clone(),
     })
     .into_response()
 }
@@ -3932,6 +4262,7 @@ async fn enroll_peer(
             "Invite redemption requires proof of the connector's key",
         ));
     };
+    let phase = request.phase;
     match state.controller.enroll(
         request,
         peer_pin,
@@ -3939,11 +4270,12 @@ async fn enroll_peer(
         connection.enrollment_token,
         connection.arrived_via_wsl,
     ) {
-        Ok(grant) => Json(EnrollmentResponse {
-            hostname: state.hostname,
-            protocol_version: state.protocol.version,
-            grant: grant.into(),
-        })
+        Ok(grant) => Json(state.controller.staged_enrollment_response(
+            phase,
+            peer_pin,
+            state.hostname,
+            grant,
+        ))
         .into_response(),
         Err(error) => failure_response(error),
     }
@@ -3966,76 +4298,6 @@ async fn withdraw_peer(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => failure_response(error),
     }
-}
-
-/// A Peer asking which Relays this Server Serves through, and what it may do
-/// here: told at once, and again each time either changes, a line of the
-/// answer each time, for as long
-/// as the Peer holds the answer open and stays enrolled — one that is paused
-/// as any other, so it hears it may go on. Of how this Server is reached only
-/// Relays are told — which of its addresses to disclose stays the Serving user's choice
-/// as they issue each Invite — and only over the pinned-key TLS, which is
-/// what has a Peer believe what it is told.
-async fn tell_offered_relays(
-    State(state): State<ServingState>,
-    ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
-    headers: HeaderMap,
-) -> Response {
-    let Some((peer_pin, id)) = connection.peer_pin.and_then(|pin| {
-        let id = state.controller.enrolled_peer(pin)?.fingerprint;
-        Some((pin, id))
-    }) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    if let Err(refusal) = state.controller.peer_speaks(&id, &headers) {
-        return failure_response(refusal);
-    }
-    let offered = state.controller.offered_relays.subscribe();
-    let offers = state.controller.pair_back.tellings();
-    let peers = state.controller.peer_changes();
-    let telling = stream::unfold(
-        (offered, offers, peers, state.controller, peer_pin, None),
-        |(mut offered, mut offers, mut peers, controller, peer_pin, mut last)| async move {
-            loop {
-                if last.is_some() {
-                    tokio::select! {
-                        changed = offered.changed() => changed.ok()?,
-                        changed = offers.changed() => changed.ok()?,
-                        changed = peers.changed() => changed.ok()?,
-                    }
-                }
-                peers.borrow_and_update();
-                // A Peer removed or withdrawn since is told nothing more.
-                let (grant, grant_edits) = controller
-                    .peers
-                    .find(peer_pin, |peer| (peer.grant(), peer.grant_edits))?;
-                let telling = OfferedRelays {
-                    relays: offered.borrow_and_update().clone(),
-                    offer: controller.pair_back.told_offer(peer_pin),
-                    grant: grant.into(),
-                };
-                offers.borrow_and_update();
-                let said = serde_json::to_vec(&telling).expect("Relays told always encode");
-                // An edit that leaves its Grant as it was last told may follow
-                // one it was never told of and was refused under, so it is
-                // told again.
-                let saying = Some((said.clone(), grant_edits));
-                if last == saying {
-                    continue;
-                }
-                last = saying;
-                let mut told = said;
-                told.push(b'\n');
-                let told = Ok::<_, std::convert::Infallible>(Bytes::from(told));
-                return Some((told, (offered, offers, peers, controller, peer_pin, last)));
-            }
-        },
-    );
-    (
-        [(header::CONTENT_TYPE, "application/x-ndjson")],
-        Body::from_stream(telling),
-    )
-        .into_response()
 }
 
 /// A connection come to the Serving side to be accepted, before its TLS
@@ -4705,14 +4967,15 @@ impl ClientEligibility for ServingClientEligibility {
 
 /// The version 2 `shaman-v2-` Invite offering `ways`, pinning `identity`'s
 /// full 32-byte fingerprint and carrying `token`.
+#[cfg(test)]
 fn invite_text(
     ways: &[Way],
     identity: &IdentityMaterial,
     token: &InviteToken,
     policy: DirectAddressPolicy,
 ) -> std::result::Result<String, PairingFailure> {
-    let encoded = encode_invite_v2_with_policy(
-        &InviteV2 {
+    let encoded = shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+        &shaman_pairing::invite_v2::InviteV2 {
             serving_pin: identity.fingerprint(),
             token: token.clone(),
             hostname: machine_hostname(),
@@ -6653,7 +6916,7 @@ mod tests {
             PAIRING_PROTOCOL_HEADER,
             PairingProtocol::CURRENT.header_value(),
         );
-        let telling = tell_offered_relays(
+        let telling = pairing_updates::tell_staged_pairing_updates(
             State(ServingState {
                 controller: controller.clone(),
                 hostname: "workstation".to_owned(),
@@ -7750,11 +8013,17 @@ mod tests {
                                                         drop_signal.notify_one();
                                                         std::future::pending::<()>().await;
                                                     }
-                                                    Json(EnrollmentResponse {
-                                                        hostname: "serving-host".to_owned(),
-                                                        protocol_version: serving.protocol.version,
-                                                        grant: grant.into(),
-                                                    })
+                                                    let phase = if is_commit {
+                                                        EnrollmentPhase::Commit
+                                                    } else {
+                                                        EnrollmentPhase::Prepare
+                                                    };
+                                                    Json(serving.staged_enrollment_response(
+                                                        phase,
+                                                        peer_pin,
+                                                        "serving-host".to_owned(),
+                                                        grant,
+                                                    ))
                                                     .into_response()
                                                 }
                                                 Err(err) => failure_response(err),
@@ -8187,10 +8456,10 @@ mod tests {
         grant: PeerGrant,
     ) -> shaman_pairing::discovery::StagedEnrollmentResponse {
         let issued = serving
-            .issue_invite(IssueInviteRequest {
-                ways: vec![Way::Direct("192.0.2.1:7777".parse().unwrap())],
-                grant: grant.into(),
-            })
+            .issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct("192.0.2.1:7777".parse().unwrap())])
+                    .granting(grant),
+            )
             .await
             .unwrap_or_else(|e| panic!("issue invite failed: {}", e.message));
         let parsed = parse_invite(&issued.invite)

@@ -39,7 +39,7 @@ macro_rules! readers {
 /// Every type the Pairing wire's schema marks as reading a kind it does not
 /// know.
 pub(crate) fn readers() -> Vec<Reader> {
-    use shaman_pairing::OfferAnswer;
+    use shaman_pairing::{DirectListenerOffer, OfferAnswer, TransportFeature};
     use shaman_protocol::{
         AcpPermissions, Activity, ActivityStatus, ApprovalOutcome, ApprovalPosture,
         ApprovalPostureApplication, ApprovalSubject, AttachmentKind, Author, BrokerForgeWrites,
@@ -102,6 +102,7 @@ pub(crate) fn readers() -> Vec<Reader> {
         CostCoverage,
         Decision,
         DiffNotKept,
+        DirectListenerOffer,
         DirectorySourceControl,
         ExecutionDirectoryStatus,
         FileChange,
@@ -183,6 +184,7 @@ pub(crate) fn readers() -> Vec<Reader> {
         SubagentStretch,
         SubagentTreeChange,
         TranscriptItem,
+        TransportFeature,
         TurnStatus,
         UnreachableReason,
         UsageMetricsKey,

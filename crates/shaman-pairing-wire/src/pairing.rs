@@ -10,9 +10,9 @@
 
 use serde_json::Value;
 use shaman_pairing::{
-    EnrollmentRequest, EnrollmentResponse, OFFERED_RELAYS_PATH, OfferAnswer, OfferWord,
-    OfferedRelays, PAIRING_FLOOR_HEADER, PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH,
-    PairingHealth,
+    EnrollmentRequest, EnrollmentResponse, OfferAnswer, OfferWord, PAIRING_FLOOR_HEADER,
+    PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PairingHealth,
+    PairingUpdate,
 };
 use shaman_protocol::{
     ACT_HEADER, ATTACHMENT_CONTENT_TYPES, AUTHOR_HEADER, ActId, AdmitPromptRequest, AgentSelection,
@@ -108,8 +108,8 @@ fn listener(wire: &mut WireSchema) {
         .body::<EnrollmentRequest>()
         .answer::<EnrollmentResponse>();
     wire.listener(&format!("POST {PAIRING_WITHDRAWAL_PATH}"));
-    wire.listener(&format!("GET {OFFERED_RELAYS_PATH}"))
-        .lines::<OfferedRelays>();
+    wire.listener(&format!("GET {PAIRING_UPDATES_PATH}"))
+        .lines::<PairingUpdate>();
     wire.listener("POST /v1/pairing/offer")
         .body::<OfferWord>()
         .answer::<OfferAnswer>();

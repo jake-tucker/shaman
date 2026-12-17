@@ -374,6 +374,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .map(|way| {
             let origin = match way {
                 Way::Direct(_) => PresentedWayOrigin::AutomaticIp,
+                Way::Hostname { .. } => PresentedWayOrigin::ConfiguredHostname,
                 Way::Relay(_) => PresentedWayOrigin::Relay,
                 Way::Wsl { .. } => PresentedWayOrigin::Wsl,
                 Way::Unknown => PresentedWayOrigin::ManualIp,
