@@ -5472,3 +5472,86 @@ fn two_independent_windows_capture_different_live_states_locally() {
     assert!(asked(&mut replies1).is_empty());
     assert!(asked(&mut replies2).is_empty());
 }
+
+#[test]
+fn capture_failure_debug_scenes_render_accessible_explanations_and_html_fallbacks() {
+    let mut viewer_opened = crate::testing::opened();
+    viewer_opened.recorded.visual_host.set_availability(
+        crate::os::VisualHostAvailability::Unavailable("scene-only".to_owned()),
+    );
+    pose(&mut viewer_opened.rt, "visual-viewer-capture-failed");
+    settle(&mut viewer_opened.rt);
+
+    let status = text_of(&viewer_opened.rt, VIEWER_STATUS_KEY);
+    assert!(status.contains("Could not capture live visual"));
+    assert!(status.contains("Save as standalone HTML instead."));
+    let offer_btn = element(&viewer_opened.rt, super::VIEWER_STATUS_SAVE_HTML_KEY);
+    assert_eq!(offer_btn.role, "button");
+    assert_eq!(
+        offer_btn.label.as_deref(),
+        Some("Save as HTML instead, Build latency explorer")
+    );
+
+    let mut notice_opened = crate::testing::opened();
+    notice_opened.recorded.visual_host.set_availability(
+        crate::os::VisualHostAvailability::Unavailable("scene-only".to_owned()),
+    );
+    pose(&mut notice_opened.rt, "notice-strip-visual-capture-failed");
+    settle(&mut notice_opened.rt);
+
+    let notice_text = text_of(&notice_opened.rt, "notice-strip-text");
+    assert!(notice_text.contains("Could not capture live visual"));
+    assert!(notice_text.contains("Save as standalone HTML instead."));
+    let notice_btn = element(&notice_opened.rt, "notice-strip-action");
+    assert_eq!(notice_btn.role, "button");
+    assert_eq!(notice_btn.label.as_deref(), Some("Save as HTML"));
+}
+
+#[test]
+fn runtime_capture_failure_punctuates_unpunctuated_errors_and_handles_mid_capture_eviction() {
+    let still_png = solid_png(8, 8, [0x15, 0x25, 0x35]);
+    let (mut opened, _replies, _session_ref, card_key, _published, mount_id) =
+        open_with_live_visual(Outlook::Local, &still_png);
+
+    // 1. Unpunctuated host error gets a period inserted cleanly before the HTML offer.
+    opened
+        .recorded
+        .visual_host
+        .push_capture_result(mount_id, Err("surface unavailable".to_owned()));
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualCopyImage.as_str()))
+        .expect("resolve inline Copy image");
+    settle(&mut opened.rt);
+    assert_eq!(
+        text_of(&opened.rt, "notice-strip-text"),
+        "Could not capture live visual: surface unavailable. Save as standalone HTML instead."
+    );
+
+    // 2. Host becoming unavailable (evicting the live instance) mid-capture fails cleanly and offers HTML.
+    opened.recorded.visual_host.set_defer_captures(true);
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualSavePng.as_str()))
+        .expect("start deferred inline Save as PNG");
+    settle(&mut opened.rt);
+    opened
+        .recorded
+        .visual_host
+        .set_availability(crate::os::VisualHostAvailability::Unavailable(
+            "WebView evicted".to_owned(),
+        ));
+    settle(&mut opened.rt);
+    assert!(opened.recorded.save_requests.borrow().is_empty());
+    let notice = text_of(&opened.rt, "notice-strip-text");
+    assert!(
+        notice.contains("unavailable before capture finished.") && notice.contains("HTML"),
+        "expected mid-capture unavailability failure notice offering HTML, got: {notice:?}"
+    );
+    assert_eq!(
+        element(&opened.rt, "notice-strip-action").label.as_deref(),
+        Some("Save as HTML")
+    );
+}

@@ -297,10 +297,19 @@ fn normalize_asset_path(raw: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
+/// Maximum PNG snapshot payload accepted from a native web view (32 MiB),
+/// matching Rune's `ClipboardImage::from_png` limit so `Copy image` never
+/// silently drops an oversized snapshot while announcing success.
+pub(crate) const MAX_CAPTURE_PNG_BYTES: usize = 32 * 1024 * 1024;
+
 /// Validates that `bytes` begins with a complete PNG signature and `IHDR` header
-/// describing non-zero image dimensions `(width, height)`.
+/// describing non-zero image dimensions `(width, height)` within
+/// [`MAX_CAPTURE_PNG_BYTES`].
 pub(crate) fn validate_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
     const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() > MAX_CAPTURE_PNG_BYTES {
+        return Err("Captured visual PNG exceeded maximum supported size.".to_owned());
+    }
     if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE {
         return Err("Snapshot did not contain valid PNG image data.".to_owned());
     }
@@ -519,5 +528,9 @@ mod tests {
         let mut zero_w = valid.clone();
         zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
         assert!(validate_png_bytes(&zero_w).is_err());
+
+        let mut oversized = valid;
+        oversized.resize(MAX_CAPTURE_PNG_BYTES + 1, 0);
+        assert!(validate_png_bytes(&oversized).is_err());
     }
 }

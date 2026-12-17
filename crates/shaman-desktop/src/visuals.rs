@@ -1161,19 +1161,33 @@ impl VisualStore {
             #[cfg(not(any(debug_assertions, test)))]
             instances.clear();
             let shrunk = instances.len() != before;
+            let orphaned_keys: Vec<String> = self
+                .pending_captures
+                .values()
+                .filter(|pending| !instances.contains_key(&pending.instance_key))
+                .map(|pending| pending.instance_key.clone())
+                .collect();
             drop(instances);
+            let mut failed_instances = Vec::new();
+            for card_key in orphaned_keys {
+                if !failed_instances.iter().any(|(k, _)| k == &card_key) {
+                    failed_instances.push((
+                        card_key,
+                        "The live visual became unavailable before capture finished.".to_owned(),
+                    ));
+                }
+            }
             if shrunk {
-                self.pending_captures.clear();
                 self.interactive_focus = None;
                 self.bump_live_revision();
                 changed = true;
             }
             return PollLiveOutcome {
-                changed,
+                changed: changed || !failed_instances.is_empty(),
                 escaped,
                 wheel_deltas: Vec::new(),
                 failed_activations,
-                failed_instances: Vec::new(),
+                failed_instances,
                 captured: Vec::new(),
                 focus_expanded_live: false,
             };
@@ -1563,6 +1577,31 @@ impl VisualStore {
         for key in failed_keys {
             if self.interactive_focus.as_deref() == Some(key.as_str()) {
                 self.interactive_focus = None;
+            }
+        }
+        // Fail any in-flight capture whose live instance was evicted (e.g. LRU
+        // or OS memory pressure) or suspended mid-capture rather than hanging.
+        {
+            let instances = self.live_instances.borrow();
+            let mut seen: HashSet<String> = failed_instances
+                .iter()
+                .map(|(card_key, _)| card_key.clone())
+                .collect();
+            for pending in self.pending_captures.values() {
+                if seen.contains(&pending.instance_key) {
+                    continue;
+                }
+                let still_capturable = instances.get(&pending.instance_key).is_some_and(|inst| {
+                    matches!(inst.status, LiveVisualStatus::Ready) && !inst.suspended
+                });
+                if !still_capturable {
+                    seen.insert(pending.instance_key.clone());
+                    failed_instances.push((
+                        pending.instance_key.clone(),
+                        "The live visual was unloaded before capture finished.".to_owned(),
+                    ));
+                    status_changed = true;
+                }
             }
         }
         if changed || status_changed {
@@ -2462,8 +2501,16 @@ impl Window {
         err: String,
         tx: &mut Tx,
     ) {
+        let trimmed = err.trim();
+        let punctuated = if trimmed.ends_with(['.', '!', '?']) {
+            trimmed.to_owned()
+        } else if trimmed.is_empty() {
+            "Snapshot failed.".to_owned()
+        } else {
+            format!("{trimmed}.")
+        };
         let message =
-            format!("Could not capture live visual: {err} Save as standalone HTML instead.");
+            format!("Could not capture live visual: {punctuated} Save as standalone HTML instead.");
         if pending.in_viewer
             && let Some(viewer) = self.visuals.viewer.as_mut()
             && viewer.session == pending.session

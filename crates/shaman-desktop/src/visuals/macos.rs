@@ -1696,6 +1696,290 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
     Ok(())
 }
 
+/// Main-thread native macOS `WKWebView` live PNG capture verification (`#1239`).
+///
+/// Renders the same four-quadrant interactive visual (filter control, `<svg>`,
+/// 2D `<canvas>`, and WebGL `<canvas>`) inside a vivid magenta `NSBox` parent
+/// representing surrounding Shaman chrome, captures initial and mutated states
+/// without replaying JS, confirms hidden views refuse capture cleanly, and
+/// captures a second independent window in its initial state.
+#[cfg(debug_assertions)]
+pub(crate) fn verify_wkwebview_live_capture_on_main_thread()
+-> Result<crate::LiveCaptureVerification, String> {
+    use shaman_client_model::visuals::VisualDocumentBundle;
+    use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+
+    use crate::theme::{self, Form, Theme};
+    use crate::visuals::VisualKey;
+
+    /// `NSBoxCustom` (`NSBoxType`).
+    const NS_BOX_CUSTOM: usize = 4;
+
+    if MainThreadMarker::new().is_none() {
+        return Err(
+            "verify_wkwebview_live_capture_on_main_thread must run on the macOS main thread"
+                .to_owned(),
+        );
+    }
+
+    if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+        // SAFETY: called on the AppKit main thread (`MainThreadMarker::new().is_some()`).
+        unsafe {
+            let _: Option<Retained<AnyObject>> = msg_send![app_cls, sharedApplication];
+        }
+    }
+
+    let mut host = MacOsVisualHost::new();
+    if host.availability() != VisualHostAvailability::Available {
+        return Err(format!(
+            "MacOsVisualHost was not available: {:?}",
+            host.availability()
+        ));
+    }
+    if !host.supports_live_capture() {
+        return Err("expected MacOsVisualHost::supports_live_capture() == true".to_owned());
+    }
+
+    let box_cls = AnyClass::get(c"NSBox")
+        .ok_or_else(|| "AppKit NSBox class is unavailable for capture chrome check.".to_owned())?;
+    let color_cls = AnyClass::get(c"NSColor").ok_or_else(|| {
+        "AppKit NSColor class is unavailable for capture chrome check.".to_owned()
+    })?;
+
+    // Paint the parent view vivid magenta (`RGB(255, 0, 255)`) so the test proves
+    // `takeSnapshotWithConfiguration:` captures ONLY the WKWebView viewport and excludes chrome.
+    let parent_box: Retained<AnyObject> = unsafe {
+        let alloc: Allocated<AnyObject> = msg_send![box_cls, alloc];
+        let view: Option<Retained<AnyObject>> = msg_send![
+            alloc,
+            initWithFrame: CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 800.0,
+                    height: 600.0,
+                },
+            }
+        ];
+        let view = view.ok_or_else(|| "NSBox initialization failed.".to_owned())?;
+        let _: () = msg_send![&*view, setBoxType: NS_BOX_CUSTOM];
+        let _: () = msg_send![&*view, setTransparent: false];
+        let magenta: Option<Retained<AnyObject>> = msg_send![color_cls, magentaColor];
+        if let Some(magenta) = magenta {
+            let _: () = msg_send![&*view, setFillColor: &*magenta];
+        }
+        view
+    };
+
+    let attach_slot = |slot: &NativeView, x: f64, y: f64| -> Result<*mut NSView, String> {
+        let container_ptr = match slot
+            .window_handle()
+            .map_err(|err| format!("expected AppKit container handle: {err:?}"))?
+            .as_raw()
+        {
+            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<NSView>(),
+            other => return Err(format!("expected AppKit handle, got {other:?}")),
+        };
+        // SAFETY: `slot` owns a live `NSView` on the main thread; attach inside `parent_box`.
+        unsafe {
+            let container: &NSView = &*container_ptr;
+            container.setFrame(CGRect {
+                origin: CGPoint { x, y },
+                size: CGSize {
+                    width: 400.0,
+                    height: 300.0,
+                },
+            });
+            let _: () = msg_send![&*parent_box, addSubview: container];
+        }
+        Ok(container_ptr)
+    };
+
+    let html = br##"<!doctype html>
+<html>
+<head>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  .grid { display: grid; grid-template-columns: 50% 50%; grid-template-rows: 50% 50%; width: 100%; height: 100%; }
+  #filter-panel { width: 100%; height: 100%; background: rgb(220, 40, 40); display: flex; align-items: flex-start; justify-content: flex-start; }
+  #filter-panel[data-mode="mutated"] { background: rgb(30, 190, 60); }
+  #filter-select { width: 12px; height: 12px; opacity: 0.05; }
+  svg, canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+  <div class="grid">
+    <div id="filter-panel" data-mode="initial">
+      <select id="filter-select" aria-label="Series filter">
+        <option value="initial" selected>Initial</option>
+        <option value="mutated">Mutated</option>
+      </select>
+    </div>
+    <svg id="chart-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+      <rect id="svg-rect" x="0" y="0" width="100" height="100" fill="rgb(32, 96, 208)" />
+    </svg>
+    <canvas id="canvas-2d" width="200" height="150"></canvas>
+    <canvas id="canvas-gl" width="200" height="150"></canvas>
+  </div>
+  <script>
+    window.__bootCount = (window.__bootCount || 0) + 1;
+    const panel = document.getElementById('filter-panel');
+    const select = document.getElementById('filter-select');
+    const svgRect = document.getElementById('svg-rect');
+    const c2d = document.getElementById('canvas-2d');
+    const ctx2d = c2d.getContext('2d');
+    const cgl = document.getElementById('canvas-gl');
+    const gl = cgl.getContext('webgl') || cgl.getContext('experimental-webgl');
+    window.__webglActive = Boolean(gl);
+
+    function draw2d(color) {
+      ctx2d.fillStyle = color;
+      ctx2d.fillRect(0, 0, c2d.width, c2d.height);
+    }
+
+    function drawGl(r, g, b) {
+      if (gl) {
+        gl.viewport(0, 0, cgl.width, cgl.height);
+        gl.clearColor(r / 255, g / 255, b / 255, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.finish();
+      } else {
+        const fb = cgl.getContext('2d');
+        if (fb) {
+          fb.fillStyle = `rgb(${r}, ${g}, ${b})`;
+          fb.fillRect(0, 0, cgl.width, cgl.height);
+        }
+      }
+    }
+
+    function renderMode(mode) {
+      panel.dataset.mode = mode;
+      select.value = mode;
+      if (mode === 'mutated') {
+        svgRect.setAttribute('fill', 'rgb(230, 200, 32)');
+        draw2d('rgb(238, 120, 32)');
+        drawGl(145, 45, 200);
+      } else {
+        svgRect.setAttribute('fill', 'rgb(32, 96, 208)');
+        draw2d('rgb(32, 200, 208)');
+        drawGl(25, 140, 130);
+      }
+      window.__paintSeq = (window.__paintSeq || 0) + 1;
+    }
+
+    select.addEventListener('change', () => renderMode(select.value));
+    window.applyMutation = () => {
+      select.value = 'mutated';
+      select.dispatchEvent(new Event('change'));
+      return select.value + '|' + window.__bootCount;
+    };
+    renderMode('initial');
+  </script>
+</body>
+</html>"##;
+
+    let bundle = VisualDocumentBundle {
+        html: Arc::from(html.to_vec()),
+        assets: Arc::from(Vec::new()),
+    };
+    let light_theme = VisualThemeCss::from_styles(
+        &theme::styles(Theme::NEUTRAL, Form::Light),
+        Theme::NEUTRAL,
+        Form::Light,
+    );
+    let visual_id = VisualId::parse("vis_fedcba9876543210fedcba9876543210")
+        .ok_or_else(|| "parse capture visual id".to_owned())?;
+    let request_key = VisualKey {
+        session: SessionReference::new(Outlook::Local, SessionId::new()),
+        visual_id,
+    };
+
+    let slot1 = NativeView::new();
+    let container1_ptr = attach_slot(&slot1, 80.0, 80.0)?;
+    let mut hosted1 = host.mount_inner(
+        &slot1,
+        VisualMountRequest {
+            key: request_key.clone(),
+            title: "Capture chart 1".to_owned(),
+            bundle: bundle.clone(),
+            theme: light_theme.clone(),
+            initial_size: [400.0, 300.0],
+        },
+        Arc::new(|| {}),
+    )?;
+    wait_for_ready(&mut hosted1, Duration::from_secs(10))?;
+    hosted1.set_revealed(true);
+    pump_run_loop(0.3);
+
+    let webgl_active =
+        eval_js_string(&hosted1.web_view, "String(window.__webglActive === true)")? == "true";
+    let initial_png = capture_live_png_sync(&mut hosted1, 1, Duration::from_secs(10))?;
+
+    // Mutate interactive filter, SVG, 2D Canvas, and WebGL Canvas without replaying JS.
+    check_eq(
+        "apply live mutation without JS replay",
+        &eval_js_string(&hosted1.web_view, "window.applyMutation()")?,
+        "mutated|1",
+    )?;
+    pump_run_loop(0.25);
+
+    let mutated_png = capture_live_png_sync(&mut hosted1, 2, Duration::from_secs(10))?;
+    check_eq(
+        "capture did not replay document JS",
+        &eval_js_string(&hosted1.web_view, "String(window.__bootCount)")?,
+        "1",
+    )?;
+    if initial_png == mutated_png {
+        return Err("expected mutated live capture PNG to differ from initial capture".to_owned());
+    }
+
+    // Hidden visual refuses capture cleanly without substituting anything.
+    hosted1.set_revealed(false);
+    if hosted1.capture_png(99).is_ok() {
+        return Err("expected hidden WKWebView visual to refuse live capture".to_owned());
+    }
+    hosted1.set_revealed(true);
+    pump_run_loop(0.1);
+
+    // Second independent window mounting the SAME visual captures the unmutated initial state.
+    let mut host2 = MacOsVisualHost::new();
+    let slot2 = NativeView::new();
+    let container2_ptr = attach_slot(&slot2, 120.0, 120.0)?;
+    let mut hosted2 = host2.mount_inner(
+        &slot2,
+        VisualMountRequest {
+            key: request_key,
+            title: "Capture chart 2".to_owned(),
+            bundle,
+            theme: light_theme,
+            initial_size: [400.0, 300.0],
+        },
+        Arc::new(|| {}),
+    )?;
+    wait_for_ready(&mut hosted2, Duration::from_secs(10))?;
+    hosted2.set_revealed(true);
+    pump_run_loop(0.3);
+
+    let window2_png = capture_live_png_sync(&mut hosted2, 3, Duration::from_secs(10))?;
+
+    drop(hosted2);
+    drop(host2);
+    drop(hosted1);
+    drop(host);
+    // SAFETY: detaches containers from `parent_box` on the main thread before dropping slots.
+    unsafe {
+        (&*container2_ptr).removeFromSuperview();
+        (&*container1_ptr).removeFromSuperview();
+    }
+
+    Ok(crate::LiveCaptureVerification {
+        initial_png,
+        mutated_png,
+        window2_png,
+        webgl_active,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

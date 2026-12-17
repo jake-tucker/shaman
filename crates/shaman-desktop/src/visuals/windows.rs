@@ -122,8 +122,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use super::host::{
-    VISUAL_HTTPS_CSP_HEADER, VISUAL_HTTPS_DOCUMENT_ORIGIN, VISUAL_HTTPS_DOCUMENT_URL,
-    VisualResourceResolver, VisualResourceResponse, allow_navigation_for_url, validate_png_bytes,
+    MAX_CAPTURE_PNG_BYTES, VISUAL_HTTPS_CSP_HEADER, VISUAL_HTTPS_DOCUMENT_ORIGIN,
+    VISUAL_HTTPS_DOCUMENT_URL, VisualResourceResolver, VisualResourceResponse,
+    allow_navigation_for_url, validate_png_bytes,
 };
 use super::theme_css::VisualThemeCss;
 use crate::os::{
@@ -1129,9 +1130,6 @@ fn push_input_capture_script(webview: &ICoreWebView2, capture: bool) {
         let _ = webview.ExecuteScript(PCWSTR::from_raw(js_h.as_ptr()), None);
     }
 }
-
-/// Upper bound on live PNG snapshot bytes read out of a WebView2 `IStream`.
-const MAX_CAPTURE_PNG_BYTES: usize = 64 * 1024 * 1024;
 
 fn create_memory_stream(bytes: &[u8]) -> Result<IStream, String> {
     if u32::try_from(bytes.len()).is_err() {

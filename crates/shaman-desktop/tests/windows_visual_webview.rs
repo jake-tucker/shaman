@@ -203,6 +203,11 @@ fn webview2_live_png_capture_reflects_mutated_controls_svg_canvas_webgl_and_excl
     let samples = shaman_desktop::verify_windows_webview2_live_capture_on_ui_thread()
         .unwrap_or_else(|err| panic!("Windows WebView2 live capture verification failed: {err}"));
 
+    assert!(
+        samples.webgl_active,
+        "expected WebView2 WebGL context to be active during live PNG capture verification"
+    );
+
     let (iw, ih, init_rgba) = decode_rgba_png(&samples.initial_png);
     let (mw, mh, mut_rgba) = decode_rgba_png(&samples.mutated_png);
     let (w2w, w2h, win2_rgba) = decode_rgba_png(&samples.window2_png);
