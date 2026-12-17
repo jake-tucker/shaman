@@ -337,16 +337,20 @@ struct VisualExpandButton: UIViewRepresentable {
 
 /// Inline published visual preview card shown in Conversation and Turn work.
 ///
-/// Always keeps the core-authored title and accessible description readable across loading, loaded, and failure states,
-/// reserves a stable aspect-ratio frame while the still preview loads over the Pairing, offers retry when appropriate,
-/// and expands into `VisualViewerScreen` with VoiceOver focus restoration on dismissal.
+/// Always keeps the core-authored title and accessible description readable across loading, interactive, still, and
+/// failure states, reserves a stable aspect-ratio frame via `Layout`, honors the device's persisted visual display
+/// setting (`Interactive` / `OnDemand` / `Static`), reparents the exact live `WKWebView` into `VisualViewerScreen`
+/// without resetting JavaScript state, and restores VoiceOver focus on dismissal.
 public struct VisualPreviewCard: View {
   public let preview: VisualPreview
   public let originID: String
   public let stillStore: VisualStillStore
   public var model: String?
+  public var sessionKey: String?
+  public var bundleFetcher: VisualLiveStore.BundleFetcher?
 
   @Environment(\.visualViewer) private var environmentViewer
+  @Environment(\.visualLiveStore) private var visualLiveStore
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @State private var fallbackViewer = VisualViewerCoordinator()
   @State private var expandAnchor = VisualAnchorBox()
@@ -356,21 +360,46 @@ public struct VisualPreviewCard: View {
     preview: VisualPreview,
     originID: String,
     stillStore: VisualStillStore,
-    model: String? = nil
+    model: String? = nil,
+    sessionKey: String? = nil,
+    bundleFetcher: VisualLiveStore.BundleFetcher? = nil
   ) {
     self.preview = preview
     self.originID = originID
     self.stillStore = stillStore
     self.model = model
+    self.sessionKey = sessionKey
+    self.bundleFetcher = bundleFetcher
   }
 
   private var activeViewer: VisualViewerCoordinator {
     environmentViewer ?? fallbackViewer
   }
 
+  private var instanceKey: VisualInstanceKey? {
+    guard visualLiveStore != nil, let sessionKey, bundleFetcher != nil else { return nil }
+    return VisualInstanceKey(sessionKey: sessionKey, originID: originID, visualID: preview.visualId)
+  }
+
+  private var isExpandedHere: Bool {
+    guard let presented = activeViewer.presented else { return false }
+    return presented.originID == originID && presented.preview.visualId == preview.visualId
+  }
+
   public var body: some View {
     let words = visualWords()
     let entry = stillStore.entry(for: preview.visualId)
+    let liveKey = instanceKey
+    let showingLiveStage: Bool =
+      if let liveStore = visualLiveStore, let liveKey, liveStore.showsInteractive(for: liveKey) {
+        if case .failed = liveStore.stage(for: liveKey) {
+          false
+        } else {
+          true
+        }
+      } else {
+        false
+      }
 
     VStack(alignment: .leading, spacing: 8) {
       if let model {
@@ -384,17 +413,21 @@ public struct VisualPreviewCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           titleText
           Spacer(minLength: 4)
-          expandControl(words: words)
+          expandControl(words: words, interactive: showingLiveStage)
         }
         VStack(alignment: .leading, spacing: 6) {
           titleText
-          expandControl(words: words)
+          expandControl(words: words, interactive: showingLiveStage)
         }
       }
 
-      stage(entry: entry, words: words)
+      stage(entry: entry, words: words, liveKey: liveKey)
 
-      if let note = preview.truncatedNote, case .loaded = entry {
+      if let liveStore = visualLiveStore, let liveKey, liveStore.displayMode != .static {
+        inlineInteractiveControls(liveStore: liveStore, key: liveKey, entry: entry, words: words)
+      }
+
+      if let note = preview.truncatedNote, case .loaded = entry, !showingLiveStage {
         Text(verbatim: note)
           .font(.caption2)
           .foregroundStyle(.secondary)
@@ -420,6 +453,21 @@ public struct VisualPreviewCard: View {
     .accessibilityIdentifier("session.visual")
     .task(id: preview.visualId) {
       stillStore.loadIfNeeded(preview.visualId)
+      if let liveStore = visualLiveStore, let sessionKey, let bundleFetcher, let liveKey {
+        liveStore.registerSession(sessionKey, fetcher: bundleFetcher)
+        liveStore.markInlineVisible(liveKey)
+      }
+    }
+    .onAppear {
+      if let liveStore = visualLiveStore, let sessionKey, let bundleFetcher, let liveKey {
+        liveStore.registerSession(sessionKey, fetcher: bundleFetcher)
+        liveStore.markInlineVisible(liveKey)
+      }
+    }
+    .onDisappear {
+      if let liveStore = visualLiveStore, let liveKey {
+        liveStore.markInlineHidden(liveKey)
+      }
     }
     .onChange(of: activeViewer.focusRequest) { _, request in
       guard let request, request.targetID == originID else { return }
@@ -442,6 +490,7 @@ public struct VisualPreviewCard: View {
         VisualViewerScreen(presentation: presentation) {
           fallbackViewer.dismiss()
         }
+        .environment(\.visualLiveStore, visualLiveStore)
       }
     )
   }
@@ -453,11 +502,11 @@ public struct VisualPreviewCard: View {
       .accessibilityIdentifier("visual.title")
   }
 
-  private func expandControl(words: VisualWords) -> some View {
+  private func expandControl(words: VisualWords, interactive: Bool) -> some View {
     VisualExpandButton(
       title: words.expand,
       accessibilityLabel: preview.expandLabel,
-      accessibilityHint: words.expandHint,
+      accessibilityHint: interactive ? words.expandInteractiveHint : words.expandHint,
       box: expandAnchor,
       action: openViewer
     )
@@ -465,8 +514,82 @@ public struct VisualPreviewCard: View {
   }
 
   @ViewBuilder
-  private func stage(entry: VisualStillStore.Entry, words: VisualWords) -> some View {
+  private func stage(entry: VisualStillStore.Entry, words: VisualWords, liveKey: VisualInstanceKey?) -> some View {
     let compactVertical = verticalSizeClass == .compact
+    if let liveStore = visualLiveStore, let liveKey, liveStore.showsInteractive(for: liveKey) {
+      let liveStage = liveStore.stage(for: liveKey)
+      switch liveStage {
+      case .ready, .mounting:
+        if let host = liveStore.host(for: liveKey), !isExpandedHere, !liveStore.isExpanded(liveKey) {
+          VisualPreviewStageLayout(preview: preview, compactVertical: compactVertical) {
+            ZStack {
+              if liveStage != .ready {
+                stillBackdrop(entry: entry, loadingText: words.loadingInteractive)
+              }
+              VisualWebViewRepresentable(
+                host: host,
+                scrollInteractive: liveStore.isInlineScrollInteractive(for: liveKey)
+              )
+              .opacity(liveStage == .ready ? 1 : 0.01)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+            .accessibilityIdentifier("visual.interactive")
+          }
+        } else {
+          // While expanded in the full-screen viewer, the modal owns the live WKWebView so the inline slot keeps a
+          // stable placeholder without stealing the view back.
+          stillStage(entry: entry, words: words, compactVertical: compactVertical)
+        }
+
+      case .idle, .loadingDocument:
+        VisualPreviewStageLayout(preview: preview, compactVertical: compactVertical) {
+          stillBackdrop(entry: entry, loadingText: words.loadingInteractive)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+            .accessibilityIdentifier("visual.loading")
+        }
+
+      case .failed(let message):
+        VStack(alignment: .leading, spacing: 8) {
+          stillStage(entry: entry, words: words, compactVertical: compactVertical)
+          if case .loaded = entry {
+            interactiveFallbackBanner(message: message, liveStore: liveStore, key: liveKey, words: words)
+          }
+        }
+      }
+    } else {
+      stillStage(entry: entry, words: words, compactVertical: compactVertical)
+    }
+  }
+
+  @ViewBuilder
+  private func stillBackdrop(entry: VisualStillStore.Entry, loadingText: String) -> some View {
+    switch entry {
+    case .loaded(let still):
+      ZStack {
+        Image(uiImage: still.image)
+          .resizable()
+          .aspectRatio(contentMode: .fit)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ProgressView()
+          .padding(8)
+          .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+      }
+    default:
+      VStack(spacing: 8) {
+        ProgressView()
+          .controlSize(.regular)
+        Text(verbatim: loadingText)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+
+  @ViewBuilder
+  private func stillStage(entry: VisualStillStore.Entry, words: VisualWords, compactVertical: Bool) -> some View {
     switch entry {
     case .idle, .loading:
       VisualPreviewStageLayout(preview: preview, compactVertical: compactVertical) {
@@ -518,6 +641,119 @@ public struct VisualPreviewCard: View {
     }
   }
 
+  @ViewBuilder
+  private func inlineInteractiveControls(
+    liveStore: VisualLiveStore,
+    key: VisualInstanceKey,
+    entry: VisualStillStore.Entry,
+    words: VisualWords
+  ) -> some View {
+    if liveStore.needsOnDemandActivation(for: key) {
+      Button {
+        liveStore.activateInteractive(key)
+      } label: {
+        Label(words.loadInteractive, systemImage: "play.circle")
+          .font(.caption.weight(.medium))
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .accessibilityHint(words.loadInteractiveHint)
+      .accessibilityIdentifier("visual.loadInteractive")
+    } else if liveStore.isShowingStillByChoice(for: key) {
+      Button {
+        liveStore.activateInteractive(key)
+      } label: {
+        Label(words.showInteractive, systemImage: "sparkles.rectangle.stack")
+          .font(.caption.weight(.medium))
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .accessibilityHint(words.showInteractiveHint)
+      .accessibilityIdentifier("visual.showInteractive")
+    } else if liveStore.showsInteractive(for: key) {
+      let liveStage = liveStore.stage(for: key)
+      if case .failed = liveStage {
+        EmptyView()
+      } else {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            let scrollActive = liveStore.isInlineScrollInteractive(for: key)
+            Button {
+              liveStore.setInlineScrollInteractive(!scrollActive, for: key)
+            } label: {
+              Label(
+                scrollActive ? words.scrollConversation : words.interactInline,
+                systemImage: scrollActive ? "hand.draw.fill" : "hand.tap"
+              )
+              .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityHint(scrollActive ? words.scrollConversationHint : words.interactInlineHint)
+            .accessibilityIdentifier("visual.inlineInteract")
+
+            Button {
+              liveStore.showStill(key)
+            } label: {
+              Label(words.showStill, systemImage: "photo")
+                .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityHint(words.showStillHint)
+            .accessibilityIdentifier("visual.showStill")
+
+            Button {
+              liveStore.restart(key)
+            } label: {
+              Label(words.restart, systemImage: "arrow.clockwise")
+                .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityHint(words.restartHint)
+            .accessibilityIdentifier("visual.restart")
+          }
+        }
+      }
+    }
+  }
+
+  private func interactiveFallbackBanner(
+    message: String,
+    liveStore: VisualLiveStore,
+    key: VisualInstanceKey,
+    words: VisualWords
+  ) -> some View {
+    HStack(alignment: .center, spacing: 8) {
+      Label {
+        Text(verbatim: message)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      } icon: {
+        Image(systemName: "exclamationmark.triangle")
+          .foregroundStyle(.secondary)
+      }
+      .accessibilityIdentifier("visual.interactiveError")
+
+      Spacer(minLength: 4)
+
+      Button {
+        liveStore.restart(key)
+      } label: {
+        Text(verbatim: words.restart)
+          .font(.caption.weight(.medium))
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.small)
+      .accessibilityHint(words.restartHint)
+      .accessibilityIdentifier("visual.restart")
+    }
+    .padding(8)
+    .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+  }
+
   private func failureView(
     symbol: String,
     message: String,
@@ -539,6 +775,9 @@ public struct VisualPreviewCard: View {
       if canRetry {
         Button {
           stillStore.retry(preview.visualId)
+          if let liveStore = visualLiveStore, let key = instanceKey {
+            liveStore.restart(key)
+          }
         } label: {
           Label(words.retry, systemImage: "arrow.clockwise")
             .font(.caption.weight(.medium))
@@ -564,7 +803,12 @@ public struct VisualPreviewCard: View {
   }
 
   private func openViewer() {
-    activeViewer.open(originID: originID, preview: preview, stillStore: stillStore)
+    activeViewer.open(
+      originID: originID,
+      preview: preview,
+      stillStore: stillStore,
+      sessionKey: sessionKey,
+      bundleFetcher: bundleFetcher)
   }
 }
 

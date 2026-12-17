@@ -65,7 +65,7 @@ use crate::{
     intervention::{self, DecisionKind, GivenAnswer, InterventionId},
     listing::{Listed, Listings},
     tree::{self, InTree, Known, Lease, Pairings, SubagentTree, TreeState, Trees},
-    visuals::{self, VisualFetchError, VisualPayload, VisualSummary},
+    visuals::{self, VisualDocumentBundle, VisualFetchError, VisualPayload, VisualSummary},
     watching,
     work::{self, ActivityDetail, TurnWork},
 };
@@ -534,6 +534,66 @@ impl OpenSession {
                 .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
         })
         .await
+    }
+
+    /// Fetches the complete, bounded immutable HTML document and all bound
+    /// captured assets (including pinned offline library assets) for one
+    /// published visual owned by this Session over its authorized Pairing.
+    ///
+    /// Deduplicates repeated content hashes, enforces the published visual
+    /// size bound across the document plus unique assets, validates every
+    /// asset key against path traversal, and never reads local filesystem
+    /// paths.
+    pub async fn visual_document_bundle(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualDocumentBundle, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        let acting = self.acting.clone();
+        let under_way = self.acting.acts.begin();
+        self.runtime
+            .spawn(async move {
+                let _under_way = under_way;
+                let opening = acting.opening().map_err(|_| VisualFetchError::NotFound {
+                    message: GONE_REMOTE.to_owned(),
+                })?;
+                let access = opening.listed.access.clone();
+                let commands = opening.commands;
+                let session_id = opening.session_id;
+
+                let summary = commands
+                    .fetch_visual_summary(session_id, &visual_id)
+                    .await
+                    .map_err(|error| visuals::classify_error(error, &access))?;
+                let (_, html) = commands
+                    .fetch_visual_document(session_id, &visual_id)
+                    .await
+                    .map_err(|error| visuals::classify_error(error, &access))?;
+
+                visuals::assemble_document_bundle(
+                    summary,
+                    html,
+                    visuals::MAX_VISUAL_BUNDLE_BYTES,
+                    move |content_hash| {
+                        let commands = commands.clone();
+                        let access = access.clone();
+                        let visual_id = visual_id.clone();
+                        async move {
+                            commands
+                                .fetch_visual_asset(session_id, &visual_id, &content_hash)
+                                .await
+                                .map_err(|error| visuals::classify_error(error, &access))
+                        }
+                    },
+                )
+                .await
+            })
+            .await
+            .map_err(|error| VisualFetchError::Failed {
+                message: format!("This phone could not do that: {error}"),
+            })?
     }
 }
 

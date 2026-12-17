@@ -921,3 +921,106 @@ async fn thin_client_streams_inline_visual_placement_settles_unplaced_visuals_an
     phone.shutdown();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn visual_document_bundle_and_device_visual_display_setting_work_over_pairing_and_persist() {
+    use shaman_thin_client::VisualDisplay;
+
+    let server = ServingServer::start_with_visual_runner(
+        "thin-visuals-bundle-and-display",
+        ControlledRunner::small(),
+    )
+    .await;
+
+    let phone = Phone::new();
+    pair_at(&phone, &server, server.serving_address(), "desk").await;
+
+    // Default display mode is Interactive; changing it updates listeners and persists across relaunch.
+    let initial = phone.device().await;
+    assert_eq!(initial.visual_display.selected, VisualDisplay::Interactive);
+
+    phone
+        .core
+        .set_visual_display(VisualDisplay::OnDemand)
+        .await
+        .expect("persist on_demand display mode");
+    let updated = phone.device().await;
+    assert_eq!(updated.visual_display.selected, VisualDisplay::OnDemand);
+
+    // Publish an interactive visual referencing a local asset, then delete source files.
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let ws = holder.path().join(SCRIPTED);
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    let badge_path = ws.join("logo.png");
+    let html_path = ws.join("interactive.html");
+    std::fs::write(&badge_path, TINY_PNG).expect("write PNG");
+    std::fs::write(
+        &html_path,
+        r#"<!doctype html><main><button id="inc">Count</button><img src="./logo.png" alt="Logo"></main>"#,
+    )
+    .expect("write HTML");
+
+    let _session_id = server.begin(&ws, "Interactive visual bundle").await;
+    let script = server.script().await;
+    let mut broker = server.broker().await;
+    let pv = preview_id_of(
+        &broker
+            .call(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "file_path": html_path.to_string_lossy() }),
+            )
+            .await,
+    );
+    let published = publish_result_of(
+        &broker
+            .call(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv.as_str(),
+                    "title": "Interactive counter",
+                    "description": "Counter visual with captured asset.",
+                }),
+            )
+            .await,
+    );
+    emit_published_turn(
+        &script,
+        "pub-bundle",
+        &published,
+        &published.markdown_reference,
+    );
+    std::fs::remove_file(&html_path).expect("delete creator HTML");
+    std::fs::remove_file(&badge_path).expect("delete creator PNG");
+
+    let listing = phone.listing_until(|l| l.active.len() == 1).await;
+    let open = phone.open(&listing.active[0].session);
+    let _ = open.conversation_until(|items| !items.is_empty()).await;
+
+    let bundle = open
+        .session
+        .visual_document_bundle(published.visual_id.as_str().to_owned())
+        .await
+        .expect("fetch immutable HTML + bound asset bundle over Pairing");
+    let html_str = String::from_utf8(bundle.html).expect("UTF-8 HTML");
+    assert!(html_str.contains("id=\"inc\""));
+    assert_eq!(bundle.assets.len(), 1);
+    assert_eq!(bundle.assets[0].bytes, TINY_PNG);
+
+    // Revoking SessionsRead denies document bundle fetches.
+    server.hold(&[]).await;
+    let denied = open
+        .session
+        .visual_document_bundle(published.visual_id.as_str().to_owned())
+        .await
+        .expect_err("bundle denied without SessionsRead");
+    assert!(matches!(denied, VisualFetchError::Forbidden { .. }));
+
+    open.session.close();
+
+    // Relaunching ThinClient from the same core directory keeps visual_display = OnDemand.
+    let reopened = phone.relaunched();
+    let persisted = reopened.device().await;
+    assert_eq!(persisted.visual_display.selected, VisualDisplay::OnDemand);
+    reopened.shutdown();
+    server.shutdown().await;
+}

@@ -12,9 +12,12 @@ use shaman_client_model::identity_copy::NO_IDENTITY_CREATED_YET;
 use shaman_identity::{FORMAT_V1, Fingerprint};
 use shaman_protocol::AgentSelection;
 
-use crate::pq_identity::{
-    PHONE_IDENTITY_FILE, PHONE_LINGERING_AUTHORITY_WARNING, PhoneIdentityRecord, PhoneKeyAlgorithm,
-    UNKNOWN_PHONE_IDENTITY_MESSAGE,
+use crate::{
+    pq_identity::{
+        PHONE_IDENTITY_FILE, PHONE_LINGERING_AUTHORITY_WARNING, PhoneIdentityRecord,
+        PhoneKeyAlgorithm, UNKNOWN_PHONE_IDENTITY_MESSAGE,
+    },
+    visuals::{VisualDisplay, VisualDisplaySetting},
 };
 
 /// The thin Client's own file in its directory, beside the records it keeps
@@ -62,6 +65,9 @@ pub struct ThisDevice {
     pub lingering_authority_warning: Option<String>,
     /// The version of the protocol the core states to every Server.
     pub protocol_version: u32,
+    /// How published HTML visuals are displayed on this device, persisted in
+    /// the core's directory (never `UserDefaults`).
+    pub visual_display: VisualDisplaySetting,
 }
 
 impl ThisDevice {
@@ -92,6 +98,7 @@ impl ThisDevice {
                 .pair_again
                 .then(|| PHONE_LINGERING_AUTHORITY_WARNING.to_owned()),
             protocol_version: protocol.version,
+            visual_display: VisualDisplaySetting::of(record.visual_display),
         }
     }
 }
@@ -202,6 +209,11 @@ pub(crate) struct DeviceRecord {
     /// its model selector stands as tiles.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, Vec<AgentSelection>>,
+    /// How published HTML visuals are displayed on this device (default
+    /// `interactive`), persisted in `thin-client.json` inside the core's
+    /// directory.
+    #[serde(default)]
+    pub visual_display: VisualDisplay,
 }
 
 /// A Workspace of a Remote, as the Outlook remembers it.
@@ -222,6 +234,7 @@ impl DeviceRecord {
             turned: Vec::new(),
             workspaces: BTreeMap::new(),
             agents: BTreeMap::new(),
+            visual_display: VisualDisplay::default(),
         }
     }
 
@@ -539,5 +552,35 @@ mod tests {
             LocalPhoneIdentityState::Unsupported
         );
         assert_eq!(unsupported.identity_status, UNKNOWN_PHONE_IDENTITY_MESSAGE);
+    }
+
+    #[test]
+    fn visual_display_persists_in_device_record_and_defaults_to_interactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::open(dir.path().to_owned()).unwrap();
+
+        // Missing field in older thin-client.json defaults to Interactive.
+        std::fs::write(dir.path().join(RECORD_FILE), b"{\"name\":\"Pocket\"}").unwrap();
+        let loaded = records.read().unwrap();
+        assert_eq!(loaded.visual_display, VisualDisplay::Interactive);
+
+        // Persisting OnDemand and Static survives round-trip on disk.
+        for mode in [
+            VisualDisplay::OnDemand,
+            VisualDisplay::Static,
+            VisualDisplay::Interactive,
+        ] {
+            let mut updated = loaded.clone();
+            updated.visual_display = mode;
+            records.write(&updated).unwrap();
+            let reloaded = records.read().unwrap();
+            assert_eq!(reloaded.visual_display, mode);
+            let shown = ThisDevice::of(
+                &reloaded,
+                dir.path(),
+                shaman_pairing::PairingProtocol::CURRENT,
+            );
+            assert_eq!(shown.visual_display.selected, mode);
+        }
     }
 }

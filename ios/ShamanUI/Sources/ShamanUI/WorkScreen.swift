@@ -81,7 +81,11 @@ struct TurnWorkScreen: View {
           .accessibilityIdentifier("work.agentMessage")
         case .visual(let preview):
           VisualPreviewCard(
-            preview: preview, originID: item.id, stillStore: session.visualStills
+            preview: preview,
+            originID: item.id,
+            stillStore: session.visualStills,
+            sessionKey: session.session,
+            bundleFetcher: session.visualBundleFetcher
           )
           .accessibilityIdentifier("work.visual")
         }

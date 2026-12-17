@@ -32,6 +32,10 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// Renames this device, or fails with why, in the core's words.
   func renameDevice(_ name: String) async throws(ActError)
 
+  /// Sets how interactive HTML visuals are displayed on this device (`Interactive`, `OnDemand`, or `Static`),
+  /// persisted in the thin-client core directory (never `UserDefaults`).
+  func setVisualDisplay(_ display: VisualDisplay) async throws(ActError)
+
   /// Says no more that this phone must pair again.
   func dismissPairAgain() async throws(ActError)
 
@@ -346,6 +350,10 @@ public protocol OpenedSession: AnyObject, Sendable {
   /// Fetches the rendered still preview bytes for published visual `visualID` through this Session's authorized
   /// Pairing channel. Never reads a remote file path locally.
   func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload
+
+  /// Fetches the immutable HTML document and captured bound assets for published visual `visualID` through this
+  /// Session's authorized Pairing channel within the size cap. Never reads a remote file path locally.
+  func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle
 }
 
 extension VisualFetchError {

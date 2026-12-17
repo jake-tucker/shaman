@@ -52,6 +52,7 @@ public struct DeviceScreen: View {
             discovery(servers)
           }
           relays(model.servers?.relays ?? [])
+          visualDisplay(device.visualDisplay)
           thisDevice(device)
         } else {
           ProgressView()
@@ -284,6 +285,39 @@ public struct DeviceScreen: View {
       }
       Button("OK") { Task { await model.dismissPairAgain() } }
         .accessibilityIdentifier("pairAgain.dismiss")
+    }
+  }
+
+  /// How interactive HTML visuals are displayed on this device (persisted in core directory, never `UserDefaults`).
+  private func visualDisplay(_ setting: VisualDisplaySetting) -> some View {
+    Section {
+      ForEach(setting.options, id: \.mode) { option in
+        Button {
+          Task { await model.setVisualDisplay(option.mode) }
+        } label: {
+          HStack(alignment: .firstTextBaseline, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(verbatim: option.label)
+                .foregroundStyle(.primary)
+              Text(verbatim: option.meaning)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if option.mode == setting.selected {
+              Image(systemName: "checkmark")
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            }
+          }
+        }
+        .accessibilityAddTraits(option.mode == setting.selected ? .isSelected : [])
+        .accessibilityIdentifier("device.visualDisplay.\(option.mode.accessibilityKey)")
+      }
+    } header: {
+      Text(verbatim: setting.heading)
+    } footer: {
+      Text(verbatim: setting.note)
     }
   }
 
@@ -541,6 +575,15 @@ final class DeviceModel {
   func dismissPairAgain() async {
     do {
       try await core.device.dismissPairAgain()
+      failure = nil
+    } catch {
+      failure = error.message
+    }
+  }
+
+  func setVisualDisplay(_ mode: VisualDisplay) async {
+    do {
+      try await core.device.setVisualDisplay(mode)
       failure = nil
     } catch {
       failure = error.message

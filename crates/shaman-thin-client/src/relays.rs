@@ -277,6 +277,9 @@ impl Relays {
             pair_again: None,
             lingering_authority_warning: None,
             protocol_version: shaman_protocol::PROTOCOL_VERSION,
+            visual_display: crate::visuals::VisualDisplaySetting::of(
+                crate::visuals::VisualDisplay::Interactive,
+            ),
         };
         Self::open(
             directory,

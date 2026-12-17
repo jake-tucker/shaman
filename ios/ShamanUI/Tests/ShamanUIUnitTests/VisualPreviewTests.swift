@@ -658,4 +658,8 @@ private final class ScriptedOpenedSession: OpenedSession {
   func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
     try await fetchStill(visualID)
   }
+
+  func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle {
+    throw .NotFound(message: visualErrorWords().notFound)
+  }
 }
