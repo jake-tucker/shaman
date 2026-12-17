@@ -3779,11 +3779,19 @@ impl Redeemer {
                 if self.is_withdrawing(remote) {
                     return Err(ProbeConnectionError::Failure(Self::removed_here()));
                 }
+                let current_status = self
+                    .current_pairing_status(remote)
+                    .unwrap_or(RemoteStatus::Unavailable);
+                if current_status == RemoteStatus::Revoked {
+                    // Another concurrent 401 on this same Pairing won the
+                    // observation race and may still be finishing revocation
+                    // persistence before running hooks; ensure hooks have fired
+                    // before surfacing `Revoked` to this caller.
+                    self.refused_by(remote);
+                }
                 Ok(RemoteHealth {
                     protocol_version: None,
-                    status: self
-                        .current_pairing_status(remote)
-                        .unwrap_or(RemoteStatus::Unavailable),
+                    status: current_status,
                     unreachable: None,
                     host: None,
                     wrong_pin: false,
@@ -3975,6 +3983,11 @@ impl Redeemer {
                 return Err(Self::removed_here());
             }
             if self.current_pairing_status(remote) == Some(RemoteStatus::Revoked) {
+                // Another concurrent 401 on this same Pairing won the
+                // observation race and may still be finishing revocation
+                // persistence before running hooks; ensure hooks have fired
+                // before returning `PairingAuthenticationFailed`.
+                self.refused_by(remote);
                 return Err(PairingFailure::new(
                     SessionErrorCode::PairingAuthenticationFailed,
                     "Remote refused this Server's key",

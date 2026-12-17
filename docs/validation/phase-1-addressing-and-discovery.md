@@ -28,8 +28,8 @@ All items verified before committing this report:
 | Field | Value |
 | --- | --- |
 | Phase | `phase-1` (Addressing and LAN discovery · ADRs 0078, 0115–0120, 0124) |
-| Candidate git revision | `79f4f2e2f712dc577b4b3ebdc894502821430692` (branch `feature/phase-one-spec-subissues`, `v0.5.16`) |
-| Pinned floor git revision | `HEAD` pending cutover pin at merge to `main` (protocol `148` / floor `148`, `v0.5.16`) |
+| Candidate git revision | Rebased onto `217c7b50b` (`main`, `v0.5.17`, branch `feature/phase-one-spec-subissues`) |
+| Pinned floor git revision | `HEAD` pending cutover pin at merge to `main` (protocol `151` / floor `151`, `v0.5.17`) |
 | Preceding floor git revision (cutover) | `33d0338ef66215d7b90d179646e6ec5d3c789571` (protocol `147` / floor `147`, `v0.5.15`) |
 | Rust toolchain | `1.99.1` |
 | Relay protocol | `unstable-2` (unchanged in Phase 1; zero QUIC advertisement) |
@@ -46,16 +46,16 @@ All items verified before committing this report:
 cargo run --locked -p shaman-pairing-wire -- check
 cargo run --locked -p shaman-pairing-wire -- check-floor
 
-# 2. Real compiled floor-148 and predecessor floor-147 bidirectional harness
+# 2. Real compiled floor-151 and predecessor floor-147 bidirectional harness
 cargo build --locked --package shaman --bin shaman --example pairing_floor_harness
 ./target/debug/examples/pairing_floor_harness build-floor \
   --slot current --manifest crates/shaman-pairing-wire/pairing-floor.json \
-  --out <FLOOR_148_BIN> --target-dir <FLOOR_148_TARGET_DIR>
+  --out <FLOOR_151_BIN> --target-dir <FLOOR_151_TARGET_DIR>
 ./target/debug/examples/pairing_floor_harness build-floor \
   --slot preceding --manifest crates/shaman-pairing-wire/pairing-floor.json \
   --out <FLOOR_147_BIN> --target-dir <FLOOR_147_TARGET_DIR>
 ./target/debug/examples/pairing_floor_harness run \
-  --old-bin <FLOOR_148_BIN> \
+  --old-bin <FLOOR_151_BIN> \
   --current-bin ./target/debug/shaman \
   --preceding-bin <FLOOR_147_BIN> \
   --manifest crates/shaman-pairing-wire/pairing-floor.json
@@ -107,15 +107,15 @@ Executed on `macOS aarch64` (Rust `1.99.1`) using real compiled binaries built f
 
 | Direction | Enrolment | Unknown-way skip / refusal | Health | Live updates | Listing | Live SSE session | Approval intervention | Follow-up prompt | Elapsed | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | ---: | --- |
-| `old-peer (148) -> current-server (148)` | pass | pass | pass | pass | pass | pass | pass | pass | `928 ms` | **PASS** |
-| `current-peer (148) -> old-server (148)` | pass | pass | pass | pass | pass | pass | pass | pass | `762 ms` | **PASS** |
+| `old-peer (151) -> current-server (151)` | pass | pass | pass | pass | pass | pass | pass | pass | `832 ms` | **PASS** |
+| `current-peer (151) -> old-server (151)` | pass | pass | pass | pass | pass | pass | pass | pass | `844 ms` | **PASS** |
 
 ### Cutover refusal and trust-preserving healing (`preceding_floor = 147`, real `v0.5.15` binary)
 
 | Direction | Refusal status | `Peer.behind` noted | Update guidance free of "version"/"floor" | Original identities, logins, grants, revocations & offers preserved | Healed after upgrade without second ceremony | Elapsed | Result |
 | --- | --- | --- | --- | --- | --- | ---: | --- |
-| `preceding-peer (147) -> current-server (148)` | `Ahead` | yes | yes | yes | yes (offer settled cleanly) | `2,203 ms` | **PASS** |
-| `current-peer (148) -> preceding-server (147)` | `Behind` | n/a | yes | yes | yes (offer settled cleanly) | `1,950 ms` | **PASS** |
+| `preceding-peer (147) -> current-server (151)` | `Ahead` | yes | yes | yes | yes (offer settled cleanly) | `2,542 ms` | **PASS** |
+| `current-peer (151) -> preceding-server (147)` | `Behind` | n/a | yes | yes | yes (offer settled cleanly) | `1,951 ms` | **PASS** |
 
 ---
 
@@ -157,7 +157,7 @@ Executed on `macOS aarch64` with real TCP sockets on both direct and relay legs,
 | Thin-client permission denial, recovery from Settings & multi-window controller | `shaman-thin-client` (`lan_discovery`), `ShamanUIUnitTests` (`LanDiscoveryTests`, `LanDiscoveryLiveCoreBridgeTests`, `InviteV2ScanningTests`) | `check` (all 5 targets) + `ios.yml` | **PASS** (`260/260` `ShamanUIUnitTests`) |
 | iOS hosted Keychain (`ML-DSA-87` & `ML-DSA-65`) under production `DirectAddressPolicy::STANDARD` & `Info.plist` (`_shaman._tcp`) | `ShamanTests/PostQuantumKeychainTests`, `ShamanTests/InfoTests` | `ios.yml` (`pro`) | **PASS** (`3/3` Keychain, `4/4` Info) |
 | iOS Duo pairing confirmation flow (including no-way-answered retry on shorter outer display) | `ShamanUITests/PairingTests` (`duo`) | `ios.yml` (`duo`) | **PASS** (`12/12` + `1/1` rerun after scrolling fix on `testAPairingNoWayAnsweredStaysWithTryAgain`) |
-| Mac scratch-server live pairing check (`scripts/ios-pair-scratch-server.sh --test`) | `ShamanUITests/LivePairingTests` | Manual Mac loop (never CI) | **PARTIAL** — real floor-148 invite issuance, PQ mTLS pairing, listing read, and live session open/read all passed; follow-up prompt timed out at line 75 awaiting live host-provider turn completion in this scratch environment (re-run with an active signed-in host provider during `#1179`) |
+| Mac scratch-server live pairing check (`scripts/ios-pair-scratch-server.sh --test`) | `ShamanUITests/LivePairingTests` | Manual Mac loop (never CI) | **PARTIAL** — real Phase 1 cutover invite issuance, PQ mTLS pairing, listing read, and live session open/read all passed; follow-up prompt timed out at line 75 awaiting live host-provider turn completion in this scratch environment (re-run with an active signed-in host provider during `#1179`) |
 
 ---
 
@@ -240,7 +240,7 @@ Verified with `release_baselines load-compare ... --fail-on-budget` (exit `0`):
 - [ ] **macOS server ↔ physical iPhone**: Pair by QR, change server Wi-Fi/DHCP IP (relay off), verify automatic LAN rediscovery (< 3 s p95 across 20 trials), verify `remotes.json` does not persist the ephemeral LAN IP, then close serving listener and confirm saved ways suspend until reopened.
 - [ ] **Linux server ↔ physical iPhone**: Pair by QR/paste, verify automatic live address updates, hostname dial across DNS IP change, relay healing upgrading back to direct while a live SSE session continues, and offline secret rotation catch-up via relay.
 - [ ] **Windows server ↔ physical iPhone**: Pair by QR/paste, verify LAN discovery, sleep/wake recovery, and WSL2 host-only preference on a Windows + WSL2 machine.
-- [ ] **Desktop ↔ Desktop (macOS / Linux / Windows)**: Verify peer-to-server pairing, `shaman-interactive/1` opt-in delivery, explicit **Check connectivity** (passive details view with zero idle probing), and clean floor `147 -> 148` upgrade refusal + automatic trust-preserving healing without a second ceremony.
+- [ ] **Desktop ↔ Desktop (macOS / Linux / Windows)**: Verify peer-to-server pairing, `shaman-interactive/1` opt-in delivery, explicit **Check connectivity** (passive details view with zero idle probing), and clean floor `147 -> 151` upgrade refusal + automatic trust-preserving healing without a second ceremony.
 
 ---
 
@@ -250,7 +250,7 @@ Verified with `release_baselines load-compare ... --fail-on-budget` (exit `0`):
   1. `PostQuantumKeychainTests/liveCoreExercisesConfirmPairingAndKeychainPersistenceForBothMlDsa87And65` used a synthetic `127.0.0.1` loopback invite filtered by `#648`'s `DirectAddressPolicy::STANDARD`; updated to bind an eligible non-loopback local interface address so production policy runs unmodified (`3/3` passed on Pro).
   2. `PairingTests/testAPairingNoWayAnsweredStaysWithTryAgain` failed on closed Duo because `confirm.hostname` scrolled off the top of the lazy `Form` after tapping `confirm.pair`; updated `hostname(in:)` to scroll the row into view via `shown("confirm.hostname", in: app)` (`1/1` passed on Duo).
 - **Limitations / unrun environments**:
-  - `scripts/ios-pair-scratch-server.sh --test` verified live floor-148 invite issuance, PQ mTLS pairing, listing read, and live session viewing, while the follow-up prompt timed out awaiting a live signed-in host provider turn on the scratch channel; re-run with an active provider during physical validation.
+  - `scripts/ios-pair-scratch-server.sh --test` verified live Phase 1 cutover invite issuance, PQ mTLS pairing, listing read, and live session viewing, while the follow-up prompt timed out awaiting a live signed-in host provider turn on the scratch channel; re-run with an active provider during physical validation.
   - Seeded simulations executed here cover `100` real-socket seeded boundary trials (`<`, `==`, `>`) and `10,000` deterministic virtual-clock boundary/state-machine trials; Linux-hosted 10,000-seed real-NAT/loss/sharding network simulations are not yet run (required before general availability across transport phases).
   - Linux (`x86_64`, `aarch64`) and Windows (`x86_64`, `aarch64`) CI runs (including `SHAMAN_REQUIRE_NATIVE_MDNS=1`), release size snapshots, Linux 8,192-connection relay scale, and all physical installed-build checklists remain pending CI runners and `#1179`.
 - **Maintainer ratification**: `NOT YET RATIFIED` (held by [`#1179`](https://github.com/jake-tucker/shaman/issues/1179); update only after physical evidence review).

@@ -606,7 +606,7 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
         "docs/validation/phase-1-addressing-and-discovery.md",
         "docs/validation/templates/phase-validation-report.md",
         "docs/validation/fixtures/synthetic-floor-147.json",
-        "docs/validation/fixtures/synthetic-floor-148.json",
+        "docs/validation/fixtures/synthetic-floor-151.json",
         "docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json",
         "docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json",
         "docs/validation/baselines/phase-1-aarch64-apple-darwin.json",
@@ -622,14 +622,14 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
         );
     }
 
-    // Verify the committed floor-148 synthetic fixture JSON deserializes cleanly
+    // Verify the committed floor-151 synthetic fixture JSON deserializes cleanly
     // through the live wire types for omitted fields, future fields, and unknown kinds.
     let fixture_raw = std::fs::read_to_string(
-        repo_root.join("docs/validation/fixtures/synthetic-floor-148.json"),
+        repo_root.join("docs/validation/fixtures/synthetic-floor-151.json"),
     )
-    .expect("read synthetic-floor-148.json");
+    .expect("read synthetic-floor-151.json");
     let fixture: serde_json::Value =
-        serde_json::from_str(&fixture_raw).expect("parse synthetic-floor-148.json");
+        serde_json::from_str(&fixture_raw).expect("parse synthetic-floor-151.json");
     assert_eq!(fixture["synthetic_fixture"], json!(true));
     assert_eq!(fixture["protocol_floor"], json!(PROTOCOL_FLOOR));
 

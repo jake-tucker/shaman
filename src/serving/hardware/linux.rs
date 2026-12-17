@@ -5617,6 +5617,8 @@ mod tests {
                 port: 0,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
+                hostnames: Vec::new(),
+                discovery: false,
             };
             let (settings, current) = tokio::sync::watch::channel(settings);
             let relays = RelayController::new(

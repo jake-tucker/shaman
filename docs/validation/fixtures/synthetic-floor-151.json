@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "synthetic_fixture": true,
-  "protocol_floor": 148,
-  "notes": "Zero-secret synthetic fixtures for Pairing floor 148 compatibility, omitted-field tolerance, unknown-kind fallbacks, live PairingUpdate snapshots, and binary v2 invite / LAN discovery vectors (Spec #1168, Issue #1177). Uses RFC 5737 documentation IPv4/IPv6, .example.com hosts, and deterministic dummy pins/tokens/secrets.",
+  "protocol_floor": 151,
+  "notes": "Zero-secret synthetic fixtures for Pairing floor 151 compatibility, omitted-field tolerance, unknown-kind fallbacks, live PairingUpdate snapshots, and binary v2 invite / LAN discovery vectors (Spec #1168, Issue #1177). Uses RFC 5737 documentation IPv4/IPv6, .example.com hosts, and deterministic dummy pins/tokens/secrets.",
   "synthetic_addresses": {
     "ipv4_direct": "192.0.2.10:8443",
     "ipv6_direct": "[2001:db8::10]:8443",
@@ -19,7 +19,7 @@
   },
   "omitted_and_future_fields": {
     "pairing_health_minimal_with_future": {
-      "protocol_version": 148,
+      "protocol_version": 151,
       "transport_support": ["h3", "future-carrier"],
       "future_extension": { "nested": true }
     },
@@ -42,7 +42,7 @@
     },
     "enrollment_response_minimal_with_future": {
       "hostname": "synthetic-server",
-      "protocol_version": 148,
+      "protocol_version": 151,
       "discovery_secret": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo",
       "future_extension": "ignored"
     }

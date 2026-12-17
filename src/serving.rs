@@ -8272,11 +8272,16 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
-                    if serving_healed.redeemer().list_remotes().iter().any(|r| {
-                        r.name == "laptop"
-                            && r.fingerprint == original_peer_pin
-                            && r.status == RemoteStatus::Available
-                    }) {
+                    if serving_healed
+                        .redeemer()
+                        .committed_remotes()
+                        .iter()
+                        .any(|r| {
+                            r.name == "laptop"
+                                && r.fingerprint == original_peer_pin
+                                && r.status == RemoteStatus::Available
+                        })
+                    {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;

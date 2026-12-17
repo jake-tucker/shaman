@@ -1265,7 +1265,7 @@ async fn exercise_refusal_and_heal(
 
     // Enroll a second peer, stop it cleanly so it cannot consume the tombstone
     // pre-cutover, then revoke it on the server so its tombstone persists across
-    // the 147 -> 148 upgrade.
+    // the floor upgrade.
     let revoked_invite_json = server_node
         .cli_json(&["serve", "invite", "--no-relays", "--json"])
         .context("issue invite for soon-to-be-revoked peer")?;
@@ -1461,8 +1461,8 @@ async fn exercise_refusal_and_heal(
     assert_relay_machines_usable(&server_api, &relay_addr, "server after heal").await?;
     assert_relay_machines_usable(&peer_api, &relay_addr, "peer after heal").await?;
 
-    // (4) revocation tombstone survived 147 -> 148 upgrade: upgrading the
-    //     previously revoked peer to floor 148 and probing the upgraded server
+    // (4) revocation tombstone survived the floor upgrade: upgrading the
+    //     previously revoked peer to the current floor and probing the upgraded server
     //     MUST still receive `revoked` (HTTP 401).
     let revoked_peer_healed_api =
         LoopbackApi::new(revoked_peer_node.upgrade_in_place(current_bin, timeout)?)?;
@@ -1484,7 +1484,7 @@ async fn exercise_refusal_and_heal(
     }
 
     // (5) standing pair-back offer survived refusal + healing and settles
-    //     cleanly once accepted on the healed floor-148 pairing!
+    //     cleanly once accepted on the healed pairing!
     assert_offer_held(&server_api, &offer_id, "after heal before accept").await?;
     assert_offer_made(&peer_api, &offer_id, "after heal before accept").await?;
 

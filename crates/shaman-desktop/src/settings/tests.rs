@@ -5149,7 +5149,7 @@ fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicate
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 46);
+    assert_eq!(expected_in_scope.len(), 48);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
