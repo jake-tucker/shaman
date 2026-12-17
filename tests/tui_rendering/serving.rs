@@ -1338,6 +1338,22 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
             .iter()
             .any(|w| w.address == "198.51.100.10:8443")
     );
+    // Pressing Enter while staged extras are present refuses explicitly rather
+    // than silently dropping them before cutover wires staged issuance.
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let staged_refusal = rendered_application_rows_at(&application, 120, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        staged_refusal.contains("not yet supported by this server"),
+        "{staged_refusal}"
+    );
     application.set_staged_serve_direct_ways(false);
 
     // Omitting automatic direct ways with no relay/WSL leaves no usable ways.
@@ -1377,13 +1393,21 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         })
         .expect("receive fixed invite");
 
-    // Live address updates through `ServingAddressesUpdated` mark the issued
-    // invite stale without mutating its fixed string (even on the same port).
-    application
-        .handle_event(ApplicationEvent::ServingAddressesUpdated(vec![
-            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 99), 7443)),
-        ]))
-        .expect("update live direct addresses");
+    // Read-only live address updates pushed from `DirectAddressMonitor` via
+    // `ManagedEvent::ServingDirectAddresses` mark the issued invite stale even
+    // without any listener bind/rebind and with zero side-effecting requests.
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Managed(
+                ManagedEvent::ServingDirectAddresses(vec![SocketAddr::from((
+                    Ipv4Addr::new(10, 0, 0, 99),
+                    7443,
+                ))]),
+            ))
+            .expect("apply read-only direct address push"),
+        ApplicationTransition::Continue,
+        "direct-address push must be strictly read-only with no prepare_serving request"
+    );
     let stale_view = rendered_application_rows_at(&application, 120, 26)
         .join(" ")
         .replace('│', " ")

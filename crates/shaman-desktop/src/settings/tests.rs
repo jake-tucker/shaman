@@ -5888,7 +5888,8 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
     assert_eq!(check_asks.len(), 1, "duplicate clicks must coalesce");
     assert_eq!(check_asks[0].1, "studio");
 
-    // Login-needed result shows actionable login remedy button.
+    // Login-needed result shows actionable login remedy button, and survives
+    // a subsequent `Remotes` Unavailable update pushed by the server (Order B).
     crate::testing::hand_own(
         &mut rt,
         OwnAnswer::RemoteConnectivityChecked {
@@ -5906,9 +5907,20 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
         },
     );
     assert!(find(&rt, &remote_part_key("studio", "login-remedy")).is_some());
+    let mut unavailable_remote = remote.clone();
+    unavailable_remote.status = RemoteStatus::Unavailable;
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![unavailable_remote.clone()])),
+    );
+    assert!(
+        find(&rt, &remote_part_key("studio", "login-remedy")).is_some(),
+        "Remotes Unavailable push after check response must preserve relay login remedy"
+    );
 
     // Wrong-pin attempt arrives via typed `RemoteHealth::wrong_pin` without
-    // ever claiming revoked or altering the saved pairing.
+    // ever claiming revoked or altering the saved pairing (Order A: Remotes
+    // already Unavailable before check response).
     press(&mut rt, &remote_part_key("studio", "check"));
     let second_check_asks: Vec<_> = asked(&mut replies)
         .into_iter()
@@ -5937,6 +5949,49 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
     let wrong_pin = text_of(&rt, &remote_part_key("studio", "wrong-pin"));
     assert_eq!(wrong_pin, WRONG_PIN_ATTEMPT_MESSAGE);
     assert!(!wrong_pin.to_lowercase().contains("revoked"));
+
+    // Transitioning back to `Available` clears the stale wrong-pin result, and
+    // Order B (wrong-pin check result arriving while `Remotes` still reports
+    // `Available`, followed by `Remotes` `Unavailable`) preserves wrong-pin.
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
+    assert!(
+        find(&rt, &remote_part_key("studio", "wrong-pin")).is_none(),
+        "transition to Available must clear prior wrong-pin observation"
+    );
+    press(&mut rt, &remote_part_key("studio", "check"));
+    let third_check_asks: Vec<_> = asked(&mut replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Own(OwnRequest::CheckRemoteConnectivity { request_id, remote }) => {
+                Some((request_id, remote))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(third_check_asks.len(), 1);
+    crate::testing::hand_own(
+        &mut rt,
+        OwnAnswer::RemoteConnectivityChecked {
+            request_id: third_check_asks[0].0,
+            remote: "studio".to_owned(),
+            result: Ok(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Unavailable,
+                unreachable: None,
+                wrong_pin: true,
+                host: None,
+            }),
+        },
+    );
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![unavailable_remote])),
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "wrong-pin")),
+        WRONG_PIN_ATTEMPT_MESSAGE,
+        "Remotes Unavailable push after wrong-pin response must preserve wrong-pin guidance"
+    );
 
     // Updating the remote's ways expires the cached observation.
     let mut changed = remote;

@@ -40,9 +40,10 @@ use crate::protocol::{
     Message, MessageId, MessageRole, MessageStatus, ModelCatalog, MoveSessionRequest,
     ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, ProbeRemoteQuery,
     RELAYS_EVENT, RedeemInviteRequest, RelayListing, Remote, RemoteHealth, RemoteStatus,
-    ResolveWorkspaceRequest, RuntimeDescriptor, SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT,
-    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
-    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT,
+    ResolveWorkspaceRequest, RuntimeDescriptor, SERVER_SHUTDOWN_EVENT,
+    SERVING_DIRECT_ADDRESSES_EVENT, SERVING_LISTENER_EVENT, SESSION_CATALOG_SNAPSHOT_EVENT,
+    SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
+    SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT,
     SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
     ServerIdentity, ServerShutdown, SessionCatalogRevision, SessionChange, SessionError,
     SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision, SessionTitleProposal,
@@ -3341,6 +3342,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         state.relays.subscribe(),
         ServingEvents {
             listener: state.serving.listener(),
+            direct_addresses: state.serving.subscribe_direct_addresses(),
             invite: state.serving.invite_standing(),
             offers: state.serving.offers(),
             remotes: state.serving.redeemer().clone(),
@@ -3360,6 +3362,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
 /// What the event stream tells a Client of how Serving stands.
 struct ServingEvents {
     listener: watch::Receiver<ListenerState>,
+    direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     /// The Remotes this Server is paired with, which its Clients are told of
@@ -3393,6 +3396,8 @@ struct EventStreamState {
     pushed_catalog: ModelCatalog,
     relays: watch::Receiver<RelayListing>,
     listener: watch::Receiver<ListenerState>,
+    direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
+    pushed_direct_addresses: Vec<std::net::SocketAddr>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     onboarded: watch::Receiver<bool>,
@@ -3492,6 +3497,13 @@ fn serving_listener_event(state: &ListenerState) -> Event {
         .expect("listener states always serialize")
 }
 
+fn serving_direct_addresses_event(addresses: &[std::net::SocketAddr]) -> Event {
+    Event::default()
+        .event(SERVING_DIRECT_ADDRESSES_EVENT)
+        .json_data(addresses)
+        .expect("direct addresses always serialize")
+}
+
 fn event_stream(
     shutdown: watch::Receiver<Option<ServerShutdown>>,
     mut settings: watch::Receiver<SettingsSnapshot>,
@@ -3499,6 +3511,7 @@ fn event_stream(
     mut relays: watch::Receiver<RelayListing>,
     ServingEvents {
         mut listener,
+        mut direct_addresses,
         mut invite,
         mut offers,
         remotes,
@@ -3610,6 +3623,9 @@ fn event_stream(
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(identity_standing)
     }));
+    let pushed_direct_addresses = direct_addresses
+        .borrow_and_update()
+        .active_direct_addresses();
     let state = EventStreamState {
         shutdown,
         settings,
@@ -3618,6 +3634,8 @@ fn event_stream(
         pushed_catalog,
         relays,
         listener,
+        direct_addresses,
+        pushed_direct_addresses,
         invite,
         offers,
         onboarded,
@@ -3718,6 +3736,23 @@ fn event_stream(
                     }
                     let event = serving_listener_event(&state.listener.borrow_and_update());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.direct_addresses.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let addresses = state
+                        .direct_addresses
+                        .borrow_and_update()
+                        .active_direct_addresses();
+                    if addresses == state.pushed_direct_addresses {
+                        continue;
+                    }
+                    state.pushed_direct_addresses = addresses.clone();
+                    return Some((
+                        Ok::<_, std::convert::Infallible>(serving_direct_addresses_event(&addresses)),
+                        state,
+                    ));
                 }
                 changed = state.onboarded.changed() => {
                     if changed.is_err() {
@@ -7519,6 +7554,8 @@ mod tests {
             crate::pairing::RedeemerTimings::default(),
         )
         .expect("a redeemer with no Remotes");
+        let (direct_addresses, _) =
+            watch::channel(crate::serving::direct_addresses::DirectAddressSnapshot::Closed);
         let stream = event_stream(
             shutdown.subscribe(),
             settings.subscribe(),
@@ -7526,6 +7563,7 @@ mod tests {
             relays.subscribe(),
             ServingEvents {
                 listener: listener.subscribe(),
+                direct_addresses: direct_addresses.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes,
@@ -7601,6 +7639,24 @@ mod tests {
             &next().await,
             crate::protocol::IDENTITY_STANDING_EVENT
         ));
+
+        // Direct-address changes on the read-only monitor push
+        // `serving_direct_addresses` even without any listener rebind, and
+        // unchanged snapshots are suppressed.
+        let new_ip: std::net::SocketAddr = "10.20.30.40:7443".parse().expect("valid addr");
+        direct_addresses.send_replace(
+            crate::serving::direct_addresses::DirectAddressSnapshot::Open {
+                listener: "[::]:7443".parse().expect("valid listener"),
+                addresses: vec![new_ip],
+                last_error: None,
+            },
+        );
+        let pushed = next().await;
+        assert!(names(&pushed, SERVING_DIRECT_ADDRESSES_EVENT), "{pushed:?}");
+        assert!(
+            format!("{pushed:?}").contains("10.20.30.40:7443"),
+            "{pushed:?}"
+        );
     }
 
     #[tokio::test]
@@ -7643,6 +7699,8 @@ mod tests {
         )
         .expect("a redeemer with no Remotes");
         let updates = watch::channel(updates::dev_build_snapshot()).0;
+        let (direct_addresses, _) =
+            watch::channel(crate::serving::direct_addresses::DirectAddressSnapshot::Closed);
         let first = event_stream(
             shutdown.subscribe(),
             settings.subscribe(),
@@ -7650,6 +7708,7 @@ mod tests {
             relays.subscribe(),
             ServingEvents {
                 listener: listener.subscribe(),
+                direct_addresses: direct_addresses.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
@@ -7670,6 +7729,7 @@ mod tests {
             relays.subscribe(),
             ServingEvents {
                 listener: listener.subscribe(),
+                direct_addresses: direct_addresses.subscribe(),
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),

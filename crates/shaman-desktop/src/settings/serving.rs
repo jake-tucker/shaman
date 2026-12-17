@@ -56,6 +56,7 @@ pub(crate) fn remote_part_key(name: &str, part: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RemoteObservation {
+    fingerprint: String,
     ways: Vec<Way>,
     base_status: RemoteStatus,
     health: Result<RemoteHealth, String>,
@@ -125,6 +126,7 @@ impl Window {
         {
             return;
         }
+        self.settings.serving.observations.remove(name);
         let request_id = self.settings.serving.take_request_id();
         self.reply(vec![Ask::Own(OwnRequest::CheckRemoteConnectivity {
             request_id,
@@ -143,12 +145,14 @@ impl Window {
             self.settings.serving.observations.remove(&remote);
             return;
         };
+        let fingerprint = listed.fingerprint.clone();
         let ways = listed.ways.clone();
         let base_status = listed.status;
         let wrong_pin = result.as_ref().is_ok_and(|health| health.wrong_pin);
         self.settings.serving.observations.insert(
             remote,
             RemoteObservation {
+                fingerprint,
                 ways,
                 base_status,
                 health: result.map_err(|failure| failure.message),
@@ -158,7 +162,10 @@ impl Window {
     }
 
     /// Expires cached Check connectivity observations whenever a remote is
-    /// removed or its ways/status change (ADR-0124, #1176).
+    /// removed, its fingerprint or ways change, or it transitions to
+    /// `Available`/`Revoked`/incompatible. Preserves wrong-pin and unreachable
+    /// remedy results across the `Remotes` `Unavailable` update triggered by
+    /// Check connectivity itself (ADR-0124, #1176).
     pub(crate) fn reconcile_remote_checks(&mut self) {
         let listed = self.model.remotes().listed();
         let by_name: HashMap<&str, &Remote> = listed
@@ -166,9 +173,23 @@ impl Window {
             .map(|remote| (remote.name.as_str(), remote))
             .collect();
         self.settings.serving.observations.retain(|name, obs| {
-            by_name
-                .get(name.as_str())
-                .is_some_and(|remote| remote.ways == obs.ways && remote.status == obs.base_status)
+            let Some(remote) = by_name.get(name.as_str()) else {
+                return false;
+            };
+            if remote.fingerprint != obs.fingerprint || remote.ways != obs.ways {
+                return false;
+            }
+            let obs_is_unavailable = obs.wrong_pin
+                || obs
+                    .health
+                    .as_ref()
+                    .is_ok_and(|health| health.status == RemoteStatus::Unavailable)
+                || obs.health.is_err();
+            if remote.status == RemoteStatus::Unavailable && obs_is_unavailable {
+                obs.base_status = RemoteStatus::Unavailable;
+                return true;
+            }
+            remote.status == obs.base_status
         });
         self.settings
             .serving

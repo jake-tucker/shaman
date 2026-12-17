@@ -425,6 +425,7 @@ pub async fn serving_status_lines(
         .map(|peers| peers.len());
     let settings = crate::protocol::ServingSettings {
         enabled: standing.enabled,
+        listener: standing.opens_network_listener,
         hostnames: standing.hostnames,
         discovery: standing.discovery,
         ..Default::default()
@@ -485,18 +486,14 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
     {
         return code;
     }
-    // Explain all-peer disclosure BEFORE issuance whenever the serving listener
-    // is already open on the network — including for `--no-addresses` and
-    // relay-only invites (ADR-0119, #1176).
+    // Explain all-peer disclosure BEFORE turning serving on or issuing an
+    // invite whenever the invite will have an open network listener — both
+    // when already open and when serving starts off with the network listener
+    // enabled, including for `--no-addresses` and relay-only invites
+    // (ADR-0119, #1176).
     let disclosed_before = match client.administration().serving_standing().await {
-        Ok(standing) if standing.listener.reachable_by_others() => {
-            say(
-                &mut err,
-                shaman_client_model::connectivity::ALL_PEER_DISCLOSURE,
-            );
-            true
-        }
-        _ => false,
+        Ok(standing) => disclose_before_invite(&standing, &mut err),
+        Err(_) => false,
     };
     match client.offer_invite(request).await {
         Ok(InviteOfferAnswer::Issued(offered)) => print_invite(
@@ -508,6 +505,21 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
         ),
         Ok(refused) => invite_refused(&refused, &mut err),
         Err(error) => failed(&error, &mut err),
+    }
+}
+
+/// Prints all-peer disclosure BEFORE turning Serving on or issuing an invite
+/// whenever the network listener is already open or will open as Serving turns
+/// on (including for `--no-addresses` and relay-only invites).
+fn disclose_before_invite(
+    standing: &crate::protocol::ServingStanding,
+    err: &mut dyn Write,
+) -> bool {
+    if standing.listener.reachable_by_others() || standing.opens_network_listener {
+        say(err, shaman_client_model::connectivity::ALL_PEER_DISCLOSURE);
+        true
+    } else {
+        false
     }
 }
 
@@ -1740,5 +1752,61 @@ mod tests {
             !said(&err2).contains(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE),
             "already-disclosed pre-issuance notice is not printed a second time"
         );
+
+        // When serving starts off with the network listener enabled,
+        // `disclose_before_invite` prints disclosure BEFORE `offer_invite` turns
+        // serving on and before `print_invite` runs, and never duplicates it.
+        let starting_off_with_network_listener = crate::protocol::ServingStanding {
+            enabled: false,
+            listener: crate::protocol::ListenerState::Off,
+            hostnames: Vec::new(),
+            discovery: true,
+            opens_network_listener: true,
+        };
+        let (mut out3, mut err3) = (Vec::new(), Vec::new());
+        let disclosed = disclose_before_invite(&starting_off_with_network_listener, &mut err3);
+        assert!(disclosed);
+        assert_eq!(
+            print_invite(
+                &offered_relay_opened,
+                false,
+                disclosed,
+                &mut out3,
+                &mut err3
+            ),
+            SUCCESS
+        );
+        let stderr3 = said(&err3);
+        let disclosure_pos = stderr3
+            .find(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE)
+            .expect("disclosure must appear");
+        let turned_on_pos = stderr3
+            .find("Serving is now on")
+            .expect("serving change message must appear");
+        assert!(
+            disclosure_pos < turned_on_pos,
+            "disclosure must print BEFORE turning serving on / issuing: {stderr3}"
+        );
+        assert_eq!(
+            stderr3
+                .matches(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE)
+                .count(),
+            1,
+            "disclosure must appear exactly once: {stderr3}"
+        );
+
+        // When serving starts off and the network listener is explicitly opted
+        // out (or bound to loopback), no network disclosure is printed before
+        // issuance.
+        let listener_opted_out = crate::protocol::ServingStanding {
+            enabled: false,
+            listener: crate::protocol::ListenerState::Off,
+            hostnames: Vec::new(),
+            discovery: true,
+            opens_network_listener: false,
+        };
+        let mut err4 = Vec::new();
+        assert!(!disclose_before_invite(&listener_opted_out, &mut err4));
+        assert!(said(&err4).is_empty());
     }
 }

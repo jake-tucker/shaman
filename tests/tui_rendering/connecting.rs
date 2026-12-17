@@ -2807,4 +2807,77 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
         !wrong_pin_details.to_ascii_lowercase().contains("revoked"),
         "{wrong_pin_details}"
     );
+
+    // Arrival order B: server pushes `Remotes` with `status: Unavailable` AFTER
+    // the check response — wrong-pin guidance MUST stay preserved.
+    let mut unavailable_studio = Remote {
+        name: "studio".to_owned(),
+        fingerprint: "a".repeat(64),
+        ways: vec![
+            Way::Direct("192.168.1.20:7443".parse().unwrap()),
+            Way::Relay("https://relay.example.com".to_owned()),
+        ],
+        status: RemoteStatus::Unavailable,
+        icon: None,
+        capabilities: Some(Vec::new()),
+        posture_ceiling: None,
+        identity: None,
+    };
+    hear_remotes(&mut application, vec![unavailable_studio.clone()]);
+    let after_unavailable_push = rendered_application_rows_at(&application, 120, 30)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        after_unavailable_push.contains("Wrong server identity on this attempt"),
+        "Remotes Unavailable update after check response must not wipe wrong-pin guidance: {after_unavailable_push}"
+    );
+
+    // Recovery: a subsequent `Remotes` update with `status: Available` clears
+    // prior wrong-pin guidance.
+    unavailable_studio.status = RemoteStatus::Available;
+    hear_remotes(&mut application, vec![unavailable_studio.clone()]);
+    let after_recovery = rendered_application_rows_at(&application, 120, 30)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !after_recovery.contains("Wrong server identity on this attempt"),
+        "transition back to Available must clear stale wrong-pin guidance: {after_recovery}"
+    );
+
+    // Arrival order A: server pushes `Remotes` with `status: Unavailable` BEFORE
+    // the check response — wrong-pin guidance renders cleanly when check lands.
+    unavailable_studio.status = RemoteStatus::Unavailable;
+    hear_remotes(&mut application, vec![unavailable_studio]);
+    assert_eq!(
+        press(&mut application, KeyCode::Char('c')),
+        ApplicationTransition::CheckRemoteConnectivity("studio".to_owned())
+    );
+    application
+        .handle_event(ApplicationEvent::RemoteProbed {
+            name: "studio".to_owned(),
+            result: Ok(RemoteHealth {
+                protocol_version: None,
+                status: RemoteStatus::Unavailable,
+                unreachable: None,
+                wrong_pin: true,
+                host: None,
+            }),
+        })
+        .expect("apply order-A wrong-pin check result");
+    let order_a_details = rendered_application_rows_at(&application, 120, 30)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        order_a_details.contains("Wrong server identity on this attempt"),
+        "{order_a_details}"
+    );
 }

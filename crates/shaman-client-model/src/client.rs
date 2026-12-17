@@ -235,6 +235,7 @@ pub struct ClientModel {
     /// How this machine's own Server's Serving TCP listener stands, as its
     /// lifecycle stream last said.
     serving_listener: shaman_protocol::ListenerState,
+    serving_direct_addresses: Vec<std::net::SocketAddr>,
     /// The per-tree Subagent subscription followed for the open Session.
     pub(crate) subagent_tree: SubagentTreeFollow,
     /// The Subagent Picker's selection state.
@@ -349,6 +350,7 @@ impl ClientModel {
             local_onboarded: None,
             identity_standing: None,
             serving_listener: shaman_protocol::ListenerState::Off,
+            serving_direct_addresses: Vec::new(),
         }
     }
 
@@ -1581,6 +1583,16 @@ impl ClientModel {
 
     pub(crate) fn hear_serving_listener(&mut self, state: shaman_protocol::ListenerState) {
         self.serving_listener = state;
+    }
+
+    /// Live direct TCP addresses last pushed by the local Server's read-only
+    /// `DirectAddressMonitor`.
+    pub fn serving_direct_addresses(&self) -> &[std::net::SocketAddr] {
+        &self.serving_direct_addresses
+    }
+
+    pub(crate) fn hear_serving_direct_addresses(&mut self, addresses: Vec<std::net::SocketAddr>) {
+        self.serving_direct_addresses = addresses;
     }
 
     /// The Session the main view has open.

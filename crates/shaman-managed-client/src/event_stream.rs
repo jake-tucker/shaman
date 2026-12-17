@@ -7,8 +7,9 @@ use tokio::sync::mpsc;
 
 use crate::protocol::{
     ListenerState, MODEL_CATALOG_EVENT, ModelCatalog, ONBOARDED_EVENT, RELAYS_EVENT, RelayListing,
-    RuntimeDescriptor, SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT, SETTINGS_SNAPSHOT_EVENT,
-    ServerShutdown, SettingsSnapshot, ShutdownReason,
+    RuntimeDescriptor, SERVER_SHUTDOWN_EVENT, SERVING_DIRECT_ADDRESSES_EVENT,
+    SERVING_LISTENER_EVENT, SETTINGS_SNAPSHOT_EVENT, ServerShutdown, SettingsSnapshot,
+    ShutdownReason,
 };
 
 use super::ManagedEvent;
@@ -83,6 +84,11 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
             let state: ListenerState =
                 serde_json::from_str(&event.data).context("decode the Serving listener's state")?;
             Ok(ManagedEvent::ServingListener(state))
+        }
+        SERVING_DIRECT_ADDRESSES_EVENT => {
+            let addresses: Vec<std::net::SocketAddr> = serde_json::from_str(&event.data)
+                .context("decode the Serving listener's direct addresses")?;
+            Ok(ManagedEvent::ServingDirectAddresses(addresses))
         }
         crate::protocol::INVITE_STANDING_EVENT => {
             let standing: crate::protocol::InviteStanding =

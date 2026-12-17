@@ -529,21 +529,6 @@ impl StagedInviteDraft {
             })
             .collect())
     }
-
-    /// Captures the live direct-way fingerprint for stale-invite detection.
-    pub fn direct_fingerprint(&self) -> DirectOfferFingerprint {
-        let ips = self
-            .eligible_automatic_ips()
-            .into_iter()
-            .map(|ep| ep.tcp_socket_addr())
-            .collect();
-        let names = self
-            .configured_hostnames
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        DirectOfferFingerprint::new(&self.listener, ips, names)
-    }
 }
 
 /// Passive browsing-side LAN discovery state (never contains discovery secrets
@@ -597,10 +582,6 @@ pub enum PresentedWayStanding {
     LoginNeeded,
     /// Relay login on this device belongs to another account.
     OtherAccount,
-    /// Relay is offered by the remote but not added on this server.
-    NotAddedHere,
-    /// Direct ways are suspended because the serving listener is closed.
-    SuspendedListenerClosed,
 }
 
 impl PresentedWayStanding {
@@ -613,8 +594,6 @@ impl PresentedWayStanding {
             Self::WrongPin => "wrong server identity",
             Self::LoginNeeded => "login needed",
             Self::OtherAccount => "under another account",
-            Self::NotAddedHere => "not added here",
-            Self::SuspendedListenerClosed => "suspended (serving listener off)",
         }
     }
 }
@@ -625,7 +604,6 @@ pub enum ConnectivityRemedy {
     LogInAtRelay { relay: String, message: String },
     AddRelay { relay: String, message: String },
     OpenLocalNetworkSettings { message: String },
-    EnableServingListener { message: String },
     ResumePausedAccess { message: String },
     WrongPinAttempt { message: String },
     UpdateRemote { message: String },
@@ -638,7 +616,6 @@ impl ConnectivityRemedy {
             Self::LogInAtRelay { message, .. }
             | Self::AddRelay { message, .. }
             | Self::OpenLocalNetworkSettings { message }
-            | Self::EnableServingListener { message }
             | Self::ResumePausedAccess { message }
             | Self::WrongPinAttempt { message }
             | Self::UpdateRemote { message }

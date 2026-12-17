@@ -208,6 +208,10 @@ pub const SETTINGS_SNAPSHOT_EVENT: &str = "settings_snapshot";
 pub const MODEL_CATALOG_EVENT: &str = "model_catalog";
 /// How the Serving listener stands, pushed to the Server's own Clients.
 pub const SERVING_LISTENER_EVENT: &str = "serving_listener";
+/// Live direct TCP addresses observed by the Serving listener's read-only
+/// monitor, pushed to the Server's own Clients as a JSON array of socket
+/// addresses whenever they change so open invites detect staleness passively.
+pub const SERVING_DIRECT_ADDRESSES_EVENT: &str = "serving_direct_addresses";
 /// Whether the Server has been onboarded, pushed to the Server's own Clients
 /// after how its Serving listener stands on every connect, and again the
 /// moment a Client marks it so, so each closes the Onboarding it offered.
@@ -3273,6 +3277,9 @@ pub struct ServingStanding {
     pub hostnames: Vec<String>,
     /// Whether LAN discovery advertising (`serving.discovery`) is enabled.
     pub discovery: bool,
+    /// Whether enabling Serving opens a network-reachable TCP listener
+    /// (`serving.listener` is true and `serving.bind_address` is not loopback).
+    pub opens_network_listener: bool,
 }
 
 /// What came of making a Server ready to issue an Invite, as every surface that
@@ -3762,6 +3769,7 @@ pub struct RemoteHealth {
     /// Whether this probe observed an endpoint presenting a valid identity
     /// whose full pin differed from the saved pairing (attempt-scoped; never
     /// marks the saved pairing revoked, ADR-0120, #1176).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrong_pin: bool,
 }
 

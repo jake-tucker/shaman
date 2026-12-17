@@ -45,6 +45,8 @@ async fn serving_standing(State(state): State<AppState>, headers: HeaderMap) -> 
         listener: state.serving.listener().borrow().clone(),
         hostnames: serving.hostnames,
         discovery: serving.discovery,
+        opens_network_listener: serving.listener
+            && !serving.bind_address.to_canonical().is_loopback(),
     })
     .into_response()
 }

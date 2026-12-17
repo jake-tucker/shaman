@@ -605,19 +605,41 @@ impl ConnectOverlay {
         self.remote_statuses = remotes
             .iter()
             .map(|remote| {
-                let previous_ways = self
+                let previous = self
                     .known_remotes
                     .iter()
-                    .find(|known| known.fingerprint == remote.fingerprint)
-                    .map(|known| &known.ways);
-                let ways_changed = previous_ways != Some(&remote.ways);
-                let status = if remote.status == RemoteStatus::Available && !ways_changed {
-                    previous_statuses
-                        .remove(&remote.name)
-                        .unwrap_or_else(|| RemoteProbeStatus::remembered(remote.status))
-                } else {
-                    // Expire prior check results when status or offered ways change.
+                    .find(|known| known.fingerprint == remote.fingerprint);
+                let ways_changed = previous.map(|known| &known.ways) != Some(&remote.ways);
+                let prev_listed_status = previous.map(|known| known.status);
+                let prev_probe = previous_statuses.remove(&remote.name);
+                let status = if ways_changed || previous.is_none() {
                     RemoteProbeStatus::remembered(remote.status)
+                } else {
+                    match remote.status {
+                        // Preserve active wrong-pin / remedy / in-flight check
+                        // evidence when the server's `Remotes` push reflects
+                        // the same `Unavailable` status discovered by Check
+                        // connectivity.
+                        RemoteStatus::Unavailable => match prev_probe {
+                            Some(
+                                kept @ (RemoteProbeStatus::WrongPin
+                                | RemoteProbeStatus::Unreachable(_)
+                                | RemoteProbeStatus::Checking),
+                            ) => kept,
+                            _ => RemoteProbeStatus::remembered(remote.status),
+                        },
+                        // Keep an existing probe observation only when the
+                        // listed status itself stayed `Available`; a transition
+                        // back to `Available` clears prior unreachable/wrong-pin
+                        // check results.
+                        RemoteStatus::Available
+                            if prev_listed_status == Some(RemoteStatus::Available) =>
+                        {
+                            prev_probe
+                                .unwrap_or_else(|| RemoteProbeStatus::remembered(remote.status))
+                        }
+                        _ => RemoteProbeStatus::remembered(remote.status),
+                    }
                 };
                 (remote.name.clone(), status)
             })

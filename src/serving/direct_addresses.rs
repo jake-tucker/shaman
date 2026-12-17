@@ -194,6 +194,20 @@ impl DirectAddressSnapshot {
         }
     }
 
+    /// Active pre-cutover direct `SocketAddr`s (capped at
+    /// [`PRE_CUTOVER_DIRECT_WAY_LIMIT`], empty when closed or unavailable) for
+    /// read-only client pushes and stale-invite detection.
+    pub(crate) fn active_direct_addresses(&self) -> Vec<SocketAddr> {
+        match self {
+            Self::Closed | Self::OpenUnavailable { .. } => Vec::new(),
+            Self::Open { addresses, .. } => addresses
+                .iter()
+                .take(PRE_CUTOVER_DIRECT_WAY_LIMIT)
+                .copied()
+                .collect(),
+        }
+    }
+
     /// Active pre-cutover direct ways shared consistently across `/serve`, CLI
     /// `shaman serve invite`, and pair-back delivery.
     ///

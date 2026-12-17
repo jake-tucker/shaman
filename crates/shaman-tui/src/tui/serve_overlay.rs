@@ -1868,6 +1868,16 @@ impl ServeOverlay {
         let ServeOverlayState::Choosing(choice) = &mut self.state else {
             return None;
         };
+        if self.staged_direct_ways
+            && (!choice.invite_only_hostnames.is_empty() || !choice.manual_ips.is_empty())
+        {
+            choice.error = Some(
+                "Custom hostnames and manual IP endpoints are not yet supported by this server; \
+                 omit them to issue an invite with this server's current ways."
+                    .to_owned(),
+            );
+            return None;
+        }
         let mut chosen = Vec::new();
         for candidate in choice.candidates(ways, self.staged_direct_ways) {
             if !candidate.chosen {
@@ -2118,14 +2128,6 @@ impl ServeOverlay {
 
     pub(super) fn invite(&self) -> Option<&IssuedInvite> {
         self.shown().map(|shown| &shown.invite)
-    }
-
-    /// Whether an unended live invite is held in this overlay (even if the
-    /// overlay is closed while still open in memory).
-    pub(super) fn has_live_invite(&self) -> bool {
-        self.invite
-            .as_ref()
-            .is_some_and(|shown| shown.ended.is_none())
     }
 
     /// The Invite shown, for copying. One that has ended is neither shown nor

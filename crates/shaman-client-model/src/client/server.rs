@@ -447,6 +447,9 @@ impl ClientModel {
             ManagedEvent::ServingListener(state) => {
                 self.hear_serving_listener(state.clone());
             }
+            ManagedEvent::ServingDirectAddresses(addresses) => {
+                self.hear_serving_direct_addresses(addresses.clone());
+            }
             ManagedEvent::SettingsSnapshot(snapshot) => {
                 let (diagnostics, withdrawals) = self.take_settings(snapshot.clone());
                 self.notices.receive_settings_diagnostics(&diagnostics);

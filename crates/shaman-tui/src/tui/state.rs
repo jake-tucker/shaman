@@ -2699,6 +2699,9 @@ impl TuiState {
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             ManagedEvent::ServingListener(state) => self.serving_listener = state,
+            ManagedEvent::ServingDirectAddresses(addresses) => {
+                self.serve_overlay.update_live_direct_addresses(addresses);
+            }
             // How the identity key stands is the model's to hold, and the
             // Notices it raised of it are said here.
             ManagedEvent::IdentityStanding(_) => self
@@ -4385,10 +4388,6 @@ pub enum ApplicationEvent {
         /// Why the Server's identity key could not be got, where that is why.
         identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
-    /// Updated live direct listener addresses observed after an invite was
-    /// issued, used for stale-invite detection without mutating the fixed
-    /// invite string.
-    ServingAddressesUpdated(Vec<std::net::SocketAddr>),
     /// The Invite `request` asked for, issued.
     InviteIssued {
         request: ServeRequest,
@@ -5143,10 +5142,6 @@ pub enum ApplicationTransition {
     BeginServing {
         request: ServeRequest,
     },
-    /// Refresh the machine's live direct listener addresses while Serving is
-    /// already open and an invite is displayed, answering with
-    /// [`ApplicationEvent::ServingAddressesUpdated`].
-    RefreshServingAddresses,
     /// Issue a fresh Invite offering exactly the ways the reader chose, and
     /// answer with [`ApplicationEvent::InviteIssued`] or
     /// [`ApplicationEvent::InviteIssuanceFailed`], either naming `request`.
@@ -6400,12 +6395,6 @@ impl Application {
                     self.state
                         .open_identity_problem(identity_problem, IdentityUse::Serve);
                 }
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::ServingAddressesUpdated(addresses) => {
-                self.state
-                    .serve_overlay
-                    .update_live_direct_addresses(addresses);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InviteIssued { request, invite } => {
@@ -10570,17 +10559,8 @@ impl Application {
                 let resolve_launch = matches!(&event, ManagedEvent::Connected(_))
                     && !self.state.initial_context_resolved
                     && *self.state.model.outlook() == Outlook::Local;
-                let refresh_serving_addresses = matches!(
-                    &event,
-                    ManagedEvent::ServingListener(state) if state.reachable_by_others()
-                ) && self.state.serve_overlay.has_live_invite();
                 let had_session = self.state.model.open().projection().is_some();
                 let applied = self.state.apply(event);
-                if refresh_serving_addresses {
-                    self.state
-                        .asked_again
-                        .push(ApplicationTransition::RefreshServingAddresses);
-                }
                 // Answering as another build, the Server was updated under
                 // this Client, which leaves to hand over to the new one.
                 if let Some(handoff) = applied.update_handoff {

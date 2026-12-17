@@ -1511,9 +1511,9 @@ impl ServingController {
         self.direct_addresses.snapshot()
     }
 
-    /// Subscribes to live direct-address snapshot changes (staged for Phase 1
-    /// live updates #507 and LAN discovery #1174).
-    #[allow(dead_code)]
+    /// Subscribes to live direct-address snapshot changes for read-only
+    /// loopback client pushes (`serving_direct_addresses`) and staged Phase 1
+    /// consumers (`#507` live updates, `#1174` LAN discovery).
     pub(crate) fn subscribe_direct_addresses(&self) -> watch::Receiver<DirectAddressSnapshot> {
         self.direct_addresses.subscribe()
     }
