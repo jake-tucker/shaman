@@ -9,13 +9,13 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", debug_assertions))]
 const TESTS: &[(&str, fn())] = &[(
     "wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads",
     wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads,
 )];
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", debug_assertions)))]
 const TESTS: &[(&str, fn())] = &[];
 
 fn main() -> ExitCode {
@@ -110,7 +110,7 @@ fn run(arguments: &[String]) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
@@ -127,7 +127,7 @@ fn solid_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     bytes
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads() {
     let png = solid_png(4, 4, [0x22, 0x77, 0xcc]);
     if let Err(err) = shaman_desktop::verify_macos_wkwebview_on_main_thread(&png) {

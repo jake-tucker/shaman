@@ -820,6 +820,7 @@ impl VisualHost for MacOsVisualHost {
     }
 }
 
+#[cfg(debug_assertions)]
 fn pump_run_loop(seconds: f64) {
     let Some(run_loop_cls) = AnyClass::get(c"NSRunLoop") else {
         return;
@@ -838,6 +839,7 @@ fn pump_run_loop(seconds: f64) {
     }
 }
 
+#[cfg(debug_assertions)]
 fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> {
     use std::time::{Duration, Instant};
 
@@ -880,6 +882,7 @@ fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> 
     Err("timed out waiting for evaluateJavaScript".to_owned())
 }
 
+#[cfg(debug_assertions)]
 fn wait_for_ready(
     hosted: &mut MacOsHostedVisual,
     timeout: std::time::Duration,
@@ -897,6 +900,7 @@ fn wait_for_ready(
     Err("WKWebView did not emit Ready before deadline".to_owned())
 }
 
+#[cfg(debug_assertions)]
 fn check_eq(label: &str, actual: &str, expected: &str) -> Result<(), String> {
     if actual == expected {
         Ok(())
@@ -913,6 +917,7 @@ fn check_eq(label: &str, actual: &str, expected: &str) -> Result<(), String> {
 /// live `--shaman-*` CSS variable updates without reloading or injecting
 /// `color-scheme`, blocked external `fetch`/`<img>`/navigation attempts, and
 /// `restart`.
+#[cfg(debug_assertions)]
 pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
     use std::time::Duration;
 
@@ -1003,7 +1008,7 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
     );
 
     let visual_id = VisualId::parse("vis_0123456789abcdef0123456789abcdef")
-        .map_err(|err| format!("parse visual id: {err}"))?;
+        .ok_or_else(|| "parse visual id".to_owned())?;
     let request = VisualMountRequest {
         key: VisualKey {
             session: SessionReference::new(Outlook::Local, SessionId::new()),

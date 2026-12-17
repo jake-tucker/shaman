@@ -104,7 +104,7 @@ use start::{ReceivedRequests, ServerStart, StartConfig, StartRequests};
 /// entry point invoked by the `harness = false` integration test
 /// `tests/macos_visual_webview.rs`.
 #[doc(hidden)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", debug_assertions))]
 pub fn verify_macos_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
     visuals::macos::verify_wkwebview_on_main_thread(captured_png)
 }

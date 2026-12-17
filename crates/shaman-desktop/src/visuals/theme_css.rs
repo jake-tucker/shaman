@@ -209,6 +209,7 @@ impl VisualThemeCss {
     }
 
     /// Looks up one documented variable's resolved CSS value.
+    #[cfg(any(debug_assertions, test))]
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.variables
