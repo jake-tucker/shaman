@@ -209,7 +209,7 @@ impl VisualThemeCss {
     }
 
     /// Looks up one documented variable's resolved CSS value.
-    #[cfg(test)]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.variables
             .iter()
@@ -218,13 +218,10 @@ impl VisualThemeCss {
     }
 
     /// Renders a `:root` CSS stylesheet declaring every Shaman theme custom
-    /// property without overriding authored `body` styles.
+    /// property without overriding `color-scheme` or authored `body` styles.
     pub(crate) fn stylesheet(&self) -> String {
-        let scheme = self.appearance();
         let mut out = String::with_capacity(2048);
-        out.push_str(":root {\n  color-scheme: ");
-        out.push_str(scheme);
-        out.push_str(";\n");
+        out.push_str(":root {\n");
         for (name, value) in &self.variables {
             out.push_str("  ");
             out.push_str(name);
@@ -257,7 +254,6 @@ impl VisualThemeCss {
     const root = document.documentElement;
     if (root) {{
       root.dataset.shamanTheme = appearance;
-      root.style.colorScheme = appearance;
     }}
     let style = document.getElementById(STYLE_ID);
     if (!style) {{
@@ -333,7 +329,6 @@ impl VisualThemeCss {
   const root = document.documentElement;
   if (root) {{
     root.dataset.shamanTheme = '{appearance}';
-    root.style.colorScheme = '{appearance}';
   }}
   let style = document.getElementById(STYLE_ID);
   if (!style) {{
@@ -439,7 +434,10 @@ mod tests {
         assert_ne!(light.get("--shaman-chart-1"), dark.get("--shaman-chart-1"));
 
         let css = dark.stylesheet();
-        assert!(css.contains("color-scheme: dark;"));
+        assert!(
+            !css.contains("color-scheme"),
+            "theme stylesheet must not force color-scheme on :root"
+        );
         assert!(
             !css.contains("body {"),
             "theme stylesheet must only inject :root custom properties without overriding body styles"
@@ -451,10 +449,12 @@ mod tests {
         let bootstrap = light.bootstrap_script();
         assert!(bootstrap.contains("isPreview: false"));
         assert!(bootstrap.contains("Object.freeze"));
+        assert!(!bootstrap.contains("colorScheme"));
         assert!(!bootstrap.contains("token"));
 
         let update = dark.live_update_script();
         assert!(update.contains("__shamanApplyTheme"));
         assert!(update.contains("'dark'"));
+        assert!(!update.contains("colorScheme"));
     }
 }

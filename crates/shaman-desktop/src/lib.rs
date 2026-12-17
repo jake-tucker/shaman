@@ -100,6 +100,15 @@ use whole_window::{ServerStanding, WholeWindow};
 
 use start::{ReceivedRequests, ServerStart, StartConfig, StartRequests};
 
+/// Main-thread native macOS `WKWebView` visual isolation & live-theme verification
+/// entry point invoked by the `harness = false` integration test
+/// `tests/macos_visual_webview.rs`.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn verify_macos_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
+    visuals::macos::verify_wkwebview_on_main_thread(captured_png)
+}
+
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
 pub fn main() -> ExitCode {

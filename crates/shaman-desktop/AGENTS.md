@@ -238,6 +238,10 @@ named, as `shaman __server` does, which is why it has a harness of its own (`har
 and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. The harness refuses any argument
 it does not take, so a run it cannot honour fails rather than passing by running nothing.
 
+`tests/macos_visual_webview.rs` uses the same `harness = false` pattern so the native macOS `WKWebView` isolation,
+live `--shaman-*` theme update, and restart verification runs directly on `fn main()` (the real AppKit main thread)
+on macOS — and in `desktop.yml` on the macOS runner — while listing zero tests on Windows and Linux.
+
 ## What the crate holds to
 
 - **No Rune type appears outside this crate**, and there is no layer over Rune inside it: views use Rune and its kit

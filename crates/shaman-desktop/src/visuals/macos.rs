@@ -820,130 +820,151 @@ impl VisualHost for MacOsVisualHost {
     }
 }
 
-#[cfg(test)]
-mod tests {
+fn pump_run_loop(seconds: f64) {
+    let Some(run_loop_cls) = AnyClass::get(c"NSRunLoop") else {
+        return;
+    };
+    let Some(date_cls) = AnyClass::get(c"NSDate") else {
+        return;
+    };
+    // SAFETY: pumps the current thread's `NSRunLoop` for `seconds`.
+    unsafe {
+        let run_loop: Option<Retained<AnyObject>> = msg_send![run_loop_cls, currentRunLoop];
+        let date: Option<Retained<AnyObject>> =
+            msg_send![date_cls, dateWithTimeIntervalSinceNow: seconds];
+        if let (Some(run_loop), Some(date)) = (run_loop, date) {
+            let _: () = msg_send![&*run_loop, runUntilDate: &*date];
+        }
+    }
+}
+
+fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> {
     use std::time::{Duration, Instant};
+
+    let classes = WebKitClasses::resolve()?;
+    let done: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+    let done_c = Arc::clone(&done);
+    let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+        let outcome = if let Some(err) = unsafe { error.as_ref() } {
+            Err(err.localizedDescription().to_string())
+        } else if let Some(val) = unsafe { value.as_ref() } {
+            let desc: Option<Retained<NSString>> = unsafe { msg_send![val, description] };
+            Ok(desc.map(|s| s.to_string()).unwrap_or_default())
+        } else {
+            Ok(String::new())
+        };
+        if let Ok(mut guard) = done_c.lock() {
+            *guard = Some(outcome);
+        }
+    });
+    let js = NSString::from_str(script);
+    // SAFETY: main-thread `WKWebView` JS evaluation in `WKContentWorld.pageWorld`.
+    unsafe {
+        let page_world: Option<Retained<AnyObject>> = msg_send![classes.content_world, pageWorld];
+        let page_world = page_world.ok_or_else(|| "WKContentWorld.pageWorld was nil".to_owned())?;
+        let _: () = msg_send![
+            web_view,
+            evaluateJavaScript: &*js,
+            inFrame: ptr::null::<AnyObject>(),
+            inContentWorld: &*page_world,
+            completionHandler: &*completion
+        ];
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(result) = done.lock().map_err(|e| e.to_string())?.take() {
+            return result;
+        }
+        pump_run_loop(0.02);
+    }
+    Err("timed out waiting for evaluateJavaScript".to_owned())
+}
+
+fn wait_for_ready(
+    hosted: &mut MacOsHostedVisual,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        for ev in hosted.poll_events() {
+            match ev {
+                VisualInstanceEvent::Ready => return Ok(()),
+                VisualInstanceEvent::Failed(err) => return Err(format!("WKWebView failed: {err}")),
+            }
+        }
+        pump_run_loop(0.05);
+    }
+    Err("WKWebView did not emit Ready before deadline".to_owned())
+}
+
+fn check_eq(label: &str, actual: &str, expected: &str) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!("{label}: expected {expected:?}, got {actual:?}"))
+    }
+}
+
+/// Main-thread native macOS `WKWebView` verification called by the `harness = false`
+/// integration test `tests/macos_visual_webview.rs`.
+///
+/// Exercises real `WKWebView` mounting inside a sized Rune `NativeView` container,
+/// captured asset loading over `WKURLSchemeHandler`, interactive DOM state,
+/// live `--shaman-*` CSS variable updates without reloading or injecting
+/// `color-scheme`, blocked external `fetch`/`<img>`/navigation attempts, and
+/// `restart`.
+pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
+    use std::time::Duration;
 
     use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
     use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
 
-    use super::*;
     use crate::theme::{self, Form, Theme};
     use crate::visuals::VisualKey;
 
-    #[test]
-    fn off_main_thread_macos_host_fails_closed() {
-        if MainThreadMarker::new().is_some() {
-            return;
+    if MainThreadMarker::new().is_none() {
+        return Err("verify_wkwebview_on_main_thread must run on the macOS main thread".to_owned());
+    }
+
+    // Initialize shared AppKit application state on headless macOS runners before creating views.
+    if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+        // SAFETY: called on the AppKit main thread (`MainThreadMarker::new().is_some()`).
+        unsafe {
+            let _: Option<Retained<AnyObject>> = msg_send![app_cls, sharedApplication];
         }
-        let host = MacOsVisualHost::new();
-        assert!(matches!(
-            host.availability(),
-            VisualHostAvailability::Unavailable(_)
+    }
+
+    let mut host = MacOsVisualHost::new();
+    if host.availability() != VisualHostAvailability::Available {
+        return Err(format!(
+            "MacOsVisualHost was not available: {:?}",
+            host.availability()
         ));
     }
 
-    fn pump_run_loop(seconds: f64) {
-        let Some(run_loop_cls) = AnyClass::get(c"NSRunLoop") else {
-            return;
-        };
-        let Some(date_cls) = AnyClass::get(c"NSDate") else {
-            return;
-        };
-        // SAFETY: pumps the current thread's `NSRunLoop` for `seconds`.
-        unsafe {
-            let run_loop: Option<Retained<AnyObject>> = msg_send![run_loop_cls, currentRunLoop];
-            let date: Option<Retained<AnyObject>> =
-                msg_send![date_cls, dateWithTimeIntervalSinceNow: seconds];
-            if let (Some(run_loop), Some(date)) = (run_loop, date) {
-                let _: () = msg_send![&*run_loop, runUntilDate: &*date];
-            }
-        }
-    }
-
-    fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> {
-        let classes = WebKitClasses::resolve()?;
-        let done: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
-        let done_c = Arc::clone(&done);
-        let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
-            let outcome = if let Some(err) = unsafe { error.as_ref() } {
-                Err(err.localizedDescription().to_string())
-            } else if let Some(val) = unsafe { value.as_ref() } {
-                let desc: Option<Retained<NSString>> = unsafe { msg_send![val, description] };
-                Ok(desc.map(|s| s.to_string()).unwrap_or_default())
-            } else {
-                Ok(String::new())
-            };
-            if let Ok(mut guard) = done_c.lock() {
-                *guard = Some(outcome);
-            }
+    let slot = NativeView::new();
+    let container_ptr = match slot
+        .window_handle()
+        .map_err(|err| format!("expected AppKit container handle: {err:?}"))?
+        .as_raw()
+    {
+        RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<NSView>(),
+        other => return Err(format!("expected AppKit handle, got {other:?}")),
+    };
+    // Give Rune's container its measured non-zero frame before mounting, mirroring layout.
+    // SAFETY: `slot` owns a live `NSView` on the main thread.
+    unsafe {
+        let container: &NSView = &*container_ptr;
+        container.setFrame(CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 640.0,
+                height: 360.0,
+            },
         });
-        let js = NSString::from_str(script);
-        // SAFETY: main-thread `WKWebView` JS evaluation in `WKContentWorld.pageWorld`.
-        unsafe {
-            let page_world: Option<Retained<AnyObject>> =
-                msg_send![classes.content_world, pageWorld];
-            let page_world =
-                page_world.ok_or_else(|| "WKContentWorld.pageWorld was nil".to_owned())?;
-            let _: () = msg_send![
-                web_view,
-                evaluateJavaScript: &*js,
-                inFrame: ptr::null::<AnyObject>(),
-                inContentWorld: &*page_world,
-                completionHandler: &*completion
-            ];
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Some(result) = done.lock().unwrap().take() {
-                return result;
-            }
-            pump_run_loop(0.02);
-        }
-        Err("timed out waiting for evaluateJavaScript".to_owned())
     }
 
-    /// Native macOS `WKWebView` verification: exercises real mounting inside a
-    /// sized `NativeView` container, captured asset loading, interactive DOM
-    /// state, live CSS theme variable updates without reload, and blocked
-    /// external network / image / navigation attempts.
-    ///
-    /// Run on a Mac main thread with:
-    /// `cargo test -p shaman-desktop visuals::macos::tests::wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads -- --ignored --test-threads=1`
-    #[test]
-    #[ignore = "requires macOS main thread with AppKit/WebKit run loop"]
-    fn wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads() {
-        assert!(
-            MainThreadMarker::new().is_some(),
-            "run this ignored test on the macOS main thread"
-        );
-        let mut host = MacOsVisualHost::new();
-        assert_eq!(host.availability(), VisualHostAvailability::Available);
-
-        let slot = NativeView::new();
-        let container_ptr = match slot
-            .window_handle()
-            .expect("AppKit container handle")
-            .as_raw()
-        {
-            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<NSView>(),
-            other => panic!("expected AppKit handle, got {other:?}"),
-        };
-        // Give Rune's container its measured non-zero frame before mounting, mirroring layout.
-        // SAFETY: `slot` owns a live `NSView` on the main thread.
-        unsafe {
-            let container: &NSView = &*container_ptr;
-            container.setFrame(CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: 640.0,
-                    height: 360.0,
-                },
-            });
-        }
-
-        let png = crate::pictures::assets::solid_png(4, 4, [0x22, 0x77, 0xcc]);
-        let html = br#"<!doctype html>
+    let html = br#"<!doctype html>
 <html>
 <body>
   <button id="inc" onclick="this.textContent = String(Number(this.textContent) + 1)">0</button>
@@ -960,133 +981,184 @@ mod tests {
   </script>
 </body>
 </html>"#;
-        let bundle = VisualDocumentBundle {
-            html: Arc::from(html.to_vec()),
-            assets: Arc::from(vec![VisualCapturedAsset {
-                key: "assets/pixel.png".to_owned(),
-                content_hash: "pixel".to_owned(),
-                mime_type: "image/png".to_owned(),
-                bytes: Arc::from(png),
-            }]),
-        };
+    let bundle = VisualDocumentBundle {
+        html: Arc::from(html.to_vec()),
+        assets: Arc::from(vec![VisualCapturedAsset {
+            key: "assets/pixel.png".to_owned(),
+            content_hash: "pixel".to_owned(),
+            mime_type: "image/png".to_owned(),
+            bytes: Arc::from(captured_png.to_vec()),
+        }]),
+    };
 
-        let light_theme = VisualThemeCss::from_styles(
-            &theme::styles(Theme::NEUTRAL, Form::Light),
-            Theme::NEUTRAL,
-            Form::Light,
-        );
-        let dark_theme = VisualThemeCss::from_styles(
-            &theme::styles(Theme::NEUTRAL, Form::Dark),
-            Theme::NEUTRAL,
-            Form::Dark,
-        );
+    let light_theme = VisualThemeCss::from_styles(
+        &theme::styles(Theme::NEUTRAL, Form::Light),
+        Theme::NEUTRAL,
+        Form::Light,
+    );
+    let dark_theme = VisualThemeCss::from_styles(
+        &theme::styles(Theme::NEUTRAL, Form::Dark),
+        Theme::NEUTRAL,
+        Form::Dark,
+    );
 
-        let request = VisualMountRequest {
-            key: VisualKey {
-                session: SessionReference::new(Outlook::Local, SessionId::new()),
-                visual_id: VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap(),
-            },
-            title: "Native macOS chart".to_owned(),
-            bundle,
-            theme: light_theme.clone(),
-            initial_size: [640.0, 360.0],
-        };
+    let visual_id = VisualId::parse("vis_0123456789abcdef0123456789abcdef")
+        .map_err(|err| format!("parse visual id: {err}"))?;
+    let request = VisualMountRequest {
+        key: VisualKey {
+            session: SessionReference::new(Outlook::Local, SessionId::new()),
+            visual_id,
+        },
+        title: "Native macOS chart".to_owned(),
+        bundle,
+        theme: light_theme.clone(),
+        initial_size: [640.0, 360.0],
+    };
 
-        let mut hosted = host
-            .mount_inner(&slot, request, Arc::new(|| {}))
-            .expect("mount WKWebView");
+    let mut hosted = host.mount_inner(&slot, request, Arc::new(|| {}))?;
+    wait_for_ready(&mut hosted, Duration::from_secs(10))?;
+    hosted.set_revealed(true);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            for ev in hosted.poll_events() {
-                match ev {
-                    VisualInstanceEvent::Ready => ready = true,
-                    VisualInstanceEvent::Failed(err) => panic!("WKWebView failed: {err}"),
-                }
-            }
-            if ready {
-                break;
-            }
-            pump_run_loop(0.05);
+    // Let async fetch rejection and image load/onerror settle.
+    pump_run_loop(0.2);
+
+    check_eq(
+        "initial measured dimensions",
+        &eval_js_string(&hosted.web_view, "window.__initialSize")?,
+        "640x360",
+    )?;
+    check_eq(
+        "captured local image loaded",
+        &eval_js_string(
+            &hosted.web_view,
+            "String(document.getElementById('local-img').naturalWidth)",
+        )?,
+        "4",
+    )?;
+    check_eq(
+        "interactive DOM click",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').click(); document.getElementById('inc').textContent",
+        )?,
+        "1",
+    )?;
+    check_eq(
+        "external fetch blocked",
+        &eval_js_string(&hosted.web_view, "String(window.__extFetchBlocked)")?,
+        "true",
+    )?;
+    check_eq(
+        "external image blocked",
+        &eval_js_string(&hosted.web_view, "String(window.__extImgBlocked === true)")?,
+        "true",
+    )?;
+    check_eq(
+        "initial appearance",
+        &eval_js_string(&hosted.web_view, "window.shaman.appearance")?,
+        "light",
+    )?;
+    check_eq(
+        "does not inject inline color-scheme",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.documentElement.style.colorScheme",
+        )?,
+        "",
+    )?;
+    let light_bg = eval_js_string(
+        &hosted.web_view,
+        "getComputedStyle(document.documentElement).getPropertyValue('--shaman-bg').trim()",
+    )?;
+    let expected_light_bg = light_theme
+        .get("--shaman-bg")
+        .ok_or_else(|| "missing --shaman-bg in light theme".to_owned())?;
+    check_eq("light --shaman-bg", &light_bg, expected_light_bg)?;
+
+    // Live theme update updates CSS variables without reloading or discarding DOM state (`inc == 1`).
+    hosted.apply_theme(&dark_theme);
+    pump_run_loop(0.1);
+    let dark_bg = eval_js_string(
+        &hosted.web_view,
+        "getComputedStyle(document.documentElement).getPropertyValue('--shaman-bg').trim()",
+    )?;
+    let expected_dark_bg = dark_theme
+        .get("--shaman-bg")
+        .ok_or_else(|| "missing --shaman-bg in dark theme".to_owned())?;
+    check_eq("dark --shaman-bg", &dark_bg, expected_dark_bg)?;
+    if light_bg == dark_bg {
+        return Err(format!(
+            "expected dark --shaman-bg to differ from light ({light_bg})"
+        ));
+    }
+    check_eq(
+        "DOM state preserved across live theme update",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "1",
+    )?;
+    check_eq(
+        "updated appearance",
+        &eval_js_string(&hosted.web_view, "window.shaman.appearance")?,
+        "dark",
+    )?;
+    check_eq(
+        "live update does not inject inline color-scheme",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.documentElement.style.colorScheme",
+        )?,
+        "",
+    )?;
+
+    // External navigation click is cancelled and leaves the document on the visual origin.
+    let _ = eval_js_string(
+        &hosted.web_view,
+        "document.getElementById('ext-link').click(); 'clicked'",
+    )?;
+    pump_run_loop(0.2);
+    check_eq(
+        "external navigation blocked",
+        &eval_js_string(&hosted.web_view, "location.href")?,
+        VISUAL_DOCUMENT_URL,
+    )?;
+
+    // Restart reloads the document from its initial state while preserving the active theme.
+    hosted.restart(&dark_theme);
+    wait_for_ready(&mut hosted, Duration::from_secs(10))?;
+    hosted.set_revealed(true);
+    check_eq(
+        "restart resets DOM state",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "0",
+    )?;
+    check_eq(
+        "restart preserves dark appearance",
+        &eval_js_string(&hosted.web_view, "window.shaman.appearance")?,
+        "dark",
+    )?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn off_main_thread_macos_host_fails_closed() {
+        if MainThreadMarker::new().is_some() {
+            return;
         }
-        assert!(ready, "WKWebView did not emit Ready before deadline");
-        hosted.set_revealed(true);
-
-        // Let async fetch rejection and image load/onerror settle.
-        pump_run_loop(0.2);
-
-        assert_eq!(
-            eval_js_string(&hosted.web_view, "window.__initialSize").unwrap(),
-            "640x360"
-        );
-        assert_eq!(
-            eval_js_string(
-                &hosted.web_view,
-                "String(document.getElementById('local-img').naturalWidth)"
-            )
-            .unwrap(),
-            "4"
-        );
-        assert_eq!(
-            eval_js_string(
-                &hosted.web_view,
-                "document.getElementById('inc').click(); document.getElementById('inc').textContent"
-            )
-            .unwrap(),
-            "1"
-        );
-        assert_eq!(
-            eval_js_string(&hosted.web_view, "String(window.__extFetchBlocked)").unwrap(),
-            "true"
-        );
-        assert_eq!(
-            eval_js_string(&hosted.web_view, "String(window.__extImgBlocked === true)").unwrap(),
-            "true"
-        );
-        assert_eq!(
-            eval_js_string(&hosted.web_view, "window.shaman.appearance").unwrap(),
-            "light"
-        );
-        let light_bg = eval_js_string(
-            &hosted.web_view,
-            "getComputedStyle(document.documentElement).getPropertyValue('--shaman-bg').trim()",
-        )
-        .unwrap();
-        assert_eq!(Some(light_bg.as_str()), light_theme.get("--shaman-bg"));
-
-        // Live theme update updates CSS variables and preserves DOM interaction state (`inc == 1`).
-        hosted.apply_theme(&dark_theme);
-        pump_run_loop(0.1);
-        let dark_bg = eval_js_string(
-            &hosted.web_view,
-            "getComputedStyle(document.documentElement).getPropertyValue('--shaman-bg').trim()",
-        )
-        .unwrap();
-        assert_eq!(Some(dark_bg.as_str()), dark_theme.get("--shaman-bg"));
-        assert_ne!(light_bg, dark_bg);
-        assert_eq!(
-            eval_js_string(
-                &hosted.web_view,
-                "document.getElementById('inc').textContent"
-            )
-            .unwrap(),
-            "1"
-        );
-        assert_eq!(
-            eval_js_string(&hosted.web_view, "window.shaman.appearance").unwrap(),
-            "dark"
-        );
-
-        // External navigation click is cancelled and leaves the document on the visual origin.
-        let _ = eval_js_string(
-            &hosted.web_view,
-            "document.getElementById('ext-link').click(); 'clicked'",
-        );
-        pump_run_loop(0.2);
-        assert_eq!(
-            eval_js_string(&hosted.web_view, "location.href").unwrap(),
-            VISUAL_DOCUMENT_URL
-        );
+        let host = MacOsVisualHost::new();
+        assert!(matches!(
+            host.availability(),
+            VisualHostAvailability::Unavailable(_)
+        ));
     }
 }

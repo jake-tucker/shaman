@@ -983,3 +983,18 @@ fn packaging_script_produces_valid_macos_dmg_with_workspace_version() {
         );
     }
 }
+
+#[test]
+fn desktop_workflow_runs_macos_wkwebview_isolation_verification() {
+    let workflow = std::fs::read_to_string(root().join(".github/workflows/desktop.yml")).unwrap();
+    let desktop = workflow_job(&workflow, "desktop");
+    let step = workflow_step(&desktop, "Verify macOS WKWebView visual isolation");
+    assert!(
+        step.contains("contains(matrix.target, 'apple-darwin')"),
+        "macOS WKWebView verification step must run on apple-darwin: {step}"
+    );
+    assert!(
+        step.contains("binary(macos_visual_webview)"),
+        "macOS WKWebView verification step must run binary(macos_visual_webview): {step}"
+    );
+}
