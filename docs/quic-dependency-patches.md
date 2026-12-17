@@ -51,6 +51,7 @@ Only existing synchronous APIs remain intact so stock configuration and synchron
    - Added `AwaitServerSignature` and `AwaitClientSignature` states suspended when `Signer::start_sign` returns `SignOperation::Pending`, resuming `CertificateVerify`, `Finished`, and traffic-key derivation in `poll_signing` (and sending fatal `AlertDescription::InternalError` on signing failure in QUIC).
 6. `patches/rustls/src/quic.rs`:
    - Added `ClientConnection::new_with_initial`, `ClientConnection::new_with_alpn_and_initial`, `ServerConnection::new_with_initial`, and `quic::Connection::{is_awaiting_signing, poll_signing, cancel_signing}` (and matching methods on `quic::ConnectionCommon`).
+   - Updated `ConnectionCommon::read_hs` to reject any non-empty or trailing partial `CRYPTO` bytes while suspended in `is_awaiting_signing()` with fatal `AlertDescription::UnexpectedMessage` (dropping/cancelling the pending signer immediately) and to keep `common_state.aligned_handshake` synchronized with `hs_deframer.is_aligned()`.
 
 ### Regression coverage
 
@@ -65,6 +66,8 @@ Covered in `crates/shaman-quic/tests/`:
 - `suspended_signing_and_admission::dependency_regression_sync_callback_stalls_endpoint_while_suspended_signing_advances`
 - `suspended_signing_and_admission::client_side_suspended_signing_preserves_established_streams_timers_and_cancellation`
 - `suspended_signing_and_admission::queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery`
+- `suspended_signing_and_admission::rejects_partial_and_complete_crypto_while_suspended_in_server_and_client_signing`
+- `suspended_signing_and_admission::pre_expired_carried_deadline_at_start_sign_returns_timed_out_and_recovers_permits`
 
 ### Conditions for retiring this patch
 
@@ -119,7 +122,7 @@ Covered in `crates/shaman-quic/tests/`:
 - `stock_failures_and_validation::live_quic_v1_retry_completes_under_separate_initial_and_retry_protection`
 - `security_and_facts::tampered_server_finished_aborts_before_client_identity_or_token_disclosure`
 - `strategy_suite_matrix::all_16_ordered_strategy_pairs_times_both_256bit_suites_on_real_isolated_sockets`
-- All 8 tests in `suspended_signing_and_admission.rs`
+- All 10 tests in `suspended_signing_and_admission.rs`
 
 ### Conditions for retiring this patch
 
@@ -165,6 +168,8 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`:
 - `one_reopen_on_handle_loss_and_zero_weaker_retries_on_permanent_invalidation`
 - `queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery`
 - `dropping_in_flight_quic_handshake_future_cancels_queued_signing_and_recovers_permits`
+- `rejects_partial_and_complete_crypto_while_suspended_in_server_and_client_signing`
+- `pre_expired_carried_deadline_at_start_sign_returns_timed_out_and_recovers_permits`
 
 ### Conditions for retiring this patch
 

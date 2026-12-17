@@ -46,7 +46,7 @@ use crate::{
         verify_quic_v1_retry_tag, wrap_rustls_keys, wrap_rustls_packet_keys,
     },
     signing::{
-        QuicSignFailureLatch, certified_quic_server_leaf_from_parts, prebuilt_client_leaf,
+        QuicSignFailureLatch, certified_quic_leaf_from_parts, prebuilt_client_leaf,
         prebuilt_server_leaf,
     },
 };
@@ -394,14 +394,14 @@ impl QuicPinnedClient {
         let verifier = Arc::new(PqPinnedServerVerifier::new(self.expected_pin));
         let failure_latch = QuicSignFailureLatch::new();
         let resolver: Arc<dyn ResolvesClientCert> = match &self.cert_source {
-            ClientCertSource::Signer { signer, leaf } => Arc::new(SingleCertAndKey::from(
-                certified_quic_server_leaf_from_parts(
+            ClientCertSource::Signer { signer, leaf } => {
+                Arc::new(SingleCertAndKey::from(certified_quic_leaf_from_parts(
                     leaf.clone(),
                     signer.clone(),
                     sign_context,
                     failure_latch.clone(),
-                ),
-            )),
+                )))
+            }
             ClientCertSource::CustomResolver(resolver) => resolver.clone(),
         };
         let mut tls = RustlsClientConfig::builder_with_provider(self.suite_policy.provider())
@@ -527,7 +527,7 @@ struct PerIncomingInboundCertResolver {
 
 impl ResolvesServerCert for PerIncomingInboundCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(certified_quic_server_leaf_from_parts(
+        Some(certified_quic_leaf_from_parts(
             self.leaf.clone(),
             self.signer.clone(),
             SignContext::new(SignOrigin::Inbound),
@@ -650,14 +650,14 @@ impl QuicTlsServerConfig {
     pub fn for_sign_context(&self, sign_context: SignContext) -> Result<Self, QuicTlsConfigError> {
         let failure_latch = QuicSignFailureLatch::new();
         let cert_resolver: Arc<dyn ResolvesServerCert> = match &self.cert_source {
-            ServerCertSource::Signer { signer, leaf } => Arc::new(SingleCertAndKey::from(
-                certified_quic_server_leaf_from_parts(
+            ServerCertSource::Signer { signer, leaf } => {
+                Arc::new(SingleCertAndKey::from(certified_quic_leaf_from_parts(
                     leaf.clone(),
                     signer.clone(),
                     sign_context,
                     failure_latch.clone(),
-                ),
-            )),
+                )))
+            }
             ServerCertSource::CustomResolver(resolver) => resolver.clone(),
         };
         Self::build(

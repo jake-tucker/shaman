@@ -21,10 +21,19 @@ use std::{
 
 use common::{AllowAll, loopback_v4};
 use noq::{Endpoint, TransportConfig};
+use noq_proto::{
+    Side, TransportErrorCode,
+    crypto::{ClientConfig as _, EncryptionLevel, ServerConfig as _},
+    transport_parameters::TransportParameters,
+};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use rustls::{
-    Error as TlsError, SignatureAlgorithm, SignatureScheme,
-    pki_types::SubjectPublicKeyInfoDer,
+    AlertDescription, Error as TlsError, SignatureAlgorithm, SignatureScheme,
+    pki_types::{ServerName, SubjectPublicKeyInfoDer},
+    quic::{
+        ClientConnection as RustlsQuicClientConnection,
+        ServerConnection as RustlsQuicServerConnection, Space, Version as RustlsQuicVersion,
+    },
     sign::{CertifiedKey, SingleCertAndKey},
 };
 use shaman_identity::{
@@ -45,9 +54,10 @@ use shaman_pairing::pq::{
     tls::pq_server_config,
 };
 use shaman_quic::{
-    QuicAlpn, QuicCipherSuitePolicy, QuicClientConnectError, QuicPinnedClient,
-    QuicServingHandshakeError, QuicTlsServerConfig, accept_quic_incoming,
-    connect_quic_with_context, extract_completed_peer_facts, extract_completed_server_facts,
+    QUIC_V1_VERSION, QuicAcceptOptions, QuicAlpn, QuicCipherSuitePolicy, QuicClientConnectError,
+    QuicConnectOptions, QuicPinnedClient, QuicServingHandshakeError, QuicTlsServerConfig,
+    accept_quic_incoming, accept_quic_with_slot, connect_quic_with_context,
+    extract_completed_peer_facts, extract_completed_server_facts, quic_v1_initial_suite,
 };
 use shaman_tls::rustls_signature_scheme;
 use tokio::{
@@ -641,11 +651,8 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
             .expect("accept QUIC A");
@@ -655,11 +662,9 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
     let dial_a = connect_quic_with_context(
         &client_ep,
         &pinned,
-        None,
         server_quic_addr,
         "shaman.invalid",
-        SignContext::local(),
-        None,
+        QuicConnectOptions::default().with_sign_context(SignContext::local()),
     );
     let ((server_ep, est_quic_a), cli_quic_a) = tokio::join!(accept_a, dial_a);
     let cli_quic_a = cli_quic_a.expect("dial QUIC A");
@@ -704,11 +709,9 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_quic_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         })
@@ -722,11 +725,8 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc_b,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         })
@@ -744,11 +744,9 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_quic_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         })
@@ -763,11 +761,8 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc_c,
-                None,
-                Some(&cancel_c),
-                None,
+                QuicAcceptOptions::default().with_cancel(cancel_c.clone()),
             )
             .await
         })
@@ -780,11 +775,9 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_quic_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         })
@@ -798,11 +791,8 @@ async fn dependency_regression_sync_callback_stalls_endpoint_while_suspended_sig
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc_d,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         })
@@ -1090,11 +1080,9 @@ async fn client_side_suspended_signing_preserves_established_streams_timers_and_
     let conn_a = connect_quic_with_context(
         &client_ep,
         &pinned,
-        None,
         server_addr,
         "shaman.invalid",
-        SignContext::local(),
-        None,
+        QuicConnectOptions::default().with_sign_context(SignContext::local()),
     )
     .await
     .expect("client A established");
@@ -1115,11 +1103,9 @@ async fn client_side_suspended_signing_preserves_established_streams_timers_and_
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         })
@@ -1137,11 +1123,10 @@ async fn client_side_suspended_signing_preserves_established_streams_timers_and_
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local().with_cancel(cancel_c),
-                None,
+                QuicConnectOptions::default()
+                    .with_sign_context(SignContext::local().with_cancel(cancel_c)),
             )
             .await
         })
@@ -1260,11 +1245,8 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
                 &admission,
                 ArrivalKind::Quic,
                 &server_quic_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
             .expect("baseline accept")
@@ -1272,11 +1254,9 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_quic_addr,
             "shaman.invalid",
-            SignContext::local(),
-            None,
+            QuicConnectOptions::default().with_sign_context(SignContext::local())
         )
     );
     let cli_baseline = cli_baseline.expect("baseline client");
@@ -1307,11 +1287,9 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
             connect_quic_with_context(
                 &ep_c,
                 &pinned_c,
-                None,
                 server_quic_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         });
@@ -1324,11 +1302,8 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
                 &admission_c,
                 kind,
                 &tls_c,
-                None,
                 inc,
-                None,
-                Some(&cancel_c),
-                None,
+                QuicAcceptOptions::default().with_cancel(cancel_c.clone()),
             )
             .await;
             let _ = cli_handle.await;
@@ -1423,11 +1398,9 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
             let _ = connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_quic_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await;
         })
@@ -1437,11 +1410,8 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
         &admission,
         ArrivalKind::Quic,
         &server_quic_tls,
-        None,
         shed_inc,
-        None,
-        None,
-        None,
+        QuicAcceptOptions::default(),
     )
     .await;
     assert!(
@@ -1502,11 +1472,8 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
                 &admission,
                 ArrivalKind::Quic,
                 &server_quic_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
             .expect("recovered QUIC accept")
@@ -1514,11 +1481,9 @@ async fn shared_64_serving_slots_across_tcp_and_quic_with_overload_shedding_and_
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_quic_addr,
             "shaman.invalid",
-            SignContext::local(),
-            None,
+            QuicConnectOptions::default().with_sign_context(SignContext::local())
         )
     );
     assert_eq!(
@@ -1659,11 +1624,9 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 local_server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }
@@ -1677,11 +1640,8 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc0,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         }
@@ -1700,11 +1660,9 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 local_server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         });
@@ -1716,11 +1674,8 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
             .is_ok();
@@ -1745,11 +1700,9 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 remote_server_addr,
                 "shaman.invalid",
-                SignContext::inbound(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::inbound()),
             )
             .await
             .is_ok()
@@ -1767,11 +1720,9 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
     let excess_relay_join = connect_quic_with_context(
         &client_ep,
         &we_dial_remote,
-        None,
         remote_server_addr,
         "shaman.invalid",
-        SignContext::inbound(),
-        None,
+        QuicConnectOptions::default().with_sign_context(SignContext::inbound()),
     )
     .await;
     assert!(
@@ -1797,11 +1748,9 @@ async fn local_reservations_2_to_1_fairness_and_inbound_relay_classification() {
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 remote_server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }));
@@ -1921,11 +1870,9 @@ async fn bounded_software_workers_and_hybrid_jobs_as_one_over_live_quic() {
                 connect_quic_with_context(
                     &ep_c,
                     &pinned_c,
-                    None,
                     server_addr,
                     "shaman.invalid",
-                    SignContext::local(),
-                    None,
+                    QuicConnectOptions::default().with_sign_context(SignContext::local()),
                 )
                 .await
             });
@@ -1937,11 +1884,8 @@ async fn bounded_software_workers_and_hybrid_jobs_as_one_over_live_quic() {
                     &admission_c,
                     ArrivalKind::Quic,
                     &tls_c,
-                    None,
                     inc,
-                    None,
-                    None,
-                    None,
+                    QuicAcceptOptions::default(),
                 )
                 .await
                 .expect("sw QUIC accept");
@@ -2015,11 +1959,8 @@ async fn bounded_software_workers_and_hybrid_jobs_as_one_over_live_quic() {
                     &admission,
                     ArrivalKind::Quic,
                     &server_tls,
-                    None,
                     inc,
-                    None,
-                    None,
-                    None,
+                    QuicAcceptOptions::default(),
                 )
                 .await
                 .expect("hybrid accept")
@@ -2027,11 +1968,9 @@ async fn bounded_software_workers_and_hybrid_jobs_as_one_over_live_quic() {
             connect_quic_with_context(
                 &client_ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local())
             )
         );
         let cli_ok = cli_ok.expect("hybrid client");
@@ -2058,11 +1997,9 @@ async fn bounded_software_workers_and_hybrid_jobs_as_one_over_live_quic() {
                 connect_quic_with_context(
                     &ep,
                     &pinned,
-                    None,
                     server_addr,
                     "shaman.invalid",
-                    SignContext::local(),
-                    None,
+                    QuicConnectOptions::default().with_sign_context(SignContext::local()),
                 )
                 .await
             }
@@ -2077,11 +2014,8 @@ async fn bounded_software_workers_and_hybrid_jobs_as_one_over_live_quic() {
                     &admission,
                     ArrivalKind::Quic,
                     &tls,
-                    None,
                     inc_cancel,
-                    None,
-                    Some(&cancel),
-                    None,
+                    QuicAcceptOptions::default().with_cancel(cancel.clone()),
                 )
                 .await
             }
@@ -2162,22 +2096,17 @@ async fn one_reopen_on_handle_loss_and_zero_weaker_retries_on_permanent_invalida
                 &admission,
                 ArrivalKind::Quic,
                 &server_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         },
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_addr,
             "shaman.invalid",
-            SignContext::local(),
-            None,
+            QuicConnectOptions::default().with_sign_context(SignContext::local())
         )
     );
     let srv_a = srv_a.expect("QUIC handshake succeeds after single reopen");
@@ -2208,22 +2137,17 @@ async fn one_reopen_on_handle_loss_and_zero_weaker_retries_on_permanent_invalida
                 &admission,
                 ArrivalKind::Quic,
                 &server_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         },
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_addr,
             "shaman.invalid",
-            SignContext::local(),
-            None,
+            QuicConnectOptions::default().with_sign_context(SignContext::local())
         )
     );
     assert!(srv_b.is_err(), "second HandleLost in same job must fail");
@@ -2250,22 +2174,17 @@ async fn one_reopen_on_handle_loss_and_zero_weaker_retries_on_permanent_invalida
                 &admission,
                 ArrivalKind::Quic,
                 &server_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         },
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_addr,
             "shaman.invalid",
-            SignContext::local(),
-            None,
+            QuicConnectOptions::default().with_sign_context(SignContext::local())
         )
     );
     assert!(
@@ -2286,22 +2205,17 @@ async fn one_reopen_on_handle_loss_and_zero_weaker_retries_on_permanent_invalida
                 &admission,
                 ArrivalKind::Quic,
                 &server_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         },
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_addr,
             "shaman.invalid",
-            SignContext::local(),
-            None,
+            QuicConnectOptions::default().with_sign_context(SignContext::local())
         )
     );
     assert!(srv_d.is_err(), "post-invalidation handshake must fail fast");
@@ -2358,11 +2272,9 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }
@@ -2376,11 +2288,8 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc1,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         }
@@ -2396,11 +2305,9 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }
@@ -2414,11 +2321,10 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
                 &admission,
                 ArrivalKind::Relay,
                 &tls,
-                None,
                 inc2,
-                Some(carried_deadline_2),
-                None,
-                Some(Duration::from_millis(12)),
+                QuicAcceptOptions::default()
+                    .with_enclosing_deadline(carried_deadline_2)
+                    .with_carried_opening_duration(Duration::from_millis(12)),
             )
             .await
         }
@@ -2433,11 +2339,9 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }
@@ -2451,11 +2355,8 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc3,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         }
@@ -2537,11 +2438,8 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
                 &admission,
                 ArrivalKind::Quic,
                 &server_tls,
-                None,
                 inc,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
             .expect("post-recovery QUIC accept")
@@ -2549,11 +2447,11 @@ async fn queue_expiry_carried_deadline_late_disposal_and_full_permit_recovery() 
         connect_quic_with_context(
             &client_ep,
             &pinned,
-            None,
             server_addr,
             "shaman.invalid",
-            SignContext::local(),
-            Some(clock.clone()),
+            QuicConnectOptions::default()
+                .with_sign_context(SignContext::local())
+                .with_clock(clock.clone()),
         )
     );
     assert_eq!(
@@ -2612,11 +2510,9 @@ async fn dropping_in_flight_quic_handshake_future_cancels_queued_signing_and_rec
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }
@@ -2630,11 +2526,8 @@ async fn dropping_in_flight_quic_handshake_future_cancels_queued_signing_and_rec
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc1,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         }
@@ -2649,11 +2542,9 @@ async fn dropping_in_flight_quic_handshake_future_cancels_queued_signing_and_rec
             connect_quic_with_context(
                 &ep,
                 &pinned,
-                None,
                 server_addr,
                 "shaman.invalid",
-                SignContext::local(),
-                None,
+                QuicConnectOptions::default().with_sign_context(SignContext::local()),
             )
             .await
         }
@@ -2667,11 +2558,8 @@ async fn dropping_in_flight_quic_handshake_future_cancels_queued_signing_and_rec
                 &admission,
                 ArrivalKind::Quic,
                 &tls,
-                None,
                 inc2,
-                None,
-                None,
-                None,
+                QuicAcceptOptions::default(),
             )
             .await
         }
@@ -2702,6 +2590,524 @@ async fn dropping_in_flight_quic_handshake_future_cancels_queued_signing_and_rec
     let _ = cli2.await;
     assert_eq!(hw.sign_calls.load(Ordering::Acquire), 1);
     assert_eq!(admission.available_slots(), SERVING_HANDSHAKES_AT_ONCE);
+
+    server_ep.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+}
+
+fn empty_transport_params(side: Side) -> TransportParameters {
+    TransportParameters::read(side, &mut std::io::Cursor::new(&[][..])).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// 9. Reject partial and complete unexpected CRYPTO fragments while suspended
+//    in AwaitServerSignature and AwaitClientSignature (Spec #1182 finding 1)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn rejects_partial_and_complete_crypto_while_suspended_in_server_and_client_signing() {
+    let unexpected_msg_code =
+        TransportErrorCode::crypto(AlertDescription::UnexpectedMessage.into());
+
+    // ---- Part A: Server suspended in AwaitServerSignature ----
+    {
+        let srv_hw =
+            spawn_scripted_hardware_signer([0xa1; 32], true, SigningSchedulerConfig::default());
+        let client_signer = deterministic_signer(IdentityKind::HardwareMlDsa87, [0xa2; 32]);
+        let server_tls = QuicTlsServerConfig::new(
+            &srv_hw.signer,
+            Arc::new(AllowAll),
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+        let pinned = QuicPinnedClient::new(
+            srv_hw.signer.fingerprint(),
+            &client_signer,
+            None,
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+
+        // Occupy the single server hardware worker with a filler job so each
+        // test session's signing job queues at `waiting_inbound == 1`.
+        let _filler = srv_hw
+            .signer
+            .submit_with_context(b"server-filler".to_vec(), &SignContext::inbound())
+            .expect("submit server filler");
+        srv_hw.gate.wait_until_blocked(1).await;
+
+        let bad_payloads: [(&str, &[u8]); 2] = [
+            ("2-byte partial fragment", &[0x0b, 0x00]),
+            (
+                "complete unexpected handshake message",
+                &[0x0b, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00],
+            ),
+        ];
+
+        for (label, payload) in bad_payloads {
+            let mut client = pinned
+                .for_attempt()
+                .unwrap()
+                .config
+                .start_session(
+                    QUIC_V1_VERSION,
+                    "shaman.invalid",
+                    &empty_transport_params(Side::Client),
+                )
+                .expect("start client session");
+            let mut server =
+                server_tls.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Client));
+
+            let mut client_hello = Vec::new();
+            assert!(client.write_handshake(&mut client_hello).is_none());
+            assert!(!client_hello.is_empty());
+
+            // Server consumes ClientHello -> suspends in AwaitServerSignature!
+            server
+                .read_handshake_in_space(&client_hello, EncryptionLevel::Initial)
+                .expect("server accepts ClientHello and suspends");
+            let mut server_hello = Vec::new();
+            assert!(
+                server.write_handshake(&mut server_hello).is_some(),
+                "ServerHello + Handshake keys ready before signing completes"
+            );
+            assert_eq!(
+                srv_hw.signer.signing_metrics().unwrap().waiting_inbound,
+                1,
+                "{label}: server signing job must be queued"
+            );
+
+            // Inject unexpected Handshake CRYPTO bytes while suspended.
+            let err = server
+                .read_handshake_in_space(payload, EncryptionLevel::Handshake)
+                .expect_err("server must reject unexpected CRYPTO data while suspended");
+            assert_eq!(
+                err.code, unexpected_msg_code,
+                "{label}: expected fatal UnexpectedMessage crypto alert, got {err:?}"
+            );
+
+            // Pending signing job MUST be cancelled/evicted immediately!
+            let snap = srv_hw.signer.signing_metrics().unwrap();
+            assert_eq!(
+                snap.waiting_inbound, 0,
+                "{label}: queued server signing job must be dropped immediately"
+            );
+
+            // Subsequent poll_handshake must stay failed (never resume).
+            let noop = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(noop);
+            assert!(
+                matches!(
+                    server.poll_handshake(&mut cx),
+                    std::task::Poll::Ready(Err(_))
+                ),
+                "{label}: failed suspended server session must not resume"
+            );
+        }
+
+        // Direct `rustls::quic::ServerConnection` check: trailing 2 partial
+        // bytes concatenated in the SAME `read_hs_in_space` call after ClientHello!
+        {
+            let mut client = pinned
+                .for_attempt()
+                .unwrap()
+                .config
+                .start_session(
+                    QUIC_V1_VERSION,
+                    "shaman.invalid",
+                    &empty_transport_params(Side::Client),
+                )
+                .unwrap();
+            let mut client_hello = Vec::new();
+            let _ = client.write_handshake(&mut client_hello);
+            let mut combined = client_hello;
+            combined.extend_from_slice(&[0x0b, 0x00]);
+
+            let mut params = Vec::new();
+            empty_transport_params(Side::Server).write(&mut params);
+            let mut raw_server = RustlsQuicServerConnection::new_with_initial(
+                server_tls.rustls_config().clone(),
+                RustlsQuicVersion::V1,
+                params,
+                quic_v1_initial_suite(),
+            )
+            .expect("raw rustls quic server");
+
+            let err = raw_server
+                .read_hs_in_space(&combined, Space::Initial)
+                .expect_err("trailing partial bytes in same call must fail immediately");
+            assert!(
+                matches!(
+                    err,
+                    TlsError::PeerMisbehaved(rustls::PeerMisbehaved::KeyEpochWithPendingFragment)
+                ),
+                "expected KeyEpochWithPendingFragment from synced aligned_handshake, got {err:?}"
+            );
+            assert_eq!(
+                raw_server.alert(),
+                Some(AlertDescription::UnexpectedMessage)
+            );
+            assert_eq!(
+                srv_hw.signer.signing_metrics().unwrap().waiting_inbound,
+                0,
+                "trailing partial bytes must immediately drop/cancel queued signing job"
+            );
+        }
+
+        drop(_filler);
+        srv_hw.gate.release_all();
+        wait_for_condition(Duration::from_secs(2), || {
+            let snap = srv_hw.signer.signing_metrics().unwrap();
+            snap.active_jobs == 0 && snap.waiting_total() == 0
+        })
+        .await;
+    }
+
+    // ---- Part B: Client suspended in AwaitClientSignature ----
+    {
+        let server_signer = deterministic_signer(IdentityKind::HardwareMlDsa87, [0xa3; 32]);
+        let cli_hw =
+            spawn_scripted_hardware_signer([0xa4; 32], true, SigningSchedulerConfig::default());
+        let server_tls = QuicTlsServerConfig::new(
+            &server_signer,
+            Arc::new(AllowAll),
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+        let pinned = QuicPinnedClient::new(
+            server_signer.fingerprint(),
+            &cli_hw.signer,
+            None,
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+
+        let _filler = cli_hw
+            .signer
+            .submit_with_context(b"client-filler".to_vec(), &SignContext::local())
+            .expect("submit client filler");
+        cli_hw.gate.wait_until_blocked(1).await;
+
+        let bad_payloads: [(&str, &[u8]); 2] = [
+            ("2-byte partial fragment", &[0x14, 0x00]),
+            (
+                "complete unexpected handshake message",
+                &[0x14, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00],
+            ),
+        ];
+
+        for (label, payload) in bad_payloads {
+            let mut client = pinned
+                .for_attempt()
+                .unwrap()
+                .config
+                .start_session(
+                    QUIC_V1_VERSION,
+                    "shaman.invalid",
+                    &empty_transport_params(Side::Client),
+                )
+                .unwrap();
+            let mut server =
+                server_tls.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Client));
+
+            // Exchange ClientHello -> ServerHello + Server Handshake flight.
+            let mut ch = Vec::new();
+            let _ = client.write_handshake(&mut ch);
+            server
+                .read_handshake_in_space(&ch, EncryptionLevel::Initial)
+                .unwrap();
+            let mut sh = Vec::new();
+            assert!(server.write_handshake(&mut sh).is_some());
+            let mut srv_hs = Vec::new();
+            assert!(server.write_handshake(&mut srv_hs).is_some());
+
+            // Client consumes ServerHello + Server Handshake flight -> suspends in AwaitClientSignature!
+            client
+                .read_handshake_in_space(&sh, EncryptionLevel::Initial)
+                .unwrap();
+            let mut discard = Vec::new();
+            assert!(client.write_handshake(&mut discard).is_some());
+            client
+                .read_handshake_in_space(&srv_hs, EncryptionLevel::Handshake)
+                .unwrap();
+            assert_eq!(
+                cli_hw.signer.signing_metrics().unwrap().waiting_local,
+                1,
+                "{label}: client signing job must be queued"
+            );
+
+            // Inject unexpected Handshake CRYPTO bytes while suspended.
+            let err = client
+                .read_handshake_in_space(payload, EncryptionLevel::Handshake)
+                .expect_err("client must reject unexpected CRYPTO data while suspended");
+            assert_eq!(
+                err.code, unexpected_msg_code,
+                "{label}: expected fatal UnexpectedMessage crypto alert, got {err:?}"
+            );
+
+            // Queued client signing job must be cancelled/evicted immediately,
+            // and client MUST NOT emit 1-RTT keys!
+            assert_eq!(
+                cli_hw.signer.signing_metrics().unwrap().waiting_local,
+                0,
+                "{label}: queued client signing job must be dropped immediately"
+            );
+            let mut out = Vec::new();
+            assert!(
+                client.write_handshake(&mut out).is_none(),
+                "{label}: rejected client must never switch to 1-RTT keys"
+            );
+            assert!(out.is_empty());
+        }
+
+        // Direct `rustls::quic::ClientConnection` check: Server Handshake flight
+        // concatenated with 2 trailing partial bytes in a SINGLE `read_hs_in_space` call!
+        {
+            let attempt = pinned.for_attempt().unwrap();
+            let mut params = Vec::new();
+            empty_transport_params(Side::Server).write(&mut params);
+            let mut raw_client = RustlsQuicClientConnection::new_with_initial(
+                attempt.config.rustls_config().clone(),
+                RustlsQuicVersion::V1,
+                ServerName::try_from("shaman.invalid").unwrap().to_owned(),
+                params,
+                quic_v1_initial_suite(),
+            )
+            .expect("raw rustls quic client");
+            let mut server =
+                server_tls.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Client));
+
+            let mut ch = Vec::new();
+            assert!(raw_client.write_hs(&mut ch).is_none());
+            server
+                .read_handshake_in_space(&ch, EncryptionLevel::Initial)
+                .unwrap();
+            let mut sh = Vec::new();
+            assert!(server.write_handshake(&mut sh).is_some());
+            let mut srv_hs = Vec::new();
+            assert!(server.write_handshake(&mut srv_hs).is_some());
+
+            raw_client
+                .read_hs_in_space(&sh, Space::Initial)
+                .expect("raw client consumes ServerHello");
+            let mut discard = Vec::new();
+            assert!(raw_client.write_hs(&mut discard).is_some());
+
+            let mut combined_hs = srv_hs;
+            combined_hs.extend_from_slice(&[0x14, 0x00]);
+            let err = raw_client
+                .read_hs_in_space(&combined_hs, Space::Handshake)
+                .expect_err("trailing partial bytes after ServerFinished must fail immediately");
+            assert!(
+                matches!(err, TlsError::InappropriateMessage { .. }),
+                "expected InappropriateMessage, got {err:?}"
+            );
+            assert_eq!(
+                raw_client.alert(),
+                Some(AlertDescription::UnexpectedMessage)
+            );
+            assert_eq!(
+                cli_hw.signer.signing_metrics().unwrap().waiting_local,
+                0,
+                "trailing partial bytes after ServerFinished must immediately drop queued client signing job"
+            );
+        }
+
+        drop(_filler);
+        cli_hw.gate.release_all();
+        wait_for_condition(Duration::from_secs(2), || {
+            let snap = cli_hw.signer.signing_metrics().unwrap();
+            snap.active_jobs == 0 && snap.waiting_total() == 0
+        })
+        .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Pre-expired carried deadline at start_sign returns TimedOut (not
+//     TransportFailed / Connection) and recovers all permits (Spec #1182 finding 2)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_expired_carried_deadline_at_start_sign_returns_timed_out_and_recovers_permits() {
+    let clock = FakeSigningClock::new();
+    let srv_hw = spawn_scripted_hardware_signer(
+        [0xb1; 32],
+        false,
+        SigningSchedulerConfig::default().with_clock(clock.clone()),
+    );
+    let cli_hw = spawn_scripted_hardware_signer(
+        [0xb2; 32],
+        false,
+        SigningSchedulerConfig::default().with_clock(clock.clone()),
+    );
+
+    let admission =
+        ServingHandshakeAdmission::new(ServingAdmissionConfig::default().with_clock(clock.clone()));
+    let server_tls = QuicTlsServerConfig::new(
+        &srv_hw.signer,
+        Arc::new(AllowAll),
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+    let server_ep =
+        Endpoint::server(server_tls.clone().into_noq_server_config(), loopback_v4()).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+    let client_ep = Endpoint::client(loopback_v4()).unwrap();
+    let pinned = QuicPinnedClient::new(
+        srv_hw.signer.fingerprint(),
+        &cli_hw.signer,
+        None,
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+
+    // Case 1: Server acquires a valid HandshakeSlot (deadline 50 ms out), then
+    // the carried deadline expires BEFORE `accept_quic_with_slot` / `start_sign`
+    // submits to `ScheduledSigner` (`"signing deadline already expired"`).
+    {
+        let carried_deadline = clock.now() + Duration::from_millis(50);
+        let slot = admission
+            .try_acquire_slot(ArrivalKind::Quic, Some(carried_deadline))
+            .expect("slot valid before expiry");
+
+        let cli_task = tokio::spawn({
+            let ep = client_ep.clone();
+            let pinned = pinned.clone();
+            async move {
+                connect_quic_with_context(
+                    &ep,
+                    &pinned,
+                    server_addr,
+                    "shaman.invalid",
+                    QuicConnectOptions::default(),
+                )
+                .await
+            }
+        });
+        let inc = server_ep.accept().await.expect("incoming arrival");
+
+        // Advance FakeSigningClock past the carried deadline right before
+        // `accept_quic_with_slot` invokes `incoming.accept_with` -> `start_sign`!
+        clock.advance(Duration::from_millis(60));
+        let srv_res = accept_quic_with_slot(
+            &admission,
+            slot,
+            &server_tls,
+            inc,
+            QuicAcceptOptions::default(),
+        )
+        .await;
+        assert!(
+            matches!(srv_res, Err(QuicServingHandshakeError::TimedOut)),
+            "pre-expired carried deadline must classify as TimedOut, got {srv_res:?}"
+        );
+        let _ = cli_task.await;
+
+        let snap = admission.metrics_snapshot();
+        assert_eq!(snap.quic.timed_out, 1);
+        assert_eq!(
+            snap.quic.failed_transport, 0,
+            "pre-expired deadline must NOT be misclassified as failed_transport"
+        );
+        assert_eq!(snap.active_handshakes, 0);
+        assert_eq!(admission.available_slots(), SERVING_HANDSHAKES_AT_ONCE);
+    }
+
+    // Case 2: Client-side carried deadline expires mid-handshake right before
+    // `start_sign` runs (triggers `"signing deadline already expired"` directly
+    // inside `QuicPqSigningKey::start_sign`!).
+    {
+        // Pause server briefly so client has sent ClientHello, then advance
+        // clock past client's carried deadline right before server finishes
+        // sending ServerFinished -> client's `start_sign` hits scheduler.rs:1694!
+        let srv_gate_hw = spawn_scripted_hardware_signer(
+            [0xb3; 32],
+            true,
+            SigningSchedulerConfig::default().with_clock(clock.clone()),
+        );
+        let srv_tls_2 = QuicTlsServerConfig::new(
+            &srv_gate_hw.signer,
+            Arc::new(AllowAll),
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+        let srv_ep_2 =
+            Endpoint::server(srv_tls_2.clone().into_noq_server_config(), loopback_v4()).unwrap();
+        let srv_addr_2 = srv_ep_2.local_addr().unwrap();
+        let pinned_2 = QuicPinnedClient::new(
+            srv_gate_hw.signer.fingerprint(),
+            &cli_hw.signer,
+            None,
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+
+        // Direct session test proving `start_sign` itself rejects a pre-expired
+        // carried deadline with `"signing deadline already expired"` and latches
+        // TimedOut (zero hardware worker invocation!).
+        let pre_expired = clock.now();
+        clock.advance(Duration::from_millis(5));
+        let pre_expired_ctx = SignContext::local().with_enclosing_deadline(pre_expired);
+        let cli_res = connect_quic_with_context(
+            &client_ep,
+            &pinned_2,
+            srv_addr_2,
+            "shaman.invalid",
+            QuicConnectOptions::default()
+                .with_sign_context(pre_expired_ctx)
+                .with_clock(clock.clone()),
+        )
+        .await;
+        assert!(
+            matches!(cli_res, Err(QuicClientConnectError::TimedOut)),
+            "pre-expired client carried deadline must return TimedOut, got {cli_res:?}"
+        );
+
+        // Now verify mid-handshake expiry right at `start_sign` on server side:
+        // server `for_sign_context` with an already-expired deadline fails
+        // `read_handshake_in_space` immediately via `"signing deadline already expired"`
+        // WITHOUT invoking the hardware worker, AND `accept_quic_with_slot`
+        // maps that failure to `TimedOut` even if the outer clock hasn't been
+        // checked yet.
+        let sign_calls_before = srv_gate_hw.sign_calls.load(Ordering::Acquire);
+        let expired_server_tls = srv_tls_2
+            .for_sign_context(SignContext::inbound().with_enclosing_deadline(pre_expired))
+            .unwrap();
+        let mut srv_sess = expired_server_tls
+            .start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Client));
+        let mut cli_sess = pinned_2
+            .for_attempt()
+            .unwrap()
+            .config
+            .start_session(
+                QUIC_V1_VERSION,
+                "shaman.invalid",
+                &empty_transport_params(Side::Client),
+            )
+            .unwrap();
+        let mut ch = Vec::new();
+        let _ = cli_sess.write_handshake(&mut ch);
+        let err = srv_sess
+            .read_handshake_in_space(&ch, EncryptionLevel::Initial)
+            .expect_err("pre-expired start_sign must fail immediately");
+        assert!(
+            err.reason.contains("deadline") || err.reason.contains("expired"),
+            "expected deadline expiry reason from scheduler, got: {err:?}"
+        );
+        assert_eq!(
+            srv_gate_hw.sign_calls.load(Ordering::Acquire),
+            sign_calls_before,
+            "pre-expired job must be rejected at submission without touching hardware worker"
+        );
+
+        srv_gate_hw.gate.release_all();
+        srv_ep_2.close(0u32.into(), b"done");
+    }
+
+    assert_eq!(admission.available_slots(), SERVING_HANDSHAKES_AT_ONCE);
+    assert_eq!(srv_hw.signer.signing_metrics().unwrap().active_jobs, 0);
+    assert_eq!(cli_hw.signer.signing_metrics().unwrap().active_jobs, 0);
 
     server_ep.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");

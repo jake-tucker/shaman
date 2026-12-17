@@ -46,7 +46,7 @@ impl QuicSignFailureKind {
 
     fn classify(err: &SignError) -> Self {
         let msg = err.message();
-        if msg.contains("timed out") || msg.contains("deadline expired") {
+        if msg.contains("timed out") || msg.contains("deadline") || msg.contains("expired") {
             Self::TimedOut
         } else if msg.contains("cancelled") {
             Self::Cancelled
@@ -215,8 +215,8 @@ impl rustls::sign::Signer for QuicPqSigningKey {
 }
 
 /// Builds a `rustls` [`CertifiedKey`] carrying a single RFC 9925 unsigned
-/// server leaf wired to non-blocking scheduled signing with `context`.
-pub(crate) fn certified_quic_server_leaf_from_parts(
+/// client or server leaf wired to non-blocking scheduled signing with `context`.
+pub(crate) fn certified_quic_leaf_from_parts(
     leaf: CertificateDer<'static>,
     signer: IdentitySigner,
     context: SignContext,

@@ -530,6 +530,18 @@ mod connection {
             note = "replaced by `read_hs_in_space()` which checks handshake message alignment"
         )]
         pub fn read_hs(&mut self, plaintext: &[u8]) -> Result<(), Error> {
+            if !plaintext.is_empty() && self.core.is_awaiting_signing() {
+                let err = self.core.common_state.send_fatal_alert(
+                    AlertDescription::UnexpectedMessage,
+                    Error::InappropriateMessage {
+                        expect_types: Vec::new(),
+                        got_type: ContentType::Handshake,
+                    },
+                );
+                self.core.state = Err(err.clone());
+                return Err(err);
+            }
+
             let range = self.deframer_buffer.extend(plaintext);
 
             self.core.hs_deframer.input_message(
@@ -546,8 +558,22 @@ mod connection {
                 .hs_deframer
                 .coalesce(self.deframer_buffer.filled_mut())?;
 
+            self.core.common_state.aligned_handshake = self.core.hs_deframer.is_aligned();
+
             self.core
                 .process_new_packets(&mut self.deframer_buffer, &mut self.sendable_plaintext)?;
+
+            if self.core.is_awaiting_signing() && !self.core.hs_deframer.is_aligned() {
+                let err = self.core.common_state.send_fatal_alert(
+                    AlertDescription::UnexpectedMessage,
+                    Error::InappropriateMessage {
+                        expect_types: Vec::new(),
+                        got_type: ContentType::Handshake,
+                    },
+                );
+                self.core.state = Err(err.clone());
+                return Err(err);
+            }
 
             Ok(())
         }

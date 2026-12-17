@@ -126,6 +126,73 @@ impl fmt::Display for QuicClientConnectError {
 
 impl std::error::Error for QuicClientConnectError {}
 
+/// Per-incoming options for [`accept_quic_incoming`] and
+/// [`accept_quic_with_slot`].
+#[derive(Clone, Default)]
+pub struct QuicAcceptOptions {
+    pub transport_config: Option<Arc<TransportConfig>>,
+    pub enclosing_deadline: Option<Instant>,
+    pub external_cancel: Option<SignCancelToken>,
+    pub carried_opening_duration: Option<Duration>,
+}
+
+impl QuicAcceptOptions {
+    pub fn with_transport_config(mut self, transport: Arc<TransportConfig>) -> Self {
+        self.transport_config = Some(transport);
+        self
+    }
+
+    pub fn with_enclosing_deadline(mut self, deadline: Instant) -> Self {
+        self.enclosing_deadline = Some(deadline);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: SignCancelToken) -> Self {
+        self.external_cancel = Some(cancel);
+        self
+    }
+
+    pub fn with_carried_opening_duration(mut self, duration: Duration) -> Self {
+        self.carried_opening_duration = Some(duration);
+        self
+    }
+}
+
+/// Per-attempt options for [`connect_quic_with_context`].
+#[derive(Clone)]
+pub struct QuicConnectOptions {
+    pub transport_config: Option<Arc<TransportConfig>>,
+    pub sign_context: SignContext,
+    pub clock: Option<Arc<dyn SigningClock>>,
+}
+
+impl Default for QuicConnectOptions {
+    fn default() -> Self {
+        Self {
+            transport_config: None,
+            sign_context: SignContext::local(),
+            clock: None,
+        }
+    }
+}
+
+impl QuicConnectOptions {
+    pub fn with_sign_context(mut self, sign_context: SignContext) -> Self {
+        self.sign_context = sign_context;
+        self
+    }
+
+    pub fn with_transport_config(mut self, transport: Arc<TransportConfig>) -> Self {
+        self.transport_config = Some(transport);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn SigningClock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+}
+
 /// Accepts an incoming QUIC connection under the shared 64-slot
 /// [`ServingHandshakeAdmission`] budget (shared with direct TCP, WSL, and
 /// carried relay arrivals), threading `SignOrigin::Inbound`, carried deadline,
@@ -138,36 +205,24 @@ impl std::error::Error for QuicClientConnectError {}
 /// - Immediately releases the handshake admission slot as soon as mutual TLS
 ///   1.3 and post-handshake invariant checks succeed; established connections
 ///   hold zero handshake slots.
-#[allow(clippy::too_many_arguments)]
 pub async fn accept_quic_incoming(
     admission: &ServingHandshakeAdmission,
     kind: ArrivalKind,
     tls_config: &QuicTlsServerConfig,
-    transport_config: Option<Arc<TransportConfig>>,
     incoming: Incoming,
-    enclosing_deadline: Option<Instant>,
-    external_cancel: Option<&SignCancelToken>,
-    carried_opening_duration: Option<Duration>,
+    options: QuicAcceptOptions,
 ) -> Result<EstablishedQuicConnection, QuicServingHandshakeError> {
-    if let Some(opening) = carried_opening_duration {
+    if let Some(opening) = options.carried_opening_duration {
         admission.record_carried_opening(opening);
     }
-    let slot = match admission.try_acquire_slot(kind, enclosing_deadline) {
+    let slot = match admission.try_acquire_slot(kind, options.enclosing_deadline) {
         Ok(slot) => slot,
         Err(shed) => {
             incoming.refuse();
             return Err(QuicServingHandshakeError::Shed(shed));
         }
     };
-    accept_quic_with_slot(
-        admission,
-        slot,
-        tls_config,
-        transport_config,
-        incoming,
-        external_cancel,
-    )
-    .await
+    accept_quic_with_slot(admission, slot, tls_config, incoming, options).await
 }
 
 /// Accepts an incoming QUIC connection using a pre-acquired [`HandshakeSlot`],
@@ -177,15 +232,14 @@ pub async fn accept_quic_with_slot(
     admission: &ServingHandshakeAdmission,
     slot: HandshakeSlot,
     tls_config: &QuicTlsServerConfig,
-    transport_config: Option<Arc<TransportConfig>>,
     incoming: Incoming,
-    external_cancel: Option<&SignCancelToken>,
+    options: QuicAcceptOptions,
 ) -> Result<EstablishedQuicConnection, QuicServingHandshakeError> {
     let kind = slot.kind();
     let clock = Arc::clone(&admission.config().clock);
     let deadline = slot.enclosing_deadline();
     let slot_cancel = slot.cancel_token();
-    let cancel_link = external_cancel.and_then(|ext| {
+    let cancel_link = options.external_cancel.as_ref().and_then(|ext| {
         let linked = slot_cancel.clone();
         ext.register(move || linked.cancel())
     });
@@ -201,7 +255,7 @@ pub async fn accept_quic_with_slot(
     };
     let failure_latch = per_incoming_tls.failure_latch();
     let noq_server_cfg =
-        Arc::new(per_incoming_tls.into_noq_server_config_with_transport(transport_config));
+        Arc::new(per_incoming_tls.into_noq_server_config_with_transport(options.transport_config));
 
     let connecting = match incoming.accept_with(noq_server_cfg) {
         Ok(connecting) => connecting,
@@ -275,16 +329,18 @@ pub async fn accept_quic_with_slot(
 /// - Dropping the returned future cancels the attempt's child
 ///   [`SignCancelToken`] and closes the in-progress QUIC connection
 ///   immediately, releasing any queued client signing job.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_quic_with_context(
     endpoint: &Endpoint,
     pinned: &QuicPinnedClient,
-    transport_config: Option<Arc<TransportConfig>>,
     addr: SocketAddr,
     server_name: &str,
-    sign_context: SignContext,
-    clock: Option<Arc<dyn SigningClock>>,
+    options: QuicConnectOptions,
 ) -> Result<EstablishedQuicClientConnection, QuicClientConnectError> {
+    let QuicConnectOptions {
+        transport_config,
+        sign_context,
+        clock,
+    } = options;
     let clock = clock.unwrap_or_else(|| Arc::new(SystemSigningClock));
     if sign_context.cancel.is_cancelled() {
         return Err(QuicClientConnectError::Cancelled);
@@ -503,14 +559,16 @@ fn classify_serving_error(
     match sign_failure {
         QuicSignFailureKind::TimedOut => return HandshakeFailureKind::TimedOut,
         QuicSignFailureKind::Cancelled => return HandshakeFailureKind::Cancelled,
-        QuicSignFailureKind::Other => return HandshakeFailureKind::TransportFailed,
-        QuicSignFailureKind::None => {}
+        QuicSignFailureKind::Other | QuicSignFailureKind::None => {}
     }
     if deadline_expired {
         return HandshakeFailureKind::TimedOut;
     }
     if cancelled {
         return HandshakeFailureKind::Cancelled;
+    }
+    if sign_failure == QuicSignFailureKind::Other {
+        return HandshakeFailureKind::TransportFailed;
     }
     if is_quic_tls_auth_error(conn_err) {
         HandshakeFailureKind::AuthRefused

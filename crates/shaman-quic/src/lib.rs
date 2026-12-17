@@ -11,9 +11,9 @@ mod signing;
 mod tls;
 
 pub use admission::{
-    EstablishedQuicClientConnection, EstablishedQuicConnection, QuicClientConnectError,
-    QuicServingHandshakeError, accept_quic_incoming, accept_quic_with_slot,
-    connect_quic_with_context,
+    EstablishedQuicClientConnection, EstablishedQuicConnection, QuicAcceptOptions,
+    QuicClientConnectError, QuicConnectOptions, QuicServingHandshakeError, accept_quic_incoming,
+    accept_quic_with_slot, connect_quic_with_context,
 };
 pub use facts::{
     CompletedQuicPeerFacts, CompletedQuicServerFacts, CompletedQuicTlsFacts, H3_ALPN, QuicAlpn,

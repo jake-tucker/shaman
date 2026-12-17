@@ -477,7 +477,7 @@ mod client_hello {
         where
             Self: 'm,
         {
-            Err(inappropriate_message(&m.payload, &[ContentType::Handshake]))
+            Err(inappropriate_message(&m.payload, &[]))
         }
 
         fn is_awaiting_signing(&self) -> bool {
