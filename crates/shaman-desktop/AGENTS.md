@@ -264,11 +264,11 @@ thread) — and in `desktop.yml` on their respective runners — while listing z
   behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
   backed by `WKWebView` on macOS in `src/visuals/macos.rs`, WebView2 on Windows in `src/visuals/windows.rs`, and
   `LinuxVisualHost` on Linux in `src/visuals/linux.rs`, failing closed to the stored still and text alternative on
-  unavailable or unsafe hosts — on pinned Rune `5df8fadfa61b48218d421d16b22280263beccd96`, Linux `NativeView` uses an
-  unbacked stub so all X11, XWayland, Wayland, and headless Linux configurations currently use still/text fallback, and
-  `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1 runtime, and bubblewrap
-  + `xdg-dbus-proxy` + user-namespace sandbox checks while unconditionally refusing
-  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`), and what the OS says of
+  unavailable or unsafe hosts — on the pinned Rune, Linux `NativeView` uses an unbacked stub so all Wayland
+  (`WAYLAND_DISPLAY` / `WAYLAND_SOCKET`), XWayland, X11 (`DISPLAY`), and headless Linux configurations currently use
+  still/text fallback, and `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1
+  runtime, and bubblewrap + `xdg-dbus-proxy` + user-namespace sandbox checks while unconditionally refusing
+  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` whenever set to anything other than `"0"`), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
