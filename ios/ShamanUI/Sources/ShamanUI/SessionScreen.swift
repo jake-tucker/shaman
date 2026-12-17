@@ -1436,10 +1436,10 @@ final class SessionModel {
     var wasReadable: Bool?
     for await frame in opened.frame() {
       self.frame = frame
-      if wasReachable == false && frame.serverReachable {
+      if wasReachable != true && frame.serverReachable {
         visualStills.retryTransientFailures()
       }
-      if wasReadable == false && frame.sessionsReadable {
+      if wasReadable != true && frame.sessionsReadable {
         visualStills.retryForbiddenFailures()
       }
       wasReachable = frame.serverReachable

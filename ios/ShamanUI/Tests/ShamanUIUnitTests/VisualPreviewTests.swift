@@ -489,6 +489,61 @@ struct VisualPreviewTests {
     }
     #expect(recovered)
   }
+
+  @Test("SessionModel retries Forbidden stills when follow restarts after access returned while away")
+  func restartingFollowAfterAccessReturnsRetriesForbiddenStills() async throws {
+    let png = makeSamplePNG()
+    let readable = Atomic<Bool>(false)
+    let scripted = ScriptedOpenedSession(
+      reference: "workstation-key/restart-follow",
+      fetchStill: { (_: String) async throws(VisualFetchError) in
+        if !readable.load(ordering: .relaxed) {
+          throw .Forbidden(message: visualErrorWords().forbidden)
+        }
+        return VisualPayload(mimeType: "image/png", bytes: png)
+      })
+    let window = FakeCore(.visuals).window(kept: nil)
+    let model = SessionModel(core: window, route: SessionRoute(session: scripted.reference), opened: scripted)
+    defer { model.close() }
+
+    let firstFollow = Task { await model.follow() }
+    scripted.emitFrame(
+      makeScriptedFrame(
+        composer: nil,
+        withheld: "Access is paused",
+        serverReachable: true,
+        sessionsReadable: false))
+    let sawPaused = try await waitUntil { model.frame?.sessionsReadable == false }
+    #expect(sawPaused)
+
+    model.visualStills.loadIfNeeded("v-away")
+    let sawForbidden = try await waitUntil {
+      if case .failed(.Forbidden) = model.visualStills.entry(for: "v-away") { return true }
+      return false
+    }
+    #expect(sawForbidden)
+
+    // Stop following (as when navigating into Turn work), resume access while away, then follow again.
+    firstFollow.cancel()
+    await firstFollow.value
+
+    readable.store(true, ordering: .relaxed)
+    scripted.emitFrame(
+      makeScriptedFrame(
+        composer: nil,
+        withheld: "Read-only access on workstation",
+        serverReachable: true,
+        sessionsReadable: true))
+
+    let secondFollow = Task { await model.follow() }
+    defer { secondFollow.cancel() }
+
+    let recovered = try await waitUntil {
+      if case .loaded = model.visualStills.entry(for: "v-away") { return true }
+      return false
+    }
+    #expect(recovered)
+  }
 }
 
 private func makeScriptedFrame(
