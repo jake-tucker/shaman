@@ -238,10 +238,11 @@ named, as `shaman __server` does, which is why it has a harness of its own (`har
 and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. The harness refuses any argument
 it does not take, so a run it cannot honour fails rather than passing by running nothing.
 
-`tests/macos_visual_webview.rs` and `tests/windows_visual_webview.rs` use the same `harness = false` pattern so the
-native macOS `WKWebView` and Windows WebView2 isolation, focus, clipping, overlay, scaling, live `--shaman-*` theme
-update, and restart verifications run directly on `fn main()` (the real AppKit main thread on macOS, or the Win32 UI
-STA thread on Windows) — and in `desktop.yml` on their respective runners — while listing zero tests on other platforms.
+`tests/macos_visual_webview.rs`, `tests/windows_visual_webview.rs`, and `tests/linux_visual_webview.rs` use the same
+`harness = false` pattern so the native macOS `WKWebView`, Windows WebView2, and Linux visual host capability,
+isolation, focus, clipping, overlay, scaling, live `--shaman-*` theme update, fallback, and restart verifications run
+directly on `fn main()` (the real AppKit main thread on macOS, the Win32 UI STA thread on Windows, or the Linux main
+thread) — and in `desktop.yml` on their respective runners — while listing zero tests on other platforms.
 
 ## What the crate holds to
 
@@ -261,8 +262,13 @@ STA thread on Windows) — and in `desktop.yml` on their respective runners — 
   "system", and forced on the native frame for a pinned form), quitting, updating the macOS menu bar (`MenuBar`),
   posting and withdrawing Notifications (through one process-wide `NotificationPoster` keyed by top-level Session,
   behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
-  backed by `WKWebView` on macOS in `src/visuals/macos.rs` and WebView2 on Windows in `src/visuals/windows.rs`, and
-  failing closed to the stored still on unavailable or unsafe hosts), and what the OS says of
+  backed by `WKWebView` on macOS in `src/visuals/macos.rs`, WebView2 on Windows in `src/visuals/windows.rs`, and
+  `LinuxVisualHost` on Linux in `src/visuals/linux.rs`, failing closed to the stored still and text alternative on
+  unavailable or unsafe hosts — on pinned Rune `5df8fadfa61b48218d421d16b22280263beccd96`, Linux `NativeView` uses an
+  unbacked stub so all X11, XWayland, Wayland, and headless Linux configurations currently use still/text fallback, and
+  `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1 runtime, and bubblewrap
+  + `xdg-dbus-proxy` + user-namespace sandbox checks while unconditionally refusing
+  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read

@@ -130,3 +130,9 @@ harness = false
 [[test]]
 name = "windows_visual_webview"
 harness = false
+
+# Linux visual host capability, fallback, scrolling/clipping, overlay, theme, and isolation smoke test; runs directly
+# on `fn main()` on Linux debug builds, and lists zero tests on macOS, Windows, and release builds.
+[[test]]
+name = "linux_visual_webview"
+harness = false

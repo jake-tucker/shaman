@@ -118,6 +118,15 @@ pub fn verify_windows_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), S
     visuals::windows::verify_webview2_on_ui_thread(captured_png)
 }
 
+/// Main-thread Linux visual host capability, fallback, scrolling/clipping,
+/// overlay, theme, and isolation verification entry point invoked by the
+/// `harness = false` integration test `tests/linux_visual_webview.rs`.
+#[doc(hidden)]
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub fn verify_linux_visual_host_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
+    visuals::linux::verify_linux_visual_host_on_main_thread(captured_png)
+}
+
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
 pub fn main() -> ExitCode {

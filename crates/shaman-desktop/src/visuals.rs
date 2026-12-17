@@ -13,6 +13,8 @@
 //! isolation fails. Nothing here lives in a static.
 
 pub(crate) mod host;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod theme_css;
@@ -3627,6 +3629,9 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
             .padding(16.0)
             .gap(12.0)
             .items_center()
+            .modal_tx(true, |window: &mut Window, tx: &mut Tx| {
+                let _ = window.run_command(SemanticCommandId::VisualViewerClose, tx);
+            })
             .on_key(|window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
                 if is_mac_quit_or_close(window.platform, ev) {
                     if !tx.key_repeat() {

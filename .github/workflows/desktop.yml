@@ -213,6 +213,11 @@ jobs:
         if: ${{ !cancelled() && contains(matrix.target, 'windows-msvc') }}
         run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(windows_visual_webview)'
 
+      - name: Verify Linux visual host capabilities, fallback, clipping, and isolation
+        # Runs the harness-free Linux visual host smoke test on Linux runners.
+        if: ${{ !cancelled() && contains(matrix.target, 'linux') }}
+        run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(linux_visual_webview)'
+
       - name: Refuse arguments in a release build
         # Where Rune's `tooling` is off, as in what ships: even Rune's own flags are refused, and nothing is pictured.
         if: ${{ !cancelled() }}

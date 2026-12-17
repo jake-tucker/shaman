@@ -107,7 +107,10 @@ impl Services {
         #[cfg(target_os = "windows")]
         let visual_host: Box<dyn VisualHost> =
             Box::new(crate::visuals::windows::WindowsVisualHost::new());
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::linux::LinuxVisualHost::new());
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         let visual_host: Box<dyn VisualHost> = Box::new(UnavailableVisualHost::new(
             "Interactive visuals are not available on this platform yet.",
         ));
@@ -502,14 +505,13 @@ pub(crate) trait VisualHost {
     }
 }
 
-/// Fail-closed visual host used on platforms where isolated native web view embedding is not yet implemented (`#1230`
-/// Linux).
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Fail-closed visual host used on platforms where isolated native web view embedding is not yet implemented.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 struct UnavailableVisualHost {
     reason: String,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl UnavailableVisualHost {
     fn new(reason: impl Into<String>) -> Self {
         Self {
@@ -518,7 +520,7 @@ impl UnavailableVisualHost {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl VisualHost for UnavailableVisualHost {
     fn availability(&self) -> VisualHostAvailability {
         VisualHostAvailability::Unavailable(self.reason.clone())
