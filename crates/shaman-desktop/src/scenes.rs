@@ -5339,8 +5339,7 @@ pub(crate) fn scene(name: &str) -> fn(&mut Window) {
         .unwrap_or_else(|| panic!("no scene named {name:?}"))
 }
 
-/// The settings view open on `General` over a working Session with two pinned rows (dot, "Reset", and rail pinned
-/// count shown), optionally constrained to `preview_width` to picture medium or narrow responsive bands.
+/// A settled transcript with an inline interactive visual card seeded ready for live hosting.
 fn pose_visual_interactive(w: &mut Window) {
     attached(w, Platform::current());
     let open = listed(w);
@@ -5493,6 +5492,8 @@ fn pose_visual_viewer_live(w: &mut Window) {
     });
 }
 
+/// The settings view open on `General` over a working Session with two pinned rows (dot, "Reset", and rail pinned
+/// count shown), optionally constrained to `preview_width` to picture medium or narrow responsive bands.
 fn pose_settings_view(w: &mut Window, preview_width: Option<f32>) {
     working(w, Platform::current());
     let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
