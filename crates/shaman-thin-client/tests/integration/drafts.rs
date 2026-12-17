@@ -14,8 +14,11 @@ use std::{
     time::Duration,
 };
 
-use crate::support::{self, Gate, Phone, ServingServer, WORKING};
-use shaman::protocol::{PeerGrantPreset, PromptDelivery, Way};
+use crate::support::{self, Gate, Phone, SCRIPTED, ServingServer, WORKING};
+use shaman::{
+    protocol::{PeerGrantPreset, PromptDelivery, Way},
+    provider::ProviderEvent,
+};
 use shaman_thin_client::{
     ActError, Draft, DraftListener, ItemKind, Listing, Outlook, PairingOutcome,
 };
@@ -1078,5 +1081,367 @@ async fn legacy_draft_without_id_and_remote_removal_behave_safely() {
     drop(desk_reading);
     desk.shutdown().await;
     lab.shutdown().await;
+    phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sole_send_reconstructs_delivery_when_turn_finishes_on_acp_working_and_before_snapshot() {
+    // Part A: Queued prompt retried after Turn settles (becomes idle), AND
+    // explicit switch from Queue to Steer while working on a steering provider.
+    let desk = ServingServer::start("thin-drafts-delivery-state").await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let phone = Phone::new();
+    pair_through(&phone, &desk, &gate, "desk").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let session = desk
+        .begin(&workspace(&holder, SCRIPTED), "Working session")
+        .await;
+    let script = desk.script().await;
+    let reference = listed(&phone, "Working session").await;
+    let reading = phone.open(&reference);
+    reading.frame_until(|frame| frame.bar.is_some()).await;
+
+    // 1. Queue while working -> server commits -> reply lost -> turns finish (idle) -> relaunch -> sole send()!
+    gate.mute_now();
+    emptied(&phone, &reference);
+    reading
+        .session
+        .queue("Queued then idle".to_owned())
+        .await
+        .expect_err("reply lost");
+    let committed_idle: Vec<_> = desk
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Queued then idle")
+        .collect();
+    assert_eq!(committed_idle.len(), 1);
+    assert_eq!(committed_idle[0].delivery, PromptDelivery::Queue);
+    let queued_idle_id = committed_idle[0].id;
+    // Complete turn 1 (which starts the queued turn 2), then complete turn 2
+    // so the session becomes idle (composer.queue == None).
+    script
+        .send(Ok(ProviderEvent::TurnCompleted.into()))
+        .expect("complete first turn");
+    tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        while desk.read(session).await.turns.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("queued turn started");
+    script
+        .send(Ok(ProviderEvent::TurnCompleted.into()))
+        .expect("complete queued turn");
+    drop(reading);
+    let phone = phone.relaunched();
+    gate.unmute_now();
+    let reading = phone.open(&reference);
+    reading
+        .frame_until(|frame| {
+            frame.bar.is_none()
+                && frame
+                    .composer
+                    .as_ref()
+                    .is_some_and(|composer| composer.queue.is_none())
+        })
+        .await;
+    emptied(&phone, &reference);
+    reading
+        .session
+        .send("Queued then idle".to_owned())
+        .await
+        .expect("sole send on idle session reconstructs Queue delivery and hits idempotence");
+    let after_idle: Vec<_> = desk
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Queued then idle")
+        .collect();
+    assert_eq!(
+        after_idle.len(),
+        1,
+        "retrying a queued prompt after turn settles must admit once"
+    );
+    assert_eq!(after_idle[0].id, queued_idle_id);
+    assert_eq!(after_idle[0].delivery, PromptDelivery::Queue);
+
+    // 2. While working on a steering provider (composer.queue.is_some()),
+    // explicitly tapping send() on a persisted Queue prompt switches delivery -> NEW prompt.
+    let working_session = desk
+        .begin(&workspace(&holder, WORKING), "Working switch")
+        .await;
+    let working_ref = listed(&phone, "Working switch").await;
+    let working_reading = phone.open(&working_ref);
+    working_reading
+        .frame_until(|frame| {
+            frame
+                .composer
+                .as_ref()
+                .is_some_and(|composer| composer.queue.is_some())
+        })
+        .await;
+    gate.mute_now();
+    emptied(&phone, &working_ref);
+    working_reading
+        .session
+        .queue("Explicitly switch to steer".to_owned())
+        .await
+        .expect_err("reply lost");
+    drop((reading, working_reading));
+    let phone = phone.relaunched();
+    gate.unmute_now();
+    let working_reading = phone.open(&working_ref);
+    working_reading
+        .frame_until(|frame| {
+            frame
+                .composer
+                .as_ref()
+                .is_some_and(|composer| composer.queue.is_some())
+        })
+        .await;
+    emptied(&phone, &working_ref);
+    working_reading
+        .session
+        .send("Explicitly switch to steer".to_owned())
+        .await
+        .expect("explicit Steer when Queue choice is offered starts a new prompt");
+    let switched: Vec<_> = desk
+        .read(working_session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Explicitly switch to steer")
+        .collect();
+    assert_eq!(switched.len(), 2, "original Queue + explicit Steer");
+    assert_ne!(switched[0].id, switched[1].id);
+    assert_eq!(switched[0].delivery, PromptDelivery::Queue);
+    assert_eq!(switched[1].delivery, PromptDelivery::Steer);
+
+    drop(working_reading);
+    desk.shutdown().await;
+    phone.shutdown();
+
+    // Part B: Non-steering ACP provider — idle send (Steer) commits and starts
+    // working before reply is lost; after relaunch, session is working so
+    // default delivery is Queue (composer.queue == None); sole send() must
+    // reconstruct Steer + original ID for ONE admission!
+    let acp = ServingServer::start_hosting_an_acp_provider("thin-drafts-acp-delivery").await;
+    let acp_gate = Gate::open(acp.serving_address()).await;
+    let acp_phone = Phone::new();
+    pair_through(&acp_phone, &acp, &acp_gate, "acp").await;
+    let acp_holder = tempfile::tempdir().expect("make ACP Workspace");
+    let acp_session = acp
+        .begin(&workspace(&acp_holder, SCRIPTED), "ACP session")
+        .await;
+    let acp_script = acp.script().await;
+    // Settle initial turn so the ACP session is idle first.
+    acp_script
+        .send(Ok(ProviderEvent::TurnCompleted.into()))
+        .expect("complete initial ACP turn");
+    let acp_ref = listed(&acp_phone, "ACP session").await;
+    let acp_reading = acp_phone.open(&acp_ref);
+    acp_reading
+        .frame_until(|frame| frame.bar.is_none() && frame.composer.is_some())
+        .await;
+
+    // Send from idle -> uses Steer; server commits and starts a working turn
+    // while reply is lost.
+    acp_gate.mute_now();
+    emptied(&acp_phone, &acp_ref);
+    acp_reading
+        .session
+        .send("ACP idle prompt".to_owned())
+        .await
+        .expect_err("reply lost");
+    let acp_before: Vec<_> = acp
+        .read(acp_session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "ACP idle prompt")
+        .collect();
+    assert_eq!(acp_before.len(), 1);
+    assert_eq!(acp_before[0].delivery, PromptDelivery::Steer);
+    let acp_original_id = acp_before[0].id;
+    drop(acp_reading);
+
+    let acp_phone = acp_phone.relaunched();
+    acp_gate.unmute_now();
+    let acp_reading = acp_phone.open(&acp_ref);
+    // Wait until the ACP session snapshot shows it is Working (composer.queue == None,
+    // default delivery flipped to Queue!).
+    acp_reading
+        .frame_until(|frame| {
+            frame.bar.is_some()
+                && frame
+                    .composer
+                    .as_ref()
+                    .is_some_and(|composer| composer.queue.is_none())
+        })
+        .await;
+    emptied(&acp_phone, &acp_ref);
+    acp_reading
+        .session
+        .send("ACP idle prompt".to_owned())
+        .await
+        .expect("sole send on working ACP session reconstructs Steer and hits idempotence");
+    let acp_after: Vec<_> = acp
+        .read(acp_session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "ACP idle prompt")
+        .collect();
+    assert_eq!(
+        acp_after.len(),
+        1,
+        "retrying idle ACP prompt after turn starts working must admit once"
+    );
+    assert_eq!(acp_after[0].id, acp_original_id);
+    assert_eq!(acp_after[0].delivery, PromptDelivery::Steer);
+
+    drop(acp_reading);
+    acp.shutdown().await;
+    acp_phone.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn temporary_forbidden_preserves_uncertain_id_and_window_echo_race_admits_once() {
+    let desk = ServingServer::start("thin-drafts-forbidden-race").await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let phone = Phone::new();
+    pair_through(&phone, &desk, &gate, "desk").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let session = desk
+        .begin(&workspace(&holder, WORKING), "Working session")
+        .await;
+    let reference = listed(&phone, "Working session").await;
+    let other = phone.another_window();
+    let reading = phone.open(&reference);
+    let beside = other.open(&reference);
+    reading.frame_until(|frame| frame.bar.is_some()).await;
+    beside.frame_until(|frame| frame.bar.is_some()).await;
+
+    // 1. Lose reply after commit -> temporary grant downgrade to Observe ->
+    // Forbidden retry must NOT erase preserved ID -> restore Full -> retry admits once!
+    gate.mute_now();
+    emptied(&phone, &reference);
+    reading
+        .session
+        .send("Survive forbidden".to_owned())
+        .await
+        .expect_err("reply lost");
+    let committed: Vec<_> = desk
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Survive forbidden")
+        .collect();
+    assert_eq!(committed.len(), 1);
+    let original_id = committed[0].id;
+
+    gate.unmute_now();
+    let phone_fp = phone.device().await.fingerprint;
+    desk.grant(&phone_fp, PeerGrantPreset::Observe.grant())
+        .await;
+    reading.frame_until(|frame| frame.composer.is_none()).await;
+    emptied(&phone, &reference);
+    let forbidden = reading.session.send("Survive forbidden".to_owned()).await;
+    assert!(
+        matches!(forbidden, Err(ActError::Forbidden { .. })),
+        "{forbidden:?}"
+    );
+    assert_eq!(
+        on_disk(phone.directory())[&reference]["uncertain"]["id"],
+        serde_json::to_value(original_id).unwrap(),
+        "temporary Forbidden must keep the preserved uncertain ID on disk"
+    );
+
+    desk.grant(&phone_fp, PeerGrantPreset::Full.grant()).await;
+    reading
+        .frame_until(|frame| frame.composer.as_ref().is_some_and(|c| c.can_send))
+        .await;
+    emptied(&phone, &reference);
+    reading
+        .session
+        .send("Survive forbidden".to_owned())
+        .await
+        .expect("unchanged retry after grant restored hits server idempotence");
+    let after_forbidden: Vec<_> = desk
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Survive forbidden")
+        .collect();
+    assert_eq!(
+        after_forbidden.len(),
+        1,
+        "retry after temporary Forbidden must admit once"
+    );
+    assert_eq!(after_forbidden[0].id, original_id);
+
+    // 2. Simultaneous-window race: Window 1 clears its field right before
+    // sending, Window 2 echoes the unchanged given-back text in the gap, and
+    // Window 1 then calls `send(...)` -> must STILL reuse the preserved ID for ONE admission!
+    gate.mute_now();
+    emptied(&phone, &reference);
+    reading
+        .session
+        .send("Window echo race".to_owned())
+        .await
+        .expect_err("reply lost");
+    let race_before: Vec<_> = desk
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Window echo race")
+        .collect();
+    assert_eq!(race_before.len(), 1);
+    let race_id = race_before[0].id;
+    gate.unmute_now();
+    reading
+        .frame_until(|frame| {
+            frame
+                .composer
+                .as_ref()
+                .is_some_and(|composer| composer.unreachable.is_none())
+        })
+        .await;
+
+    let v = phone.window.draft(reference.clone()).version;
+    // Window 1 empties synchronously before calling send()...
+    phone.window.set_draft(reference.clone(), String::new(), v);
+    // ...Window 2's followDraft()/take() echoes the unchanged text in that gap...
+    other
+        .window
+        .set_draft(reference.clone(), "Window echo race".to_owned(), v);
+    // ...Window 1's send() now runs!
+    reading
+        .session
+        .send("Window echo race".to_owned())
+        .await
+        .expect("window 1 retry survives window 2 echo and hits idempotence");
+    let race_after: Vec<_> = desk
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .filter(|prompt| prompt.text == "Window echo race")
+        .collect();
+    assert_eq!(
+        race_after.len(),
+        1,
+        "simultaneous window echo between empty and send must admit once"
+    );
+    assert_eq!(race_after[0].id, race_id);
+
+    drop((reading, beside));
+    desk.shutdown().await;
     phone.shutdown();
 }

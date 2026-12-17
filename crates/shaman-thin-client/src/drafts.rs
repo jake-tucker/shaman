@@ -118,10 +118,44 @@ pub(crate) struct Held {
     /// eligible for an explicit unchanged retry with its original request ID
     /// and delivery choice (Spec #1168 Phase 2, #1180).
     uncertain: Option<UncertainPrompt>,
-    /// In-memory handoff for the brief step where Swift empties the composer
-    /// (`set_draft("", version)`) right before calling `send`/`queue`. Never
-    /// persisted to disk and cleared on any subsequent non-empty edit or drop.
-    emptied_uncertain: Option<UncertainPrompt>,
+    /// In-memory handoff for the brief step where a window empties its
+    /// composer (`set_draft("", version)`) right before calling
+    /// `send`/`queue`. Scoped to the window that emptied so a simultaneous
+    /// window's echo or typing in that gap cannot wipe the pending retry
+    /// identity. Never persisted to disk.
+    emptied_uncertain: Option<EmptiedUncertain>,
+}
+
+/// In-memory handoff of an uncertain prompt across a window's `set_draft("")`
+/// -> `send`/`queue` sequence, scoped to the window that emptied its field.
+#[derive(Clone, Debug)]
+struct EmptiedUncertain {
+    by: Option<u64>,
+    prompt: UncertainPrompt,
+}
+
+/// How the user asked to deliver a Prompt on an existing Session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestedDelivery {
+    /// An explicit delivery choice made while both Steer and Queue were
+    /// offered (or an explicit `queue()` call): only matches an uncertain
+    /// prompt with this exact delivery; a different delivery starts a new
+    /// prompt.
+    Explicit(PromptDelivery),
+    /// The sole Send action when the composer offered no separate Queue choice
+    /// (idle, pre-snapshot, or a working Turn on a Provider that takes no
+    /// steer): on an unchanged retry, reconstructs the preserved uncertain
+    /// prompt's original delivery choice and ID; otherwise delivers as the
+    /// carried default.
+    Default(PromptDelivery),
+}
+
+impl RequestedDelivery {
+    fn fallback(self) -> PromptDelivery {
+        match self {
+            Self::Explicit(delivery) | Self::Default(delivery) => delivery,
+        }
+    }
 }
 
 /// One existing-Session prompt whose delivery outcome is not yet confirmed,
@@ -150,19 +184,23 @@ impl UncertainPrompt {
             && !self.text.trim().is_empty()
     }
 
-    /// Whether an explicit send of `(remote, session_id, text, delivery)` is
+    /// Whether an explicit send of `(remote, session_id, text, requested)` is
     /// an exact unchanged retry of this prompt.
     fn matches(
         &self,
         remote: &str,
         session_id: SessionId,
         text: &str,
-        delivery: PromptDelivery,
+        requested: RequestedDelivery,
     ) -> bool {
+        let delivery_matches = match requested {
+            RequestedDelivery::Explicit(delivery) => self.delivery == delivery,
+            RequestedDelivery::Default(_) => true,
+        };
         self.remote == remote
             && self.session_id == session_id
             && self.text == text
-            && self.delivery == delivery
+            && delivery_matches
             && self.delivery != PromptDelivery::Unknown
     }
 }
@@ -267,6 +305,18 @@ impl Held {
                 || landing_sending,
             uncertain,
             pending,
+        }
+    }
+
+    /// Drops any preserved uncertain prompt identity once the composer text
+    /// no longer matches its original content.
+    fn clear_mismatched_uncertain(&mut self) {
+        if self
+            .uncertain
+            .as_ref()
+            .is_some_and(|uncertain| self.text.trim() != uncertain.text)
+        {
+            self.uncertain = None;
         }
     }
 
@@ -545,17 +595,24 @@ impl Drafts {
                 held.remote = None;
                 held.maybe_sent = false;
                 if let Some(uncertain) = held.uncertain.take() {
-                    held.emptied_uncertain = Some(uncertain);
+                    held.emptied_uncertain = Some(EmptiedUncertain {
+                        by,
+                        prompt: uncertain,
+                    });
                 }
             } else {
-                held.emptied_uncertain = None;
+                // Only the window that emptied its field invalidates its own
+                // handoff by writing non-empty text (clear + type/paste).
+                // Another window echoing the unchanged uncertain prompt or
+                // typing concurrently must not wipe it.
                 if held
-                    .uncertain
+                    .emptied_uncertain
                     .as_ref()
-                    .is_some_and(|uncertain| held.text.trim() != uncertain.text)
+                    .is_some_and(|emptied| emptied.by == by)
                 {
-                    held.uncertain = None;
+                    held.emptied_uncertain = None;
                 }
+                held.clear_mismatched_uncertain();
                 if remote.is_some() {
                     held.remote = remote;
                 }
@@ -571,30 +628,64 @@ impl Drafts {
         self.of(key).send_modify(|held| {
             give(held, text, None);
             held.emptied_uncertain = None;
-            if held
-                .uncertain
-                .as_ref()
-                .is_some_and(|uncertain| held.text.trim() != uncertain.text)
-            {
-                held.uncertain = None;
-            }
+            held.clear_mismatched_uncertain();
         });
         self.changed();
     }
 
-    /// Prepares an existing-Session prompt for delivery: reuses the preserved
-    /// uncertain [`PromptId`] if and only if `(remote, session_id, text,
-    /// delivery)` matches an unedited uncertain prompt for `key`; otherwise
-    /// allocates a fresh [`PromptId`]. Keeps the pending send distinct from
-    /// any later typing in the composer. Callers must persist with
-    /// [`Self::persist_now`] before attempting network delivery.
-    pub fn begin_prompt_send(
+    /// Prepares an existing-Session prompt for delivery and durably persists
+    /// its identity, content, delivery choice, and Remote/Session association
+    /// to `drafts.json` before returning. If persistence fails or this future
+    /// is cancelled mid-write, rolls back the unsent entry cleanly (and on
+    /// write error returns `text` to the composer).
+    pub async fn prepare_and_persist_prompt(
         &self,
         key: &str,
         remote: String,
         session_id: SessionId,
         text: &str,
-        delivery: PromptDelivery,
+        requested: RequestedDelivery,
+    ) -> anyhow::Result<PreparedPrompt> {
+        let prepared = self.begin_prompt_send(key, remote, session_id, text, requested);
+        struct PreDeliveryRollback<'a> {
+            drafts: &'a Drafts,
+            key: &'a str,
+            prepared: Option<PreparedPrompt>,
+        }
+        impl Drop for PreDeliveryRollback<'_> {
+            fn drop(&mut self) {
+                if let Some(prepared) = self.prepared.take() {
+                    self.drafts.abort_unsent_prompt(self.key, prepared);
+                }
+            }
+        }
+        let mut rollback = PreDeliveryRollback {
+            drafts: self,
+            key,
+            prepared: Some(prepared.clone()),
+        };
+        if let Err(error) = self.persist_now().await {
+            drop(rollback);
+            self.give_back(key, text);
+            return Err(error);
+        }
+        rollback.prepared = None;
+        Ok(prepared)
+    }
+
+    /// Prepares an existing-Session prompt for delivery: reuses the preserved
+    /// uncertain [`PromptId`] (and original [`PromptDelivery`] for a sole Send
+    /// action) if and only if `(remote, session_id, text, requested)` matches
+    /// an unedited uncertain prompt for `key`; otherwise allocates a fresh
+    /// [`PromptId`]. Keeps the pending send distinct from any later typing in
+    /// the composer.
+    fn begin_prompt_send(
+        &self,
+        key: &str,
+        remote: String,
+        session_id: SessionId,
+        text: &str,
+        requested: RequestedDelivery,
     ) -> PreparedPrompt {
         let sent = Sent(self.shared.sent.fetch_add(1, Ordering::Relaxed) + 1);
         let mut prepared = None;
@@ -603,12 +694,13 @@ impl Drafts {
             let candidate = held
                 .uncertain
                 .take()
-                .or_else(|| held.emptied_uncertain.take());
-            let (id, was_uncertain, restored) = match candidate {
-                Some(existing) if existing.matches(&remote, session_id, text, delivery) => {
-                    (existing.id, true, Some(existing))
+                .or_else(|| held.emptied_uncertain.take().map(|emptied| emptied.prompt));
+            held.emptied_uncertain = None;
+            let (id, delivery, was_uncertain, restored) = match candidate {
+                Some(existing) if existing.matches(&remote, session_id, text, requested) => {
+                    (existing.id, existing.delivery, true, Some(existing))
                 }
-                other => (PromptId::new(), false, other),
+                other => (PromptId::new(), requested.fallback(), false, other),
             };
             let prompt = UncertainPrompt {
                 id,
@@ -640,7 +732,7 @@ impl Drafts {
     /// Reverts a [`PreparedPrompt`] whose persistence failed or was
     /// interrupted before any network delivery attempt started, restoring any
     /// prior uncertain prompt state cleanly.
-    pub fn abort_unsent_prompt(&self, key: &str, prepared: PreparedPrompt) {
+    fn abort_unsent_prompt(&self, key: &str, prepared: PreparedPrompt) {
         self.of(key).send_if_modified(|held| {
             held.sending.retain(|on| on.sent != prepared.sent);
             held.maybe_sent |= prepared.prior_maybe_sent || prepared.was_uncertain;
@@ -748,12 +840,8 @@ impl Drafts {
                 if let Some(prompt) = prompt {
                     held.uncertain = (held.text.trim() == prompt.text).then_some(prompt);
                 }
-            } else if held
-                .uncertain
-                .as_ref()
-                .is_some_and(|uncertain| held.text.trim() != uncertain.text)
-            {
-                held.uncertain = None;
+            } else {
+                held.clear_mismatched_uncertain();
             }
             true
         });
@@ -1775,7 +1863,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Tidy the build",
-            PromptDelivery::Steer,
+            RequestedDelivery::Explicit(PromptDelivery::Steer),
         );
         drafts.persist_now().await.unwrap();
         // User starts typing a newer draft while the send is still in flight.
@@ -1799,7 +1887,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Tidy the build\nand the docs",
-            PromptDelivery::Steer,
+            RequestedDelivery::Explicit(PromptDelivery::Steer),
         );
         assert_ne!(
             retry.prompt.id, prepared.prompt.id,
@@ -1834,7 +1922,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Ship the fix",
-            PromptDelivery::Queue,
+            RequestedDelivery::Explicit(PromptDelivery::Queue),
         );
         drafts.persist_now().await.unwrap();
 
@@ -1850,7 +1938,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Ship the fix",
-            PromptDelivery::Queue,
+            RequestedDelivery::Explicit(PromptDelivery::Queue),
         );
         assert!(retry.was_uncertain);
         assert_eq!(retry.prompt, prepared.prompt);
@@ -1919,7 +2007,7 @@ mod tests {
                 "desk".to_owned(),
                 sid,
                 expected_text,
-                PromptDelivery::Steer,
+                RequestedDelivery::Default(PromptDelivery::Steer),
             );
             assert!(
                 !next.was_uncertain,
@@ -1941,7 +2029,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Keep me safe",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         drafts.persist_now().await.unwrap();
         drafts.give_back_sent(&session, prepared.sent, "Keep me safe", true);
@@ -1957,7 +2045,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Keep me safe",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         assert!(retry.was_uncertain);
         assert_eq!(retry.prompt.id, prepared.prompt.id);
@@ -1975,7 +2063,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Original",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         drafts.give_back_sent(&session, first.sent, "Original", true);
         let version = drafts.get(&session).version;
@@ -1994,7 +2082,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Original",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         assert!(!after_edit.was_uncertain);
         assert_ne!(after_edit.prompt.id, first.prompt.id);
@@ -2009,7 +2097,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Original",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         assert!(!after_clear.was_uncertain);
         assert_ne!(after_clear.prompt.id, after_edit.prompt.id);
@@ -2027,7 +2115,7 @@ mod tests {
             "desk".to_owned(),
             desk_sid,
             "Keep desk",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         drafts.give_back_sent(&desk, desk_p.sent, "Keep desk", true);
         let lab_p = drafts.begin_prompt_send(
@@ -2035,7 +2123,7 @@ mod tests {
             "lab".to_owned(),
             lab_sid,
             "Remove lab",
-            PromptDelivery::Queue,
+            RequestedDelivery::Explicit(PromptDelivery::Queue),
         );
         drafts.persist_now().await.unwrap();
         assert!(kept_in(directory.path()).contains_key(&lab));
@@ -2051,7 +2139,7 @@ mod tests {
             "lab".to_owned(),
             lab_sid,
             "Remove lab",
-            PromptDelivery::Queue,
+            RequestedDelivery::Explicit(PromptDelivery::Queue),
         );
         assert!(!fresh.was_uncertain);
         assert_ne!(fresh.prompt.id, lab_p.prompt.id);
@@ -2070,7 +2158,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Check metrics",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         drafts.give_back_sent(&session, first.sent, "Check metrics", true);
         let v1 = drafts.get_for(&session, w1).version;
@@ -2085,7 +2173,7 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Check metrics",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         assert!(retry.was_uncertain);
         assert_eq!(retry.prompt.id, first.prompt.id);
@@ -2099,10 +2187,120 @@ mod tests {
             "desk".to_owned(),
             session_id,
             "Check metrics and logs",
-            PromptDelivery::Steer,
+            RequestedDelivery::Default(PromptDelivery::Steer),
         );
         assert!(!newer.was_uncertain);
         assert_ne!(newer.prompt.id, first.prompt.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simultaneous_window_echo_between_empty_and_send_preserves_retry_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+        let (w1, w2) = (Some(1), Some(2));
+
+        let first = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Retry me",
+            RequestedDelivery::Default(PromptDelivery::Steer),
+        );
+        drafts.give_back_sent(&session, first.sent, "Retry me", true);
+        let v1 = drafts.get_for(&session, w1).version;
+
+        // Window 1 clears its composer right before calling `send(...)`.
+        drafts.set_for(&session, String::new(), v1, None, w1);
+        // Before Window 1 reaches `begin_prompt_send`, Window 2's `followDraft()`
+        // echoes the unchanged given-back text.
+        drafts.set_for(&session, "Retry me".to_owned(), v1, None, w2);
+        let retry = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Retry me",
+            RequestedDelivery::Default(PromptDelivery::Steer),
+        );
+        assert!(retry.was_uncertain);
+        assert_eq!(
+            retry.prompt.id, first.prompt.id,
+            "window 2 echo must not wipe window 1's pending retry identity"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sole_send_reconstructs_persisted_delivery_while_explicit_switch_starts_new_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+
+        // 1. Queued prompt retried via sole Send (e.g. idle or pre-snapshot) reconstructs Queue + ID.
+        let queued = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Queued prompt",
+            RequestedDelivery::Explicit(PromptDelivery::Queue),
+        );
+        drafts.give_back_sent(&session, queued.sent, "Queued prompt", true);
+        drafts.set(&session, String::new(), drafts.get(&session).version);
+        let retried_default = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Queued prompt",
+            RequestedDelivery::Default(PromptDelivery::Steer),
+        );
+        assert!(retried_default.was_uncertain);
+        assert_eq!(retried_default.prompt.id, queued.prompt.id);
+        assert_eq!(retried_default.prompt.delivery, PromptDelivery::Queue);
+
+        // 2. Idle Steer prompt retried via sole Send when non-steering provider is now working (Default(Queue)) reconstructs Steer + ID.
+        drafts.answered(&session, retried_default.sent);
+        let steered = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Steered prompt",
+            RequestedDelivery::Default(PromptDelivery::Steer),
+        );
+        drafts.give_back_sent(&session, steered.sent, "Steered prompt", true);
+        drafts.set(&session, String::new(), drafts.get(&session).version);
+        let retried_acp = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Steered prompt",
+            RequestedDelivery::Default(PromptDelivery::Queue),
+        );
+        assert!(retried_acp.was_uncertain);
+        assert_eq!(retried_acp.prompt.id, steered.prompt.id);
+        assert_eq!(retried_acp.prompt.delivery, PromptDelivery::Steer);
+
+        // 3. Explicit switch from Queue to Steer (while working on a steering provider) starts a new prompt.
+        drafts.answered(&session, retried_acp.sent);
+        let queued2 = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Switch me",
+            RequestedDelivery::Explicit(PromptDelivery::Queue),
+        );
+        drafts.give_back_sent(&session, queued2.sent, "Switch me", true);
+        drafts.set(&session, String::new(), drafts.get(&session).version);
+        let switched = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Switch me",
+            RequestedDelivery::Explicit(PromptDelivery::Steer),
+        );
+        assert!(!switched.was_uncertain);
+        assert_ne!(switched.prompt.id, queued2.prompt.id);
+        assert_eq!(switched.prompt.delivery, PromptDelivery::Steer);
     }
 
     #[tokio::test(flavor = "multi_thread")]

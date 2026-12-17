@@ -2953,6 +2953,43 @@ private final class HeldTime: BackgroundTasks {
     #expect(firstWindow.draft(for: working).text == "")
     #expect(core.acts.uncertainPrompt(for: working) == nil)
   }
+
+  @Test func simultaneousWindowEchoBetweenEmptyAndSendPreservesRetryIdAndSoleSendReconstructsQueue() async throws {
+    let core = FakeCore(.paired)
+    let firstWindow = FakeWindow(over: core)
+    let secondWindow = FakeWindow(over: core)
+
+    // 1. Simultaneous-window echo race: Window 1 empties before send while Window 2 echoes the unchanged text.
+    let firstModel = SessionModel(core: firstWindow, session: working, failureStands: .seconds(3600))
+    firstModel.text = "Unanswered window echo"
+    await firstModel.send()
+    let originalId = try #require(core.acts.uncertainPrompt(for: working)).id
+    let version = firstWindow.draft(for: working).version
+    firstWindow.setDraft("", version: version, for: working)
+    secondWindow.setDraft("Unanswered window echo", version: version, for: working)
+    let opened = firstWindow.openSession(working)
+    try await opened.send("Unanswered window echo")
+    #expect(core.acts.uncertainPrompt(for: working) == nil, "unchanged retry survived window 2 echo")
+
+    // 2. Persisted Queue prompt retried via sole Send on an idle session reconstructs Queue + original ID.
+    let settledModel = SessionModel(core: firstWindow, session: settled, failureStands: .seconds(3600))
+    settledModel.text = "Unanswered queued then idle"
+    await settledModel.queue()
+    let queuedPrompt = try #require(core.acts.uncertainPrompt(for: settled))
+    #expect(queuedPrompt.delivery == .queue)
+    #expect(queuedPrompt.id != originalId)
+
+    let retryModel = SessionModel(core: firstWindow, session: settled, failureStands: .seconds(3600))
+    let following = Task { await retryModel.follow() }
+    defer { following.cancel() }
+    try await until { retryModel.conversation.read }
+    #expect(retryModel.text == "Unanswered queued then idle")
+    await retryModel.send()
+    #expect(retryModel.banner == nil, "sole send on idle session reconstructed persisted queue retry")
+    #expect(retryModel.text == "")
+    #expect(core.acts.uncertainPrompt(for: settled) == nil)
+    try await until { retryModel.conversation.shown.contains { $0.id == "sent-\(queuedPrompt.id)" } }
+  }
 }
 
 @Suite @MainActor struct NewSessionModelTests {

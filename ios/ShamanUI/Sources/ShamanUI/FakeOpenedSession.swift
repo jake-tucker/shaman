@@ -10,6 +10,18 @@
     case queue
   }
 
+  /// How a prompt send on a fake Session chose delivery, mirroring `drafts::RequestedDelivery`.
+  enum FakeRequestedDelivery: Equatable, Sendable {
+    case explicit(FakePromptDelivery)
+    case `default`(FakePromptDelivery)
+
+    var fallback: FakePromptDelivery {
+      switch self {
+      case .explicit(let delivery), .default(let delivery): delivery
+      }
+    }
+  }
+
   /// An uncertain prompt preserved by `FakeActs` across relaunches so `FakeOpenedSession` mirrors the core's
   /// explicit unchanged-retry duplicate protection.
   struct FakeUncertainPrompt: Codable, Equatable, Sendable {
@@ -30,6 +42,13 @@
       var uncertain: FakeUncertainPrompt?
     }
 
+    /// In-memory handoff for the gap where a window empties its composer before calling send/queue, scoped to that
+    /// window so a simultaneous window's echo or typing cannot wipe the pending retry identity.
+    private struct EmptiedUncertain {
+      var by: Int?
+      var prompt: FakeUncertainPrompt
+    }
+
     /// One composer's draft, versioned as the core versions it, and the phone's however many windows show it.
     private struct Held {
       var text = ""
@@ -45,11 +64,18 @@
       /// Preserved uncertain prompt eligible for an explicit unchanged retry.
       var uncertain: FakeUncertainPrompt?
       /// In-memory handoff for the gap where `SessionModel.prompting` empties the composer before calling send/queue.
-      var emptiedUncertain: FakeUncertainPrompt?
+      var emptiedUncertain: EmptiedUncertain?
 
       /// The draft as a field of the window `window` is told it.
       func draft(for window: Int?) -> Draft {
         Draft(text: text, version: version, given: given, writtenHere: by == nil || by == window)
+      }
+
+      mutating func clearMismatchedUncertain() {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = uncertain, trimmed != existing.text {
+          uncertain = nil
+        }
       }
     }
 
@@ -122,23 +148,30 @@
       drafts.withLock { $0[session]?.uncertain }
     }
 
-    /// Prepares a prompt send on `session`, reusing the preserved ID only on an explicit unchanged retry with matching
-    /// text and delivery choice.
-    func beginPromptSend(text: String, delivery: FakePromptDelivery, for session: String)
-      -> (id: String, wasUncertain: Bool)
+    /// Prepares a prompt send on `session`, reusing the preserved ID (and original delivery when using the sole Send
+    /// action) only on an explicit unchanged retry.
+    func beginPromptSend(text: String, requested: FakeRequestedDelivery, for session: String)
+      -> (id: String, delivery: FakePromptDelivery, wasUncertain: Bool)
     {
       drafts.withLock { drafts in
         var held = drafts[session] ?? Held()
-        let candidate = held.uncertain ?? held.emptiedUncertain
+        let candidate = held.uncertain ?? held.emptiedUncertain?.prompt
         held.uncertain = nil
         held.emptiedUncertain = nil
         held.maybeSent = false
         drafts[session] = held
-        if let candidate, candidate.session == session, candidate.text == text, candidate.delivery == delivery {
-          return (candidate.id, true)
+        if let candidate, candidate.session == session, candidate.text == text {
+          let deliveryMatches =
+            switch requested {
+            case .explicit(let delivery): candidate.delivery == delivery
+            case .default: true
+            }
+          if deliveryMatches {
+            return (candidate.id, candidate.delivery, true)
+          }
         }
         let next = nextPromptId.add(1, ordering: .relaxed).newValue
-        return ("\(next)", false)
+        return ("\(next)", requested.fallback, false)
       }
     }
 
@@ -199,13 +232,13 @@
           held.maybeSent = false
           if let uncertain = held.uncertain {
             held.uncertain = nil
-            held.emptiedUncertain = uncertain
+            held.emptiedUncertain = EmptiedUncertain(by: window, prompt: uncertain)
           }
         } else {
-          held.emptiedUncertain = nil
-          if let uncertain = held.uncertain, trimmed != uncertain.text {
-            held.uncertain = nil
+          if held.emptiedUncertain?.by == window {
+            held.emptiedUncertain = nil
           }
+          held.clearMismatchedUncertain()
         }
         drafts[session] = held
         return told ? held : nil
@@ -240,8 +273,8 @@
         if let uncertain {
           held.maybeSent = true
           held.uncertain = trimmed == uncertain.text ? uncertain : nil
-        } else if let existing = held.uncertain, trimmed != existing.text {
-          held.uncertain = nil
+        } else {
+          held.clearMismatchedUncertain()
         }
         drafts[session] = held
         return held
@@ -285,10 +318,13 @@
 
   /// A Session the fake holds open: framed at once, its conversation landing a moment later, a working Turn's answer
   /// streaming in by change, and its acts answered as the core would answer them. A Prompt holding "fail" is refused,
-  /// one holding "gone" finds the Session gone, and one holding "unanswered" is never answered and may have been sent,
-  /// so a screen can be seen failing each way. The Interventions its Turn waits on present themselves once it lands,
-  /// oldest first, and wait behind "Review" once dismissed, as the core's do. Answers holding "fail" are refused.
+  /// one holding "gone" finds the Session gone, and one holding "unanswered" loses its first reply (preserving its ID
+  /// and delivery choice so an explicit unchanged retry succeeds idempotently), so a screen can be seen failing each
+  /// way. The Interventions its Turn waits on present themselves once it lands, oldest first, and wait behind "Review"
+  /// once dismissed, as the core's do. Answers holding "fail" are refused.
   final class FakeOpenedSession: OpenedSession {
+    /// Said beneath the composer when its draft holds a prompt whose delivery outcome is unknown.
+    private static let mayHaveBeenSentNote = "The server did not answer, so this prompt may have been sent"
     /// A Session being begun from the Landing: its Prompt, and how the fake's Server answered, where it has and not
     /// with the Session.
     private struct Provisional {
@@ -508,7 +544,7 @@
       told = nil
       var initialFrame = frame
       if acts.maybeSent(for: session) {
-        initialFrame.composer?.note = "The server did not answer, so this prompt may have been sent"
+        initialFrame.composer?.note = Self.mayHaveBeenSentNote
       }
       state = Mutex(
         State(
@@ -1087,12 +1123,18 @@
           await asking(text, again: false)
           return
         }
-        // While a Turn works on a Provider that takes no steer, send queues behind it, as the core does.
-        if !steers && state.withLock({ $0.frame.bar?.kind == .working }) {
-          try await queueing(text)
+        let working = state.withLock { $0.frame.bar?.kind == .working }
+        let defaultDelivery: FakePromptDelivery = (!steers && working) ? .queue : .steer
+        let canChooseQueue = working && steers
+        let requested: FakeRequestedDelivery =
+          canChooseQueue ? .explicit(defaultDelivery) : .default(defaultDelivery)
+        let prepared = acts.beginPromptSend(text: text, requested: requested, for: session)
+        // While a Turn works and the prompt is delivered as Queue (fresh on an ACP provider, or unchanged retry of a
+        // queued prompt), queue behind it, as the core does.
+        if prepared.delivery == .queue && working {
+          try await queueing(text, prepared: prepared)
           return
         }
-        let prepared = acts.beginPromptSend(text: text, delivery: .steer, for: session)
         let id = "sent-\(prepared.id)"
         changeFrame { $0.composer?.note = nil }
         change { $0.append(FakeConversation.user(id, text, sending: true)) }
@@ -1103,14 +1145,21 @@
           change { $0.removeAll { $0.id == id } }
           acts.giveBack(
             text, to: session,
-            uncertain: FakeUncertainPrompt(id: prepared.id, text: text, delivery: .steer, session: session))
-          changeFrame { $0.composer?.note = "The server did not answer, so this prompt may have been sent" }
+            uncertain: FakeUncertainPrompt(id: prepared.id, text: text, delivery: prepared.delivery, session: session))
+          changeFrame { $0.composer?.note = Self.mayHaveBeenSentNote }
           throw .Unreachable(message: "The server did not answer")
         }
         if lowered.contains("forbidden") {
           // Its work under way still runs past the limit, which only its Server can say.
           change { $0.removeAll { $0.id == id } }
-          acts.giveBack(text, to: session)
+          let preserved =
+            prepared.wasUncertain
+            ? FakeUncertainPrompt(id: prepared.id, text: text, delivery: prepared.delivery, session: session)
+            : nil
+          acts.giveBack(text, to: session, uncertain: preserved)
+          if preserved != nil {
+            changeFrame { $0.composer?.note = Self.mayHaveBeenSentNote }
+          }
           throw .Forbidden(
             message: "This session is still working under an approval posture above the `routine` limit that server "
               + "sets here. Stop it, or wait until it is done, to go on.")
@@ -1139,13 +1188,17 @@
 
     func queue(_ text: String) async throws(ActError) {
       try await acts.during { () async throws(ActError) in
-        try await queueing(try prompt(text))
+        let text = try prompt(text)
+        let prepared = acts.beginPromptSend(text: text, requested: .explicit(.queue), for: session)
+        try await queueing(text, prepared: prepared)
       }
     }
 
     /// Queues `text` for after the working Turn: sending, a moment, then queued.
-    private func queueing(_ text: String) async throws(ActError) {
-      let prepared = acts.beginPromptSend(text: text, delivery: .queue, for: session)
+    private func queueing(
+      _ text: String,
+      prepared: (id: String, delivery: FakePromptDelivery, wasUncertain: Bool)
+    ) async throws(ActError) {
       let id = "queued-\(prepared.id)"
       changeFrame {
         $0.composer?.note = nil
@@ -1157,11 +1210,11 @@
       if lowered.contains("unanswered") && !prepared.wasUncertain {
         changeFrame { frame in
           frame.queued.removeAll { $0.prompt == id }
-          frame.composer?.note = "The server did not answer, so this prompt may have been sent"
+          frame.composer?.note = Self.mayHaveBeenSentNote
         }
         acts.giveBack(
           text, to: session,
-          uncertain: FakeUncertainPrompt(id: prepared.id, text: text, delivery: .queue, session: session))
+          uncertain: FakeUncertainPrompt(id: prepared.id, text: text, delivery: prepared.delivery, session: session))
         throw .Unreachable(message: "The server did not answer")
       }
       if lowered.contains("fail") {

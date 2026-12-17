@@ -126,6 +126,27 @@ pub struct OpenSession {
     heading: Option<String>,
 }
 
+/// What delivery options an open Session's composer currently offers, kept up
+/// to date by `Reader::show_frame`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeliveryOffer {
+    /// How tapping Send delivers a fresh prompt right now.
+    pub send: PromptDelivery,
+    /// Whether the composer currently offers a separate Queue choice beside
+    /// Send (true only once a snapshot shows a working Turn on a Provider that
+    /// takes a steer).
+    pub can_choose_queue: bool,
+}
+
+impl Default for DeliveryOffer {
+    fn default() -> Self {
+        Self {
+            send: PromptDelivery::Steer,
+            can_choose_queue: false,
+        }
+    }
+}
+
 /// What an open Session's acts need: where to find the Session's Remote as
 /// each is asked, the composer's draft, and what the screen holds of its own.
 #[derive(Clone)]
@@ -137,10 +158,9 @@ pub(crate) struct Acting {
     pub asking: Asking,
     pub local: Arc<watch::Sender<Local>>,
     pub landing_note: Arc<watch::Sender<Option<String>>>,
-    /// How a Prompt sent now is delivered, as the reader last worked it out
-    /// from the Session and what its Remote's catalog says of its Provider:
-    /// as a steer until then.
-    pub delivery: watch::Receiver<PromptDelivery>,
+    /// What delivery options the composer currently offers, as the reader last
+    /// worked them out from the Session and its Remote's catalog.
+    pub delivery: watch::Receiver<DeliveryOffer>,
     /// The Approval Posture the Session runs under, as the reader last read
     /// it, where it says one.
     pub posture: watch::Receiver<Option<ApprovalPosture>>,
@@ -320,8 +340,13 @@ impl OpenSession {
     /// this one goes back to the composer, saying so.
     pub async fn send(&self, text: String) -> Result<(), ActError> {
         let acting = self.acting.clone();
-        let delivery = *acting.delivery.borrow();
-        self.act(async move { acting.prompt(text, delivery).await })
+        let offer = *acting.delivery.borrow();
+        let requested = if offer.can_choose_queue {
+            drafts::RequestedDelivery::Explicit(offer.send)
+        } else {
+            drafts::RequestedDelivery::Default(offer.send)
+        };
+        self.act(async move { acting.prompt(text, requested).await })
             .await
     }
 
@@ -329,8 +354,15 @@ impl OpenSession {
     /// send does.
     pub async fn queue(&self, text: String) -> Result<(), ActError> {
         let acting = self.acting.clone();
-        self.act(async move { acting.prompt(text, PromptDelivery::Queue).await })
-            .await
+        self.act(async move {
+            acting
+                .prompt(
+                    text,
+                    drafts::RequestedDelivery::Explicit(PromptDelivery::Queue),
+                )
+                .await
+        })
+        .await
     }
 
     /// Delivers the queued Prompt `prompt` names now, steering the working
@@ -1070,7 +1102,7 @@ fn opened(
             .map_or_else(conversation::loading, frame::provisional_items),
     ));
     let local = Arc::new(watch::Sender::new(held));
-    let (delivering, delivery) = watch::channel(PromptDelivery::Steer);
+    let (delivering, delivery) = watch::channel(DeliveryOffer::default());
     let (running_under, posture) = watch::channel(None);
     let reading = Arc::new(AtomicBool::new(true));
     let attached = Arc::new(if opening.is_some() {
@@ -1602,10 +1634,14 @@ impl Acting {
         }
     }
 
-    /// Sends `text` as a Prompt delivered as `delivery`, standing as a
+    /// Sends `text` as a Prompt delivered as `requested`, standing as a
     /// bubble marked as sending until its Server holds it, and given back to
     /// the composer's draft where it fails.
-    async fn prompt(&self, text: String, delivery: PromptDelivery) -> Result<(), ActError> {
+    async fn prompt(
+        &self,
+        text: String,
+        requested: drafts::RequestedDelivery,
+    ) -> Result<(), ActError> {
         let text = text.trim().to_owned();
         if text.is_empty() {
             return Err(ActError::Invalid {
@@ -1626,45 +1662,27 @@ impl Acting {
             }
         };
         let remote = remote_of(&self.reference).to_owned();
-        let prepared = self.drafts.begin_prompt_send(
-            &self.reference,
-            remote,
-            opening.session_id,
-            &text,
-            delivery,
-        );
-        let id = prepared.prompt.id;
-
-        // Persist the prompt's identity, content, delivery choice, and
-        // Remote/Session association before any network delivery is possible.
-        // If this task is cancelled or the write fails before delivery starts,
-        // roll back the unsent entry cleanly.
-        struct PreDeliveryRollback<'a> {
-            drafts: &'a Drafts,
-            reference: &'a str,
-            prepared: Option<drafts::PreparedPrompt>,
-        }
-        impl Drop for PreDeliveryRollback<'_> {
-            fn drop(&mut self) {
-                if let Some(prepared) = self.prepared.take() {
-                    self.drafts.abort_unsent_prompt(self.reference, prepared);
-                }
+        let prepared = match self
+            .drafts
+            .prepare_and_persist_prompt(
+                &self.reference,
+                remote,
+                opening.session_id,
+                &text,
+                requested,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!("the prompt could not be persisted before delivery: {error:#}");
+                return Err(ActError::Refused {
+                    message: "This phone could not save the prompt before sending it".to_owned(),
+                });
             }
-        }
-        let mut rollback = PreDeliveryRollback {
-            drafts: &self.drafts,
-            reference: &self.reference,
-            prepared: Some(prepared.clone()),
         };
-        if let Err(error) = self.drafts.persist_now().await {
-            tracing::warn!("the prompt could not be persisted before delivery: {error:#}");
-            drop(rollback);
-            self.drafts.give_back(&self.reference, &text);
-            return Err(ActError::Refused {
-                message: "This phone could not save the prompt before sending it".to_owned(),
-            });
-        }
-        rollback.prepared = None;
+        let id = prepared.prompt.id;
+        let delivery = prepared.prompt.delivery;
 
         self.local.send_modify(|local| {
             local.note = None;
@@ -1703,12 +1721,16 @@ impl Acting {
                 Ok(())
             }
             Err(unanswered) => {
-                // An undelivered attempt on a retry of an already-uncertain
-                // prompt says nothing about the earlier attempt that may have
-                // landed; only a definitive Server refusal clears uncertainty.
+                // An undelivered or permission-rejected attempt on a retry of
+                // an already-uncertain prompt runs before server prompt
+                // idempotence, so the earlier attempt may still have landed;
+                // only a definitive Server refusal from prompt admission
+                // clears uncertainty.
                 let maybe_sent = match &unanswered {
                     Unanswered::MaybeDone => true,
-                    Unanswered::NotDone(ActError::Unreachable { .. }) => prepared.was_uncertain,
+                    Unanswered::NotDone(
+                        ActError::Unreachable { .. } | ActError::Forbidden { .. },
+                    ) => prepared.was_uncertain,
                     Unanswered::NotDone(_) => false,
                 };
                 self.local.send_modify(|local| {
@@ -2065,8 +2087,8 @@ struct Reader {
     behind: watch::Receiver<Option<Behind>>,
     frame: watch::Sender<SessionFrame>,
     conversation: watch::Sender<Shown>,
-    /// How a Prompt sent now is delivered, which its acts read.
-    delivering: watch::Sender<PromptDelivery>,
+    /// What delivery options the composer currently offers, which its acts read.
+    delivering: watch::Sender<DeliveryOffer>,
     /// The Approval Posture the Session runs under, which its acts read.
     running_under: watch::Sender<Option<ApprovalPosture>>,
     /// Why its Remote refused to have it read, while its reading waits to be
@@ -2710,7 +2732,14 @@ impl Reader {
             self.snapshot.as_ref(),
             &pairings,
         );
-        let delivery = frame::delivery(&self.listed, self.snapshot.as_ref());
+        let delivery = DeliveryOffer {
+            send: frame::delivery(&self.listed, self.snapshot.as_ref()),
+            can_choose_queue: self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.working_since().is_some())
+                && frame::steers(&self.listed, self.snapshot.as_ref()),
+        };
         self.delivering
             .send_if_modified(|current| std::mem::replace(current, delivery) != delivery);
         self.running_under.send_replace(
@@ -2866,7 +2895,7 @@ mod tests {
             behind: opening.behind,
             frame,
             conversation,
-            delivering: watch::channel(PromptDelivery::Steer).0,
+            delivering: watch::channel(DeliveryOffer::default()).0,
             running_under: watch::channel(None).0,
             parked: None,
             pacing: Pacing {
@@ -4765,5 +4794,113 @@ mod tests {
         );
         assert_eq!(drafts.get(&reference).text, "Do not send unpersisted");
         opened.close();
+    }
+
+    #[test]
+    fn sole_send_reconstructs_persisted_delivery_before_snapshot_and_when_idle_while_forbidden_preserves_uncertainty()
+     {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let draft_dir = tempfile::tempdir().unwrap();
+        let seen_requests: Arc<Mutex<Vec<AdmitPromptRequest>>> = Arc::default();
+        let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("lost"));
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Map the workspace");
+        let requests_capture = seen_requests.clone();
+        let mode_capture = mode.clone();
+        listings.hold_over(
+            desk,
+            shaman_client::testing::Answering::new(move |request| {
+                let requests_capture = requests_capture.clone();
+                let mode_capture = mode_capture.clone();
+                async move {
+                    if *request.method() == http::Method::POST
+                        && request.uri().path().ends_with("/prompts")
+                    {
+                        let parsed: AdmitPromptRequest =
+                            serde_json::from_slice(request.body()).unwrap();
+                        requests_capture.lock().unwrap().push(parsed.clone());
+                        return match *mode_capture.lock().unwrap() {
+                            "lost" => Ok(cut_off()),
+                            "forbidden" => Ok(shaman_client::testing::refusal(
+                                http::StatusCode::FORBIDDEN,
+                                &SessionError::capability_required(PeerCapability::SessionsOperate),
+                            )),
+                            _ => Ok(admitted_response(&parsed)),
+                        };
+                    }
+                    std::future::pending().await
+                }
+            }),
+        );
+
+        let never = Duration::from_secs(3_600);
+        let drafts = Drafts::open(draft_dir.path(), never, runtime.handle());
+        let opened = opened_with_drafts(
+            &runtime,
+            &listings,
+            &reference,
+            drafts.clone(),
+            SHOWN_WITHIN,
+        );
+
+        // 1. Queue a prompt and lose its reply.
+        *mode.lock().unwrap() = "lost";
+        assert!(
+            runtime
+                .block_on(opened.queue("Queued before relaunch".to_owned()))
+                .is_err()
+        );
+        opened.close();
+
+        // 2. Relaunch and immediately retry via sole `send()` BEFORE any
+        // snapshot arrives (composer has no Queue choice yet).
+        let reopened_drafts = Drafts::open(draft_dir.path(), never, runtime.handle());
+        let reopened = opened_with_drafts(
+            &runtime,
+            &listings,
+            &reference,
+            reopened_drafts.clone(),
+            SHOWN_WITHIN,
+        );
+        reopened_drafts.set(&reference, String::new(), 0);
+        // First retry encounters a temporary `Forbidden` grant downgrade ->
+        // MUST preserve uncertainty and the original prompt ID + Queue delivery!
+        *mode.lock().unwrap() = "forbidden";
+        let forbidden = runtime.block_on(reopened.send("Queued before relaunch".to_owned()));
+        assert!(matches!(forbidden, Err(ActError::Forbidden { .. })));
+        assert!(
+            reopened_drafts.maybe_sent(&reference),
+            "Forbidden on an already-uncertain prompt must preserve uncertainty"
+        );
+        assert_eq!(
+            reopened
+                .frame
+                .borrow()
+                .composer
+                .as_ref()
+                .and_then(|c| c.note.as_deref()),
+            Some(frame::MAY_HAVE_BEEN_SENT)
+        );
+
+        // 3. Grant restored; sole `send()` unchanged reconstructs identical Queue request!
+        let version = reopened_drafts.get(&reference).version;
+        reopened_drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "ok";
+        runtime
+            .block_on(reopened.send("Queued before relaunch".to_owned()))
+            .expect("retry succeeds once grant restored");
+
+        let seen = seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(
+            seen[1], seen[0],
+            "Forbidden retry used identical Queue request"
+        );
+        assert_eq!(
+            seen[2], seen[0],
+            "post-Forbidden retry reconstructed identical Queue request"
+        );
+        assert_eq!(seen[2].delivery, PromptDelivery::Queue);
+        reopened.close();
     }
 }
