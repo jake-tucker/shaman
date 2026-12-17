@@ -1705,28 +1705,6 @@ impl Redeemer {
             .await
     }
 
-    /// Runs ONE coalesced, bounded, interface-confined LAN recovery probe for a
-    /// non-suspended Remote that is currently [`RemoteStatus::Unavailable`]
-    /// (for example a relay-less Remote whose LAN IP changed — ADR-0120,
-    /// #1175).
-    ///
-    /// Guarantees:
-    /// - NEVER probes idle [`RemoteStatus::Available`] remotes or remotes that
-    ///   already have a standing direct or Relay connection.
-    /// - Shares the per-client coalesced probe latch and 4-attempt direct
-    ///   concurrency budget with [`Self::probe_suspended_remote_via_lan`].
-    /// - Installs a winning LAN carrier strictly in memory (never persisting to
-    ///   `remotes.json`), marks the Remote [`RemoteStatus::Available`], and
-    ///   opens `GET /v1/pairing/updates` over it so authoritative addresses
-    ///   refresh immediately.
-    pub async fn probe_unreachable_remote_via_lan(
-        &self,
-        remote_name: &str,
-    ) -> LanSuspendedProbeOutcome {
-        self.probe_remote_via_lan(remote_name, LanProbeMode::Unreachable)
-            .await
-    }
-
     /// Shared recovery dispatch invoked by both desktop `LanBrowser` and thin
     /// client `LanDiscoveryController` when a fresh interface-confined LAN
     /// match arrives for `remote_name` (ADR-0120, #1174, #1175, #1177).

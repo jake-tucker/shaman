@@ -2620,8 +2620,8 @@ impl ServingController {
         }
     }
 
-    /// Builds the staged Phase 1 authenticated update snapshot for `peer_pin`
-    /// (kept internal until #1177).
+    /// Builds the live Phase 1 authenticated update snapshot for `peer_pin`
+    /// (#1177).
     ///
     /// Returns `None` if `peer_pin` is not enrolled. Enrolled Peers — including
     /// paused and relay-only ones — receive the complete snapshot (direct

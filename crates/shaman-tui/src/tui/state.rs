@@ -5556,8 +5556,8 @@ impl Application {
         self
     }
 
-    /// Enables or disables staged Phase 1 direct ways in `/serve` (defaults to
-    /// `false` until the #1177 cutover).
+    /// Enables or disables Phase 1 direct ways in `/serve` (defaults to
+    /// `true` after the #1177 cutover).
     pub fn set_staged_serve_direct_ways(&mut self, enabled: bool) {
         self.state.serve_overlay.set_staged_direct_ways(enabled);
     }

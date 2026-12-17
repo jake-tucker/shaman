@@ -1668,7 +1668,39 @@ const DEFAULT_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
 /// listener is closed and `DirectAddressMonitor` is idle).
 const DEFAULT_BROWSER_INTERFACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-type WallClockFn = Arc<dyn Fn() -> std::time::SystemTime + Send + Sync>;
+/// Returns the current `(wall_clock, monotonic_elapsed)` sample used by
+/// [`LiveLanDiscovery`] for cross-platform sleep/wake detection.
+type WakeClockFn = Arc<dyn Fn() -> (std::time::SystemTime, Duration) + Send + Sync>;
+
+fn default_wake_clock() -> WakeClockFn {
+    let origin = std::time::Instant::now();
+    Arc::new(move || (std::time::SystemTime::now(), origin.elapsed()))
+}
+
+/// Detects a system sleep/wake transition across macOS, Linux, and Windows.
+///
+/// - On macOS/Linux, monotonic clocks pause during system sleep, so
+///   `wall_elapsed - mono_elapsed >= wake_jump_threshold`.
+/// - On Windows, `Instant` (`QueryPerformanceCounter`) advances during
+///   standby/hibernation alongside the wall clock, so `wall_elapsed - mono_elapsed`
+///   stays near zero while `mono_elapsed >= poll_interval + wake_jump_threshold`.
+fn wake_jump_detected(
+    prev_wall: std::time::SystemTime,
+    now_wall: std::time::SystemTime,
+    prev_mono: Duration,
+    now_mono: Duration,
+    poll_interval: Duration,
+    wake_jump_threshold: Duration,
+) -> bool {
+    let mono_elapsed = now_mono.saturating_sub(prev_mono);
+    let wall_jump = now_wall
+        .duration_since(prev_wall)
+        .ok()
+        .map(|wall_elapsed| wall_elapsed.saturating_sub(mono_elapsed))
+        .unwrap_or(Duration::ZERO);
+    wall_jump >= wake_jump_threshold
+        || mono_elapsed >= poll_interval.saturating_add(wake_jump_threshold)
+}
 
 /// Injectable timing & clock configuration for [`LiveLanDiscovery`].
 pub(crate) struct LiveLanDiscoveryConfig {
@@ -1676,7 +1708,7 @@ pub(crate) struct LiveLanDiscoveryConfig {
     wake_poll_interval: Duration,
     wake_jump_threshold: Duration,
     browser_interface_poll_interval: Duration,
-    wall_clock: WallClockFn,
+    wake_clock: WakeClockFn,
 }
 
 impl Default for LiveLanDiscoveryConfig {
@@ -1686,7 +1718,7 @@ impl Default for LiveLanDiscoveryConfig {
             wake_poll_interval: DEFAULT_WAKE_POLL_INTERVAL,
             wake_jump_threshold: DEFAULT_WAKE_JUMP_THRESHOLD,
             browser_interface_poll_interval: DEFAULT_BROWSER_INTERFACE_POLL_INTERVAL,
-            wall_clock: Arc::new(std::time::SystemTime::now),
+            wake_clock: default_wake_clock(),
         }
     }
 }
@@ -1788,11 +1820,10 @@ impl LiveLanDiscovery {
         let driver = tokio::spawn(async move {
             let mut last_listener = controller_bg.direct_addresses_monitor().open_listener();
             let mut last_browser_sig = initial_browser_sig;
-            let mut last_mono = tokio::time::Instant::now();
-            let mut last_wall = (config.wall_clock)();
+            let (mut last_wall, mut last_mono) = (config.wake_clock)();
+            let effective_wake_poll = config.wake_poll_interval.max(Duration::from_millis(1));
 
-            let mut wake_tick =
-                tokio::time::interval(config.wake_poll_interval.max(Duration::from_millis(1)));
+            let mut wake_tick = tokio::time::interval(effective_wake_poll);
             wake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             wake_tick.tick().await;
 
@@ -1850,17 +1881,18 @@ impl LiveLanDiscovery {
                         advertiser_bg.set_publication(publication).await;
                     }
                     _ = wake_tick.tick() => {
-                        let now_mono = tokio::time::Instant::now();
-                        let now_wall = (config.wall_clock)();
-                        let mono_elapsed = now_mono.saturating_duration_since(last_mono);
-                        let wall_jump = now_wall
-                            .duration_since(last_wall)
-                            .ok()
-                            .map(|wall_elapsed| wall_elapsed.saturating_sub(mono_elapsed))
-                            .unwrap_or(Duration::ZERO);
-                        last_mono = now_mono;
+                        let (now_wall, now_mono) = (config.wake_clock)();
+                        let jumped = wake_jump_detected(
+                            last_wall,
+                            now_wall,
+                            last_mono,
+                            now_mono,
+                            effective_wake_poll,
+                            config.wake_jump_threshold,
+                        );
                         last_wall = now_wall;
-                        if wall_jump >= config.wake_jump_threshold {
+                        last_mono = now_mono;
+                        if jumped {
                             // System resumed from sleep/hibernate: rotate
                             // advertisements and evict cached LAN candidates +
                             // restart browsing on a fresh generation (ADR-0120).
@@ -3602,6 +3634,7 @@ mod tests {
         let backend = FakeMdnsBackend::new();
         let wall_offset_secs = Arc::new(AtomicU64::new(0));
         let base_wall = std::time::SystemTime::now();
+        let origin = std::time::Instant::now();
         let wall_offset_for_clock = Arc::clone(&wall_offset_secs);
         let live = LiveLanDiscovery::start_with_parts(
             &controller,
@@ -3613,8 +3646,12 @@ mod tests {
                 wake_poll_interval: Duration::from_millis(10),
                 wake_jump_threshold: Duration::from_secs(10),
                 browser_interface_poll_interval: Duration::from_secs(3600),
-                wall_clock: Arc::new(move || {
-                    base_wall + Duration::from_secs(wall_offset_for_clock.load(Ordering::Acquire))
+                wake_clock: Arc::new(move || {
+                    (
+                        base_wall
+                            + Duration::from_secs(wall_offset_for_clock.load(Ordering::Acquire)),
+                        origin.elapsed(),
+                    )
                 }),
             },
         )
@@ -3692,6 +3729,184 @@ mod tests {
         controller.shutdown().await;
     }
 
+    /// Simulates Windows standby/hibernation where Rust's `Instant`
+    /// (`QueryPerformanceCounter`) advances together with the wall clock
+    /// (`wall_elapsed - mono_elapsed == 0`), verifying that `LiveLanDiscovery`
+    /// still detects wake and invokes `advertiser.on_wake()`,
+    /// `browser.on_wake()`, and `redeemer.note_system_wake()`.
+    #[tokio::test]
+    async fn live_lan_discovery_triggers_wake_when_wall_and_monotonic_clocks_jump_together_windows()
+    {
+        use crate::serving::{IdentityKey, ServingController};
+
+        let dir = tempfile::tempdir().unwrap();
+        let peer_pin = IdentityMaterial::fresh().fingerprint();
+        let remote_id = IdentityMaterial::fresh();
+        let remote_secret = DiscoverySecret::from_bytes([0x73; 32]);
+        let _ = seed_remote(dir.path(), "studio", remote_id.fingerprint());
+
+        let controller = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        controller
+            .adopt(shaman_protocol::ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                discovery: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let invite = controller
+            .issue_invite(shaman_protocol::IssueInviteRequest::offering(vec![
+                Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                    controller.address().unwrap().port(),
+                )),
+            ]))
+            .await
+            .unwrap_or_else(|e| panic!("issue invite: {}", e.message));
+        let parsed = shaman_pairing::invite_v2::parse_invite_v2(&invite.invite.0).unwrap();
+        controller.enroll_test_peer_pin(peer_pin, parsed.token, "peer-a");
+
+        let stored = controller.redeemer().stored_remote("studio").ok().unwrap();
+        let seq = controller.redeemer().next_discovery_update_seq();
+        controller.redeemer().apply_staged_update_discovery(
+            &stored,
+            controller.redeemer().identity_epoch(),
+            seq,
+            &PairingUpdate {
+                direct: DirectListenerOffer::Closed,
+                relays: vec![],
+                offer: None,
+                grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+                discovery_secret: Some(remote_secret.clone()),
+                transport_support: TransportSupport::empty(),
+            },
+        );
+
+        let scanner = ScriptedLanScanner::new(vec![iface_v4(4, "en0", "192.0.2.10", 24, true)]);
+        let backend = FakeMdnsBackend::new();
+        let shared_offset_secs = Arc::new(AtomicU64::new(0));
+        let base_wall = std::time::SystemTime::now();
+        let origin = std::time::Instant::now();
+        let offset_for_clock = Arc::clone(&shared_offset_secs);
+        let live = LiveLanDiscovery::start_with_parts(
+            &controller,
+            scanner,
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            LiveLanDiscoveryConfig {
+                rotation_interval: Duration::from_secs(3600),
+                wake_poll_interval: Duration::from_millis(10),
+                wake_jump_threshold: Duration::from_secs(10),
+                browser_interface_poll_interval: Duration::from_secs(3600),
+                wake_clock: Arc::new(move || {
+                    let jump = Duration::from_secs(offset_for_clock.load(Ordering::Acquire));
+                    let elapsed = origin.elapsed();
+                    // Both wall and monotonic advance by the EXACT same jump
+                    // (wall_elapsed - mono_elapsed == 0), matching Windows QPC!
+                    (base_wall + elapsed + jump, elapsed + jump)
+                }),
+            },
+        )
+        .await;
+
+        let before_records = live.advertiser.active_records();
+        assert_eq!(before_records.len(), 1);
+        let before_instance = before_records[0].instance_name.clone();
+        let before_target = before_records[0].srv_target.clone();
+        let before_net_gen = controller.redeemer().network_generation();
+        let before_browse_gen = controller
+            .redeemer()
+            .lan_discovery_cache()
+            .browse_generation();
+
+        // Ingest one pre-sleep candidate and confirm it is cached (and normal
+        // ticks without a sleep jump do NOT trigger false-positive wake).
+        let pre_inst = DiscoveryInstance::for_announcement(
+            &remote_secret,
+            &remote_id.fingerprint(),
+            shaman_pairing::discovery::DiscoveryNonce::from_bytes([0x42; 16]),
+        );
+        backend.inject_event(
+            4,
+            BrowseBackendEvent::Resolved {
+                interface_index: 4,
+                instance_name: pre_inst.encode(),
+                srv_target: "pre-win.local.".to_owned(),
+                tcp_port: 7443,
+                txt_properties: vec![],
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50))],
+                ttl: Duration::from_secs(120),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while controller
+                .redeemer()
+                .fresh_lan_candidates_for(&stored)
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("pre-sleep LAN candidate cached");
+
+        // Let a couple normal ticks run and confirm no false-positive wake.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(controller.redeemer().network_generation(), before_net_gen);
+        assert_eq!(
+            controller
+                .redeemer()
+                .lan_discovery_cache()
+                .browse_generation(),
+            before_browse_gen
+        );
+        assert!(
+            !controller
+                .redeemer()
+                .fresh_lan_candidates_for(&stored)
+                .is_empty()
+        );
+
+        // Simulate a 30-second Windows standby where BOTH wall and monotonic
+        // clocks advance together by 30 seconds.
+        shared_offset_secs.store(30, Ordering::Release);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let records = live.advertiser.active_records();
+                if records.len() == 1
+                    && records[0].instance_name != before_instance
+                    && records[0].srv_target != before_target
+                    && controller.redeemer().network_generation() > before_net_gen
+                    && controller
+                        .redeemer()
+                        .lan_discovery_cache()
+                        .browse_generation()
+                        > before_browse_gen
+                    && controller
+                        .redeemer()
+                        .fresh_lan_candidates_for(&stored)
+                        .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Windows co-advancing clock jump rotates ads and evicts cached LAN candidates");
+
+        live.stop().await;
+        controller.shutdown().await;
+    }
+
     #[tokio::test]
     async fn live_lan_discovery_browser_detects_interface_and_prefix_change_while_serving_listener_is_closed()
      {
@@ -3751,7 +3966,7 @@ mod tests {
                 wake_poll_interval: Duration::from_secs(3600),
                 wake_jump_threshold: Duration::from_secs(15),
                 browser_interface_poll_interval: Duration::from_millis(15),
-                wall_clock: Arc::new(std::time::SystemTime::now),
+                wake_clock: default_wake_clock(),
             },
         )
         .await;
