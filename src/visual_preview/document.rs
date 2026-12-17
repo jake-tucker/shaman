@@ -662,12 +662,12 @@ impl<'a> AssetCapturer<'a> {
         {
             let suffix = &trimmed[prefix.len()..];
             let candidate = format!("{canonical_prefix}{suffix}");
-            self.capture_bundled_library(&candidate, BundledAssetUsage::Script)?;
+            self.capture_bundled_library(&candidate, BundledAssetUsage::Module)?;
             return Ok(None);
         }
 
         if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
-            let canonical = self.capture_bundled_library(trimmed, BundledAssetUsage::Script)?;
+            let canonical = self.capture_bundled_library(trimmed, BundledAssetUsage::Module)?;
             let relative = format!("./{canonical}");
             return Ok((relative != raw_specifier).then_some(relative));
         }
@@ -1230,6 +1230,18 @@ fn rewrite_tag_attributes(
     } else {
         None
     };
+    let script_type = if lower_tag == "script" {
+        parsed
+            .iter()
+            .find(|attr| attr.name.eq_ignore_ascii_case("type"))
+            .map(|attr| {
+                decode_html_entities(attr.raw_value)
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+    } else {
+        None
+    };
 
     let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
 
@@ -1253,8 +1265,12 @@ fn rewrite_tag_attributes(
         match (lower_tag.as_str(), lower_attr.as_str()) {
             ("script", "src" | "href" | "xlink:href") if !trimmed.is_empty() => {
                 if BundledLibraryCatalog::looks_like_bundled_reference(trimmed) {
-                    let canonical =
-                        capturer.capture_bundled_library(trimmed, BundledAssetUsage::Script)?;
+                    let usage = if script_type.as_deref() == Some("module") {
+                        BundledAssetUsage::Module
+                    } else {
+                        BundledAssetUsage::Script
+                    };
+                    let canonical = capturer.capture_bundled_library(trimmed, usage)?;
                     if canonical != trimmed {
                         replacements.push((
                             attr.full_value_span.clone(),
@@ -1275,7 +1291,7 @@ fn rewrite_tag_attributes(
                     let usage = if rel_tokens.contains(&"stylesheet") {
                         BundledAssetUsage::Style
                     } else if rel_tokens.contains(&"modulepreload") {
-                        BundledAssetUsage::Script
+                        BundledAssetUsage::Module
                     } else {
                         return Err(PreviewError::DisallowedReference {
                             reference: trimmed.to_owned(),
@@ -2060,7 +2076,7 @@ fn rewrite_import_map_entries(
                     .push((specifier.clone(), canonical_prefix));
             }
         } else {
-            let canonical = capturer.capture_bundled_library(trimmed, BundledAssetUsage::Script)?;
+            let canonical = capturer.capture_bundled_library(trimmed, BundledAssetUsage::Module)?;
             *target_val = serde_json::Value::String(format!("./{canonical}"));
             if record_top_level {
                 capturer
@@ -2503,22 +2519,35 @@ fn format_js_string(value: &str, quote: u8) -> String {
     out
 }
 
+/// Iteratively scans past a JS template literal (including arbitrarily nested
+/// `` `${ `...` }` `` expressions) using an explicit heap stack so deeply
+/// nested inputs can never overflow the call stack.
 fn skip_js_template_literal(js: &str, start: usize) -> usize {
     let bytes = js.as_bytes();
     let mut i = start + 1;
-    let mut expr_brace_depths: Vec<usize> = Vec::new();
-    while i < bytes.len() {
-        if expr_brace_depths.is_empty() {
+    // Each entry tracks one open template literal's `${ ... }` brace depth:
+    // `0` means scanning template text; `>= 1` means inside `${ ... }`.
+    let mut template_stack: Vec<usize> = vec![0];
+
+    while let Some(&depth) = template_stack.last() {
+        if i >= bytes.len() {
+            return bytes.len();
+        }
+        if depth == 0 {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 let escaped_len = js[i + 1..].chars().next().map_or(0, char::len_utf8);
                 i += 1 + escaped_len;
                 continue;
             }
             if bytes[i] == b'`' {
-                return i + 1;
+                template_stack.pop();
+                i += 1;
+                continue;
             }
             if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                expr_brace_depths.push(1);
+                if let Some(top) = template_stack.last_mut() {
+                    *top = 1;
+                }
                 i += 2;
                 continue;
             }
@@ -2529,7 +2558,8 @@ fn skip_js_template_literal(js: &str, start: usize) -> usize {
                     continue;
                 }
                 b'`' => {
-                    i = skip_js_template_literal(js, i);
+                    template_stack.push(0);
+                    i += 1;
                     continue;
                 }
                 b'/' if bytes.get(i + 1) == Some(&b'/') => {
@@ -2541,18 +2571,15 @@ fn skip_js_template_literal(js: &str, start: usize) -> usize {
                     continue;
                 }
                 b'{' => {
-                    if let Some(depth) = expr_brace_depths.last_mut() {
-                        *depth += 1;
+                    if let Some(top) = template_stack.last_mut() {
+                        *top += 1;
                     }
                     i += 1;
                     continue;
                 }
                 b'}' => {
-                    if let Some(depth) = expr_brace_depths.last_mut() {
-                        *depth -= 1;
-                        if *depth == 0 {
-                            expr_brace_depths.pop();
-                        }
+                    if let Some(top) = template_stack.last_mut() {
+                        *top -= 1;
                     }
                     i += 1;
                     continue;
@@ -2563,7 +2590,7 @@ fn skip_js_template_literal(js: &str, start: usize) -> usize {
         let ch_len = js[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
     }
-    bytes.len()
+    i
 }
 
 fn skip_js_regex_literal(js: &str, start: usize) -> usize {
@@ -3732,6 +3759,84 @@ mod tests {
         assert!(
             matches!(bad_json, PreviewError::InvalidInput(_)),
             "{bad_json:?}"
+        );
+
+        // Classic `<script src>` vs ES module mismatches are rejected pre-launch.
+        for bad in [
+            r#"<script src="shaman-lib://three"></script>"#,
+            r#"<script type="module">import * as d3 from 'shaman-lib://d3';</script>"#,
+            r#"<script type="importmap">{"imports":{"d3":"shaman-lib://d3"}}</script>"#,
+            r#"<link rel="modulepreload" href="shaman-lib://d3">"#,
+        ] {
+            let err = prepare_preview_document(
+                &PreviewInput::InlineHtml(bad.to_owned()),
+                760,
+                Err("no scope"),
+            )
+            .expect_err(&format!("expected script/module kind mismatch for `{bad}`"));
+            assert!(
+                matches!(err, PreviewError::UnknownBundledLibrary { .. }),
+                "expected UnknownBundledLibrary for `{bad}`, got {err:?}"
+            );
+        }
+
+        // `<script type="module" src="shaman-lib://three">` and `<link rel="modulepreload">`
+        // accept ES module assets cleanly.
+        let module_src = prepare_preview_document(
+            &PreviewInput::InlineHtml(
+                r#"<!doctype html>
+                <link rel="modulepreload" href="shaman-lib://three">
+                <script type="module" src="shaman-lib://three"></script>"#
+                    .to_owned(),
+            ),
+            760,
+            Err("no scope"),
+        )
+        .expect("module script src and modulepreload must accept Three.js module");
+        assert!(
+            module_src
+                .html
+                .contains(r#"src="libs/three/three.module.js""#)
+        );
+        assert!(
+            module_src
+                .html
+                .contains(r#"href="libs/three/three.module.js""#)
+        );
+    }
+
+    #[test]
+    fn deeply_nested_template_literals_in_module_script_do_not_overflow_stack() {
+        // 64 KiB of repeated "`${" would overflow a 2 MiB worker stack if scanned recursively.
+        let nested_templates = "`${".repeat(22_000);
+        let html = format!(
+            "<!doctype html><script type=\"module\">const x = {nested_templates};</script>"
+        );
+        assert!(html.len() > 64 * 1024);
+        let prepared =
+            prepare_preview_document(&PreviewInput::InlineHtml(html), 760, Err("no scope")).expect(
+                "64 KiB of nested template literals must scan iteratively without crashing",
+            );
+        assert!(prepared.assets.is_empty());
+
+        // Balanced nested template containing a fake import string still skips safely and
+        // resolves real imports immediately following it.
+        let balanced = r#"<!doctype html>
+            <script type="module">
+              const s = `outer ${`inner ${"import bad from 'https://evil.example/x.js'"}`} end`;
+              import * as THREE from 'shaman-lib://three';
+              console.log(s, THREE.REVISION);
+            </script>"#;
+        let prepared_balanced = prepare_preview_document(
+            &PreviewInput::InlineHtml(balanced.to_owned()),
+            760,
+            Err("no scope"),
+        )
+        .expect("balanced nested template literal must skip cleanly");
+        assert!(
+            prepared_balanced
+                .html
+                .contains("import * as THREE from './libs/three/three.module.js';")
         );
     }
 }

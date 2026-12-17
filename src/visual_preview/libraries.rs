@@ -120,8 +120,11 @@ pub struct BundledAssetSpec {
 /// Expected usage context where a bundled library reference appears in HTML/CSS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundledAssetUsage {
-    /// `<script src="...">` or `<link rel="modulepreload" href="...">`
+    /// Classic `<script src="...">` (non-module script; requires a `script` asset)
     Script,
+    /// ES module (`<script type="module">`, `<script type="importmap">`, or
+    /// `<link rel="modulepreload" href="...">`; requires a `module` asset)
+    Module,
     /// `<link rel="stylesheet" href="...">` or CSS `@import`
     Style,
     /// CSS `url(...)` inside `@font-face`
@@ -133,7 +136,8 @@ pub enum BundledAssetUsage {
 impl BundledAssetUsage {
     pub const fn accepts(self, kind: BundledAssetKind) -> bool {
         match self {
-            Self::Script => matches!(kind, BundledAssetKind::Script | BundledAssetKind::Module),
+            Self::Script => matches!(kind, BundledAssetKind::Script),
+            Self::Module => matches!(kind, BundledAssetKind::Module),
             Self::Style => matches!(kind, BundledAssetKind::Style),
             Self::Font => matches!(kind, BundledAssetKind::Font),
             Self::Asset => matches!(kind, BundledAssetKind::Asset | BundledAssetKind::Font),
@@ -142,7 +146,8 @@ impl BundledAssetUsage {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Script => "script",
+            Self::Script => "classic script",
+            Self::Module => "ES module",
             Self::Style => "stylesheet",
             Self::Font => "font",
             Self::Asset => "asset",
@@ -667,44 +672,7 @@ impl BundledLibraryCatalog {
             });
         }
         let without_trailing = trimmed.trim_end_matches('/');
-        if without_trailing.contains(['?', '#']) {
-            return Err(LibraryResolveError::Unknown {
-                reference: trimmed.to_owned(),
-                detail: format!(
-                    "bundled library prefix `{trimmed}` must not include query strings or \
-                     fragments; available bundled libraries: {}",
-                    self.format_available()
-                ),
-            });
-        }
-
-        let rel_after_libs = if let Some((scheme, rest)) = without_trailing.split_once(':')
-            && scheme.eq_ignore_ascii_case(SHAMAN_LIB_SCHEME)
-        {
-            let rest = rest.strip_prefix("//").unwrap_or(rest);
-            rest.trim_start_matches('/')
-        } else {
-            let stripped = strip_leading_relative_prefix(without_trailing);
-            stripped.strip_prefix(BUNDLED_LIB_PREFIX).ok_or_else(|| {
-                LibraryResolveError::Unknown {
-                    reference: trimmed.to_owned(),
-                    detail: format!(
-                        "unknown bundled library prefix `{trimmed}`; available bundled libraries: {}",
-                        self.format_available()
-                    ),
-                }
-            })?
-        };
-
-        if rel_after_libs.is_empty() || !is_safe_rel_path(rel_after_libs) {
-            return Err(LibraryResolveError::Unknown {
-                reference: trimmed.to_owned(),
-                detail: format!(
-                    "invalid bundled library prefix `{trimmed}`; available bundled libraries: {}",
-                    self.format_available()
-                ),
-            });
-        }
+        let rel_after_libs = self.extract_rel_after_libs(trimmed, without_trailing, "prefix")?;
 
         let lib_id = rel_after_libs.split('/').next().unwrap_or_default();
         if !ready.libraries.contains_key(lib_id) {
@@ -768,12 +736,24 @@ impl BundledLibraryCatalog {
         })?;
 
         if !usage.accepts(primary.kind) {
-            return Err(LibraryResolveError::Unknown {
-                reference: trimmed.to_owned(),
-                detail: format!(
+            let detail = match (usage, primary.kind) {
+                (BundledAssetUsage::Script, BundledAssetKind::Module) => format!(
+                    "bundled asset `{canonical_key}` is an ES module and cannot be loaded as a \
+                     classic script; load it via `<script type=\"module\">` or `<script \
+                     type=\"importmap\">`"
+                ),
+                (BundledAssetUsage::Module, BundledAssetKind::Script) => format!(
+                    "bundled asset `{canonical_key}` is a classic script and cannot be imported \
+                     as an ES module; load it via `<script src=\"{canonical_key}\"></script>`"
+                ),
+                _ => format!(
                     "bundled asset `{canonical_key}` cannot be loaded as a {}",
                     usage.label()
                 ),
+            };
+            return Err(LibraryResolveError::Unknown {
+                reference: trimmed.to_owned(),
+                detail,
             });
         }
 
@@ -856,34 +836,35 @@ impl BundledLibraryCatalog {
         })
     }
 
-    fn normalize_reference_to_key(
+    fn extract_rel_after_libs<'a>(
         &self,
-        ready: &CatalogReady,
-        trimmed: &str,
-    ) -> Result<String, LibraryResolveError> {
-        if trimmed.contains(['?', '#']) {
+        original: &str,
+        candidate: &'a str,
+        noun: &str,
+    ) -> Result<&'a str, LibraryResolveError> {
+        if candidate.contains(['?', '#']) {
             return Err(LibraryResolveError::Unknown {
-                reference: trimmed.to_owned(),
+                reference: original.to_owned(),
                 detail: format!(
-                    "bundled library reference `{trimmed}` must not include query strings or \
+                    "bundled library {noun} `{original}` must not include query strings or \
                      fragments; available bundled libraries: {}",
                     self.format_available()
                 ),
             });
         }
 
-        let rel_after_libs = if let Some((scheme, rest)) = trimmed.split_once(':')
+        let rel_after_libs = if let Some((scheme, rest)) = candidate.split_once(':')
             && scheme.eq_ignore_ascii_case(SHAMAN_LIB_SCHEME)
         {
             let rest = rest.strip_prefix("//").unwrap_or(rest);
             rest.trim_start_matches('/')
         } else {
-            let stripped = strip_leading_relative_prefix(trimmed);
+            let stripped = strip_leading_relative_prefix(candidate);
             stripped.strip_prefix(BUNDLED_LIB_PREFIX).ok_or_else(|| {
                 LibraryResolveError::Unknown {
-                    reference: trimmed.to_owned(),
+                    reference: original.to_owned(),
                     detail: format!(
-                        "unknown bundled library `{trimmed}`; available bundled libraries: {}",
+                        "unknown bundled library {noun} `{original}`; available bundled libraries: {}",
                         self.format_available()
                     ),
                 }
@@ -892,13 +873,23 @@ impl BundledLibraryCatalog {
 
         if rel_after_libs.is_empty() || !is_safe_rel_path(rel_after_libs) {
             return Err(LibraryResolveError::Unknown {
-                reference: trimmed.to_owned(),
+                reference: original.to_owned(),
                 detail: format!(
-                    "invalid bundled library path `{trimmed}`; available bundled libraries: {}",
+                    "invalid bundled library {noun} `{original}`; available bundled libraries: {}",
                     self.format_available()
                 ),
             });
         }
+
+        Ok(rel_after_libs)
+    }
+
+    fn normalize_reference_to_key(
+        &self,
+        ready: &CatalogReady,
+        trimmed: &str,
+    ) -> Result<String, LibraryResolveError> {
+        let rel_after_libs = self.extract_rel_after_libs(trimmed, trimmed, "reference")?;
 
         // Shorthand `libs/<id>` or `shaman-lib://<id>` resolves to the library's
         // canonical entrypoint.
@@ -1258,18 +1249,49 @@ mod tests {
             .verify_ready()
             .expect("all six bundled visual libraries must verify cleanly");
 
-        for (id, expected_name, expected_spdx, expected_entry) in [
+        for (id, expected_name, expected_spdx, expected_entry, expected_usage) in [
             (
                 "chart.js",
                 "Chart.js",
                 "MIT",
                 "libs/chart.js/chart.umd.min.js",
+                BundledAssetUsage::Script,
             ),
-            ("motion", "Motion", "MIT", "libs/motion/motion.js"),
-            ("d3", "D3", "ISC", "libs/d3/d3.min.js"),
-            ("lucide", "Lucide", "ISC", "libs/lucide/lucide.min.js"),
-            ("three", "Three.js", "MIT", "libs/three/three.module.js"),
-            ("katex", "KaTeX", "MIT", "libs/katex/katex.min.js"),
+            (
+                "motion",
+                "Motion",
+                "MIT",
+                "libs/motion/motion.js",
+                BundledAssetUsage::Script,
+            ),
+            (
+                "d3",
+                "D3",
+                "ISC",
+                "libs/d3/d3.min.js",
+                BundledAssetUsage::Script,
+            ),
+            (
+                "lucide",
+                "Lucide",
+                "ISC",
+                "libs/lucide/lucide.min.js",
+                BundledAssetUsage::Script,
+            ),
+            (
+                "three",
+                "Three.js",
+                "MIT",
+                "libs/three/three.module.js",
+                BundledAssetUsage::Module,
+            ),
+            (
+                "katex",
+                "KaTeX",
+                "MIT",
+                "libs/katex/katex.min.js",
+                BundledAssetUsage::Script,
+            ),
         ] {
             let spec = catalog
                 .library(id)
@@ -1280,7 +1302,7 @@ mod tests {
             assert_eq!(spec.entrypoint, expected_entry);
 
             let resolved = catalog
-                .resolve(&format!("shaman-lib://{id}"), BundledAssetUsage::Script)
+                .resolve(&format!("shaman-lib://{id}"), expected_usage)
                 .unwrap_or_else(|err| panic!("expected `shaman-lib://{id}` to resolve: {err:?}"));
             assert_eq!(resolved.canonical_key, expected_entry);
             assert!(
@@ -1292,9 +1314,33 @@ mod tests {
             );
         }
 
+        // Classic script vs ES module usage mismatches are rejected with actionable guidance.
+        let esm_as_script = catalog
+            .resolve("shaman-lib://three", BundledAssetUsage::Script)
+            .expect_err("ES module Three.js must not resolve as a classic script");
+        assert!(
+            matches!(
+                &esm_as_script,
+                LibraryResolveError::Unknown { detail, .. }
+                    if detail.contains("ES module") && detail.contains("type=\"module\"")
+            ),
+            "unexpected error for ESM as classic script: {esm_as_script:?}"
+        );
+        let umd_as_module = catalog
+            .resolve("shaman-lib://d3", BundledAssetUsage::Module)
+            .expect_err("classic UMD D3 must not resolve as an ES module");
+        assert!(
+            matches!(
+                &umd_as_module,
+                LibraryResolveError::Unknown { detail, .. }
+                    if detail.contains("classic script") && detail.contains("<script src=")
+            ),
+            "unexpected error for UMD as ES module: {umd_as_module:?}"
+        );
+
         // Three.js entrypoint pulls its required core module (and NOT OrbitControls).
         let three = catalog
-            .resolve("shaman-lib://three", BundledAssetUsage::Script)
+            .resolve("shaman-lib://three", BundledAssetUsage::Module)
             .expect("Three.js resolves");
         let three_keys: Vec<&str> = three.assets.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(
@@ -1310,7 +1356,7 @@ mod tests {
         let orbit = catalog
             .resolve(
                 "libs/three/addons/controls/OrbitControls.js",
-                BundledAssetUsage::Script,
+                BundledAssetUsage::Module,
             )
             .expect("OrbitControls resolves");
         let orbit_keys: Vec<&str> = orbit.assets.iter().map(|a| a.key.as_str()).collect();
@@ -1349,7 +1395,7 @@ mod tests {
         let auto_render_mjs = catalog
             .resolve(
                 "libs/katex/contrib/auto-render.mjs",
-                BundledAssetUsage::Script,
+                BundledAssetUsage::Module,
             )
             .expect("KaTeX auto-render ESM resolves");
         let ar_keys: Vec<&str> = auto_render_mjs

@@ -1674,15 +1674,12 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
         "expected crimson Lucide icon stroke pixels in PNG"
     );
 
-    // 4. Three.js: ES module + importmap + OrbitControls addon + graceful useful fallback
-    //    when WebGL is unavailable (verified explicitly by disabling webgl/webgl2 contexts).
-    let three_html = r##"<!doctype html>
-<html>
-<body style="margin:0; padding:20px; background:#0f172a; color:#f8fafc; font-family:sans-serif;">
-  <canvas id="viewport" width="420" height="240" style="display:block; border-radius:8px;"></canvas>
-  <div id="caption" style="margin-top:8px; font-size:13px;"></div>
-  <script>
-    // Force WebGL unavailability deterministically so the fallback path is verified on every host.
+    // 4a. Three.js (UN-STUBBED): real `new THREE.WebGLRenderer(...)` attempt in Chrome
+    //     Headless Shell without modifying `getContext`, falling back gracefully to 2D canvas
+    //     projection if WebGL is unavailable under `--disable-gpu`.
+    let make_three_html = |force_no_webgl: bool| -> String {
+        let stub = if force_no_webgl {
+            r#"<script>
     const origGetContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function(kind, attrs) {
       if (kind === 'webgl' || kind === 'webgl2' || kind === 'experimental-webgl') {
@@ -1690,21 +1687,32 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
       }
       return origGetContext.call(this, kind, attrs);
     };
-  </script>
+  </script>"#
+        } else {
+            ""
+        };
+        format!(
+            r##"<!doctype html>
+<html>
+<body style="margin:0; padding:20px; background:#0f172a; color:#f8fafc; font-family:sans-serif;">
+  <canvas id="viewport" width="420" height="240" style="display:block; border-radius:8px;"></canvas>
+  <div id="caption" style="margin-top:8px; font-size:13px;"></div>
+  {stub}
   <script type="importmap">
-  {
-    "imports": {
+  {{
+    "imports": {{
       "three": "shaman-lib://three",
       "three/addons/": "./libs/three/addons/"
-    }
-  }
+    }}
+  }}
   </script>
   <script type="module">
     import * as THREE from 'three';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
 
     const canvas = document.getElementById('viewport');
     const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x1e293b);
     const camera = new THREE.PerspectiveCamera(45, canvas.width / canvas.height, 0.1, 100);
     camera.position.set(2.4, 1.8, 3.2);
     camera.lookAt(0, 0, 0);
@@ -1714,19 +1722,18 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
     controls.update();
 
     const geom = new THREE.BoxGeometry(1.5, 1.5, 1.5);
-    const mesh = new THREE.Mesh(geom, new THREE.MeshNormalMaterial());
+    const mesh = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({{ color: 0x38bdf8 }}));
     mesh.rotation.set(0.4, 0.6, 0);
     mesh.updateMatrixWorld();
     scene.add(mesh);
 
     let mode = 'webgl';
-    try {
-      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-      if (!gl) throw new Error('WebGL unavailable');
-      const renderer = new THREE.WebGLRenderer({ canvas, context: gl, antialias: true });
+    try {{
+      const renderer = new THREE.WebGLRenderer({{ canvas, antialias: true }});
       renderer.setSize(canvas.width, canvas.height, false);
       renderer.render(scene, camera);
-    } catch (_) {
+      document.getElementById('caption').textContent = '3D WebGL scene';
+    }} catch (_) {{
       mode = 'canvas2d-fallback';
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#1e293b';
@@ -1735,14 +1742,14 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
       // Project the real Three.js BoxGeometry vertices using Three.js camera matrices.
       const pos = geom.attributes.position;
       const idx = geom.index;
-      const project = (i) => {
+      const project = (i) => {{
         const v = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld).project(camera);
         return [(v.x * 0.5 + 0.5) * canvas.width, (-v.y * 0.5 + 0.5) * canvas.height];
-      };
+      }};
       ctx.fillStyle = '#38bdf8';
       ctx.strokeStyle = '#f8fafc';
       ctx.lineWidth = 2;
-      for (let t = 0; t < idx.count; t += 3) {
+      for (let t = 0; t < idx.count; t += 3) {{
         const a = project(idx.getX(t));
         const b = project(idx.getX(t + 1));
         const c = project(idx.getX(t + 2));
@@ -1753,22 +1760,83 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
-      }
+      }}
       document.getElementById('caption').textContent = '3D preview fallback (WebGL unavailable)';
-    }
+    }}
 
     console.log('three-revision=' + THREE.REVISION);
     console.log('orbit-loaded=' + (typeof OrbitControls === 'function'));
     console.log('three-mode=' + mode);
   </script>
 </body>
-</html>"##;
-    let three_prepared = shaman::visual_preview::prepare_preview_document(
-        &shaman::visual_preview::PreviewInput::InlineHtml(three_html.to_owned()),
+</html>"##
+        )
+    };
+
+    let three_real_prepared = shaman::visual_preview::prepare_preview_document(
+        &shaman::visual_preview::PreviewInput::InlineHtml(make_three_html(false)),
         DEFAULT_VIEWPORT_WIDTH_PX,
         Err("no scope"),
     )
-    .expect("prepare Three.js ES module document");
+    .expect("prepare un-stubbed Three.js ES module document");
+    let three_real_res = runner
+        .render(
+            &PreviewRequest::single(
+                three_real_prepared.html,
+                DEFAULT_VIEWPORT_WIDTH_PX,
+                PreviewAppearance::Dark,
+                three_real_prepared.assets,
+            ),
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("un-stubbed Three.js document renders offline cleanly");
+    let three_real_vp = &three_real_res.viewports[0];
+    assert!(
+        three_real_vp.exceptions.is_empty()
+            && three_real_vp.blocked_resources.is_empty()
+            && three_real_vp.missing_resources.is_empty(),
+        "un-stubbed Three.js visual must render cleanly offline without exceptions or blocked modules: {:?}",
+        (
+            &three_real_vp.exceptions,
+            &three_real_vp.blocked_resources,
+            &three_real_vp.missing_resources
+        )
+    );
+    assert!(
+        three_real_vp
+            .console
+            .iter()
+            .any(|e| e.text.starts_with("three-revision="))
+            && three_real_vp
+                .console
+                .iter()
+                .any(|e| e.text.contains("orbit-loaded=true"))
+            && three_real_vp.console.iter().any(|e| {
+                e.text.contains("three-mode=webgl")
+                    || e.text.contains("three-mode=canvas2d-fallback")
+            }),
+        "expected Three.js revision, OrbitControls, and real or fallback renderer mode in console: {:?}",
+        three_real_vp.console
+    );
+    let three_real_img = image::load_from_memory(&three_real_vp.png)
+        .expect("decode un-stubbed Three.js PNG")
+        .to_rgba8();
+    assert!(
+        three_real_img
+            .pixels()
+            .any(|p| p.0[0] < 90 && p.0[1] > 150 && p.0[2] > 200),
+        "expected sky-blue 3D cube pixels in un-stubbed Three.js PNG"
+    );
+
+    // 4b. Three.js (explicitly forced WebGL-unavailable): guarantees the 2D canvas fallback
+    //     path is always verified even on hosts where Chromium provides software WebGL.
+    let three_prepared = shaman::visual_preview::prepare_preview_document(
+        &shaman::visual_preview::PreviewInput::InlineHtml(make_three_html(true)),
+        DEFAULT_VIEWPORT_WIDTH_PX,
+        Err("no scope"),
+    )
+    .expect("prepare forced-fallback Three.js ES module document");
     let three_res = runner
         .render(
             &PreviewRequest::single(
@@ -1780,13 +1848,13 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
             Duration::from_secs(20),
         )
         .await
-        .expect("Three.js document renders offline with WebGL fallback");
+        .expect("forced-fallback Three.js document renders offline");
     let three_vp = &three_res.viewports[0];
     assert!(
         three_vp.exceptions.is_empty()
             && three_vp.blocked_resources.is_empty()
             && three_vp.missing_resources.is_empty(),
-        "Three.js visual must render cleanly offline without exceptions or blocked modules: {:?}",
+        "forced-fallback Three.js visual must render cleanly offline: {:?}",
         (
             &three_vp.exceptions,
             &three_vp.blocked_resources,
@@ -1797,20 +1865,12 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
         three_vp
             .console
             .iter()
-            .any(|e| e.text.starts_with("three-revision="))
-            && three_vp
-                .console
-                .iter()
-                .any(|e| e.text.contains("orbit-loaded=true"))
-            && three_vp
-                .console
-                .iter()
-                .any(|e| e.text.contains("three-mode=canvas2d-fallback")),
-        "expected Three.js revision, OrbitControls, and canvas2d fallback in console: {:?}",
+            .any(|e| e.text.contains("three-mode=canvas2d-fallback")),
+        "expected canvas2d-fallback when WebGL is forced unavailable: {:?}",
         three_vp.console
     );
     let three_img = image::load_from_memory(&three_vp.png)
-        .expect("decode Three.js PNG")
+        .expect("decode Three.js fallback PNG")
         .to_rgba8();
     assert!(
         three_img
@@ -1926,24 +1986,35 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
 <body>
   <div id="badge">Synced</div>
   <i data-lucide="check-circle-2" style="width:28px; height:28px; color:#16a34a;"></i>
-  <div id="eq"></div>
+  <div id="eq">$$\nabla \cdot E = \frac{\rho}{\varepsilon_0}$$</div>
   <svg id="bars" width="160" height="40"></svg>
+  <canvas id="orb" width="80" height="40"></canvas>
   <script src="shaman-lib://motion"></script>
   <script src="shaman-lib://d3"></script>
   <script src="shaman-lib://lucide"></script>
-  <script src="shaman-lib://katex"></script>
   <script type="importmap">
-  { "imports": { "three": "shaman-lib://three" } }
+  {
+    "imports": {
+      "three": "shaman-lib://three",
+      "three/addons/": "./libs/three/addons/"
+    }
+  }
   </script>
   <script type="module">
     import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import renderMathInElement from 'shaman-lib://katex/contrib/auto-render.mjs';
     window.Motion.animate('#badge', { opacity: [0.2, 1] }, { duration: 0.25 });
     window.d3.select('#bars').append('rect').attr('width', 120).attr('height', 30).attr('fill', '#2563eb');
     window.lucide.createIcons();
-    window.katex.render('\\nabla \\cdot E = \\frac{\\rho}{\\varepsilon_0}', document.getElementById('eq'));
+    const cam = new THREE.PerspectiveCamera(45, 2, 0.1, 100);
+    cam.position.set(0, 0, 5);
+    const controls = new OrbitControls(cam, document.getElementById('orb'));
+    controls.update();
+    renderMathInElement(document.getElementById('eq'));
     await document.fonts.ready;
     const loadedFonts = Array.from(document.fonts).filter(f => f.status === 'loaded' && f.family.startsWith('KaTeX_')).length;
-    console.log('replay-all-ok=' + Boolean(window.Motion && window.d3 && window.lucide && window.katex && THREE.REVISION) + ',fonts=' + loadedFonts);
+    console.log('replay-all-ok=' + Boolean(window.Motion && window.d3 && window.lucide && THREE.REVISION && typeof OrbitControls === 'function' && document.querySelectorAll('.katex-display').length === 1) + ',fonts=' + loadedFonts);
     window.shaman.ready();
   </script>
 </body>

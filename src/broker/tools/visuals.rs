@@ -48,14 +48,19 @@ viewport supplies the still preview if you publish the returned preview_id with 
 Permitted local PNG, JPEG, GIF, and WebP images within the session's scope (up to 10 MiB each; \
 25 MiB complete document excluding bundled libraries) are captured at preview time so the visual \
 remains independent of later file edits or deletions. Bundled server libraries may be referenced \
-offline without network access (`chart.js`, `motion`, `d3`, `lucide`, `three`, and `katex` via \
-`libs/<id>/<asset>` or `shaman-lib://<id>` in `<script src>`, `<link rel=\"stylesheet\">`, \
-`<script type=\"module\">`, and `<script type=\"importmap\">`, e.g. `libs/katex/katex.min.css` or \
-`shaman-lib://three`); only requested library resources (and declared companion modules/fonts) are \
-resolved locally and they stay outside the 25 MiB authored document allowance. Arbitrary local \
-references, unknown or unverified dependencies, and unapproved external scripts or styles are \
-rejected without network fallback; when scope cannot be established, pass inline HTML with inline \
-assets or bundled libraries. Readiness is \
+offline without network access: classic scripts (`chart.js`, `motion`, `d3`, `lucide`, `katex` via \
+`<script src=\"shaman-lib://<id>\">` or `libs/<id>/<asset>`), ES modules (`three`, \
+`libs/three/addons/controls/OrbitControls.js`, `libs/katex/katex.mjs`, \
+`libs/katex/contrib/auto-render.mjs` via `<script type=\"module\">` or `<script type=\"importmap\">`, \
+e.g. `import * as THREE from 'shaman-lib://three'`), and stylesheets (`libs/katex/katex.min.css` \
+via `<link rel=\"stylesheet\">`); only requested library resources (and declared companion \
+modules/fonts) are resolved locally and they stay outside the 25 MiB authored document allowance. \
+Headless previews may lack WebGL, so Three.js visuals should check WebGL availability (or wrap \
+`new THREE.WebGLRenderer(...)` in `try/catch`) and render a graceful fallback (such as a 2D canvas \
+projection or SVG/HTML view) when WebGL is unavailable. Arbitrary local references, unknown or \
+unverified dependencies, and unapproved external scripts or styles are rejected without network \
+fallback; when scope cannot be established, pass inline HTML with inline assets or bundled \
+libraries. Readiness is \
 detected automatically within a bounded deadline; pages may inspect \
 `window.shaman.isPreview` (`true`) and `window.shaman.appearance` (`\"light\"` or `\"dark\"`) and \
 optionally call `window.shaman.ready()` once a meaningful frame is drawn. Continuously animated \
@@ -78,11 +83,14 @@ pub(super) fn input_schema() -> Value {
                 "description": format!(
                     "Self-contained inline HTML document to render in isolation (UTF-8, up to {} KiB). \
                      Provide either `html` or `file_path`, never both. May reference bundled server \
-                     libraries offline (`chart.js`, `motion`, `d3`, `lucide`, `three`, `katex`, via \
-                     `libs/<id>/<asset>` or `shaman-lib://<id>`, including ES modules, import maps, \
-                     and `libs/katex/katex.min.css`). Must not depend on unapproved external \
-                     scripts/styles, unknown or unverified dependencies, arbitrary local files, or \
-                     viewport-height sizing units ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
+                     libraries offline: classic scripts (`chart.js`, `motion`, `d3`, `lucide`, \
+                     `katex` via `<script src>`), ES modules (`three`, `OrbitControls`, `katex.mjs`, \
+                     `auto-render.mjs` via `<script type=\"module\">` / `<script type=\"importmap\">`), \
+                     and stylesheets (`libs/katex/katex.min.css`). Three.js visuals should fall back \
+                     gracefully when WebGL is unavailable in headless previews. Must not depend on \
+                     unapproved external scripts/styles, unknown or unverified dependencies, \
+                     arbitrary local files, or viewport-height sizing units \
+                     ({VIEWPORT_HEIGHT_UNITS_DISPLAY}).",
                     MAX_INLINE_HTML_BYTES / 1024
                 ),
             },

@@ -1918,7 +1918,7 @@ async fn bundled_motion_d3_lucide_three_and_katex_load_selectively_and_preserve_
     let expected_three_core = catalog
         .resolve(
             "libs/three/three.module.js",
-            shaman::visual_preview::BundledAssetUsage::Script,
+            shaman::visual_preview::BundledAssetUsage::Module,
         )
         .expect("bundled three")
         .assets
