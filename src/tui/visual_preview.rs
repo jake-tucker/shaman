@@ -679,28 +679,9 @@ pub(super) fn plan_visual_export_command(
         return ExportVisualPlan::Cancel;
     }
 
-    let (selected, raw_destination) = if trimmed.is_empty() {
-        (entries.last().expect("non-empty entries"), None)
-    } else {
-        let (first, rest) = split_first_token(trimmed);
-        let rest_trimmed = rest.trim();
-        let rest_opt = (!rest_trimmed.is_empty()).then_some(rest_trimmed);
-        if let Ok(index) = first.parse::<usize>()
-            && index >= 1
-            && index <= entries.len()
-        {
-            (&entries[index - 1], rest_opt)
-        } else if let Some(visual_id) = VisualId::parse(first)
-            && let Some(entry) = visuals.get(&visual_id)
-        {
-            (entry, rest_opt)
-        } else if first.starts_with("vis_") {
-            return ExportVisualPlan::Refused(format!(
-                "Visual `{first}` is not in this session. Use `/export-visual list` to see available visuals."
-            ));
-        } else {
-            (entries.last().expect("non-empty entries"), Some(trimmed))
-        }
+    let (selected, raw_destination) = match visuals.select_for_export(raw_args) {
+        Ok(pair) => pair,
+        Err(err) => return ExportVisualPlan::Refused(err.message()),
     };
 
     let suggested = suggested_visual_export_filename(&selected.visual.title);
@@ -718,13 +699,6 @@ pub(super) fn plan_visual_export_command(
     }
 }
 
-fn split_first_token(text: &str) -> (&str, &str) {
-    match text.find(char::is_whitespace) {
-        Some(idx) => (&text[..idx], &text[idx..]),
-        None => (text, ""),
-    }
-}
-
 fn strip_matching_quotes(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() >= 2
@@ -735,6 +709,12 @@ fn strip_matching_quotes(raw: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+fn has_html_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
 }
 
 fn resolve_local_export_destination(
@@ -759,10 +739,21 @@ fn resolve_local_export_destination(
         local_base_dir.join(candidate)
     };
     if ends_with_sep || resolved.is_dir() {
-        Ok(unique_suggested_path(&resolved, suggested_filename))
-    } else {
-        Ok(resolved)
+        return Ok(unique_suggested_path(&resolved, suggested_filename));
     }
+    if !has_html_extension(&resolved) {
+        return Err(format!(
+            "Export destination `{}` must end with `.html` (or name a directory).",
+            resolved.display()
+        ));
+    }
+    if resolved.exists() {
+        return Err(format!(
+            "Refusing to overwrite existing file `{}`. Choose a new `.html` filename or a directory.",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Returns `<dir>/<suggested_filename>` if unused, otherwise appends `-2`,
@@ -785,11 +776,19 @@ fn unique_suggested_path(dir: &Path, suggested_filename: &str) -> PathBuf {
 }
 
 /// Atomically writes standalone HTML `bytes` to `destination` on the viewing
-/// device without ever opening the file.
+/// device without overwriting an existing file or ever opening the file.
 pub(super) fn write_visual_export_atomically(
     destination: &Path,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    if destination.exists() {
+        return Err(format!(
+            "Refusing to overwrite existing file `{}`.",
+            destination.display()
+        ));
+    }
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -808,14 +807,54 @@ pub(super) fn write_visual_export_atomically(
             destination.display()
         )
     })?;
-    if let Err(err) = std::fs::rename(&tmp_path, destination) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Could not finalize export file `{}`: {err}",
-            destination.display()
-        ));
+    match std::fs::hard_link(&tmp_path, destination) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(destination.to_path_buf())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!(
+                "Refusing to overwrite existing file `{}`.",
+                destination.display()
+            ))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)
+                .map_err(|open_err| {
+                    if open_err.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!(
+                            "Refusing to overwrite existing file `{}`.",
+                            destination.display()
+                        )
+                    } else {
+                        format!(
+                            "Could not create export file `{}`: {open_err}",
+                            destination.display()
+                        )
+                    }
+                })?;
+            file.write_all(bytes).map_err(|write_err| {
+                let _ = std::fs::remove_file(destination);
+                format!(
+                    "Could not write export file `{}`: {write_err}",
+                    destination.display()
+                )
+            })?;
+            Ok(destination.to_path_buf())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!(
+                "Could not finalize export file `{}`: {err}",
+                destination.display()
+            ))
+        }
     }
-    Ok(destination.to_path_buf())
 }
 
 #[cfg(test)]
@@ -1318,6 +1357,59 @@ mod tests {
                 local_dir.path()
             ),
             ExportVisualPlan::Cancel
+        );
+
+        // Out-of-range numeric index (e.g. `3` with only 2 visuals, or `0`) is refused cleanly
+        // and never falls through to treating the number as a filename.
+        assert!(matches!(
+            plan_visual_export_command(
+                &snapshot,
+                remote_session.clone(),
+                Some("3"),
+                local_dir.path(),
+            ),
+            ExportVisualPlan::Refused(ref msg) if msg.contains("out of range")
+        ));
+        assert!(matches!(
+            plan_visual_export_command(
+                &snapshot,
+                remote_session.clone(),
+                Some("0"),
+                local_dir.path(),
+            ),
+            ExportVisualPlan::Refused(ref msg) if msg.contains("out of range")
+        ));
+
+        // Explicit non-`.html` destination is refused cleanly.
+        assert!(matches!(
+            plan_visual_export_command(
+                &snapshot,
+                remote_session.clone(),
+                Some("notes.txt"),
+                local_dir.path(),
+            ),
+            ExportVisualPlan::Refused(ref msg) if msg.contains(".html")
+        ));
+
+        // Explicit destination pointing at an existing file is refused cleanly and never overwritten.
+        assert!(matches!(
+            plan_visual_export_command(
+                &snapshot,
+                remote_session.clone(),
+                Some("q4-revenue-final.html"),
+                local_dir.path(),
+            ),
+            ExportVisualPlan::Refused(ref msg) if msg.contains("overwrite")
+        ));
+        let overwrite_err = write_visual_export_atomically(
+            &local_dir.path().join("q4-revenue-final.html"),
+            b"<!DOCTYPE html>clobbered",
+        )
+        .expect_err("atomic export must refuse overwriting an existing file");
+        assert!(overwrite_err.contains("overwrite"));
+        assert_eq!(
+            std::fs::read(&saved).expect("original file untouched"),
+            b"<!DOCTYPE html>ok"
         );
 
         // Foreign visual ID is refused cleanly.

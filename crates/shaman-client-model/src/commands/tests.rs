@@ -678,6 +678,7 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
             SemanticCommandId::VisualViewerClose,
             SemanticCommandId::VisualSaveHtml,
             SemanticCommandId::VisualViewSource,
+            SemanticCommandId::VisualCopySource,
         ])
     );
 }
@@ -751,6 +752,7 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::VisualRestart,
         SemanticCommandId::VisualViewerClose,
         SemanticCommandId::VisualViewSource,
+        SemanticCommandId::VisualCopySource,
     ]
     .into_iter()
     .collect();

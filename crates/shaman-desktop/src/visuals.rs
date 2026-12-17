@@ -1000,10 +1000,6 @@ impl VisualStore {
     /// Seeds a ready immutable document + asset bundle for debug scenes and
     /// headless tests.
     #[cfg(any(debug_assertions, test))]
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "used by headless interactive visual tests")
-    )]
     pub(crate) fn seed_document_ready(
         &mut self,
         session: SessionReference,
@@ -1037,6 +1033,25 @@ impl VisualStore {
             },
         );
         self.bump_live_revision();
+    }
+
+    /// Seeds ready authored HTML source for debug scenes (`--snap`) and headless tests.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn seed_ready_source(
+        &mut self,
+        session: SessionReference,
+        visual_id: VisualId,
+        source: impl Into<Arc<str>>,
+    ) {
+        let source: Arc<str> = source.into();
+        self.seed_document_ready(
+            session,
+            visual_id,
+            VisualDocumentBundle {
+                html: Arc::from(source.as_bytes().to_vec()),
+                assets: Arc::from(Vec::new()),
+            },
+        );
     }
 
     #[cfg(test)]
@@ -1248,33 +1263,12 @@ impl Window {
             return false;
         };
         let visuals = SessionVisuals::of(snapshot);
-        let entries = visuals.entries();
-        if entries.is_empty() {
-            self.model
-                .say("No published visuals in this session".to_owned());
-            return false;
-        }
-        let chosen = match text_arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None => entries.last().map(|e| e.visual.clone()),
-            Some(selector) => {
-                if let Ok(index) = selector.parse::<usize>()
-                    && index >= 1
-                    && index <= entries.len()
-                {
-                    Some(entries[index - 1].visual.clone())
-                } else if let Some(id) = VisualId::parse(selector) {
-                    visuals.get(&id).map(|e| e.visual.clone())
-                } else {
-                    None
-                }
+        let visual = match visuals.select(text_arg.as_deref()) {
+            Ok(entry) => entry.visual.clone(),
+            Err(err) => {
+                self.model.say(err.message());
+                return false;
             }
-        };
-        let Some(visual) = chosen else {
-            self.model.say(format!(
-                "No published visual matched in this session ({} available)",
-                entries.len()
-            ));
-            return false;
         };
         self.dispatch_visual_save_html(session, visual, false, tx);
         true
@@ -1323,11 +1317,24 @@ impl Window {
         true
     }
 
-    /// Copies the currently viewed visual's authored HTML source to the
-    /// clipboard without ever executing it.
-    pub(crate) fn copy_visual_source(&mut self, source: String, tx: &mut Tx) {
-        self.services.clipboard.copy(tx, source);
+    /// Executes [`SemanticCommandId::VisualCopySource`]: copies the currently
+    /// viewed visual's loaded authored HTML source to the clipboard without
+    /// ever executing it.
+    pub(crate) fn run_visual_copy_source_command(&mut self, tx: &mut Tx) -> bool {
+        let Some(viewer) = self.visuals.viewer.as_ref() else {
+            return false;
+        };
+        let key = VisualKey {
+            session: viewer.session.clone(),
+            visual_id: viewer.visual.visual_id.clone(),
+        };
+        let Some(VisualSourceState::Ready(source)) = self.visuals.source_state(&key) else {
+            return false;
+        };
+        let source_text = source.to_string();
+        self.services.clipboard.copy(tx, source_text);
         self.report_visual_feedback("Copied source", true, false, tx);
+        true
     }
 
     /// Executes [`SemanticCommandId::VisualViewerClose`] if the visual viewer
@@ -2101,7 +2108,8 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
                         window.retry_visual_source(retry_session.clone(), retry_id.clone());
                     })
                     .build(kit)
-                    .key(VIEWER_SOURCE_RETRY_KEY);
+                    .key(VIEWER_SOURCE_RETRY_KEY)
+                    .label(format!("Try again, {}", visual.title));
                 col()
                     .key(VIEWER_SOURCE_KEY)
                     .w_full()
@@ -2377,12 +2385,12 @@ fn header_card_inner(viewer_state: &VisualViewer, ready_source: Option<Arc<str>>
         .key(VIEWER_CLOSE_KEY);
 
     let mut actions = row().gap(4.0).center_y().child(save_btn).child(source_btn);
-    if let Some(source) = ready_source {
+    if ready_source.is_some() {
         let copy_btn = Button::new("Copy source")
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window, tx: &mut Tx| {
-                window.copy_visual_source(source.to_string(), tx);
+            .on_press(|window: &mut Window, tx: &mut Tx| {
+                let _ = window.run_command(SemanticCommandId::VisualCopySource, tx);
             })
             .build(kit)
             .key(VIEWER_COPY_SOURCE_KEY)

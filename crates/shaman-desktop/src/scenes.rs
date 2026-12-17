@@ -407,6 +407,78 @@ pub(crate) const SCENES: &[Scene] = &[
         w.visuals.seed_ready(session_ref.clone(), visual_id, png);
         w.open_visual(session_ref, published, false, None);
     }),
+    // Full-window published visual viewer opened in non-executing syntax-highlighted HTML source mode.
+    ("visual-source", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, "Published visual source");
+        let turn = fixtures::turn(shaman_protocol::TurnStatus::Completed);
+        let turn_id = turn.id;
+        snapshot.turns.push(turn);
+        let visual_id =
+            shaman_protocol::VisualId::parse("vis_source0123456789abcdef0123456789").unwrap();
+        let published = shaman_protocol::PublishVisualResult {
+            visual_id: visual_id.clone(),
+            title: "Build latency comparison".to_owned(),
+            description: "Bar chart comparing p50 and p95 build times before and after caching."
+                .to_owned(),
+            markdown_reference: visual_id.markdown_reference("Build latency comparison"),
+            measurements: shaman_protocol::VisualMeasurements {
+                viewport_width: 760,
+                content_width: 760,
+                content_height: 420,
+                captured_height: 420,
+                truncated: false,
+                horizontal_overflow: false,
+            },
+            document_bytes: 2_048,
+            still_bytes: 24_576,
+            assets: vec![],
+        };
+        let activity = shaman_protocol::Activity::ToolCall {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id,
+            status: shaman_protocol::ActivityStatus::Completed,
+            name: shaman_protocol::PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(shaman_protocol::BROKER_SERVER_NAME.to_owned()),
+            input: "{\"preview_id\":\"pv_scene\",\"title\":\"Build latency comparison\"}"
+                .to_owned(),
+            input_truncated: false,
+            output: r#"{"visual_id":"vis_source0123456789abcdef0123456789","title":"Build latency comparison","description":"Bar chart comparing p50 and p95 build times before and after caching.","markdown_reference":"[Build latency comparison](shaman-visual://vis_source0123456789abcdef0123456789)","measurements":{"viewport_width":760,"content_width":760,"content_height":420,"captured_height":420},"document_bytes":2048,"still_bytes":24576}"#
+                .to_owned(),
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        };
+        let activity_id = activity.id();
+        snapshot.activities.push(activity);
+        snapshot
+            .transcript
+            .push(shaman_protocol::TranscriptItem::Activity { activity_id });
+        let session_ref = shaman_protocol::SessionReference::new(Default::default(), open.id);
+        fixtures::open(w, snapshot);
+        let authored_html = concat!(
+            "<!DOCTYPE html>\n",
+            "<html lang=\"en\">\n",
+            "<head>\n",
+            "  <meta charset=\"utf-8\">\n",
+            "  <title>Build latency comparison</title>\n",
+            "  <script src=\"shaman-lib://chart.js\"></script>\n",
+            "</head>\n",
+            "<body>\n",
+            "  <main class=\"card\">\n",
+            "    <h1>Build latency comparison</h1>\n",
+            "    <canvas id=\"latency\" width=\"720\" height=\"320\"></canvas>\n",
+            "  </main>\n",
+            "</body>\n",
+            "</html>\n",
+        );
+        w.visuals
+            .seed_ready_source(session_ref.clone(), visual_id, authored_html);
+        w.open_visual(session_ref, published, true, None);
+    }),
     ("visual-placed", |w| {
         attached(w, Platform::current());
         let open = listed(w);

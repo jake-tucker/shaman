@@ -959,7 +959,6 @@ const STANDALONE_WRAPPER_STYLE: &str = r#"<style>
 @media (prefers-color-scheme: dark) {
   :root {
     --stage-bg: #0f1115;
-    --frame-bg: #15181e;
     --frame-border: rgba(248, 250, 252, 0.10);
   }
 }
@@ -997,10 +996,11 @@ html, body {
 
 const STANDALONE_INNER_THEME_STYLE: &str = r#"<style>
 :root {
-  color-scheme: light dark;
   --shaman-bg: #ffffff;
   --shaman-surface: #f8fafc;
   --shaman-surface-2: #f1f5f9;
+  --shaman-fg: #0f172a;
+  --shaman-fg-muted: #475569;
   --shaman-text: #0f172a;
   --shaman-text-muted: #475569;
   --shaman-border: rgba(15, 23, 42, 0.14);
@@ -1031,6 +1031,8 @@ const STANDALONE_INNER_THEME_STYLE: &str = r#"<style>
     --shaman-bg: #15181e;
     --shaman-surface: #1c2028;
     --shaman-surface-2: #252b36;
+    --shaman-fg: #f1f5f9;
+    --shaman-fg-muted: #94a3b8;
     --shaman-text: #f1f5f9;
     --shaman-text-muted: #94a3b8;
     --shaman-border: rgba(248, 250, 252, 0.14);
@@ -1045,17 +1047,6 @@ const STANDALONE_INNER_THEME_STYLE: &str = r#"<style>
     --shaman-chart-5: #22d3ee;
     --shaman-chart-6: #fb7185;
   }
-}
-:where(html) {
-  color-scheme: light dark;
-}
-:where(body) {
-  margin: 0;
-  padding: clamp(12px, 2.5vw, 24px);
-  box-sizing: border-box;
-  background: var(--shaman-bg);
-  color: var(--shaman-text);
-  font-family: var(--shaman-font-sans);
 }
 </style>
 "#;
@@ -1247,8 +1238,9 @@ fn contains_meta_viewport(html: &str) -> bool {
         || find_ascii_case_insensitive(html, "name='viewport'").is_some()
 }
 
-/// Finds the byte offset immediately after the first opening `<tag ...>` tag
-/// (skipping HTML comments).
+/// Finds the byte offset immediately after the first opening `<tag ...>` tag,
+/// skipping HTML comments and raw-text elements (`<script>`, `<style>`,
+/// `<textarea>`, `<title>`, `<xmp>`).
 fn find_opening_tag_end(html: &str, target_tag: &str) -> Option<usize> {
     let bytes = html.as_bytes();
     let mut i = 0usize;
@@ -1273,9 +1265,22 @@ fn find_opening_tag_end(html: &str, target_tag: &str) -> Option<usize> {
         {
             name_end += 1;
         }
+        let tag_name = &html[start..name_end];
         let tag_close = advance_past_tag_end(bytes, name_end);
-        if html[start..name_end].eq_ignore_ascii_case(target_tag) {
+        if tag_name.eq_ignore_ascii_case(target_tag) {
             return Some(tag_close);
+        }
+        if tag_name.eq_ignore_ascii_case("script")
+            || tag_name.eq_ignore_ascii_case("style")
+            || tag_name.eq_ignore_ascii_case("textarea")
+            || tag_name.eq_ignore_ascii_case("title")
+            || tag_name.eq_ignore_ascii_case("xmp")
+        {
+            i = match find_closing_tag(html, tag_close, tag_name) {
+                Some(close_start) => advance_past_tag_end(bytes, close_start + 2),
+                None => bytes.len(),
+            };
+            continue;
         }
         i = tag_close;
     }
@@ -1310,8 +1315,14 @@ fn escape_html_attr(input: &str) -> String {
 }
 
 fn sanitize_html_comment(input: &str) -> String {
-    let cleaned = input.replace("--", "- -");
-    cleaned.trim_matches(['-', '>']).to_owned()
+    let mut sanitized = input.to_owned();
+    while sanitized.contains("--") {
+        sanitized = sanitized.replace("--", "- ");
+    }
+    sanitized
+        .trim_start_matches(['>', '-'])
+        .trim_end_matches('-')
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -1361,9 +1372,90 @@ mod tests {
         assert!(exported.contains("isPreview: false"));
         assert!(exported.contains("Hello standalone"));
         // No Shaman branding or warning banner in the outer wrapper chrome.
-        let before_srcdoc = exported.split("srcdoc=\"").next().expect("srcdoc attr");
+        let (before_srcdoc, after_srcdoc) = exported.split_once("srcdoc=\"").expect("srcdoc attr");
         assert!(!before_srcdoc.to_ascii_lowercase().contains("shaman"));
         assert!(!before_srcdoc.contains("warning"));
+        // Inner authored document receives `--shaman-*` CSS custom properties
+        // without injecting `color-scheme: light dark` or `:where(body)` overrides.
+        assert!(after_srcdoc.contains("--shaman-bg:"));
+        assert!(after_srcdoc.contains("--shaman-fg:"));
+        assert!(after_srcdoc.contains("--shaman-text:"));
+        assert!(
+            !after_srcdoc.contains("color-scheme: light dark"),
+            "inner exported document must not inject color-scheme overrides"
+        );
+        assert!(
+            !after_srcdoc.contains(":where(body)"),
+            "inner exported document must not override authored body layout or colors"
+        );
+    }
+
+    #[test]
+    fn html_license_comment_sanitization_neutralizes_nested_dashes_and_bang_closers() {
+        let notice = "> License header ---> still inside ----> and --!> and <!--> trailing---";
+        let exported = build_standalone_html(&StandaloneExportInput {
+            title: "License comment safety",
+            description: "Verifies licence comment escaping.",
+            document_html: "<!DOCTYPE html><html><head></head><body><p>ok</p></body></html>",
+            assets: &[StandaloneExportAsset {
+                key: "libs/example/LICENSE".to_owned(),
+                mime_type: BUNDLED_LICENSE_MIME_TYPE.to_owned(),
+                bytes: notice.as_bytes().to_vec(),
+            }],
+            measurements: sample_measurements(),
+        })
+        .expect("build standalone HTML");
+
+        let (before_srcdoc, _) = exported.split_once("srcdoc=\"").expect("srcdoc attr");
+        assert_eq!(
+            before_srcdoc.matches("<!--").count(),
+            1,
+            "licence notice must produce exactly one HTML comment open: {before_srcdoc}"
+        );
+        assert_eq!(
+            before_srcdoc.matches("-->").count(),
+            1,
+            "licence notice containing `--->` must not prematurely close the HTML comment: {before_srcdoc}"
+        );
+        assert!(
+            !before_srcdoc.contains("--!>"),
+            "licence notice must not emit `--!>` comment closer: {before_srcdoc}"
+        );
+        assert!(
+            before_srcdoc.contains("still inside") && before_srcdoc.contains("trailing"),
+            "licence text after `--->` must remain preserved inside the comment"
+        );
+    }
+
+    #[test]
+    fn head_injection_ignores_head_and_html_tokens_inside_script_and_style_blocks() {
+        let snippet = r#"<script>const s = "<head>"; const h = "<html>";</script><style>/* <head> */ body { color: #111; }</style><div id="ok">hi</div>"#;
+        let exported = build_standalone_html(&StandaloneExportInput {
+            title: "Body snippet",
+            description: "Snippet mentioning <head> and <html> inside script/style.",
+            document_html: snippet,
+            assets: &[],
+            measurements: sample_measurements(),
+        })
+        .expect("build standalone HTML");
+
+        let (_, after_srcdoc) = exported.split_once("srcdoc=\"").expect("srcdoc attr");
+        let escaped_script =
+            escape_html_attr(r#"<script>const s = "<head>"; const h = "<html>";</script>"#);
+        let escaped_style =
+            escape_html_attr(r#"<style>/* <head> */ body { color: #111; }</style>"#);
+        assert!(
+            after_srcdoc.contains(&escaped_script),
+            "script containing `<head>` literal must remain completely intact"
+        );
+        assert!(
+            after_srcdoc.contains(&escaped_style),
+            "style containing `<head>` comment must remain completely intact"
+        );
+        assert!(
+            after_srcdoc.contains(&escape_html_attr("<head>\n<meta charset=\"utf-8\">")),
+            "body-only snippet must be wrapped in a synthesized <head> rather than injecting inside <script>"
+        );
     }
 
     #[test]

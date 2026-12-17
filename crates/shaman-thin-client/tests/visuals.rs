@@ -418,9 +418,15 @@ async fn thin_client_reopens_visual_without_creator_filesystem_enforces_isolatio
 #[tokio::test(flavor = "multi_thread")]
 async fn thin_client_reads_visual_beyond_picture_limit_and_handles_protocol_compatibility() {
     let beyond_picture = MAX_PICTURE_BYTES + 256 * 1024;
-    let server = ServingServer::start_with_visual_runner(
+    let preview_config = shaman::visual_preview::VisualPreviewConfig {
+        max_tool_image_bytes: 20 * 1024 * 1024,
+        max_tool_payload_bytes: 24 * 1024 * 1024,
+        ..Default::default()
+    };
+    let server = ServingServer::start_with_visual_runner_and_config(
         "thin-visuals-bounds-compat",
         ControlledRunner::sized(beyond_picture),
+        preview_config,
     )
     .await;
     let phone = Phone::new();

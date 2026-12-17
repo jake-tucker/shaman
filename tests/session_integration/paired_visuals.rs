@@ -588,16 +588,17 @@ async fn paired_visual_reads_enforce_capability_and_recover_after_disconnect_and
 #[tokio::test]
 async fn paired_visual_transfers_succeed_beyond_picture_limit_and_refuse_above_visual_limit() {
     // 10.5 MiB still PNG: strictly larger than MAX_PICTURE_BYTES (10 MiB), well
-    // below MAX_PUBLISHED_VISUAL_BYTES (25 MiB).
+    // below MAX_PUBLISHED_VISUAL_BYTES (25 MiB). Allow this test Server's
+    // preview tool payload cap to admit the synthetic 10.5 MiB PNG so the
+    // Pairing transport visual-size bound is exercised directly.
     let beyond_picture = MAX_PICTURE_BYTES + 512 * 1024;
-    let mut studio = HostedServer::start(
-        "paired-visuals-bounds-studio",
-        paired_timings(Some(ControlledVisualRunner::sized(
-            [0x40, 0x50, 0xc0, 0xff],
-            beyond_picture,
-        ))),
-    )
-    .await;
+    let mut studio_timings = paired_timings(Some(ControlledVisualRunner::sized(
+        [0x40, 0x50, 0xc0, 0xff],
+        beyond_picture,
+    )));
+    studio_timings.visual_preview.max_tool_image_bytes = 20 * 1024 * 1024;
+    studio_timings.visual_preview.max_tool_payload_bytes = 24 * 1024 * 1024;
+    let mut studio = HostedServer::start("paired-visuals-bounds-studio", studio_timings).await;
     studio.serve().await;
     let laptop = HostedServer::start("paired-visuals-bounds-laptop", paired_timings(None)).await;
     laptop.pair_with(&studio, REMOTE).await;

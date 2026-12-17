@@ -2542,9 +2542,11 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
             }
             (cur, msg.to_string())
         };
+    let mut buffered_events: Vec<serde_json::Value> = Vec::new();
     let recv_reply = async |ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+                            buffered: &mut Vec<serde_json::Value>,
                             target_id: u64|
            -> serde_json::Value {
         while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
@@ -2552,6 +2554,7 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
             if v["id"].as_u64() == Some(target_id) {
                 return v;
             }
+            buffered.push(v);
         }
         panic!("CDP websocket closed waiting for id {target_id}");
     };
@@ -2566,7 +2569,7 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
         None,
     );
     ws.send(WsMessage::Text(payload.into())).await.unwrap();
-    let target_id = recv_reply(&mut ws, id).await["result"]["targetId"]
+    let target_id = recv_reply(&mut ws, &mut buffered_events, id).await["result"]["targetId"]
         .as_str()
         .expect("targetId")
         .to_owned();
@@ -2578,12 +2581,12 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
         None,
     );
     ws.send(WsMessage::Text(payload.into())).await.unwrap();
-    let cdp_session = recv_reply(&mut ws, id).await["result"]["sessionId"]
+    let cdp_session = recv_reply(&mut ws, &mut buffered_events, id).await["result"]["sessionId"]
         .as_str()
         .expect("sessionId")
         .to_owned();
 
-    for method in ["Page.enable", "Runtime.enable"] {
+    for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
         let (id, payload) = send_cdp(
             &mut next_id,
             method,
@@ -2591,8 +2594,21 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
             Some(&cdp_session),
         );
         ws.send(WsMessage::Text(payload.into())).await.unwrap();
-        let _ = recv_reply(&mut ws, id).await;
+        let _ = recv_reply(&mut ws, &mut buffered_events, id).await;
     }
+
+    let (id, payload) = send_cdp(
+        &mut next_id,
+        "Target.setAutoAttach",
+        serde_json::json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": false,
+            "flatten": true
+        }),
+        Some(&cdp_session),
+    );
+    ws.send(WsMessage::Text(payload.into())).await.unwrap();
+    let _ = recv_reply(&mut ws, &mut buffered_events, id).await;
 
     // Emulate dark color scheme before loading `file://.../standalone.html`.
     let (id, payload) = send_cdp(
@@ -2602,7 +2618,7 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
         Some(&cdp_session),
     );
     ws.send(WsMessage::Text(payload.into())).await.unwrap();
-    let _ = recv_reply(&mut ws, id).await;
+    let _ = recv_reply(&mut ws, &mut buffered_events, id).await;
 
     let (id, payload) = send_cdp(
         &mut next_id,
@@ -2611,34 +2627,79 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
         Some(&cdp_session),
     );
     ws.send(WsMessage::Text(payload.into())).await.unwrap();
-    let _ = recv_reply(&mut ws, id).await;
+    let nav_reply = recv_reply(&mut ws, &mut buffered_events, id).await;
+    let main_frame_id = nav_reply["result"]["frameId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
 
     // Wait for the sandboxed `srcdoc` child execution context to populate `window.__exportReport`.
-    let mut iframe_context_id: Option<i64> = None;
+    let mut iframe_target: Option<(String, i64)> = None;
+    let mut all_contexts: Vec<serde_json::Value> = Vec::new();
+    let mut logs: Vec<String> = Vec::new();
     let mut exceptions: Vec<String> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let report = loop {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for standalone iframe __exportReport; exceptions={exceptions:?}"
+            "timed out waiting for standalone iframe __exportReport; main_frame={main_frame_id}; contexts={all_contexts:?}; logs={logs:?}; exceptions={exceptions:?}"
         );
-        // Drain pending events briefly to capture child frame execution contexts.
+        // Drain pending events briefly to capture child frame execution contexts / OOPIFs.
         while let Ok(Some(Ok(WsMessage::Text(text)))) =
             tokio::time::timeout(Duration::from_millis(80), ws.next()).await
         {
-            let v: serde_json::Value = serde_json::from_str(&text).expect("CDP JSON");
-            if v["method"].as_str() == Some("Runtime.executionContextCreated") {
-                let ctx = &v["params"]["context"];
-                if ctx["auxData"]["isDefault"].as_bool() == Some(true)
-                    && ctx["origin"].as_str() == Some("null")
-                {
-                    iframe_context_id = ctx["id"].as_i64();
+            buffered_events.push(serde_json::from_str(&text).expect("CDP JSON"));
+        }
+        for v in std::mem::take(&mut buffered_events) {
+            match v["method"].as_str() {
+                Some("Target.attachedToTarget") => {
+                    if let Some(child_sid) = v["params"]["sessionId"].as_str() {
+                        for method in ["Runtime.enable", "Log.enable"] {
+                            let (id, payload) = send_cdp(
+                                &mut next_id,
+                                method,
+                                serde_json::json!({}),
+                                Some(child_sid),
+                            );
+                            ws.send(WsMessage::Text(payload.into())).await.unwrap();
+                            let _ = recv_reply(&mut ws, &mut buffered_events, id).await;
+                        }
+                        let (id, payload) = send_cdp(
+                            &mut next_id,
+                            "Emulation.setEmulatedMedia",
+                            serde_json::json!({
+                                "features": [{ "name": "prefers-color-scheme", "value": "dark" }]
+                            }),
+                            Some(child_sid),
+                        );
+                        ws.send(WsMessage::Text(payload.into())).await.unwrap();
+                        let _ = recv_reply(&mut ws, &mut buffered_events, id).await;
+                    }
                 }
-            } else if v["method"].as_str() == Some("Runtime.exceptionThrown") {
-                exceptions.push(v["params"].to_string());
+                Some("Runtime.executionContextCreated") => {
+                    let ctx = v["params"]["context"].clone();
+                    let sid = v["sessionId"].as_str().unwrap_or(&cdp_session).to_owned();
+                    let is_default = ctx["auxData"]["isDefault"].as_bool() == Some(true);
+                    let frame_id = ctx["auxData"]["frameId"].as_str().unwrap_or("");
+                    all_contexts.push(serde_json::json!({ "sessionId": sid, "context": ctx }));
+                    if is_default
+                        && (sid != cdp_session
+                            || (!frame_id.is_empty() && frame_id != main_frame_id))
+                        && let Some(ctx_id) = ctx["id"].as_i64()
+                    {
+                        iframe_target = Some((sid, ctx_id));
+                    }
+                }
+                Some("Runtime.exceptionThrown") => {
+                    exceptions.push(v["params"].to_string());
+                }
+                Some("Runtime.consoleAPICalled") | Some("Log.entryAdded") => {
+                    logs.push(v["params"].to_string());
+                }
+                _ => {}
             }
         }
-        if let Some(ctx_id) = iframe_context_id {
+        if let Some((ref target_sid, ctx_id)) = iframe_target {
             let (id, payload) = send_cdp(
                 &mut next_id,
                 "Runtime.evaluate",
@@ -2647,10 +2708,10 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
                     "expression": "window.__exportReport ? JSON.stringify(window.__exportReport) : null",
                     "returnByValue": true
                 }),
-                Some(&cdp_session),
+                Some(target_sid),
             );
             ws.send(WsMessage::Text(payload.into())).await.unwrap();
-            let reply = recv_reply(&mut ws, id).await;
+            let reply = recv_reply(&mut ws, &mut buffered_events, id).await;
             if let Some(raw) = reply["result"]["result"]["value"].as_str() {
                 break serde_json::from_str::<serde_json::Value>(raw).expect("parse report JSON");
             }
@@ -2659,7 +2720,7 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
 
     assert!(
         exceptions.is_empty(),
-        "standalone export must run without uncaught exceptions: {exceptions:?}"
+        "standalone export must run without uncaught exceptions: {exceptions:?}; logs={logs:?}"
     );
     assert_eq!(report["origin"], "null");
     assert_eq!(report["isPreview"], false);
@@ -2680,27 +2741,31 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
     );
 
     // Switch browser color scheme to light and verify `window.shaman.appearance` updates dynamically!
-    let (id, payload) = send_cdp(
-        &mut next_id,
-        "Emulation.setEmulatedMedia",
-        serde_json::json!({ "features": [{ "name": "prefers-color-scheme", "value": "light" }] }),
-        Some(&cdp_session),
-    );
-    ws.send(WsMessage::Text(payload.into())).await.unwrap();
-    let _ = recv_reply(&mut ws, id).await;
+    let (iframe_sid, iframe_ctx) = iframe_target.expect("iframe context");
+    for sid in [&cdp_session, &iframe_sid] {
+        let (id, payload) = send_cdp(
+            &mut next_id,
+            "Emulation.setEmulatedMedia",
+            serde_json::json!({ "features": [{ "name": "prefers-color-scheme", "value": "light" }] }),
+            Some(sid),
+        );
+        ws.send(WsMessage::Text(payload.into())).await.unwrap();
+        let _ = recv_reply(&mut ws, &mut buffered_events, id).await;
+    }
 
     let (id, payload) = send_cdp(
         &mut next_id,
         "Runtime.evaluate",
         serde_json::json!({
-            "contextId": iframe_context_id.expect("iframe context"),
+            "contextId": iframe_ctx,
             "expression": "window.shaman.appearance",
             "returnByValue": true
         }),
-        Some(&cdp_session),
+        Some(&iframe_sid),
     );
     ws.send(WsMessage::Text(payload.into())).await.unwrap();
-    let light_appearance = recv_reply(&mut ws, id).await["result"]["result"]["value"]
+    let light_appearance = recv_reply(&mut ws, &mut buffered_events, id).await["result"]["result"]
+        ["value"]
         .as_str()
         .unwrap_or("")
         .to_owned();

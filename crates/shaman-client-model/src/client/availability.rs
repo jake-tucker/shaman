@@ -468,6 +468,10 @@ impl ClientModel {
                 "This session has not started yet, so there is no visual source to view",
                 "Open a session to view visual source",
             ),
+            SemanticCommandId::VisualCopySource => self.require_open_session(
+                "This session has not started yet, so there is no visual source to copy",
+                "Open a session to copy visual source",
+            ),
             SemanticCommandId::QueuedPromptsOpen => {
                 if self.queued_ids().is_none_or(|queued| queued.is_empty()) {
                     CommandAvailability::Unavailable("No prompts are queued".to_owned())

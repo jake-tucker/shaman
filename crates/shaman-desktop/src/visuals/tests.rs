@@ -2542,6 +2542,9 @@ fn expanded_viewer_offers_view_source_copy_retry_and_save_as_html_controls() {
     );
     settle(&mut opened.rt);
     assert!(find(&opened.rt, VIEWER_SOURCE_ERROR_KEY).is_some());
+    let retry_btn = element(&opened.rt, VIEWER_SOURCE_RETRY_KEY);
+    assert_eq!(retry_btn.role, "button");
+    assert_eq!(retry_btn.label.as_deref(), Some("Try again, Build latency"));
     press(&mut opened.rt, VIEWER_SOURCE_RETRY_KEY);
     settle(&mut opened.rt);
     let retried = visual_document_fetches(&mut replies);
@@ -2603,4 +2606,48 @@ fn expanded_viewer_offers_view_source_copy_retry_and_save_as_html_controls() {
         Some("View source, Build latency")
     );
     assert!(find(&opened.rt, VIEWER_IMAGE_KEY).is_some());
+}
+
+#[test]
+fn visual_source_debug_scene_draws_non_executing_html_source_and_controls() {
+    let mut opened = crate::testing::opened();
+    pose(&mut opened.rt, "visual-source");
+    settle(&mut opened.rt);
+
+    let source_el = element(&opened.rt, VIEWER_SOURCE_KEY);
+    assert_eq!(source_el.role, "code");
+    assert_eq!(
+        source_el.label.as_deref(),
+        Some("HTML source: Build latency comparison")
+    );
+    assert!(!source_el.busy);
+
+    let save_btn = element(&opened.rt, VIEWER_SAVE_HTML_KEY);
+    assert_eq!(save_btn.role, "button");
+    assert_eq!(
+        save_btn.label.as_deref(),
+        Some("Save as HTML, Build latency comparison")
+    );
+
+    let toggle_btn = element(&opened.rt, VIEWER_VIEW_SOURCE_KEY);
+    assert_eq!(toggle_btn.role, "button");
+    assert_eq!(
+        toggle_btn.label.as_deref(),
+        Some("View preview, Build latency comparison")
+    );
+
+    let copy_btn = element(&opened.rt, VIEWER_COPY_SOURCE_KEY);
+    assert_eq!(copy_btn.role, "button");
+    assert_eq!(
+        copy_btn.label.as_deref(),
+        Some("Copy source, Build latency comparison")
+    );
+    press(&mut opened.rt, VIEWER_COPY_SOURCE_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.copied.borrow().len(), 1);
+    assert!(
+        opened.recorded.copied.borrow()[0].contains("<!DOCTYPE html>"),
+        "VisualCopySource semantic command copies authored HTML to clipboard"
+    );
+    assert_eq!(text_of(&opened.rt, VIEWER_STATUS_KEY), "Copied source");
 }

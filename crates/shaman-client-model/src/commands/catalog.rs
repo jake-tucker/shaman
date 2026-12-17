@@ -3864,6 +3864,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::VisualCopySource,
+        over_issues: OverIssues::Stands,
+        title: "Copy visual source",
+        reach: SemanticReach::Client,
+        description: "Copy the authored HTML source of a published visual",
+        only: Some(ClientKind::Desktop),
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::TextSelectionCopy,
         over_issues: OverIssues::Leaves,
         title: "Copy text selection",

@@ -791,6 +791,8 @@ pub enum SemanticCommandId {
     VisualSaveHtml,
     /// Inspects the authored HTML source of a published visual.
     VisualViewSource,
+    /// Copies the authored HTML source of the currently viewed published visual.
+    VisualCopySource,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1285,6 +1287,7 @@ impl SemanticCommandId {
             Self::VisualViewerClose => "visual.viewer.close",
             Self::VisualSaveHtml => "visual.export.html",
             Self::VisualViewSource => "visual.source.view",
+            Self::VisualCopySource => "visual.source.copy",
         }
     }
 }

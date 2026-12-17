@@ -289,6 +289,135 @@ impl SessionVisuals {
         let id = VisualId::parse_uri(uri)?;
         self.get(&id)
     }
+
+    /// Resolves a selector-only argument (`None`/empty for latest, a 1-based
+    /// numeric index, or a `VisualId`) against this Session's published
+    /// visuals. Shared by desktop and TUI `/export-visual` (`/export`).
+    pub fn select(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<&PublishedVisualEntry, VisualSelectionError> {
+        if self.entries.is_empty() {
+            return Err(VisualSelectionError::NoVisuals);
+        }
+        let Some(trimmed) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(self.entries.last().expect("non-empty entries"));
+        };
+        if is_numeric_selector(trimmed) {
+            return self.select_numeric(trimmed);
+        }
+        if let Some(id) = VisualId::parse(trimmed) {
+            return self
+                .get(&id)
+                .ok_or_else(|| VisualSelectionError::UnknownVisualId(trimmed.to_owned()));
+        }
+        if trimmed.starts_with("vis_") {
+            return Err(VisualSelectionError::UnknownVisualId(trimmed.to_owned()));
+        }
+        Err(VisualSelectionError::InvalidSelector {
+            selector: trimmed.to_owned(),
+            available: self.entries.len(),
+        })
+    }
+
+    /// Resolves a TUI `/export-visual` (`/export`) argument string of the form
+    /// `[<index> | <visual_id>] [<destination>]` against this Session's
+    /// published visuals.
+    ///
+    /// Numeric selectors (all ASCII digits, including `0` or out-of-range
+    /// numbers like `3` when only 2 visuals exist) and `vis_...` tokens are
+    /// always parsed as visual selectors and never fall through into file
+    /// destinations.
+    pub fn select_for_export<'a>(
+        &self,
+        raw_args: Option<&'a str>,
+    ) -> Result<(&PublishedVisualEntry, Option<&'a str>), VisualSelectionError> {
+        if self.entries.is_empty() {
+            return Err(VisualSelectionError::NoVisuals);
+        }
+        let Some(trimmed) = raw_args.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok((self.entries.last().expect("non-empty entries"), None));
+        };
+        let (first, rest) = split_first_token(trimmed);
+        let rest_opt = Some(rest.trim()).filter(|s| !s.is_empty());
+        if is_numeric_selector(first) {
+            let entry = self.select_numeric(first)?;
+            return Ok((entry, rest_opt));
+        }
+        if let Some(id) = VisualId::parse(first) {
+            let entry = self
+                .get(&id)
+                .ok_or_else(|| VisualSelectionError::UnknownVisualId(first.to_owned()))?;
+            return Ok((entry, rest_opt));
+        }
+        if first.starts_with("vis_") {
+            return Err(VisualSelectionError::UnknownVisualId(first.to_owned()));
+        }
+        Ok((
+            self.entries.last().expect("non-empty entries"),
+            Some(trimmed),
+        ))
+    }
+
+    fn select_numeric(&self, token: &str) -> Result<&PublishedVisualEntry, VisualSelectionError> {
+        let available = self.entries.len();
+        let Some(index) = token
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 1 && n <= available)
+        else {
+            return Err(VisualSelectionError::IndexOutOfRange {
+                requested: token.to_owned(),
+                available,
+            });
+        };
+        Ok(&self.entries[index - 1])
+    }
+}
+
+/// Why a `/export-visual` visual selector could not resolve against a
+/// Session's [`SessionVisuals`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VisualSelectionError {
+    NoVisuals,
+    IndexOutOfRange { requested: String, available: usize },
+    UnknownVisualId(String),
+    InvalidSelector { selector: String, available: usize },
+}
+
+impl VisualSelectionError {
+    /// Reader-facing refusal message suitable for both desktop and TUI notices.
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoVisuals => "No published visuals in this session.".to_owned(),
+            Self::IndexOutOfRange {
+                requested,
+                available,
+            } => format!(
+                "Visual index `{requested}` is out of range (1..={available} available). Use `/export-visual list` to see available visuals."
+            ),
+            Self::UnknownVisualId(id) => format!(
+                "Visual `{id}` is not in this session. Use `/export-visual list` to see available visuals."
+            ),
+            Self::InvalidSelector {
+                selector,
+                available,
+            } => format!(
+                "No published visual matched `{selector}` ({available} available; pass 1..={available} or a visual ID)."
+            ),
+        }
+    }
+}
+
+fn is_numeric_selector(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn split_first_token(text: &str) -> (&str, &str) {
+    match text.find(char::is_whitespace) {
+        Some(idx) => (&text[..idx], &text[idx..]),
+        None => (text, ""),
+    }
 }
 
 /// A complete labelled `shaman-visual` reference resolved against the owning
@@ -1376,5 +1505,100 @@ mod tests {
 
         assert!(SessionVisuals::of(&snapshot).is_empty());
         assert!(unplaced_turn_visuals(&snapshot).is_empty());
+    }
+
+    #[test]
+    fn session_visuals_selection_rejects_out_of_range_indices_without_path_fallthrough() {
+        let mut snapshot = empty_snapshot();
+        let turn = push_turn(&mut snapshot, TurnStatus::Completed);
+        let vis_1 = sample_visual("vis_11111111111111111111111111111111", "First");
+        let vis_2 = sample_visual("vis_22222222222222222222222222222222", "Second");
+
+        assert_eq!(
+            SessionVisuals::of(&snapshot).select(None),
+            Err(VisualSelectionError::NoVisuals)
+        );
+        assert_eq!(
+            SessionVisuals::of(&snapshot).select_for_export(None),
+            Err(VisualSelectionError::NoVisuals)
+        );
+
+        push_publish(&mut snapshot, turn, ActivityStatus::Completed, &vis_1);
+        push_publish(&mut snapshot, turn, ActivityStatus::Completed, &vis_2);
+        let catalog = SessionVisuals::of(&snapshot);
+
+        // Default selects latest visual.
+        assert_eq!(
+            catalog.select(None).unwrap().visual.visual_id,
+            vis_2.visual_id
+        );
+        assert_eq!(
+            catalog.select_for_export(None).unwrap(),
+            (&catalog.entries()[1], None)
+        );
+        // Valid 1-based index and ID resolve consistently for both desktop and TUI.
+        assert_eq!(
+            catalog.select(Some("1")).unwrap().visual.visual_id,
+            vis_1.visual_id
+        );
+        assert_eq!(
+            catalog
+                .select(Some(vis_1.visual_id.as_str()))
+                .unwrap()
+                .visual
+                .visual_id,
+            vis_1.visual_id
+        );
+        assert_eq!(
+            catalog.select_for_export(Some("1 out.html")).unwrap(),
+            (&catalog.entries()[0], Some("out.html"))
+        );
+        assert_eq!(
+            catalog
+                .select_for_export(Some(&format!("{} exports/", vis_2.visual_id)))
+                .unwrap(),
+            (&catalog.entries()[1], Some("exports/"))
+        );
+        // Out-of-range numeric index NEVER falls through as a destination path.
+        assert_eq!(
+            catalog.select_for_export(Some("3")),
+            Err(VisualSelectionError::IndexOutOfRange {
+                requested: "3".to_owned(),
+                available: 2,
+            })
+        );
+        assert_eq!(
+            catalog.select_for_export(Some("0 out.html")),
+            Err(VisualSelectionError::IndexOutOfRange {
+                requested: "0".to_owned(),
+                available: 2,
+            })
+        );
+        assert_eq!(
+            catalog.select(Some("3")),
+            Err(VisualSelectionError::IndexOutOfRange {
+                requested: "3".to_owned(),
+                available: 2,
+            })
+        );
+        // Unknown vis_ ID is refused cleanly without path fallthrough.
+        assert_eq!(
+            catalog.select_for_export(Some("vis_99999999999999999999999999999999")),
+            Err(VisualSelectionError::UnknownVisualId(
+                "vis_99999999999999999999999999999999".to_owned()
+            ))
+        );
+        // Non-selector path targets the latest visual for TUI export, while desktop selector-only rejects it.
+        assert_eq!(
+            catalog.select_for_export(Some("report.html")).unwrap(),
+            (&catalog.entries()[1], Some("report.html"))
+        );
+        assert_eq!(
+            catalog.select(Some("report.html")),
+            Err(VisualSelectionError::InvalidSelector {
+                selector: "report.html".to_owned(),
+                available: 2,
+            })
+        );
     }
 }

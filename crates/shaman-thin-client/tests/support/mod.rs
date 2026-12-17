@@ -135,6 +135,9 @@ struct Starting {
     /// Optional controlled preview runner for Broker `preview_visual` /
     /// `publish_visual` tests without launching a real headless browser.
     visual_preview_runner: Option<server::SharedVisualPreviewRunner>,
+    /// Optional visual preview config override (e.g. raising preview payload
+    /// bounds for large-still transport tests).
+    visual_preview: Option<shaman::visual_preview::VisualPreviewConfig>,
 }
 
 impl ServingServer {
@@ -217,6 +220,24 @@ impl ServingServer {
         .await
     }
 
+    /// [`Self::start_with_visual_runner`] with custom [`VisualPreviewConfig`]
+    /// bounds (for exercising large visual still transfers past picture limits).
+    pub async fn start_with_visual_runner_and_config(
+        channel: &str,
+        runner: Arc<dyn shaman::visual_preview::VisualPreviewRunner>,
+        visual_preview: shaman::visual_preview::VisualPreviewConfig,
+    ) -> Self {
+        Self::starting(
+            channel,
+            Starting {
+                visual_preview_runner: Some(server::SharedVisualPreviewRunner(runner)),
+                visual_preview: Some(visual_preview),
+                ..Starting::default()
+            },
+        )
+        .await
+    }
+
     async fn starting(channel: &str, starting: Starting) -> Self {
         let Starting {
             offers_a_model,
@@ -224,6 +245,7 @@ impl ServingServer {
             acp,
             heeds_remotes_closely,
             visual_preview_runner,
+            visual_preview,
         } = starting;
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
@@ -251,6 +273,7 @@ impl ServingServer {
             shutdown_grace: Duration::from_millis(5),
             invite_ttl: invite_ttl.unwrap_or(defaults.invite_ttl),
             visual_preview_runner,
+            visual_preview: visual_preview.unwrap_or(defaults.visual_preview),
             ..defaults
         }
         .without_scheduled_worktree_reclaim()

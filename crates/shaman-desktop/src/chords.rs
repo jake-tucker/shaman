@@ -639,6 +639,7 @@ impl Window {
             SemanticCommandId::VisualViewerClose => self.run_visual_viewer_close_command(tx),
             SemanticCommandId::VisualSaveHtml => self.run_visual_save_html_command(tx),
             SemanticCommandId::VisualViewSource => self.run_visual_view_source_command(),
+            SemanticCommandId::VisualCopySource => self.run_visual_copy_source_command(tx),
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

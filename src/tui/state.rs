@@ -11381,7 +11381,8 @@ impl Application {
             | SemanticCommandId::VisualOpen
             | SemanticCommandId::VisualRestart
             | SemanticCommandId::VisualViewerClose
-            | SemanticCommandId::VisualViewSource => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::VisualViewSource
+            | SemanticCommandId::VisualCopySource => Ok(ApplicationTransition::Continue),
             SemanticCommandId::VisualSaveHtml => {
                 Ok(self.run_visual_export_command(invocation.subject))
             }
