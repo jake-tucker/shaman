@@ -765,6 +765,22 @@ pub fn agent_message_items(
         .collect()
 }
 
+/// The items the agent Message standing under the id `message` is, whose
+/// Markdown is `markdown`, segmented against `visuals` by the same visual
+/// placement pipeline as a live Session. Exported so that fake conversations
+/// exercise inline placement, inline links, and unresolved link fallbacks.
+#[uniffi::export]
+pub fn agent_message_items_with_visuals(
+    message: &str,
+    markdown: &str,
+    model: Option<String>,
+    visuals: Vec<VisualPreview>,
+) -> Vec<ConversationItem> {
+    let catalog =
+        SessionVisuals::from_results(visuals.iter().filter_map(VisualPreview::to_published));
+    agent_message_items_for_visuals(message, markdown, model, &catalog)
+}
+
 /// Escapes Markdown syntax characters in an unresolved visual link label so
 /// Swift renders it as plain readable prose with no live link.
 pub(crate) fn escape_plain_markdown_label(label: &str) -> String {

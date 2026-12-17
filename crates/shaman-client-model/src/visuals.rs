@@ -273,6 +273,24 @@ impl SessionVisuals {
         Self { entries, by_id }
     }
 
+    pub fn from_results(results: impl IntoIterator<Item = PublishVisualResult>) -> Self {
+        let mut entries = Vec::new();
+        let mut by_id = HashMap::new();
+        for visual in results {
+            if by_id.contains_key(&visual.visual_id) {
+                continue;
+            }
+            let index = entries.len();
+            by_id.insert(visual.visual_id.clone(), index);
+            entries.push(PublishedVisualEntry {
+                activity_id: ActivityId::new(),
+                turn_id: TurnId::new(),
+                visual,
+            });
+        }
+        Self { entries, by_id }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

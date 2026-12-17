@@ -1432,20 +1432,18 @@ final class SessionModel {
   }
 
   private func followFrame() async {
-    var wasUnreachable = false
-    var wasWithheld = false
+    var wasReachable: Bool?
+    var wasReadable: Bool?
     for await frame in opened.frame() {
       self.frame = frame
-      let isUnreachable = frame.composer?.unreachable != nil
-      let isWithheld = frame.withheld != nil
-      if wasUnreachable && !isUnreachable {
+      if wasReachable == false && frame.serverReachable {
         visualStills.retryTransientFailures()
       }
-      if wasWithheld && !isWithheld {
+      if wasReadable == false && frame.sessionsReadable {
         visualStills.retryForbiddenFailures()
       }
-      wasUnreachable = isUnreachable
-      wasWithheld = isWithheld
+      wasReachable = frame.serverReachable
+      wasReadable = frame.sessionsReadable
       forgetSettled(frame)
       if frame.gone != nil {
         whenGone?()
@@ -1557,8 +1555,22 @@ final class SessionModel {
   }
 
   /// Opens the expanded still viewer for a known published visual in this Session when invoked from a `shaman-visual:`
-  /// link inside an agent block.
-  func openVisual(id visualID: String, using coordinator: VisualViewerCoordinator) {
+  /// link inside an agent block in either Turn work or the main Conversation, preserving the originating card's anchor
+  /// ID for VoiceOver focus restoration.
+  func openVisual(
+    id visualID: String,
+    using coordinator: VisualViewerCoordinator,
+    workItems: [WorkItem] = []
+  ) {
+    if let match = workItems.first(where: { item in
+      if case .visual(let preview) = item.kind {
+        return preview.visualId == visualID
+      }
+      return false
+    }), case .visual(let preview) = match.kind {
+      coordinator.open(originID: match.id, preview: preview, stillStore: visualStills)
+      return
+    }
     guard
       let match = conversation.rows.first(where: { item in
         if case .visual(let preview, _, _) = item.kind {

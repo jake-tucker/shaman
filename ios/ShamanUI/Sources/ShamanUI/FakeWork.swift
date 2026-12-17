@@ -117,7 +117,7 @@
           title: "Worked for 52s",
           items: [
             row("read-latency", .toolCall, "Read metrics/latency.json", tone: .succeeded),
-            agent("visual-note", "Captured a mid-turn flamegraph before tuning lock contention."),
+            agent("visual-note", FakeConversation.visualWorkMarkdown),
             WorkItem(id: "work-visual", kind: .visual(preview: FakeConversation.workVisualPreview)),
             row("edit-cache", .fileChange, "Edited src/cache.rs", tone: .succeeded),
           ], empty: nil)
@@ -156,7 +156,8 @@
       return WorkItem(
         id: itemID,
         kind: .agentMessage(
-          markdown: markdown, blocks: agentBlocks(message: itemID, markdown: markdown), streaming: false))
+          message: itemID, markdown: markdown, blocks: agentBlocks(message: itemID, markdown: markdown),
+          streaming: false))
     }
 
     private static func prose(_ heading: String? = nil, _ body: String) -> DetailSection {

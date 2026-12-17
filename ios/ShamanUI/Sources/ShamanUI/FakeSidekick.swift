@@ -91,7 +91,8 @@
       return SessionFrame(
         title: subagent.title, place: "\(subagent.name) · \(subagent.model)", tags: [], gone: nil, bar: nil,
         composer: nil, withheld: nil,
-        queued: [], intervention: nil, tree: button, watchControls: nil, waiting: [], steppedBack: false)
+        queued: [], intervention: nil, tree: button, watchControls: nil, waiting: [], steppedBack: false,
+        serverReachable: true, sessionsReadable: true)
     }
 
     /// The button the tree is opened by.

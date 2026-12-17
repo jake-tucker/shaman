@@ -110,17 +110,17 @@ struct VisualPreviewTests {
       }
       switch visualID {
       case "v-unreachable":
-        if attempt == 1 { throw .Unreachable(message: "That server did not answer") }
+        if attempt == 1 { throw .Unreachable(message: visualErrorWords().unreachable) }
         return VisualPayload(mimeType: "image/png", bytes: png)
       case "v-forbidden":
-        if attempt == 1 { throw .Forbidden(message: "Your access to this server is paused") }
+        if attempt == 1 { throw .Forbidden(message: visualErrorWords().forbidden) }
         return VisualPayload(mimeType: "image/png", bytes: png)
       case "v-behind":
-        throw .Behind(message: "Update that server to read visual previews")
+        throw .Behind(message: visualErrorWords().serverTooOld)
       case "v-missing":
-        throw .NotFound(message: "That visual is no longer available")
+        throw .NotFound(message: visualErrorWords().notFound)
       default:
-        throw .TooLarge(message: "That visual preview is too large")
+        throw .TooLarge(message: visualErrorWords().tooLarge)
       }
     }
 
@@ -272,20 +272,335 @@ struct VisualPreviewTests {
     let retried = try await opened.visualStill(FakeConversation.retryVisualID)
     #expect(UIImage(data: retried.bytes) != nil)
 
-    // Deterministic non-retryable errors preserve classification.
-    for (id, expectedRetry) in [
-      ("visual-forbidden", false),
-      ("visual-behind", false),
-      ("visual-too-large", false),
-      ("visual-missing", false),
+    // Deterministic non-retryable errors match core words and preserve classification.
+    let expectedWords = visualErrorWords()
+    for (id, expectedRetry, expectedMessage) in [
+      ("visual-forbidden", false, expectedWords.forbidden),
+      ("visual-behind", false, expectedWords.serverTooOld),
+      ("visual-too-large", false, expectedWords.tooLarge),
+      ("visual-missing", false, expectedWords.notFound),
     ] {
       do {
         _ = try await opened.visualStill(id)
         Issue.record("expected \(id) to throw")
       } catch {
         #expect(error.canRetry == expectedRetry, "unexpected canRetry for \(id)")
-        #expect(!error.message.isEmpty)
+        #expect(error.message == expectedMessage, "expected core wording for \(id)")
       }
     }
+    #expect(expectedWords.serverTooOld.contains("update Shaman there"))
+    #expect(!expectedWords.serverTooOld.lowercased().contains("version"))
+    #expect(!expectedWords.serverTooOld.lowercased().contains("floor"))
+  }
+
+  @Test("FakeConversation visuals scenario uses core cutting for placed visuals, inline links, and unresolved labels")
+  func fakeConversationCoreCutting() {
+    let items = FakeConversation.items(.visuals)
+    #expect(
+      items.contains { item in
+        if case .visual(let preview, let message, _) = item.kind {
+          return preview.visualId == FakeConversation.placedVisualID && message == "message:answer"
+        }
+        return false
+      })
+    #expect(
+      items.contains { item in
+        if case .agentBlock(_, _, _, let markdown, _, _) = item.kind {
+          return markdown.contains("shaman-visual:\(FakeConversation.placedVisualID)")
+        }
+        return false
+      },
+      "inline shaman-visual link inside prose should stay clickable to exercise onOpenVisual")
+    #expect(
+      items.contains { item in
+        if case .agentBlock(_, _, _, let markdown, _, _) = item.kind {
+          return markdown.contains("Draft spike snapshot") && !markdown.contains("shaman-visual:visual-unresolved")
+        }
+        return false
+      },
+      "standalone unresolved visual link should degrade to plain label without URI")
+  }
+
+  @Test(
+    "AgentBlockView resolves shaman-visual links strictly via Rust core and preserves origin across Conversation and Turn work"
+  )
+  func visualLinkTapAndOriginPreservation() async throws {
+    var openedIDs: [String] = []
+    var fallbackURLs: [URL] = []
+
+    let cases: [(String, String?, Bool)] = [
+      ("shaman-visual:visual-placed", "visual-placed", false),
+      ("shaman-visual://visual-placed", "visual-placed", false),
+      ("shaman-visual:visual-placed?x=1", nil, false),
+      ("shaman-visual:visual-placed#frag", nil, false),
+      ("shaman-visual://visual-placed/extra", nil, false),
+      ("https://example.com/docs", nil, true),
+    ]
+    for (raw, expectedVisual, expectsFallback) in cases {
+      let url = try #require(URL(string: raw))
+      openedIDs.removeAll()
+      fallbackURLs.removeAll()
+      AgentBlockView.handleLink(
+        url,
+        onOpenVisual: { openedIDs.append($0) },
+        fallback: { fallbackURLs.append($0) })
+      #expect(openedIDs == (expectedVisual.map { [$0] } ?? []), "unexpected visual ID for \(raw)")
+      #expect(fallbackURLs == (expectsFallback ? [url] : []), "unexpected fallback for \(raw)")
+    }
+
+    // Exercise SessionModel.openVisual from both Conversation and Turn work.
+    let window = FakeCore(.visuals).window(kept: nil)
+    let model = SessionModel(core: window, session: FakeConversation.visualSessionID)
+    let followTask = Task { await model.follow() }
+    defer {
+      followTask.cancel()
+      model.close()
+    }
+
+    let loadedRows = try await waitUntil {
+      model.conversation.rows.contains {
+        if case .visual(let preview, _, _) = $0.kind {
+          return preview.visualId == FakeConversation.placedVisualID
+        }
+        return false
+      }
+    }
+    #expect(loadedRows)
+
+    let coordinator = VisualViewerCoordinator()
+    model.openVisual(id: FakeConversation.placedVisualID, using: coordinator)
+    #expect(coordinator.presented?.preview.visualId == FakeConversation.placedVisualID)
+    #expect(coordinator.presented?.originID == "message:answer#visual:\(FakeConversation.placedVisualID)#0")
+
+    coordinator.dismiss()
+    let workItems = [
+      WorkItem(id: "work-visual", kind: .visual(preview: FakeConversation.workVisualPreview))
+    ]
+    model.openVisual(id: FakeConversation.workVisualID, using: coordinator, workItems: workItems)
+    #expect(coordinator.presented?.preview.visualId == FakeConversation.workVisualID)
+    #expect(coordinator.presented?.originID == "work-visual")
+  }
+
+  @Test("SessionModel retries Forbidden stills when paused transitions to read-only even while withheld stays non-nil")
+  func pausedToReadOnlyRetriesForbiddenStills() async throws {
+    let png = makeSamplePNG()
+    let readable = Atomic<Bool>(false)
+    let scripted = ScriptedOpenedSession(
+      reference: "workstation-key/paused-to-ro",
+      fetchStill: { (_: String) async throws(VisualFetchError) in
+        if !readable.load(ordering: .relaxed) {
+          throw .Forbidden(message: visualErrorWords().forbidden)
+        }
+        return VisualPayload(mimeType: "image/png", bytes: png)
+      })
+    let window = FakeCore(.visuals).window(kept: nil)
+    let model = SessionModel(core: window, route: SessionRoute(session: scripted.reference), opened: scripted)
+    let followTask = Task { await model.follow() }
+    defer {
+      followTask.cancel()
+      model.close()
+    }
+
+    scripted.emitFrame(
+      makeScriptedFrame(
+        composer: nil,
+        withheld: "Access is paused",
+        serverReachable: true,
+        sessionsReadable: false))
+    let sawPaused = try await waitUntil { model.frame?.sessionsReadable == false }
+    #expect(sawPaused)
+
+    model.visualStills.loadIfNeeded("v-1")
+    let sawForbidden = try await waitUntil {
+      if case .failed(.Forbidden) = model.visualStills.entry(for: "v-1") { return true }
+      return false
+    }
+    #expect(sawForbidden)
+
+    // Transition paused -> read-only: withheld remains non-nil, but sessionsReadable flips to true.
+    readable.store(true, ordering: .relaxed)
+    scripted.emitFrame(
+      makeScriptedFrame(
+        composer: nil,
+        withheld: "Read-only access on workstation",
+        serverReachable: true,
+        sessionsReadable: true))
+
+    let recovered = try await waitUntil {
+      if case .loaded = model.visualStills.entry(for: "v-1") { return true }
+      return false
+    }
+    #expect(recovered)
+    #expect(model.frame?.withheld != nil)
+  }
+
+  @Test(
+    "SessionModel retries Unreachable stills on disconnect and reconnect for subagent or read-only sessions without a composer"
+  )
+  func subagentDisconnectReconnectRetriesUnreachableStills() async throws {
+    let png = makeSamplePNG()
+    let reachable = Atomic<Bool>(false)
+    let scripted = ScriptedOpenedSession(
+      reference: "workstation-key/subagent-reconnect",
+      fetchStill: { (_: String) async throws(VisualFetchError) in
+        if !reachable.load(ordering: .relaxed) {
+          throw .Unreachable(message: visualErrorWords().unreachable)
+        }
+        return VisualPayload(mimeType: "image/png", bytes: png)
+      })
+    let window = FakeCore(.visuals).window(kept: nil)
+    let model = SessionModel(core: window, route: SessionRoute(session: scripted.reference), opened: scripted)
+    let followTask = Task { await model.follow() }
+    defer {
+      followTask.cancel()
+      model.close()
+    }
+
+    // Subagent frame has no composer and starts disconnected.
+    scripted.emitFrame(
+      makeScriptedFrame(
+        composer: nil,
+        withheld: nil,
+        serverReachable: false,
+        sessionsReadable: true))
+    let sawDisconnected = try await waitUntil { model.frame?.serverReachable == false }
+    #expect(sawDisconnected)
+    #expect(model.frame?.composer == nil)
+
+    model.visualStills.loadIfNeeded("v-sub")
+    let sawUnreachable = try await waitUntil {
+      if case .failed(.Unreachable) = model.visualStills.entry(for: "v-sub") { return true }
+      return false
+    }
+    #expect(sawUnreachable)
+
+    // Reconnect: still no composer, serverReachable flips to true.
+    reachable.store(true, ordering: .relaxed)
+    scripted.emitFrame(
+      makeScriptedFrame(
+        composer: nil,
+        withheld: nil,
+        serverReachable: true,
+        sessionsReadable: true))
+
+    let recovered = try await waitUntil {
+      if case .loaded = model.visualStills.entry(for: "v-sub") { return true }
+      return false
+    }
+    #expect(recovered)
+  }
+}
+
+private func makeScriptedFrame(
+  composer: Composer?,
+  withheld: String?,
+  serverReachable: Bool,
+  sessionsReadable: Bool
+) -> SessionFrame {
+  SessionFrame(
+    title: "Scripted",
+    place: "workstation",
+    tags: [],
+    gone: nil,
+    bar: nil,
+    composer: composer,
+    withheld: withheld,
+    queued: [],
+    intervention: nil,
+    tree: nil,
+    watchControls: nil,
+    waiting: [],
+    steppedBack: false,
+    serverReachable: serverReachable,
+    sessionsReadable: sessionsReadable)
+}
+
+private final class ScriptedOpenedSession: OpenedSession {
+  let reference: String
+  private let fetchStill: @Sendable (String) async throws(VisualFetchError) -> VisualPayload
+  private let frameContinuations = Mutex<[UUID: AsyncStream<SessionFrame>.Continuation]>([:])
+  private let latestFrame = Mutex<SessionFrame?>(nil)
+
+  init(
+    reference: String,
+    fetchStill: @escaping @Sendable (String) async throws(VisualFetchError) -> VisualPayload
+  ) {
+    self.reference = reference
+    self.fetchStill = fetchStill
+  }
+
+  func emitFrame(_ frame: SessionFrame) {
+    latestFrame.withLock { $0 = frame }
+    let continuations = frameContinuations.withLock { Array($0.values) }
+    for continuation in continuations {
+      continuation.yield(frame)
+    }
+  }
+
+  func tryAgain() async throws(ActError) {}
+
+  func frame() -> AsyncStream<SessionFrame> {
+    let id = UUID()
+    return AsyncStream(bufferingPolicy: .unbounded) { continuation in
+      if let current = latestFrame.withLock({ $0 }) {
+        continuation.yield(current)
+      }
+      frameContinuations.withLock { $0[id] = continuation }
+      continuation.onTermination = { [weak self] _ in
+        _ = self?.frameContinuations.withLock { $0.removeValue(forKey: id) }
+      }
+    }
+  }
+
+  func conversation() -> AsyncStream<ConversationChange> {
+    AsyncStream { $0.yield(.whole(items: [])) }
+  }
+
+  func work(_ turn: String?) -> AsyncStream<TurnWork> {
+    AsyncStream { $0.yield(TurnWork(title: "", items: [], empty: nil)) }
+  }
+
+  func detail(_ activity: String) -> AsyncStream<ActivityDetail> {
+    AsyncStream { $0.yield(ActivityDetail(title: "", facts: [], sections: [])) }
+  }
+
+  func tree() -> AsyncStream<SubagentTree> {
+    AsyncStream { $0.yield(SubagentTree(title: "Subagents", count: nil, loading: nil, failed: nil, rows: [])) }
+  }
+
+  func updateWatches(_ action: WatchAction) async throws(ActError) {}
+  func dismissWatches() {}
+  func stopSubagent(_ session: String) async throws(ActError) {}
+
+  func close() {
+    let continuations = frameContinuations.withLock { map -> [AsyncStream<SessionFrame>.Continuation] in
+      let all = Array(map.values)
+      map.removeAll()
+      return all
+    }
+    for continuation in continuations {
+      continuation.finish()
+    }
+  }
+
+  func send(_ text: String) async throws(ActError) {}
+  func queue(_ text: String) async throws(ActError) {}
+  func steerNow(_ prompt: String) async throws(ActError) {}
+  func cancelQueued(_ prompt: String) async throws(ActError) {}
+  func lowerPosture() async throws(ActError) {}
+  func stop() async throws(ActError) {}
+  func decide(_ approval: String, _ decision: DecisionKind) async throws(ActError) {}
+  func answer(_ questionnaire: String, _ answers: [GivenAnswer]) async throws(ActError) {}
+  func decline(_ questionnaire: String) async throws(ActError) {}
+  func dismiss() {}
+  func review() {}
+  func messageMarkdown(_ message: String) -> String? { nil }
+
+  func visualSummary(_ visualID: String) async throws(VisualFetchError) -> VisualSummary {
+    throw .NotFound(message: visualErrorWords().notFound)
+  }
+
+  func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+    try await fetchStill(visualID)
   }
 }

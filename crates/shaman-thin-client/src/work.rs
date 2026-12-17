@@ -68,6 +68,10 @@ pub enum WorkKind {
     /// pipeline as Conversation Messages so diagrams, reference links, and
     /// toggle IDs agree across both views.
     AgentMessage {
+        /// The parent Message id (`message:<id>`) shared across every split
+        /// part when inline visuals divide an intermediate Agent Message, so
+        /// Copy Markdown always copies the full Message.
+        message: String,
         markdown: String,
         blocks: Vec<AgentBlock>,
         streaming: bool,
@@ -323,8 +327,9 @@ pub(crate) fn turn_work(
                     if !may_mention_visual_uri(&message.content) {
                         let blocks = agent_blocks(&id, &message.content);
                         items.push(WorkItem {
-                            id,
+                            id: id.clone(),
                             kind: WorkKind::AgentMessage {
+                                message: id,
                                 markdown: message.content.clone(),
                                 blocks,
                                 streaming,
@@ -348,6 +353,7 @@ pub(crate) fn turn_work(
                                     items.push(WorkItem {
                                         id: part_id,
                                         kind: WorkKind::AgentMessage {
+                                            message: id.clone(),
                                             markdown: segment_md,
                                             blocks,
                                             streaming,
@@ -387,6 +393,7 @@ pub(crate) fn turn_work(
                                     items.push(WorkItem {
                                         id: part_id,
                                         kind: WorkKind::AgentMessage {
+                                            message: id.clone(),
                                             markdown: label,
                                             blocks: vec![block],
                                             streaming,

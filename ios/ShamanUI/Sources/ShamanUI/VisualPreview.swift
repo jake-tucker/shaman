@@ -350,7 +350,6 @@ public struct VisualPreviewCard: View {
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @State private var fallbackViewer = VisualViewerCoordinator()
   @State private var expandAnchor = VisualAnchorBox()
-  @State private var stageWidth: CGFloat = 0
   @AccessibilityFocusState private var expandFocused: Bool
 
   public init(
@@ -372,10 +371,6 @@ public struct VisualPreviewCard: View {
   public var body: some View {
     let words = visualWords()
     let entry = stillStore.entry(for: preview.visualId)
-    let stageHeight = VisualPreviewLayout.stageHeight(
-      for: preview,
-      availableWidth: stageWidth,
-      compactVertical: verticalSizeClass == .compact)
 
     VStack(alignment: .leading, spacing: 8) {
       if let model {
@@ -397,13 +392,7 @@ public struct VisualPreviewCard: View {
         }
       }
 
-      stage(entry: entry, height: stageHeight, words: words)
-        .background(
-          GeometryReader { proxy in
-            Color.clear
-              .onAppear { stageWidth = proxy.size.width }
-              .onChange(of: proxy.size.width) { _, newWidth in stageWidth = newWidth }
-          })
+      stage(entry: entry, words: words)
 
       if let note = preview.truncatedNote, case .loaded = entry {
         Text(verbatim: note)
@@ -476,38 +465,42 @@ public struct VisualPreviewCard: View {
   }
 
   @ViewBuilder
-  private func stage(entry: VisualStillStore.Entry, height: CGFloat, words: VisualWords) -> some View {
+  private func stage(entry: VisualStillStore.Entry, words: VisualWords) -> some View {
+    let compactVertical = verticalSizeClass == .compact
     switch entry {
     case .idle, .loading:
-      VStack(spacing: 8) {
-        ProgressView()
-          .controlSize(.regular)
-        Text(verbatim: words.loading)
-          .font(.caption)
-          .foregroundStyle(.secondary)
+      VisualPreviewStageLayout(preview: preview, compactVertical: compactVertical) {
+        VStack(spacing: 8) {
+          ProgressView()
+            .controlSize(.regular)
+          Text(verbatim: words.loading)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("visual.loading")
       }
-      .frame(maxWidth: .infinity)
-      .frame(height: height)
-      .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-      .accessibilityElement(children: .combine)
-      .accessibilityIdentifier("visual.loading")
 
     case .loaded(let still):
-      Button(action: openViewer) {
-        Image(uiImage: still.image)
-          .resizable()
-          .aspectRatio(contentMode: .fit)
-          .frame(maxWidth: .infinity, maxHeight: height)
-          .clipShape(RoundedRectangle(cornerRadius: 8))
+      VisualPreviewStageLayout(preview: preview, compactVertical: compactVertical) {
+        Button(action: openViewer) {
+          Image(uiImage: still.image)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityLabel(preview.title)
+        .accessibilityValue(preview.description)
+        .accessibilityHint(words.expandHint)
+        .accessibilityAddTraits(.isImage)
+        .accessibilityIdentifier("visual.still")
       }
-      .buttonStyle(.plain)
-      .frame(maxWidth: .infinity)
-      .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-      .accessibilityLabel(preview.title)
-      .accessibilityValue(preview.description)
-      .accessibilityHint(words.expandHint)
-      .accessibilityAddTraits(.isImage)
-      .accessibilityIdentifier("visual.still")
 
     case .failed(let error):
       failureView(
@@ -572,5 +565,28 @@ public struct VisualPreviewCard: View {
 
   private func openViewer() {
     activeViewer.open(originID: originID, preview: preview, stillStore: stillStore)
+  }
+}
+
+/// Sizes a visual preview stage synchronously from the proposed row width so loading placeholders and loaded stills
+/// hold the exact same clamped aspect-ratio box on the first layout pass without storing width in `@State`.
+private struct VisualPreviewStageLayout: Layout {
+  let preview: VisualPreview
+  let compactVertical: Bool
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let width = proposal.width ?? 320
+    let height = VisualPreviewLayout.stageHeight(
+      for: preview,
+      availableWidth: width,
+      compactVertical: compactVertical)
+    return CGSize(width: width, height: height)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let size = ProposedViewSize(width: bounds.width, height: bounds.height)
+    for subview in subviews {
+      subview.place(at: bounds.origin, proposal: size)
+    }
   }
 }

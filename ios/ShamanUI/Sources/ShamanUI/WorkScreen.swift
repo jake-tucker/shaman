@@ -65,14 +65,17 @@ struct TurnWorkScreen: View {
             WorkRowView(row: row)
               .accessibilityIdentifier("work.row")
           }
-        case .agentMessage(let markdown, let blocks, _):
+        case .agentMessage(let message, let markdown, let blocks, _):
           WorkAgentBlocksView(
             blocks: blocks,
-            resolveMarkdown: { session.messageMarkdown(for: item.id) ?? markdown },
+            resolveMarkdown: { session.messageMarkdown(for: message) ?? markdown },
             scopeID: item.id,
             toggles: session.mermaidToggles,
             onOpenVisual: { visualID in
-              session.openVisual(id: visualID, using: visualViewer ?? session.visualViewer)
+              session.openVisual(
+                id: visualID,
+                using: visualViewer ?? session.visualViewer,
+                workItems: work?.items ?? [])
             }
           )
           .accessibilityIdentifier("work.agentMessage")

@@ -146,7 +146,7 @@ struct VisualHostedTests {
     let png = makeHostedPNG(width: 880, height: 1200)
     let store = VisualStillStore { (_: String) async throws(VisualFetchError) in
       if attempts.add(1, ordering: .relaxed).newValue == 1 {
-        throw .Unreachable(message: "That server did not answer")
+        throw .Unreachable(message: visualErrorWords().unreachable)
       }
       return VisualPayload(mimeType: "image/png", bytes: png)
     }

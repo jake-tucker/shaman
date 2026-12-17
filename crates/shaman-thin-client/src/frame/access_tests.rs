@@ -367,3 +367,43 @@ fn a_workflow_watch_can_be_stopped_without_permission_to_start_one() {
             .is_none()
     );
 }
+
+#[test]
+fn frame_reports_server_reachability_and_session_readability_for_every_session_shape() {
+    let top = working();
+    let paused = framed(PeerGrant::new([], PostureCeiling::Ask), Some(&top), None);
+    assert!(paused.server_reachable);
+    assert!(!paused.sessions_readable);
+
+    let read_only = framed(PeerGrantPreset::Observe.grant(), Some(&top), None);
+    assert!(read_only.server_reachable);
+    assert!(read_only.sessions_readable);
+    assert!(read_only.withheld.is_some());
+
+    let read_only_cut = framed(
+        PeerGrantPreset::Observe.grant(),
+        Some(&top),
+        Some(Cut::Unreachable),
+    );
+    assert!(!read_only_cut.server_reachable);
+    assert!(read_only_cut.sessions_readable);
+
+    let beneath = InTree {
+        subagent: true,
+        ..InTree::default()
+    };
+    let subagent_cut = framed_in(
+        PeerGrantPreset::Full.grant(),
+        Some(&top),
+        Some(Cut::Unreachable),
+        &beneath,
+    );
+    assert!(subagent_cut.composer.is_none());
+    assert!(!subagent_cut.server_reachable);
+    assert!(subagent_cut.sessions_readable);
+
+    let subagent_back = framed_in(PeerGrantPreset::Full.grant(), Some(&top), None, &beneath);
+    assert!(subagent_back.composer.is_none());
+    assert!(subagent_back.server_reachable);
+    assert!(subagent_back.sessions_readable);
+}

@@ -572,7 +572,8 @@
       let gone = SessionFrame(
         title: "", place: "", tags: [], gone: "This session no longer exists", bar: nil, composer: nil, withheld: nil,
         queued: [],
-        intervention: nil, tree: nil, watchControls: nil, waiting: [], steppedBack: false)
+        intervention: nil, tree: nil, watchControls: nil, waiting: [], steppedBack: false,
+        serverReachable: false, sessionsReadable: false)
       // Only the workstation's Agents run on the ACP Provider.
       let steers = !(onAnAcpProvider && found?.remote == "workstation")
       var listed = found?.frame(originNamed: remotes.count > 1, unreachable: cut, steers: steers, now: Date())
