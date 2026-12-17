@@ -76,7 +76,7 @@ class VisualGuidesTests(unittest.TestCase):
                         "provenance": {
                             "source_kind": "shaman_original",
                             "review_notes": "Reviewed.",
-                            "license_spdx": "Shaman",
+                            "license_spdx": "MIT",
                             "attribution": "Shaman Contributors",
                         },
                     }
@@ -89,6 +89,16 @@ class VisualGuidesTests(unittest.TestCase):
                 visual_guides.validate_manifest_and_files(guides_dir, libs_dir=None),
                 [],
             )
+
+            # `official_llm_docs` without pinned source_doc URL/revision/SHA-256 is rejected.
+            bad_prov = visual_guides.load_json(guides_dir / "manifest.json")
+            bad_prov["topics"][0]["provenance"]["source_kind"] = "official_llm_docs"
+            visual_guides.save_manifest(guides_dir, bad_prov)
+            prov_errors = visual_guides.validate_manifest_and_files(guides_dir, libs_dir=None)
+            self.assertTrue(any("source_doc_url" in err for err in prov_errors))
+            self.assertTrue(any("source_doc_sha256" in err for err in prov_errors))
+            bad_prov["topics"][0]["provenance"]["source_kind"] = "shaman_original"
+            visual_guides.save_manifest(guides_dir, bad_prov)
 
             # Tampering breaks hash verification.
             (guides_dir / "topics" / "mermaid.md").write_bytes(b"# Mermaid\n\nTampered.\n")

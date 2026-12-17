@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_only};
-use crate::{broker::BrokerProfile, visual_preview::sha256_hex};
+use crate::{
+    broker::BrokerProfile, preview_browser::manifest::is_valid_sha256_hex,
+    visual_preview::sha256_hex,
+};
 
 const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 const MANIFEST_FILENAME: &str = "manifest.json";
@@ -123,6 +126,12 @@ struct GuideLibraryPin {
 struct GuideProvenanceSpec {
     source_kind: String,
     review_notes: String,
+    #[serde(default)]
+    source_doc_url: Option<String>,
+    #[serde(default)]
+    source_doc_revision: Option<String>,
+    #[serde(default)]
+    source_doc_sha256: Option<String>,
     #[serde(default)]
     upstream_url: Option<String>,
     #[serde(default)]
@@ -367,6 +376,52 @@ impl VisualGuideCatalog {
                     spec.id
                 )));
             }
+            let requires_source_doc = matches!(
+                spec.provenance.source_kind.as_str(),
+                "official_skill" | "official_llm_docs" | "official_library_docs"
+            );
+            if requires_source_doc || spec.provenance.source_doc_url.is_some() {
+                let valid = spec
+                    .provenance
+                    .source_doc_url
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with("https://"));
+                if !valid {
+                    return Err(GuideCatalogError(format!(
+                        "visual guide topic `{}` must declare an HTTPS source_doc_url for \
+                         source_kind `{}`",
+                        spec.id, spec.provenance.source_kind
+                    )));
+                }
+            }
+            if requires_source_doc || spec.provenance.source_doc_revision.is_some() {
+                let valid = spec
+                    .provenance
+                    .source_doc_revision
+                    .as_deref()
+                    .is_some_and(|rev| !rev.trim().is_empty());
+                if !valid {
+                    return Err(GuideCatalogError(format!(
+                        "visual guide topic `{}` must declare a non-empty source_doc_revision for \
+                         source_kind `{}`",
+                        spec.id, spec.provenance.source_kind
+                    )));
+                }
+            }
+            if requires_source_doc || spec.provenance.source_doc_sha256.is_some() {
+                let valid = spec
+                    .provenance
+                    .source_doc_sha256
+                    .as_deref()
+                    .is_some_and(is_valid_sha256_hex);
+                if !valid {
+                    return Err(GuideCatalogError(format!(
+                        "visual guide topic `{}` must declare a valid lowercase SHA-256 \
+                         source_doc_sha256 for source_kind `{}`",
+                        spec.id, spec.provenance.source_kind
+                    )));
+                }
+            }
 
             let raw_bytes = map.get(spec.file.as_str()).copied().ok_or_else(|| {
                 GuideCatalogError(format!(
@@ -468,10 +523,6 @@ fn is_safe_rel_path(path: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-fn is_valid_sha256_hex(hex: &str) -> bool {
-    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 #[derive(Serialize)]
 struct TopicSummary<'a> {
     id: &'a str,
@@ -495,6 +546,12 @@ struct TopicProvenanceAnswer<'a> {
     source_kind: &'a str,
     license_spdx: &'a str,
     attribution: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_doc_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_doc_revision: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_doc_sha256: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     upstream_revision: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -565,6 +622,9 @@ fn topic_answer(topic: &VerifiedGuideTopic) -> Value {
         source_kind: topic.spec.provenance.source_kind.as_str(),
         license_spdx: topic.spec.provenance.license_spdx.as_str(),
         attribution: topic.spec.provenance.attribution.as_str(),
+        source_doc_url: topic.spec.provenance.source_doc_url.as_deref(),
+        source_doc_revision: topic.spec.provenance.source_doc_revision.as_deref(),
+        source_doc_sha256: topic.spec.provenance.source_doc_sha256.as_deref(),
         upstream_revision: topic.spec.provenance.upstream_revision.as_deref(),
         library_id: topic.spec.library.as_ref().map(|lib| lib.id.as_str()),
         library_version: topic.spec.library.as_ref().map(|lib| lib.version.as_str()),
@@ -654,7 +714,7 @@ mod tests {
         },
     };
 
-    /// Complete set of 62 documented `--shaman-*` CSS custom properties
+    /// Complete set of 65 documented `--shaman-*` CSS custom properties
     /// populated by `crates/shaman-desktop/src/visuals/theme_css.rs`.
     const EXPECTED_SHAMAN_THEME_VARS: &[&str] = &[
         "--shaman-appearance",
@@ -797,7 +857,7 @@ mod tests {
                 "provenance": {
                     "source_kind": "shaman_original",
                     "review_notes": "Reviewed.",
-                    "license_spdx": "Shaman",
+                    "license_spdx": "MIT",
                     "attribution": "Shaman Contributors",
                 },
             }],
@@ -843,7 +903,7 @@ mod tests {
                 "provenance": {
                     "source_kind": "shaman_original",
                     "review_notes": "Reviewed.",
-                    "license_spdx": "Shaman",
+                    "license_spdx": "MIT",
                     "attribution": "Shaman Contributors",
                 },
             }],
@@ -979,7 +1039,9 @@ mod tests {
         };
 
         // Theme topic documents every single `--shaman-*` CSS variable and live theme event.
+        assert_eq!(EXPECTED_SHAMAN_THEME_VARS.len(), 65);
         let theme = content_of("theme");
+        assert!(theme.contains("All 65 variables"), "theme guide count");
         for &var in EXPECTED_SHAMAN_THEME_VARS {
             assert!(
                 theme.contains(var),
@@ -994,6 +1056,22 @@ mod tests {
         ] {
             assert!(theme.contains(required), "theme guide missing `{required}`");
         }
+
+        // D3 topic uses the exact vendored `d3.Delaunay` / `d3.Voronoi` export names.
+        let d3 = content_of("d3");
+        assert!(d3.contains("d3.Delaunay") && d3.contains("d3.Voronoi"));
+        assert!(!d3.contains("d3.delaunay"));
+
+        // Three.js topic pins its reviewed official `docs/llms.txt` source snapshot.
+        let three_topic = ready
+            .topics
+            .iter()
+            .find(|t| t.spec.id == "three")
+            .expect("three topic");
+        assert_eq!(three_topic.spec.provenance.source_kind, "official_llm_docs");
+        assert!(three_topic.spec.provenance.source_doc_url.is_some());
+        assert!(three_topic.spec.provenance.source_doc_revision.is_some());
+        assert!(three_topic.spec.provenance.source_doc_sha256.is_some());
 
         // Design topic covers flexible advice, contrast, labels, responsive sizing, reduced motion,
         // stills, playback controls, and encourages departures.
@@ -1045,7 +1123,7 @@ mod tests {
             );
         }
 
-        // Preview topic matches visual_preview size and viewport caps.
+        // Preview topic matches visual_preview size, viewport caps, and readiness wire values.
         let preview = content_of("preview");
         assert!(preview.contains(&format!("{} KiB", MAX_INLINE_HTML_BYTES / 1024)));
         assert!(preview.contains(&format!("{} MiB", MAX_HTML_FILE_BYTES / (1024 * 1024))));
@@ -1053,6 +1131,7 @@ mod tests {
         assert!(preview.contains(&MAX_PREVIEW_VIEWPORTS.to_string()));
         assert!(preview.contains("25 MiB"));
         assert!(preview.contains("20 seconds"));
+        assert!(preview.contains("explicit_ready"));
 
         // Publish topic documents publish_visual, shaman-visual://, and export_visual.
         let publish = content_of("publish");

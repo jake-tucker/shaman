@@ -241,9 +241,10 @@ def validate_manifest_and_files(
         if not isinstance(prov, dict):
             errors.append(f"{topic_id}.provenance: must be object")
         else:
-            if prov.get("source_kind") not in ALLOWED_SOURCE_KINDS:
+            source_kind = prov.get("source_kind")
+            if source_kind not in ALLOWED_SOURCE_KINDS:
                 errors.append(
-                    f"{topic_id}.provenance.source_kind: invalid `{prov.get('source_kind')}`"
+                    f"{topic_id}.provenance.source_kind: invalid `{source_kind}`"
                 )
             for field in ("review_notes", "license_spdx", "attribution"):
                 val = prov.get(field, "")
@@ -259,6 +260,32 @@ def validate_manifest_and_files(
                     prov["upstream_sha256"]
                 ):
                     errors.append(f"{topic_id}.provenance.upstream_sha256: invalid SHA-256 hex")
+            requires_source_doc = source_kind in {
+                "official_skill",
+                "official_llm_docs",
+                "official_library_docs",
+            }
+            if requires_source_doc or "source_doc_url" in prov:
+                val = prov.get("source_doc_url", "")
+                if not isinstance(val, str) or not is_https_url(val):
+                    errors.append(
+                        f"{topic_id}.provenance.source_doc_url: must be an HTTPS URL "
+                        f"for source_kind `{source_kind}`"
+                    )
+            if requires_source_doc or "source_doc_revision" in prov:
+                val = prov.get("source_doc_revision", "")
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(
+                        f"{topic_id}.provenance.source_doc_revision: must be non-empty "
+                        f"for source_kind `{source_kind}`"
+                    )
+            if requires_source_doc or "source_doc_sha256" in prov:
+                val = prov.get("source_doc_sha256", "")
+                if not isinstance(val, str) or not SHA256_RE.match(val):
+                    errors.append(
+                        f"{topic_id}.provenance.source_doc_sha256: invalid SHA-256 hex "
+                        f"for source_kind `{source_kind}`"
+                    )
 
         lib_pin = topic.get("library")
         if lib_pin is not None:

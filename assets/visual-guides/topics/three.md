@@ -13,8 +13,7 @@
   - If WebGL is unavailable, render a clear, informative fallback (such as a 2D `<canvas>` orthographic/isometric projection of the same geometry, or an annotated SVG/HTML diagram) and note briefly that interactive 3D requires WebGL. Never leave a blank black box or throw an uncaught exception.
 
 ## Core scene and camera conventions
-- Typical setup: `THREE.Scene`, `THREE.PerspectiveCamera` (or `THREE.OrthographicCamera`), `THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true })`, geometry + PBR/standard/basic materials, hemisphere/directional lighting, and `OrbitControls(camera, renderer.domElement)`.
-- Setting `preserveDrawingBuffer: true` helps reliable live viewport PNG capture on desktop when readers copy or save a snapshot.
+- Typical setup: `THREE.Scene`, `THREE.PerspectiveCamera` (or `THREE.OrthographicCamera`), `THREE.WebGLRenderer({ canvas, antialias: true, alpha: true })`, geometry + standard/basic materials, hemisphere/directional lighting, and `OrbitControls(camera, renderer.domElement)`. (Shaman bundles `three.module.js`, `three.core.js`, and `OrbitControls.js`—`three/webgpu` and `three/tsl` are not bundled.)
 - Size the stage container with an explicit CSS pixel height (or `aspect-ratio` + pixel `max-height`, never `vh`), set `renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))`, and observe the container with `ResizeObserver` to update `camera.aspect`, `camera.updateProjectionMatrix()`, and `renderer.setSize(width, height, false)`.
 
 ## Controls, stills, reduced motion, and theming

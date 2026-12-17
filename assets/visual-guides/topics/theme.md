@@ -10,7 +10,7 @@ Interactive visuals adapt automatically to the reader's theme and light/dark app
 - **Canvas, Chart.js, and Three.js theming**: Read resolved values via `getComputedStyle(document.documentElement).getPropertyValue('--shaman-...')` (falling back when empty) and re-read + redraw inside a `shaman-theme-change` listener and a `prefers-color-scheme` `MediaQueryList` listener.
 
 ## Documented `--shaman-*` CSS custom properties
-All 62 variables populated by Shaman's desktop theme stylesheet:
+All 65 variables populated by Shaman's desktop theme stylesheet:
 - **Appearance**: `--shaman-appearance` (`light` or `dark`).
 - **Backgrounds**: `--shaman-bg`, `--shaman-bg-subtle`, `--shaman-bg-elevated`, `--shaman-bg-muted`, `--shaman-bg-accent`, `--shaman-bg-inverse`.
 - **Foregrounds**: `--shaman-fg`, `--shaman-fg-muted`, `--shaman-fg-subtle`, `--shaman-fg-accent`, `--shaman-fg-inverse`.

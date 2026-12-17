@@ -43,8 +43,8 @@ fn main() {
 }
 
 /// Embeds `assets/visual-libs/` (the checked-in manifest, pinned library assets,
-/// and licence notices) into the binary so adding libraries in follow-up releases
-/// requires only updating the manifest and vendored files.
+/// and licence notices) into the binary so library updates require only updating
+/// the manifest and vendored files.
 fn embed_visual_libraries() {
     embed_asset_tree(
         "assets/visual-libs",

@@ -22,6 +22,6 @@
 ## Preview stills and reduced motion
 - During `preview_visual`, Shaman automatically suppresses Chart.js entrance animations so stills capture full final bars, lines, and arcs immediately.
 - For live views, check `matchMedia('(prefers-reduced-motion: reduce)').matches` and set `options.animation: false` when reduced motion is preferred.
-- Always configure clear axis titles, units in tick/tooltip callbacks, and readable font sizes (`>= 11px`) so labels stay legible at narrow widths.
+- Prefer clear axis titles, units in tick/tooltip callbacks, and readable font sizes (`>= 11px`) so labels stay legible at narrow widths, adjusting freely when a cleaner annotation communicates better.
 
 > Pinned to Chart.js 4.6.3 (MIT — Copyright (c) 2014-2024 Chart.js Contributors).

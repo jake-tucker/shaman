@@ -1,6 +1,6 @@
 # Publication, placement, and export (`publish_visual`, `export_visual`)
 
-Publishing commits a checked preview permanently to the session so readers on desktop, terminal, iOS, and paired machines can view, revisit, and export it even after restarts, session moves, source deletions, or future library upgrades.
+Publishing commits a checked preview permanently to the session so readers on desktop, terminal, and paired machines (iOS visual support pending) can view, revisit, and export it even after restarts, session moves, source deletions, or future library upgrades.
 
 ## Publishing with `publish_visual`
 - Pass three required fields:

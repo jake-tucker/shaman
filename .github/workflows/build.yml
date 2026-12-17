@@ -134,6 +134,11 @@ jobs:
         run: |
           python scripts/visual-libs.py verify
           python -m unittest -v scripts/test_visual_libs.py
+      - name: Verify reviewed visual guide snapshots and test the maintenance script
+        shell: bash
+        run: |
+          python scripts/visual-guides.py verify
+          python -m unittest -v scripts/test_visual_guides.py
 
   # What a Peer may ask of a Serving Server is held to compatibility (ADR-0078). A PR's schema of that wire is judged
   # against its base's: a removal, rename, retype, newly required field or dropped default fails unless PROTOCOL_FLOOR

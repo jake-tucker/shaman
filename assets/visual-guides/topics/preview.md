@@ -18,7 +18,7 @@ Always render and inspect an interactive HTML visual privately with `preview_vis
 
 ## Readiness, timeouts, and concurrency
 - Overall execution timeout: **20 seconds** per `preview_visual` call.
-- Readiness deadline: **3 seconds** per viewport. Pages referencing `shaman.ready` wait for `window.shaman.ready()` up to that deadline; otherwise readiness settles automatically (continuous `requestAnimationFrame` loops settle after ~350 ms).
+- Readiness deadline: up to **3 seconds** per viewport, bounded by the shared 20-second execution budget across all requested viewports in a multi-viewport call. Pages referencing `shaman.ready` wait for `window.shaman.ready()` up to that deadline; otherwise readiness settles automatically (continuous `requestAnimationFrame` loops settle after ~350 ms).
 - Server concurrency cap: **2** concurrent previews per server.
 - If `visuals.previewBrowser` is set to `automatic` and the managed preview browser is not yet installed, the first call downloads and verifies it automatically while keeping the call pending; do not poll. If the preview browser is unavailable (offline, `manual` without installation, or sandbox prerequisites missing), fall back to Mermaid or ordinary Markdown.
 
@@ -28,6 +28,6 @@ Always render and inspect an interactive HTML visual privately with `preview_vis
   - `content_width`, `content_height`, `captured_height`, and `truncated` (`true` when content exceeds the **4,000 px** capture height cap).
   - `horizontal_overflow` (resolve unintended clipping or overflow).
   - `console` entries, `exceptions`, `missing_resources`, and `blocked_resources`.
-  - `readiness` (`automatic`, `shaman.ready()`, `continuous_animation`, or `deadline` timeout) and `chart_animation_suppressed`.
+  - `readiness.kind` (`automatic`, `explicit_ready` when triggered by `shaman.ready()`, `continuous_animation`, or `deadline` timeout) and `chart_animation_suppressed`.
   - Payload limits: screenshots exceeding provider payload bounds are explicitly flagged as omitted in labels and diagnostics rather than silently truncated—reduce viewport count or height and re-preview if an important screenshot was omitted.
 - Revise privately with fresh `preview_visual` calls until the screenshots and diagnostics are clean; publish only your chosen `preview_id`.

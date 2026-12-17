@@ -21,7 +21,7 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Authored directly from Shaman's verified cross-client Mermaid corpus fixtures (desktop Rune, TUI mmdflux, iOS MermaidKit); omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -42,7 +42,7 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Original Shaman authoring guidance per #1211 and #1236; flexible principles without worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -63,7 +63,7 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Original Shaman guidance matching desktop live webview input capture, focus, restart, and caching semantics; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -84,14 +84,14 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Original Shaman guidance matching headless preview readiness, continuous rAF settling, and Chart.js animation suppression; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
     {
       "id": "theme",
       "title": "Theme variables and appearance",
-      "summary": "All 62 --shaman-* CSS variables, data-shaman-theme, shaman.appearance, shaman-theme-change, and light/dark fallbacks.",
+      "summary": "All 65 --shaman-* CSS variables, data-shaman-theme, shaman.appearance, shaman-theme-change, and light/dark fallbacks.",
       "category": "runtime",
       "requires_html_authoring": true,
       "aliases": [
@@ -102,11 +102,11 @@
       ],
       "file": "topics/theme.md",
       "bytes": 3724,
-      "sha256": "8b6a0806a1829e974fad51e052ddbc8c3f6b8bd33e475a36edc87d907c94d998",
+      "sha256": "e024fcd33cb1a3f074e6882a80139632f1c4194b928a86168d2813317360d471",
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Derived directly from Shaman's desktop theme stylesheet (crates/shaman-desktop/src/visuals/theme_css.rs), preview bootstrap, and standalone export runtime; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -127,7 +127,7 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Derived directly from Shaman's visual preview validation and dynamic viewport-height probe; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -148,7 +148,7 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Derived directly from Shaman's preview CSP, desktop webview isolation, and standalone export wrapper; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -163,12 +163,12 @@
         "diagnostics"
       ],
       "file": "topics/preview.md",
-      "bytes": 3682,
-      "sha256": "89c6d22c581addee9aea995076a3783e0176798a9f5a5ebaf67dd80d08d4f47e",
+      "bytes": 3834,
+      "sha256": "c414c816bca3ac41b50c43ec90dac1198751cbd54000eb05bc4cb12e10eaec13",
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Derived directly from Shaman's preview_visual Broker tool contract and server limits; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -185,12 +185,12 @@
         "export_visual"
       ],
       "file": "topics/publish.md",
-      "bytes": 2946,
-      "sha256": "1c26fc9bc017cf84159c744c2a949b45c6c686865e135924aef6f9c7c3fcfe88",
+      "bytes": 2970,
+      "sha256": "2567bbe74d9839412461c2da95c5fde17bd04560a84174e67ac96197bdcc7d51",
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Derived directly from Shaman's publish_visual and export_visual Broker tools and transcript placement semantics; omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -210,7 +210,7 @@
       "provenance": {
         "source_kind": "shaman_original",
         "review_notes": "Derived directly from Shaman's verified BundledLibraryCatalog (assets/visual-libs/manifest.json); omits worked examples.",
-        "license_spdx": "Shaman",
+        "license_spdx": "MIT",
         "attribution": "Shaman Contributors"
       }
     },
@@ -225,8 +225,8 @@
         "charts"
       ],
       "file": "topics/chartjs.md",
-      "bytes": 2829,
-      "sha256": "2e687920a17dafb14c54a1c69bf7b2d40239caf79ea8564cc6586da6678e02ed",
+      "bytes": 2883,
+      "sha256": "c97059cf90153f39178a21939cf47c9ee020889c9d39b97411285560317961b5",
       "library": {
         "id": "chart.js",
         "version": "4.6.3"
@@ -279,8 +279,8 @@
         "d3.js"
       ],
       "file": "topics/d3.md",
-      "bytes": 2781,
-      "sha256": "a93253492cd7c592aea8c96df369bac9767580f3601ae8e93ebae092c19cebce",
+      "bytes": 2811,
+      "sha256": "931b2b6085992ff1f5074a6a42752004cc9fd665336539ef4b8fdb2c97754d3d",
       "library": {
         "id": "d3",
         "version": "7.9.2"
@@ -313,7 +313,7 @@
       },
       "provenance": {
         "source_kind": "original_from_public_api",
-        "review_notes": "Checked for official skill and first-party llms.txt (none published); wrote concise original guidance from the pinned ISC/MIT-licensed lucide@1.93.0 UMD public API without worked examples.",
+        "review_notes": "Reviewed first-party https://lucide.dev/llms.txt (unversioned site-wide docs index linking mostly framework guides and ESM/CDN worked examples); wrote concise offline UMD guidance from the pinned ISC/MIT-licensed lucide@1.93.0 public API without worked examples.",
         "upstream_url": "https://registry.npmjs.org/lucide/-/lucide-1.93.0.tgz",
         "upstream_revision": "lucide@1.93.0",
         "upstream_sha256": "00bb33ddd7b205d39200cb6deef71d54072375eb453f1d70ba3248b1faf08d6e",
@@ -334,15 +334,18 @@
         "3d"
       ],
       "file": "topics/three.md",
-      "bytes": 3205,
-      "sha256": "61071fab4fb61d66d5eaa4f1e8c696c56033895cfb6a8a0d1030466b47100536",
+      "bytes": 3168,
+      "sha256": "12e670bd0ed9fed35d2f2158e506359aafbbe0ef48dd06d534d43ec9c44cd054",
       "library": {
         "id": "three",
         "version": "0.187.0"
       },
       "provenance": {
         "source_kind": "official_llm_docs",
-        "review_notes": "Reviewed MIT-licensed three@0.187.0 official docs/llms.txt structure and bundled ES modules; distilled concise Shaman-scoped guidance without worked examples.",
+        "review_notes": "Reviewed MIT-licensed mrdoob/three.js@r187 docs/llms.txt (import-map and WebGLRenderer guidance) alongside the bundled three@0.187.0 ES modules; distilled concise Shaman-scoped guidance without worked examples.",
+        "source_doc_url": "https://raw.githubusercontent.com/mrdoob/three.js/r187/docs/llms.txt",
+        "source_doc_revision": "mrdoob/three.js@r187",
+        "source_doc_sha256": "01ed2929603f3ed0eace16e76226eb70fd35e41f9c4b654e3d4b5f9e9c77621d",
         "upstream_url": "https://registry.npmjs.org/three/-/three-0.187.0.tgz",
         "upstream_revision": "three@0.187.0",
         "upstream_sha256": "ff540832ded0cfe919764d24a3d88f3e2a05f23303f876423e4f893841e90728",
