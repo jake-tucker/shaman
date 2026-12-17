@@ -418,10 +418,33 @@ impl PathData {
         !self.unconfirmed_challenges.is_empty() || self.pending_challenge
     }
 
+    /// Returns the remaining pre-validation anti-amplification send budget on this path
+    /// after accounting for `pending_bytes` already reserved/buffered, or `None` once
+    /// the path is validated.
+    pub(super) fn anti_amplification_remaining(&self, pending_bytes: u64) -> Option<u64> {
+        if self.validated {
+            return None;
+        }
+        let limit = self.total_recvd.saturating_mul(3);
+        let used = self.total_sent.saturating_add(pending_bytes);
+        Some(limit.saturating_sub(used))
+    }
+
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
-        !self.validated && self.total_recvd * 3 < self.total_sent + bytes_to_send
+        self.anti_amplification_remaining(0)
+            .is_some_and(|remaining| remaining < bytes_to_send)
+    }
+
+    /// Snapshot of this path's pre-validation anti-amplification accounting.
+    pub(super) fn pre_validation_budget(&self) -> PreValidationBudget {
+        PreValidationBudget {
+            validated: self.validated,
+            eligible_recvd: self.total_recvd,
+            committed_sent: self.total_sent,
+            remaining: self.anti_amplification_remaining(0),
+        }
     }
 
     /// Returns the path's current MTU
@@ -470,10 +493,25 @@ impl PathData {
         if !self.validated {
             trace!(
                 network_path = %self.network_path,
-                anti_amplification_budget = %(self.total_recvd * 3).saturating_sub(self.total_sent),
+                anti_amplification_budget = %(self.total_recvd.saturating_mul(3)).saturating_sub(self.total_sent),
                 "anti amplification budget decreased"
             );
         }
+    }
+
+    /// Release pre-validation send bytes reserved for a transmit that failed to send.
+    pub(super) fn release_sent(&mut self, dec: u64) -> bool {
+        if self.validated || dec == 0 {
+            return false;
+        }
+        self.total_sent = self.total_sent.saturating_sub(dec);
+        trace!(
+            network_path = %self.network_path,
+            released = dec,
+            anti_amplification_budget = %(self.total_recvd.saturating_mul(3)).saturating_sub(self.total_sent),
+            "anti amplification reservation released after failed send"
+        );
+        true
     }
 
     /// Increment the total size of received UDP datagrams
@@ -482,7 +520,7 @@ impl PathData {
         if !self.validated {
             trace!(
                 network_path = %self.network_path,
-                anti_amplification_budget = %(self.total_recvd * 3).saturating_sub(self.total_sent),
+                anti_amplification_budget = %(self.total_recvd.saturating_mul(3)).saturating_sub(self.total_sent),
                 "anti amplification budget increased"
             );
         }
@@ -865,13 +903,33 @@ impl RttEstimator {
     }
 }
 
+/// Snapshot of a path's pre-validation anti-amplification accounting.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct PreValidationBudget {
+    /// Whether the peer's address on this path has been validated.
+    pub validated: bool,
+    /// Eligible inner QUIC bytes received on this path.
+    pub eligible_recvd: u64,
+    /// Inner QUIC bytes currently committed/reserved as sent on this path.
+    pub committed_sent: u64,
+    /// Remaining pre-validation send budget (`3 * eligible_recvd - committed_sent`),
+    /// or `None` once the path is validated.
+    pub remaining: Option<u64>,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct PathResponses {
     pending: Vec<PathResponse>,
 }
 
 impl PathResponses {
-    pub(crate) fn push(&mut self, packet: u64, token: u64, network_path: FourTuple) {
+    pub(crate) fn push(
+        &mut self,
+        packet: u64,
+        token: u64,
+        network_path: FourTuple,
+        recvd_bytes: u64,
+    ) {
         /// An arbitrary permissive limit to prevent abuse.
         ///
         /// If we've negotiated the n0 NAT Traversal extension, and one user might have a lot
@@ -890,15 +948,23 @@ impl PathResponses {
             packet,
             token,
             network_path,
+            recvd_bytes,
         };
         let existing = self
             .pending
             .iter_mut()
             .find(|x| x.network_path.remote == network_path.remote);
         if let Some(existing) = existing {
-            // Update a queued response
+            // Update a queued response while preserving accumulated eligible bytes
+            // received from this remote address.
+            let total_recvd = existing.recvd_bytes.saturating_add(recvd_bytes);
             if existing.packet <= packet {
-                *existing = response;
+                *existing = PathResponse {
+                    recvd_bytes: total_recvd,
+                    ..response
+                };
+            } else {
+                existing.recvd_bytes = total_recvd;
             }
             return;
         }
@@ -911,7 +977,7 @@ impl PathResponses {
         }
     }
 
-    pub(crate) fn pop_off_path(&mut self, network_path: FourTuple) -> Option<(u64, FourTuple)> {
+    pub(crate) fn pop_off_path(&mut self, network_path: FourTuple) -> Option<(u64, FourTuple, u64)> {
         let response = *self.pending.last()?;
         // We use an exact comparison here, because once we've received for the first time,
         // we really should either already have a local_ip, or we will never get one
@@ -923,7 +989,7 @@ impl PathResponses {
             return None;
         }
         self.pending.pop();
-        Some((response.token, response.network_path))
+        Some((response.token, response.network_path, response.recvd_bytes))
     }
 
     pub(crate) fn pop_on_path(&mut self, network_path: FourTuple) -> Option<u64> {
@@ -958,6 +1024,8 @@ struct PathResponse {
     token: u64,
     /// The path the corresponding PATH_CHALLENGE was received from
     network_path: FourTuple,
+    /// Eligible inner bytes received in the authenticated packet(s) carrying this challenge
+    recvd_bytes: u64,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet

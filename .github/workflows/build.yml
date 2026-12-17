@@ -376,13 +376,15 @@ jobs:
         run: cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET"
 
       # Explicitly require the QUIC dependency regressions (separate Initial/Retry suite,
-      # exact encryption-level forwarding, 16-strategy matrix, and non-blocking signing
-      # suspension + shared TCP/QUIC admission under held signers) on every platform (#1181, #1182).
-      - name: Verify QUIC TLS and suspended signing dependency regressions
+      # exact encryption-level forwarding, 16-strategy matrix, non-blocking signing
+      # suspension + shared TCP/QUIC admission under held signers, and full pre-validation
+      # 3x send budget enforcement under loss/Retry/migration/failed sends) on every platform
+      # (#1181, #1182, #1183).
+      - name: Verify QUIC TLS, suspended signing, and pre-validation budget regressions
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E 'binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission)'
+            -E 'binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss)'
 
       # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
       # combinations plus all unstable-2 relay proof tests on every platform.

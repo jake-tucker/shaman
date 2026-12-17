@@ -12,8 +12,9 @@ mod tls;
 
 pub use admission::{
     EstablishedQuicClientConnection, EstablishedQuicConnection, QuicAcceptOptions,
-    QuicClientConnectError, QuicConnectOptions, QuicServingHandshakeError, accept_quic_incoming,
-    accept_quic_with_slot, connect_quic_with_context,
+    QuicAddressValidationPolicy, QuicClientConnectError, QuicConnectOptions, QuicIncomingScreen,
+    QuicServingHandshakeError, accept_quic_incoming, accept_quic_with_slot,
+    connect_quic_with_context, screen_quic_incoming,
 };
 pub use facts::{
     CompletedQuicPeerFacts, CompletedQuicServerFacts, CompletedQuicTlsFacts, H3_ALPN, QuicAlpn,
@@ -25,7 +26,7 @@ pub use initial_retry::{
     verify_quic_v1_retry_tag,
 };
 pub use tls::{
-    QuicCipherSuitePolicy, QuicHandshakeData, QuicPinnedClient, QuicTlsClientAttempt,
-    QuicTlsClientConfig, QuicTlsConfigError, QuicTlsServerConfig, ShamanQuicTlsSession,
-    validate_client_rustls_config, validate_server_rustls_config,
+    QuicCipherSuitePolicy, QuicHandshakeData, QuicOpeningFlightPadding, QuicPinnedClient,
+    QuicTlsClientAttempt, QuicTlsClientConfig, QuicTlsConfigError, QuicTlsServerConfig,
+    ShamanQuicTlsSession, validate_client_rustls_config, validate_server_rustls_config,
 };

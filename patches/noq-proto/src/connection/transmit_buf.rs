@@ -200,6 +200,11 @@ impl<'a> TransmitBuf<'a> {
         self.buf_capacity
     }
 
+    /// Returns the maximum number of bytes allowed in the current datagram
+    pub(super) fn datagram_capacity(&self) -> usize {
+        self.buf_capacity.saturating_sub(self.datagram_start)
+    }
+
     /// Returns the number of bytes that may still be written into this datagram
     pub(super) fn datagram_remaining_mut(&self) -> usize {
         self.buf_capacity.saturating_sub(self.buf.len())

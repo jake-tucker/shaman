@@ -317,6 +317,32 @@ enum ClientCertSource {
     CustomResolver(Arc<dyn ResolvesClientCert>),
 }
 
+/// Controls standards-compatible RFC 9000 §18.1 reserved transport parameter
+/// padding (`31 * N + 27`) on client QUIC Initial flights so Shaman's
+/// post-quantum server flight fits within the server's 3× pre-validation
+/// anti-amplification budget without extra round trips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicOpeningFlightPadding {
+    /// Target three separate 1,200-byte opening Initial datagrams (3,600
+    /// eligible inner bytes -> 10,800-byte server pre-validation budget),
+    /// both without Retry and with a Retry token.
+    #[default]
+    TargetThreeDatagrams,
+    /// Emit no extra opening-flight padding (the unpadded post-quantum
+    /// `ClientHello` spans two 1,200-byte Initial datagrams -> 7,200-byte
+    /// server pre-validation budget, allowing extra round trips).
+    Disabled,
+}
+
+/// Target encoded byte length for client QUIC transport parameters when
+/// [`QuicOpeningFlightPadding::TargetThreeDatagrams`] is active.
+///
+/// With Shaman's `X25519MLKEM768` `ClientHello` (~1,350 bytes excluding
+/// transport parameters), 1,200 bytes of encoded transport parameters yields
+/// a ~2,550-byte `ClientHello` that consistently spans exactly three 1,200-byte
+/// QUIC Initial datagrams both with and without an IPv4/IPv6 Retry token.
+const TARGET_CLIENT_TRANSPORT_PARAMS_LEN: usize = 1_200;
+
 /// Reusable client policy factory that constructs an isolated, per-attempt
 /// [`QuicTlsClientAttempt`] with its own fresh [`PqPinnedServerVerifier`] and
 /// explicit per-job [`SignContext`].
@@ -330,6 +356,7 @@ pub struct QuicPinnedClient {
     cert_source: ClientCertSource,
     suite_policy: QuicCipherSuitePolicy,
     initial: Suite,
+    opening_padding: QuicOpeningFlightPadding,
 }
 
 impl QuicPinnedClient {
@@ -350,6 +377,7 @@ impl QuicPinnedClient {
             },
             suite_policy,
             initial: quic_v1_initial_suite(),
+            opening_padding: QuicOpeningFlightPadding::TargetThreeDatagrams,
         };
         // Validate fallibly right away so bad policies fail at construction.
         let _ = factory.for_attempt()?;
@@ -368,10 +396,23 @@ impl QuicPinnedClient {
             cert_source: ClientCertSource::CustomResolver(resolver),
             suite_policy,
             initial: quic_v1_initial_suite(),
+            opening_padding: QuicOpeningFlightPadding::TargetThreeDatagrams,
         };
         // Validate fallibly right away so bad policies fail at construction.
         let _ = factory.for_attempt()?;
         Ok(factory)
+    }
+
+    /// Configures standards-compatible opening-flight transport parameter
+    /// padding for this client factory.
+    pub fn with_opening_flight_padding(mut self, padding: QuicOpeningFlightPadding) -> Self {
+        self.opening_padding = padding;
+        self
+    }
+
+    /// Returns the configured opening-flight padding policy.
+    pub const fn opening_flight_padding(&self) -> QuicOpeningFlightPadding {
+        self.opening_padding
     }
 
     /// Builds a fresh, single-attempt QUIC TLS client config with a brand-new
@@ -423,6 +464,7 @@ impl QuicPinnedClient {
                 inner,
                 initial: self.initial,
                 expected_pin: self.expected_pin,
+                opening_padding: self.opening_padding,
                 started: AtomicBool::new(false),
             }),
             verifier,
@@ -470,6 +512,7 @@ pub struct QuicTlsClientConfig {
     inner: Arc<RustlsClientConfig>,
     initial: Suite,
     expected_pin: Fingerprint,
+    opening_padding: QuicOpeningFlightPadding,
     started: AtomicBool,
 }
 
@@ -503,7 +546,7 @@ impl crypto::ClientConfig for QuicTlsClientConfig {
             self.inner.clone(),
             quic_version,
             server_name,
-            encode_transport_parameters(params),
+            encode_client_transport_parameters(params, self.opening_padding),
             self.initial,
         )
         .map_err(|_| ConnectError::EndpointStopping)?;
@@ -1051,4 +1094,145 @@ fn encode_transport_parameters(params: &TransportParameters) -> Vec<u8> {
     let mut bytes = Vec::new();
     params.write(&mut bytes);
     bytes
+}
+
+fn encode_client_transport_parameters(
+    params: &TransportParameters,
+    padding: QuicOpeningFlightPadding,
+) -> Vec<u8> {
+    let mut bytes = encode_transport_parameters(params);
+    if padding == QuicOpeningFlightPadding::TargetThreeDatagrams {
+        append_reserved_padding_parameter(&mut bytes, TARGET_CLIENT_TRANSPORT_PARAMS_LEN);
+    }
+    bytes
+}
+
+/// Appends a single standards-compatible RFC 9000 §18.1 reserved transport
+/// parameter (`id = 31 * N + 27`) that does not collide with any existing
+/// parameter ID in `encoded`, expanding `encoded` up to `target_len` bytes.
+fn append_reserved_padding_parameter(encoded: &mut Vec<u8>, target_len: usize) {
+    let existing_ids = collect_transport_parameter_ids(encoded);
+    let mut n = 100u64;
+    let id = loop {
+        let candidate = 31 * n + 27;
+        if !existing_ids.contains(&candidate) {
+            break candidate;
+        }
+        n += 1;
+    };
+
+    let id_size = quic_varint_len(id);
+    let min_overhead = id_size + 1;
+    if encoded.len() + min_overhead >= target_len {
+        return;
+    }
+
+    let remaining = target_len - encoded.len() - id_size;
+    let payload_len = {
+        let mut candidate = remaining.saturating_sub(1);
+        loop {
+            if quic_varint_len(candidate as u64) + candidate <= remaining {
+                break candidate;
+            }
+            if candidate == 0 {
+                return;
+            }
+            candidate -= 1;
+        }
+    };
+
+    write_quic_varint(encoded, id);
+    write_quic_varint(encoded, payload_len as u64);
+    encoded.resize(encoded.len() + payload_len, 0);
+}
+
+const fn quic_varint_len(value: u64) -> usize {
+    if value < (1 << 6) {
+        1
+    } else if value < (1 << 14) {
+        2
+    } else if value < (1 << 30) {
+        4
+    } else {
+        8
+    }
+}
+
+fn write_quic_varint(out: &mut Vec<u8>, value: u64) {
+    if value < (1 << 6) {
+        out.push(value as u8);
+    } else if value < (1 << 14) {
+        out.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value < (1 << 30) {
+        out.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+fn read_quic_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *buf.get(*pos)?;
+    let len = 1usize << (first >> 6);
+    let slice = buf.get(*pos..*pos + len)?;
+    *pos += len;
+    let mut val = u64::from(first & 0x3f);
+    for &b in &slice[1..] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some(val)
+}
+
+fn collect_transport_parameter_ids(encoded: &[u8]) -> Vec<u64> {
+    let mut ids = Vec::new();
+    let mut pos = 0;
+    while pos < encoded.len() {
+        let Some(id) = read_quic_varint(encoded, &mut pos) else {
+            break;
+        };
+        let Some(len) = read_quic_varint(encoded, &mut pos) else {
+            break;
+        };
+        ids.push(id);
+        let Ok(len) = usize::try_from(len) else {
+            break;
+        };
+        if encoded.len() - pos < len {
+            break;
+        }
+        pos += len;
+    }
+    ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_padding_parameter_is_rfc9000_compliant_and_deduplicated() {
+        // Seed an encoded buffer with 31 * 100 + 27 already present to verify collision avoidance.
+        let mut encoded = Vec::new();
+        let colliding_id = 31 * 100 + 27;
+        write_quic_varint(&mut encoded, colliding_id);
+        write_quic_varint(&mut encoded, 4);
+        encoded.extend_from_slice(&[1, 2, 3, 4]);
+
+        append_reserved_padding_parameter(&mut encoded, TARGET_CLIENT_TRANSPORT_PARAMS_LEN);
+        assert_eq!(encoded.len(), TARGET_CLIENT_TRANSPORT_PARAMS_LEN);
+
+        let ids = collect_transport_parameter_ids(&encoded);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], colliding_id);
+        assert_ne!(ids[1], colliding_id);
+        assert_eq!(
+            ids[1] % 31,
+            27,
+            "reserved transport parameter must be 31*N+27"
+        );
+
+        // Must be accepted and ignored cleanly by noq-proto's TransportParameters parser.
+        let parsed = TransportParameters::read(Side::Server, &mut io::Cursor::new(&encoded))
+            .expect("standards-compatible reserved transport parameter must decode cleanly");
+        let _ = parsed;
+    }
 }

@@ -270,11 +270,22 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         path_id: PathId,
         pad_datagram: PadDatagram,
     ) {
+        let datagram_cap = self.buf.datagram_capacity();
         match pad_datagram {
             PadDatagram::No => (),
             PadDatagram::ToSize(size) => self.pad_to(size),
-            PadDatagram::ToSegmentSize => self.pad_to(self.buf.segment_size() as u16),
-            PadDatagram::ToMinMtu => self.pad_to(MIN_INITIAL_SIZE),
+            PadDatagram::ToSegmentSize => {
+                self.pad_to((self.buf.segment_size().min(datagram_cap)) as u16);
+            }
+            PadDatagram::ToMinMtu => {
+                // RFC 9000 §8.2.1/§8.2.2: do not expand PATH_CHALLENGE/PATH_RESPONSE
+                // datagrams to 1200 bytes when anti-amplification caps the datagram
+                // below 1200 bytes. Ack-eliciting server Initials require >= 1200
+                // bytes before starting the datagram so they always pad to 1200.
+                if datagram_cap >= usize::from(MIN_INITIAL_SIZE) {
+                    self.pad_to(MIN_INITIAL_SIZE);
+                }
+            }
         }
         let ack_eliciting = self.ack_eliciting;
         let packet_number = self.packet_number;

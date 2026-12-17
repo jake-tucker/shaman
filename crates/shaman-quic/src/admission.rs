@@ -53,9 +53,80 @@ impl fmt::Debug for EstablishedQuicConnection {
     }
 }
 
+/// Address-validation policy enforced on every incoming QUIC arrival before
+/// acquiring a [`HandshakeSlot`], allocating TLS state, or scheduling signing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuicAddressValidationPolicy {
+    /// Admit arrivals directly (subject to the server's strict 3× pre-validation
+    /// anti-amplification budget until address validation completes).
+    #[default]
+    AllowUnvalidated,
+    /// Require every arrival to carry a validated address (`remote_address_validated()`).
+    /// Unvalidated arrivals are answered with a stateless QUIC `Retry` (when legal)
+    /// or ignored without acquiring a [`HandshakeSlot`], constructing TLS state,
+    /// or scheduling signing.
+    RequireValidatedOrRetry,
+    /// Require every arrival to carry a validated address (`remote_address_validated()`).
+    /// Unvalidated arrivals are silently ignored without sending `Retry`,
+    /// acquiring a [`HandshakeSlot`], constructing TLS state, or scheduling signing.
+    RequireValidatedOrIgnore,
+}
+
+/// Outcome of screening a single incoming QUIC arrival against
+/// [`QuicAddressValidationPolicy`] before any expensive work begins.
+#[derive(Debug)]
+pub enum QuicIncomingScreen {
+    /// Arrival satisfied the address-validation policy and may proceed to admission.
+    Admit(Box<Incoming>),
+    /// Arrival was unvalidated and answered with a stateless QUIC `Retry` packet.
+    RetrySent,
+    /// Arrival was unvalidated (or ineligible for Retry) and was silently ignored.
+    UnvalidatedIgnored,
+}
+
+/// Screens every incoming QUIC arrival against `policy` before acquiring a
+/// [`HandshakeSlot`], decrypting the Initial payload, allocating TLS state,
+/// or scheduling signing.
+pub fn screen_quic_incoming(
+    incoming: Incoming,
+    policy: QuicAddressValidationPolicy,
+) -> QuicIncomingScreen {
+    match policy {
+        QuicAddressValidationPolicy::AllowUnvalidated => {
+            QuicIncomingScreen::Admit(Box::new(incoming))
+        }
+        QuicAddressValidationPolicy::RequireValidatedOrRetry => {
+            if incoming.remote_address_validated() {
+                QuicIncomingScreen::Admit(Box::new(incoming))
+            } else if incoming.may_retry() {
+                match incoming.retry() {
+                    Ok(()) => QuicIncomingScreen::RetrySent,
+                    Err(err) => {
+                        err.into_incoming().ignore();
+                        QuicIncomingScreen::UnvalidatedIgnored
+                    }
+                }
+            } else {
+                incoming.ignore();
+                QuicIncomingScreen::UnvalidatedIgnored
+            }
+        }
+        QuicAddressValidationPolicy::RequireValidatedOrIgnore => {
+            if incoming.remote_address_validated() {
+                QuicIncomingScreen::Admit(Box::new(incoming))
+            } else {
+                incoming.ignore();
+                QuicIncomingScreen::UnvalidatedIgnored
+            }
+        }
+    }
+}
+
 /// Error returned when a serving QUIC PQ mTLS handshake does not establish.
 #[derive(Debug)]
 pub enum QuicServingHandshakeError {
+    RetrySent,
+    UnvalidatedIgnored,
     Shed(AdmissionShed),
     TimedOut,
     Cancelled,
@@ -67,6 +138,12 @@ pub enum QuicServingHandshakeError {
 impl fmt::Display for QuicServingHandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RetrySent => {
+                f.write_str("unvalidated QUIC arrival answered with stateless Retry")
+            }
+            Self::UnvalidatedIgnored => {
+                f.write_str("unvalidated QUIC arrival ignored prior to admission")
+            }
             Self::Shed(shed) => write!(f, "QUIC handshake shed transiently: {shed}"),
             Self::TimedOut => f.write_str("serving QUIC handshake exceeded enclosing deadline"),
             Self::Cancelled => f.write_str("serving QUIC handshake cancelled"),
@@ -134,6 +211,7 @@ pub struct QuicAcceptOptions {
     pub enclosing_deadline: Option<Instant>,
     pub external_cancel: Option<SignCancelToken>,
     pub carried_opening_duration: Option<Duration>,
+    pub address_validation: QuicAddressValidationPolicy,
 }
 
 impl QuicAcceptOptions {
@@ -154,6 +232,11 @@ impl QuicAcceptOptions {
 
     pub fn with_carried_opening_duration(mut self, duration: Duration) -> Self {
         self.carried_opening_duration = Some(duration);
+        self
+    }
+
+    pub fn with_address_validation(mut self, policy: QuicAddressValidationPolicy) -> Self {
+        self.address_validation = policy;
         self
     }
 }
@@ -212,6 +295,15 @@ pub async fn accept_quic_incoming(
     incoming: Incoming,
     options: QuicAcceptOptions,
 ) -> Result<EstablishedQuicConnection, QuicServingHandshakeError> {
+    // Check address validation on every arrival BEFORE acquiring a handshake
+    // slot, constructing TLS state, or scheduling signing (RFC 9000 §8.1; #1183).
+    let incoming = match screen_quic_incoming(incoming, options.address_validation) {
+        QuicIncomingScreen::Admit(incoming) => *incoming,
+        QuicIncomingScreen::RetrySent => return Err(QuicServingHandshakeError::RetrySent),
+        QuicIncomingScreen::UnvalidatedIgnored => {
+            return Err(QuicServingHandshakeError::UnvalidatedIgnored);
+        }
+    };
     if let Some(opening) = options.carried_opening_duration {
         admission.record_carried_opening(opening);
     }
@@ -235,6 +327,17 @@ pub async fn accept_quic_with_slot(
     incoming: Incoming,
     options: QuicAcceptOptions,
 ) -> Result<EstablishedQuicConnection, QuicServingHandshakeError> {
+    let incoming = match screen_quic_incoming(incoming, options.address_validation) {
+        QuicIncomingScreen::Admit(incoming) => *incoming,
+        QuicIncomingScreen::RetrySent => {
+            slot.finish_failed(HandshakeFailureKind::TransportFailed);
+            return Err(QuicServingHandshakeError::RetrySent);
+        }
+        QuicIncomingScreen::UnvalidatedIgnored => {
+            slot.finish_failed(HandshakeFailureKind::TransportFailed);
+            return Err(QuicServingHandshakeError::UnvalidatedIgnored);
+        }
+    };
     let kind = slot.kind();
     let clock = Arc::clone(&admission.config().clock);
     let deadline = slot.enclosing_deadline();

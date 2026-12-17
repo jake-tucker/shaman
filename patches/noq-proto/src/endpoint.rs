@@ -520,6 +520,7 @@ impl Endpoint {
             }
         };
 
+        let first_packet_len = packet.header_data.len() + packet.payload.len();
         let incoming_idx = self.incoming_buffers.insert(IncomingBuffer::default());
         self.index
             .insert_initial_incoming(header.dst_cid, incoming_idx);
@@ -533,6 +534,7 @@ impl Endpoint {
                 header_data: packet.header_data,
                 payload: packet.payload,
             },
+            first_packet_len,
             rest: event.remaining,
             crypto,
             token,
@@ -668,6 +670,7 @@ impl Endpoint {
             incoming.ecn,
             packet_number,
             incoming.packet,
+            incoming.first_packet_len,
             incoming.rest,
         ) {
             Ok(()) => {
@@ -1253,6 +1256,8 @@ pub struct Incoming {
     ecn: Option<EcnCodepoint>,
     #[debug(skip)]
     packet: InitialPacket,
+    /// Original wire byte length of `packet` before AEAD decryption strips the tag.
+    first_packet_len: usize,
     #[debug(skip)]
     rest: Option<BytesMut>,
     #[debug(skip)]

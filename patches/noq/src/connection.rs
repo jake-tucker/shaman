@@ -196,6 +196,15 @@ impl Connecting {
             .local_ip()
     }
 
+    /// Snapshot of a path's pre-validation anti-amplification accounting.
+    pub fn pre_validation_budget(&self, path_id: PathId) -> Option<proto::PreValidationBudget> {
+        let conn_ref = self.conn.as_ref()?;
+        conn_ref
+            .lock_without_waking("pre_validation_budget")
+            .inner
+            .pre_validation_budget(path_id)
+    }
+
     /// The peer's UDP addresses
     ///
     /// Will panic if called after `poll` has returned `Ready`.
@@ -792,6 +801,14 @@ impl Connection {
     /// Current best estimate of this connection's latency (round-trip-time)
     pub fn rtt(&self, path_id: PathId) -> Option<Duration> {
         self.0.lock_without_waking("rtt").inner.rtt(path_id)
+    }
+
+    /// Snapshot of a path's pre-validation anti-amplification accounting.
+    pub fn pre_validation_budget(&self, path_id: PathId) -> Option<proto::PreValidationBudget> {
+        self.0
+            .lock_without_waking("pre_validation_budget")
+            .inner
+            .pre_validation_budget(path_id)
     }
 
     /// Returns connection statistics
@@ -1680,7 +1697,16 @@ impl State {
                     self.buffered_transmit = Some(t);
                     return Ok(false);
                 }
-                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Err(e)) => {
+                    self.inner.on_transmit_failed(now, &t);
+                    tracing::warn!(
+                        destination = %t.destination,
+                        size = t.size,
+                        error = %e,
+                        "transmit send failed; released pre-validation reservation",
+                    );
+                    return Ok(false);
+                }
                 Poll::Ready(Ok(())) => {}
             }
 
@@ -1933,7 +1959,11 @@ impl State {
     }
 
     fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
-        self.inner.close(self.runtime.now(), error_code, reason);
+        let now = self.runtime.now();
+        if let Some(t) = self.buffered_transmit.take() {
+            self.inner.on_transmit_failed(now, &t);
+        }
+        self.inner.close(now, error_code, reason);
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
     }
