@@ -109,6 +109,15 @@ pub fn verify_macos_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), 
     visuals::macos::verify_wkwebview_on_main_thread(captured_png)
 }
 
+/// UI-thread native Windows WebView2 visual isolation, focus, clipping, overlay,
+/// scaling, and live-theme verification entry point invoked by the `harness = false`
+/// integration test `tests/windows_visual_webview.rs`.
+#[doc(hidden)]
+#[cfg(all(target_os = "windows", debug_assertions))]
+pub fn verify_windows_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), String> {
+    visuals::windows::verify_webview2_on_ui_thread(captured_png)
+}
+
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
 pub fn main() -> ExitCode {

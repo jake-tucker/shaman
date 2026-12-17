@@ -16,6 +16,8 @@ pub(crate) mod host;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 pub(crate) mod theme_css;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

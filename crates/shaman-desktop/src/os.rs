@@ -104,7 +104,10 @@ impl Services {
         #[cfg(target_os = "macos")]
         let visual_host: Box<dyn VisualHost> =
             Box::new(crate::visuals::macos::MacOsVisualHost::new());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let visual_host: Box<dyn VisualHost> =
+            Box::new(crate::visuals::windows::WindowsVisualHost::new());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let visual_host: Box<dyn VisualHost> = Box::new(UnavailableVisualHost::new(
             "Interactive visuals are not available on this platform yet.",
         ));
@@ -409,7 +412,10 @@ pub(crate) enum VisualHostAvailability {
 
 /// Lifecycle event reported by a mounted [`HostedVisual`] back to the window.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) enum VisualInstanceEvent {
     /// Initial navigation finished and the live visual is ready to present.
     Ready,
@@ -420,11 +426,16 @@ pub(crate) enum VisualInstanceEvent {
 /// Immutable payload and initial configuration handed to [`VisualHost::mount`].
 #[derive(Clone, Debug)]
 #[cfg_attr(
-    not(any(target_os = "macos", debug_assertions, test)),
+    not(any(target_os = "macos", target_os = "windows", debug_assertions, test)),
     allow(dead_code)
 )]
 pub(crate) struct VisualMountRequest {
+    #[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
     pub(crate) key: VisualKey,
+    #[cfg_attr(
+        not(any(target_os = "windows", debug_assertions, test)),
+        allow(dead_code)
+    )]
     pub(crate) title: String,
     pub(crate) bundle: VisualDocumentBundle,
     pub(crate) theme: VisualThemeCss,
@@ -471,14 +482,14 @@ pub(crate) trait VisualHost {
     ) -> Result<Box<dyn HostedVisual>, String>;
 }
 
-/// Fail-closed visual host used on platforms where isolated native web view embedding is not yet implemented (`#1229`
-/// Windows, `#1230` Linux).
-#[cfg(not(target_os = "macos"))]
+/// Fail-closed visual host used on platforms where isolated native web view embedding is not yet implemented (`#1230`
+/// Linux).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct UnavailableVisualHost {
     reason: String,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl UnavailableVisualHost {
     fn new(reason: impl Into<String>) -> Self {
         Self {
@@ -487,7 +498,7 @@ impl UnavailableVisualHost {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl VisualHost for UnavailableVisualHost {
     fn availability(&self) -> VisualHostAvailability {
         VisualHostAvailability::Unavailable(self.reason.clone())

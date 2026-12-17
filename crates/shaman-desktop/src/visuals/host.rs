@@ -31,6 +31,19 @@ pub(crate) const VISUAL_DOCUMENT_ORIGIN: &str = "shaman-visual-doc://visual.inva
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const VISUAL_DOCUMENT_URL: &str = "shaman-visual-doc://visual.invalid/index.html";
 
+/// Synthetic non-routable RFC 2606 HTTPS origin used by Chromium-based desktop
+/// hosts (Windows WebView2 `#1229`), matching `preview_visual`'s Chromium CDP
+/// origin so ES modules (`<script type="module">`, Three.js, Motion) and
+/// webfonts (KaTeX) load over CORS from the `sandbox allow-scripts` opaque
+/// document origin while `WebResourceRequested` + DNS/proxy blackholing keep
+/// every request strictly in-memory.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const VISUAL_HTTPS_DOCUMENT_ORIGIN: &str = "https://visual.shaman.invalid/";
+
+/// Exact main-frame entry URL loaded into Chromium-based desktop web views.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const VISUAL_HTTPS_DOCUMENT_URL: &str = "https://visual.shaman.invalid/index.html";
+
 /// Strict Content-Security-Policy matching `preview_visual`'s sandboxed
 /// execution policy while allowing captured local/bundled assets strictly from
 /// `shaman-visual-doc://visual.invalid/`.
@@ -41,6 +54,24 @@ script-src 'unsafe-inline' shaman-visual-doc://visual.invalid/; \
 style-src 'unsafe-inline' shaman-visual-doc://visual.invalid/; \
 img-src shaman-visual-doc://visual.invalid/ data: blob:; \
 font-src shaman-visual-doc://visual.invalid/ data: blob:; \
+media-src data: blob:; \
+connect-src 'none'; \
+frame-src 'none'; \
+child-src 'none'; \
+worker-src 'none'; \
+object-src 'none'; \
+base-uri 'none'; \
+form-action 'none'";
+
+/// Strict Content-Security-Policy for Chromium-based desktop web views serving
+/// captured assets strictly from `https://visual.shaman.invalid/`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const VISUAL_HTTPS_CSP_HEADER: &str = "sandbox allow-scripts; \
+default-src 'none'; \
+script-src 'unsafe-inline' https://visual.shaman.invalid/; \
+style-src 'unsafe-inline' https://visual.shaman.invalid/; \
+img-src https://visual.shaman.invalid/ data: blob:; \
+font-src https://visual.shaman.invalid/ data: blob:; \
 media-src data: blob:; \
 connect-src 'none'; \
 frame-src 'none'; \
@@ -77,7 +108,10 @@ pub(crate) const VISUAL_CONTENT_RULE_LIST_JSON: &str = r#"[
 /// Outcome of resolving one URL requested by an embedded web view against a
 /// visual's immutable captured bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) enum VisualResourceResponse {
     /// Serve the exact in-memory bytes with strict security headers.
     Serve {
@@ -90,16 +124,33 @@ pub(crate) enum VisualResourceResponse {
 }
 
 /// Pure in-memory resolver serving ONLY a published visual's captured HTML
-/// document and bound assets under [`VISUAL_DOCUMENT_ORIGIN`].
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+/// document and bound assets under its configured synthetic origin.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) struct VisualResourceResolver {
+    origin: &'static str,
+    csp_header: &'static str,
     html: Arc<[u8]>,
     assets: HashMap<String, VisualCapturedAsset>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 impl VisualResourceResolver {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn new(bundle: &VisualDocumentBundle) -> Self {
+        Self::with_origin(bundle, VISUAL_DOCUMENT_ORIGIN, VISUAL_CSP_HEADER)
+    }
+
+    pub(crate) fn with_origin(
+        bundle: &VisualDocumentBundle,
+        origin: &'static str,
+        csp_header: &'static str,
+    ) -> Self {
         let mut assets = HashMap::with_capacity(bundle.assets.len());
         for asset in bundle.assets.iter() {
             if let Some(clean_key) = normalize_asset_path(&asset.key) {
@@ -107,6 +158,8 @@ impl VisualResourceResolver {
             }
         }
         Self {
+            origin,
+            csp_header,
             html: Arc::clone(&bundle.html),
             assets,
         }
@@ -116,7 +169,7 @@ impl VisualResourceResolver {
     /// assets. Any other scheme, host, traversal, or uncaptured path is
     /// denied.
     pub(crate) fn resolve(&self, raw_url: &str) -> VisualResourceResponse {
-        let Some(path) = parse_visual_origin_path(raw_url) else {
+        let Some(path) = parse_visual_origin_path(raw_url, self.origin) else {
             return VisualResourceResponse::Blocked("blocked request outside visual origin");
         };
         if path.is_empty() || path == "index.html" {
@@ -130,7 +183,7 @@ impl VisualResourceResolver {
                     ),
                     (
                         "Content-Security-Policy".to_owned(),
-                        VISUAL_CSP_HEADER.to_owned(),
+                        self.csp_header.to_owned(),
                     ),
                     ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
                     ("Referrer-Policy".to_owned(), "no-referrer".to_owned()),
@@ -157,24 +210,43 @@ impl VisualResourceResolver {
                 ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
                 ("Referrer-Policy".to_owned(), "no-referrer".to_owned()),
                 ("Cache-Control".to_owned(), "no-store".to_owned()),
+                // Required so Chromium/WebView2 allows CORS-mode captured assets (ES modules,
+                // KaTeX webfonts) from the opaque `sandbox allow-scripts` document origin,
+                // matching `preview_visual`'s CDP FulfillRequest headers.
+                ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
             ],
         }
     }
 }
 
-/// Whether a web view navigation action to `raw_url` is permitted.
+/// Whether a web view navigation action to `raw_url` is permitted for
+/// [`VISUAL_DOCUMENT_URL`].
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn allow_navigation(raw_url: &str, is_main_frame: bool) -> bool {
+    allow_navigation_for_url(raw_url, VISUAL_DOCUMENT_URL, is_main_frame)
+}
+
+/// Whether a web view navigation action to `raw_url` is permitted for
+/// `expected_document_url`.
 ///
-/// Only main-frame loads of [`VISUAL_DOCUMENT_URL`] (including same-document
+/// Only main-frame loads of `expected_document_url` (including same-document
 /// `#fragment` jumps on that exact document) are allowed. Every external URL,
 /// filesystem URL, custom scheme, subframe navigation, or navigation away from
 /// the visual document is denied.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) fn allow_navigation(raw_url: &str, is_main_frame: bool) -> bool {
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn allow_navigation_for_url(
+    raw_url: &str,
+    expected_document_url: &str,
+    is_main_frame: bool,
+) -> bool {
     if !is_main_frame {
         return false;
     }
     let without_fragment = raw_url.split('#').next().unwrap_or("");
-    without_fragment.eq_ignore_ascii_case(VISUAL_DOCUMENT_URL)
+    without_fragment.eq_ignore_ascii_case(expected_document_url)
 }
 
 /// Whether a web view navigation response from `raw_url` is permitted.
@@ -183,15 +255,18 @@ pub(crate) fn allow_navigation_response(raw_url: &str, is_for_main_frame: bool) 
     allow_navigation(raw_url, is_for_main_frame)
 }
 
-/// Extracts the path portion of a URL strictly matching
-/// `shaman-visual-doc://visual.invalid/<path>`, stripping any `#fragment` or
-/// `?query` only after verifying exact scheme and host.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn parse_visual_origin_path(raw_url: &str) -> Option<&str> {
+/// Extracts the path portion of a URL strictly matching `<origin><path>`,
+/// stripping any `#fragment` or `?query` only after verifying exact scheme and
+/// host.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+fn parse_visual_origin_path<'a>(raw_url: &'a str, origin: &str) -> Option<&'a str> {
     let trimmed = raw_url.trim();
-    let prefix_len = VISUAL_DOCUMENT_ORIGIN.len();
+    let prefix_len = origin.len();
     let prefix = trimmed.get(..prefix_len)?;
-    if !prefix.eq_ignore_ascii_case(VISUAL_DOCUMENT_ORIGIN) {
+    if !prefix.eq_ignore_ascii_case(origin) {
         return None;
     }
     let rest = &trimmed[prefix_len..];
@@ -203,7 +278,10 @@ fn parse_visual_origin_path(raw_url: &str) -> Option<&str> {
 /// Normalizes a relative asset key (for example `assets/abc.png` or
 /// `/assets/abc.png`) and rejects traversal (`..`), backslashes, NUL bytes, or
 /// empty segments.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn normalize_asset_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('/');
     if trimmed.is_empty() || trimmed.contains('\\') || trimmed.bytes().any(|b| b == 0 || b < 0x20) {
@@ -267,10 +345,18 @@ mod tests {
 
         match resolver.resolve("shaman-visual-doc://visual.invalid/assets/abc.png") {
             VisualResourceResponse::Serve {
-                mime_type, bytes, ..
+                mime_type,
+                bytes,
+                headers,
             } => {
                 assert_eq!(mime_type, "image/png");
                 assert_eq!(&*bytes, b"\x89PNG\r\n\x1a\n");
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "*"),
+                    "captured assets must allow opaque-origin CORS loads"
+                );
             }
             other => panic!("expected Serve for captured asset, got {other:?}"),
         }
@@ -337,5 +423,65 @@ mod tests {
             "^shaman-visual-doc://visual\\.invalid/"
         );
         assert_eq!(list[1]["action"]["type"], "ignore-previous-rules");
+    }
+
+    #[test]
+    fn https_visual_origin_resolver_enforces_same_strict_csp_and_isolation() {
+        let resolver = VisualResourceResolver::with_origin(
+            &sample_bundle(),
+            VISUAL_HTTPS_DOCUMENT_ORIGIN,
+            VISUAL_HTTPS_CSP_HEADER,
+        );
+        match resolver.resolve(VISUAL_HTTPS_DOCUMENT_URL) {
+            VisualResourceResponse::Serve { headers, .. } => {
+                let csp = headers
+                    .iter()
+                    .find(|(k, _)| k == "Content-Security-Policy")
+                    .map(|(_, v)| v.as_str())
+                    .expect("CSP header");
+                assert!(csp.contains("sandbox allow-scripts"));
+                assert!(csp.contains("script-src 'unsafe-inline' https://visual.shaman.invalid/"));
+                assert!(csp.contains("connect-src 'none'"));
+            }
+            other => panic!("expected Serve for https index.html, got {other:?}"),
+        }
+        assert!(matches!(
+            resolver.resolve("https://visual.shaman.invalid/assets/abc.png"),
+            VisualResourceResponse::Serve { .. }
+        ));
+        for blocked in [
+            "https://example.com/index.html",
+            "https://visual.shaman.invalid/assets/missing.png",
+            "http://visual.shaman.invalid/index.html",
+            "shaman-visual-doc://visual.invalid/index.html",
+        ] {
+            assert!(
+                matches!(
+                    resolver.resolve(blocked),
+                    VisualResourceResponse::Blocked(_)
+                ),
+                "expected {blocked} to be blocked"
+            );
+        }
+        assert!(allow_navigation_for_url(
+            VISUAL_HTTPS_DOCUMENT_URL,
+            VISUAL_HTTPS_DOCUMENT_URL,
+            true
+        ));
+        assert!(allow_navigation_for_url(
+            "https://visual.shaman.invalid/index.html#section",
+            VISUAL_HTTPS_DOCUMENT_URL,
+            true
+        ));
+        assert!(!allow_navigation_for_url(
+            "https://example.com/",
+            VISUAL_HTTPS_DOCUMENT_URL,
+            true
+        ));
+        assert!(!allow_navigation_for_url(
+            VISUAL_HTTPS_DOCUMENT_URL,
+            VISUAL_HTTPS_DOCUMENT_URL,
+            false
+        ));
     }
 }

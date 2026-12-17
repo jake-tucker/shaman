@@ -60,6 +60,22 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "objc2"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "objc2-core-foundation"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Isolated WebView2 hosting inside Rune `NativeView` containers (`#1229`); statically links WebView2LoaderStatic.lib
+# and shares the exact `windows` / `windows-core` 0.62.2 versions Rune already locks in `Cargo.lock`.
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 # A real Server, in the Server-backed tests' own process and in the one their start launches. A test's alone: what
 # ships never depends on the root package (ADR-0083).
@@ -106,4 +122,10 @@ harness = false
 # a libtest worker thread, and lists zero tests on Windows and Linux.
 [[test]]
 name = "macos_visual_webview"
+harness = false
+
+# Native Windows WebView2 visual isolation, focus, clipping, overlay, scaling, and live-theme test; runs directly on
+# `fn main()` (the Win32 UI STA thread) rather than a libtest worker thread, and lists zero tests on macOS and Linux.
+[[test]]
+name = "windows_visual_webview"
 harness = false

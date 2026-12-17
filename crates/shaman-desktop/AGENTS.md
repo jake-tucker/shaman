@@ -238,9 +238,10 @@ named, as `shaman __server` does, which is why it has a harness of its own (`har
 and `cargo test` ask. A Server one of its tests starts is stopped as the test ends. The harness refuses any argument
 it does not take, so a run it cannot honour fails rather than passing by running nothing.
 
-`tests/macos_visual_webview.rs` uses the same `harness = false` pattern so the native macOS `WKWebView` isolation,
-live `--shaman-*` theme update, and restart verification runs directly on `fn main()` (the real AppKit main thread)
-on macOS — and in `desktop.yml` on the macOS runner — while listing zero tests on Windows and Linux.
+`tests/macos_visual_webview.rs` and `tests/windows_visual_webview.rs` use the same `harness = false` pattern so the
+native macOS `WKWebView` and Windows WebView2 isolation, focus, clipping, overlay, scaling, live `--shaman-*` theme
+update, and restart verifications run directly on `fn main()` (the real AppKit main thread on macOS, or the Win32 UI
+STA thread on Windows) — and in `desktop.yml` on their respective runners — while listing zero tests on other platforms.
 
 ## What the crate holds to
 
@@ -260,8 +261,8 @@ on macOS — and in `desktop.yml` on the macOS runner — while listing zero tes
   "system", and forced on the native frame for a pinned form), quitting, updating the macOS menu bar (`MenuBar`),
   posting and withdrawing Notifications (through one process-wide `NotificationPoster` keyed by top-level Session,
   behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
-  backed by `WKWebView` on macOS in `src/visuals/macos.rs` and failing closed to the stored still on unavailable or
-  unsafe hosts), and what the OS says of
+  backed by `WKWebView` on macOS in `src/visuals/macos.rs` and WebView2 on Windows in `src/visuals/windows.rs`, and
+  failing closed to the stored still on unavailable or unsafe hosts), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
