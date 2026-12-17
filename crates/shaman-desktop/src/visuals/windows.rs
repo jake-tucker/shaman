@@ -94,7 +94,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HINSTANCE,
     HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -112,9 +112,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, HHOOK, IsChild,
     IsWindow, IsWindowVisible, MSLLHOOKSTRUCT, PostMessageW, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY,
-    WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_TABSTOP, WindowFromPoint,
+    WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WindowFromPoint,
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -244,6 +244,32 @@ fn pack_wheel_lparam(pt: POINT) -> LPARAM {
     LPARAM((y << 16) | x)
 }
 
+fn unpack_wheel_lparam(lparam: LPARAM) -> POINT {
+    let x = i32::from((lparam.0 & 0xFFFF) as i16);
+    let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as i16);
+    POINT { x, y }
+}
+
+/// Forwards a wheel message whose `lparam` holds screen coordinates to Rune's
+/// top-level `root` window, posting a client-coordinate `WM_MOUSEMOVE` first so
+/// winit/Rune always hold a live pointer position (even after `WM_MOUSELEAVE`
+/// fired when the cursor entered WebView2's child HWND).
+fn forward_wheel_to_root(root: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let mut client_pt = unpack_wheel_lparam(lparam);
+    // SAFETY: `root` is a live top-level Win32 window on this UI thread.
+    unsafe {
+        if ScreenToClient(root, &mut client_pt).as_bool() {
+            let _ = PostMessageW(
+                Some(root),
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                pack_wheel_lparam(client_pt),
+            );
+        }
+        let _ = PostMessageW(Some(root), msg, wparam, lparam);
+    }
+}
+
 unsafe extern "system" fn low_level_wheel_proc(
     code: i32,
     wparam: WPARAM,
@@ -295,8 +321,7 @@ unsafe extern "system" fn low_level_wheel_proc(
                 let wheel_delta = ((info.mouseData >> 16) & 0xFFFF) as i16;
                 let fwd_wparam = pack_wheel_wparam(wheel_delta);
                 let fwd_lparam = pack_wheel_lparam(pt);
-                // SAFETY: `target_root` is our live foreground top-level Rune HWND.
-                let _ = unsafe { PostMessageW(Some(target_root), msg, fwd_wparam, fwd_lparam) };
+                forward_wheel_to_root(target_root, msg, fwd_wparam, fwd_lparam);
                 Some(())
             }));
             if matches!(intercepted, Ok(Some(()))) {
@@ -325,9 +350,7 @@ unsafe extern "system" fn webview_child_subclass_proc(
                 {
                     let root = unsafe { GetAncestor(host_hwnd, GA_ROOT) };
                     if !root.0.is_null() && root != host_hwnd {
-                        // SAFETY: forwards wheel events from WebView2's child HWND to Rune's
-                        // top-level window while unfocused so transcript scrolling stays responsive.
-                        let _ = unsafe { PostMessageW(Some(root), msg, wparam, lparam) };
+                        forward_wheel_to_root(root, msg, wparam, lparam);
                         return Some(LRESULT(0));
                     }
                 }
@@ -488,7 +511,7 @@ unsafe extern "system" fn host_wndproc(
                     // Rune window.
                     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
                     if !root.0.is_null() && root != hwnd {
-                        let _ = unsafe { PostMessageW(Some(root), msg, wparam, lparam) };
+                        forward_wheel_to_root(root, msg, wparam, lparam);
                         return Some(LRESULT(0));
                     }
                 }
@@ -2407,9 +2430,9 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         0,
     ];
     thread_local! {
-        static TEST_ROOT_WHEEL_COUNT: Cell<u32> = const { Cell::new(0) };
+        static TEST_ROOT_WHEEL_EVENTS: RefCell<Vec<(u32, POINT)>> = const { RefCell::new(Vec::new()) };
     }
-    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow_mut().clear());
 
     unsafe extern "system" fn test_window_wndproc(
         hwnd: HWND,
@@ -2417,8 +2440,10 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
-            TEST_ROOT_WHEEL_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        if msg == WM_MOUSEMOVE || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+            TEST_ROOT_WHEEL_EVENTS.with(|ev| {
+                ev.borrow_mut().push((msg, unpack_wheel_lparam(lparam)));
+            });
             return LRESULT(0);
         }
         // SAFETY: plain default window procedure for our verification top-level window.
@@ -3129,8 +3154,9 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
 
     // 10b. Native Win32 + JS wheel routing (#1231):
     //      - While unfocused (`input_capture=false`), dispatching a real `WM_MOUSEWHEEL` to
-    //        WebView2's child HWND forwards to the parent/root HWND (`top_hwnd`) AND blocks
-    //        page wheel handlers (`__wheelCount == 0`).
+    //        WebView2's child HWND posts a client-coordinate `WM_MOUSEMOVE` (so Rune keeps a
+    //        valid pointer position after `WM_MOUSELEAVE`) immediately before `WM_MOUSEWHEEL`
+    //        on the parent/root HWND (`top_hwnd`), AND blocks page wheel handlers (`__wheelCount == 0`).
     //      - Once deliberately focused (`input_capture=true`), `WM_MOUSEWHEEL` on WebView2's
     //        child HWND is NOT forwarded to `top_hwnd`, and JS wheel events reach the visual.
     let webview_child = unsafe { GetWindow(host_hwnd, GW_CHILD) }
@@ -3138,20 +3164,39 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     if webview_child.0.is_null() {
         return Err("WebView2 child HWND was null".to_owned());
     }
-    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    let mut wheel_screen_pt = POINT { x: 80, y: 60 };
+    if !unsafe { ClientToScreen(host_hwnd, &mut wheel_screen_pt).as_bool() } {
+        return Err("ClientToScreen(host_hwnd) failed for wheel point".to_owned());
+    }
+    let mut expected_root_client_pt = wheel_screen_pt;
+    if !unsafe { ScreenToClient(top_hwnd, &mut expected_root_client_pt).as_bool() } {
+        return Err("ScreenToClient(top_hwnd) failed for wheel point".to_owned());
+    }
+    if expected_root_client_pt.x < 0 || expected_root_client_pt.y < 0 {
+        return Err(format!(
+            "expected positive top_hwnd client coordinates inside visual rect, got {:?}",
+            expected_root_client_pt
+        ));
+    }
+
+    TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow_mut().clear());
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
             webview_child,
             WM_MOUSEWHEEL,
             Some(pack_wheel_wparam(-120)),
-            Some(pack_wheel_lparam(POINT { x: 100, y: 100 })),
+            Some(pack_wheel_lparam(wheel_screen_pt)),
         );
     }
     pump_win32_messages(Duration::from_millis(80));
-    let root_wheels_unfocused = TEST_ROOT_WHEEL_COUNT.with(Cell::get);
-    if root_wheels_unfocused != 1 {
+    let events_unfocused = TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow().clone());
+    if events_unfocused.len() != 2
+        || events_unfocused[0].0 != WM_MOUSEMOVE
+        || events_unfocused[1].0 != WM_MOUSEWHEEL
+        || events_unfocused[0].1 != expected_root_client_pt
+    {
         return Err(format!(
-            "expected unfocused WM_MOUSEWHEEL on WebView2 child HWND to forward to top_hwnd (got {root_wheels_unfocused})"
+            "expected [WM_MOUSEMOVE({expected_root_client_pt:?}), WM_MOUSEWHEEL] on top_hwnd while unfocused, got {events_unfocused:?}"
         ));
     }
     check_eq(
@@ -3164,20 +3209,20 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     )?;
     hosted.set_input_capture(true);
     pump_win32_messages(Duration::from_millis(120));
-    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow_mut().clear());
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
             webview_child,
             WM_MOUSEWHEEL,
             Some(pack_wheel_wparam(-120)),
-            Some(pack_wheel_lparam(POINT { x: 100, y: 100 })),
+            Some(pack_wheel_lparam(wheel_screen_pt)),
         );
     }
     pump_win32_messages(Duration::from_millis(80));
-    let root_wheels_focused = TEST_ROOT_WHEEL_COUNT.with(Cell::get);
-    if root_wheels_focused != 0 {
+    let events_focused = TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow().clone());
+    if !events_focused.is_empty() {
         return Err(format!(
-            "expected focused WM_MOUSEWHEEL on WebView2 child HWND NOT to forward to top_hwnd (got {root_wheels_focused})"
+            "expected focused WM_MOUSEWHEEL on WebView2 child HWND NOT to forward to top_hwnd (got {events_focused:?})"
         ));
     }
     check_eq(
@@ -3190,20 +3235,24 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     )?;
     hosted.set_input_capture(false);
     pump_win32_messages(Duration::from_millis(120));
-    TEST_ROOT_WHEEL_COUNT.with(|c| c.set(0));
+    TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow_mut().clear());
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
             webview_child,
             WM_MOUSEWHEEL,
             Some(pack_wheel_wparam(-120)),
-            Some(pack_wheel_lparam(POINT { x: 100, y: 100 })),
+            Some(pack_wheel_lparam(wheel_screen_pt)),
         );
     }
     pump_win32_messages(Duration::from_millis(80));
-    let root_wheels_released = TEST_ROOT_WHEEL_COUNT.with(Cell::get);
-    if root_wheels_released != 1 {
+    let events_released = TEST_ROOT_WHEEL_EVENTS.with(|ev| ev.borrow().clone());
+    if events_released.len() != 2
+        || events_released[0].0 != WM_MOUSEMOVE
+        || events_released[1].0 != WM_MOUSEWHEEL
+        || events_released[0].1 != expected_root_client_pt
+    {
         return Err(format!(
-            "expected WM_MOUSEWHEEL to forward to top_hwnd again after focus release (got {root_wheels_released})"
+            "expected [WM_MOUSEMOVE({expected_root_client_pt:?}), WM_MOUSEWHEEL] on top_hwnd after focus release, got {events_released:?}"
         ));
     }
     check_eq(

@@ -504,7 +504,7 @@ fn visual_web_view_class(superclass: &'static AnyClass) -> &'static AnyClass {
         unsafe {
             builder.add_method(
                 sel!(scrollWheel:),
-                scroll_wheel as unsafe extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject),
+                scroll_wheel as unsafe extern "C-unwind" fn(_, _, _),
             );
         }
         builder.register()
