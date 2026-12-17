@@ -15,7 +15,7 @@
 
 use std::{
     convert::Infallible,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
@@ -52,7 +52,7 @@ use shaman_pairing::{
 use shaman_protocol::{PeerCapability, PeerGrant, PostureCeiling, Remote, RemoteStatus, Way};
 use tokio::{
     io::duplex,
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{Notify, mpsc},
     task::JoinHandle,
 };
@@ -173,6 +173,20 @@ impl ClientEligibility for AdmitOne {
     }
 }
 
+/// Binds two distinct loopback listeners (`127.0.0.1:P` and `[::1]:P`) on the
+/// exact same TCP port `P` so DNS churn tests can rotate resolved IP addresses
+/// while keeping hostname and port completely unchanged across dials.
+async fn bind_dual_stack_same_port() -> (TcpListener, TcpListener, u16) {
+    for _ in 0..16 {
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            return (v4, v6, port);
+        }
+    }
+    panic!("failed to bind matching ephemeral port on 127.0.0.1 and [::1]");
+}
+
 /// Real pinned PQ mTLS 1.3 + HTTP/2 server answering `/health` and `/v1/tag`.
 struct PqDirectServer {
     addr: SocketAddr,
@@ -187,9 +201,17 @@ impl PqDirectServer {
         server_id: &IdentityMaterial,
         allowed_client: Fingerprint,
         tag: &'static str,
-        health_delay: Duration,
     ) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        Self::start_with_listener(listener, server_id, allowed_client, tag)
+    }
+
+    fn start_with_listener(
+        listener: TcpListener,
+        server_id: &IdentityMaterial,
+        allowed_client: Fingerprint,
+        tag: &'static str,
+    ) -> Self {
         let addr = listener.local_addr().unwrap();
         let tls = pq_server_config(
             &server_id.signer,
@@ -235,9 +257,6 @@ impl PqDirectServer {
                                 async move {
                                     let path = req.uri().path();
                                     if path == "/health" {
-                                        if !health_delay.is_zero() {
-                                            tokio::time::sleep(health_delay).await;
-                                        }
                                         h_hits.fetch_add(1, Ordering::SeqCst);
                                         let body = serde_json::to_vec(&PairingHealth {
                                             protocol_version: PairingProtocol::CURRENT.version,
@@ -357,14 +376,14 @@ impl HostResolver for ScriptedDns {
     }
 }
 
-/// Synthetic in-process relay backed by duplex byte streams into a real PQ mTLS
-/// HTTP/2 server.
-struct DuplexRelay {
+/// Real TCP loopback relay stand-in connecting peer joins over OS TCP sockets
+/// to a real PQ mTLS + HTTP/2 server listener.
+struct TcpLoopbackRelay {
     address: String,
-    incoming: mpsc::UnboundedSender<tokio::io::DuplexStream>,
+    tcp_addr: SocketAddr,
 }
 
-impl RelayWays for DuplexRelay {
+impl RelayWays for TcpLoopbackRelay {
     fn served_through(&self, relay: &str) -> Option<String> {
         (relay == self.address).then(|| self.address.clone())
     }
@@ -374,8 +393,8 @@ impl RelayWays for DuplexRelay {
     }
 
     fn join(&self, relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
-        let tx = self.incoming.clone();
         let expected = self.address.clone();
+        let tcp_addr = self.tcp_addr;
         Box::pin(async move {
             if relay != expected {
                 return Err(std::io::Error::new(
@@ -383,10 +402,8 @@ impl RelayWays for DuplexRelay {
                     "unknown relay",
                 ));
             }
-            let (client_side, server_side) = duplex(64 * 1024);
-            tx.send(server_side)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay closed"))?;
-            Ok(Box::new(client_side) as Box<dyn ByteStream>)
+            let stream = TcpStream::connect(tcp_addr).await?;
+            Ok(Box::new(stream) as Box<dyn ByteStream>)
         })
     }
 }
@@ -635,10 +652,22 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
     let server_id = fresh_identity();
     let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
 
-    let srv_a =
-        PqDirectServer::start(&server_id, local_id.fingerprint(), "srv-a", Duration::ZERO).await;
-    let srv_b =
-        PqDirectServer::start(&server_id, local_id.fingerprint(), "srv-b", Duration::ZERO).await;
+    // Bind two distinct servers on 127.0.0.1:P and [::1]:P (exact same port P)
+    // so hostname AND port stay completely unchanged with zero PairingUpdate
+    // while OS DNS rotates the resolved IP from 127.0.0.1 -> ::1 between dials.
+    let (listener_v4, listener_v6, shared_port) = bind_dual_stack_same_port().await;
+    let srv_v4 = PqDirectServer::start_with_listener(
+        listener_v4,
+        &server_id,
+        local_id.fingerprint(),
+        "srv-v4",
+    );
+    let srv_v6 = PqDirectServer::start_with_listener(
+        listener_v6,
+        &server_id,
+        local_id.fingerprint(),
+        "srv-v6",
+    );
 
     let dns = Arc::new(ScriptedDns::new(vec![
         (
@@ -646,7 +675,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
             Duration::from_millis(2),
         ),
         (
-            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
             Duration::from_millis(2),
         ),
     ]));
@@ -667,7 +696,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
         direct_attempt_timeout: Duration::from_secs(2),
     });
 
-    let mut stored = seed_remote(
+    let stored = seed_remote(
         &redeemer,
         StoredRemote {
             remote: Remote {
@@ -689,7 +718,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
                 tracked: true,
                 listener_state: StoredListenerState::Open,
                 automatic_ips: Vec::new(),
-                configured_hostnames: vec![host_offer("moving.example", srv_a.addr.port())],
+                configured_hostnames: vec![host_offer("moving.example", shared_port)],
                 manual_ips: Vec::new(),
                 invite_only_hostnames: Vec::new(),
                 ..StoredDirectWays::default()
@@ -700,43 +729,22 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
     let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
     let _ = client.begin_following();
     let body_a = ask_tag(&redeemer, "churn-host", "/v1/tag").await;
-    assert_eq!(&body_a[..], b"srv-a");
+    assert_eq!(&body_a[..], b"srv-v4");
     assert_eq!(dns.call_count(), 1);
 
-    // Server moves to a new endpoint and publishes updated configured hostname.
-    let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
-    let upd = PairingUpdate {
-        direct: DirectListenerOffer::Open {
-            addresses: Vec::new(),
-            hostnames: vec![host_offer("moving.example", srv_b.addr.port())],
-        },
-        relays: Vec::new(),
-        offer: None,
-        grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
-        discovery_secret: None,
-        transport_support: TransportSupport::empty(),
-    };
-    assert!(matches!(
-        redeemer.apply_staged_pairing_update(
-            &mut stored,
-            &mut fence,
-            &upd,
-            PairingProtocol::CURRENT.version,
-        ),
-        PairingUpdateApplyOutcome::Applied { .. }
-    ));
-
-    // Close srv_a so the next request must resolve anew and reach srv_b.
-    srv_a.stop();
+    // Stop the IPv4 server and evict the dead connection; keep hostname and
+    // port completely unchanged (NO PairingUpdate) so dial 2 MUST re-resolve
+    // OS DNS and follow the rotated IPv6 target.
+    srv_v4.stop();
     redeemer
         .check_connections("churn-host", Duration::from_secs(1))
         .await;
 
     let body_b = ask_tag(&redeemer, "churn-host", "/v1/tag").await;
-    assert_eq!(&body_b[..], b"srv-b");
+    assert_eq!(&body_b[..], b"srv-v6");
     assert!(
         dns.call_count() >= 2,
-        "hostname must resolve anew per dial across churn"
+        "hostname must resolve anew per dial across IP-address churn"
     );
 
     redeemer.shutdown().await;
@@ -746,7 +754,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
         "DNS lookup results must remain strictly transient and never persist as IPs"
     );
 
-    srv_b.stop();
+    srv_v6.stop();
 }
 
 #[tokio::test]
@@ -757,15 +765,11 @@ async fn relay_healing_coalesced_direct_retry_preserves_inflight_relay_work() {
     let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
     let relay_addr = "https://relay.example.com".to_owned();
 
-    let direct_srv = PqDirectServer::start(
-        &server_id,
-        local_id.fingerprint(),
-        "direct-healed",
-        Duration::ZERO,
-    )
-    .await;
+    let direct_srv =
+        PqDirectServer::start(&server_id, local_id.fingerprint(), "direct-healed").await;
 
-    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let relay_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let relay_tcp_addr = relay_listener.local_addr().unwrap();
     let (updates_tx, updates_rx) = mpsc::unbounded_channel::<Bytes>();
     let updates_rx = Arc::new(tokio::sync::Mutex::new(Some(updates_rx)));
     let slow_started = Arc::new(Notify::new());
@@ -782,7 +786,7 @@ async fn relay_healing_coalesced_direct_retry_preserves_inflight_relay_work() {
     .unwrap();
     let acceptor = TlsAcceptor::from(tls.config);
     let relay_task = tokio::spawn(async move {
-        while let Some(stream) = relay_rx.recv().await {
+        while let Ok((stream, _)) = relay_listener.accept().await {
             let acceptor = acceptor.clone();
             let updates_rx = Arc::clone(&updates_rx);
             let slow_started_srv = Arc::clone(&slow_started_srv);
@@ -897,9 +901,9 @@ async fn relay_healing_coalesced_direct_retry_preserves_inflight_relay_work() {
         )
         .unwrap(),
     );
-    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+    redeemer.reach_relays_through(Arc::new(TcpLoopbackRelay {
         address: relay_addr.clone(),
-        incoming: relay_tx,
+        tcp_addr: relay_tcp_addr,
     }));
 
     let mut stored = seed_remote(
@@ -1012,13 +1016,7 @@ async fn listener_suspension_and_fresh_lan_match_reopening_with_real_sockets() {
         }
     });
 
-    let fresh_srv = PqDirectServer::start(
-        &server_id,
-        local_id.fingerprint(),
-        "reopened-lan",
-        Duration::ZERO,
-    )
-    .await;
+    let fresh_srv = PqDirectServer::start(&server_id, local_id.fingerprint(), "reopened-lan").await;
 
     let redeemer = Redeemer::new(
         dir.path(),
@@ -1420,13 +1418,7 @@ async fn wsl_preference_preserved_alongside_dynamic_direct_ways_and_hostnames() 
     let server_id = fresh_identity();
     let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
 
-    let direct_srv = PqDirectServer::start(
-        &server_id,
-        local_id.fingerprint(),
-        "direct-tcp",
-        Duration::ZERO,
-    )
-    .await;
+    let direct_srv = PqDirectServer::start(&server_id, local_id.fingerprint(), "direct-tcp").await;
 
     let (wsl_tx, mut wsl_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
     let wsl_dials = Arc::new(AtomicUsize::new(0));
@@ -1671,13 +1663,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
     }
 
     // 2. Seeded real-socket DNS deadline boundary (before vs after deadline).
-    let srv = PqDirectServer::start(
-        &server_id,
-        local_id.fingerprint(),
-        "dns-boundary-ok",
-        Duration::ZERO,
-    )
-    .await;
+    let srv = PqDirectServer::start(&server_id, local_id.fingerprint(), "dns-boundary-ok").await;
     for seed in 1_u64..=8 {
         let mut rng = SeededRng::new(seed * 17);
         let dns_timeout_ms = rng.range_u64(45, 75);

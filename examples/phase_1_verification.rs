@@ -15,7 +15,8 @@ use std::{
     collections::BTreeSet,
     convert::Infallible,
     fs,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
@@ -47,8 +48,8 @@ use shaman_pairing::{
     LanCandidateRejection, LanDiscoveryCache, LanProbeMode, LanRecoveryDispatch,
     LanSuspendedProbeOutcome, MULTIPLEXED, ObservedLanService, PAIRING_PROTOCOL_HEADER,
     PAIRING_UPDATES_PATH, PairingHealth, PairingProtocol, PairingUpdate, PairingUpdateApplyOutcome,
-    Redeemer, RedeemerTimings, RelayJoin, RelayWays, SERVING_IDENTITY_NAME, StoredDirectWays,
-    StoredListenerState, StoredRemote, TransportSupport, Wanted,
+    Redeemer, RedeemerTimings, RelayJoin, RelayWays, ResolveOutcome, SERVING_IDENTITY_NAME,
+    StoredDirectWays, StoredListenerState, StoredRemote, TransportSupport, Wanted,
     discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
     encode_pairing_update_line,
     invite_v2::{InviteToken, InviteV2, encode_invite_v2, parse_invite_v2},
@@ -58,13 +59,15 @@ use shaman_pairing::{
             CanonicalRelayAddress, DesktopAttemptSpec, DesktopInteractiveCoordinator,
             InteractiveClientChannel, InteractiveServerChannel, InviteLiveness, SALT_LEN,
             SHARE_LEN, TranscriptInputs, UiOwnerId, WipedString, build_transcript_m,
-            compute_commitment, decode_commitment_frame, decode_invite_frame, decode_opening_frame,
+            compute_commitment, decode_commitment_frame, decode_opening_frame,
             decode_response_frame, derive_directional_codes, encode_commitment_frame,
             encode_invite_frame, encode_opening_frame, encode_response_frame,
-            interactive_client_config, interactive_server_config, verify_commitment,
+            interactive_client_config, interactive_server_config, read_invite_frame,
+            verify_commitment,
         },
         pq_server_config, pq_tls_accept_with_context,
     },
+    resolve_hostname_for_dial,
 };
 use shaman_pairing_wire::baselines::scan_public_safe_text;
 use shaman_protocol::{
@@ -73,8 +76,8 @@ use shaman_protocol::{
 };
 use time::OffsetDateTime;
 use tokio::{
-    io::duplex,
-    net::TcpListener,
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
     sync::{Notify, mpsc, watch},
     task::JoinHandle,
 };
@@ -82,6 +85,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const DEFAULT_RUNS: usize = 100;
 const DEFAULT_SEEDS: usize = 100;
+const DEFAULT_SIM_SEEDS: usize = 10_000;
 const DEFAULT_LAN_BUDGET_MS: f64 = 3000.0;
 
 #[derive(Debug, Parser)]
@@ -93,9 +97,12 @@ struct Cli {
     /// Consecutive passes per ordinary automated Phase 1 scenario (Spec #1168 target: 100).
     #[arg(long, default_value_t = DEFAULT_RUNS)]
     runs: usize,
-    /// Number of seeded deadline boundary trials (tests before, at, and after deadlines).
+    /// Number of real-socket seeded deadline boundary trials (tests before, at, and after deadlines).
     #[arg(long, default_value_t = DEFAULT_SEEDS)]
     seeds: usize,
+    /// Number of deterministic virtual-clock seeded boundary/state-machine trials (Spec #1168 GA target: 10,000).
+    #[arg(long, default_value_t = DEFAULT_SIM_SEEDS)]
+    sim_seeds: usize,
     /// Provisional p95 LAN rediscovery latency budget in milliseconds (Spec #1168: < 3000 ms).
     #[arg(long, default_value_t = DEFAULT_LAN_BUDGET_MS)]
     lan_budget_ms: f64,
@@ -134,7 +141,8 @@ struct VerificationReport {
     environment_category: String,
     recorded_date_utc: String,
     runs_per_scenario: usize,
-    seeded_trials: usize,
+    seeded_real_socket_trials: usize,
+    seeded_virtual_clock_trials: usize,
     lan_budget_ms: f64,
     all_passed: bool,
     scenarios: Vec<ScenarioReport>,
@@ -316,6 +324,17 @@ impl ClientEligibility for AdmitOne {
     }
 }
 
+async fn bind_dual_stack_same_port() -> Result<(TcpListener, TcpListener, u16)> {
+    for _ in 0..16 {
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = v4.local_addr()?.port();
+        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            return Ok((v4, v6, port));
+        }
+    }
+    bail!("failed to bind matching ephemeral port on 127.0.0.1 and [::1]");
+}
+
 struct PqDirectServer {
     addr: SocketAddr,
     health_hits: Arc<AtomicUsize>,
@@ -331,6 +350,15 @@ impl PqDirectServer {
         tag: &'static str,
     ) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        Self::start_with_listener(listener, server_id, allowed_client, tag)
+    }
+
+    fn start_with_listener(
+        listener: TcpListener,
+        server_id: &IdentityMaterial,
+        allowed_client: Fingerprint,
+        tag: &'static str,
+    ) -> Result<Self> {
         let addr = listener.local_addr()?;
         let tls = pq_server_config(
             &server_id.signer,
@@ -488,12 +516,12 @@ impl HostResolver for ScriptedDns {
     }
 }
 
-struct DuplexRelay {
+struct TcpLoopbackRelay {
     address: String,
-    incoming: mpsc::UnboundedSender<tokio::io::DuplexStream>,
+    tcp_addr: SocketAddr,
 }
 
-impl RelayWays for DuplexRelay {
+impl RelayWays for TcpLoopbackRelay {
     fn served_through(&self, relay: &str) -> Option<String> {
         (relay == self.address).then(|| self.address.clone())
     }
@@ -503,8 +531,8 @@ impl RelayWays for DuplexRelay {
     }
 
     fn join(&self, relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
-        let tx = self.incoming.clone();
         let expected = self.address.clone();
+        let tcp_addr = self.tcp_addr;
         Box::pin(async move {
             if relay != expected {
                 return Err(std::io::Error::new(
@@ -512,10 +540,8 @@ impl RelayWays for DuplexRelay {
                     "unknown relay",
                 ));
             }
-            let (client_side, server_side) = duplex(64 * 1024);
-            tx.send(server_side)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay closed"))?;
-            Ok(Box::new(client_side) as Box<dyn ByteStream>)
+            let stream = TcpStream::connect(tcp_addr).await?;
+            Ok(Box::new(stream) as Box<dyn ByteStream>)
         })
     }
 }
@@ -775,11 +801,11 @@ async fn run_listener_suspension_scenario(
                     },
                 },
             )?;
-            let _held_client = redeemer
+            let held_client = redeemer
                 .staged_pairing_client(&stored)
                 .await
                 .map_err(|e| anyhow!("{}", e.message))?;
-            let _ = _held_client.begin_following();
+            let _ = held_client.begin_following();
             let secret = DiscoverySecret::generate()?;
             install_secret_via_update(
                 &redeemer,
@@ -891,7 +917,8 @@ async fn run_relay_healing_scenario(
             let direct_srv =
                 PqDirectServer::start(server_id, client_id.fingerprint(), "direct-ok").await?;
 
-            let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+            let relay_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let relay_tcp_addr = relay_listener.local_addr()?;
             let (updates_tx, updates_rx) = mpsc::unbounded_channel::<Bytes>();
             let updates_rx = Arc::new(tokio::sync::Mutex::new(Some(updates_rx)));
             let slow_started = Arc::new(Notify::new());
@@ -907,7 +934,7 @@ async fn run_relay_healing_scenario(
             )?;
             let acceptor = TlsAcceptor::from(tls.config);
             let relay_task = tokio::spawn(async move {
-                while let Some(stream) = relay_rx.recv().await {
+                while let Ok((stream, _)) = relay_listener.accept().await {
                     let acceptor = acceptor.clone();
                     let updates_rx = Arc::clone(&updates_rx);
                     let s_start = Arc::clone(&s_start);
@@ -1025,9 +1052,9 @@ async fn run_relay_healing_scenario(
                 )
                 .map_err(|e| anyhow!("{e}"))?,
             );
-            redeemer.reach_relays_through(Arc::new(DuplexRelay {
+            redeemer.reach_relays_through(Arc::new(TcpLoopbackRelay {
                 address: relay_addr.clone(),
-                incoming: relay_tx,
+                tcp_addr: relay_tcp_addr,
             }));
 
             let mut stored = seed_remote(
@@ -1141,7 +1168,8 @@ async fn run_relay_healing_scenario(
     )
 }
 
-/// Scenario 4: Hostname churn across sequential dials (real TCP sockets + injectable DNS).
+/// Scenario 4: Genuine DNS IP-address churn across sequential dials (same hostname AND same port,
+/// zero PairingUpdate; OS DNS rotates resolved IP between `127.0.0.1` and `::1`).
 async fn run_hostname_churn_scenario(
     runs: usize,
     server_id: &IdentityMaterial,
@@ -1151,45 +1179,48 @@ async fn run_hostname_churn_scenario(
     let mut samples = Vec::with_capacity(runs);
     let mut failures = 0_usize;
 
-    let srv_a = match PqDirectServer::start(server_id, client_id.fingerprint(), "host-a").await {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("[FAIL] hostname_churn setup A: {err:#}");
-            return summarize(
-                "hostname_churn_per_dial_dns",
-                "automated-real-sockets",
-                runs,
-                runs,
-                Vec::new(),
-                &[],
-                None,
-            );
-        }
-    };
-    let srv_b = match PqDirectServer::start(server_id, client_id.fingerprint(), "host-b").await {
-        Ok(s) => s,
-        Err(err) => {
-            srv_a.stop();
-            eprintln!("[FAIL] hostname_churn setup B: {err:#}");
-            return summarize(
-                "hostname_churn_per_dial_dns",
-                "automated-real-sockets",
-                runs,
-                runs,
-                Vec::new(),
-                &[],
-                None,
-            );
-        }
-    };
-
     for i in 0..runs {
         let res: Result<f64> = async {
+            let (listener_v4, listener_v6, shared_port) = bind_dual_stack_same_port().await?;
+            let srv_v4 = PqDirectServer::start_with_listener(
+                listener_v4,
+                server_id,
+                client_id.fingerprint(),
+                "host-v4",
+            )?;
+            let srv_v6 = PqDirectServer::start_with_listener(
+                listener_v6,
+                server_id,
+                client_id.fingerprint(),
+                "host-v6",
+            )?;
+
+            let (first_ip, first_tag, second_ip, second_tag, first_srv, second_srv) = if i % 2 == 0
+            {
+                (
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    b"host-v4",
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    b"host-v6",
+                    srv_v4,
+                    srv_v6,
+                )
+            } else {
+                (
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    b"host-v6",
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    b"host-v4",
+                    srv_v6,
+                    srv_v4,
+                )
+            };
+
             let start = Instant::now();
             let dir = tempfile::tempdir()?;
             let dns = Arc::new(ScriptedDns::new(vec![
-                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Duration::ZERO),
-                (vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], Duration::ZERO),
+                (vec![first_ip], Duration::ZERO),
+                (vec![second_ip], Duration::ZERO),
             ]));
             let redeemer = Redeemer::new(
                 dir.path(),
@@ -1207,13 +1238,7 @@ async fn run_hostname_churn_scenario(
                 direct_attempt_timeout: Duration::from_secs(2),
             });
 
-            let (first_port, first_tag, second_port, second_tag) = if i % 2 == 0 {
-                (srv_a.addr.port(), b"host-a", srv_b.addr.port(), b"host-b")
-            } else {
-                (srv_b.addr.port(), b"host-b", srv_a.addr.port(), b"host-a")
-            };
-
-            let mut stored = seed_remote(
+            let stored = seed_remote(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
@@ -1234,49 +1259,37 @@ async fn run_hostname_churn_scenario(
                     direct_ways: StoredDirectWays {
                         tracked: true,
                         listener_state: StoredListenerState::Open,
-                        configured_hostnames: vec![host_offer("moving.example", first_port)],
+                        configured_hostnames: vec![host_offer("moving.example", shared_port)],
                         ..StoredDirectWays::default()
                     },
                 },
             )?;
-            let client = redeemer
+            let held_client = redeemer
                 .staged_pairing_client(&stored)
                 .await
                 .map_err(|e| anyhow!("{}", e.message))?;
-            let _ = client.begin_following();
+            let _ = held_client.begin_following();
             let b1 = ask_tag(&redeemer, "dns-peer", "/v1/tag").await?;
-            if &b1[..] != first_tag {
+            if &b1[..] != first_tag || dns.call_count() != 1 {
+                first_srv.stop();
+                second_srv.stop();
                 bail!("first dial mismatch");
             }
-            let mut fence = redeemer
-                .begin_update_stream(&stored, &client)
-                .context("begin fence")?;
-            let upd = PairingUpdate {
-                direct: DirectListenerOffer::Open {
-                    addresses: Vec::new(),
-                    hostnames: vec![host_offer("moving.example", second_port)],
-                },
-                relays: Vec::new(),
-                offer: None,
-                grant: grant_read().into(),
-                discovery_secret: None,
-                transport_support: TransportSupport::empty(),
-            };
-            let outcome = redeemer.apply_staged_pairing_update(
-                &mut stored,
-                &mut fence,
-                &upd,
-                PairingProtocol::CURRENT.version,
-            );
-            if !matches!(outcome, PairingUpdateApplyOutcome::Applied { .. }) {
-                bail!("hostname update did not apply: {outcome:?}");
-            }
+            // Stop the first IP's listener and drop the standing connection;
+            // keep hostname and port completely unchanged (ZERO PairingUpdate)
+            // so dial 2 MUST re-resolve OS DNS to the rotated IP family.
+            first_srv.stop();
+            redeemer
+                .check_connections("dns-peer", Duration::from_secs(1))
+                .await;
             let b2 = ask_tag(&redeemer, "dns-peer", "/v1/tag").await?;
             if &b2[..] != second_tag || dns.call_count() < 2 {
+                second_srv.stop();
                 bail!("second dial mismatch or missing fresh DNS lookup");
             }
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
             redeemer.shutdown().await;
+            second_srv.stop();
             Ok(elapsed_ms)
         }
         .await;
@@ -1290,8 +1303,6 @@ async fn run_hostname_churn_scenario(
         }
     }
 
-    srv_a.stop();
-    srv_b.stop();
     summarize(
         "hostname_churn_per_dial_dns",
         "automated-real-sockets",
@@ -1724,7 +1735,7 @@ async fn run_delivery_methods_scenario(
                 let sock = tokio::net::TcpStream::connect(addr).await?;
                 connector.connect(server_name, sock).await
             };
-            let (s_tls, c_tls) = tokio::try_join!(accept_fut, connect_fut)?;
+            let (mut s_tls, mut c_tls) = tokio::try_join!(accept_fut, connect_fut)?;
             let s_chan = InteractiveServerChannel::from_server_connection(
                 s_tls.get_ref().1,
                 server_id.fingerprint(),
@@ -1751,17 +1762,41 @@ async fn run_delivery_methods_scenario(
             let f2 = encode_response_frame(&y);
             let f3 = encode_opening_frame(&x, &salt);
             let f4 = encode_invite_frame(invite_str)?;
-            let c_dec = decode_commitment_frame(&f1)?;
-            let y_dec = decode_response_frame(f2.as_bytes())?;
-            let (x_dec, salt_dec) = decode_opening_frame(f3.as_bytes())?;
-            if !verify_commitment(&c_dec, m.as_slice(), x_dec.as_bytes(), salt_dec.as_bytes()) {
-                bail!("commitment verification failed");
-            }
+
+            // Transmit all 4 `shaman-interactive/1` frames over the live PQ mTLS
+            // TCP streams (Server -> Client F1, Client -> Server F2, Server -> Client F3 & F4).
+            let mut f1_buf = vec![0u8; f1.len()];
+            let mut f2_buf = vec![0u8; f2.as_bytes().len()];
+            let mut f3_buf = vec![0u8; f3.as_bytes().len()];
+            let server_io = async {
+                s_tls.write_all(&f1).await?;
+                s_tls.flush().await?;
+                s_tls.read_exact(&mut f2_buf).await?;
+                let y_dec = decode_response_frame(&f2_buf)?;
+                s_tls.write_all(f3.as_bytes()).await?;
+                s_tls.write_all(f4.as_slice()).await?;
+                s_tls.flush().await?;
+                s_tls.shutdown().await?;
+                Ok::<_, anyhow::Error>(y_dec)
+            };
+            let client_io = async {
+                c_tls.read_exact(&mut f1_buf).await?;
+                let c_dec = decode_commitment_frame(&f1_buf)?;
+                c_tls.write_all(f2.as_bytes()).await?;
+                c_tls.flush().await?;
+                c_tls.read_exact(&mut f3_buf).await?;
+                let (x_dec, salt_dec) = decode_opening_frame(&f3_buf)?;
+                if !verify_commitment(&c_dec, m.as_slice(), x_dec.as_bytes(), salt_dec.as_bytes()) {
+                    bail!("commitment verification failed");
+                }
+                let delivered = read_invite_frame(&mut c_tls).await?;
+                Ok::<_, anyhow::Error>((x_dec, delivered))
+            };
+            let (y_dec, (x_dec, delivered)) = tokio::try_join!(server_io, client_io)?;
             let codes = derive_directional_codes(x_dec.as_bytes(), y_dec.as_bytes());
             if codes.d_to_l == codes.l_to_d {
                 bail!("directional verification codes must stay distinct");
             }
-            let delivered = decode_invite_frame(f4.as_slice())?;
             if delivered.as_str() != invite_str {
                 bail!("Frame 4 invite delivery mismatch");
             }
@@ -1793,7 +1828,8 @@ async fn run_delivery_methods_scenario(
     )
 }
 
-/// Scenario 8: Seeded deadline boundary trials (just before `<`, at `==`, and after `>` deadlines)
+/// Scenario 8: Real-socket seeded deadline boundary trials (ALL seeds open real TCP + PQ mTLS 1.3
+/// sockets and check `<`, `==`, and `>` boundaries for LAN candidate TTL and DNS lookup deadlines),
 /// retaining exact failing seeds.
 async fn run_seeded_deadline_boundaries(
     seeds: usize,
@@ -1815,17 +1851,35 @@ async fn run_seeded_deadline_boundaries(
                 "automated-seeded-real-sockets",
                 seeds,
                 seeds,
-                vec![0],
+                Vec::new(),
                 &[],
                 None,
             );
         }
     };
 
+    /// Yielding resolver that completes immediately after one poll yield so
+    /// `lookup_timeout == Duration::ZERO` tests the exact `t == deadline` edge.
+    struct YieldingDns;
+    impl HostResolver for YieldingDns {
+        fn lookup(
+            &self,
+            _hostname: &str,
+            port: u16,
+        ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
+            })
+        }
+    }
+
     let mut samples = Vec::with_capacity(seeds);
     let mut failures = 0_usize;
     let mut failing_seeds = Vec::new();
     let base = tokio::time::Instant::now();
+    let srv_port = NonZeroU16::new(srv.addr.port()).expect("nonzero bound port");
+    let boundary_host = DirectHostname::parse_exact("seeded-edge.example").expect("valid host");
 
     for seed in 1..=(seeds as u64) {
         let res: Result<f64> = async {
@@ -1834,7 +1888,7 @@ async fn run_seeded_deadline_boundaries(
             let ttl_ms = rng.range_u64(25, 400);
             let ttl = Duration::from_millis(ttl_ms);
 
-            // 1. Exact TTL boundary check: before (<), at (==), and after (>).
+            // 1. Exact LAN candidate TTL boundary check: before (<), at (==), and after (>).
             let dir = tempfile::tempdir()?;
             let cache = Arc::new(LanDiscoveryCache::with_ttl_bounds(
                 Duration::from_millis(10),
@@ -1922,128 +1976,148 @@ async fn run_seeded_deadline_boundaries(
             }
             redeemer.shutdown().await;
 
-            // 2. Real-socket DNS deadline check on every 10th seed (keeps 100 seeds super fast
-            //    while exercising real TCP/PQ mTLS just before and after DNS timeout).
-            if seed % 10 == 1 {
-                let dns_timeout_ms = rng.range_u64(35, 65);
-                let dir_ok = tempfile::tempdir()?;
-                let fast_dns = Arc::new(ScriptedDns::new(vec![(
-                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                    Duration::from_millis(2),
-                )]));
-                let r_ok = Redeemer::new(
-                    dir_ok.path(),
-                    PairingProtocol::CURRENT,
-                    Arc::new(GivenIdentity(client_id.clone())),
-                    fast_timings(policy),
-                )
-                .map_err(|e| anyhow!("{e}"))?
-                .with_host_resolver(fast_dns)
-                .with_direct_dial_limits(DirectDialLimits {
-                    lookup_timeout: Duration::from_millis(dns_timeout_ms),
-                    max_addresses_per_name: 16,
-                    max_concurrent_direct_attempts: 4,
-                    address_attempt_stagger: Duration::from_millis(5),
-                    direct_attempt_timeout: Duration::from_secs(2),
-                });
-                seed_remote(
-                    &r_ok,
-                    StoredRemote {
-                        remote: Remote {
-                            name: "seeded-dns".to_owned(),
-                            fingerprint: server_id.fingerprint().to_hex(),
-                            ways: Vec::new(),
-                            status: RemoteStatus::Available,
-                            icon: None,
-                            capabilities: None,
-                            posture_ceiling: None,
-                            identity: None,
-                        },
-                        server_pin: server_id.fingerprint(),
-                        answered: Vec::new(),
-                        generation: 0,
-                        offer: None,
-                        uncommitted: false,
-                        direct_ways: StoredDirectWays {
-                            tracked: true,
-                            listener_state: StoredListenerState::Open,
-                            configured_hostnames: vec![host_offer(
-                                "seeded.example",
-                                srv.addr.port(),
-                            )],
-                            ..StoredDirectWays::default()
-                        },
+            // 2. Real-socket DNS deadline check on EVERY seed:
+            //    - Case `<`: resolves before `lookup_timeout` -> real TCP + PQ mTLS succeeds.
+            //    - Case `==`: exact `t == lookup_timeout` (zero-slack deadline) -> `ResolveOutcome::TimedOut`.
+            //    - Case `>`: resolves past `lookup_timeout` -> bounded failure without hanging.
+            let dns_timeout_ms = rng.range_u64(25, 45);
+            let dir_ok = tempfile::tempdir()?;
+            let fast_dns = Arc::new(ScriptedDns::new(vec![(
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                Duration::from_millis(1),
+            )]));
+            let r_ok = Redeemer::new(
+                dir_ok.path(),
+                PairingProtocol::CURRENT,
+                Arc::new(GivenIdentity(client_id.clone())),
+                fast_timings(policy),
+            )
+            .map_err(|e| anyhow!("{e}"))?
+            .with_host_resolver(fast_dns)
+            .with_direct_dial_limits(DirectDialLimits {
+                lookup_timeout: Duration::from_millis(dns_timeout_ms),
+                max_addresses_per_name: 16,
+                max_concurrent_direct_attempts: 4,
+                address_attempt_stagger: Duration::from_millis(5),
+                direct_attempt_timeout: Duration::from_secs(2),
+            });
+            seed_remote(
+                &r_ok,
+                StoredRemote {
+                    remote: Remote {
+                        name: "seeded-dns".to_owned(),
+                        fingerprint: server_id.fingerprint().to_hex(),
+                        ways: Vec::new(),
+                        status: RemoteStatus::Available,
+                        icon: None,
+                        capabilities: None,
+                        posture_ceiling: None,
+                        identity: None,
                     },
-                )?;
-                let body = ask_tag(&r_ok, "seeded-dns", "/v1/tag").await?;
-                if &body[..] != b"seeded-ok" {
-                    bail!("seed {seed}: unexpected seeded DNS body");
-                }
-                r_ok.shutdown().await;
-
-                let dir_slow = tempfile::tempdir()?;
-                let slow_dns = Arc::new(ScriptedDns::new(vec![(
-                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                    Duration::from_millis(dns_timeout_ms + 60),
-                )]));
-                let mut slow_timings = fast_timings(policy);
-                slow_timings.handshake_timeout = Duration::from_millis(dns_timeout_ms + 30);
-                let r_slow = Redeemer::new(
-                    dir_slow.path(),
-                    PairingProtocol::CURRENT,
-                    Arc::new(GivenIdentity(client_id.clone())),
-                    slow_timings,
-                )
-                .map_err(|e| anyhow!("{e}"))?
-                .with_host_resolver(slow_dns)
-                .with_direct_dial_limits(DirectDialLimits {
-                    lookup_timeout: Duration::from_millis(dns_timeout_ms),
-                    max_addresses_per_name: 16,
-                    max_concurrent_direct_attempts: 4,
-                    address_attempt_stagger: Duration::from_millis(5),
-                    direct_attempt_timeout: Duration::from_millis(dns_timeout_ms + 30),
-                });
-                seed_remote(
-                    &r_slow,
-                    StoredRemote {
-                        remote: Remote {
-                            name: "seeded-dns-slow".to_owned(),
-                            fingerprint: server_id.fingerprint().to_hex(),
-                            ways: Vec::new(),
-                            status: RemoteStatus::Available,
-                            icon: None,
-                            capabilities: None,
-                            posture_ceiling: None,
-                            identity: None,
-                        },
-                        server_pin: server_id.fingerprint(),
-                        answered: Vec::new(),
-                        generation: 0,
-                        offer: None,
-                        uncommitted: false,
-                        direct_ways: StoredDirectWays {
-                            tracked: true,
-                            listener_state: StoredListenerState::Open,
-                            configured_hostnames: vec![host_offer(
-                                "seeded-slow.example",
-                                srv.addr.port(),
-                            )],
-                            ..StoredDirectWays::default()
-                        },
+                    server_pin: server_id.fingerprint(),
+                    answered: Vec::new(),
+                    generation: 0,
+                    offer: None,
+                    uncommitted: false,
+                    direct_ways: StoredDirectWays {
+                        tracked: true,
+                        listener_state: StoredListenerState::Open,
+                        configured_hostnames: vec![host_offer("seeded.example", srv.addr.port())],
+                        ..StoredDirectWays::default()
                     },
-                )?;
-                let req = Request::builder()
-                    .uri("/v1/tag")
-                    .body(Full::new(Bytes::new()))?;
-                if r_slow
-                    .ask_remote("seeded-dns-slow", req, None, 1024)
-                    .await
-                    .is_ok()
-                {
-                    bail!("seed {seed}: slow DNS past deadline unexpectedly succeeded");
-                }
-                r_slow.shutdown().await;
+                },
+            )?;
+            let body = ask_tag(&r_ok, "seeded-dns", "/v1/tag").await?;
+            if &body[..] != b"seeded-ok" {
+                bail!("seed {seed}: unexpected seeded DNS body");
             }
+            r_ok.shutdown().await;
+
+            // Exact `==` DNS deadline boundary (`tokio::time::timeout` polls the inner future
+            // before the timer when both are ready at the same tick, so `==` must settle
+            // boundedly as `Resolved` or `TimedOut` without hanging or failing).
+            let (_w_tx, w_rx) = watch::channel(());
+            let at_edge = resolve_hostname_for_dial(
+                &YieldingDns,
+                &boundary_host,
+                srv_port,
+                policy,
+                DirectDialLimits {
+                    lookup_timeout: Duration::ZERO,
+                    ..DirectDialLimits::default()
+                },
+                Wanted(w_rx),
+            )
+            .await;
+            if !matches!(at_edge, ResolveOutcome::Resolved(_) | ResolveOutcome::TimedOut) {
+                bail!(
+                    "seed {seed}: expected bounded Resolved/TimedOut at exact == DNS deadline, got {at_edge:?}"
+                );
+            }
+
+            // Past `>` DNS deadline over real redeemer path.
+            let dir_slow = tempfile::tempdir()?;
+            let slow_dns = Arc::new(ScriptedDns::new(vec![(
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                Duration::from_millis(dns_timeout_ms + 30),
+            )]));
+            let mut slow_timings = fast_timings(policy);
+            slow_timings.handshake_timeout = Duration::from_millis(dns_timeout_ms + 20);
+            let r_slow = Redeemer::new(
+                dir_slow.path(),
+                PairingProtocol::CURRENT,
+                Arc::new(GivenIdentity(client_id.clone())),
+                slow_timings,
+            )
+            .map_err(|e| anyhow!("{e}"))?
+            .with_host_resolver(slow_dns)
+            .with_direct_dial_limits(DirectDialLimits {
+                lookup_timeout: Duration::from_millis(dns_timeout_ms),
+                max_addresses_per_name: 16,
+                max_concurrent_direct_attempts: 4,
+                address_attempt_stagger: Duration::from_millis(5),
+                direct_attempt_timeout: Duration::from_millis(dns_timeout_ms + 20),
+            });
+            seed_remote(
+                &r_slow,
+                StoredRemote {
+                    remote: Remote {
+                        name: "seeded-dns-slow".to_owned(),
+                        fingerprint: server_id.fingerprint().to_hex(),
+                        ways: Vec::new(),
+                        status: RemoteStatus::Available,
+                        icon: None,
+                        capabilities: None,
+                        posture_ceiling: None,
+                        identity: None,
+                    },
+                    server_pin: server_id.fingerprint(),
+                    answered: Vec::new(),
+                    generation: 0,
+                    offer: None,
+                    uncommitted: false,
+                    direct_ways: StoredDirectWays {
+                        tracked: true,
+                        listener_state: StoredListenerState::Open,
+                        configured_hostnames: vec![host_offer(
+                            "seeded-slow.example",
+                            srv.addr.port(),
+                        )],
+                        ..StoredDirectWays::default()
+                    },
+                },
+            )?;
+            let req = Request::builder()
+                .uri("/v1/tag")
+                .body(Full::new(Bytes::new()))?;
+            if r_slow
+                .ask_remote("seeded-dns-slow", req, None, 1024)
+                .await
+                .is_ok()
+            {
+                bail!("seed {seed}: slow DNS past deadline unexpectedly succeeded");
+            }
+            r_slow.shutdown().await;
 
             Ok(start.elapsed().as_secs_f64() * 1000.0)
         }
@@ -2069,6 +2143,274 @@ async fn run_seeded_deadline_boundaries(
         &samples,
         None,
     )
+}
+
+/// Scenario 9: 10,000-seed deterministic virtual-clock boundary & state-machine sweep
+/// (Spec #1168 GA target: 10,000 seeded simulations; tests exact `<`, `==`, and `>`
+/// boundaries for both DNS lookup timeouts and LAN candidate TTLs under a paused
+/// Tokio virtual clock, overlapping-interface isolation, stale browse-generation
+/// fencing, and `DirectAddressPolicy::STANDARD` filtering).
+async fn run_seeded_10k_deadline_and_state_machine(
+    sim_seeds: usize,
+    server_pin: Fingerprint,
+) -> ScenarioReport {
+    let joined = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("build paused virtual-clock runtime");
+        rt.block_on(async move {
+            struct VirtualDelayDns {
+                delay: Duration,
+                ip: IpAddr,
+            }
+            impl HostResolver for VirtualDelayDns {
+                fn lookup(
+                    &self,
+                    _hostname: &str,
+                    port: u16,
+                ) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
+                    let delay = self.delay;
+                    let ip = self.ip;
+                    Box::pin(async move {
+                        tokio::time::sleep(delay).await;
+                        Ok(vec![SocketAddr::new(ip, port)])
+                    })
+                }
+            }
+
+            let policy = DirectAddressPolicy::STANDARD;
+            let host = DirectHostname::parse_exact("sim.example").expect("valid host");
+            let port = NonZeroU16::new(7777).expect("nonzero port");
+            let secret = DiscoverySecret::from_bytes([0x5A; 32]);
+            let proxies = shaman_pairing::DirectProxies::given("", "");
+
+            let mut samples = Vec::with_capacity(sim_seeds);
+            let mut failures = 0_usize;
+            let mut failing_seeds = Vec::new();
+
+            for seed in 1..=(sim_seeds as u64) {
+                let wall_start = Instant::now();
+                let mut rng = SeededRng::new(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+                let dns_timeout_ms = rng.range_u64(10, 2_000);
+                let ttl_ms = rng.range_u64(10, 30_000);
+                let third_octet = rng.range_u64(1, 250) as u8;
+                let host_octet = rng.range_u64(2, 250) as u8;
+                let idx_a = rng.range_u64(1, 100) as u32;
+                let idx_b = idx_a + 1;
+                let on_link_ip = IpAddr::V4(Ipv4Addr::new(192, 168, third_octet, host_octet));
+
+                let trial: Result<()> = async {
+                    // 1. Virtual-clock DNS lookup deadline: `<` succeeds, `==` and `>` time out.
+                    let limits = DirectDialLimits {
+                        lookup_timeout: Duration::from_millis(dns_timeout_ms),
+                        ..DirectDialLimits::default()
+                    };
+                    let (_w_tx, w_rx) = watch::channel(());
+                    let before = resolve_hostname_for_dial(
+                        &VirtualDelayDns {
+                            delay: Duration::from_millis(dns_timeout_ms - 1),
+                            ip: on_link_ip,
+                        },
+                        &host,
+                        port,
+                        policy,
+                        limits,
+                        Wanted(w_rx.clone()),
+                    )
+                    .await;
+                    if !matches!(before, ResolveOutcome::Resolved(ref addrs) if addrs.len() == 1) {
+                        bail!("seed {seed}: DNS before deadline failed: {before:?}");
+                    }
+                    let at_deadline = resolve_hostname_for_dial(
+                        &VirtualDelayDns {
+                            delay: Duration::from_millis(dns_timeout_ms),
+                            ip: on_link_ip,
+                        },
+                        &host,
+                        port,
+                        policy,
+                        limits,
+                        Wanted(w_rx.clone()),
+                    )
+                    .await;
+                    if !matches!(
+                        at_deadline,
+                        ResolveOutcome::Resolved(ref addrs) if addrs.len() == 1
+                    ) && !matches!(at_deadline, ResolveOutcome::TimedOut)
+                    {
+                        bail!(
+                            "seed {seed}: DNS at exact == deadline returned unexpected outcome: {at_deadline:?}"
+                        );
+                    }
+                    let after = resolve_hostname_for_dial(
+                        &VirtualDelayDns {
+                            delay: Duration::from_millis(dns_timeout_ms + 1),
+                            ip: on_link_ip,
+                        },
+                        &host,
+                        port,
+                        policy,
+                        limits,
+                        Wanted(w_rx),
+                    )
+                    .await;
+                    if !matches!(after, ResolveOutcome::TimedOut) {
+                        bail!("seed {seed}: DNS after deadline did not time out: {after:?}");
+                    }
+
+                    // 2. Virtual-clock LAN TTL `<`, `==`, `>`, overlapping subnets, and stale
+                    //    generation fencing.
+                    let cache = LanDiscoveryCache::with_ttl_bounds(
+                        Duration::from_millis(10),
+                        Duration::from_secs(60),
+                    );
+                    let base = tokio::time::Instant::now();
+                    let ttl = Duration::from_millis(ttl_ms);
+                    let prefix = IpPrefix::v4(Ipv4Addr::new(192, 168, third_octet, 0), 24).unwrap();
+                    let iface_a = DiscoveryInterface {
+                        index: idx_a,
+                        name: format!("eth{idx_a}"),
+                        on_link_prefixes: vec![prefix],
+                    };
+                    let iface_b = DiscoveryInterface {
+                        index: idx_b,
+                        name: format!("eth{idx_b}"),
+                        on_link_prefixes: vec![prefix],
+                    };
+                    let mut n_bytes = [0u8; 16];
+                    n_bytes[..8].copy_from_slice(&seed.to_be_bytes());
+                    let nonce = DiscoveryNonce::from_bytes(n_bytes);
+                    let inst = DiscoveryInstance::for_announcement(&secret, &server_pin, nonce);
+                    let label = inst.encode();
+                    let matched = vec![shaman_pairing::MatchedRemoteDiscovery {
+                        remote_name: "sim-peer".to_owned(),
+                        server_pin,
+                        generation: 1,
+                        nonce,
+                        ephemeral_srv_target: inst.ephemeral_srv_target(),
+                    }];
+                    let gen0 = cache.browse_generation();
+                    let obs_a = ObservedLanService {
+                        instance_name: label.clone(),
+                        tcp_port: 7777,
+                        udp_port: None,
+                        addresses: vec![on_link_ip, IpAddr::V4(Ipv4Addr::new(169, 254, 1, host_octet))],
+                        interface: iface_a.clone(),
+                        ttl,
+                        browse_generation: gen0,
+                    };
+                    let obs_b = ObservedLanService {
+                        instance_name: label,
+                        tcp_port: 7777,
+                        udp_port: None,
+                        addresses: vec![on_link_ip],
+                        interface: iface_b,
+                        ttl,
+                        browse_generation: gen0,
+                    };
+                    if cache
+                        .ingest_matched(&obs_a, &matched, policy, &proxies, base)
+                        .admitted
+                        != 1
+                        || cache
+                            .ingest_matched(&obs_b, &matched, policy, &proxies, base)
+                            .admitted
+                            != 1
+                    {
+                        bail!("seed {seed}: overlapping interface admit failed");
+                    }
+                    let before_ttl = cache.candidates_for(
+                        server_pin,
+                        1,
+                        &proxies,
+                        base + ttl - Duration::from_millis(1),
+                    );
+                    if before_ttl.len() != 2 {
+                        bail!("seed {seed}: expected 2 fresh overlapping candidates before TTL");
+                    }
+                    // Interface removal isolates strictly by interface_index while fresh.
+                    if cache.on_interface_removed(idx_a) != 1 {
+                        bail!("seed {seed}: expected removing iface_a to evict exactly 1 entry");
+                    }
+                    let surviving = cache.candidates_for(
+                        server_pin,
+                        1,
+                        &proxies,
+                        base + ttl - Duration::from_millis(1),
+                    );
+                    if surviving.len() != 1 || surviving[0].interface_index != idx_b {
+                        bail!("seed {seed}: removing iface_a did not preserve iface_b alone");
+                    }
+                    if !cache
+                        .candidates_for(server_pin, 1, &proxies, base + ttl)
+                        .is_empty()
+                    {
+                        bail!("seed {seed}: candidates survived exact == TTL deadline");
+                    }
+                    if !cache
+                        .candidates_for(
+                            server_pin,
+                            1,
+                            &proxies,
+                            base + ttl + Duration::from_millis(1),
+                        )
+                        .is_empty()
+                    {
+                        bail!("seed {seed}: candidates survived after > TTL deadline");
+                    }
+                    // Wake bumps browse_generation and fences stale gen0 callbacks.
+                    let (wake_gen, _) = cache.on_wake();
+                    if wake_gen <= gen0 {
+                        bail!("seed {seed}: wake did not advance browse_generation");
+                    }
+                    let stale = cache.ingest_matched(&obs_a, &matched, policy, &proxies, base);
+                    if stale.rejected != Some(LanCandidateRejection::StaleBrowseGeneration) {
+                        bail!("seed {seed}: stale callback after wake not fenced: {stale:?}");
+                    }
+                    Ok(())
+                }
+                .await;
+
+                match trial {
+                    Ok(()) => samples.push(wall_start.elapsed().as_secs_f64() * 1000.0),
+                    Err(err) => {
+                        eprintln!("[FAIL] seeded_10k_deadline_and_state_machine seed {seed}: {err:#}");
+                        failures += 1;
+                        failing_seeds.push(seed);
+                    }
+                }
+            }
+
+            summarize(
+                "seeded_10k_deadline_and_state_machine",
+                "automated-seeded-virtual-clock",
+                sim_seeds,
+                failures,
+                failing_seeds,
+                &samples,
+                None,
+            )
+        })
+    })
+    .await;
+
+    match joined {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("[FAIL] seeded_10k_deadline_and_state_machine task join: {err}");
+            summarize(
+                "seeded_10k_deadline_and_state_machine",
+                "automated-seeded-virtual-clock",
+                sim_seeds,
+                sim_seeds,
+                Vec::new(),
+                &[],
+                None,
+            )
+        }
+    }
 }
 
 fn render_markdown(report: &VerificationReport) -> String {
@@ -2103,8 +2445,8 @@ fn render_markdown(report: &VerificationReport) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if cli.runs == 0 || cli.seeds == 0 {
-        bail!("--runs and --seeds must be >= 1");
+    if cli.runs == 0 || cli.seeds == 0 || cli.sim_seeds == 0 {
+        bail!("--runs, --seeds, and --sim-seeds must be >= 1");
     }
 
     let server_id = IdentityMaterial::new(deterministic_signer(
@@ -2147,6 +2489,7 @@ async fn main() -> Result<()> {
         run_overlapping_privacy_and_stale_fencing_scenario(cli.runs, &server_id, &client_id).await,
         run_delivery_methods_scenario(cli.runs, &server_id, &client_id).await,
         run_seeded_deadline_boundaries(cli.seeds, &server_id, &client_id).await,
+        run_seeded_10k_deadline_and_state_machine(cli.sim_seeds, server_id.fingerprint()).await,
     ];
 
     let all_passed = scenarios.iter().all(|s| s.passed);
@@ -2160,7 +2503,8 @@ async fn main() -> Result<()> {
             .unwrap_or_else(default_environment_category),
         recorded_date_utc: today_utc(),
         runs_per_scenario: cli.runs,
-        seeded_trials: cli.seeds,
+        seeded_real_socket_trials: cli.seeds,
+        seeded_virtual_clock_trials: cli.sim_seeds,
         lan_budget_ms: cli.lan_budget_ms,
         all_passed,
         scenarios,

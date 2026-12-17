@@ -3011,6 +3011,11 @@ mod tests {
     ///   hostname, fingerprint, peer count, secret, or foreign IPs.
     /// - `unregister_interface` emits real RFC 6762 goodbye (`ServiceRemoved`)
     ///   and automatically releases inactive per-interface daemons back to 0.
+    fn require_native_mdns() -> bool {
+        std::env::var("SHAMAN_REQUIRE_NATIVE_MDNS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
     #[tokio::test]
     async fn mdns_sd_backend_coexists_emits_leak_free_resolved_record_and_sends_goodbye() {
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3167,8 +3172,14 @@ mod tests {
             }
             true
         } else {
-            // Some restricted CI sandboxes block multicast loopback; only
-            // require wire delivery when multicast loopback is available.
+            // Some restricted sandboxes block multicast loopback; CI sets
+            // `SHAMAN_REQUIRE_NATIVE_MDNS=1` so silent skips are impossible there.
+            assert!(
+                !require_native_mdns(),
+                "SHAMAN_REQUIRE_NATIVE_MDNS=1 is set, but real mDNS did not deliver ServiceResolved within 3s on interface {} (index {})",
+                target_iface.name,
+                target_iface.index,
+            );
             eprintln!(
                 "NOTE: multicast loopback did not deliver ServiceResolved within 3s in this environment; skipping real mDNS wire assertions"
             );
@@ -3548,8 +3559,15 @@ mod tests {
     #[tokio::test]
     async fn mdns_sd_backend_reservation_prevents_idle_release_mid_startup() {
         let backend = MdnsSdBackend::with_port(0).with_goodbye_timeout(Duration::from_millis(50));
-        let Ok(reservation) = backend.reserve_or_open_daemon(42) else {
-            return;
+        let reservation = match backend.reserve_or_open_daemon(42) {
+            Ok(reservation) => reservation,
+            Err(err) => {
+                assert!(
+                    !require_native_mdns(),
+                    "SHAMAN_REQUIRE_NATIVE_MDNS=1 is set, but MdnsSdBackend failed to open daemon: {err:#}"
+                );
+                return;
+            }
         };
         assert_eq!(backend.active_daemon_count(), 1);
 

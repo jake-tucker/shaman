@@ -357,6 +357,8 @@ jobs:
       # repeatable 100-pass/seeded real-socket scenarios on every desktop target (Spec #1168, #1178).
       - name: Verify Phase 1 addressing, native discovery, and invite fixtures
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          SHAMAN_REQUIRE_NATIVE_MDNS: "1"
         run: |
           cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
             -E '(package(shaman-pairing-wire) & (binary(binary_fixtures) | binary(floor_compatibility))) | (package(shaman-pairing) & (binary(invite_v2) | binary(interactive_v1) | binary(hostname_dial) | binary(pairing_updates) | binary(phase_1_system))) | (package(shaman-thin-client) & test(lan_discovery)) | (package(shaman) & test(/lan_discovery::tests::/))'

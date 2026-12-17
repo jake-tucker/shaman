@@ -60,13 +60,13 @@ cargo build --locked --package shaman --bin shaman --example pairing_floor_harne
   --preceding-bin <FLOOR_147_BIN> \
   --manifest crates/shaman-pairing-wire/pairing-floor.json
 
-# 3. Phase 1 deterministic suites (fixtures, addressing, native MdnsSdBackend, thin client, system tests)
-cargo nextest run --locked --tests --no-fail-fast --target <TARGET> --no-tests=fail \
+# 3. Phase 1 deterministic suites (fixtures, addressing, strict native MdnsSdBackend, thin client, system tests)
+SHAMAN_REQUIRE_NATIVE_MDNS=1 cargo nextest run --locked --tests --no-fail-fast --target <TARGET> --no-tests=fail \
   -E '(package(shaman-pairing-wire) & (binary(binary_fixtures) | binary(floor_compatibility))) | (package(shaman-pairing) & (binary(invite_v2) | binary(interactive_v1) | binary(hostname_dial) | binary(pairing_updates) | binary(phase_1_system))) | (package(shaman-thin-client) & test(lan_discovery)) | (package(shaman) & test(/lan_discovery::tests::/))'
 
-# 4. Repeatable 100-consecutive-pass and 100-seed real-socket verification harness
+# 4. Repeatable 100-consecutive-pass, 100-real-socket-seed, and 10,000-virtual-clock-seed harness
 cargo run --locked --target <TARGET> --example phase_1_verification -- \
-  --runs 100 --seeds 100 --markdown
+  --runs 100 --seeds 100 --sim-seeds 10000 --markdown
 
 # 5. Release size capture and like-for-like comparison against pre-Phase 1 baseline
 cargo run --locked --example release_baselines -- size-measure \
@@ -121,23 +121,24 @@ Executed on `macOS aarch64` (Rust `1.99.1`) using real compiled binaries built f
 
 ## 5. Automated scenarios, reliability counts, and distributions
 
-### 5.1 Repeatable 100-consecutive-pass and seeded real-socket runs (`phase_1_verification`)
+### 5.1 Repeatable 100-consecutive-pass and seeded runs (`phase_1_verification`)
 
-Executed on `macOS aarch64` with real TCP sockets, real PQ mTLS 1.3 (`X25519MLKEM768` + ML-DSA-87), real HTTP/2, real `Redeemer` + `LanDiscoveryCache`, compact QR + `rqrr` read-back, and live `shaman-interactive/1` 4-frame exchanges. Wired into `.github/workflows/build.yml` across all five desktop CI targets (`Linux x86_64`, `Linux aarch64`, `macOS aarch64`, `Windows x86_64`, `Windows aarch64`).
+Executed on `macOS aarch64` with real TCP sockets on both direct and relay legs, real PQ mTLS 1.3 (`X25519MLKEM768` + ML-DSA-87), real HTTP/2, real `Redeemer` + `LanDiscoveryCache`, dual-stack same-port DNS IP-address churn (`127.0.0.1` <-> `::1` with unchanged hostname/port and zero `PairingUpdate`), compact QR + `rqrr` read-back, live 4-frame TLS stream exchanges for `shaman-interactive/1`, 100 real-socket seeded `<`/`==`/`>` deadline trials, and 10,000 deterministic virtual-clock seeded boundary/state-machine trials. Wired into `.github/workflows/build.yml` across all five desktop CI targets (`Linux x86_64`, `Linux aarch64`, `macOS aarch64`, `Windows x86_64`, `Windows aarch64`).
 
 | Scenario | Scope | Runs | Failures | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Budget | Status |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `lan_rediscovery_after_ip_change` | `automated-real-sockets` | 100 | 0 | 15.049 | 18.315 | 25.930 | 26.669 | `< 3,000 ms p95` | **PASS** |
-| `listener_suspension_and_fresh_match_reopening` | `automated-real-sockets` | 100 | 0 | 14.968 | 17.581 | 19.394 | 19.587 | `< 3,000 ms p95` | **PASS** |
-| `relay_healing_direct_upgrade` | `automated-real-sockets` | 100 | 0 | 15.923 | 18.729 | 19.762 | 20.045 | `0 failures` | **PASS** |
-| `hostname_churn_per_dial_dns` | `automated-real-sockets` | 100 | 0 | 35.535 | 41.444 | 43.173 | 45.782 | `0 failures` | **PASS** |
-| `offline_secret_rotation_catchup` | `automated-real-sockets` | 100 | 0 | 23.130 | 27.481 | 30.205 | 30.960 | `< 3,000 ms p95` | **PASS** |
-| `overlapping_interfaces_privacy_and_stale_fencing` | `automated` | 100 | 0 | 21.002 | 25.523 | 28.052 | 28.400 | `0 failures` | **PASS** |
-| `delivery_methods_paste_copy_qr_and_interactive_v1` | `automated-real-sockets` | 100 | 0 | 15.944 | 18.078 | 21.507 | 32.297 | `0 failures` | **PASS** |
-| `seeded_deadline_boundaries` (before `<`, at `==`, after `>`) | `automated-seeded-real-sockets` | 100 | 0 | 32.268 | 123.823 | 138.195 | 138.654 | `0 failures` | **PASS** |
+| `lan_rediscovery_after_ip_change` | `automated-real-sockets` | 100 | 0 | 13.791 | 16.916 | 18.783 | 19.248 | `< 3,000 ms p95` | **PASS** |
+| `listener_suspension_and_fresh_match_reopening` | `automated-real-sockets` | 100 | 0 | 14.094 | 16.531 | 17.719 | 17.932 | `< 3,000 ms p95` | **PASS** |
+| `relay_healing_direct_upgrade` (real TCP relay + direct) | `automated-real-sockets` | 100 | 0 | 15.603 | 18.392 | 23.614 | 24.648 | `0 failures` | **PASS** |
+| `hostname_churn_per_dial_dns` (`127.0.0.1` <-> `::1`, same port) | `automated-real-sockets` | 100 | 0 | 25.948 | 28.345 | 35.313 | 35.920 | `0 failures` | **PASS** |
+| `offline_secret_rotation_catchup` | `automated-real-sockets` | 100 | 0 | 23.941 | 28.086 | 30.317 | 31.995 | `< 3,000 ms p95` | **PASS** |
+| `overlapping_interfaces_privacy_and_stale_fencing` | `automated` | 100 | 0 | 21.017 | 25.944 | 26.706 | 28.733 | `0 failures` | **PASS** |
+| `delivery_methods_paste_copy_qr_and_interactive_v1` (4 TLS frames) | `automated-real-sockets` | 100 | 0 | 16.384 | 17.429 | 18.507 | 19.182 | `0 failures` | **PASS** |
+| `seeded_deadline_boundaries` (all 100 real-socket; `<`, `==`, `>`) | `automated-seeded-real-sockets` | 100 | 0 | 111.638 | 120.658 | 123.724 | 126.779 | `0 failures` | **PASS** |
+| `seeded_10k_deadline_and_state_machine` (`<`, `==`, `>` virtual clock) | `automated-seeded-virtual-clock` | 10000 | 0 | 0.017 | 0.027 | 0.035 | 0.127 | `0 failures` | **PASS** |
 
-- **Total automated trials**: `800` runs (`700` ordinary consecutive passes + `100` seeded deadline boundary trials), **`0` failures**, **`0` failing seeds**.
-- **LAN rediscovery p95** (`18.315 ms` on loopback real sockets; worst `26.669 ms`) is well within the Spec #1168 provisional `< 3,000 ms` p95 budget; real Wi-Fi/mDNS network latency remains pending physical measurement (`20` trials under `#1179`).
+- **Total automated trials**: `10,800` runs (`700` ordinary consecutive passes + `100` real-socket seeded boundary trials + `10,000` virtual-clock seeded boundary/state-machine trials), **`0` failures**, **`0` failing seeds**.
+- **LAN rediscovery p95** (`16.916 ms` on loopback real sockets; worst `19.248 ms`) is well within the Spec #1168 provisional `< 3,000 ms` p95 budget; real Wi-Fi/mDNS network latency remains pending physical measurement (`20` trials under `#1179`).
 
 ### 5.2 Automated coverage matrix (desktop, wire, thin client, and iOS simulators)
 
@@ -149,7 +150,7 @@ Executed on `macOS aarch64` with real TCP sockets, real PQ mTLS 1.3 (`X25519MLKE
 | Hostname churn, IDNA, bounded OS DNS & transient non-persistence | `shaman-pairing::hostname_dial`, `shaman-pairing::phase_1_system`, `phase_1_verification` | `check` (all 5 targets) | **PASS** |
 | Relay healing & coalesced direct retry preserving in-flight relay work | `shaman-pairing::pairing_updates`, `shaman-pairing::phase_1_system`, `phase_1_verification` | `check` (all 5 targets) | **PASS** |
 | Listener suspension (`Closed`) & fresh-match LAN reopening | `shaman::lan_discovery`, `shaman-pairing::pairing_updates`, `shaman-pairing::phase_1_system`, `phase_1_verification` | `check` (all 5 targets) | **PASS** |
-| Native desktop discovery (`MdnsSdBackend`), overlapping subnets, per-interface privacy, wake (macOS/Linux wall-ahead + Windows QPC wall+mono jump), stale callbacks | `shaman::lan_discovery::tests::*`, `shaman-pairing::phase_1_system`, `phase_1_verification` | `check` (macOS, Linux x86_64/arm64, Windows x86_64/arm64) | **PASS** (`macOS aarch64`; Linux & Windows pending CI runner run) |
+| Native desktop discovery (`MdnsSdBackend` with `SHAMAN_REQUIRE_NATIVE_MDNS=1` hard-failing on unresolved multicast or daemon failure), overlapping subnets, per-interface privacy, wake (macOS/Linux wall-ahead + Windows QPC wall+mono jump), stale callbacks | `shaman::lan_discovery::tests::*`, `shaman-pairing::phase_1_system`, `phase_1_verification` | `check` (macOS, Linux x86_64/arm64, Windows x86_64/arm64) | **PASS** (`macOS aarch64` verified `2/2` strictly under `SHAMAN_REQUIRE_NATIVE_MDNS=1`; Linux & Windows pending CI runner run) |
 | Offline secret rotation (no fingerprint fallback) & authenticated catch-up | `shaman::serving::discovery_secret`, `shaman-pairing::discovery`, `shaman-pairing::phase_1_system`, `phase_1_verification` | `check` (all 5 targets) | **PASS** |
 | WSL preference & enrolment restrictions | `shaman-pairing::phase_1_system`, `shaman::wsl_helpers` | `check` (all 5 targets) | **PASS** |
 | All delivery methods (paste, copy, compact QR read-back, copy-only fallback, isolated `shaman-interactive/1`) | `shaman-pairing::interactive_v1`, `shaman-tui::invite_qr`, `phase_1_verification` | `check` (all 5 targets) | **PASS** |
@@ -211,7 +212,7 @@ Verified with `release_baselines load-compare ... --fail-on-budget` (exit `0`):
 1. **Non-macOS CI runner runs & release size snapshots**: Capture CI `check` passes (including native `MdnsSdBackend` and 100-pass `phase_1_verification`) and like-for-like `release_baselines size-measure --phase phase-1 --profile dist` snapshots on `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`.
 2. **Physical iPhone installed-build pass**: Local Network permission matrix, camera QR scanning, multi-window foreground sharing, sleep/wake, VPN toggle, 20-trial physical LAN rediscovery latency (`< 3 s` p95), and 1-hour settled-viewing energy/traffic measurements (`<= 5%` extra energy, `<= 100 KiB/h`, `0 B` in background/Low Data Mode) — see also [1175-ios-lan-discovery-checklist.md](1175-ios-lan-discovery-checklist.md).
 3. **Physical macOS, Linux (including headless Linux without Avahi/D-Bus), and Windows machines**: Real LAN mDNS discovery, firewall rules, permissions, custody backends (macOS Secure Enclave, Windows Software KSP/DPAPI, Linux TPM 2.0/Secret Service), Windows Modern Standby / S3 wake, and cross-platform desktop/phone pairings.
-4. **Linux 8,192-connection relay scale run**: Confirm production-cap relay concurrency (`8,192` connections, `256` joins/account) on a Linux host.
+4. **Linux 8,192-connection relay scale & GA 10,000-seed network-topology simulations**: `phase_1_verification` currently executes `100` real-socket seeded boundary trials plus `10,000` deterministic virtual-clock seeded boundary/state-machine trials (covering DNS lookup timeouts, LAN TTL `<`/`==`/`>`, overlapping subnets, interface removal, wake fencing, and `DirectAddressPolicy::STANDARD`). Full Linux-scale `8,192`-connection relay concurrency (`256` joins/account) and 10,000-seed real-NAT/loss/reordering/multi-shard network simulations remain pending Linux scale verification prior to general availability (`#1179` and subsequent transport phases).
 5. **Post-merge floor pin**: After the Phase 1 cutover lands on `main`, run `cargo run --locked -p shaman-pairing-wire -- pin-floor --revision <MERGED_COMMIT_SHA> --cargo-lock-sha256 <MERGED_LOCK_SHA256>` to replace `"HEAD"` in `crates/shaman-pairing-wire/pairing-floor.json`.
 
 ### 8.2 Installed-build QR scanning checklist
@@ -245,10 +246,11 @@ Verified with `release_baselines load-compare ... --fail-on-budget` (exit `0`):
 
 ## 9. Failures, limitations, and maintainer decision
 
-- **Failures observed**: None in automated Rust, wire, floor-harness, or 100-pass/100-seed real-socket verification (`0 / 800` failures; `0` failing seeds). Two simulator test defects were uncovered and resolved during `#1178`:
+- **Failures observed**: None in automated Rust, wire, floor-harness, strict `SHAMAN_REQUIRE_NATIVE_MDNS=1` native discovery, or repeatable verification (`0 / 10,800` failures; `0` failing seeds). Two simulator test defects were uncovered and resolved during `#1178`:
   1. `PostQuantumKeychainTests/liveCoreExercisesConfirmPairingAndKeychainPersistenceForBothMlDsa87And65` used a synthetic `127.0.0.1` loopback invite filtered by `#648`'s `DirectAddressPolicy::STANDARD`; updated to bind an eligible non-loopback local interface address so production policy runs unmodified (`3/3` passed on Pro).
   2. `PairingTests/testAPairingNoWayAnsweredStaysWithTryAgain` failed on closed Duo because `confirm.hostname` scrolled off the top of the lazy `Form` after tapping `confirm.pair`; updated `hostname(in:)` to scroll the row into view via `shown("confirm.hostname", in: app)` (`1/1` passed on Duo).
 - **Limitations / unrun environments**:
   - `scripts/ios-pair-scratch-server.sh --test` verified live floor-148 invite issuance, PQ mTLS pairing, listing read, and live session viewing, while the follow-up prompt timed out awaiting a live signed-in host provider turn on the scratch channel; re-run with an active provider during physical validation.
-  - Linux (`x86_64`, `aarch64`) and Windows (`x86_64`, `aarch64`) CI runs, release size snapshots, Linux 8,192-connection relay scale, and all physical installed-build checklists remain pending CI runners and `#1179`.
+  - Seeded simulations executed here cover `100` real-socket seeded boundary trials (`<`, `==`, `>`) and `10,000` deterministic virtual-clock boundary/state-machine trials; Linux-hosted 10,000-seed real-NAT/loss/sharding network simulations are not yet run (required before general availability across transport phases).
+  - Linux (`x86_64`, `aarch64`) and Windows (`x86_64`, `aarch64`) CI runs (including `SHAMAN_REQUIRE_NATIVE_MDNS=1`), release size snapshots, Linux 8,192-connection relay scale, and all physical installed-build checklists remain pending CI runners and `#1179`.
 - **Maintainer ratification**: `NOT YET RATIFIED` (held by [`#1179`](https://github.com/jake-tucker/shaman/issues/1179); update only after physical evidence review).
