@@ -4,12 +4,12 @@ Shaman carries two narrow, pinned local patches under [`patches/`](../patches/) 
 
 Upstream fixes are used whenever available. **No upstream pull requests are opened as part of this work**; Shaman maintains these patches, including security updates and regression coverage, until suitable upstream releases meet the retirement conditions below.
 
-## Isolation and Rune pin rules
+## Isolation, CI, and Rune pin rules
 
-- `crates/shaman-quic` is a workspace member kept **outside** `[workspace].default-members` and unlinked by every shipping binary (`shaman`, `shaman-relay`, `shaman-thin-client`, `shaman-desktop`) until direct HTTP/3 integration.
-- `patches/rustls` and `patches/noq-proto` are listed in `[workspace].exclude` so `cargo fmt` and workspace Clippy do not reformat or lint upstream crate code.
-- Root `Cargo.toml`'s `[patch.crates-io]` keeps Rune's pinned git entries untouched; `crates/shaman-desktop/ci/check-rune-pins.sh` continues to pass unchanged.
-- `patches/noq-proto` is never linked by shipping binaries. `patches/rustls` adds strictly additive QUIC-only methods and leaves every existing TCP/HTTPS and stock QUIC API byte-for-byte identical in behaviour.
+- `crates/shaman-quic` is an **isolated standalone Cargo workspace** with its own `crates/shaman-quic/Cargo.lock` and `[patch.crates-io]`, listed in the root `Cargo.toml`'s `[workspace].exclude` alongside `patches/rustls` and `patches/noq-proto`.
+- Root `Cargo.toml`'s `[patch.crates-io]` contains Rune's pinned entries alone, and root `Cargo.lock` is untouched. Every shipping binary (`shaman`, `shaman-relay`, `shaman-thin-client`, `shaman-desktop`) continues to link crates.io `rustls 0.23.49` with zero QUIC crates until direct HTTP/3 integration.
+- Cross-platform CI (`.github/workflows/build.yml`) explicitly runs `cargo fmt`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo nextest run --locked --tests` on `crates/shaman-quic/Cargo.toml` across Linux, macOS, and Windows.
+- When direct HTTP/3 integration promotes these patches into the root workspace and shipping binaries in a later Phase 2 slice, update `.github/workflows/desktop.yml`, `.github/workflows/ios.yml`, `.github/workflows/relay-build.yml`, `scripts/relay-changed.sh`, and the root `[patch.crates-io]` / Rune pin documentation together in that integration change.
 
 ## Inventory
 
@@ -62,7 +62,7 @@ Covered in `crates/shaman-quic/tests/`:
 
 ### Conditions for retiring this patch
 
-Retire `patches/rustls` and remove the `rustls` line from `[patch.crates-io]` once a released upstream `rustls` version:
+Retire `patches/rustls` and remove the `rustls` line from `crates/shaman-quic/Cargo.toml`'s `[patch.crates-io]` once a released upstream `rustls` version:
 
 1. Allows validating and constructing both `rustls::quic::ClientConnection` and `rustls::quic::ServerConnection` with a caller-supplied RFC 9001 Section 5.2 Initial `quic::Suite` without including `TLS13_AES_128_GCM_SHA256` in `CryptoProvider::cipher_suites`;
 2. Validates `max_fragment_size` and `max_early_data_size` fallibly on both sides; and
@@ -104,6 +104,7 @@ Only four files are modified:
 Covered in `crates/shaman-quic/tests/`:
 
 - `stock_failures_and_validation::read_hs_in_space_enforces_exact_encryption_levels_and_rejects_misaligned_splits`
+- `stock_failures_and_validation::rejects_handshake_flight_in_initial_before_write_handshake_on_both_client_and_server`
 - `stock_failures_and_validation::noq_proto_forwards_actual_encryption_levels_over_live_sockets`
 - `stock_failures_and_validation::live_quic_v1_retry_completes_under_separate_initial_and_retry_protection`
 - `security_and_facts::tampered_server_finished_aborts_before_client_identity_or_token_disclosure`
@@ -111,7 +112,7 @@ Covered in `crates/shaman-quic/tests/`:
 
 ### Conditions for retiring this patch
 
-Retire `patches/noq-proto` and remove the `noq-proto` line from `[patch.crates-io]` once a released upstream `noq-proto` version:
+Retire `patches/noq-proto` and remove the `noq-proto` line from `crates/shaman-quic/Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq-proto` version:
 
 1. Passes the actual incoming QUIC encryption level (`SpaceId`) through `crypto::Session` and into `rustls::quic::Connection::read_hs_in_space`;
 2. Exposes `PathId` as `u32` (or equivalent) for external `crypto::PacketKey` multipath implementations;
@@ -122,17 +123,17 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from `[patch.crates-i
 
 ## Security-update procedure
 
-Because Shaman ships and tests these local patched crates directly, maintainers treat them with the same urgency as upstream security advisories:
+Because Shaman maintains and tests these local patched crates in `crates/shaman-quic` (and will link them in shipping builds upon direct HTTP/3 integration), maintainers treat them with the same urgency as upstream security advisories:
 
 1. **Monitor advisories**: Track RustSec (`RUSTSEC-*`), `rustls` security advisories (`https://github.com/rustls/rustls/security/advisories`), and `noq` / `quinn` security advisories (`https://github.com/n0-computer/noq/security/advisories`).
 2. **Fetch clean upstream base**: Download the new crates.io release (or verified upstream tag) into a temporary directory and inspect `diff -ru` between the old upstream base and the local `patches/<crate>` directory to confirm the exact narrow patch set before rebasing.
-3. **Re-apply narrow diff**: Copy the new upstream crate into `patches/<crate>` (removing `.cargo-ok` and any nested `Cargo.lock`), re-apply only the documented narrow changes (dropping any piece upstream now provides), and bump the version requirement in the relevant `Cargo.toml` manifests.
-4. **Update lockfile and pin records**: Run `cargo update -p <crate>` (never hand-edit `Cargo.lock`), and update the version and upstream `.cargo_vcs_info.json` commit SHA in this document.
+3. **Re-apply narrow diff**: Copy the new upstream crate into `patches/<crate>` (removing `.cargo-ok` and any nested `Cargo.lock`), re-apply only the documented narrow changes (dropping any piece upstream now provides), and bump the version requirement in `crates/shaman-quic/Cargo.toml` (and root manifests once integrated).
+4. **Update lockfile and pin records**: Run `cargo update --manifest-path crates/shaman-quic/Cargo.toml -p <crate>` (never hand-edit `Cargo.lock`), and update the version and upstream `.cargo_vcs_info.json` commit SHA in this document.
 5. **Run full verification**:
-   - `cargo fmt --check`
+   - `cargo fmt --check` and `cargo fmt --manifest-path crates/shaman-quic/Cargo.toml --check`
    - `cargo clippy --locked --all-targets -- -D warnings`
-   - `cargo clippy --locked -p shaman-quic --all-targets -- -D warnings`
+   - `cargo clippy --locked --manifest-path crates/shaman-quic/Cargo.toml --all-targets -- -D warnings`
    - `cargo nextest run --locked --tests`
-   - `cargo nextest run --locked --tests -p shaman-quic`
+   - `cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests`
    - `crates/shaman-desktop/ci/check-rune-pins.sh`
-   - Confirm shipping crates (`shaman`, `shaman-thin-client`, `shaman-relay`, `shaman-desktop`) do not link unreleased QUIC crates via `cargo tree` until integration.
+   - Confirm shipping crates (`shaman`, `shaman-thin-client`, `shaman-relay`, `shaman-desktop`) stay on crates.io `rustls` and link zero unreleased QUIC crates via `cargo tree` until integration.

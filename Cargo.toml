@@ -68,9 +68,6 @@ members = [
     "crates/shaman-pairing-wire",
     "crates/shaman-private-files",
     "crates/shaman-protocol",
-    # Isolated QUIC / HTTP/3 transport boundary (Phase 2, #1181). Kept out of `default-members`
-    # and unlinked by shipping binaries until direct HTTP/3 integration.
-    "crates/shaman-quic",
     "crates/shaman-release-manifest",
     "crates/shaman-relay",
     "crates/shaman-relay-address",
@@ -80,9 +77,10 @@ members = [
     "crates/shaman-tls",
     "crates/shaman-tui",
 ]
-# Maintained local upstream patches referenced via `[patch.crates-io]`, kept outside workspace
-# members so `cargo fmt` and workspace Clippy do not rewrite or lint upstream crate code.
+# Isolated QUIC TLS boundary workspace and its maintained local upstream patches (#1181),
+# excluded so shipping binaries and root `Cargo.lock` stay untouched until direct HTTP/3 integration.
 exclude = [
+    "crates/shaman-quic",
     "patches/rustls",
     "patches/noq-proto",
 ]
@@ -383,10 +381,3 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5df8fadf
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-
-# Narrow, pinned local QUIC patches maintained by Shaman (see `docs/quic-dependency-patches.md`).
-# `rustls` adds strictly additive QUIC-only separate-initial validation/constructors without altering
-# any existing TCP/HTTPS or stock QUIC APIs; `noq-proto` forwards the actual incoming QUIC encryption
-# level to `read_hs_in_space` and is linked only by `shaman-quic` (not shipping binaries).
-rustls = { path = "patches/rustls" }
-noq-proto = { path = "patches/noq-proto" }

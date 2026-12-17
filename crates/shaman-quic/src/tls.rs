@@ -125,8 +125,12 @@ pub enum QuicTlsConfigError {
     InvalidAlpnProtocols(Vec<Vec<u8>>),
     /// Early data (0-RTT) was enabled.
     EarlyDataEnabled,
+    /// Client certificate resolver reports no client certificates for mandatory mutual TLS.
+    MissingClientAuthCert,
     /// Server TLS 1.3 resumption tickets were enabled (`send_tls13_tickets != 0`).
     ResumptionTicketsEnabled { count: usize },
+    /// Server session storage allows caching/resumption (`session_storage.can_cache()`).
+    SessionStorageEnabled,
     /// Client SNI was enabled (Shaman pairing disables SNI).
     SniEnabled,
     /// Initial suite was not RFC 9001 `TLS13_AES_128_GCM_SHA256`.
@@ -163,11 +167,17 @@ impl fmt::Display for QuicTlsConfigError {
                 )
             }
             Self::EarlyDataEnabled => f.write_str("QUIC early data (0-RTT) must be disabled"),
+            Self::MissingClientAuthCert => {
+                f.write_str("QUIC client config must provide a client identity leaf for mTLS")
+            }
             Self::ResumptionTicketsEnabled { count } => {
                 write!(
                     f,
                     "QUIC server TLS 1.3 resumption tickets must be 0, got {count}"
                 )
+            }
+            Self::SessionStorageEnabled => {
+                f.write_str("QUIC server session storage must disable caching/resumption")
             }
             Self::SniEnabled => f.write_str("QUIC client SNI must be disabled"),
             Self::InvalidInitialSuite(suite) => {
@@ -249,6 +259,9 @@ pub fn validate_client_rustls_config(
     initial: Suite,
 ) -> Result<(), QuicTlsConfigError> {
     validate_shared_provider(config.crypto_provider(), &config.alpn_protocols, initial)?;
+    if !config.client_auth_cert_resolver.has_certs() {
+        return Err(QuicTlsConfigError::MissingClientAuthCert);
+    }
     if config.enable_early_data {
         return Err(QuicTlsConfigError::EarlyDataEnabled);
     }
@@ -277,6 +290,9 @@ pub fn validate_server_rustls_config(
             count: config.send_tls13_tickets,
         });
     }
+    if config.session_storage.can_cache() {
+        return Err(QuicTlsConfigError::SessionStorageEnabled);
+    }
     config
         .check_quic_with_initial(initial)
         .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
@@ -294,7 +310,8 @@ pub struct QuicHandshakeData {
 /// [`QuicTlsClientAttempt`] with its own fresh [`PqPinnedServerVerifier`].
 ///
 /// Mirrors `shaman_pairing::PinnedTls::for_attempt`: no verifier is shared
-/// across dial attempts.
+/// across dial attempts, resumption is unconditionally disabled, and client
+/// authentication is mandatory.
 #[derive(Clone)]
 pub struct QuicPinnedClient {
     expected_pin: Fingerprint,
@@ -382,6 +399,10 @@ impl QuicTlsClientAttempt {
 
 /// Validated, single-attempt QUIC v1 client TLS configuration implementing
 /// [`noq_proto::crypto::ClientConfig`].
+///
+/// Can only be constructed via [`QuicPinnedClient::for_attempt`], ensuring
+/// `Resumption::disabled()`, a fresh per-attempt [`PqPinnedServerVerifier`],
+/// and mandatory client authentication.
 pub struct QuicTlsClientConfig {
     inner: Arc<RustlsClientConfig>,
     initial: Suite,
@@ -390,22 +411,6 @@ pub struct QuicTlsClientConfig {
 }
 
 impl QuicTlsClientConfig {
-    /// Builds a validated `QuicTlsClientConfig` from an explicitly constructed
-    /// `rustls::ClientConfig`, verifying every Shaman QUIC invariant fallibly.
-    pub fn from_validated_rustls_config(
-        inner: Arc<RustlsClientConfig>,
-        initial: Suite,
-        expected_pin: Fingerprint,
-    ) -> Result<Self, QuicTlsConfigError> {
-        validate_client_rustls_config(&inner, initial)?;
-        Ok(Self {
-            inner,
-            initial,
-            expected_pin,
-            started: AtomicBool::new(false),
-        })
-    }
-
     pub fn rustls_config(&self) -> &Arc<RustlsClientConfig> {
         &self.inner
     }
@@ -564,13 +569,19 @@ impl crypto::ServerConfig for QuicTlsServerConfig {
 /// [`noq_proto::crypto::Session`].
 ///
 /// Enforces:
-/// - Explicit encryption level tracking and forwarding to
-///   `rustls::quic::Connection::read_hs_in_space`, rejecting wrong levels.
+/// - Explicit encryption level tracking and per-TLS-message forwarding to
+///   `rustls::quic::Connection::read_hs_in_space`, advancing immediately from
+///   `Initial` to `Handshake` once handshake key exchange completes (before
+///   `write_handshake()` runs) and rejecting any message arriving at an
+///   incorrect encryption level across frames or concatenated within one frame.
 /// - Zero early data (`early_crypto() == None`).
 /// - Immutable completed connection facts extracted directly from `self.inner`.
 pub struct ShamanQuicTlsSession {
     got_handshake_data: bool,
     handshake_keys_emitted: bool,
+    hs_header_buf: [u8; 4],
+    hs_header_len: usize,
+    hs_body_remaining: usize,
     next_secrets: Option<Secrets>,
     inner: RustlsQuicConnection,
     initial: Suite,
@@ -586,6 +597,9 @@ impl ShamanQuicTlsSession {
         Self {
             got_handshake_data: false,
             handshake_keys_emitted: false,
+            hs_header_buf: [0u8; 4],
+            hs_header_len: 0,
+            hs_body_remaining: 0,
             next_secrets: None,
             inner: RustlsQuicConnection::Client(conn),
             initial,
@@ -597,6 +611,9 @@ impl ShamanQuicTlsSession {
         Self {
             got_handshake_data: false,
             handshake_keys_emitted: false,
+            hs_header_buf: [0u8; 4],
+            hs_header_len: 0,
+            hs_body_remaining: 0,
             next_secrets: None,
             inner: RustlsQuicConnection::Server(conn),
             initial,
@@ -611,10 +628,22 @@ impl ShamanQuicTlsSession {
         }
     }
 
+    fn handshake_keys_ready(&self) -> bool {
+        self.handshake_keys_emitted
+            || self.inner.negotiated_key_exchange_group().is_some()
+            || self.inner.negotiated_cipher_suite().is_some()
+    }
+
     /// Returns the sole QUIC encryption level legally permitted for incoming
     /// TLS handshake data at this point in the RFC 9001 state machine.
+    ///
+    /// Transitions from `Initial` to `Handshake` immediately once `ClientHello`
+    /// (server) or `ServerHello` (client) completes key exchange—even before
+    /// `write_handshake()` drains the handshake keys—preventing handshake-level
+    /// messages from being accepted in a subsequent `CRYPTO` frame or
+    /// concatenated inside the same `Initial` packet.
     pub fn expected_read_level(&self) -> EncryptionLevel {
-        if !self.handshake_keys_emitted {
+        if !self.handshake_keys_ready() {
             EncryptionLevel::Initial
         } else if self.inner.is_handshaking() {
             EncryptionLevel::Handshake
@@ -629,6 +658,38 @@ impl ShamanQuicTlsSession {
         &self,
     ) -> Result<CompletedQuicTlsFacts, QuicConnectionAuthError> {
         extract_completed_facts_from_rustls_quic(&self.inner, self.expected_server_pin.as_ref())
+    }
+
+    /// Takes the next slice belonging to the current TLS 1.3 handshake message
+    /// (stopping at exact message boundaries so `expected_read_level()` is
+    /// re-checked between concatenated messages inside a single `CRYPTO` frame).
+    fn next_handshake_slice<'a>(&mut self, rest: &'a [u8]) -> (&'a [u8], &'a [u8]) {
+        if self.hs_body_remaining > 0 {
+            let take = rest.len().min(self.hs_body_remaining);
+            self.hs_body_remaining -= take;
+            return rest.split_at(take);
+        }
+
+        let need_hdr = 4 - self.hs_header_len;
+        if rest.len() < need_hdr {
+            self.hs_header_buf[self.hs_header_len..self.hs_header_len + rest.len()]
+                .copy_from_slice(rest);
+            self.hs_header_len += rest.len();
+            return (rest, &[]);
+        }
+
+        self.hs_header_buf[self.hs_header_len..4].copy_from_slice(&rest[..need_hdr]);
+        self.hs_header_len = 0;
+        let msg_len = u32::from_be_bytes([
+            0,
+            self.hs_header_buf[1],
+            self.hs_header_buf[2],
+            self.hs_header_buf[3],
+        ]) as usize;
+        let after_hdr = rest.len() - need_hdr;
+        let body_take = after_hdr.min(msg_len);
+        self.hs_body_remaining = msg_len - body_take;
+        rest.split_at(need_hdr + body_take)
     }
 }
 
@@ -682,6 +743,12 @@ impl crypto::Session for ShamanQuicTlsSession {
         buf: &[u8],
         level: EncryptionLevel,
     ) -> Result<bool, TransportError> {
+        let space = match level {
+            EncryptionLevel::Initial => Space::Initial,
+            EncryptionLevel::Handshake => Space::Handshake,
+            EncryptionLevel::ApplicationData => Space::ApplicationData,
+        };
+
         let expected = self.expected_read_level();
         if level != expected {
             return Err(TransportError::new(
@@ -692,25 +759,37 @@ impl crypto::Session for ShamanQuicTlsSession {
             ));
         }
 
-        let space = match level {
-            EncryptionLevel::Initial => Space::Initial,
-            EncryptionLevel::Handshake => Space::Handshake,
-            EncryptionLevel::ApplicationData => Space::ApplicationData,
-        };
-
-        self.inner.read_hs_in_space(buf, space).map_err(|err| {
-            if let Some(alert) = self.inner.alert() {
-                let mut transport_err =
-                    TransportError::new(TransportErrorCode::crypto(alert.into()), err.to_string());
-                transport_err.crypto = Some(Arc::new(err));
-                transport_err
-            } else {
-                TransportError::new(
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let expected = self.expected_read_level();
+            if level != expected {
+                return Err(TransportError::new(
                     TransportErrorCode::PROTOCOL_VIOLATION,
-                    format!("TLS error: {err}"),
-                )
+                    format!(
+                        "CRYPTO data at unexpected encryption level {level:?} (expected {expected:?})"
+                    ),
+                ));
             }
-        })?;
+
+            let (chunk, remaining) = self.next_handshake_slice(rest);
+            rest = remaining;
+
+            self.inner.read_hs_in_space(chunk, space).map_err(|err| {
+                if let Some(alert) = self.inner.alert() {
+                    let mut transport_err = TransportError::new(
+                        TransportErrorCode::crypto(alert.into()),
+                        err.to_string(),
+                    );
+                    transport_err.crypto = Some(Arc::new(err));
+                    transport_err
+                } else {
+                    TransportError::new(
+                        TransportErrorCode::PROTOCOL_VIOLATION,
+                        format!("TLS error: {err}"),
+                    )
+                }
+            })?;
+        }
 
         if !self.got_handshake_data
             && (self.inner.alpn_protocol().is_some() || !self.inner.is_handshaking())

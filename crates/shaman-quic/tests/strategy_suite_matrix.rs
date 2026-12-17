@@ -3,40 +3,23 @@
 //! isolated loopback UDP sockets, asserting all immutable completed connection
 //! facts, bidirectional 1-RTT data, and distinct matching TLS exporters.
 
-use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
+mod common;
 
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+use common::{AllowAll, loopback_v4};
 use rustls::{HandshakeKind, NamedGroup, ProtocolVersion};
-use shaman_identity::{CanonicalIdentity, IdentityKind, testing::deterministic_signer};
+use shaman_identity::{IdentityKind, testing::deterministic_signer};
 use shaman_pairing::{
     SERVING_IDENTITY_NAME,
     invite_v2::InviteToken,
-    pq::{
-        leaf::{LeafRole, build_client_leaf, build_server_leaf},
-        tls::ClientEligibility,
-    },
+    pq::leaf::{LeafRole, build_client_leaf, build_server_leaf},
 };
 use shaman_quic::{
     QuicAlpn, QuicCipherSuitePolicy, QuicNegotiatedSuite, QuicPinnedClient, QuicTlsServerConfig,
     extract_completed_peer_facts, extract_completed_server_facts,
 };
 use shaman_tls::rustls_signature_scheme;
-
-#[derive(Debug)]
-struct AllowAll;
-
-impl ClientEligibility for AllowAll {
-    fn is_eligible(
-        &self,
-        _identity: &CanonicalIdentity,
-        _enrollment_token: Option<&InviteToken>,
-    ) -> bool {
-        true
-    }
-}
-
-fn loopback_v4() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
-}
 
 async fn run_isolated_pair(
     client_kind: IdentityKind,
@@ -70,18 +53,21 @@ async fn run_isolated_pair(
         assert_eq!(facts.key_exchange_group(), NamedGroup::X25519MLKEM768);
         assert_eq!(facts.cipher_suite(), suite);
         assert_eq!(facts.alpn(), QuicAlpn::H3);
-        assert_eq!(facts.facts().peer_role(), LeafRole::Client);
-        assert_eq!(facts.identity(), &expected_client_identity);
-        assert_eq!(facts.fingerprint(), expected_client_identity.fingerprint());
+        assert_eq!(facts.peer_role(), LeafRole::Client);
+        assert_eq!(facts.peer_identity(), &expected_client_identity);
+        assert_eq!(
+            facts.peer_fingerprint(),
+            expected_client_identity.fingerprint()
+        );
         assert_eq!(
             facts.proof_scheme(),
             rustls_signature_scheme(expected_client_identity.tls_scheme())
         );
-        assert_eq!(facts.leaf_der(), &expected_client_leaf);
+        assert_eq!(facts.peer_leaf_der(), &expected_client_leaf);
         assert_eq!(facts.enrollment_token(), expected_token_for_server.as_ref());
         assert!(!facts.arrived_via_wsl());
-        assert!(!facts.facts().zero_rtt_used());
-        assert_eq!(facts.facts().tickets_received(), 0);
+        assert!(!facts.zero_rtt_used());
+        assert_eq!(facts.tickets_received(), 0);
 
         let mut server_exporter = [0u8; 32];
         conn.export_keying_material(&mut server_exporter, b"shaman-quic-matrix-test", b"ctx")
@@ -133,18 +119,21 @@ async fn run_isolated_pair(
     assert_eq!(facts.key_exchange_group(), NamedGroup::X25519MLKEM768);
     assert_eq!(facts.cipher_suite(), suite);
     assert_eq!(facts.alpn(), QuicAlpn::H3);
-    assert_eq!(facts.facts().peer_role(), LeafRole::Server);
-    assert_eq!(facts.identity(), &expected_server_identity);
-    assert_eq!(facts.fingerprint(), expected_server_identity.fingerprint());
+    assert_eq!(facts.peer_role(), LeafRole::Server);
+    assert_eq!(facts.peer_identity(), &expected_server_identity);
+    assert_eq!(
+        facts.peer_fingerprint(),
+        expected_server_identity.fingerprint()
+    );
     assert_eq!(
         facts.proof_scheme(),
         rustls_signature_scheme(expected_server_identity.tls_scheme())
     );
-    assert_eq!(facts.leaf_der(), &expected_server_leaf);
-    assert_eq!(facts.facts().enrollment_token(), None);
+    assert_eq!(facts.peer_leaf_der(), &expected_server_leaf);
+    assert_eq!(facts.enrollment_token(), None);
     assert!(!facts.arrived_via_wsl());
-    assert!(!facts.facts().zero_rtt_used());
-    assert_eq!(facts.facts().tickets_received(), 0);
+    assert!(!facts.zero_rtt_used());
+    assert_eq!(facts.tickets_received(), 0);
 
     let mut client_exporter = [0u8; 32];
     conn.export_keying_material(&mut client_exporter, b"shaman-quic-matrix-test", b"ctx")

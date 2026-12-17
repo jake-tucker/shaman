@@ -78,6 +78,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --check
+      - run: cargo fmt --manifest-path crates/shaman-quic/Cargo.toml --check
       - run: rustfmt --edition 2024 --check scripts/worktree-cache.rs
 
   scripts:
@@ -323,6 +324,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
 
+      - name: Clippy isolated QUIC TLS boundary
+        run: cargo clippy --locked --manifest-path crates/shaman-quic/Cargo.toml --all-targets --target "$TARGET" -- -D warnings
+
       - name: Test the worktree cache wrapper
         run: |
           dir=$(mktemp -d)
@@ -365,6 +369,10 @@ jobs:
       - name: Test
         # Build the test harnesses and skip linking the examples. Clippy checks all targets above.
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET"
+
+      - name: Test isolated QUIC TLS boundary
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET"
 
       # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
       # combinations plus all unstable-2 relay proof tests on every platform.

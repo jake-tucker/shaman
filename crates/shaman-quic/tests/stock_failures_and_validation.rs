@@ -4,8 +4,11 @@
 //! Appendix A.4 and live Retry over real UDP sockets), and tests strict
 //! encryption-level enforcement in `read_hs_in_space`.
 
-use std::{net::SocketAddr, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+mod common;
 
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+
+use common::{AllowAll, loopback_v4};
 use noq_proto::{
     ConnectionId, Side,
     crypto::{
@@ -18,23 +21,23 @@ use noq_proto::{
 };
 use rustls::{
     CipherSuite, ClientConfig as RustlsClientConfig, ServerConfig as RustlsServerConfig,
-    client::Resumption,
+    SignatureScheme,
+    client::{ResolvesClientCert, Resumption},
     crypto::{CryptoProvider, ring as rustls_ring},
     pki_types::ServerName,
     quic::{
         ClientConnection as RustlsQuicClientConnection,
         ServerConnection as RustlsQuicServerConnection, Space, Version,
     },
-    server::NoServerSessionStorage,
-    sign::SingleCertAndKey,
+    server::{NoServerSessionStorage, ServerSessionMemoryCache},
+    sign::{CertifiedKey, SingleCertAndKey},
 };
-use shaman_identity::{CanonicalIdentity, IdentityKind, testing::deterministic_signer};
+use shaman_identity::{IdentityKind, testing::deterministic_signer};
 use shaman_pairing::{
     SERVING_IDENTITY_NAME,
-    invite_v2::InviteToken,
     pq::tls::{
-        ClientEligibility, PqClientVerifier, PqPinnedServerVerifier, certified_client_leaf,
-        certified_server_leaf, pq_client_config, pq_server_config,
+        PqClientVerifier, PqPinnedServerVerifier, certified_client_leaf, certified_server_leaf,
+        pq_client_config, pq_server_config,
     },
 };
 use shaman_quic::{
@@ -47,20 +50,20 @@ use shaman_quic::{
 use shaman_tls::{https_provider, pq_pairing_provider, pq_relay_https_provider};
 
 #[derive(Debug)]
-struct AllowAll;
+struct EmptyClientCertResolver;
 
-impl ClientEligibility for AllowAll {
-    fn is_eligible(
+impl ResolvesClientCert for EmptyClientCertResolver {
+    fn resolve(
         &self,
-        _identity: &CanonicalIdentity,
-        _enrollment_token: Option<&InviteToken>,
-    ) -> bool {
-        true
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        None
     }
-}
 
-fn loopback_v4() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
+    fn has_certs(&self) -> bool {
+        false
+    }
 }
 
 fn empty_transport_params(side: Side) -> TransportParameters {
@@ -311,12 +314,45 @@ fn fallible_validation_rejects_every_policy_violation_without_panicking() {
         );
     }
 
-    // 7. Server resumption tickets rejected.
+    // 7. Server resumption tickets and caching session storage rejected.
     let mut ticket_server = (*base_server.config).clone();
     ticket_server.send_tls13_tickets = 1;
     assert_eq!(
         validate_server_rustls_config(&ticket_server, initial),
         Err(QuicTlsConfigError::ResumptionTicketsEnabled { count: 1 })
+    );
+    let mut caching_server = (*base_server.config).clone();
+    caching_server.session_storage = ServerSessionMemoryCache::new(16);
+    assert_eq!(
+        validate_server_rustls_config(&caching_server, initial),
+        Err(QuicTlsConfigError::SessionStorageEnabled)
+    );
+
+    // 7b. Client without a client certificate resolver (missing mTLS identity) rejected.
+    let mut no_client_cert = RustlsClientConfig::builder_with_provider(pq_pairing_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PqPinnedServerVerifier::new(
+            server.fingerprint(),
+        )))
+        .with_no_client_auth();
+    no_client_cert.resumption = Resumption::disabled();
+    no_client_cert.enable_early_data = false;
+    no_client_cert.enable_sni = false;
+    no_client_cert.alpn_protocols = vec![H3_ALPN.to_vec()];
+    assert_eq!(
+        validate_client_rustls_config(&no_client_cert, initial),
+        Err(QuicTlsConfigError::MissingClientAuthCert)
+    );
+    assert_eq!(
+        QuicPinnedClient::with_resolver(
+            server.fingerprint(),
+            Arc::new(EmptyClientCertResolver),
+            QuicCipherSuitePolicy::Standard,
+        )
+        .err(),
+        Some(QuicTlsConfigError::MissingClientAuthCert)
     );
 
     // 8. Client SNI rejected.
@@ -362,14 +398,18 @@ fn fallible_validation_rejects_every_policy_violation_without_panicking() {
     }
 
     // 12. Reusing a single-attempt QuicTlsClientConfig fails fallibly without sharing verifier.
-    let attempt_cfg = QuicTlsClientConfig::from_validated_rustls_config(
-        base_client.config,
-        initial,
+    let attempt = QuicPinnedClient::new(
         server.fingerprint(),
+        &client,
+        None,
+        QuicCipherSuitePolicy::Standard,
     )
+    .unwrap()
+    .for_attempt()
     .unwrap();
     assert!(
-        attempt_cfg
+        attempt
+            .config
             .start_session(
                 QUIC_V1_VERSION,
                 SERVING_IDENTITY_NAME,
@@ -378,7 +418,8 @@ fn fallible_validation_rejects_every_policy_violation_without_panicking() {
             .is_ok()
     );
     assert!(
-        attempt_cfg
+        attempt
+            .config
             .start_session(
                 QUIC_V1_VERSION,
                 SERVING_IDENTITY_NAME,
@@ -500,7 +541,7 @@ async fn live_quic_v1_retry_completes_under_separate_initial_and_retry_protectio
     .expect("retried QUIC handshake failed");
 
     let server_facts = extract_completed_server_facts(&conn, &server_signer.fingerprint()).unwrap();
-    assert_eq!(server_facts.fingerprint(), server_signer.fingerprint());
+    assert_eq!(server_facts.peer_fingerprint(), server_signer.fingerprint());
     assert_eq!(server_facts.alpn(), QuicAlpn::H3);
     assert_eq!(
         server_facts.cipher_suite(),
@@ -516,7 +557,7 @@ async fn live_quic_v1_retry_completes_under_separate_initial_and_retry_protectio
     conn.close(0u32.into(), b"done");
 
     let peer_facts = server_task.await.unwrap();
-    assert_eq!(peer_facts.fingerprint(), client_signer.fingerprint());
+    assert_eq!(peer_facts.peer_fingerprint(), client_signer.fingerprint());
     assert_eq!(peer_facts.alpn(), QuicAlpn::H3);
     assert!(!peer_facts.arrived_via_wsl());
 }
@@ -727,6 +768,159 @@ fn read_hs_in_space_enforces_exact_encryption_levels_and_rejects_misaligned_spli
         ),
         "unexpected error for cross-space split: {split_err:?}"
     );
+}
+
+#[test]
+fn rejects_handshake_flight_in_initial_before_write_handshake_on_both_client_and_server() {
+    let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [16; 32]);
+    let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [17; 32]);
+    let server_cfg = QuicTlsServerConfig::new(
+        &server_signer,
+        Arc::new(AllowAll),
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+    let client_factory = QuicPinnedClient::new(
+        server_signer.fingerprint(),
+        &client_signer,
+        None,
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+
+    // Helper: obtain valid (ClientHello, ServerHello, ServerHandshakeFlight, ClientHandshakeFlight)
+    // using an honest session pair.
+    let capture_flights = || {
+        let mut c = client_factory
+            .for_attempt()
+            .unwrap()
+            .config
+            .start_session(
+                QUIC_V1_VERSION,
+                SERVING_IDENTITY_NAME,
+                &empty_transport_params(Side::Client),
+            )
+            .unwrap();
+        let mut s =
+            server_cfg.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Server));
+        let mut ch = Vec::new();
+        assert!(c.write_handshake(&mut ch).is_none());
+        s.read_handshake_in_space(&ch, EncryptionLevel::Initial)
+            .unwrap();
+        let mut sh = Vec::new();
+        assert!(s.write_handshake(&mut sh).is_some());
+        let mut s_hs = Vec::new();
+        assert!(s.write_handshake(&mut s_hs).is_some());
+        c.read_handshake_in_space(&sh, EncryptionLevel::Initial)
+            .unwrap();
+        let mut empty = Vec::new();
+        assert!(c.write_handshake(&mut empty).is_some());
+        c.read_handshake_in_space(&s_hs, EncryptionLevel::Handshake)
+            .unwrap();
+        let mut c_hs = Vec::new();
+        assert!(c.write_handshake(&mut c_hs).is_some());
+        (ch, sh, s_hs, c_hs)
+    };
+
+    // Case 1a (Client, two CRYPTO frames in one Initial packet, NO intervening write_handshake):
+    // ServerHello at Initial followed immediately by EncryptedExtensions..Finished at Initial.
+    {
+        let mut victim_client = client_factory
+            .for_attempt()
+            .unwrap()
+            .config
+            .start_session(
+                QUIC_V1_VERSION,
+                SERVING_IDENTITY_NAME,
+                &empty_transport_params(Side::Client),
+            )
+            .unwrap();
+        let mut honest_server =
+            server_cfg.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Server));
+
+        let mut ch = Vec::new();
+        assert!(victim_client.write_handshake(&mut ch).is_none());
+        honest_server
+            .read_handshake_in_space(&ch, EncryptionLevel::Initial)
+            .unwrap();
+        let mut sh = Vec::new();
+        assert!(honest_server.write_handshake(&mut sh).is_some());
+        let mut s_hs = Vec::new();
+        assert!(honest_server.write_handshake(&mut s_hs).is_some());
+
+        victim_client
+            .read_handshake_in_space(&sh, EncryptionLevel::Initial)
+            .unwrap();
+        // Deliberately do NOT call `victim_client.write_handshake(...)` before Frame 2!
+        let err = victim_client
+            .read_handshake_in_space(&s_hs, EncryptionLevel::Initial)
+            .expect_err(
+                "client must reject Handshake flight in second Initial CRYPTO frame before write_handshake",
+            );
+        assert_eq!(err.code, noq_proto::TransportErrorCode::PROTOCOL_VIOLATION);
+    }
+
+    // Case 1b (Client, ServerHello || EncryptedExtensions..Finished concatenated in ONE Initial frame):
+    {
+        let mut victim_client = client_factory
+            .for_attempt()
+            .unwrap()
+            .config
+            .start_session(
+                QUIC_V1_VERSION,
+                SERVING_IDENTITY_NAME,
+                &empty_transport_params(Side::Client),
+            )
+            .unwrap();
+        let mut honest_server =
+            server_cfg.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Server));
+
+        let mut ch = Vec::new();
+        assert!(victim_client.write_handshake(&mut ch).is_none());
+        honest_server
+            .read_handshake_in_space(&ch, EncryptionLevel::Initial)
+            .unwrap();
+        let mut combined = Vec::new();
+        assert!(honest_server.write_handshake(&mut combined).is_some());
+        assert!(honest_server.write_handshake(&mut combined).is_some());
+
+        let err = victim_client
+            .read_handshake_in_space(&combined, EncryptionLevel::Initial)
+            .expect_err("client must reject ServerHello || Handshake flight in a single Initial CRYPTO frame");
+        assert_eq!(err.code, noq_proto::TransportErrorCode::PROTOCOL_VIOLATION);
+    }
+
+    // Case 2a (Server, two CRYPTO frames in one Initial packet, NO intervening write_handshake):
+    // ClientHello at Initial followed immediately by client Certificate..Finished at Initial.
+    {
+        let (ch, _sh, _s_hs, c_hs) = capture_flights();
+        let mut victim_server =
+            server_cfg.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Server));
+
+        victim_server
+            .read_handshake_in_space(&ch, EncryptionLevel::Initial)
+            .unwrap();
+        // Deliberately do NOT call `victim_server.write_handshake(...)` before Frame 2!
+        let err = victim_server
+            .read_handshake_in_space(&c_hs, EncryptionLevel::Initial)
+            .expect_err(
+                "server must reject client Handshake flight in second Initial CRYPTO frame before write_handshake",
+            );
+        assert_eq!(err.code, noq_proto::TransportErrorCode::PROTOCOL_VIOLATION);
+    }
+
+    // Case 2b (Server, ClientHello || client Handshake flight concatenated in ONE Initial frame):
+    {
+        let (mut combined, _sh, _s_hs, c_hs) = capture_flights();
+        combined.extend_from_slice(&c_hs);
+        let mut victim_server =
+            server_cfg.start_session(QUIC_V1_VERSION, &empty_transport_params(Side::Server));
+
+        let err = victim_server
+            .read_handshake_in_space(&combined, EncryptionLevel::Initial)
+            .expect_err("server must reject ClientHello || client Handshake flight in one Initial CRYPTO frame");
+        assert_eq!(err.code, noq_proto::TransportErrorCode::PROTOCOL_VIOLATION);
+    }
 }
 
 #[test]

@@ -55,18 +55,35 @@ pub(crate) fn derive_initial_keys(dst_cid: ConnectionId, side: Side, suite: &Sui
     wrap_rustls_keys(keys)
 }
 
+fn retry_integrity_key() -> LessSafeKey {
+    LessSafeKey::new(
+        UnboundKey::new(&AES_128_GCM, &RETRY_INTEGRITY_KEY_V1)
+            .expect("fixed RFC 9001 Retry integrity key is 16 bytes"),
+    )
+}
+
+fn build_retry_pseudo_packet(orig_dst_cid: &ConnectionId, parts: &[&[u8]]) -> Vec<u8> {
+    let extra_len: usize = parts.iter().map(|p| p.len()).sum();
+    let mut pseudo_packet = Vec::with_capacity(1 + orig_dst_cid.len() + extra_len);
+    pseudo_packet.push(orig_dst_cid.len() as u8);
+    pseudo_packet.extend_from_slice(orig_dst_cid);
+    for part in parts {
+        pseudo_packet.extend_from_slice(part);
+    }
+    pseudo_packet
+}
+
 /// Computes the 16-byte RFC 9001 Section 5.8 QUIC v1 Retry Integrity Tag over
 /// the Retry Pseudo-Packet (`ODCID length || ODCID || packet`) using `ring`'s
 /// `AES_128_GCM` independently of negotiated TLS cipher suites.
 pub fn quic_v1_retry_tag(orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
-    let pseudo_packet = build_retry_pseudo_packet(orig_dst_cid, packet);
-    let key = LessSafeKey::new(
-        UnboundKey::new(&AES_128_GCM, &RETRY_INTEGRITY_KEY_V1)
-            .expect("fixed RFC 9001 Retry integrity key is 16 bytes"),
-    );
-    let nonce = Nonce::assume_unique_for_key(RETRY_INTEGRITY_NONCE_V1);
-    let tag = key
-        .seal_in_place_separate_tag(nonce, Aad::from(&pseudo_packet), &mut [])
+    let pseudo_packet = build_retry_pseudo_packet(orig_dst_cid, &[packet]);
+    let tag = retry_integrity_key()
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(RETRY_INTEGRITY_NONCE_V1),
+            Aad::from(&pseudo_packet),
+            &mut [],
+        )
         .expect("empty Retry plaintext with 128-bit GCM key cannot exceed AEAD limit");
     let mut out = [0u8; 16];
     out.copy_from_slice(tag.as_ref());
@@ -84,29 +101,16 @@ pub fn verify_quic_v1_retry_tag(
         return false;
     }
     let (body, tag) = payload.split_at(payload.len() - 16);
-    let mut pseudo_packet = Vec::with_capacity(1 + orig_dst_cid.len() + header.len() + body.len());
-    pseudo_packet.push(orig_dst_cid.len() as u8);
-    pseudo_packet.extend_from_slice(orig_dst_cid);
-    pseudo_packet.extend_from_slice(header);
-    pseudo_packet.extend_from_slice(body);
-
-    let key = LessSafeKey::new(
-        UnboundKey::new(&AES_128_GCM, &RETRY_INTEGRITY_KEY_V1)
-            .expect("fixed RFC 9001 Retry integrity key is 16 bytes"),
-    );
-    let nonce = Nonce::assume_unique_for_key(RETRY_INTEGRITY_NONCE_V1);
+    let pseudo_packet = build_retry_pseudo_packet(orig_dst_cid, &[header, body]);
     let mut tag_buf = [0u8; 16];
     tag_buf.copy_from_slice(tag);
-    key.open_in_place(nonce, Aad::from(&pseudo_packet), &mut tag_buf)
+    retry_integrity_key()
+        .open_in_place(
+            Nonce::assume_unique_for_key(RETRY_INTEGRITY_NONCE_V1),
+            Aad::from(&pseudo_packet),
+            &mut tag_buf,
+        )
         .is_ok()
-}
-
-fn build_retry_pseudo_packet(orig_dst_cid: &ConnectionId, packet: &[u8]) -> Vec<u8> {
-    let mut pseudo_packet = Vec::with_capacity(1 + orig_dst_cid.len() + packet.len());
-    pseudo_packet.push(orig_dst_cid.len() as u8);
-    pseudo_packet.extend_from_slice(orig_dst_cid);
-    pseudo_packet.extend_from_slice(packet);
-    pseudo_packet
 }
 
 pub(crate) fn wrap_rustls_keys(keys: rustls::quic::Keys) -> Keys {
@@ -131,33 +135,42 @@ pub(crate) fn wrap_rustls_packet_keys(
     }
 }
 
+fn split_header_and_sample(
+    pn_offset: usize,
+    sample_size: usize,
+    packet: &mut [u8],
+) -> (&mut u8, &mut [u8], &[u8]) {
+    let (header, sample) = packet.split_at_mut(pn_offset + 4);
+    let (first, rest) = header.split_at_mut(1);
+    let pn_end = Ord::min(pn_offset + 3, rest.len());
+    (
+        &mut first[0],
+        &mut rest[pn_offset - 1..pn_end],
+        &sample[..sample_size],
+    )
+}
+
 struct RustlsHeaderKey(Box<dyn HeaderProtectionKey>);
 
 impl HeaderKey for RustlsHeaderKey {
     fn decrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-        let (header, sample) = packet.split_at_mut(pn_offset + 4);
-        let (first, rest) = header.split_at_mut(1);
-        let pn_end = Ord::min(pn_offset + 3, rest.len());
+        let (first, packet_number, sample) =
+            split_header_and_sample(pn_offset, self.sample_size(), packet);
         self.0
-            .decrypt_in_place(
-                &sample[..self.sample_size()],
-                &mut first[0],
-                &mut rest[pn_offset - 1..pn_end],
-            )
-            .expect("QUIC header protection sample and packet number lengths are validated by noq-proto");
+            .decrypt_in_place(sample, first, packet_number)
+            .expect(
+                "QUIC header protection sample and packet number lengths are validated by noq-proto",
+            );
     }
 
     fn encrypt(&self, pn_offset: usize, packet: &mut [u8]) {
-        let (header, sample) = packet.split_at_mut(pn_offset + 4);
-        let (first, rest) = header.split_at_mut(1);
-        let pn_end = Ord::min(pn_offset + 3, rest.len());
+        let (first, packet_number, sample) =
+            split_header_and_sample(pn_offset, self.sample_size(), packet);
         self.0
-            .encrypt_in_place(
-                &sample[..self.sample_size()],
-                &mut first[0],
-                &mut rest[pn_offset - 1..pn_end],
-            )
-            .expect("QUIC header protection sample and packet number lengths are validated by noq-proto");
+            .encrypt_in_place(sample, first, packet_number)
+            .expect(
+                "QUIC header protection sample and packet number lengths are validated by noq-proto",
+            );
     }
 
     fn sample_size(&self) -> usize {

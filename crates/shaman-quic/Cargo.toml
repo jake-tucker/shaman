@@ -1,3 +1,8 @@
+[workspace]
+# Standalone workspace isolating unreleased QUIC dependencies and narrow local patches
+# (`patches/rustls`, `patches/noq-proto`) from Shaman's root workspace, root `Cargo.lock`,
+# and shipping binaries until direct HTTP/3 integration (#1181, #1168).
+
 [package]
 name = "shaman-quic"
 # Never published; staged in isolation outside shipping binaries until direct HTTP/3 integration.
@@ -27,3 +32,17 @@ shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
 shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
 tokio = { version = "1.47.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[patch.crates-io]
+# Narrow, pinned local QUIC patches maintained by Shaman (see `docs/quic-dependency-patches.md`).
+# Scoped exclusively to this isolated workspace so shipping binaries keep crates.io `rustls`
+# untouched and link zero QUIC dependencies until direct HTTP/3 integration.
+rustls = { path = "../../patches/rustls" }
+noq-proto = { path = "../../patches/noq-proto" }

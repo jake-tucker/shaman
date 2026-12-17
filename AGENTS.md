@@ -21,6 +21,11 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
 - A crate outside the default members is not built by the workspace's checks, so check it by name: `cargo clippy
 --locked -p <crate> --all-targets -- -D warnings` and `cargo nextest run --locked --tests -p <crate>`. The desktop app,
 `shaman-desktop`, is one; see `crates/shaman-desktop/AGENTS.md`.
+- The staged QUIC TLS boundary, `crates/shaman-quic`, is an isolated standalone workspace excluded from the root
+  workspace so shipping binaries and root `Cargo.lock` stay untouched until direct HTTP/3 integration. Check it with
+  `cargo fmt --manifest-path crates/shaman-quic/Cargo.toml --check`, `cargo clippy --locked --manifest-path
+  crates/shaman-quic/Cargo.toml --all-targets -- -D warnings`, and `cargo nextest run --locked --manifest-path
+  crates/shaman-quic/Cargo.toml --tests`.
 - Run tests with `cargo nextest run --locked --tests` (skips building examples and reports per-test timings); `cargo test` also works. Tests must not wait out production-scale delays: timing constants (timeouts, backoff, keepalive) are injectable via builders such as `ManagedClientConfig::with_startup_timeout`, `ServerTimings`, and `CodexRuntime::with_interrupt_request_timeout`, so inject millisecond-scale values instead of sleeping. On macOS, `scripts/test-on-ramdisk.sh` runs the same suite faster, with TMPDIR on a RAM disk. Tests reach loopback Servers through `support::loopback_client()` (`runtime::loopback_http_client()` in `src`), which skips the system HTTP proxy lookup that costs `reqwest::Client::new()` most of a second per test process on macOS.
 - Keep shared crates (`ring`, `rustls`, `reqwest`, `shaman-*`) warm by staying in the workspace default-members feature
   graph: run binaries, examples, and integration tests from the workspace root with `--bin <name>`, `--example <name>`,

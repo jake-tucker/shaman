@@ -4,7 +4,7 @@
 //! No facts are read from shared verifier state, and `arrived_via_wsl()` is
 //! unconditionally `false` on QUIC (ADRs 0108, 0115, 0121).
 
-use std::fmt;
+use std::{fmt, ops::Deref};
 
 use rustls::{
     CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion, SignatureScheme,
@@ -270,7 +270,8 @@ impl fmt::Debug for CompletedQuicTlsFacts {
 }
 
 /// Client-side immutable completed facts for an authenticated Serving Server
-/// whose full 32-byte canonical pin matched.
+/// whose full 32-byte canonical pin matched (`peer_role() == LeafRole::Server`
+/// and `enrollment_token() == None`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletedQuicServerFacts(CompletedQuicTlsFacts);
 
@@ -278,49 +279,18 @@ impl CompletedQuicServerFacts {
     pub fn facts(&self) -> &CompletedQuicTlsFacts {
         &self.0
     }
+}
 
-    pub fn identity(&self) -> &CanonicalIdentity {
-        self.0.peer_identity()
-    }
+impl Deref for CompletedQuicServerFacts {
+    type Target = CompletedQuicTlsFacts;
 
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.0.peer_fingerprint()
-    }
-
-    pub const fn cipher_suite(&self) -> QuicNegotiatedSuite {
-        self.0.cipher_suite()
-    }
-
-    pub const fn key_exchange_group(&self) -> NamedGroup {
-        self.0.key_exchange_group()
-    }
-
-    pub const fn protocol_version(&self) -> ProtocolVersion {
-        self.0.protocol_version()
-    }
-
-    pub const fn handshake_kind(&self) -> HandshakeKind {
-        self.0.handshake_kind()
-    }
-
-    pub const fn alpn(&self) -> QuicAlpn {
-        self.0.alpn()
-    }
-
-    pub const fn proof_scheme(&self) -> SignatureScheme {
-        self.0.proof_scheme()
-    }
-
-    pub fn leaf_der(&self) -> &CertificateDer<'static> {
-        self.0.peer_leaf_der()
-    }
-
-    pub const fn arrived_via_wsl(&self) -> bool {
-        false
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-/// Server-side immutable completed facts for an authenticated Peer client.
+/// Server-side immutable completed facts for an authenticated Peer client
+/// (`peer_role() == LeafRole::Client`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletedQuicPeerFacts(CompletedQuicTlsFacts);
 
@@ -328,49 +298,13 @@ impl CompletedQuicPeerFacts {
     pub fn facts(&self) -> &CompletedQuicTlsFacts {
         &self.0
     }
+}
 
-    pub fn identity(&self) -> &CanonicalIdentity {
-        self.0.peer_identity()
-    }
+impl Deref for CompletedQuicPeerFacts {
+    type Target = CompletedQuicTlsFacts;
 
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.0.peer_fingerprint()
-    }
-
-    pub fn enrollment_token(&self) -> Option<&InviteToken> {
-        self.0.enrollment_token()
-    }
-
-    pub const fn cipher_suite(&self) -> QuicNegotiatedSuite {
-        self.0.cipher_suite()
-    }
-
-    pub const fn key_exchange_group(&self) -> NamedGroup {
-        self.0.key_exchange_group()
-    }
-
-    pub const fn protocol_version(&self) -> ProtocolVersion {
-        self.0.protocol_version()
-    }
-
-    pub const fn handshake_kind(&self) -> HandshakeKind {
-        self.0.handshake_kind()
-    }
-
-    pub const fn alpn(&self) -> QuicAlpn {
-        self.0.alpn()
-    }
-
-    pub const fn proof_scheme(&self) -> SignatureScheme {
-        self.0.proof_scheme()
-    }
-
-    pub fn leaf_der(&self) -> &CertificateDer<'static> {
-        self.0.peer_leaf_der()
-    }
-
-    pub const fn arrived_via_wsl(&self) -> bool {
-        false
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -467,6 +401,16 @@ pub fn extract_completed_facts_from_rustls_quic(
     })
 }
 
+fn extract_raw_facts(
+    conn: &noq::Connection,
+) -> Result<CompletedQuicTlsFacts, QuicConnectionAuthError> {
+    let raw = conn
+        .peer_identity()
+        .ok_or(QuicConnectionAuthError::MissingSessionFacts)?;
+    *raw.downcast::<Result<CompletedQuicTlsFacts, QuicConnectionAuthError>>()
+        .map_err(|_| QuicConnectionAuthError::MissingSessionFacts)?
+}
+
 /// Extracts immutable completed facts for an authenticated Serving Server from
 /// a completed `noq::Connection`, re-checking role, whole 32-byte pin, and
 /// token absence.
@@ -474,13 +418,7 @@ pub fn extract_completed_server_facts(
     conn: &noq::Connection,
     expected_pin: &Fingerprint,
 ) -> Result<CompletedQuicServerFacts, QuicConnectionAuthError> {
-    let raw = conn
-        .peer_identity()
-        .ok_or(QuicConnectionAuthError::MissingSessionFacts)?;
-    let facts = *raw
-        .downcast::<Result<CompletedQuicTlsFacts, QuicConnectionAuthError>>()
-        .map_err(|_| QuicConnectionAuthError::MissingSessionFacts)?;
-    let facts = facts?;
+    let facts = extract_raw_facts(conn)?;
     if facts.peer_role() != LeafRole::Server {
         return Err(QuicConnectionAuthError::UnexpectedPeerRole {
             expected: LeafRole::Server,
@@ -503,13 +441,7 @@ pub fn extract_completed_server_facts(
 pub fn extract_completed_peer_facts(
     conn: &noq::Connection,
 ) -> Result<CompletedQuicPeerFacts, QuicConnectionAuthError> {
-    let raw = conn
-        .peer_identity()
-        .ok_or(QuicConnectionAuthError::MissingSessionFacts)?;
-    let facts = *raw
-        .downcast::<Result<CompletedQuicTlsFacts, QuicConnectionAuthError>>()
-        .map_err(|_| QuicConnectionAuthError::MissingSessionFacts)?;
-    let facts = facts?;
+    let facts = extract_raw_facts(conn)?;
     if facts.peer_role() != LeafRole::Client {
         return Err(QuicConnectionAuthError::UnexpectedPeerRole {
             expected: LeafRole::Client,

@@ -2,15 +2,18 @@
 //! downgrade, verifier isolation, and WSL-absence tests over real isolated
 //! QUIC v1 sockets.
 
+mod common;
+
 use std::{
     any::Any,
-    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
+
+use common::{AllowAll, loopback_v4};
 
 use noq_proto::{
     ConnectionId, Side, TransportError,
@@ -56,19 +59,6 @@ use shaman_quic::{
 use shaman_tls::pq_pairing_provider;
 
 #[derive(Debug)]
-struct AllowAll;
-
-impl ClientEligibility for AllowAll {
-    fn is_eligible(
-        &self,
-        _identity: &CanonicalIdentity,
-        _enrollment_token: Option<&InviteToken>,
-    ) -> bool {
-        true
-    }
-}
-
-#[derive(Debug)]
 struct ToggleEligibility(Arc<AtomicBool>);
 
 impl ClientEligibility for ToggleEligibility {
@@ -79,10 +69,6 @@ impl ClientEligibility for ToggleEligibility {
     ) -> bool {
         self.0.load(Ordering::Acquire)
     }
-}
-
-fn loopback_v4() -> SocketAddr {
-    "127.0.0.1:0".parse().unwrap()
 }
 
 fn counting_signer(inner: IdentitySigner) -> (IdentitySigner, Arc<AtomicU64>) {
@@ -1479,14 +1465,14 @@ async fn per_attempt_verifier_isolation_and_per_connection_facts_without_shared_
     assert_eq!(shared_server_verifier.signature_verifications(), 2);
 
     // Per-connection facts for A and B are immutable, distinct, and never assert WSL.
-    assert_eq!(facts_a.fingerprint(), client_a.fingerprint());
+    assert_eq!(facts_a.peer_fingerprint(), client_a.fingerprint());
     assert_eq!(facts_a.enrollment_token(), None);
-    assert_eq!(facts_a.facts().peer_role(), LeafRole::Client);
+    assert_eq!(facts_a.peer_role(), LeafRole::Client);
     assert!(!facts_a.arrived_via_wsl());
 
-    assert_eq!(facts_b.fingerprint(), client_b.fingerprint());
+    assert_eq!(facts_b.peer_fingerprint(), client_b.fingerprint());
     assert_eq!(facts_b.enrollment_token(), Some(&token_b));
-    assert_eq!(facts_b.facts().peer_role(), LeafRole::Client);
+    assert_eq!(facts_b.peer_role(), LeafRole::Client);
     assert!(!facts_b.arrived_via_wsl());
 
     // Debug output redacts the enrolment token.
@@ -1498,7 +1484,7 @@ async fn per_attempt_verifier_isolation_and_per_connection_facts_without_shared_
 
     // Client-side fact extraction re-checks the whole 32-byte server pin.
     let srv_facts = extract_completed_server_facts(&conn_a, &server_signer.fingerprint()).unwrap();
-    assert_eq!(srv_facts.fingerprint(), server_signer.fingerprint());
+    assert_eq!(srv_facts.peer_fingerprint(), server_signer.fingerprint());
     assert!(!srv_facts.arrived_via_wsl());
     let wrong_pin = client_a.fingerprint();
     assert_eq!(
