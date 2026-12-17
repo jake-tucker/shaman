@@ -2,6 +2,7 @@
   import Foundation
   import ShamanCore
   import Synchronization
+  import UIKit
 
   /// What an open Session reads as over the fake, from the transcript prototype's canned Session: one conversation for
   /// each way its last Turn can stand, as the core would make it. A Session is first framed by what the listing
@@ -41,9 +42,15 @@
       case longTailed
       /// A settled Session with Mermaid diagrams in both its Conversation and Turn work.
       case mermaid
+      /// A settled Session with published visuals placed inline, unplaced outside folded work, and inside Turn work.
+      case visuals
     }
 
     static let mermaidSessionID = "workstation-key/40"
+    static let visualSessionID = "workstation-key/41"
+    static let placedVisualID = "visual-placed"
+    static let retryVisualID = "visual-retry"
+    static let workVisualID = "visual-work"
 
     static let mermaidSessions: [FakeSession] = [
       FakeSession(
@@ -51,6 +58,73 @@
         glyph: nil, checkout: CheckoutLine(glyph: nil, words: "feature/mermaid-viewer"), standing: .done, running: 0,
         moved: 1, settled: false, reads: .mermaid)
     ]
+
+    static let visualSessions: [FakeSession] = [
+      FakeSession(
+        id: visualSessionID, remote: "workstation", workspace: "shaman", title: "Inspect gateway latency visuals",
+        glyph: nil, checkout: CheckoutLine(glyph: nil, words: "feature/visual-previews"), standing: .done, running: 0,
+        moved: 1, settled: false, reads: .visuals)
+    ]
+
+    static let placedVisualPreview = prepareVisualPreview(
+      visualId: placedVisualID,
+      title: "Gateway latency overview",
+      description: "P95 request latency by region across the last 24 hours with gateway spikes annotated.",
+      viewportWidth: 960,
+      contentWidth: 960,
+      contentHeight: 600,
+      capturedHeight: 600,
+      truncated: false)
+
+    static let retryVisualPreview = prepareVisualPreview(
+      visualId: retryVisualID,
+      title: "Cache invalidation timeline",
+      description: "Rolling cache eviction timeline showing the 42-second propagation window across edge nodes.",
+      viewportWidth: 880,
+      contentWidth: 880,
+      contentHeight: 1600,
+      capturedHeight: 1200,
+      truncated: true)
+
+    static let workVisualPreview = prepareVisualPreview(
+      visualId: workVisualID,
+      title: "Intermediate trace snapshot",
+      description: "Captured mid-turn flamegraph before reducing lock contention.",
+      viewportWidth: 800,
+      contentWidth: 800,
+      contentHeight: 500,
+      capturedHeight: 500,
+      truncated: false)
+
+    /// Generates an in-memory PNG still for fake visual previews so tests never touch remote or local filesystem paths.
+    static func fakeVisualPNG(title: String, accent: UIColor, size: CGSize = CGSize(width: 960, height: 600)) -> Data {
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      let renderer = UIGraphicsImageRenderer(size: size, format: format)
+      return renderer.pngData { context in
+        let rect = CGRect(origin: .zero, size: size)
+        UIColor(red: 0.96, green: 0.97, blue: 0.99, alpha: 1).setFill()
+        context.fill(rect)
+
+        let headerRect = CGRect(x: 36, y: 36, width: size.width - 72, height: 64)
+        accent.withAlphaComponent(0.16).setFill()
+        UIBezierPath(roundedRect: headerRect, cornerRadius: 12).fill()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+          .font: UIFont.systemFont(ofSize: 28, weight: .semibold),
+          .foregroundColor: UIColor.label,
+        ]
+        (title as NSString).draw(at: CGPoint(x: 56, y: 52), withAttributes: attrs)
+
+        let barWidths: [CGFloat] = [0.72, 0.48, 0.88, 0.62, 0.94]
+        for (index, ratio) in barWidths.enumerated() {
+          let y = 140 + CGFloat(index) * 76
+          let barRect = CGRect(x: 56, y: y, width: (size.width - 112) * ratio, height: 42)
+          accent.withAlphaComponent(0.85 - CGFloat(index) * 0.1).setFill()
+          UIBezierPath(roundedRect: barRect, cornerRadius: 8).fill()
+        }
+      }
+    }
 
     static let mermaidAnswerMarkdown = """
       Here is how requests flow through the gateway:
@@ -146,6 +220,22 @@
           user("open", "Diagram the request pipeline"),
           card("work", .worked, "Worked for 1m 04s", "2 tools · 1 edit"),
         ] + agent("answer", mermaidAnswerMarkdown)
+      case .visuals:
+        return [
+          user("open", "Inspect gateway latency visuals"),
+          card("work", .worked, "Worked for 52s", "2 tools · 1 edit"),
+          ConversationItem(
+            id: "visual:\(retryVisualID)",
+            kind: .visual(preview: retryVisualPreview, message: nil, model: nil)),
+        ] + agent("answer-before", "Here is the latency breakdown after the edge rollout:")
+          + [
+            ConversationItem(
+              id: "message:answer#visual:\(placedVisualID)#0",
+              kind: .visual(preview: placedVisualPreview, message: "message:answer", model: nil))
+          ]
+          + agent(
+            "answer-after",
+            "Regional spikes cluster around cache warmup; compare with the Draft spike snapshot notes.")
       }
     }
 
@@ -225,7 +315,7 @@
             ]),
         ]
       case .working, .settled, .stopped, .failed, .undelivered, .monitoring, .delegating, .questionnaire, .long,
-        .longWorking, .rewriting, .longTailed, .mermaid:
+        .longWorking, .rewriting, .longTailed, .mermaid, .visuals:
         return []
       }
     }

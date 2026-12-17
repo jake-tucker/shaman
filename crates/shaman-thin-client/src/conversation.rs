@@ -19,17 +19,22 @@ use std::{
     path::Path,
 };
 
-use shaman_client_model::visuals::{UnplacedTurnVisual, unplaced_turn_visuals};
+use shaman_client_model::visuals::{
+    MessageVisualSegmentKind, SessionVisuals, UnplacedTurnVisual, may_mention_visual_uri,
+    segment_agent_message_visuals, unplaced_turn_visuals,
+};
 
 use shaman_protocol::{
     Activity, ActivityStatus, ApprovalOutcome, CompactionTrigger, FileChange, Message, MessageId,
-    MessageRole, ModelAttribution, PromptDelivery, PromptStatus, QuestionnaireOutcome,
-    SessionSnapshot, SkillInvocation, TranscriptItem, Turn, TurnId, TurnStatus,
+    MessageRole, ModelAttribution, PromptDelivery, PromptStatus, PublishVisualResult,
+    QuestionnaireOutcome, SessionSnapshot, SkillInvocation, TranscriptItem, Turn, TurnId,
+    TurnStatus,
 };
 
 use crate::{
     blocks::{AgentBlockKind, agent_blocks},
     mermaid::MermaidDiagram,
+    visuals::VisualPreview,
 };
 
 /// The id the loading mark stands under, before the Session has been read.
@@ -118,12 +123,18 @@ pub enum ItemKind {
         /// its words: the instructions it was given, or the summary it left.
         detail: Option<String>,
     },
-    /// A published visual preserved outside its Turn's card because the Turn
-    /// settled without placing it in its final answer.
+    /// A published visual placed inline in an Agent Message or preserved
+    /// outside its Turn's card because the Turn settled without placing it in
+    /// its final answer.
     Visual {
-        visual_id: String,
-        title: String,
-        description: String,
+        preview: VisualPreview,
+        /// The Message this visual was placed in, where placed inline; None
+        /// where preserved outside a settled Turn's card.
+        message: Option<String>,
+        /// The subdued line naming the Model that answered, where it differs
+        /// from the one selected, when a placed visual stands as its Message's
+        /// first item.
+        model: Option<String>,
     },
 }
 
@@ -211,6 +222,9 @@ pub(crate) struct Read<'a> {
     entry_positions: Vec<usize>,
     roles: Vec<Role>,
     turns: &'a [Turn],
+    /// Session-scoped catalog of published visuals, used to resolve inline
+    /// `shaman-visual:` links without touching any other Session.
+    visuals: SessionVisuals,
     /// Unplaced published visuals from settled Turns, keyed by the snapshot
     /// transcript position immediately after which they stand.
     unplaced_after: BTreeMap<usize, Vec<UnplacedTurnVisual>>,
@@ -260,6 +274,7 @@ impl<'a> Read<'a> {
             .iter()
             .map(|entry| entry.role(&closing))
             .collect::<Vec<_>>();
+        let visuals = SessionVisuals::of(snapshot);
         let mut unplaced_after: BTreeMap<usize, Vec<UnplacedTurnVisual>> = BTreeMap::new();
         for entry in unplaced_turn_visuals(snapshot) {
             unplaced_after
@@ -272,9 +287,15 @@ impl<'a> Read<'a> {
             entry_positions,
             roles,
             turns: &snapshot.turns,
+            visuals,
             unplaced_after,
             directory: snapshot.session.execution_directory.path.as_path(),
         }
+    }
+
+    /// The Session-scoped catalog of published visuals.
+    pub(crate) fn visuals(&self) -> &SessionVisuals {
+        &self.visuals
     }
 
     /// The directory the Session works in, which paths are read against.
@@ -348,7 +369,7 @@ impl<'a> Read<'a> {
                 }
             }
             if let Role::Outside(_) = role {
-                items.extend(entry.items(cuts));
+                items.extend(entry.items(cuts, &self.visuals));
             }
             while let Some(&(&anchor, _)) = unplaced.peek() {
                 if anchor == snap_pos {
@@ -507,9 +528,9 @@ impl Entry<'_> {
     }
 
     /// The items an entry standing outside its card is.
-    fn items(&self, cuts: &mut Cuts) -> Vec<ConversationItem> {
+    fn items(&self, cuts: &mut Cuts, visuals: &SessionVisuals) -> Vec<ConversationItem> {
         match self {
-            Self::Message(message) => cuts.items(message),
+            Self::Message(message) => cuts.items(message, visuals),
             Self::Activity(activity) => activity_item(activity).into_iter().collect(),
         }
     }
@@ -744,6 +765,92 @@ pub fn agent_message_items(
         .collect()
 }
 
+/// Escapes Markdown syntax characters in an unresolved visual link label so
+/// Swift renders it as plain readable prose with no live link.
+pub(crate) fn escape_plain_markdown_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if matches!(ch, '\\' | '[' | ']' | '<' | '>') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Segments an agent Message's Markdown against `visuals`, placing resolved
+/// `shaman-visual:` links inline as [`ItemKind::Visual`] items under stable
+/// visual IDs and turning standalone unresolved links into plain readable
+/// labels.
+fn agent_message_items_for_visuals(
+    message: &str,
+    markdown: &str,
+    mut model: Option<String>,
+    visuals: &SessionVisuals,
+) -> Vec<ConversationItem> {
+    if !may_mention_visual_uri(markdown) {
+        return agent_message_items(message, markdown, model);
+    }
+    let segments = segment_agent_message_visuals(markdown, visuals);
+    let mut items = Vec::with_capacity(segments.len());
+    let mut block_index = 0usize;
+    let mut visual_counts: HashMap<String, usize> = HashMap::new();
+    for segment in segments {
+        match segment.kind {
+            MessageVisualSegmentKind::Markdown(segment_md) => {
+                for block in agent_blocks(message, &segment_md) {
+                    let id = format!("{message}#{block_index}");
+                    block_index += 1;
+                    items.push(ConversationItem {
+                        id,
+                        kind: ItemKind::AgentBlock {
+                            message: message.to_owned(),
+                            kind: block.kind,
+                            holds: block.holds,
+                            markdown: block.markdown,
+                            model: model.take(),
+                            diagram: block.diagram,
+                        },
+                    });
+                }
+            }
+            MessageVisualSegmentKind::Visual(placed) => {
+                let vid = placed.visual.visual_id.as_str().to_owned();
+                let occurrence = *visual_counts
+                    .entry(vid.clone())
+                    .and_modify(|n| *n += 1)
+                    .or_insert(0);
+                let preview = VisualPreview::from_published(&placed.visual, Some(&placed.label));
+                items.push(ConversationItem {
+                    id: format!("{message}#visual:{vid}#{occurrence}"),
+                    kind: ItemKind::Visual {
+                        preview,
+                        message: Some(message.to_owned()),
+                        model: model.take(),
+                    },
+                });
+            }
+            MessageVisualSegmentKind::Unresolved(unresolved) => {
+                let label = escape_plain_markdown_label(&unresolved.label);
+                let id = format!("{message}#{block_index}");
+                block_index += 1;
+                items.push(ConversationItem {
+                    id,
+                    kind: ItemKind::AgentBlock {
+                        message: message.to_owned(),
+                        kind: AgentBlockKind::Paragraph,
+                        holds: Vec::new(),
+                        markdown: label,
+                        model: model.take(),
+                        diagram: None,
+                    },
+                });
+            }
+        }
+    }
+    items
+}
+
 /// The items of one Session's agent Messages as they were last cut, so that
 /// those that stand are not cut again at each piece of one streaming in.
 #[derive(Default)]
@@ -753,24 +860,42 @@ pub(crate) struct Cuts(HashMap<MessageId, Cut>);
 struct Cut {
     markdown: String,
     model: Option<ModelAttribution>,
+    /// Visuals from the Session catalog referenced by this Message when last
+    /// cut, so late-arriving `publish_visual` results invalidate the cache.
+    visuals: Vec<PublishVisualResult>,
     items: Vec<ConversationItem>,
 }
 
+fn matching_visuals(markdown: &str, visuals: &SessionVisuals) -> Vec<PublishVisualResult> {
+    if visuals.is_empty() || !may_mention_visual_uri(markdown) {
+        return Vec::new();
+    }
+    visuals
+        .entries()
+        .iter()
+        .filter(|entry| markdown.contains(entry.visual.visual_id.as_str()))
+        .map(|entry| entry.visual.clone())
+        .collect()
+}
+
 impl Cuts {
-    fn items(&mut self, message: &Message) -> Vec<ConversationItem> {
+    fn items(&mut self, message: &Message, visuals: &SessionVisuals) -> Vec<ConversationItem> {
         if !matches!(message.role, MessageRole::Agent | MessageRole::Unknown) {
-            return message_items(message);
+            return message_items(message, visuals);
         }
+        let matched = matching_visuals(&message.content, visuals);
         if let Some(cut) = self.0.get(&message.id)
             && cut.markdown == message.content
             && cut.model == message.model
+            && cut.visuals == matched
         {
             return cut.items.clone();
         }
-        let items = message_items(message);
+        let items = message_items(message, visuals);
         let cut = Cut {
             markdown: message.content.clone(),
             model: message.model.clone(),
+            visuals: matched,
             items: items.clone(),
         };
         self.0.insert(message.id, cut);
@@ -786,7 +911,7 @@ impl Cuts {
     }
 }
 
-fn message_items(message: &Message) -> Vec<ConversationItem> {
+fn message_items(message: &Message, visuals: &SessionVisuals) -> Vec<ConversationItem> {
     let id = format!("message:{}", message.id);
     let kind = match &message.role {
         MessageRole::User => ItemKind::UserMessage {
@@ -807,7 +932,7 @@ fn message_items(message: &Message) -> Vec<ConversationItem> {
                 .as_ref()
                 .filter(|model| model.selected != model.actual)
                 .map(|model| format!("{} · {}", model.selected, model.actual));
-            return agent_message_items(&id, &message.content, model);
+            return agent_message_items_for_visuals(&id, &message.content, model, visuals);
         }
     };
     vec![ConversationItem { id, kind }]
@@ -830,9 +955,9 @@ fn unplaced_visual_item(entry: &UnplacedTurnVisual) -> ConversationItem {
     ConversationItem {
         id: format!("visual:{}", entry.activity_id),
         kind: ItemKind::Visual {
-            visual_id: entry.visual.visual_id.as_str().to_owned(),
-            title: entry.visual.title.clone(),
-            description: entry.visual.description.clone(),
+            preview: VisualPreview::from_published(&entry.visual, None),
+            message: None,
+            model: None,
         },
     }
 }

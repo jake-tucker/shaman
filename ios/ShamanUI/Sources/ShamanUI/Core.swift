@@ -339,6 +339,38 @@ public protocol OpenedSession: AnyObject, Sendable {
   /// The original Markdown of the agent Message `message` names, keeping original Mermaid fences intact; `nil` when
   /// unavailable.
   func messageMarkdown(_ message: String) -> String?
+
+  /// Fetches the summary metadata for published visual `visualID` through this Session's authorized Pairing channel.
+  func visualSummary(_ visualID: String) async throws(VisualFetchError) -> VisualSummary
+
+  /// Fetches the rendered still preview bytes for published visual `visualID` through this Session's authorized
+  /// Pairing channel. Never reads a remote file path locally.
+  func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload
+}
+
+extension VisualFetchError {
+  /// The words the core wrote for the failure.
+  public var message: String {
+    switch self {
+    case .Unreachable(let message), .Forbidden(let message), .Behind(let message), .NotFound(let message),
+      .TooLarge(let message), .Failed(let message):
+      message
+    }
+  }
+
+  /// Whether this failure is transient connectivity loss that should automatically retry once the Server answers again.
+  public var isTransient: Bool {
+    if case .Unreachable = self { return true }
+    return false
+  }
+
+  /// Whether offering an explicit "Try again" control makes sense for this failure.
+  public var canRetry: Bool {
+    switch self {
+    case .Unreachable, .Failed: true
+    case .Forbidden, .Behind, .NotFound, .TooLarge: false
+    }
+  }
 }
 
 extension ActError {

@@ -10,9 +10,181 @@ use std::fmt;
 
 use shaman_client::{NotReached, PayloadTooLarge};
 use shaman_client_model::remote_access::RemoteAccess;
-use shaman_protocol::{PublishedVisualSummary, SessionError, SessionErrorCode, VisualAssetBinding};
+use shaman_protocol::{
+    PublishVisualResult, PublishedVisualSummary, SessionError, SessionErrorCode, VisualAssetBinding,
+};
 
 use crate::{behind::Behind, frame::GONE_REMOTE};
+
+/// Finished model for one published visual standing inline in a conversation
+/// or Turn work, with dimensions and core-authored accessible labels ready for
+/// Swift to present while the still preview loads on demand.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualPreview {
+    pub visual_id: String,
+    pub title: String,
+    pub description: String,
+    /// Display width in points/pixels reported when captured, used to reserve
+    /// preview aspect ratio before still bytes arrive.
+    pub viewport_width: u32,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub captured_height: u32,
+    pub truncated: bool,
+    /// Core-authored accessible label combining title and description.
+    pub accessible_label: String,
+    /// Core-authored accessible label for opening the full still viewer.
+    pub expand_label: String,
+    /// Optional note shown when the captured still was clipped vertically.
+    pub truncated_note: Option<String>,
+}
+
+/// Reader-facing words for published visual previews and the full still viewer
+/// on thin clients, owned by the core so Swift never authors transcript prose
+/// or fallback wording.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualWords {
+    pub loading: String,
+    pub retry: String,
+    pub retry_hint: String,
+    pub expand: String,
+    pub expand_hint: String,
+    pub back_to_message: String,
+    pub zoom_in: String,
+    pub zoom_out: String,
+    pub fit: String,
+    pub reset: String,
+    pub pan_left: String,
+    pub pan_right: String,
+    pub pan_up: String,
+    pub pan_down: String,
+    pub viewer_hint: String,
+    pub unreadable_image: String,
+    pub description_heading: String,
+}
+
+impl VisualPreview {
+    pub(crate) fn from_published(
+        visual: &PublishVisualResult,
+        label_override: Option<&str>,
+    ) -> Self {
+        let title = visual.title.trim();
+        let title = if !title.is_empty() {
+            title.to_owned()
+        } else if let Some(label) = label_override.map(str::trim).filter(|s| !s.is_empty()) {
+            label.to_owned()
+        } else {
+            "Visual".to_owned()
+        };
+        prepare_visual_preview(
+            visual.visual_id.as_str().to_owned(),
+            title,
+            visual.description.clone(),
+            visual.measurements.viewport_width,
+            visual.measurements.content_width,
+            visual.measurements.content_height,
+            visual.measurements.captured_height,
+            visual.measurements.truncated,
+        )
+    }
+}
+
+/// Builds a [`VisualPreview`] with core-authored accessible labels and
+/// truncation note. Exported so fake conversations produce the same labels as
+/// real ones.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn prepare_visual_preview(
+    visual_id: String,
+    title: String,
+    description: String,
+    viewport_width: u32,
+    content_width: u32,
+    content_height: u32,
+    captured_height: u32,
+    truncated: bool,
+) -> VisualPreview {
+    let title = title.trim();
+    let title = if title.is_empty() {
+        "Visual".to_owned()
+    } else {
+        title.to_owned()
+    };
+    let description = description.trim().to_owned();
+    let accessible_label = if description.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}. {description}")
+    };
+    let expand_label = format!("Expand, {title}");
+    let truncated_note = truncated.then(|| "Preview cropped to fit capture limit.".to_owned());
+    VisualPreview {
+        visual_id,
+        title,
+        description,
+        viewport_width,
+        content_width,
+        content_height,
+        captured_height,
+        truncated,
+        accessible_label,
+        expand_label,
+        truncated_note,
+    }
+}
+
+/// Core-authored reader-facing words for visual previews and the full still
+/// viewer.
+#[uniffi::export]
+pub fn visual_words() -> VisualWords {
+    VisualWords {
+        loading: "Loading preview".to_owned(),
+        retry: "Try again".to_owned(),
+        retry_hint: "Loads this visual preview again".to_owned(),
+        expand: "Expand".to_owned(),
+        expand_hint: "Opens this visual in a larger viewer with pan, zoom and its description"
+            .to_owned(),
+        back_to_message: "Back to message".to_owned(),
+        zoom_in: "Zoom in".to_owned(),
+        zoom_out: "Zoom out".to_owned(),
+        fit: "Fit".to_owned(),
+        reset: "Reset".to_owned(),
+        pan_left: "Pan left".to_owned(),
+        pan_right: "Pan right".to_owned(),
+        pan_up: "Pan up".to_owned(),
+        pan_down: "Pan down".to_owned(),
+        viewer_hint: "Drag to pan, pinch to zoom, or use the controls below".to_owned(),
+        unreadable_image: "Could not display this visual preview.".to_owned(),
+        description_heading: "Description".to_owned(),
+    }
+}
+
+/// Formats a zoom percentage for display in the visual viewer control bar.
+#[uniffi::export]
+pub fn visual_zoom_percent(zoom_percent: i32) -> String {
+    format!("{zoom_percent}%")
+}
+
+/// Core-authored accessible viewport description for the expanded still viewer.
+#[uniffi::export]
+pub fn visual_viewport_description(
+    zoom_percent: i32,
+    offset_x: i32,
+    offset_y: i32,
+    description: &str,
+) -> String {
+    let pan = if offset_x == 0 && offset_y == 0 {
+        format!("{zoom_percent}% zoom")
+    } else {
+        format!("{zoom_percent}% zoom, offset {offset_x}, {offset_y}")
+    };
+    let description = description.trim();
+    if description.is_empty() {
+        pan
+    } else {
+        format!("{pan}. {description}")
+    }
+}
 
 /// Lightweight metadata for one published visual owned by an open Session.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

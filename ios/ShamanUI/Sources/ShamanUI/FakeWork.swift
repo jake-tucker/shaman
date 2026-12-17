@@ -112,6 +112,15 @@
             agent("mermaid-note", FakeConversation.mermaidWorkMarkdown),
             row("edit-gateway", .fileChange, "Edited src/gateway.rs", tone: .succeeded),
           ], empty: nil)
+      case ("work", .visuals):
+        return TurnWork(
+          title: "Worked for 52s",
+          items: [
+            row("read-latency", .toolCall, "Read metrics/latency.json", tone: .succeeded),
+            agent("visual-note", "Captured a mid-turn flamegraph before tuning lock contention."),
+            WorkItem(id: "work-visual", kind: .visual(preview: FakeConversation.workVisualPreview)),
+            row("edit-cache", .fileChange, "Edited src/cache.rs", tone: .succeeded),
+          ], empty: nil)
       default:
         // A Turn just begun has done nothing yet.
         return TurnWork(title: "Working", items: [], empty: "Nothing done yet")

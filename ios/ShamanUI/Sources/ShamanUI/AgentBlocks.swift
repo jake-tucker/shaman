@@ -15,7 +15,9 @@ struct AgentBlockView: View {
   /// fences intact), evaluated when Copy Markdown is tapped so streamed messages never copy stale partial text.
   var resolveMarkdown: (@MainActor () -> String?)?
   var mermaidToggles: MermaidToggleStore?
+  var onOpenVisual: (@MainActor (String) -> Void)?
   @Environment(\.mermaidActions) private var mermaidActions
+  @Environment(\.openURL) private var parentOpenURL
 
   var body: some View {
     let words = mermaidWords()
@@ -35,6 +37,24 @@ struct AgentBlockView: View {
           .textual.overflowMode(.scroll)
           .textual.tableStyle(.overflow)
           .frame(maxWidth: .infinity, alignment: .leading)
+          .environment(
+            \.openURL,
+            OpenURLAction { url in
+              if url.scheme?.lowercased() == "shaman-visual" {
+                let visualID =
+                  url.host?.isEmpty == false
+                  ? (url.host ?? "") + url.path
+                  : url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let trimmed = visualID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                  onOpenVisual?(trimmed)
+                }
+                return .handled
+              }
+              parentOpenURL(url)
+              return .handled
+            }
+          )
           .contextMenu {
             Button {
               mermaidActions.copyText(resolveMarkdown?() ?? markdown)

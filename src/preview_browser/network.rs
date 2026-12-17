@@ -366,98 +366,31 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::ffi::{CString, c_char, c_void};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::ffi::c_void;
+    use std::sync::mpsc;
     use std::time::Duration;
+
+    use block2::{Block, RcBlock};
+    use dispatch2::DispatchQueue;
 
     use super::{NetworkPolicy, classify_macos_path};
 
-    const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
     const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-
-    #[repr(C)]
-    struct BlockDescriptor {
-        reserved: usize,
-        size: usize,
-        copy: unsafe extern "C" fn(*mut c_void, *const c_void),
-        dispose: unsafe extern "C" fn(*mut c_void),
-    }
-
-    #[repr(C)]
-    struct PathMonitorBlock {
-        isa: *const c_void,
-        flags: i32,
-        reserved: i32,
-        invoke: unsafe extern "C" fn(*mut PathMonitorBlock, *mut c_void),
-        descriptor: *const BlockDescriptor,
-        state: *const PathProbeState,
-    }
-
-    struct PathProbeState {
-        result: Mutex<Option<(bool, bool)>>,
-        ready: Condvar,
-    }
-
-    unsafe extern "C" {
-        static _NSConcreteStackBlock: c_void;
-        fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
-        fn dispatch_release(object: *mut c_void);
-    }
 
     #[link(name = "Network", kind = "framework")]
     unsafe extern "C" {
         fn nw_path_monitor_create() -> *mut c_void;
-        fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *mut c_void);
-        fn nw_path_monitor_set_update_handler(monitor: *mut c_void, handler: *mut c_void);
+        fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: &DispatchQueue);
+        fn nw_path_monitor_set_update_handler(
+            monitor: *mut c_void,
+            handler: &Block<dyn Fn(*mut c_void)>,
+        );
         fn nw_path_monitor_start(monitor: *mut c_void);
         fn nw_path_monitor_cancel(monitor: *mut c_void);
         fn nw_path_is_constrained(path: *mut c_void) -> bool;
         fn nw_path_is_expensive(path: *mut c_void) -> bool;
-        fn nw_release(obj: *mut c_void);
+        fn nw_release(object: *mut c_void);
     }
-
-    unsafe extern "C" fn copy_block(dst: *mut c_void, src: *const c_void) {
-        // SAFETY: Called by Apple's Block runtime when copying `PathMonitorBlock`
-        // to the heap; we retain an extra `Arc` strong count for the heap copy.
-        unsafe {
-            let dst = dst.cast::<PathMonitorBlock>();
-            let src = src.cast::<PathMonitorBlock>();
-            let ptr = (*src).state;
-            Arc::increment_strong_count(ptr);
-            (*dst).state = ptr;
-        }
-    }
-
-    unsafe extern "C" fn dispose_block(src: *mut c_void) {
-        // SAFETY: Called by Apple's Block runtime when freeing the heap copy
-        // created by `copy_block`; balances `Arc::increment_strong_count`.
-        unsafe {
-            let src = src.cast::<PathMonitorBlock>();
-            drop(Arc::from_raw((*src).state));
-        }
-    }
-
-    unsafe extern "C" fn invoke_block(block: *mut PathMonitorBlock, path: *mut c_void) {
-        // SAFETY: `path` is provided by `nw_path_monitor` and `state` is kept
-        // alive by the `Arc` owned by the copied block.
-        unsafe {
-            let constrained = nw_path_is_constrained(path);
-            let expensive = nw_path_is_expensive(path);
-            let state = &*(*block).state;
-            let mut guard = state.result.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some((constrained, expensive));
-                state.ready.notify_all();
-            }
-        }
-    }
-
-    static BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
-        reserved: 0,
-        size: std::mem::size_of::<PathMonitorBlock>(),
-        copy: copy_block,
-        dispose: dispose_block,
-    };
 
     pub(super) async fn probe_system_network_policy() -> NetworkPolicy {
         tokio::task::spawn_blocking(probe_macos_network_path)
@@ -466,60 +399,33 @@ mod platform {
     }
 
     fn probe_macos_network_path() -> NetworkPolicy {
-        let state = Arc::new(PathProbeState {
-            result: Mutex::new(None),
-            ready: Condvar::new(),
+        let queue = DispatchQueue::new("ai.shaman.preview-browser.network-probe", None);
+        let (send, receive) = mpsc::channel();
+        let handler = RcBlock::new(move |path: *mut c_void| {
+            // SAFETY: `path` is borrowed for the duration of the Network.framework callback.
+            let observed = unsafe { (nw_path_is_constrained(path), nw_path_is_expensive(path)) };
+            let _ = send.send(observed);
         });
-        let label = CString::new("ai.shaman.preview-browser.network-probe")
-            .expect("static CString contains no NUL");
 
-        // SAFETY: `nw_path_monitor_set_update_handler` copies the stack block via
-        // `copy_block` (retaining `Arc`), and `nw_path_monitor_cancel` +
-        // `nw_release` release the monitor and its copied block cleanly.
-        unsafe {
+        // SAFETY: `nw_path_monitor_set_update_handler` copies the block, and
+        // `nw_path_monitor_cancel` + `nw_release` tear down the monitor cleanly.
+        let observed = unsafe {
             let monitor = nw_path_monitor_create();
             if monitor.is_null() {
                 return NetworkPolicy::Unrestricted;
             }
-            let queue = dispatch_queue_create(label.as_ptr(), std::ptr::null());
-            if queue.is_null() {
-                nw_release(monitor);
-                return NetworkPolicy::Unrestricted;
-            }
-
-            let mut block = PathMonitorBlock {
-                isa: std::ptr::addr_of!(_NSConcreteStackBlock),
-                flags: BLOCK_HAS_COPY_DISPOSE,
-                reserved: 0,
-                invoke: invoke_block,
-                descriptor: &BLOCK_DESCRIPTOR,
-                state: Arc::as_ptr(&state),
-            };
-
-            nw_path_monitor_set_queue(monitor, queue);
-            nw_path_monitor_set_update_handler(
-                monitor,
-                (&mut block as *mut PathMonitorBlock).cast(),
-            );
+            nw_path_monitor_set_queue(monitor, &queue);
+            nw_path_monitor_set_update_handler(monitor, &handler);
             nw_path_monitor_start(monitor);
-
-            let observed = {
-                let guard = state.result.lock().unwrap_or_else(|e| e.into_inner());
-                let (guard, _) = state
-                    .ready
-                    .wait_timeout_while(guard, PROBE_TIMEOUT, |val| val.is_none())
-                    .unwrap_or_else(|e| e.into_inner());
-                *guard
-            };
-
+            let observed = receive.recv_timeout(PROBE_TIMEOUT).ok();
             nw_path_monitor_cancel(monitor);
             nw_release(monitor);
-            dispatch_release(queue);
+            observed
+        };
 
-            match observed {
-                Some((constrained, expensive)) => classify_macos_path(constrained, expensive),
-                None => NetworkPolicy::Unrestricted,
-            }
+        match observed {
+            Some((constrained, expensive)) => classify_macos_path(constrained, expensive),
+            None => NetworkPolicy::Unrestricted,
         }
     }
 }

@@ -2,6 +2,7 @@
   import Foundation
   import ShamanCore
   import Synchronization
+  import UIKit
 
   /// What the fake's acts share with the fake core: each composer's draft, and whether any act is under way. Where it
   /// is given a file, its drafts are kept there as text alone as the app leaves the front, and read back as it is
@@ -305,6 +306,8 @@
     private let closed = Atomic<Bool>(false)
     private let landing = Mutex<Task<Void, Never>?>(nil)
     private let following = Mutex<Task<Void, Never>?>(nil)
+    /// Per-visual fetch attempt counters so fake retry scenarios can fail once transiently and then succeed.
+    private let visualAttempts = Mutex<[String: Int]>([:])
     /// Where a Session being begun stands, beneath its Title.
     private let place: String
     /// Told what becomes of a Session being begun that the fake core keeps.
@@ -773,6 +776,93 @@
         return FakeConversation.mermaidWorkMarkdown
       default:
         return nil
+      }
+    }
+
+    func visualSummary(_ visualID: String) async throws(VisualFetchError) -> VisualSummary {
+      try checkVisualAccess(visualID)
+      let preview: VisualPreview
+      switch visualID {
+      case FakeConversation.placedVisualID:
+        preview = FakeConversation.placedVisualPreview
+      case FakeConversation.retryVisualID:
+        preview = FakeConversation.retryVisualPreview
+      case FakeConversation.workVisualID:
+        preview = FakeConversation.workVisualPreview
+      default:
+        throw .NotFound(message: "That visual is no longer available")
+      }
+      return VisualSummary(
+        visualId: preview.visualId,
+        title: preview.title,
+        description: preview.description,
+        viewportWidth: preview.viewportWidth,
+        contentWidth: preview.contentWidth,
+        contentHeight: preview.contentHeight,
+        capturedHeight: preview.capturedHeight,
+        truncated: preview.truncated,
+        horizontalOverflow: false,
+        documentBytes: 4096,
+        stillBytes: 8192,
+        stillMimeType: "image/png",
+        stillWidth: preview.viewportWidth,
+        stillHeight: preview.capturedHeight,
+        assets: [])
+    }
+
+    func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+      try checkVisualAccess(visualID)
+      switch visualID {
+      case FakeConversation.placedVisualID:
+        let png = FakeConversation.fakeVisualPNG(
+          title: FakeConversation.placedVisualPreview.title,
+          accent: .systemBlue,
+          size: CGSize(width: 960, height: 600))
+        return VisualPayload(mimeType: "image/png", bytes: png)
+      case FakeConversation.retryVisualID:
+        let attempt = visualAttempts.withLock { counts in
+          let next = (counts[visualID] ?? 0) + 1
+          counts[visualID] = next
+          return next
+        }
+        if attempt == 1 {
+          throw .Unreachable(message: "That server did not answer")
+        }
+        let png = FakeConversation.fakeVisualPNG(
+          title: FakeConversation.retryVisualPreview.title,
+          accent: .systemTeal,
+          size: CGSize(width: 880, height: 1200))
+        return VisualPayload(mimeType: "image/png", bytes: png)
+      case FakeConversation.workVisualID:
+        let png = FakeConversation.fakeVisualPNG(
+          title: FakeConversation.workVisualPreview.title,
+          accent: .systemIndigo,
+          size: CGSize(width: 800, height: 500))
+        return VisualPayload(mimeType: "image/png", bytes: png)
+      default:
+        throw .NotFound(message: "That visual is no longer available")
+      }
+    }
+
+    private func checkVisualAccess(_ visualID: String) throws(VisualFetchError) {
+      if unreachable {
+        throw .Unreachable(message: "That server did not answer")
+      }
+      let access = state.withLock { $0.access }
+      if access == .paused {
+        throw .Forbidden(message: "Your access to this server is paused")
+      }
+      switch visualID {
+      case "visual-forbidden":
+        throw .Forbidden(message: "This phone does not have permission to read that visual")
+      case "visual-behind":
+        throw .Behind(message: "That server runs an older Shaman that does not serve visual previews yet")
+      case "visual-too-large":
+        throw .TooLarge(message: "That visual preview is too large to load on this phone")
+      case "visual-failed":
+        throw .Failed(message: "The server could not load that visual preview")
+      default:
+        break
       }
     }
 

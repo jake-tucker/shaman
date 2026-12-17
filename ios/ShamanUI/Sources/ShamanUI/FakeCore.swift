@@ -109,6 +109,10 @@
       /// The `paired` phone whose listing also carries `workstation-key/40`, a settled Session with Mermaid diagrams
       /// in both its Conversation and Turn work for viewer, copy, share and rotation testing.
       case mermaid
+      /// The `paired` phone whose listing also carries `workstation-key/41`, a settled Session with published visuals
+      /// placed inline, unplaced outside folded Turn work (failing once transiently before succeeding on retry), and
+      /// inside Turn work for preview, expansion, zoom/pan, retry, and rotation testing.
+      case visuals
     }
 
     /// What has the workstation of `pausedThere` pause the phone, and let it go on again, each time it is posted as a
@@ -250,7 +254,7 @@
         case .paired, .offline, .unreadTree, .unreadableTree, .subagentStopRefused, .subagentWaits, .subagentsWait,
           .longSubagentName, .composing, .acpProvider, .acpLimited, .relayLogin, .relayed, .loginNeeded, .otherAccount,
           .relayTurnedOn,
-          .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere, .mermaid:
+          .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere, .mermaid, .visuals:
           [Self.workstation(named: "workstation")]
         case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere, .remoteSubagents, .cappedSubagent,
           .limited:
@@ -323,6 +327,9 @@
       }
       if scenario == .mermaid {
         sessions.withLock { $0 = FakeConversation.mermaidSessions + $0 }
+      }
+      if scenario == .visuals {
+        sessions.withLock { $0 = FakeConversation.visualSessions + $0 }
       }
       if scenario == .relayTurnedOn || scenario == .relayTurnedOff {
         let after = relayToldAfter

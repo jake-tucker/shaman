@@ -1262,6 +1262,12 @@ private final class CountedSession: OpenedSession {
   func dismiss() { opened.dismiss() }
   func review() { opened.review() }
   func messageMarkdown(_ message: String) -> String? { opened.messageMarkdown(message) }
+  func visualSummary(_ visualID: String) async throws(VisualFetchError) -> VisualSummary {
+    try await opened.visualSummary(visualID)
+  }
+  func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+    try await opened.visualStill(visualID)
+  }
 }
 
 @Suite @MainActor struct AsideTests {
