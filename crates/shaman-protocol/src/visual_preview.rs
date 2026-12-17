@@ -26,6 +26,10 @@ pub const PREVIEW_VISUAL_TOOL: &str = "preview_visual";
 /// immutable session-owned visual and receives a `shaman-visual` reference.
 pub const PUBLISH_VISUAL_TOOL: &str = "publish_visual";
 
+/// The Broker Tool through which an Agent prepares a standalone offline HTML
+/// export of a published session-owned visual in Shaman-managed storage.
+pub const EXPORT_VISUAL_TOOL: &str = "export_visual";
+
 /// URI scheme used for labelled Markdown references to published visuals
 /// (`[Title](shaman-visual://<visual_id>)`).
 pub const SHAMAN_VISUAL_SCHEME: &str = "shaman-visual";
@@ -33,6 +37,11 @@ pub const SHAMAN_VISUAL_SCHEME: &str = "shaman-visual";
 /// Maximum total size in bytes of a complete published visual excluding
 /// bundled libraries (25 MiB, per spec #1211).
 pub const MAX_PUBLISHED_VISUAL_BYTES: usize = 25 * 1024 * 1024;
+
+/// Maximum size in bytes of a standalone offline HTML visual export (64 MiB),
+/// bounding the single self-contained file after inlining embedded images,
+/// bundled libraries, fonts, licence notices, and `srcdoc` encoding.
+pub const MAX_EXPORTED_VISUAL_HTML_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum length in Unicode scalar values of a published visual's title.
 pub const MAX_VISUAL_TITLE_CHARS: usize = 160;
@@ -61,6 +70,10 @@ pub const SESSION_VISUAL_DOCUMENT_PATH: &str =
 /// `{session_id}` (never served by content hash alone).
 pub const SESSION_VISUAL_ASSET_PATH: &str =
     "/v1/sessions/{session_id}/visuals/{visual_id}/assets/{content_hash}";
+
+/// Session API route returning a single self-contained standalone offline HTML
+/// file for one published visual owned by `{session_id}`.
+pub const SESSION_VISUAL_EXPORT_PATH: &str = "/v1/sessions/{session_id}/visuals/{visual_id}/export";
 
 /// Content types a published visual's HTML document route may return.
 pub const VISUAL_DOCUMENT_CONTENT_TYPES: [&str; 1] = ["text/html; charset=utf-8"];
@@ -112,6 +125,75 @@ pub fn session_visual_asset_path(
         .replace("{session_id}", &session_id.to_string())
         .replace("{visual_id}", visual_id.as_str())
         .replace("{content_hash}", content_hash)
+}
+
+/// Builds [`SESSION_VISUAL_EXPORT_PATH`] for one published visual of one Session.
+pub fn session_visual_export_path(session_id: SessionId, visual_id: &VisualId) -> String {
+    SESSION_VISUAL_EXPORT_PATH
+        .replace("{session_id}", &session_id.to_string())
+        .replace("{visual_id}", visual_id.as_str())
+}
+
+/// Maximum stem length for derived standalone visual export filenames.
+const MAX_VISUAL_EXPORT_STEM_LEN: usize = 64;
+
+/// Derives a cross-platform safe `.html` filename from a visual's title.
+///
+/// Strips directory separators, traversal segments, control characters, and
+/// Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+/// `LPT1`–`LPT9`), collapsing non-alphanumeric runs to `-` and falling back to
+/// `"visual.html"`.
+pub fn suggested_visual_export_filename(title: &str) -> String {
+    let mut stem = String::with_capacity(title.len().min(MAX_VISUAL_EXPORT_STEM_LEN));
+    let mut prev_sep = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if stem.len() >= MAX_VISUAL_EXPORT_STEM_LEN {
+                break;
+            }
+            stem.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && stem.len() < MAX_VISUAL_EXPORT_STEM_LEN {
+            stem.push('-');
+            prev_sep = true;
+        }
+    }
+    while stem.ends_with('-') {
+        stem.pop();
+    }
+    if stem.is_empty() || is_windows_reserved_stem(&stem) {
+        "visual.html".to_owned()
+    } else {
+        format!("{stem}.html")
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 /// Opaque, session-scoped identifier returned by a successful `preview_visual`
@@ -1071,6 +1153,94 @@ pub fn format_publish_visual_details(output: &str) -> Option<String> {
     PublishVisualResult::parse(output).map(|published| published.expandable_details())
 }
 
+/// Compact structured result returned by a successful `export_visual` Broker
+/// Tool call (`#1238`, `#1211`).
+///
+/// Returns the prepared path inside Shaman-managed storage on the owning
+/// Server and the authenticated reader-accessible download reference over the
+/// existing connection — never raw HTML bytes.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ExportVisualResult {
+    pub visual_id: VisualId,
+    pub title: String,
+    pub suggested_filename: String,
+    pub prepared_path: String,
+    pub download_path: String,
+    pub visual_uri: String,
+    pub byte_length: u64,
+}
+
+impl ExportVisualResult {
+    /// Parses `output` as an [`ExportVisualResult`] JSON payload when present.
+    pub fn parse(output: &str) -> Option<Self> {
+        let trimmed = output.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(trimmed).ok()
+    }
+
+    /// Concise one-line label for a collapsed export activity row.
+    pub fn compact_summary(&self) -> String {
+        let title = self.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            format!("Export visual · {}", self.suggested_filename)
+        } else {
+            format!("Export visual · {title}")
+        }
+    }
+
+    /// Readable multi-line details for an expanded export activity row.
+    pub fn expandable_details(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "Title: {}", self.title);
+        let _ = writeln!(out, "Filename: {}", self.suggested_filename);
+        let _ = writeln!(out, "Visual ID: {}", self.visual_id);
+        let _ = writeln!(out, "Size: {}", compact_bytes(self.byte_length));
+        let _ = writeln!(out, "Download: {}", self.download_path);
+        out.trim_end().to_owned()
+    }
+}
+
+/// Compact one-line summary for a `shaman/export_visual` Tool Call row across
+/// all states (active, completed, failed, interrupted).
+pub fn format_export_visual_label(input: &str, output: &str) -> String {
+    if let Some(exported) = ExportVisualResult::parse(output) {
+        return exported.compact_summary();
+    }
+    if let Some(visual_id) = extract_compact_input_visual_id(input) {
+        return format!("Export visual · {visual_id}");
+    }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        "Export visual".to_owned()
+    } else {
+        format!("Export visual · {trimmed}")
+    }
+}
+
+/// Expandable details text for a `shaman/export_visual` Tool Call row,
+/// returning `Some(formatted)` when `output` is structured export JSON, or
+/// `None` so callers fall back to plain `output` (such as a refusal reason).
+pub fn format_export_visual_details(output: &str) -> Option<String> {
+    ExportVisualResult::parse(output).map(|exported| exported.expandable_details())
+}
+
+fn extract_compact_input_visual_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(id) = value.get("visual_id").and_then(serde_json::Value::as_str)
+    {
+        let id = id.trim();
+        if !id.is_empty() {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 fn extract_compact_input_title(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.starts_with('{')
@@ -1409,5 +1579,51 @@ mod tests {
             details.contains("Dimensions: 760 px wide · content 760×420 px · still 420 px high")
         );
         assert!(details.contains("Size: document 2.0 KiB · still 18.0 KiB"));
+    }
+
+    #[test]
+    fn suggested_visual_export_filename_sanitizes_titles_and_reserved_names() {
+        assert_eq!(
+            suggested_visual_export_filename("Latency [p95] / Comparison"),
+            "latency-p95-comparison.html"
+        );
+        assert_eq!(
+            suggested_visual_export_filename("../../../etc/passwd"),
+            "etc-passwd.html"
+        );
+        assert_eq!(suggested_visual_export_filename("CON"), "visual.html");
+        assert_eq!(suggested_visual_export_filename("aux"), "visual.html");
+        assert_eq!(suggested_visual_export_filename("   !!!   "), "visual.html");
+        let long = "a".repeat(120);
+        let derived = suggested_visual_export_filename(&long);
+        assert_eq!(derived.len(), 64 + ".html".len());
+        assert!(derived.ends_with(".html"));
+    }
+
+    #[test]
+    fn export_visual_compact_summary_and_details_keep_raw_html_out() {
+        let session_id = SessionId::new();
+        let visual_id = VisualId::parse("vis_abcdef0123456789abcdef0123456789").unwrap();
+        let download = session_visual_export_path(session_id, &visual_id);
+        let result = ExportVisualResult {
+            visual_id: visual_id.clone(),
+            title: "Benchmark latency".to_owned(),
+            suggested_filename: suggested_visual_export_filename("Benchmark latency"),
+            prepared_path: "/managed/visual-exports/benchmark-latency.html".to_owned(),
+            download_path: download.clone(),
+            visual_uri: visual_id.uri(),
+            byte_length: 4096,
+        };
+        let json = serde_json::to_string(&result).expect("serialize export result");
+        assert_eq!(
+            format_export_visual_label("", &json),
+            "Export visual · Benchmark latency"
+        );
+        let details = format_export_visual_details(&json).expect("formats details");
+        assert!(details.contains("Title: Benchmark latency"));
+        assert!(details.contains("Filename: benchmark-latency.html"));
+        assert!(details.contains("Size: 4.0 KiB"));
+        assert!(details.contains(&format!("Download: {download}")));
+        assert!(!details.contains("/managed/visual-exports"));
     }
 }

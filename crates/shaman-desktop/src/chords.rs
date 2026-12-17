@@ -637,6 +637,8 @@ impl Window {
             SemanticCommandId::VisualOpen => self.run_visual_open_command(),
             SemanticCommandId::VisualRestart => self.run_visual_restart_command(),
             SemanticCommandId::VisualViewerClose => self.run_visual_viewer_close_command(tx),
+            SemanticCommandId::VisualSaveHtml => self.run_visual_save_html_command(tx),
+            SemanticCommandId::VisualViewSource => self.run_visual_view_source_command(),
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

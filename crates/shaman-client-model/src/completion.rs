@@ -139,6 +139,10 @@ pub fn command_matches_for_on(
                 SemanticCommandId::PullRequestCheckout,
                 SemanticCommandId::GitCommitPushPullRequest,
             ),
+            (
+                SemanticCommandId::VisualSaveHtml,
+                SemanticCommandId::PullRequestCheckout,
+            ),
         ] {
             let Some(position) = matches.iter().position(|(_, _, _, held)| *held == id) else {
                 continue;

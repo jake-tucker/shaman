@@ -1799,7 +1799,10 @@ fn activity_row(
     } else if let Some(published) = activity.published_visual() {
         let button_key = crate::visuals::open_button_key(key);
         let return_key = button_key.clone();
+        let ctx_return = button_key.clone();
         let session = drawing.session.clone();
+        let ctx_session = drawing.session.clone();
+        let ctx_published = published.clone();
         let label = format!("Open visual: {}", published.title);
         let open_button = k
             .interactive(
@@ -1820,6 +1823,16 @@ fn activity_row(
                     published.clone(),
                     Some(return_key.clone()),
                     tx,
+                );
+            })
+            .on_secondary_press(move |window: &mut Window, press, tx: &mut Tx| {
+                window.open_visual_menu(
+                    tx,
+                    press,
+                    ctx_session.clone(),
+                    ctx_published.clone(),
+                    Some(ctx_return.clone()),
+                    false,
                 );
             });
         row()

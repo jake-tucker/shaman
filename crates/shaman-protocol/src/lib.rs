@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 149;
+pub const PROTOCOL_VERSION: u32 = 150;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -5385,6 +5385,37 @@ impl Activity {
             return None;
         }
         PublishVisualResult::parse(output)
+    }
+
+    /// Whether this is a Tool Call of the Broker's [`EXPORT_VISUAL_TOOL`].
+    pub fn is_visual_export(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolCall {
+                server: Some(server),
+                name,
+                ..
+            } if server == BROKER_SERVER_NAME && name == EXPORT_VISUAL_TOOL
+        )
+    }
+
+    /// Parsed compact export metadata when this Activity is a completed
+    /// [`EXPORT_VISUAL_TOOL`] Tool Call.
+    pub fn exported_visual(&self) -> Option<ExportVisualResult> {
+        let Self::ToolCall {
+            status: ActivityStatus::Completed,
+            server: Some(server),
+            name,
+            output,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if server != BROKER_SERVER_NAME || name != EXPORT_VISUAL_TOOL {
+            return None;
+        }
+        ExportVisualResult::parse(output)
     }
 
     /// The lifecycle this Activity settles through, or `None` for the kinds

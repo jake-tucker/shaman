@@ -55,7 +55,7 @@ impl PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 99] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 100] = {
     use PeerAccess::{Enrolled, Requires, RequiresBoth};
     use PeerCapability::{ForgeRead, SessionsOperate, SessionsRead};
     const READ: PeerAccess = Requires(SessionsRead);
@@ -104,6 +104,11 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 99] = {
         (
             "GET",
             "/v1/sessions/{session_id}/visuals/{visual_id}/assets/{content_hash}",
+            READ,
+        ),
+        (
+            "GET",
+            "/v1/sessions/{session_id}/visuals/{visual_id}/export",
             READ,
         ),
         // What a Forge and its Issue Trackers hold, read with this Server's

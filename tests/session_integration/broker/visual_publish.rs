@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 use shaman::{
     protocol::{
         Activity, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-        MoveDestination, MoveSessionRequest, PREVIEW_VISUAL_TOOL, PUBLISH_VISUAL_TOOL, PreviewId,
-        PreviewReadiness, PublishVisualResult, PublishedVisualSummary, SessionErrorCode,
-        session_visual_asset_path, session_visual_document_path, session_visual_path,
+        EXPORT_VISUAL_TOOL, ExportVisualResult, MoveDestination, MoveSessionRequest,
+        PREVIEW_VISUAL_TOOL, PUBLISH_VISUAL_TOOL, PreviewId, PreviewReadiness, PublishVisualResult,
+        PublishedVisualSummary, SessionErrorCode, session_visual_asset_path,
+        session_visual_document_path, session_visual_export_path, session_visual_path,
         session_visual_still_path,
     },
     provider::{
@@ -1959,4 +1960,483 @@ async fn bundled_motion_d3_lucide_three_and_katex_load_selectively_and_preserve_
         .shutdown()
         .await
         .expect("shut down server v2");
+}
+
+fn parse_export_result(result: &Value) -> ExportVisualResult {
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "expected successful export_visual result: {result}"
+    );
+    serde_json::from_value(result["structuredContent"].clone())
+        .expect("export_visual structuredContent deserializes as ExportVisualResult")
+}
+
+#[tokio::test]
+async fn export_visual_prepares_standalone_html_preserves_dependencies_and_survives_source_and_session_deletion()
+ {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let channel = "broker-export-lifecycle";
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, _) = DistinctPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        channel,
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    // Author a file-backed HTML visual referencing a local PNG image, Chart.js,
+    // Three.js + OrbitControls (ESM + importmap), and KaTeX (CSS + WOFF2 fonts).
+    let img_path = workspace.join("chart-logo.png");
+    let png_bytes = solid_png([0x10, 0x70, 0xd0, 0xff]);
+    std::fs::write(&img_path, &png_bytes).expect("write local image");
+    let html_path = workspace.join("dashboard.html");
+    let original_html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <link rel="stylesheet" href="shaman-lib://katex/katex.min.css">
+  <script src="shaman-lib://chart.js"></script>
+  <script type="importmap">
+    {"imports":{"three":"shaman-lib://three","three/addons/":"shaman-lib://three/addons/"}}
+  </script>
+</head>
+<body>
+  <img src="chart-logo.png" alt="Logo">
+  <div id="marker">ORIGINAL-AUTHORED-STATE</div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    window.shaman.ready();
+    console.log(THREE.REVISION, typeof OrbitControls);
+  </script>
+</body>
+</html>"#;
+    std::fs::write(&html_path, original_html).expect("write HTML file");
+
+    let req = session_request(
+        &workspace,
+        default_selection(&claude_models()),
+        "Publish and export visual",
+    );
+    let session_id = create_session(&descriptor, &req).await.session.id;
+    let start = timeout(PROGRESS_DEADLINE, hosted.claude.next_start())
+        .await
+        .expect("session starts");
+    let handoff = start.broker().expect("broker").clone();
+    let mut prov = start.succeed(identity_for(default_selection(&claude_models())));
+    timeout(PROGRESS_DEADLINE, prov.next_turn())
+        .await
+        .expect("turn starts")
+        .succeed();
+
+    let mut mcp = McpClient::handed(&handoff);
+    mcp.initialize().await;
+    assert!(
+        mcp.listed_tools()
+            .await
+            .contains(&EXPORT_VISUAL_TOOL.to_owned()),
+        "export_visual must be offered to ordinary agents"
+    );
+
+    let pv = preview_id_of(
+        &mcp.call_tool(
+            PREVIEW_VISUAL_TOOL,
+            json!({ "file_path": html_path.to_string_lossy() }),
+        )
+        .await,
+    );
+    let published = parse_publish_result(
+        &mcp.call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv.as_str(),
+                "title": "Latency / Report [v1]",
+                "description": "Interactive dashboard comparing latency with KaTeX formulas and 3D mesh.",
+            }),
+        )
+        .await,
+    );
+
+    // 1. Broker rejects arbitrary destination paths (no arbitrary Broker writes).
+    let forbidden_target = workspace.join("should-not-be-written.html");
+    for extra_key in ["path", "destination", "output_path", "file_path"] {
+        let refused = mcp
+            .call_tool(
+                EXPORT_VISUAL_TOOL,
+                json!({
+                    "visual_id": published.visual_id.as_str(),
+                    extra_key: forbidden_target.to_string_lossy(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            refused["isError"],
+            json!(true),
+            "export_visual must refuse arbitrary destination key `{extra_key}`"
+        );
+    }
+    assert!(
+        !forbidden_target.exists(),
+        "Broker must never write to an agent-chosen destination"
+    );
+
+    // 2. export_visual prepares standalone HTML in Shaman-managed storage and returns
+    //    prepared_path + reader-accessible download_path.
+    let exported = parse_export_result(
+        &mcp.call_tool(
+            EXPORT_VISUAL_TOOL,
+            json!({ "visual_id": published.visual_id.as_str() }),
+        )
+        .await,
+    );
+    assert_eq!(exported.visual_id, published.visual_id);
+    assert_eq!(exported.suggested_filename, "latency-report-v1.html");
+    assert_eq!(
+        exported.download_path,
+        session_visual_export_path(session_id, &published.visual_id)
+    );
+    let prepared_path = std::path::PathBuf::from(&exported.prepared_path);
+    assert!(prepared_path.is_file(), "prepared HTML exists on disk");
+    assert!(
+        !prepared_path.starts_with(&workspace),
+        "prepared HTML lives in Shaman-managed storage, not user workspace"
+    );
+    let prepared_html = std::fs::read_to_string(&prepared_path).expect("read prepared HTML");
+    assert_eq!(prepared_html.len() as u64, exported.byte_length);
+
+    // 3. Authenticated reader fetches exact same standalone HTML over download_path.
+    let http = support::loopback_client();
+    let export_url = format!("{}{}", descriptor.base_url, exported.download_path);
+    let resp = http
+        .get(&export_url)
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("fetch export route");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"latency-report-v1.html\"")
+    );
+    let downloaded_html = resp.text().await.expect("export UTF-8 body");
+    assert_eq!(downloaded_html, prepared_html);
+
+    // 4. Verify standalone HTML invariants: sandbox="allow-scripts" only, restrictive CSP,
+    //    dependencies + licences + standalone runtime inlined, zero credentials/paths/session IDs.
+    assert!(downloaded_html.contains("sandbox=\"allow-scripts\""));
+    assert!(!downloaded_html.contains("allow-same-origin"));
+    assert!(downloaded_html.contains("default-src 'none'"));
+    assert!(downloaded_html.contains("connect-src 'none'"));
+    assert!(downloaded_html.contains("ORIGINAL-AUTHORED-STATE"));
+    assert!(downloaded_html.contains("data:image/png;base64,"));
+    assert!(downloaded_html.contains("data:font/woff2;base64,"));
+    assert!(downloaded_html.contains("data:application/javascript;base64,"));
+    assert!(downloaded_html.contains("data:text/javascript;base64,"));
+    assert!(
+        downloaded_html.contains("Third-party library license notice: libs/chart.js/LICENSE.md")
+    );
+    assert!(downloaded_html.contains("Third-party library license notice: libs/three/LICENSE"));
+    assert!(downloaded_html.contains("Third-party library license notice: libs/katex/LICENSE"));
+    assert!(downloaded_html.contains("isPreview: false"));
+    assert!(downloaded_html.contains("prefers-color-scheme: dark"));
+    assert!(
+        !downloaded_html.contains(&descriptor.token),
+        "exported HTML must never contain server credentials"
+    );
+    assert!(
+        !downloaded_html.contains(&session_id.to_string()),
+        "exported HTML must never contain session IDs"
+    );
+    assert!(
+        !downloaded_html.contains(&workspace.to_string_lossy().to_string()),
+        "exported HTML must never contain local machine paths"
+    );
+
+    // 5. Modify and delete original source HTML and PNG files -> re-export is byte-identical.
+    std::fs::write(&html_path, "<p>MUTATED</p>").expect("mutate HTML");
+    std::fs::remove_file(&html_path).expect("delete source HTML");
+    std::fs::remove_file(&img_path).expect("delete source PNG");
+    let resp_after_delete = http
+        .get(&export_url)
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("re-fetch export after source deletion");
+    assert_eq!(resp_after_delete.status(), reqwest::StatusCode::OK);
+    let html_after_delete = resp_after_delete.text().await.expect("body");
+    assert_eq!(html_after_delete, downloaded_html);
+
+    // 6. Restart Server with upgraded Chart.js catalog -> previously published visual
+    //    exports with the EXACT original pinned Chart.js bytes & licence.
+    hosted.server.shutdown().await.expect("shut down server v1");
+
+    let upgraded_catalog = BundledLibraryCatalog::single_script_library(
+        "chart.js",
+        "Chart.js",
+        "9.9.9",
+        "chart.umd.min.js",
+        b"globalThis.Chart = { version: '9.9.9-UPGRADED' };".to_vec(),
+        b"MIT License (9.9.9-UPGRADED)".to_vec(),
+    )
+    .expect("upgraded catalog");
+    let (clock2, _hand2) = ServerClock::manual();
+    let (runner2, _) = DistinctPreviewRunner::new();
+    let mut timings2 = timings_with_runner(runner2, clock2, VisualPreviewConfig::default());
+    timings2.visual_libraries = Some(upgraded_catalog);
+    let hosted2 = host_providers_with_timings(state_dir.path(), channel, None, timings2).await;
+    let desc2 = hosted2.server.descriptor().clone();
+    let resp_upgraded = http
+        .get(format!("{}{}", desc2.base_url, exported.download_path))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("fetch export after library upgrade");
+    assert_eq!(resp_upgraded.status(), reqwest::StatusCode::OK);
+    let html_upgraded = resp_upgraded.text().await.expect("upgraded body");
+    assert_eq!(html_upgraded, downloaded_html);
+    assert!(!html_upgraded.contains("9.9.9-UPGRADED"));
+
+    // 7. Save recipient copy, then delete the original Session:
+    //    - managed prepared_path is removed;
+    //    - HTTP download returns 404 SessionNotFound;
+    //    - recipient copy remains completely intact and independent of the deleted Session.
+    let recipient_dir = tempfile::tempdir().expect("recipient dir");
+    let recipient_file = recipient_dir.path().join(&exported.suggested_filename);
+    std::fs::write(&recipient_file, &html_upgraded).expect("save recipient copy");
+
+    let del = http
+        .delete(format!("{}/v1/sessions/{session_id}", desc2.base_url))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("delete session");
+    assert!(del.status().is_success(), "delete session succeeds");
+    assert!(
+        !prepared_path.exists(),
+        "deleting session removes prepared export in Shaman-managed storage"
+    );
+    let after_del = http
+        .get(format!("{}{}", desc2.base_url, exported.download_path))
+        .bearer_auth(&desc2.token)
+        .send()
+        .await
+        .expect("fetch export after session deletion");
+    assert_eq!(after_del.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        std::fs::read_to_string(&recipient_file).expect("read recipient copy"),
+        downloaded_html
+    );
+
+    hosted2
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server v2");
+}
+
+#[tokio::test]
+async fn export_visual_enforces_ownership_auth_read_only_disabled_authoring_and_attribution() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let (clock, _hand) = ServerClock::manual();
+    let (runner, _) = DistinctPreviewRunner::new();
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-export-auth",
+        None,
+        timings_with_runner(runner, clock, VisualPreviewConfig::default()),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+
+    // Session A: read-only Codex session with a native subagent.
+    let mut ro_req = session_request(
+        &workspace,
+        default_selection(&codex_models()),
+        "Read-only visual export",
+    );
+    ro_req.approval_posture = Some(ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::ReadOnly,
+    });
+    let session_a = create_session(&descriptor, &ro_req).await.session.id;
+    let start_a = timeout(PROGRESS_DEADLINE, hosted.codex.next_start())
+        .await
+        .expect("session A starts");
+    let handoff_a = start_a.broker().expect("broker").clone();
+    let mut prov_a = start_a.succeed(identity_for(default_selection(&codex_models())));
+    timeout(PROGRESS_DEADLINE, prov_a.next_turn())
+        .await
+        .expect("turn A starts")
+        .succeed();
+    let _native_id = spawn_native(&descriptor, session_a, &prov_a, NATIVE_THREAD).await;
+
+    let mut client_a = McpClient::handed(&handoff_a).with_call_meta(json!({
+        "threadId": ROOT_THREAD,
+        "sessionId": ROOT_THREAD,
+    }));
+    client_a.initialize().await;
+    let pv_a = preview_id_of(
+        &client_a
+            .call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": "<p>Session A</p>" }))
+            .await,
+    );
+    let pub_a = parse_publish_result(
+        &client_a
+            .call_tool(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_a.as_str(),
+                    "title": "Read-only report",
+                    "description": "Read-only session report verified for standalone HTML export.",
+                }),
+            )
+            .await,
+    );
+
+    // Read-only session can export its own published visual.
+    let exp_a = parse_export_result(
+        &client_a
+            .call_tool(
+                EXPORT_VISUAL_TOOL,
+                json!({ "visual_id": pub_a.visual_id.as_str() }),
+            )
+            .await,
+    );
+    assert_eq!(exp_a.visual_id, pub_a.visual_id);
+
+    // Uncertain attribution (no threadId/sessionId while a native subagent is active) is refused.
+    let mut ambiguous_client = McpClient::handed(&handoff_a);
+    ambiguous_client.initialize().await;
+    let ambiguous_res = ambiguous_client
+        .call_tool(
+            EXPORT_VISUAL_TOOL,
+            json!({ "visual_id": pub_a.visual_id.as_str() }),
+        )
+        .await;
+    assert_eq!(
+        ambiguous_res["isError"],
+        json!(true),
+        "uncertain attribution must refuse export_visual: {ambiguous_res}"
+    );
+
+    // Native subagent cannot export its parent Session's visual.
+    let mut sub_client = native_client(&handoff_a, NATIVE_THREAD).await;
+    let sub_refused = sub_client
+        .call_tool(
+            EXPORT_VISUAL_TOOL,
+            json!({ "visual_id": pub_a.visual_id.as_str() }),
+        )
+        .await;
+    assert_eq!(
+        sub_refused["isError"],
+        json!(true),
+        "native subagent cannot export parent visual"
+    );
+
+    // Session B (Claude planning-style DontAsk): cannot export Session A's visual over Broker or HTTP.
+    let mut plan_req = session_request(
+        &workspace,
+        default_selection(&claude_models()),
+        "Planning session",
+    );
+    plan_req.approval_posture = Some(ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::DontAsk,
+    });
+    let session_b = create_session(&descriptor, &plan_req).await.session.id;
+    let start_b = timeout(PROGRESS_DEADLINE, hosted.claude.next_start())
+        .await
+        .expect("session B starts");
+    let handoff_b = start_b.broker().expect("broker").clone();
+    let mut prov_b = start_b.succeed(identity_for(default_selection(&claude_models())));
+    timeout(PROGRESS_DEADLINE, prov_b.next_turn())
+        .await
+        .expect("turn B starts")
+        .succeed();
+    let mut client_b = McpClient::handed(&handoff_b);
+    client_b.initialize().await;
+
+    let cross_broker = client_b
+        .call_tool(
+            EXPORT_VISUAL_TOOL,
+            json!({ "visual_id": pub_a.visual_id.as_str() }),
+        )
+        .await;
+    assert_eq!(cross_broker["isError"], json!(true));
+
+    let http = support::loopback_client();
+    // Unauthenticated HTTP export -> 401 Unauthorized.
+    let unauth = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_export_path(session_a, &pub_a.visual_id)
+        ))
+        .send()
+        .await
+        .expect("unauthenticated request");
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Cross-session HTTP export -> 404 VisualNotFound.
+    let cross_http = http
+        .get(format!(
+            "{}{}",
+            descriptor.base_url,
+            session_visual_export_path(session_b, &pub_a.visual_id)
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("cross-session request");
+    assert_eq!(cross_http.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Sidekick session can list export_visual.
+    let (_sk_id, mut sk_client, _sk_prov) = start_sidekick(&descriptor, &mut hosted.claude).await;
+    assert!(
+        sk_client
+            .listed_tools()
+            .await
+            .contains(&EXPORT_VISUAL_TOOL.to_owned())
+    );
+
+    // Disabling HTML visual authoring (`visuals.previewBrowser = disabled`) withholds
+    // `preview_visual` and `publish_visual` while keeping `export_visual` available for
+    // prior publications!
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(shaman::protocol::PreviewBrowserMode::Disabled),
+        },
+    )
+    .await;
+    let listed_when_disabled = client_a.listed_tools().await;
+    assert!(!listed_when_disabled.contains(&PREVIEW_VISUAL_TOOL.to_owned()));
+    assert!(!listed_when_disabled.contains(&PUBLISH_VISUAL_TOOL.to_owned()));
+    assert!(
+        listed_when_disabled.contains(&EXPORT_VISUAL_TOOL.to_owned()),
+        "export_visual stays offered when authoring is disabled so prior publications remain exportable"
+    );
+    let exp_disabled = parse_export_result(
+        &client_a
+            .call_tool(
+                EXPORT_VISUAL_TOOL,
+                json!({ "visual_id": pub_a.visual_id.as_str() }),
+            )
+            .await,
+    );
+    assert_eq!(exp_disabled.visual_id, pub_a.visual_id);
+
+    hosted.server.shutdown().await.expect("shut down server");
 }

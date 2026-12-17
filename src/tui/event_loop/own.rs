@@ -29,7 +29,8 @@ use super::super::state::{
     ApplicationEvent, ApplicationTransition, ModelListRequest, SettingRequest,
 };
 use super::super::visual_preview::{
-    VisualDecodeTarget, VisualStill, VisualStillFailure, VisualStillRequest,
+    VisualDecodeTarget, VisualExportBytes, VisualStill, VisualStillFailure, VisualStillRequest,
+    write_visual_export_atomically,
 };
 use super::super::{ClipboardRead, EverywhereListRequest};
 use super::clipboard_reader::{ClipboardReader, native_clipboard_source};
@@ -103,6 +104,12 @@ pub(super) enum TuiRequest {
         bytes: VisualStillBytes,
         target: VisualDecodeTarget,
     },
+    /// Write fetched standalone HTML visual bytes atomically to `destination`
+    /// on the viewing device without ever auto-opening the file.
+    SaveVisualExport {
+        destination: std::path::PathBuf,
+        bytes: VisualExportBytes,
+    },
 }
 
 /// What one of the TUI's own requests answered.
@@ -122,6 +129,8 @@ pub(super) enum TuiAnswer {
     Identity(ApplicationEvent),
     /// Decoded (or failed) still preview for a published HTML visual.
     VisualStill(ApplicationEvent),
+    /// Result of saving a standalone HTML visual export on the viewing device.
+    VisualExport(ApplicationEvent),
 }
 
 /// Where one kind of the TUI's own answers is sent, as the answer it is.
@@ -213,6 +222,18 @@ impl Client for TuiClient {
                 if let Some(previous) = self.visual_still_decodes.insert(request, task) {
                     previous.abort();
                 }
+            }
+            TuiRequest::SaveVisualExport { destination, bytes } => {
+                let answers = Answers::to(&context, TuiAnswer::VisualExport);
+                tokio::spawn(async move {
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        write_visual_export_atomically(&destination, &bytes.0)
+                    })
+                    .await
+                    .map_err(|err| format!("Visual export write task failed: {err}"))
+                    .and_then(|res| res);
+                    let _ = answers.send(ApplicationEvent::VisualExportFinished { outcome });
+                });
             }
         }
     }

@@ -676,6 +676,8 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
             SemanticCommandId::VisualOpen,
             SemanticCommandId::VisualRestart,
             SemanticCommandId::VisualViewerClose,
+            SemanticCommandId::VisualSaveHtml,
+            SemanticCommandId::VisualViewSource,
         ])
     );
 }
@@ -748,6 +750,7 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::VisualOpen,
         SemanticCommandId::VisualRestart,
         SemanticCommandId::VisualViewerClose,
+        SemanticCommandId::VisualViewSource,
     ]
     .into_iter()
     .collect();

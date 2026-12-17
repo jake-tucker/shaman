@@ -1080,6 +1080,36 @@ impl SessionCommands {
         .await
     }
 
+    /// Fetches a single self-contained offline standalone HTML export for one
+    /// published visual owned by `session_id`, bounded to
+    /// [`crate::protocol::MAX_EXPORTED_VISUAL_HTML_BYTES`].
+    pub async fn fetch_visual_export(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        let path = crate::protocol::session_visual_export_path(session_id, visual_id);
+        self.within_attachment_deadline("Published visual HTML export fetch", async move {
+            let response = self
+                .send(
+                    bodiless(Method::GET, &path)?,
+                    "Published visual HTML export fetch",
+                )
+                .await?;
+            if !response.status().is_success() {
+                return Err(decode_api_error(response, "Published visual HTML export fetch").await);
+            }
+            typed_bytes(
+                response,
+                crate::protocol::MAX_EXPORTED_VISUAL_HTML_BYTES,
+                "Published visual HTML export fetch",
+                "the fetched standalone HTML export exceeds the visual export size limit",
+            )
+            .await
+        })
+        .await
+    }
+
     pub async fn delete_session(&self, session_id: SessionId) -> Result<()> {
         let response = self
             .send(

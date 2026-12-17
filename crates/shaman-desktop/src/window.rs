@@ -813,7 +813,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::pickers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             crate::forge_media::view(window, kit, cx.is_reduced_motion(), &mut layer);
-            crate::visuals::view(window, kit, cx.is_reduced_motion(), &mut layer);
+            crate::visuals::view(window, &styles, cx.is_reduced_motion(), &mut layer);
             crate::mermaid::viewer::view(window, &styles, &mut layer);
             crate::update::band::popover(window, kit, &mut layer);
             crate::update::sheet_view(window, kit, &mut layer);

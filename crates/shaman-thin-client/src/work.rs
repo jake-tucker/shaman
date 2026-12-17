@@ -489,6 +489,8 @@ pub(crate) fn row(
                 shaman_protocol::format_preview_visual_label(input, output, progress.as_deref())
             } else if activity.is_visual_publication() {
                 shaman_protocol::format_publish_visual_label(input, output)
+            } else if activity.is_visual_export() {
+                shaman_protocol::format_export_visual_label(input, output)
             } else {
                 tool_call_label(server.as_deref(), name, input)
             };
@@ -811,6 +813,8 @@ pub(crate) fn detail(
                 shaman_protocol::format_preview_visual_diagnostics(output)
             } else if is_publication {
                 shaman_protocol::format_publish_visual_details(output)
+            } else if activity.is_visual_export() {
+                shaman_protocol::format_export_visual_details(output)
             } else {
                 None
             };

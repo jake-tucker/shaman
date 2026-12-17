@@ -405,7 +405,7 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::open(w, snapshot);
         let png = crate::pictures::assets::solid_png(760, 420, [0x24, 0x5c, 0x99]);
         w.visuals.seed_ready(session_ref.clone(), visual_id, png);
-        w.open_visual(session_ref, published, None);
+        w.open_visual(session_ref, published, false, None);
     }),
     ("visual-placed", |w| {
         attached(w, Platform::current());

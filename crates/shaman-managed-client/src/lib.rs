@@ -1094,6 +1094,16 @@ impl ManagedClient {
             .await
     }
 
+    pub async fn fetch_visual_export(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.session_commands()
+            .fetch_visual_export(session_id, visual_id)
+            .await
+    }
+
     /// Interrupts the Session and reports what the interrupt did: stopped work,
     /// or the undelivered Prompt it withdrew (ADR 0024).
     pub async fn interrupt_session_reporting_outcome(
@@ -1518,6 +1528,16 @@ impl OutlookClient {
     ) -> Result<(String, Vec<u8>)> {
         self.commands
             .fetch_visual_asset(session_id, visual_id, content_hash)
+            .await
+    }
+
+    pub async fn fetch_visual_export(
+        &self,
+        session_id: SessionId,
+        visual_id: &crate::protocol::VisualId,
+    ) -> Result<(String, Vec<u8>)> {
+        self.commands
+            .fetch_visual_export(session_id, visual_id)
             .await
     }
 

@@ -20,8 +20,9 @@ use shaman_client_model::{
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     visuals::{
-        VisualCapturedAsset, VisualDocumentBundle, VisualDocumentRequest, VisualStillBytes,
-        VisualStillFailure, VisualStillRequest,
+        VisualCapturedAsset, VisualDocumentBundle, VisualDocumentRequest, VisualExportBytes,
+        VisualExportFailure, VisualExportRequest, VisualStillBytes, VisualStillFailure,
+        VisualStillRequest,
     },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
@@ -2129,6 +2130,64 @@ pub(crate) fn spawn_visual_document(
     })
 }
 
+/// Fetches a standalone offline HTML export for one published visual owned by
+/// `session_id` through `commands`.
+pub(crate) fn spawn_visual_export(
+    commands: SessionCommands,
+    request: VisualExportRequest,
+    session_id: SessionId,
+    visual_id: shaman_protocol::VisualId,
+    arrivals: Arrivals,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match commands.fetch_visual_export(session_id, &visual_id).await {
+            Ok((_, bytes)) => Ok(VisualExportBytes(bytes.into())),
+            Err(error) => {
+                let refusal = error.downcast_ref::<SessionError>();
+                tracing::warn!(
+                    %session_id,
+                    %visual_id,
+                    "could not fetch standalone visual HTML export: {}",
+                    refusal.map_or("its server didn't answer with it", |refusal| &refusal.message)
+                );
+                Err(if error.downcast_ref::<PayloadTooLarge>().is_some() {
+                    VisualExportFailure::TooLarge
+                } else {
+                    match refusal {
+                        Some(refusal)
+                            if matches!(
+                                refusal.code,
+                                SessionErrorCode::VisualNotFound
+                                    | SessionErrorCode::SessionNotFound
+                            ) =>
+                        {
+                            VisualExportFailure::NotFound
+                        }
+                        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
+                            VisualExportFailure::TooLarge
+                        }
+                        Some(refusal)
+                            if matches!(
+                                refusal.code,
+                                SessionErrorCode::PairingConnectionFailed
+                                    | SessionErrorCode::PairingOutcomeUnknown
+                                    | SessionErrorCode::ServerUnreachable
+                            ) =>
+                        {
+                            VisualExportFailure::Unanswered
+                        }
+                        Some(refusal) => VisualExportFailure::Refused(refusal.message.clone()),
+                        None => VisualExportFailure::Unanswered,
+                    }
+                })
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualExportFetched {
+            request,
+            result,
+        }));
+    })
+}
 /// `error` as a Forge ask failed: the kind the Forge said, where the Server
 /// answered with one, beside its words.
 pub(crate) fn forge_failure(error: anyhow::Error) -> ForgeFailure {

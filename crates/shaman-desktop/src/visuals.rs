@@ -23,7 +23,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rune::{Cursor, El, Icon, ImageCache, KeyEvent, NativeView, Tx, Waker, col, el, row, text};
+use rune::{
+    Cursor, El, Icon, ImageCache, KeyEvent, LiveRegion, NativeView, PointerPress, PopupAnchor,
+    PopupItem, PopupMenu, ScrollSpec, Tx, Waker, col, el, rich, row, text,
+};
+use rune_kit::syntax::Highlighter;
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, ImageZoom, Kit, Preview,
     Spinner,
@@ -35,26 +39,31 @@ use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::transcript::{TranscriptUnit, UnitKey};
 use shaman_client_model::visuals::{
     MessageVisualSegmentKind, SessionVisuals, UnresolvedVisualReference, VisualDocumentBundle,
-    VisualDocumentFailure, VisualDocumentRequest, VisualStillBytes, VisualStillFailure,
-    VisualStillRequest, is_shaman_visual_uri, may_mention_visual_uri, placed_visual_ids_in_message,
+    VisualDocumentFailure, VisualDocumentRequest, VisualExportBytes, VisualExportFailure,
+    VisualExportRequest, VisualStillBytes, VisualStillFailure, VisualStillRequest,
+    is_shaman_visual_uri, may_mention_visual_uri, placed_visual_ids_in_message,
     segment_agent_message_visuals,
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
     MessageRole, PublishVisualResult, SessionReference, SessionTimestamp, VisualId,
-    VisualMeasurements,
+    VisualMeasurements, suggested_visual_export_filename,
 };
 
 use self::theme_css::VisualThemeCss;
 use crate::chords::is_mac_quit_or_close;
 use crate::os::{
-    HostedVisual, VisualHost, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest,
+    HostedVisual, SaveFileRequest, SaveOutcome, VisualHost, VisualHostAvailability,
+    VisualInstanceEvent, VisualMountRequest,
 };
 use crate::pictures::viewer;
 use crate::pictures::{Decoding, HeldImages, PictureState};
 use crate::run::Ask;
 use crate::theme::{self, Form, Styles, Theme};
 use crate::window::Window;
+
+/// Maximum HTML bytes highlighted synchronously inside the source viewer.
+const MAX_HIGHLIGHT_SOURCE_BYTES: usize = 128 * 1024;
 
 /// Minus glyph for the visual viewer's zoom-out control.
 static ZOOM_OUT_ICON: Icon = Icon {
@@ -85,6 +94,12 @@ pub(crate) fn inline_card_key(row_key: &str, index: usize) -> String {
 /// Transcript row `row_key`.
 pub(crate) fn inline_expand_key(row_key: &str, index: usize) -> String {
     format!("{row_key}-visual-{index}-expand")
+}
+
+/// Element key for the `"More"` frame-menu button on the `index`th visual card
+/// in Transcript row `row_key`.
+pub(crate) fn inline_more_key(card_key: &str) -> String {
+    format!("{card_key}-more")
 }
 
 /// Element key for the still preview (or loading/error frame) inside visual
@@ -142,8 +157,9 @@ pub(crate) fn parse_segment_index(segment: &str, unit_key: &str) -> Option<usize
         .flatten()
 }
 
-/// Whether `target_key` is a placed visual's inline control button belonging to
-/// Transcript row/unit `row_key`.
+/// Whether `target_key` is a placed visual's inline control button (`"Expand"`,
+/// `"More"`, `"Restart"`, or `"Try again"`) belonging to Transcript row/unit
+/// `row_key`.
 pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool {
     let Some(rest) = target_key
         .strip_prefix(row_key)
@@ -151,7 +167,7 @@ pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool
     else {
         return false;
     };
-    const SUFFIXES: &[&str] = &["-expand", "-restart", "-retry"];
+    const SUFFIXES: &[&str] = &["-expand", "-more", "-restart", "-retry"];
     SUFFIXES.iter().any(|suffix| {
         rest.strip_suffix(suffix)
             .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -182,7 +198,7 @@ pub(crate) fn measured_inline_frame(
     [width, height]
 }
 
-/// Element keys for the full-window visual still viewer.
+/// Element keys for the full-window visual still and source viewer.
 pub(crate) const VIEWER_SCRIM_KEY: &str = "visual-viewer-scrim";
 pub(crate) const VIEWER_HEADER_KEY: &str = "visual-viewer-header";
 pub(crate) const VIEWER_TITLE_KEY: &str = "visual-viewer-title";
@@ -191,6 +207,13 @@ pub(crate) const VIEWER_IMAGE_KEY: &str = "visual-viewer-image";
 pub(crate) const VIEWER_ERROR_KEY: &str = "visual-viewer-error";
 pub(crate) const VIEWER_RETRY_KEY: &str = "visual-viewer-retry";
 pub(crate) const VIEWER_CLOSE_KEY: &str = "visual-viewer-close";
+pub(crate) const VIEWER_SAVE_HTML_KEY: &str = "visual-viewer-save-html";
+pub(crate) const VIEWER_VIEW_SOURCE_KEY: &str = "visual-viewer-view-source";
+pub(crate) const VIEWER_COPY_SOURCE_KEY: &str = "visual-viewer-copy-source";
+pub(crate) const VIEWER_SOURCE_KEY: &str = "visual-viewer-source";
+pub(crate) const VIEWER_SOURCE_ERROR_KEY: &str = "visual-viewer-source-error";
+pub(crate) const VIEWER_SOURCE_RETRY_KEY: &str = "visual-viewer-source-retry";
+pub(crate) const VIEWER_STATUS_KEY: &str = "visual-viewer-status";
 
 /// Session-scoped identity for one cached published visual still.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -199,13 +222,48 @@ pub(crate) struct VisualKey {
     pub(crate) visual_id: VisualId,
 }
 
-/// Which published visual the full-window still viewer currently stands on.
+/// Which published visual the full-window still/source viewer currently stands on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VisualViewer {
     pub(crate) session: SessionReference,
     pub(crate) visual: PublishVisualResult,
+    /// Whether the viewer currently shows the non-executing authored HTML
+    /// source instead of the still preview.
+    pub(crate) show_source: bool,
+    /// Brief polite or assertive status feedback inside the viewer (e.g. save
+    /// confirmation or error).
+    pub(crate) status: Option<String>,
     /// Element key to return keyboard focus to when the viewer closes.
     pub(crate) returns_to: Option<String>,
+}
+
+/// Staged subject passed to [`SemanticCommandId::VisualSaveHtml`] or
+/// [`SemanticCommandId::VisualViewSource`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VisualActionTarget {
+    session: SessionReference,
+    visual: PublishVisualResult,
+    returns_to: Option<String>,
+    in_viewer: bool,
+}
+
+/// On-demand authored HTML source projection for one `(session, visual_id)`,
+/// backed by the shared immutable document bundle cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum VisualSourceState {
+    Loading,
+    Ready(Arc<str>),
+    Failed { message: String, transient: bool },
+}
+
+/// In-flight standalone HTML export request awaiting server bytes before
+/// opening the viewing device's native Save dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingVisualExport {
+    session: SessionReference,
+    visual_id: VisualId,
+    title: String,
+    in_viewer: bool,
 }
 
 /// One visible inline visual placement discovered in the Transcript.
@@ -247,7 +305,8 @@ struct LiveVisualInstance {
 }
 
 /// Window-owned published visual still cache, immutable document bundle cache,
-/// live interactive web view instances, and full-window still viewer state.
+/// live interactive web view instances, in-flight export tracking, and
+/// full-window still/source viewer state.
 pub(crate) struct VisualStore {
     held: HeldImages<VisualKey, VisualStillRequest>,
     failures: HashMap<VisualKey, (String, bool)>,
@@ -258,6 +317,8 @@ pub(crate) struct VisualStore {
     doc_pending_keys: HashSet<VisualKey>,
     doc_bundles: HashMap<VisualKey, VisualDocumentBundle>,
     doc_failures: HashMap<VisualKey, (String, bool)>,
+    pending_exports: HashMap<VisualExportRequest, PendingVisualExport>,
+    next_export_request: u64,
     visible_cards: Vec<VisibleVisualCard>,
     live_instances: RefCell<HashMap<String, LiveVisualInstance>>,
     current_theme: RefCell<Option<VisualThemeCss>>,
@@ -265,6 +326,7 @@ pub(crate) struct VisualStore {
     pub(crate) viewer_zoom: ImageZoom,
     pending_open: Option<VisualViewer>,
     pending_restart: Option<String>,
+    pending_action: Option<VisualActionTarget>,
 }
 
 impl Default for VisualStore {
@@ -289,6 +351,8 @@ impl VisualStore {
             doc_pending_keys: HashSet::new(),
             doc_bundles: HashMap::new(),
             doc_failures: HashMap::new(),
+            pending_exports: HashMap::new(),
+            next_export_request: 1,
             visible_cards: Vec::new(),
             live_instances: RefCell::new(HashMap::new()),
             current_theme: RefCell::new(None),
@@ -296,6 +360,7 @@ impl VisualStore {
             viewer_zoom: ImageZoom::new(),
             pending_open: None,
             pending_restart: None,
+            pending_action: None,
         }
     }
 
@@ -335,6 +400,87 @@ impl VisualStore {
     /// reported in `Wants::visual_documents`.
     pub(crate) fn awaited_documents(&self) -> HashSet<VisualDocumentRequest> {
         self.doc_in_flight.keys().copied().collect()
+    }
+
+    /// Every in-flight standalone HTML export fetch the window still awaits.
+    pub(crate) fn awaited_exports(&self) -> HashSet<VisualExportRequest> {
+        self.pending_exports.keys().copied().collect()
+    }
+
+    /// Derives the View source state for `key` from the shared immutable
+    /// document bundle cache.
+    pub(crate) fn source_state(&self, key: &VisualKey) -> Option<VisualSourceState> {
+        if let Some(bundle) = self.doc_bundles.get(key) {
+            return Some(match std::str::from_utf8(&bundle.html) {
+                Ok(text) => VisualSourceState::Ready(Arc::from(text)),
+                Err(_) => VisualSourceState::Failed {
+                    message: "This visual source is not valid UTF-8 HTML.".to_owned(),
+                    transient: false,
+                },
+            });
+        }
+        if self.doc_pending_keys.contains(key) {
+            return Some(VisualSourceState::Loading);
+        }
+        if let Some((message, transient)) = self.doc_failures.get(key) {
+            return Some(VisualSourceState::Failed {
+                message: message.clone(),
+                transient: *transient,
+            });
+        }
+        None
+    }
+
+    /// Ensures the authored HTML source for `key` is cached or queued to fetch
+    /// on demand from its owning Server.
+    pub(crate) fn ensure_source_fetched(&mut self, key: VisualKey) -> Option<Ask> {
+        self.ensure_document_fetched(key)
+    }
+
+    /// Clears a failed authored HTML source fetch and dispatches a fresh fetch.
+    pub(crate) fn retry_source(&mut self, key: VisualKey) -> Option<Ask> {
+        self.doc_failures.remove(&key);
+        self.ensure_document_fetched(key)
+    }
+
+    /// Begins fetching a standalone offline HTML export for `(session, visual_id)`
+    /// to save on the viewing device.
+    pub(crate) fn begin_export(
+        &mut self,
+        session: SessionReference,
+        visual_id: VisualId,
+        title: String,
+        in_viewer: bool,
+    ) -> Ask {
+        let request = VisualExportRequest::numbered(self.next_export_request);
+        self.next_export_request = self.next_export_request.wrapping_add(1).max(1);
+        self.pending_exports.insert(
+            request,
+            PendingVisualExport {
+                session: session.clone(),
+                visual_id: visual_id.clone(),
+                title,
+                in_viewer,
+            },
+        );
+        Ask::Runtime(RuntimeRequest::FetchVisualExport {
+            request,
+            session,
+            visual_id,
+        })
+    }
+
+    fn take_pending_export(&mut self, request: VisualExportRequest) -> Option<PendingVisualExport> {
+        self.pending_exports.remove(&request)
+    }
+
+    /// Drops any in-flight standalone HTML exports whose Session is no longer
+    /// open so the runtime aborts the transfer cleanly.
+    pub(crate) fn cancel_exports_not_in(&mut self, open: Option<&SessionReference>) -> bool {
+        let before = self.pending_exports.len();
+        self.pending_exports
+            .retain(|_, pending| open.is_some_and(|session| session == &pending.session));
+        self.pending_exports.len() != before
     }
 
     pub(crate) fn state_of(&self, key: &VisualKey) -> PictureState<'_> {
@@ -721,6 +867,7 @@ impl VisualStore {
         self.doc_in_flight.clear();
         self.doc_pending_keys.clear();
         self.doc_failures.retain(|_, (_, transient)| !*transient);
+        self.pending_exports.clear();
         if !self.live_instances.borrow().is_empty() {
             self.live_instances.borrow_mut().clear();
             self.bump_live_revision();
@@ -773,8 +920,8 @@ impl VisualStore {
     }
 
     /// Re-keys cached stills, document bundles, in-flight fetches, recorded
-    /// failures, live instances, and viewer state when paired Remotes are
-    /// renamed.
+    /// failures, live instances, pending exports, and viewer state when paired
+    /// Remotes are renamed.
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
         if renames.is_empty() {
             return;
@@ -823,11 +970,17 @@ impl VisualStore {
         for instance in self.live_instances.borrow_mut().values_mut() {
             renames.apply_reference(&mut instance.key.session);
         }
+        for pending in self.pending_exports.values_mut() {
+            renames.apply_reference(&mut pending.session);
+        }
         if let Some(viewer) = &mut self.viewer {
             renames.apply_reference(&mut viewer.session);
         }
         if let Some(pending) = &mut self.pending_open {
             renames.apply_reference(&mut pending.session);
+        }
+        if let Some(action) = &mut self.pending_action {
+            renames.apply_reference(&mut action.session);
         }
     }
 
@@ -909,19 +1062,272 @@ impl Window {
         self.visuals.pending_open = Some(VisualViewer {
             session,
             visual,
+            show_source: false,
+            status: None,
             returns_to,
         });
         let _ = self.run_command(SemanticCommandId::VisualOpen, tx);
     }
 
+    /// Stages `visual` in `session` and dispatches
+    /// [`SemanticCommandId::VisualSaveHtml`] through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_save_html(
+        &mut self,
+        session: SessionReference,
+        visual: PublishVisualResult,
+        in_viewer: bool,
+        tx: &mut Tx,
+    ) {
+        self.visuals.pending_action = Some(VisualActionTarget {
+            session,
+            visual,
+            returns_to: None,
+            in_viewer,
+        });
+        let _ = self.run_command(SemanticCommandId::VisualSaveHtml, tx);
+    }
+
+    /// Stages `visual` in `session` and dispatches
+    /// [`SemanticCommandId::VisualViewSource`] through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_view_source(
+        &mut self,
+        session: SessionReference,
+        visual: PublishVisualResult,
+        returns_to: Option<String>,
+        in_viewer: bool,
+        tx: &mut Tx,
+    ) {
+        self.visuals.pending_action = Some(VisualActionTarget {
+            session,
+            visual,
+            returns_to,
+            in_viewer,
+        });
+        let _ = self.run_command(SemanticCommandId::VisualViewSource, tx);
+    }
+
+    /// Opens the popup menu of visual actions (`Expand`, `Save as HTML`,
+    /// `View source`) from a card's frame menu button, context menu, or the
+    /// expanded viewer.
+    pub(crate) fn open_visual_menu(
+        &mut self,
+        tx: &mut Tx,
+        anchor: impl Into<PopupAnchor>,
+        session: SessionReference,
+        visual: PublishVisualResult,
+        returns_to: Option<String>,
+        in_viewer: bool,
+    ) {
+        let mut menu = PopupMenu::new();
+        if !in_viewer {
+            menu = menu.item(PopupItem::new(
+                SemanticCommandId::VisualOpen.as_str(),
+                "Expand",
+            ));
+        }
+        menu = menu.item(PopupItem::new(
+            SemanticCommandId::VisualSaveHtml.as_str(),
+            "Save as HTML",
+        ));
+        let source_label = if in_viewer
+            && self
+                .visuals
+                .viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.show_source)
+        {
+            "View preview"
+        } else {
+            "View source"
+        };
+        menu = menu.item(PopupItem::new(
+            SemanticCommandId::VisualViewSource.as_str(),
+            source_label,
+        ));
+        tx.popup_menu(menu, anchor, move |window: &mut Window, chosen, tx| {
+            let Some(chosen) = chosen else {
+                return;
+            };
+            match chosen {
+                id if id == SemanticCommandId::VisualOpen.as_str() => {
+                    window.dispatch_visual_open(
+                        session.clone(),
+                        visual.clone(),
+                        returns_to.clone(),
+                        tx,
+                    );
+                }
+                id if id == SemanticCommandId::VisualSaveHtml.as_str() => {
+                    window.dispatch_visual_save_html(
+                        session.clone(),
+                        visual.clone(),
+                        in_viewer,
+                        tx,
+                    );
+                }
+                id if id == SemanticCommandId::VisualViewSource.as_str() => {
+                    window.dispatch_visual_view_source(
+                        session.clone(),
+                        visual.clone(),
+                        returns_to.clone(),
+                        in_viewer,
+                        tx,
+                    );
+                }
+                _ => {}
+            }
+        });
+    }
+
     /// Executes [`SemanticCommandId::VisualOpen`] against the staged visual
-    /// target (or the currently selected transcript publication row, if any).
+    /// target.
     pub(crate) fn run_visual_open_command(&mut self) -> bool {
         if let Some(target) = self.visuals.pending_open.take() {
-            self.open_visual(target.session, target.visual, target.returns_to);
+            self.open_visual(
+                target.session,
+                target.visual,
+                target.show_source,
+                target.returns_to,
+            );
             return true;
         }
         false
+    }
+
+    /// Executes [`SemanticCommandId::VisualSaveHtml`] against the staged visual
+    /// target (or the open expanded viewer, or the latest published visual in
+    /// the open Session).
+    pub(crate) fn run_visual_save_html_command(&mut self, tx: &mut Tx) -> bool {
+        let target = self.visuals.pending_action.take().or_else(|| {
+            if let Some(viewer) = self.visuals.viewer.as_ref() {
+                return Some(VisualActionTarget {
+                    session: viewer.session.clone(),
+                    visual: viewer.visual.clone(),
+                    returns_to: viewer.returns_to.clone(),
+                    in_viewer: true,
+                });
+            }
+            let session = self.model.open().reference()?.clone();
+            let snapshot = self.model.open().snapshot()?;
+            let visual = SessionVisuals::of(snapshot)
+                .entries()
+                .last()?
+                .visual
+                .clone();
+            Some(VisualActionTarget {
+                session,
+                visual,
+                returns_to: None,
+                in_viewer: false,
+            })
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        let ask = self.visuals.begin_export(
+            target.session,
+            target.visual.visual_id,
+            target.visual.title,
+            target.in_viewer,
+        );
+        self.report_visual_feedback("Preparing standalone HTML…", target.in_viewer, false, tx);
+        self.reply(vec![ask]);
+        true
+    }
+
+    /// Handles `/export-visual` / `/export` submitted in the desktop composer.
+    pub(crate) fn invoke_visual_save_html_slash(
+        &mut self,
+        text_arg: Option<String>,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(session) = self.model.open().reference().cloned() else {
+            return false;
+        };
+        let Some(snapshot) = self.model.open().snapshot() else {
+            return false;
+        };
+        let visuals = SessionVisuals::of(snapshot);
+        let entries = visuals.entries();
+        if entries.is_empty() {
+            self.model
+                .say("No published visuals in this session".to_owned());
+            return false;
+        }
+        let chosen = match text_arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => entries.last().map(|e| e.visual.clone()),
+            Some(selector) => {
+                if let Ok(index) = selector.parse::<usize>()
+                    && index >= 1
+                    && index <= entries.len()
+                {
+                    Some(entries[index - 1].visual.clone())
+                } else if let Some(id) = VisualId::parse(selector) {
+                    visuals.get(&id).map(|e| e.visual.clone())
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(visual) = chosen else {
+            self.model.say(format!(
+                "No published visual matched in this session ({} available)",
+                entries.len()
+            ));
+            return false;
+        };
+        self.dispatch_visual_save_html(session, visual, false, tx);
+        true
+    }
+
+    /// Executes [`SemanticCommandId::VisualViewSource`] against the staged
+    /// visual target (opening the viewer directly on source, or toggling source
+    /// mode inside the currently open viewer).
+    pub(crate) fn run_visual_view_source_command(&mut self) -> bool {
+        let target = self.visuals.pending_action.take().or_else(|| {
+            self.visuals
+                .viewer
+                .as_ref()
+                .map(|viewer| VisualActionTarget {
+                    session: viewer.session.clone(),
+                    visual: viewer.visual.clone(),
+                    returns_to: viewer.returns_to.clone(),
+                    in_viewer: true,
+                })
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        if target.in_viewer
+            && let Some(viewer) = self.visuals.viewer.as_mut()
+            && viewer.session == target.session
+            && viewer.visual.visual_id == target.visual.visual_id
+        {
+            viewer.show_source = !viewer.show_source;
+            viewer.status = None;
+            let show_source = viewer.show_source;
+            let key = VisualKey {
+                session: target.session,
+                visual_id: target.visual.visual_id,
+            };
+            if show_source {
+                if let Some(ask) = self.visuals.ensure_source_fetched(key) {
+                    self.reply(vec![ask]);
+                }
+            } else if let Some(ask) = self.visuals.ensure_fetched(key) {
+                self.reply(vec![ask]);
+            }
+            return true;
+        }
+        self.open_visual(target.session, target.visual, true, target.returns_to);
+        true
+    }
+
+    /// Copies the currently viewed visual's authored HTML source to the
+    /// clipboard without ever executing it.
+    pub(crate) fn copy_visual_source(&mut self, source: String, tx: &mut Tx) {
+        self.services.clipboard.copy(tx, source);
+        self.report_visual_feedback("Copied source", true, false, tx);
     }
 
     /// Executes [`SemanticCommandId::VisualViewerClose`] if the visual viewer
@@ -934,12 +1340,13 @@ impl Window {
         true
     }
 
-    /// Opens the full-window still preview viewer for `visual` in `session`,
-    /// fetching its still preview on demand if not already cached.
+    /// Opens the full-window still/source viewer for `visual` in `session`,
+    /// fetching its still preview or authored HTML source on demand.
     pub(crate) fn open_visual(
         &mut self,
         session: SessionReference,
         visual: PublishVisualResult,
+        show_source: bool,
         returns_to: Option<String>,
     ) {
         // Never stack competing media lightboxes.
@@ -957,9 +1364,16 @@ impl Window {
         self.visuals.viewer = Some(VisualViewer {
             session,
             visual,
+            show_source,
+            status: None,
             returns_to,
         });
-        if let Some(ask) = self.visuals.ensure_fetched(key) {
+        let ask = if show_source {
+            self.visuals.ensure_source_fetched(key)
+        } else {
+            self.visuals.ensure_fetched(key)
+        };
+        if let Some(ask) = ask {
             self.reply(vec![ask]);
         }
     }
@@ -967,6 +1381,13 @@ impl Window {
     /// Retries a failed still preview fetch for `(session, visual_id)`.
     pub(crate) fn retry_visual(&mut self, session: SessionReference, visual_id: VisualId) {
         if let Some(ask) = self.visuals.retry(VisualKey { session, visual_id }) {
+            self.reply(vec![ask]);
+        }
+    }
+
+    /// Retries a failed authored HTML source fetch for `(session, visual_id)`.
+    pub(crate) fn retry_visual_source(&mut self, session: SessionReference, visual_id: VisualId) {
+        if let Some(ask) = self.visuals.retry_source(VisualKey { session, visual_id }) {
             self.reply(vec![ask]);
         }
     }
@@ -1009,6 +1430,95 @@ impl Window {
             .restart_live(&card_key, self.theme, fallback_form)
     }
 
+    /// Lands a completed standalone HTML export fetch from the runtime and
+    /// opens the viewing device's native Save dialog (never auto-opening the
+    /// saved file).
+    pub(crate) fn land_visual_export(
+        &mut self,
+        request: VisualExportRequest,
+        result: Result<VisualExportBytes, VisualExportFailure>,
+        tx: &mut Tx,
+    ) {
+        let Some(pending) = self.visuals.take_pending_export(request) else {
+            return;
+        };
+        if self.model.open().reference() != Some(&pending.session) {
+            return;
+        }
+        match result {
+            Ok(bytes) => {
+                let save_request = SaveFileRequest {
+                    title: "Save visual as HTML".to_owned(),
+                    file_name: suggested_visual_export_filename(&pending.title),
+                    filter_name: "HTML document".to_owned(),
+                    extension: "html".to_owned(),
+                };
+                let in_viewer = pending.in_viewer;
+                let immediate = self.services.save_file.save(
+                    tx,
+                    save_request,
+                    bytes.0.to_vec(),
+                    Box::new(move |window, outcome, tx| {
+                        window.finish_visual_save(outcome, in_viewer, tx);
+                    }),
+                );
+                if let Some(outcome) = immediate {
+                    self.finish_visual_save(outcome, in_viewer, tx);
+                }
+            }
+            Err(failure) => {
+                self.report_visual_feedback(failure.message(), pending.in_viewer, true, tx);
+            }
+        }
+    }
+
+    fn finish_visual_save(&mut self, outcome: SaveOutcome, in_viewer: bool, tx: &mut Tx) {
+        match outcome {
+            SaveOutcome::Saved(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("visual.html");
+                // Never auto-open the exported HTML file.
+                self.report_visual_feedback(format!("Saved {name}"), in_viewer, false, tx);
+            }
+            SaveOutcome::Cancelled => {
+                if in_viewer && let Some(viewer) = self.visuals.viewer.as_mut() {
+                    viewer.status = None;
+                }
+            }
+            SaveOutcome::Failed(err) => {
+                self.report_visual_feedback(
+                    format!("Could not save visual: {err}"),
+                    in_viewer,
+                    true,
+                    tx,
+                );
+            }
+        }
+    }
+
+    fn report_visual_feedback(
+        &mut self,
+        message: impl Into<String>,
+        in_viewer: bool,
+        assertive: bool,
+        tx: &mut Tx,
+    ) {
+        let message = message.into();
+        let live = if assertive {
+            LiveRegion::Assertive
+        } else {
+            LiveRegion::Polite
+        };
+        if in_viewer && let Some(viewer) = self.visuals.viewer.as_mut() {
+            viewer.status = Some(message.clone());
+        } else {
+            self.model.say(message.clone());
+        }
+        tx.announce(message, live);
+    }
+
     /// Closes the visual still viewer and restores keyboard focus to the
     /// triggering control (or main foot).
     pub(crate) fn close_visual_viewer(&mut self, tx: &mut Tx) {
@@ -1025,8 +1535,9 @@ impl Window {
 
     /// Advances background Rune image decodes, mounts ready interactive visual
     /// documents into [`NativeView`] slots, drains web view lifecycle events,
-    /// and tears down instances when the host is unavailable or the open
-    /// Session changes.
+    /// closes the viewer and cancels pending exports if the open Session
+    /// changed underneath them, and tears down instances when the host is
+    /// unavailable.
     pub(crate) fn poll_visuals(&mut self) -> bool {
         let mut changed = self.visuals.poll_decoded();
         let open_session = self.model.open().reference().cloned();
@@ -1034,6 +1545,9 @@ impl Window {
             && open_session.as_ref() != Some(&viewer.session)
         {
             self.visuals.close_viewer_quietly();
+            changed = true;
+        }
+        if self.visuals.cancel_exports_not_in(open_session.as_ref()) {
             changed = true;
         }
         let fallback_form = self.pinned().unwrap_or(Form::Light);
@@ -1248,6 +1762,29 @@ pub(crate) fn inline_card(
         .tab_index(-1)
         .preserve_focus_on_press(true);
 
+    let more_key = inline_more_key(card_key);
+    let more_session = session.clone();
+    let more_visual = visual.clone();
+    let more_return = more_key.clone();
+    let more = Button::new("More")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.open_visual_menu(
+                tx,
+                more_return.clone(),
+                more_session.clone(),
+                more_visual.clone(),
+                Some(more_return.clone()),
+                false,
+            );
+        })
+        .build(kit)
+        .key(more_key.clone())
+        .label(format!("More actions for visual: {display_title}"))
+        .tab_index(-1)
+        .preserve_focus_on_press(true);
+
     let dimensions = format!(
         "{}×{} px",
         visual.measurements.viewport_width,
@@ -1288,7 +1825,7 @@ pub(crate) fn inline_card(
             .preserve_focus_on_press(true);
         header = header.child(restart);
     }
-    header = header.child(expand);
+    header = header.child(expand).child(more);
 
     let body = if let Some((slot, true)) = live_slot {
         el().key(inline_live_key(card_key))
@@ -1416,6 +1953,9 @@ pub(crate) fn inline_card(
         }
     };
 
+    let ctx_session = session.clone();
+    let ctx_visual = visual.clone();
+    let ctx_return = expand_key.to_owned();
     col()
         .key(card_key.to_owned())
         .w_full()
@@ -1427,6 +1967,18 @@ pub(crate) fn inline_card(
         .border(1.0, kit.c.border_base)
         .role("region")
         .label(display_title.to_owned())
+        .on_secondary_press(
+            move |window: &mut Window, press: PointerPress, tx: &mut Tx| {
+                window.open_visual_menu(
+                    tx,
+                    press,
+                    ctx_session.clone(),
+                    ctx_visual.clone(),
+                    Some(ctx_return.clone()),
+                    false,
+                );
+            },
+        )
         .child(header)
         .child(body)
         .child(
@@ -1478,8 +2030,10 @@ pub(crate) fn unresolved_card(
         )
 }
 
-/// Pushes the full-window published visual still viewer into `layer` when open.
-pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut Vec<El>) {
+/// Pushes the full-window published visual still/source viewer into `layer`
+/// when open.
+pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer: &mut Vec<El>) {
+    let kit = &styles.kit;
     let Some(viewer_state) = window.visuals.viewer.as_ref() else {
         return;
     };
@@ -1492,6 +2046,152 @@ pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut
         visual_id: visual.visual_id.clone(),
     };
     let accessible_image_label = format!("{} — {}", visual.title, visual.description);
+
+    layer.push(
+        el().key(VIEWER_SCRIM_KEY)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(kit.c.scrim),
+    );
+
+    if viewer_state.show_source {
+        let ready_source = match window.visuals.source_state(&key) {
+            Some(VisualSourceState::Ready(src)) => Some(src),
+            _ => None,
+        };
+        let body = match window.visuals.source_state(&key) {
+            Some(VisualSourceState::Ready(source)) => {
+                let code_el = if source.len() <= MAX_HIGHLIGHT_SOURCE_BYTES {
+                    let highlights = Highlighter::builtin().highlight(Some("html"), &source);
+                    let spans = styles.syntax.spans(&highlights, 0);
+                    rich(source.to_string(), spans)
+                        .font(kit.ty.mono)
+                        .color(kit.c.text_base)
+                        .selectable(true)
+                } else {
+                    text(source.to_string())
+                        .font(kit.ty.mono)
+                        .color(kit.c.text_base)
+                        .selectable(true)
+                };
+                col()
+                    .key(VIEWER_SOURCE_KEY)
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .padding(14.0)
+                    .radius(kit.radius.md)
+                    .fill(kit.c.layer_01)
+                    .border(1.0, kit.c.border_base)
+                    .role("code")
+                    .label(format!("HTML source: {}", visual.title))
+                    .dir(rune::Direction::Ltr)
+                    .scroll(ScrollSpec::default())
+                    .child(col().w_full().min_w(0.0).scroll_x().child(code_el))
+            }
+            Some(VisualSourceState::Failed { message, .. }) => {
+                let retry_session = viewer_state.session.clone();
+                let retry_id = visual.visual_id.clone();
+                let retry = Button::new(crate::transcript::TRY_AGAIN)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |window: &mut Window| {
+                        window.retry_visual_source(retry_session.clone(), retry_id.clone());
+                    })
+                    .build(kit)
+                    .key(VIEWER_SOURCE_RETRY_KEY);
+                col()
+                    .key(VIEWER_SOURCE_KEY)
+                    .w_full()
+                    .grow(1.0)
+                    .center()
+                    .gap(8.0)
+                    .padding(20.0)
+                    .radius(kit.radius.md)
+                    .fill(kit.c.layer_01)
+                    .border(1.0, kit.c.border_base)
+                    .role("group")
+                    .label(format!("HTML source: {}", visual.title))
+                    .child(
+                        text(message)
+                            .key(VIEWER_SOURCE_ERROR_KEY)
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_base)
+                            .wrap(),
+                    )
+                    .child(retry)
+            }
+            Some(VisualSourceState::Loading) | None => col()
+                .key(VIEWER_SOURCE_KEY)
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(8.0)
+                .padding(20.0)
+                .radius(kit.radius.md)
+                .fill(kit.c.layer_01)
+                .border(1.0, kit.c.border_base)
+                .role("code")
+                .label(format!("HTML source: {}", visual.title))
+                .busy(true)
+                .child(Spinner::new().size(18.0).color(kit.c.icon_muted).build(kit))
+                .child(
+                    text("Loading source…")
+                        .font(kit.ty.small)
+                        .color(kit.c.text_muted),
+                ),
+        };
+
+        let ctx_session = viewer_state.session.clone();
+        let ctx_visual = visual.clone();
+        let ctx_return = viewer_state.returns_to.clone();
+        let container = col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .gap(12.0)
+            .items_center()
+            .on_key(|window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+                if is_mac_quit_or_close(window.platform, ev) {
+                    if !tx.key_repeat() {
+                        window.quit(tx);
+                    }
+                    return true;
+                }
+                if ev.key == rune::Key::Escape {
+                    let _ = window.run_command(SemanticCommandId::VisualViewerClose, tx);
+                    return true;
+                }
+                false
+            })
+            .on_secondary_press(
+                move |window: &mut Window, press: PointerPress, tx: &mut Tx| {
+                    window.open_visual_menu(
+                        tx,
+                        press,
+                        ctx_session.clone(),
+                        ctx_visual.clone(),
+                        ctx_return.clone(),
+                        true,
+                    );
+                },
+            )
+            .child(header_card_inner(viewer_state, ready_source, kit))
+            .child(
+                col()
+                    .w_full()
+                    .max_w(960.0)
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .child(body),
+            );
+        layer.push(container);
+        return;
+    }
 
     let (image_el, natural) = match window.visuals.state_of(&key) {
         PictureState::Ready(image) => {
@@ -1587,13 +2287,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut
         let _ = window.run_command(SemanticCommandId::VisualViewerClose, tx);
     });
 
-    layer.push(
-        el().key(VIEWER_SCRIM_KEY)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(kit.c.scrim),
-    );
+    let ctx_session = viewer_state.session.clone();
+    let ctx_visual = visual.clone();
+    let ctx_return = viewer_state.returns_to.clone();
     layer.push(
         preview
             .build(
@@ -1602,17 +2298,74 @@ pub(crate) fn view(window: &Window, kit: &Kit, reduced_motion: bool, layer: &mut
                 window.viewport,
                 reduced_motion,
             )
-            .child(header_card(visual, kit)),
+            .on_secondary_press(
+                move |window: &mut Window, press: PointerPress, tx: &mut Tx| {
+                    window.open_visual_menu(
+                        tx,
+                        press,
+                        ctx_session.clone(),
+                        ctx_visual.clone(),
+                        ctx_return.clone(),
+                        true,
+                    );
+                },
+            )
+            .child(header_card(viewer_state, None, kit)),
     );
 }
 
-/// Prominent header card over the visual still preview showing the title,
-/// meaningful description, dimensions, and close control.
-fn header_card(visual: &PublishVisualResult, kit: &Kit) -> El {
+/// Prominent header card pinned over the visual still preview showing the
+/// title, meaningful description, dimensions, Save as HTML, View source, and
+/// close control.
+fn header_card(viewer_state: &VisualViewer, ready_source: Option<Arc<str>>, kit: &Kit) -> El {
+    row()
+        .pin(Some(12.0), Some(12.0), Some(12.0), None)
+        .justify_center()
+        .child(header_card_inner(viewer_state, ready_source, kit))
+}
+
+fn header_card_inner(viewer_state: &VisualViewer, ready_source: Option<Arc<str>>, kit: &Kit) -> El {
+    let visual = &viewer_state.visual;
     let dimensions = format!(
         "{}×{} px still",
         visual.measurements.viewport_width, visual.measurements.captured_height
     );
+    let save_session = viewer_state.session.clone();
+    let save_visual = visual.clone();
+    let save_btn = Button::new("Save as HTML")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.dispatch_visual_save_html(save_session.clone(), save_visual.clone(), true, tx);
+        })
+        .build(kit)
+        .key(VIEWER_SAVE_HTML_KEY)
+        .label(format!("Save as HTML, {}", visual.title));
+
+    let source_label = if viewer_state.show_source {
+        "View preview"
+    } else {
+        "View source"
+    };
+    let source_session = viewer_state.session.clone();
+    let source_visual = visual.clone();
+    let source_return = viewer_state.returns_to.clone();
+    let source_btn = Button::new(source_label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.dispatch_visual_view_source(
+                source_session.clone(),
+                source_visual.clone(),
+                source_return.clone(),
+                true,
+                tx,
+            );
+        })
+        .build(kit)
+        .key(VIEWER_VIEW_SOURCE_KEY)
+        .label(format!("{source_label}, {}", visual.title));
+
     let close = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Small)
@@ -1622,9 +2375,26 @@ fn header_card(visual: &PublishVisualResult, kit: &Kit) -> El {
         })
         .build(kit)
         .key(VIEWER_CLOSE_KEY);
-    let card = col()
+
+    let mut actions = row().gap(4.0).center_y().child(save_btn).child(source_btn);
+    if let Some(source) = ready_source {
+        let copy_btn = Button::new("Copy source")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.copy_visual_source(source.to_string(), tx);
+            })
+            .build(kit)
+            .key(VIEWER_COPY_SOURCE_KEY)
+            .label(format!("Copy source, {}", visual.title));
+        actions = actions.child(copy_btn);
+    }
+    actions = actions.child(close);
+
+    let mut card = col()
         .key(VIEWER_HEADER_KEY)
-        .max_w(680.0)
+        .w_full()
+        .max_w(820.0)
         .shrink()
         .gap(4.0)
         .px(14.0)
@@ -1650,7 +2420,7 @@ fn header_card(visual: &PublishVisualResult, kit: &Kit) -> El {
                         .wrap(),
                 )
                 .child(text(dimensions).font(kit.ty.small).color(kit.c.text_faint))
-                .child(close),
+                .child(actions),
         )
         .child(
             text(visual.description.clone())
@@ -1661,10 +2431,16 @@ fn header_card(visual: &PublishVisualResult, kit: &Kit) -> El {
                 .wrap()
                 .min_w(0.0),
         );
-    row()
-        .pin(Some(12.0), Some(12.0), Some(12.0), None)
-        .justify_center()
-        .child(card)
+    if let Some(status) = viewer_state.status.as_ref() {
+        card = card.child(
+            text(status.clone())
+                .key(VIEWER_STATUS_KEY)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        );
+    }
+    card
 }
 
 #[cfg(test)]

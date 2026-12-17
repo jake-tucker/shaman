@@ -658,6 +658,8 @@ impl<C: Client> Runtime<C> {
             .abort_unawaited_visual_stills(&wants.visual_stills);
         self.tasks
             .abort_unawaited_visual_documents(&wants.visual_documents);
+        self.tasks
+            .abort_unawaited_visual_exports(&wants.visual_exports);
         sync_reconnect_grace(
             &mut self.grace,
             &wants.awaiting_grace,
@@ -1570,6 +1572,20 @@ impl<C: Client> Runtime<C> {
                     self.arrivals.clone(),
                 );
                 self.tasks.fetch_visual_document(request, task);
+            }
+            RuntimeRequest::FetchVisualExport {
+                request,
+                session,
+                visual_id,
+            } => {
+                let task = crate::spawn::spawn_visual_export(
+                    self.commands_for(session.origin.clone()),
+                    request,
+                    session.session_id,
+                    visual_id,
+                    self.arrivals.clone(),
+                );
+                self.tasks.fetch_visual_export(request, task);
             }
             RuntimeRequest::Issues(ask) => crate::spawn::spawn_issues_ask(
                 self.managed.administration(),

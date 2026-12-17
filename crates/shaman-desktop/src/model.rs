@@ -123,6 +123,7 @@ impl Window {
             forge_media: self.forge_media.awaited(),
             visual_stills: self.visuals.awaited(),
             visual_documents: self.visuals.awaited_documents(),
+            visual_exports: self.visuals.awaited_exports(),
             notification_hold: self.model.next_notification_deadline(),
             ticking: self.model.owes_live_output_growth(),
         }
@@ -582,6 +583,10 @@ impl Window {
             }
             RuntimeEvent::VisualDocumentFetched { request, result } => {
                 self.land_visual_document(request, result);
+                return Vec::new();
+            }
+            RuntimeEvent::VisualExportFetched { request, result } => {
+                self.land_visual_export(request, result, tx);
                 return Vec::new();
             }
             // The shared Issues state takes what its Servers answer; the
@@ -1651,6 +1656,7 @@ impl Window {
                 self.open_pull_request_checkout(text_arg);
                 true
             }
+            SemanticCommandId::VisualSaveHtml => self.invoke_visual_save_html_slash(text_arg, tx),
             _ => self.run_command(target, tx),
         };
         if ran {

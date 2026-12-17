@@ -975,13 +975,13 @@ fn decode_percent_utf8_no_nul(text: &str) -> Option<String> {
 // HTML & CSS resource scanning and rewriting
 // ============================================================================
 
-struct ParsedAttr<'a> {
-    name: &'a str,
-    raw_value: &'a str,
+pub(super) struct ParsedAttr<'a> {
+    pub(super) name: &'a str,
+    pub(super) raw_value: &'a str,
     /// Byte span of the entire attribute value (including quotes when quoted)
     /// relative to the `attrs` slice.
-    full_value_span: std::ops::Range<usize>,
-    quote: Option<u8>,
+    pub(super) full_value_span: std::ops::Range<usize>,
+    pub(super) quote: Option<u8>,
 }
 
 fn rewrite_html_document(
@@ -1140,7 +1140,7 @@ fn rewrite_html_document(
     Ok(out)
 }
 
-fn parse_tag_attributes(attrs: &str) -> Vec<ParsedAttr<'_>> {
+pub(super) fn parse_tag_attributes(attrs: &str) -> Vec<ParsedAttr<'_>> {
     let bytes = attrs.as_bytes();
     let mut parsed = Vec::new();
     let mut i = 0usize;
@@ -1477,7 +1477,7 @@ fn maybe_capture_image_url(
 
 /// Splits an HTML `srcset` attribute into `(url, optional_descriptor)` items
 /// without breaking on commas inside `data:` URLs.
-fn split_srcset_candidates(srcset: &str) -> Vec<(&str, &str)> {
+pub(super) fn split_srcset_candidates(srcset: &str) -> Vec<(&str, &str)> {
     let bytes = srcset.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -1769,7 +1769,10 @@ fn rewrite_css(css: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, Pr
     Ok(out)
 }
 
-fn extract_css_import_target_span(css: &str, mut i: usize) -> Option<(String, usize, usize)> {
+pub(super) fn extract_css_import_target_span(
+    css: &str,
+    mut i: usize,
+) -> Option<(String, usize, usize)> {
     let bytes = css.as_bytes();
     loop {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1800,7 +1803,7 @@ fn extract_css_import_target_span(css: &str, mut i: usize) -> Option<(String, us
     None
 }
 
-fn parse_css_url(css: &str, url_start: usize) -> (String, usize) {
+pub(super) fn parse_css_url(css: &str, url_start: usize) -> (String, usize) {
     let bytes = css.as_bytes();
     let mut i = url_start + 4; // after "url("
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
@@ -1843,7 +1846,7 @@ fn parse_css_url(css: &str, url_start: usize) -> (String, usize) {
     }
 }
 
-fn advance_past_css_string(css: &str, start: usize) -> (usize, bool) {
+pub(super) fn advance_past_css_string(css: &str, start: usize) -> (usize, bool) {
     let bytes = css.as_bytes();
     let quote = bytes[start];
     let mut i = start + 1;
@@ -1905,7 +1908,7 @@ fn unescape_css_string(raw: &str) -> String {
     out
 }
 
-fn format_quoted_attr(value: &str, original_quote: Option<u8>) -> String {
+pub(super) fn format_quoted_attr(value: &str, original_quote: Option<u8>) -> String {
     match original_quote {
         Some(b'\'') if !value.contains('\'') => format!("'{value}'"),
         Some(b'"') if !value.contains('"') => format!("\"{value}\""),
@@ -1918,7 +1921,7 @@ fn format_quoted_attr(value: &str, original_quote: Option<u8>) -> String {
 
 /// Decodes common named and numeric HTML character references so obfuscated
 /// URLs like `&#104;ttps://...` or `..&#x2f;secret` cannot bypass validation.
-fn decode_html_entities(input: &str) -> String {
+pub(super) fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
@@ -1973,13 +1976,13 @@ fn memchr_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InlineScriptKind {
+pub(super) enum InlineScriptKind {
     Classic,
     Module,
     ImportMap,
 }
 
-fn classify_inline_script_kind(attrs: &str) -> InlineScriptKind {
+pub(super) fn classify_inline_script_kind(attrs: &str) -> InlineScriptKind {
     let parsed = parse_tag_attributes(attrs);
     let has_src = parsed.iter().any(|attr| {
         (attr.name.eq_ignore_ascii_case("src")
@@ -2092,6 +2095,17 @@ fn rewrite_import_map_entries(
 /// `export ... from`, and static-literal dynamic `import(...)` specifiers while
 /// skipping JS comments, string literals, template literals, and regex literals.
 fn rewrite_es_module(js: &str, capturer: &mut AssetCapturer<'_>) -> Result<String, PreviewError> {
+    rewrite_es_module_specifiers(js, |spec| capturer.resolve_module_specifier(spec))
+}
+
+/// Scans an ES module body for static `import`, static `export ... from`, and
+/// static-literal dynamic `import(...)` specifiers while skipping JS comments,
+/// string literals, template literals, and regex literals, rewriting any
+/// specifier for which `resolve` returns `Ok(Some(replacement))`.
+pub(super) fn rewrite_es_module_specifiers<E>(
+    js: &str,
+    mut resolve: impl FnMut(&str) -> Result<Option<String>, E>,
+) -> Result<String, E> {
     let bytes = js.as_bytes();
     let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut i = 0usize;
@@ -2188,9 +2202,7 @@ fn rewrite_es_module(js: &str, capturer: &mut AssetCapturer<'_>) -> Result<Strin
                             let (str_end, quote, raw_spec) = parse_js_string(js, arg_start);
                             let after_str = skip_js_ws_and_comments(bytes, str_end);
                             if after_str < bytes.len() && matches!(bytes[after_str], b')' | b',') {
-                                if let Some(rewritten) =
-                                    capturer.resolve_module_specifier(&raw_spec)?
-                                {
+                                if let Some(rewritten) = resolve(&raw_spec)? {
                                     replacements.push((
                                         arg_start..str_end,
                                         format_js_string(&rewritten, quote),
@@ -2205,7 +2217,7 @@ fn rewrite_es_module(js: &str, capturer: &mut AssetCapturer<'_>) -> Result<Strin
                     } else if matches!(bytes[after_ws], b'\'' | b'"') {
                         // Side-effect `import '...'`
                         let (str_end, quote, raw_spec) = parse_js_string(js, after_ws);
-                        if let Some(rewritten) = capturer.resolve_module_specifier(&raw_spec)? {
+                        if let Some(rewritten) = resolve(&raw_spec)? {
                             replacements
                                 .push((after_ws..str_end, format_js_string(&rewritten, quote)));
                         }
@@ -2216,7 +2228,7 @@ fn rewrite_es_module(js: &str, capturer: &mut AssetCapturer<'_>) -> Result<Strin
                     } else if let Some((spec_start, spec_end, quote, raw_spec)) =
                         scan_import_from_specifier(js, after_ws)
                     {
-                        if let Some(rewritten) = capturer.resolve_module_specifier(&raw_spec)? {
+                        if let Some(rewritten) = resolve(&raw_spec)? {
                             replacements
                                 .push((spec_start..spec_end, format_js_string(&rewritten, quote)));
                         }
@@ -2231,7 +2243,7 @@ fn rewrite_es_module(js: &str, capturer: &mut AssetCapturer<'_>) -> Result<Strin
                 if let Some((spec_start, spec_end, quote, raw_spec)) =
                     scan_export_from_specifier(js, after_ws)
                 {
-                    if let Some(rewritten) = capturer.resolve_module_specifier(&raw_spec)? {
+                    if let Some(rewritten) = resolve(&raw_spec)? {
                         replacements
                             .push((spec_start..spec_end, format_js_string(&rewritten, quote)));
                     }

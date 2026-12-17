@@ -146,7 +146,8 @@ use super::{
         TranscriptTurnFolds, TranscriptView, UnitKey, UnitStart,
     },
     visual_preview::{
-        VisualDecodeTarget, VisualPreviews, VisualStill, VisualStillFailure, VisualStillRequest,
+        ExportVisualPlan, VisualDecodeTarget, VisualExportRequest, VisualExports, VisualPreviews,
+        VisualStill, VisualStillFailure, VisualStillRequest, plan_visual_export_command,
     },
     workspace_picker::{WorkspacePickerChoice, WorkspacePickerView},
     worktree_picker::{
@@ -601,6 +602,9 @@ pub struct TuiState {
     /// Stills of the open Session's published HTML visuals, and what each frame
     /// wanted, reserved, and drew of them.
     pub(super) visual_previews: VisualPreviews,
+    /// In-flight standalone HTML exports initiated via `/export-visual`
+    /// (`/export`), saving strictly on the viewing device.
+    pub(super) visual_exports: VisualExports,
     /// Which Spinner frame is showing, advanced by the run loop's tick and
     /// read only at draw time — never by the transcript projection (ADR 0009).
     pub(super) spinner_frame: usize,
@@ -845,6 +849,7 @@ impl TuiState {
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
             visual_previews: VisualPreviews::default(),
+            visual_exports: VisualExports::default(),
             spinner_frame: 0,
             shimmer_clock: super::shimmer::Clock::default(),
             rail_origins: RefCell::new(HashMap::new()),
@@ -2098,6 +2103,7 @@ impl TuiState {
         self.rename_dialog.rename_origins(renames);
         self.subagent_picker.rename_origins(renames);
         self.aside.rename_origins(renames);
+        self.visual_exports.rename_origins(renames);
     }
 
     fn settle_remote_failure(&mut self, message: String) {
@@ -4618,6 +4624,11 @@ pub enum ApplicationEvent {
         request: VisualStillRequest,
         failure: VisualStillFailure,
     },
+    /// Saving a standalone HTML visual export on the viewing device finished
+    /// (with the saved local path) or failed.
+    VisualExportFinished {
+        outcome: std::result::Result<std::path::PathBuf, String>,
+    },
     /// Which of a check's Attachments their Server no longer stores, or why
     /// it could not be asked.
     AttachmentsChecked {
@@ -5106,6 +5117,13 @@ pub enum ApplicationTransition {
     /// [`ApplicationEvent::VisualStillFailed`], naming `request`.
     FetchVisualStill {
         request: VisualStillRequest,
+        session: SessionReference,
+        visual_id: crate::protocol::VisualId,
+    },
+    /// Fetch a standalone offline HTML export for a published visual from
+    /// `session`'s owning Server so the TUI can save it on the viewing device.
+    ExportVisual {
+        request: VisualExportRequest,
         session: SessionReference,
         visual_id: crate::protocol::VisualId,
     },
@@ -5615,6 +5633,9 @@ impl Application {
         );
         self.state.attachment_previews.hold_for(scope.clone(), mode);
         self.state.visual_previews.hold_for(scope, mode);
+        self.state
+            .visual_exports
+            .cancel_not_in(self.state.model.open().reference());
         if self.state.attachment_previews.holds_any() {
             let bound = self.state.bound_attachments();
             self.state.attachment_previews.retain_bound(&bound);
@@ -5676,6 +5697,96 @@ impl Application {
     /// Every visual still fetch whose answer is still awaited.
     pub(super) fn awaited_visual_stills(&self) -> std::collections::HashSet<VisualStillRequest> {
         self.state.visual_previews.awaited()
+    }
+
+    /// Every standalone HTML visual export fetch whose answer is still awaited.
+    pub(super) fn awaited_visual_exports(&self) -> std::collections::HashSet<VisualExportRequest> {
+        self.state.visual_exports.awaited()
+    }
+
+    /// Claims the local viewing-device destination for an awaited visual export
+    /// fetch, returning `None` if it was cancelled or the Session changed.
+    pub(super) fn take_pending_visual_export(
+        &mut self,
+        request: VisualExportRequest,
+    ) -> Option<std::path::PathBuf> {
+        let pending = self.state.visual_exports.take(request)?;
+        if self.state.model.open().reference() != Some(&pending.session) {
+            return None;
+        }
+        Some(pending.destination)
+    }
+
+    /// Runs `/export-visual` (`/export`) against the open Session's published
+    /// visuals, dispatching a standalone HTML fetch from the Session's owning
+    /// Server and saving on the viewing device.
+    fn run_visual_export_command(&mut self, subject: SemanticSubject) -> ApplicationTransition {
+        let Some(session) = self.state.model.open().reference().cloned() else {
+            self.state
+                .model
+                .say("Open a session to export a visual.".to_owned());
+            return ApplicationTransition::Continue;
+        };
+        let Some(snapshot) = self.state.model.open().snapshot() else {
+            self.state
+                .model
+                .say("Wait for the session to finish loading before exporting.".to_owned());
+            return ApplicationTransition::Continue;
+        };
+        let base_dir = match self.state.visual_exports.base_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.state.model.say(err);
+                return ApplicationTransition::Continue;
+            }
+        };
+        let raw_args = match &subject {
+            SemanticSubject::Text(text) => Some(text.as_str()),
+            _ => None,
+        };
+        match plan_visual_export_command(snapshot, session, raw_args, &base_dir) {
+            ExportVisualPlan::Export {
+                session,
+                visual_id,
+                title,
+                destination,
+            } => {
+                let request = self.state.visual_exports.begin(
+                    session.clone(),
+                    visual_id.clone(),
+                    title.clone(),
+                    destination.clone(),
+                );
+                self.state.model.say(format!(
+                    "Exporting \"{title}\" to {}…",
+                    destination.display()
+                ));
+                ApplicationTransition::ExportVisual {
+                    request,
+                    session,
+                    visual_id,
+                }
+            }
+            ExportVisualPlan::List(summary) => {
+                self.state.model.say(summary);
+                ApplicationTransition::Continue
+            }
+            ExportVisualPlan::Cancel => {
+                let cancelled = self.state.visual_exports.cancel_all();
+                if cancelled > 0 {
+                    self.state.model.say("Cancelled visual export.".to_owned());
+                } else {
+                    self.state
+                        .model
+                        .say("No visual export is in progress.".to_owned());
+                }
+                ApplicationTransition::Continue
+            }
+            ExportVisualPlan::Refused(reason) => {
+                self.state.model.say(reason);
+                ApplicationTransition::Continue
+            }
+        }
     }
 
     /// Target terminal geometry and graphics protocol for pre-encoding the
@@ -5980,6 +6091,19 @@ impl Application {
                 self.state
                     .visual_previews
                     .receive_failure(request, &failure);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::VisualExportFinished { outcome } => {
+                match outcome {
+                    Ok(path) => {
+                        self.state
+                            .model
+                            .say(format!("Saved standalone HTML to {}", path.display()));
+                    }
+                    Err(reason) => {
+                        self.state.model.say(reason);
+                    }
+                }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::Managed(event) => self.handle_managed_event(event),
@@ -11256,7 +11380,11 @@ impl Application {
             | SemanticCommandId::DiagramViewerClose
             | SemanticCommandId::VisualOpen
             | SemanticCommandId::VisualRestart
-            | SemanticCommandId::VisualViewerClose => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::VisualViewerClose
+            | SemanticCommandId::VisualViewSource => Ok(ApplicationTransition::Continue),
+            SemanticCommandId::VisualSaveHtml => {
+                Ok(self.run_visual_export_command(invocation.subject))
+            }
             // Carried out above, by `/update`'s own surface.
             SemanticCommandId::UpdateOpen
             | SemanticCommandId::UpdateCheck

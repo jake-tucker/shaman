@@ -545,6 +545,7 @@ impl RunLoop {
             visual_stills: application.awaited_visual_stills(),
             // A terminal renders visual stills rather than interactive HTML documents.
             visual_documents: Default::default(),
+            visual_exports: application.awaited_visual_exports(),
             awaiting_grace: application.origins_awaiting_grace(),
             opening_loading: application.opening_loading_deadline(),
             tree_loading: application.subagent_tree_loading_deadline(),
@@ -641,6 +642,15 @@ impl RunLoop {
                 session,
                 visual_id,
             } => asks.push(runtime(RuntimeRequest::FetchVisualStill {
+                request,
+                session,
+                visual_id,
+            })),
+            Transition::ExportVisual {
+                request,
+                session,
+                visual_id,
+            } => asks.push(runtime(RuntimeRequest::FetchVisualExport {
                 request,
                 session,
                 visual_id,
@@ -1606,6 +1616,26 @@ impl RunLoop {
             }
             // A terminal renders visual stills rather than interactive HTML documents.
             RuntimeEvent::VisualDocumentFetched { .. } => {}
+            RuntimeEvent::VisualExportFetched { request, result } => {
+                let Some(destination) = self.application.take_pending_visual_export(request) else {
+                    return Ok(());
+                };
+                match result {
+                    Ok(bytes) => asks.push(Ask::Own(TuiRequest::SaveVisualExport {
+                        destination,
+                        bytes,
+                    })),
+                    Err(failure) => {
+                        self.needs_redraw = true;
+                        self.apply(
+                            ApplicationEvent::VisualExportFinished {
+                                outcome: Err(failure.message().to_owned()),
+                            },
+                            asks,
+                        )?;
+                    }
+                }
+            }
             RuntimeEvent::Issues(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Issues(*answer), asks)?;
@@ -1769,7 +1799,8 @@ impl RunLoop {
             TuiAnswer::Renamed(answer)
             | TuiAnswer::Providers(answer)
             | TuiAnswer::Identity(answer)
-            | TuiAnswer::VisualStill(answer) => {
+            | TuiAnswer::VisualStill(answer)
+            | TuiAnswer::VisualExport(answer) => {
                 self.needs_redraw = true;
                 self.apply(answer, asks)
             }

@@ -565,3 +565,84 @@ async fn thin_client_reads_visual_beyond_picture_limit_and_handles_protocol_comp
     phone.shutdown();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_capability() {
+    let server =
+        ServingServer::start_with_visual_runner("thin-visuals-export", ControlledRunner::small())
+            .await;
+    let phone = Phone::new();
+    pair_at(&phone, &server, server.serving_address(), "desk").await;
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let ws = holder.path().join(SCRIPTED);
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let _session_id = server.begin(&ws, "Build portable chart").await;
+    let script = server.script().await;
+    let mut broker = server.broker().await;
+    let pv = preview_id_of(
+        &broker
+            .call(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<!doctype html><main><p>Portable chart</p></main>" }),
+            )
+            .await,
+    );
+    let published = publish_result_of(
+        &broker
+            .call(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv.as_str(),
+                    "title": "Portable chart",
+                    "description": "Chart exported over a pairing for offline sharing on iOS.",
+                }),
+            )
+            .await,
+    );
+    emit_published_turn(
+        &script,
+        "pub-export",
+        &published,
+        &published.markdown_reference,
+    );
+
+    let listing = phone.listing_until(|l| l.active.len() == 1).await;
+    let open = phone.open(&listing.active[0].session);
+    let _ = open.conversation_until(|items| !items.is_empty()).await;
+
+    let payload = open
+        .session
+        .visual_export(published.visual_id.as_str().to_owned())
+        .await
+        .expect("thin client fetches standalone HTML export over Pairing");
+    assert_eq!(payload.mime_type, "text/html; charset=utf-8");
+    let html = String::from_utf8(payload.bytes).expect("UTF-8 HTML");
+    assert!(html.contains("sandbox=\"allow-scripts\""));
+    assert!(html.contains("Portable chart"));
+
+    // Unknown/foreign visual ID -> NotFound.
+    let missing = open
+        .session
+        .visual_export("vis_00000000000000000000000000000000".to_owned())
+        .await
+        .expect_err("unknown visual export returns NotFound");
+    assert!(matches!(missing, VisualFetchError::NotFound { .. }));
+
+    // Revoking SessionsRead denies visual_export cleanly.
+    server.hold(&[]).await;
+    let forbidden = open
+        .session
+        .visual_export(published.visual_id.as_str().to_owned())
+        .await
+        .expect_err("export refused without SessionsRead");
+    assert!(
+        matches!(&forbidden, VisualFetchError::Forbidden { message } if plain(message)),
+        "{forbidden:?}"
+    );
+
+    open.session.close();
+    phone.shutdown();
+    server.shutdown().await;
+}

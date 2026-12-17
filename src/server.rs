@@ -2896,6 +2896,7 @@ async fn started(
         timings.visual_preview,
     )
     .with_storage(repository.clone())
+    .with_export_dir(config.data_dir().join("visual-exports"))
     .with_settings(settings.subscribe());
     if let Some(libraries) = timings.visual_libraries.clone() {
         visual_previews = visual_previews.with_library_catalog(libraries);
@@ -4744,6 +4745,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                 .get(
                     crate::protocol::SESSION_VISUAL_ASSET_PATH,
                     visuals::fetch_visual_asset,
+                )
+                .get(
+                    crate::protocol::SESSION_VISUAL_EXPORT_PATH,
+                    visuals::fetch_visual_export,
                 )
                 .get(
                     crate::protocol::BROKERED_READING_PATH,

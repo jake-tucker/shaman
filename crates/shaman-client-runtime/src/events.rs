@@ -14,8 +14,9 @@ use shaman_client_model::{
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     visuals::{
-        VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest, VisualStillBytes,
-        VisualStillFailure, VisualStillRequest,
+        VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest, VisualExportBytes,
+        VisualExportFailure, VisualExportRequest, VisualStillBytes, VisualStillFailure,
+        VisualStillRequest,
     },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
@@ -305,6 +306,12 @@ pub enum RuntimeEvent {
     VisualDocumentFetched {
         request: VisualDocumentRequest,
         result: Result<VisualDocumentBundle, VisualDocumentFailure>,
+    },
+    /// What fetching a published visual's standalone HTML export came to: its
+    /// standalone HTML bytes, or why it could not be read.
+    VisualExportFetched {
+        request: VisualExportRequest,
+        result: Result<VisualExportBytes, VisualExportFailure>,
     },
     /// What one of the Issues browser's asks came to.
     Issues(Box<shaman_client_model::issues::IssuesAnswer>),

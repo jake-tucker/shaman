@@ -13,6 +13,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -21,8 +22,13 @@ use image::{DynamicImage, imageops::FilterType};
 use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
 use ratatui_image::{Image, protocol::Protocol};
 
-pub use shaman_client_model::visuals::{VisualStillFailure, VisualStillRequest};
-use shaman_protocol::{SessionReference, VisualId, VisualMeasurements};
+pub use shaman_client_model::visuals::{
+    SessionVisuals, VisualExportBytes, VisualExportRequest, VisualStillFailure, VisualStillRequest,
+};
+use shaman_protocol::{
+    SessionReference, SessionSnapshot, VisualId, VisualMeasurements,
+    suggested_visual_export_filename,
+};
 
 use super::attachment_preview::{
     PreviewMode, PreviewScope, cells_for_pixels, decode_preview_image, drawable_area,
@@ -539,6 +545,279 @@ impl VisualPreviews {
     }
 }
 
+/// One in-flight standalone HTML visual export initiated in the TUI, waiting
+/// for bytes from the Session's owning Server before saving on the viewing
+/// device.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PendingTuiVisualExport {
+    pub(super) session: SessionReference,
+    pub(super) visual_id: VisualId,
+    pub(super) title: String,
+    pub(super) destination: PathBuf,
+}
+
+/// Resolved action for a TUI `/export-visual` (or `/export`) command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ExportVisualPlan {
+    Export {
+        session: SessionReference,
+        visual_id: VisualId,
+        title: String,
+        destination: PathBuf,
+    },
+    List(String),
+    Cancel,
+    Refused(String),
+}
+
+/// Tracks in-flight TUI standalone HTML exports and resolves local viewing-device
+/// destinations without ever writing on a remote server.
+#[derive(Clone, Debug, Default)]
+pub(super) struct VisualExports {
+    pending: HashMap<VisualExportRequest, PendingTuiVisualExport>,
+    next_request: u64,
+    /// Optional override for the viewing device's local export directory (used
+    /// in tests; defaults to `std::env::current_dir()`).
+    base_dir_override: Option<PathBuf>,
+}
+
+impl VisualExports {
+    #[cfg(test)]
+    pub(super) fn set_base_dir(&mut self, dir: PathBuf) {
+        self.base_dir_override = Some(dir);
+    }
+
+    pub(super) fn base_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.base_dir_override {
+            return Ok(dir.clone());
+        }
+        std::env::current_dir()
+            .map_err(|err| format!("Could not determine current directory for export: {err}"))
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        session: SessionReference,
+        visual_id: VisualId,
+        title: String,
+        destination: PathBuf,
+    ) -> VisualExportRequest {
+        self.next_request = self.next_request.wrapping_add(1).max(1);
+        let request = VisualExportRequest::numbered(self.next_request);
+        self.pending.insert(
+            request,
+            PendingTuiVisualExport {
+                session,
+                visual_id,
+                title,
+                destination,
+            },
+        );
+        request
+    }
+
+    pub(super) fn take(&mut self, request: VisualExportRequest) -> Option<PendingTuiVisualExport> {
+        self.pending.remove(&request)
+    }
+
+    pub(super) fn awaited(&self) -> HashSet<VisualExportRequest> {
+        self.pending.keys().copied().collect()
+    }
+
+    pub(super) fn cancel_all(&mut self) -> usize {
+        let count = self.pending.len();
+        self.pending.clear();
+        count
+    }
+
+    pub(super) fn cancel_not_in(&mut self, open: Option<&SessionReference>) {
+        self.pending
+            .retain(|_, pending| open.is_some_and(|session| session == &pending.session));
+    }
+
+    pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
+        if renames.is_empty() {
+            return;
+        }
+        for pending in self.pending.values_mut() {
+            renames.apply_reference(&mut pending.session);
+        }
+    }
+}
+
+/// Parses a TUI `/export-visual` (`/export`) invocation against the open
+/// Session's published visuals and resolves the safe local destination path on
+/// the viewing device.
+pub(super) fn plan_visual_export_command(
+    snapshot: &SessionSnapshot,
+    session: SessionReference,
+    raw_args: Option<&str>,
+    local_base_dir: &Path,
+) -> ExportVisualPlan {
+    let visuals = SessionVisuals::of(snapshot);
+    let entries = visuals.entries();
+    if entries.is_empty() {
+        return ExportVisualPlan::Refused("No published visuals in this session.".to_owned());
+    }
+
+    let trimmed = raw_args.map(str::trim).unwrap_or("");
+    if trimmed.eq_ignore_ascii_case("list") {
+        let mut lines = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            let filename = suggested_visual_export_filename(&entry.visual.title);
+            lines.push(format!(
+                "{}. {} ({}, {})",
+                idx + 1,
+                entry.visual.title,
+                entry.visual.visual_id,
+                filename
+            ));
+        }
+        return ExportVisualPlan::List(format!("Published visuals: {}", lines.join(" · ")));
+    }
+    if trimmed.eq_ignore_ascii_case("cancel") {
+        return ExportVisualPlan::Cancel;
+    }
+
+    let (selected, raw_destination) = if trimmed.is_empty() {
+        (entries.last().expect("non-empty entries"), None)
+    } else {
+        let (first, rest) = split_first_token(trimmed);
+        let rest_trimmed = rest.trim();
+        let rest_opt = (!rest_trimmed.is_empty()).then_some(rest_trimmed);
+        if let Ok(index) = first.parse::<usize>()
+            && index >= 1
+            && index <= entries.len()
+        {
+            (&entries[index - 1], rest_opt)
+        } else if let Some(visual_id) = VisualId::parse(first)
+            && let Some(entry) = visuals.get(&visual_id)
+        {
+            (entry, rest_opt)
+        } else if first.starts_with("vis_") {
+            return ExportVisualPlan::Refused(format!(
+                "Visual `{first}` is not in this session. Use `/export-visual list` to see available visuals."
+            ));
+        } else {
+            (entries.last().expect("non-empty entries"), Some(trimmed))
+        }
+    };
+
+    let suggested = suggested_visual_export_filename(&selected.visual.title);
+    let destination =
+        match resolve_local_export_destination(local_base_dir, raw_destination, &suggested) {
+            Ok(path) => path,
+            Err(reason) => return ExportVisualPlan::Refused(reason),
+        };
+
+    ExportVisualPlan::Export {
+        session,
+        visual_id: selected.visual.visual_id.clone(),
+        title: selected.visual.title.clone(),
+        destination,
+    }
+}
+
+fn split_first_token(text: &str) -> (&str, &str) {
+    match text.find(char::is_whitespace) {
+        Some(idx) => (&text[..idx], &text[idx..]),
+        None => (text, ""),
+    }
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_local_export_destination(
+    local_base_dir: &Path,
+    raw_destination: Option<&str>,
+    suggested_filename: &str,
+) -> Result<PathBuf, String> {
+    let Some(raw) = raw_destination
+        .map(strip_matching_quotes)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(unique_suggested_path(local_base_dir, suggested_filename));
+    };
+    if raw.contains('\0') {
+        return Err("Export path cannot contain NUL bytes.".to_owned());
+    }
+    let ends_with_sep = raw.ends_with('/') || raw.ends_with('\\');
+    let candidate = Path::new(raw);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        local_base_dir.join(candidate)
+    };
+    if ends_with_sep || resolved.is_dir() {
+        Ok(unique_suggested_path(&resolved, suggested_filename))
+    } else {
+        Ok(resolved)
+    }
+}
+
+/// Returns `<dir>/<suggested_filename>` if unused, otherwise appends `-2`,
+/// `-3`, ... before `.html` so default exports never clobber an earlier file.
+fn unique_suggested_path(dir: &Path, suggested_filename: &str) -> PathBuf {
+    let direct = dir.join(suggested_filename);
+    if !direct.exists() {
+        return direct;
+    }
+    let stem = suggested_filename
+        .strip_suffix(".html")
+        .unwrap_or(suggested_filename);
+    for n in 2..=9_999u32 {
+        let candidate = dir.join(format!("{stem}-{n}.html"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    direct
+}
+
+/// Atomically writes standalone HTML `bytes` to `destination` on the viewing
+/// device without ever opening the file.
+pub(super) fn write_visual_export_atomically(
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "Could not create export directory `{}`: {err}",
+            parent.display()
+        )
+    })?;
+    let tmp_name = format!(".shaman-export-{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = parent.join(tmp_name);
+    std::fs::write(&tmp_path, bytes).map_err(|err| {
+        format!(
+            "Could not write export file `{}`: {err}",
+            destination.display()
+        )
+    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, destination) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Could not finalize export file `{}`: {err}",
+            destination.display()
+        ));
+    }
+    Ok(destination.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -853,5 +1132,220 @@ mod tests {
             previews.presentation(&transient_id, measurements(240, 120), 76),
             VisualPresentationState::Ready { .. }
         ));
+    }
+
+    fn snapshot_with_visuals(entries: &[(&str, &str)]) -> SessionSnapshot {
+        use shaman_protocol::{
+            Activity, ActivityId, ActivityStatus, BROKER_SERVER_NAME, ExecutionDirectory,
+            ModelAvailability, PUBLISH_VISUAL_TOOL, PublishVisualResult, Session, SessionRevision,
+            SessionStatus, TranscriptItem, TurnId, Workspace,
+        };
+        let session_id = SessionId::new();
+        let remote_root = if cfg!(windows) {
+            PathBuf::from(r"Z:\remote-server\project")
+        } else {
+            PathBuf::from("/remote-server/project")
+        };
+        let turn_id = TurnId::new();
+        let mut activities = Vec::new();
+        let mut transcript = Vec::new();
+        for &(id_str, title) in entries {
+            let vid = VisualId::parse(id_str).expect("valid visual id");
+            let published = PublishVisualResult {
+                visual_id: vid.clone(),
+                title: title.to_owned(),
+                description: format!("Detailed interactive chart for {title}."),
+                markdown_reference: vid.markdown_reference(title),
+                measurements: measurements(760, 420),
+                document_bytes: 1024,
+                still_bytes: 2048,
+                assets: Vec::new(),
+            };
+            let activity_id = ActivityId::new();
+            activities.push(Activity::ToolCall {
+                id: activity_id,
+                turn_id,
+                status: ActivityStatus::Completed,
+                name: PUBLISH_VISUAL_TOOL.to_owned(),
+                server: Some(BROKER_SERVER_NAME.to_owned()),
+                input: "{}".to_owned(),
+                input_truncated: false,
+                output: serde_json::to_string(&published).expect("serialize visual"),
+                output_truncated: false,
+                omitted_parts: 0,
+                read: None,
+                pictures: Vec::new(),
+                progress: None,
+            });
+            transcript.push(TranscriptItem::Activity { activity_id });
+        }
+        SessionSnapshot {
+            linked_issues: Vec::new(),
+            linked_pull_requests: Vec::new(),
+            title: "Remote visual session".to_owned(),
+            title_pending: false,
+            icon: None,
+            session: Session {
+                pending_move: None,
+                checkout: None,
+                context_fill: None,
+                prompt_cache: None,
+                id: session_id,
+                execution_directory: ExecutionDirectory {
+                    path: remote_root.clone(),
+                },
+                workspace: Workspace::directory(remote_root),
+                agent_selection: None,
+                agent_selection_availability: ModelAvailability::Available,
+                approval_posture: None,
+                status: SessionStatus::Idle,
+                working_since: None,
+                monitoring_since: None,
+                parent: None,
+                remote_parent: None,
+            },
+            revision: SessionRevision::INITIAL,
+            prompts: Vec::new(),
+            turns: Vec::new(),
+            messages: Vec::new(),
+            activities,
+            transcript,
+            subagent_interventions: Vec::new(),
+            pending_approvals: Vec::new(),
+            submitting_approvals: Vec::new(),
+            pending_approvals_revision: SessionRevision(0),
+            watches: Vec::new(),
+            waiting_on_subagents: None,
+            current_model: None,
+            subagent_usage: None,
+            total_cost: None,
+            own_cost: None,
+            attachments: Vec::new(),
+            queued_delegations: 0,
+        }
+    }
+
+    #[test]
+    fn tui_export_command_resolves_safe_viewing_device_paths_selectors_and_cancellation() {
+        let local_dir = tempfile::tempdir().expect("local viewing dir");
+        let id_1 = "vis_11111111111111111111111111111111";
+        let id_2 = "vis_22222222222222222222222222222222";
+        let snapshot = snapshot_with_visuals(&[(id_1, "CON"), (id_2, "Q4 / Revenue [Final]")]);
+        let remote_session = SessionReference {
+            origin: Outlook::Remote("studio".to_owned()),
+            session_id: snapshot.session.id,
+        };
+
+        // Default selects latest visual and lands in viewing device's local dir with safe filename.
+        let plan =
+            plan_visual_export_command(&snapshot, remote_session.clone(), None, local_dir.path());
+        assert_eq!(
+            plan,
+            ExportVisualPlan::Export {
+                session: remote_session.clone(),
+                visual_id: VisualId::parse(id_2).unwrap(),
+                title: "Q4 / Revenue [Final]".to_owned(),
+                destination: local_dir.path().join("q4-revenue-final.html"),
+            }
+        );
+
+        // Selecting visual 1 sanitizes Windows reserved device name `CON` -> `visual.html`.
+        let plan_1 = plan_visual_export_command(
+            &snapshot,
+            remote_session.clone(),
+            Some("1"),
+            local_dir.path(),
+        );
+        assert_eq!(
+            plan_1,
+            ExportVisualPlan::Export {
+                session: remote_session.clone(),
+                visual_id: VisualId::parse(id_1).unwrap(),
+                title: "CON".to_owned(),
+                destination: local_dir.path().join("visual.html"),
+            }
+        );
+
+        // Writing atomically works and a second default export avoids clobbering the first.
+        let saved = write_visual_export_atomically(
+            &local_dir.path().join("q4-revenue-final.html"),
+            b"<!DOCTYPE html>ok",
+        )
+        .expect("atomic write");
+        assert_eq!(std::fs::read(&saved).expect("read"), b"<!DOCTYPE html>ok");
+
+        let plan_next =
+            plan_visual_export_command(&snapshot, remote_session.clone(), None, local_dir.path());
+        assert_eq!(
+            plan_next,
+            ExportVisualPlan::Export {
+                session: remote_session.clone(),
+                visual_id: VisualId::parse(id_2).unwrap(),
+                title: "Q4 / Revenue [Final]".to_owned(),
+                destination: local_dir.path().join("q4-revenue-final-2.html"),
+            }
+        );
+
+        // Explicit visual ID + subdirectory destination appends safe suggested filename.
+        let sub = local_dir.path().join("exports");
+        std::fs::create_dir_all(&sub).expect("create exports dir");
+        let plan_dir = plan_visual_export_command(
+            &snapshot,
+            remote_session.clone(),
+            Some(&format!("{id_2} exports")),
+            local_dir.path(),
+        );
+        assert_eq!(
+            plan_dir,
+            ExportVisualPlan::Export {
+                session: remote_session.clone(),
+                visual_id: VisualId::parse(id_2).unwrap(),
+                title: "Q4 / Revenue [Final]".to_owned(),
+                destination: sub.join("q4-revenue-final.html"),
+            }
+        );
+
+        // List & cancel commands work cleanly.
+        assert!(matches!(
+            plan_visual_export_command(&snapshot, remote_session.clone(), Some("list"), local_dir.path()),
+            ExportVisualPlan::List(ref text) if text.contains("1. CON") && text.contains("2. Q4 / Revenue [Final]")
+        ));
+        assert_eq!(
+            plan_visual_export_command(
+                &snapshot,
+                remote_session.clone(),
+                Some("cancel"),
+                local_dir.path()
+            ),
+            ExportVisualPlan::Cancel
+        );
+
+        // Foreign visual ID is refused cleanly.
+        assert!(matches!(
+            plan_visual_export_command(
+                &snapshot,
+                remote_session.clone(),
+                Some("vis_99999999999999999999999999999999"),
+                local_dir.path(),
+            ),
+            ExportVisualPlan::Refused(ref msg) if msg.contains("is not in this session")
+        ));
+
+        // VisualExports tracks awaited requests and drops them on cancel or session switch.
+        let mut tracker = VisualExports::default();
+        tracker.set_base_dir(local_dir.path().to_path_buf());
+        let req = tracker.begin(
+            remote_session.clone(),
+            VisualId::parse(id_2).unwrap(),
+            "Q4".to_owned(),
+            local_dir.path().join("out.html"),
+        );
+        assert_eq!(tracker.awaited(), [req].into());
+        tracker.cancel_not_in(Some(&SessionReference::new(
+            Outlook::Local,
+            SessionId::new(),
+        )));
+        assert!(tracker.awaited().is_empty());
+        assert!(tracker.take(req).is_none());
     }
 }

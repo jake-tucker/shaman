@@ -116,6 +116,10 @@ impl<'a> Opening<'a> {
                     shaman_protocol::format_publish_visual_details(output)
                         .map(Cow::Owned)
                         .unwrap_or_else(|| Cow::Borrowed(output.as_str()))
+                } else if activity.is_visual_export() {
+                    shaman_protocol::format_export_visual_details(output)
+                        .map(Cow::Owned)
+                        .unwrap_or_else(|| Cow::Borrowed(output.as_str()))
                 } else {
                     Cow::Borrowed(output.as_str())
                 };

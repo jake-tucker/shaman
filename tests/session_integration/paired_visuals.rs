@@ -805,3 +805,105 @@ async fn paired_visuals_keep_bidirectional_compatibility_across_protocol_floor()
     laptop.shutdown().await;
     studio.shutdown().await;
 }
+
+#[tokio::test]
+async fn paired_remote_visual_export_saves_to_viewing_device_and_enforces_read_capability() {
+    let mut studio = HostedServer::start(
+        "studio-export",
+        paired_timings(Some(ControlledVisualRunner::small([
+            0x22, 0x77, 0xaa, 0xff,
+        ]))),
+    )
+    .await;
+    studio.serve().await;
+    let laptop = HostedServer::start("laptop-export", paired_timings(None)).await;
+
+    // Pair with read-only Grant (SessionsRead ONLY — no SessionsOperate!).
+    let read_only = PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Routine);
+    let invite = studio.invite_granting(read_only).await;
+    laptop.redeem(invite, REMOTE).await;
+
+    let studio_workspace = studio.workspace().to_owned();
+    let (session_id, handoff, turn) = begin_session_on(&mut studio, &studio_workspace).await;
+    let mut mcp = McpClient::handed(&handoff);
+    mcp.initialize().await;
+
+    let html = r#"<!DOCTYPE html>
+<html>
+<head><script src="shaman-lib://chart.js"></script></head>
+<body><main id="remote-visual">Remote Chart Data</main></body>
+</html>"#;
+    let pv = preview_id_of(
+        &mcp.call_tool(PREVIEW_VISUAL_TOOL, json!({ "html": html }))
+            .await,
+    );
+    let published = publish_result_of(
+        &mcp.call_tool(
+            PUBLISH_VISUAL_TOOL,
+            json!({
+                "preview_id": pv.as_str(),
+                "title": "Remote Throughput",
+                "description": "Throughput chart authored on Studio and exported onto Laptop.",
+            }),
+        )
+        .await,
+    );
+    complete_turn_with_published_visual(
+        &turn,
+        &published,
+        &format!("Throughput:\n\n{}", published.markdown_reference),
+    )
+    .await;
+
+    // 1. Laptop (viewing device) with read-only Grant fetches standalone HTML over the
+    //    Pairing proxy and saves it locally on Laptop without writing to Studio's workspace.
+    let laptop_client = laptop.client().await;
+    let remote = laptop_client.session_commands_for(Outlook::Remote(REMOTE.to_owned()));
+    let (mime, export_bytes) = remote
+        .fetch_visual_export(session_id, &published.visual_id)
+        .await
+        .expect("read-only Peer exports standalone HTML over Pairing");
+    assert_eq!(mime, "text/html; charset=utf-8");
+    let export_html = String::from_utf8(export_bytes).expect("UTF-8 standalone HTML");
+    assert!(export_html.contains("sandbox=\"allow-scripts\""));
+    assert!(export_html.contains("Remote Chart Data"));
+    assert!(export_html.contains("Third-party library license notice: libs/chart.js/LICENSE.md"));
+    assert!(!export_html.contains(&session_id.to_string()));
+
+    let viewing_device_dir = tempfile::tempdir().expect("laptop local dir");
+    let local_save =
+        viewing_device_dir
+            .path()
+            .join(shaman::protocol::suggested_visual_export_filename(
+                &published.title,
+            ));
+    std::fs::write(&local_save, &export_html).expect("save on viewing device");
+    assert!(local_save.is_file());
+    assert!(
+        !studio_workspace.join("remote-throughput.html").exists(),
+        "remote export never writes into Studio's workspace"
+    );
+
+    // 2. Revoking SessionsRead denies fetch_visual_export with PeerCapabilityRequired.
+    let peer_id = studio.peers().await[0].id.clone();
+    studio
+        .client()
+        .await
+        .update_peer(&peer_id, &UpdatePeerRequest::holding([]))
+        .await
+        .expect("revoke SessionsRead");
+    let denied = remote
+        .fetch_visual_export(session_id, &published.visual_id)
+        .await
+        .expect_err("export denied without SessionsRead");
+    let refusal = denied.downcast_ref::<SessionError>().expect("SessionError");
+    assert_eq!(refusal.code, SessionErrorCode::PeerCapabilityRequired);
+    assert_eq!(
+        refusal.required_capability,
+        Some(PeerCapability::SessionsRead)
+    );
+    assert!(plain_reader_words(&refusal.message), "{}", refusal.message);
+
+    laptop.shutdown().await;
+    studio.shutdown().await;
+}

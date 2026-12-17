@@ -10,13 +10,21 @@ use axum::{
     extract::{Path as AxumPath, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
+        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE},
     },
     response::{IntoResponse, Response},
 };
 
 use super::{AppState, is_authenticated, session_error_response};
-use crate::protocol::{MAX_PUBLISHED_VISUAL_BYTES, SessionErrorCode, SessionId, VisualId};
+use crate::{
+    protocol::{
+        MAX_EXPORTED_VISUAL_HTML_BYTES, MAX_PUBLISHED_VISUAL_BYTES, SessionErrorCode, SessionId,
+        VisualId,
+    },
+    visual_preview::{
+        StandaloneExportBuildError, StandaloneExportError, build_standalone_export_from_storage,
+    },
+};
 
 const IMMUTABLE_PRIVATE_CACHE: HeaderValue = HeaderValue::from_static("private, immutable");
 const NOSNIFF_HEADER: axum::http::HeaderName =
@@ -199,6 +207,60 @@ pub(super) async fn fetch_visual_asset(
     }
 }
 
+/// `GET /v1/sessions/{session_id}/visuals/{visual_id}/export`: returns a single
+/// self-contained offline HTML file for one published visual owned by
+/// `session_id` (`#1238`, `#1211`).
+pub(super) async fn fetch_visual_export(
+    State(state): State<AppState>,
+    AxumPath((session_id, raw_visual_id)): AxumPath<(SessionId, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !state.sessions.has_session(session_id) {
+        return session_not_found();
+    }
+    let Some(visual_id) = VisualId::parse(&raw_visual_id) else {
+        return visual_not_found(&raw_visual_id);
+    };
+    match build_standalone_export_from_storage(&state.storage, session_id, visual_id.clone()).await
+    {
+        Ok(Some(built)) => {
+            if built.html.len() > MAX_EXPORTED_VISUAL_HTML_BYTES {
+                return visual_export_too_large();
+            }
+            let disposition = format!("attachment; filename=\"{}\"", built.suggested_filename);
+            let Ok(disposition_value) = HeaderValue::from_str(&disposition) else {
+                tracing::warn!(%session_id, %visual_id, "visual export filename produced unusable Content-Disposition");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            (
+                [
+                    (
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (CONTENT_DISPOSITION, disposition_value),
+                    (CACHE_CONTROL, IMMUTABLE_PRIVATE_CACHE),
+                    (NOSNIFF_HEADER, NOSNIFF_VALUE),
+                    (CSP_HEADER, DOCUMENT_SANDBOX_CSP),
+                ],
+                built.html.into_bytes(),
+            )
+                .into_response()
+        }
+        Ok(None) => visual_not_found(visual_id.as_str()),
+        Err(StandaloneExportBuildError::Export(StandaloneExportError::TooLarge { .. })) => {
+            visual_export_too_large()
+        }
+        Err(error) => {
+            tracing::warn!(%session_id, %visual_id, "published visual export could not be built: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 fn session_not_found() -> Response {
     session_error_response(
         StatusCode::NOT_FOUND,
@@ -222,6 +284,17 @@ fn visual_too_large(part: &str) -> Response {
         format!(
             "This visual {part} exceeds the {} MiB visual size limit",
             MAX_PUBLISHED_VISUAL_BYTES / (1024 * 1024)
+        ),
+    )
+}
+
+fn visual_export_too_large() -> Response {
+    session_error_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        SessionErrorCode::VisualTooLarge,
+        format!(
+            "This standalone HTML visual export exceeds the {} MiB export size limit",
+            MAX_EXPORTED_VISUAL_HTML_BYTES / (1024 * 1024)
         ),
     )
 }

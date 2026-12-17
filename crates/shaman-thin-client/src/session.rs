@@ -481,6 +481,24 @@ impl OpenSession {
         })
         .await
     }
+
+    /// Fetches a single self-contained offline standalone HTML export for one
+    /// published visual owned by this Session from its owning Server.
+    pub async fn visual_export(
+        &self,
+        visual_id: String,
+    ) -> Result<VisualPayload, VisualFetchError> {
+        let Some(visual_id) = VisualId::parse(&visual_id) else {
+            return Err(visuals::missing_visual());
+        };
+        self.fetch_visual(move |commands, session_id| async move {
+            commands
+                .fetch_visual_export(session_id, &visual_id)
+                .await
+                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+        })
+        .await
+    }
 }
 
 impl OpenSession {

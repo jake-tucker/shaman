@@ -20,12 +20,14 @@
 
 pub mod cdp;
 mod document;
+pub mod export;
 pub mod libraries;
 mod store;
 mod validation;
 
 use std::{
     fmt,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -40,6 +42,11 @@ pub use document::{
     MAX_LOCAL_IMAGE_REFERENCES, PreparedPreviewDocument, PreviewFileScope, PreviewInput,
     prepare_preview_document, prepare_preview_document_with_catalog,
 };
+pub use export::{
+    BuiltStandaloneExport, STANDALONE_EXPORT_CSP, StandaloneExportAsset, StandaloneExportError,
+    StandaloneExportInput, build_standalone_html,
+};
+pub(crate) use export::{StandaloneExportBuildError, build_standalone_export_from_storage};
 pub use libraries::{
     BUNDLED_LIB_PREFIX, BUNDLED_LICENSE_MIME_TYPE, BundledAssetKind, BundledAssetSpec,
     BundledAssetUsage, BundledLibraryCatalog, BundledLibraryLicense, BundledLibraryManifest,
@@ -57,13 +64,15 @@ use crate::{
         InstalledState, NetworkPolicy, NetworkPolicyProbe, PreviewBrowserManager,
     },
     protocol::{
-        AttachmentKind, MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS,
-        MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS, PreviewAppearance,
-        PreviewBrowserMode, PreviewConsoleEntry, PreviewId, PreviewReadiness, PreviewReadinessKind,
-        PreviewResourceIssue, PreviewScriptException, PreviewViewportDiagnostics,
-        PreviewVisualDiagnostics, PublishVisualResult, SessionId, SettingsSnapshot, TurnId,
-        VisualAssetBinding, VisualId, VisualMeasurements, format_viewport_screenshot_label,
+        AttachmentKind, ExportVisualResult, MAX_PUBLISHED_VISUAL_BYTES,
+        MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS, MIN_VISUAL_DESCRIPTION_CHARS,
+        PreviewAppearance, PreviewBrowserMode, PreviewConsoleEntry, PreviewId, PreviewReadiness,
+        PreviewReadinessKind, PreviewResourceIssue, PreviewScriptException,
+        PreviewViewportDiagnostics, PreviewVisualDiagnostics, PublishVisualResult, SessionId,
+        SettingsSnapshot, TurnId, VisualAssetBinding, VisualId, VisualMeasurements,
+        format_viewport_screenshot_label, session_visual_export_path,
     },
+    runtime::protect_current_user_file,
     sessions::SessionStore,
     storage::{NewPublishedVisual, NewVisualAsset, StorageRepository},
 };
@@ -881,6 +890,40 @@ fn map_install_error(error: InstallError) -> PreviewError {
     }
 }
 
+/// Failure returned when `export_visual` cannot prepare a standalone HTML file
+/// for a published visual.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExportVisualError {
+    NotFound { visual_id: VisualId },
+    StorageUnavailable,
+    BuildFailed(String),
+    WriteFailed(String),
+}
+
+impl fmt::Display for ExportVisualError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { visual_id } => write!(
+                f,
+                "Visual `{visual_id}` does not exist in this session. Pass a `visual_id` \
+                 returned by `publish_visual` in this session."
+            ),
+            Self::StorageUnavailable => {
+                write!(f, "Visual export storage is unavailable on this server.")
+            }
+            Self::BuildFailed(reason) => write!(f, "Could not package standalone HTML: {reason}"),
+            Self::WriteFailed(reason) => {
+                write!(
+                    f,
+                    "Could not write prepared standalone HTML in Shaman-managed storage: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportVisualError {}
+
 /// Server-owned service coordinating validation, browser preparation policy,
 /// concurrency limits, execution timeouts, bounded diagnostics, and
 /// session-scoped unpublished preview storage.
@@ -893,6 +936,7 @@ pub struct VisualPreviewService {
     semaphore: Arc<Semaphore>,
     store: store::PreviewStore,
     storage: Option<StorageRepository>,
+    export_dir: Option<PathBuf>,
     clock: ServerClock,
     config: VisualPreviewConfig,
 }
@@ -912,6 +956,7 @@ impl VisualPreviewService {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             store: store::PreviewStore::new(clock.clone(), config.ttl),
             storage: None,
+            export_dir: None,
             clock,
             config: VisualPreviewConfig {
                 max_concurrent,
@@ -938,6 +983,13 @@ impl VisualPreviewService {
     /// references.
     pub(crate) fn with_storage(mut self, storage: StorageRepository) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Configures Shaman-managed storage for standalone HTML files prepared by
+    /// the Broker's `export_visual` tool.
+    pub(crate) fn with_export_dir(mut self, export_dir: PathBuf) -> Self {
+        self.export_dir = Some(export_dir);
         self
     }
 
@@ -1378,6 +1430,82 @@ impl VisualPreviewService {
             still_bytes: still_bytes as u64,
             assets: asset_bindings,
         })
+    }
+
+    /// Prepares a single self-contained standalone offline HTML export for one
+    /// published visual owned by `session_id` inside Shaman-managed storage
+    /// (`<export_dir>/<session_id>/<visual_id>/<suggested_filename>`), never
+    /// writing to an agent-chosen path and leaving the Session unchanged.
+    pub async fn export_visual(
+        &self,
+        session_id: SessionId,
+        visual_id: &VisualId,
+    ) -> Result<ExportVisualResult, ExportVisualError> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Err(ExportVisualError::StorageUnavailable);
+        };
+        let Some(export_root) = self.export_dir.as_ref() else {
+            return Err(ExportVisualError::StorageUnavailable);
+        };
+
+        let built = build_standalone_export_from_storage(storage, session_id, visual_id.clone())
+            .await
+            .map_err(|err| ExportVisualError::BuildFailed(err.to_string()))?
+            .ok_or_else(|| ExportVisualError::NotFound {
+                visual_id: visual_id.clone(),
+            })?;
+
+        let target_dir = export_root
+            .join(session_id.to_string())
+            .join(built.visual_id.as_str());
+        let target_path = target_dir.join(&built.suggested_filename);
+        let html_bytes = built.html.into_bytes();
+        let byte_length = html_bytes.len() as u64;
+
+        let written_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+            std::fs::create_dir_all(&target_dir).map_err(|err| err.to_string())?;
+            let tmp_name = format!(".export-{}.tmp", uuid::Uuid::new_v4().simple());
+            let tmp_path = target_dir.join(tmp_name);
+            std::fs::write(&tmp_path, &html_bytes).map_err(|err| err.to_string())?;
+            if let Err(err) = protect_current_user_file(&tmp_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.to_string());
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.to_string());
+            }
+            Ok(crate::paths::canonical(&target_path).unwrap_or(target_path))
+        })
+        .await
+        .map_err(|err| ExportVisualError::WriteFailed(err.to_string()))?
+        .map_err(ExportVisualError::WriteFailed)?;
+
+        let download_path = session_visual_export_path(session_id, &built.visual_id);
+        let visual_uri = built.visual_id.uri();
+        Ok(ExportVisualResult {
+            visual_id: built.visual_id,
+            title: built.title,
+            suggested_filename: built.suggested_filename,
+            prepared_path: written_path.to_string_lossy().into_owned(),
+            download_path,
+            visual_uri,
+            byte_length,
+        })
+    }
+
+    /// Removes any prepared standalone HTML exports under Shaman-managed
+    /// storage for `session_id` when that Session is deleted.
+    pub fn delete_exports_for_session(&self, session_id: SessionId) {
+        let Some(export_root) = self.export_dir.as_ref() else {
+            return;
+        };
+        let session_dir = export_root.join(session_id.to_string());
+        if let Err(err) = std::fs::remove_dir_all(&session_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%session_id, "could not remove prepared visual exports: {err}");
+        }
     }
 
     /// Discards all unpublished previews belonging to `session_id` (called when

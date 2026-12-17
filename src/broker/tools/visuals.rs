@@ -22,7 +22,7 @@ use crate::{
     preview_browser::InstallProgress,
     protocol::{
         MAX_PUBLISHED_VISUAL_BYTES, MAX_VISUAL_DESCRIPTION_CHARS, MAX_VISUAL_TITLE_CHARS,
-        MIN_VISUAL_DESCRIPTION_CHARS, PreviewAppearance, PreviewId,
+        MIN_VISUAL_DESCRIPTION_CHARS, PreviewAppearance, PreviewId, VisualId,
     },
     visual_preview::{
         DEFAULT_VIEWPORT_WIDTH_PX, MAX_CAPTURE_HEIGHT_PX, MAX_EMBEDDED_IMAGE_BYTES,
@@ -309,6 +309,45 @@ pub(super) fn recorded_publish_arguments(arguments: &Value) -> Value {
         let collapsed = description.split_whitespace().collect::<Vec<_>>().join(" ");
         let (compact, _) = truncate_chars(&collapsed, 160);
         kept.insert("description".to_owned(), Value::String(compact));
+    }
+    Value::Object(kept)
+}
+
+pub(super) const EXPORT_DESCRIPTION: &str = "\
+Prepare a single self-contained, offline standalone HTML file for a published visual owned by this \
+session inside Shaman-managed storage on the owning server, at the user's request. Takes only \
+\"visual_id\" (required string returned by a prior `publish_visual` call in this session). \
+Returns `prepared_path` (the file inside Shaman-managed storage), `download_path` (an \
+authenticated reader-accessible download reference over the existing connection), \
+`suggested_filename`, `visual_uri`, and `byte_length`. The Broker never writes to an \
+agent-chosen path; if the user asked to place the exported HTML in their project, copy from \
+`prepared_path` using your provider's ordinary file tools under existing file permissions. \
+Leaves the session unchanged and works even when visual authoring is disabled.";
+
+pub(super) fn export_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "visual_id": {
+                "type": "string",
+                "description": "Session-owned visual_id returned by a prior publish_visual call in this session.",
+            },
+        },
+        "required": ["visual_id"],
+        "additionalProperties": false,
+    })
+}
+
+/// What a Transcript keeps of `export_visual`'s arguments: compact metadata
+/// alone.
+pub(super) fn recorded_export_arguments(arguments: &Value) -> Value {
+    let Some(obj) = arguments.as_object() else {
+        return json!({});
+    };
+    let mut kept = Map::new();
+    if let Some(Value::String(visual_id)) = obj.get("visual_id") {
+        let (compact, _) = truncate_chars(visual_id.trim(), 80);
+        kept.insert("visual_id".to_owned(), Value::String(compact));
     }
     Value::Object(kept)
 }
@@ -640,6 +679,51 @@ impl BrokerTools {
             .map_err(|error| ToolRefusal::new(error.to_string()))?;
 
         Ok(serde_json::to_value(&published).expect("publish visual result always serializes"))
+    }
+
+    /// Answers `export_visual`: packages one session-owned published visual
+    /// into a single offline standalone HTML file inside Shaman-managed
+    /// storage and returns its prepared path alongside the authenticated
+    /// reader-accessible download reference. Never accepts an agent-chosen
+    /// destination path.
+    pub(super) async fn export_visual(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
+        let tool = BrokerTool::ExportVisual;
+        takes_only(tool, &call.arguments, &["visual_id"])?;
+
+        let raw_visual_id = match call.arguments.get("visual_id") {
+            None | Some(Value::Null) => {
+                return Err(ToolRefusal::new(
+                    "export_visual needs `visual_id`, returned by a prior `publish_visual` call \
+                     in this session.",
+                ));
+            }
+            Some(Value::String(id)) => id.as_str(),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "export_visual's `visual_id` must be a string.",
+                ));
+            }
+        };
+        let Some(visual_id) = VisualId::parse(raw_visual_id) else {
+            return Err(ToolRefusal::new(
+                "export_visual's `visual_id` is not a valid visual identifier. Pass a `visual_id` \
+                 returned by `publish_visual` in this session.",
+            ));
+        };
+
+        let Some(service) = &self.visual_previews else {
+            return Err(ToolRefusal::new(
+                "Visual export service is unavailable on this server.",
+            ));
+        };
+
+        let session_id = call.caller.session_id();
+        let exported = service
+            .export_visual(session_id, &visual_id)
+            .await
+            .map_err(|error| ToolRefusal::new(error.to_string()))?;
+
+        Ok(serde_json::to_value(&exported).expect("export visual result always serializes"))
     }
 }
 

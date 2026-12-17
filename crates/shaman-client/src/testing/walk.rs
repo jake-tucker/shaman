@@ -499,6 +499,11 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
                 .fetch_visual_asset(session, &crate::protocol::VisualId::fresh(), "deadbeef")
                 .await
         },
+        "fetch_visual_export" => {
+            commands
+                .fetch_visual_export(session, &crate::protocol::VisualId::fresh())
+                .await
+        },
         "delete_session" => commands.delete_session(session).await,
         "settle_session" => commands.settle_session(session, true).await,
         "set_session_icon" => commands.set_session_icon(session, "star").await,

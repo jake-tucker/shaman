@@ -562,6 +562,8 @@ impl Held {
             ticking: self.ticking,
             forge_media: self.awaited_media.clone(),
             visual_stills: Default::default(),
+            visual_documents: Default::default(),
+            visual_exports: Default::default(),
             ..Wants::default()
         }
     }
@@ -610,7 +612,8 @@ impl Held {
                 return Vec::new();
             }
             RuntimeEvent::VisualStillFetched { .. }
-            | RuntimeEvent::VisualDocumentFetched { .. } => {
+            | RuntimeEvent::VisualDocumentFetched { .. }
+            | RuntimeEvent::VisualExportFetched { .. } => {
                 return Vec::new();
             }
             RuntimeEvent::PullRequestStatuses(answer) => {

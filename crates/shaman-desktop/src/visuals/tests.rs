@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
-use rune::{Key, KeyEvent, Mods, Runtime};
+use rune::{Key, KeyEvent, Mods, PopupEntry, Runtime};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::SessionEvent;
 use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_model::transcript::UnitKey;
-use shaman_client_model::visuals::{VisualStillBytes, VisualStillFailure, VisualStillRequest};
+use shaman_client_model::visuals::{
+    VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest, VisualExportBytes,
+    VisualExportFailure, VisualExportRequest, VisualStillBytes, VisualStillFailure,
+    VisualStillRequest,
+};
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, BROKER_SERVER_NAME, GroupPosture, MessageRole,
@@ -14,10 +19,12 @@ use shaman_protocol::{
 };
 
 use super::{
-    VIEWER_CLOSE_KEY, VIEWER_DESCRIPTION_KEY, VIEWER_ERROR_KEY, VIEWER_IMAGE_KEY, VIEWER_RETRY_KEY,
-    VIEWER_SCRIM_KEY, VIEWER_TITLE_KEY, inline_card_key, inline_description_key, inline_expand_key,
-    inline_preview_key, inline_retry_key, inline_title_key, open_button_key, segment_key,
-    unresolved_card_key,
+    VIEWER_CLOSE_KEY, VIEWER_COPY_SOURCE_KEY, VIEWER_DESCRIPTION_KEY, VIEWER_ERROR_KEY,
+    VIEWER_IMAGE_KEY, VIEWER_RETRY_KEY, VIEWER_SAVE_HTML_KEY, VIEWER_SCRIM_KEY,
+    VIEWER_SOURCE_ERROR_KEY, VIEWER_SOURCE_KEY, VIEWER_SOURCE_RETRY_KEY, VIEWER_STATUS_KEY,
+    VIEWER_TITLE_KEY, VIEWER_VIEW_SOURCE_KEY, inline_card_key, inline_description_key,
+    inline_expand_key, inline_more_key, inline_preview_key, inline_retry_key, inline_title_key,
+    open_button_key, segment_key, unresolved_card_key,
 };
 use crate::fixtures;
 use crate::pictures::assets::solid_png;
@@ -365,6 +372,8 @@ fn rename_origins_rekeys_cached_stills_in_flight_fetches_and_open_viewer() {
     store.viewer = Some(VisualViewer {
         session: old_session.clone(),
         visual: sample_published(),
+        show_source: false,
+        status: None,
         returns_to: None,
     });
 
@@ -1589,13 +1598,25 @@ fn transient_remote_visual_failure_retries_on_reconnect_while_permanent_failure_
     );
 }
 
+fn visual_export_fetches(
+    replies: &mut Replies,
+) -> Vec<(VisualExportRequest, SessionReference, VisualId)> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualExport {
+                request,
+                session,
+                visual_id,
+            }) => Some((request, session, visual_id)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn visual_document_fetches(
     replies: &mut Replies,
-) -> Vec<(
-    shaman_client_model::visuals::VisualDocumentRequest,
-    SessionReference,
-    VisualId,
-)> {
+) -> Vec<(VisualDocumentRequest, SessionReference, VisualId)> {
     asked(replies)
         .into_iter()
         .filter_map(|ask| match ask {
@@ -2265,4 +2286,321 @@ fn visual_interactive_debug_scene_draws_live_visual_card_and_controls() {
         text_of(&opened.rt, &inline_description_key(&card_key))
             .contains("Interactive chart comparing p50 and p95")
     );
+}
+
+fn popup_items(rt: &Runtime<Window>) -> Vec<(String, String)> {
+    rt.popup_menu()
+        .map(|menu| {
+            menu.entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    PopupEntry::Item(item) => Some((item.id().to_owned(), item.title().to_owned())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("nothing to secondary-press keyed {key:?}"));
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.0);
+}
+
+fn open_with_placed_visual(
+    origin: Outlook,
+) -> (
+    Opened,
+    Replies,
+    SessionReference,
+    String,
+    PublishVisualResult,
+) {
+    let mut opened = crate::testing::opened();
+    // Keep the visual host unavailable so View source exercises on-demand document fetches cleanly.
+    opened
+        .recorded
+        .visual_host
+        .set_availability(crate::os::VisualHostAvailability::Unavailable(
+            "still-only host".to_owned(),
+        ));
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+        }),
+    );
+    asked(&mut replies);
+
+    let published = sample_published();
+    let activity_id = ActivityId::new();
+    let output_json = serde_json::to_string(&published).expect("serialize published");
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(origin, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Visual export session");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    snapshot.activities.push(Activity::ToolCall {
+        id: activity_id,
+        turn_id,
+        status: ActivityStatus::Completed,
+        name: PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(BROKER_SERVER_NAME.to_owned()),
+        input: "{\"preview_id\":\"pv_test\",\"title\":\"Build latency\"}".to_owned(),
+        input_truncated: false,
+        output: output_json,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    });
+    snapshot
+        .transcript
+        .push(TranscriptItem::Activity { activity_id });
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "Here is the chart:\n\n{}\n\nDone.",
+            published.markdown_reference
+        ),
+    );
+    let listed = fixtures::listed(&session, "Visual export session");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+    asked(&mut replies);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    (opened, replies, session_ref, card_key, published)
+}
+
+#[test]
+fn inline_frame_menu_and_context_menu_offer_save_as_html_and_view_source_with_safe_local_save() {
+    let remote = Outlook::Remote("studio".to_owned());
+    let (mut opened, mut replies, session_ref, card_key, published) =
+        open_with_placed_visual(remote);
+
+    // 1. Frame "More" button has accessible role + label and opens the semantic menu.
+    let more_key = inline_more_key(&card_key);
+    let more_btn = element(&opened.rt, &more_key);
+    assert_eq!(more_btn.role, "button");
+    assert_eq!(
+        more_btn.label.as_deref(),
+        Some("More actions for visual: Build latency")
+    );
+    press(&mut opened.rt, &more_key);
+    assert_eq!(
+        popup_items(&opened.rt),
+        vec![
+            (
+                SemanticCommandId::VisualOpen.as_str().to_owned(),
+                "Expand".to_owned(),
+            ),
+            (
+                SemanticCommandId::VisualSaveHtml.as_str().to_owned(),
+                "Save as HTML".to_owned(),
+            ),
+            (
+                SemanticCommandId::VisualViewSource.as_str().to_owned(),
+                "View source".to_owned(),
+            ),
+        ]
+    );
+
+    // 2. Choosing Save as HTML fetches standalone HTML from the remote Session's Server
+    //    and saves it on the viewing device through the native Save dialog without auto-opening.
+    let saved_path = std::env::temp_dir().join("build-latency.html");
+    opened
+        .recorded
+        .posed_saves
+        .borrow_mut()
+        .push_back(Ok(Some(saved_path.clone())));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualSaveHtml.as_str()))
+        .expect("resolve Save as HTML");
+    settle(&mut opened.rt);
+
+    let exports = visual_export_fetches(&mut replies);
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].1, session_ref);
+    assert_eq!(exports[0].2, published.visual_id);
+
+    let html_payload = b"<!DOCTYPE html><iframe sandbox=\"allow-scripts\" srcdoc=\"ok\"></iframe>";
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualExportFetched {
+            request: exports[0].0,
+            result: Ok(VisualExportBytes(Arc::from(&html_payload[..]))),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let saves = opened.recorded.save_requests.borrow();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].request.title, "Save visual as HTML");
+    assert_eq!(saves[0].request.file_name, "build-latency.html");
+    assert_eq!(saves[0].request.extension, "html");
+    assert_eq!(saves[0].bytes, html_payload);
+    drop(saves);
+    assert!(
+        opened.recorded.opened.borrow().is_empty(),
+        "standalone HTML export must never auto-open in browser"
+    );
+    assert!(
+        opened.recorded.revealed.borrow().is_empty(),
+        "standalone HTML export must never auto-reveal or open"
+    );
+
+    // 3. Context menu (secondary press on card) also offers Save as HTML and handles cancellation.
+    secondary_press(&mut opened.rt, &card_key);
+    assert_eq!(popup_items(&opened.rt).len(), 3);
+    opened.recorded.posed_saves.borrow_mut().push_back(Ok(None));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualSaveHtml.as_str()))
+        .expect("resolve Save as HTML from context menu");
+    settle(&mut opened.rt);
+    let exports = visual_export_fetches(&mut replies);
+    assert_eq!(exports.len(), 1);
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualExportFetched {
+            request: exports[0].0,
+            result: Ok(VisualExportBytes(Arc::from(&html_payload[..]))),
+        },
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.save_requests.borrow().len(), 2);
+    assert!(opened.recorded.opened.borrow().is_empty());
+}
+
+#[test]
+fn expanded_viewer_offers_view_source_copy_retry_and_save_as_html_controls() {
+    let (mut opened, mut replies, session_ref, card_key, published) =
+        open_with_placed_visual(Outlook::Local);
+
+    // Open expanded viewer directly into View source via the frame menu.
+    press(&mut opened.rt, &inline_more_key(&card_key));
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualViewSource.as_str()))
+        .expect("resolve View source");
+    settle(&mut opened.rt);
+    assert!(opened.rt.state.visual_viewer_open());
+
+    let save_btn = element(&opened.rt, VIEWER_SAVE_HTML_KEY);
+    assert_eq!(save_btn.role, "button");
+    assert_eq!(
+        save_btn.label.as_deref(),
+        Some("Save as HTML, Build latency")
+    );
+    let source_btn = element(&opened.rt, VIEWER_VIEW_SOURCE_KEY);
+    assert_eq!(source_btn.role, "button");
+    assert_eq!(
+        source_btn.label.as_deref(),
+        Some("View preview, Build latency")
+    );
+    assert!(
+        element(&opened.rt, VIEWER_SOURCE_KEY).busy,
+        "source view shows loading state before authored HTML arrives"
+    );
+
+    let doc_fetches = visual_document_fetches(&mut replies);
+    assert_eq!(doc_fetches.len(), 1);
+    assert_eq!(doc_fetches[0].1, session_ref);
+    assert_eq!(doc_fetches[0].2, published.visual_id);
+
+    // Failure shows retry button; retrying succeeds and displays syntax-highlighted non-executing HTML.
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: doc_fetches[0].0,
+            result: Err(VisualDocumentFailure::Unanswered),
+        },
+    );
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, VIEWER_SOURCE_ERROR_KEY).is_some());
+    press(&mut opened.rt, VIEWER_SOURCE_RETRY_KEY);
+    settle(&mut opened.rt);
+    let retried = visual_document_fetches(&mut replies);
+    assert_eq!(retried.len(), 1);
+
+    let authored =
+        "<!DOCTYPE html><html><body><h1>Latency</h1><script>alert(1)</script></body></html>";
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: retried[0].0,
+            result: Ok(VisualDocumentBundle {
+                html: Arc::from(authored.as_bytes().to_vec()),
+                assets: Arc::from(Vec::new()),
+            }),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let source_el = element(&opened.rt, VIEWER_SOURCE_KEY);
+    assert_eq!(source_el.role, "code");
+    assert_eq!(
+        source_el.label.as_deref(),
+        Some("HTML source: Build latency")
+    );
+    assert!(!source_el.busy);
+    let copy_btn = element(&opened.rt, VIEWER_COPY_SOURCE_KEY);
+    assert_eq!(copy_btn.role, "button");
+    assert_eq!(
+        copy_btn.label.as_deref(),
+        Some("Copy source, Build latency")
+    );
+    press(&mut opened.rt, VIEWER_COPY_SOURCE_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.copied.borrow().as_slice(), [authored]);
+    assert_eq!(text_of(&opened.rt, VIEWER_STATUS_KEY), "Copied source");
+
+    // Save as HTML inside expanded viewer reports export errors without opening a Save dialog.
+    press(&mut opened.rt, VIEWER_SAVE_HTML_KEY);
+    settle(&mut opened.rt);
+    let exports = visual_export_fetches(&mut replies);
+    assert_eq!(exports.len(), 1);
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualExportFetched {
+            request: exports[0].0,
+            result: Err(VisualExportFailure::Refused("Permission denied".to_owned())),
+        },
+    );
+    settle(&mut opened.rt);
+    assert!(opened.recorded.save_requests.borrow().is_empty());
+    assert_eq!(text_of(&opened.rt, VIEWER_STATUS_KEY), "Permission denied");
+
+    // Toggling back switches cleanly to still preview mode.
+    press(&mut opened.rt, VIEWER_VIEW_SOURCE_KEY);
+    settle(&mut opened.rt);
+    assert_eq!(
+        element(&opened.rt, VIEWER_VIEW_SOURCE_KEY).label.as_deref(),
+        Some("View source, Build latency")
+    );
+    assert!(find(&opened.rt, VIEWER_IMAGE_KEY).is_some());
 }

@@ -37,8 +37,16 @@ fn the_slash_list_ranks_as_it_always_has() {
     assert_eq!(
         offered("mo"),
         [
-            "models", "move", "options", "connect", "pair", "relay", "new", "compact", "metrics",
-            "rename"
+            "models",
+            "move",
+            "options",
+            "connect",
+            "pair",
+            "relay",
+            "new",
+            "export-visual",
+            "compact",
+            "metrics"
         ]
     );
     assert_eq!(
@@ -67,8 +75,12 @@ fn the_slash_list_ranks_as_it_always_has() {
             "update"
         ]
     );
-    assert_eq!(offered("x"), ["exit", "context", "worktree", "compact"]);
-    assert_eq!(offered("exit"), ["exit", "worktree"]);
+    assert_eq!(
+        offered("x"),
+        ["exit", "export-visual", "context", "worktree", "compact"]
+    );
+    assert_eq!(offered("export"), ["export-visual"]);
+    assert_eq!(offered("exit"), ["exit", "worktree", "export-visual"]);
     assert_eq!(offered("approvals"), ["posture"], "found by its alias");
     assert!(offered("zzzz").is_empty());
 }

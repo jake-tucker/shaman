@@ -1392,6 +1392,7 @@ impl SessionStore {
             }
             if let Some(previews) = &state.visual_previews {
                 previews.discard_for_session(*doomed_id);
+                previews.delete_exports_for_session(*doomed_id);
             }
             state.scheduled_compactions.forget(*doomed_id);
             state.agent_moves.remove(doomed_id);

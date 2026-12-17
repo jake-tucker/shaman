@@ -787,6 +787,10 @@ pub enum SemanticCommandId {
     VisualRestart,
     /// Closes the published visual preview viewer and restores focus.
     VisualViewerClose,
+    /// Exports a published visual as a standalone offline HTML file.
+    VisualSaveHtml,
+    /// Inspects the authored HTML source of a published visual.
+    VisualViewSource,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1279,6 +1283,8 @@ impl SemanticCommandId {
             Self::VisualOpen => "visual.open",
             Self::VisualRestart => "visual.restart",
             Self::VisualViewerClose => "visual.viewer.close",
+            Self::VisualSaveHtml => "visual.export.html",
+            Self::VisualViewSource => "visual.source.view",
         }
     }
 }

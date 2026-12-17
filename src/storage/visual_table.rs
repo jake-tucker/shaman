@@ -32,6 +32,18 @@ pub(crate) struct NewVisualAsset {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// Complete immutable published visual document and all bound captured assets
+/// read atomically for standalone offline HTML export (`#1238`, `#1211`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PublishedVisualBundle {
+    pub(crate) visual_id: VisualId,
+    pub(crate) title: String,
+    pub(crate) description: String,
+    pub(crate) measurements: VisualMeasurements,
+    pub(crate) document_html: Vec<u8>,
+    pub(crate) assets: Vec<NewVisualAsset>,
+}
+
 /// Complete immutable visual record to persist atomically in SQLite before
 /// `publish_visual` returns its [`VisualId`] and `shaman-visual` reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -350,6 +362,115 @@ impl StorageRepository {
                 .first::<(String, Vec<u8>)>(&mut connection)
                 .optional()
                 .map_err(|error| StorageError::Read(error.to_string()))
+        })
+        .await
+    }
+
+    /// Reads the complete immutable document and all bound captured assets for
+    /// one published visual owned by `session_id` in one consistent read so
+    /// standalone HTML export never rereads source files or observes partial
+    /// asset sets.
+    pub(crate) async fn published_visual_bundle(
+        &self,
+        session_id: SessionId,
+        visual_id: VisualId,
+    ) -> Result<Option<PublishedVisualBundle>, StorageError> {
+        let path = self.database_path.clone();
+        on_blocking_task("read published visual export bundle", move || {
+            let mut connection = super::connect(&path)?;
+            let row = session_visuals::table
+                .filter(session_visuals::id.eq(visual_id.as_str()))
+                .filter(session_visuals::session_id.eq(session_id.to_string()))
+                .select((
+                    session_visuals::id,
+                    session_visuals::title,
+                    session_visuals::description,
+                    session_visuals::viewport_width,
+                    session_visuals::content_width,
+                    session_visuals::content_height,
+                    session_visuals::captured_height,
+                    session_visuals::truncated,
+                    session_visuals::horizontal_overflow,
+                    session_visuals::document_html,
+                ))
+                .first::<(
+                    String,
+                    String,
+                    String,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i32,
+                    i32,
+                    Vec<u8>,
+                )>(&mut connection)
+                .optional()
+                .map_err(|error| StorageError::Read(error.to_string()))?;
+
+            let Some((
+                id,
+                title,
+                description,
+                viewport_width,
+                content_width,
+                content_height,
+                captured_height,
+                truncated,
+                horizontal_overflow,
+                document_html,
+            )) = row
+            else {
+                return Ok(None);
+            };
+
+            let asset_rows =
+                session_visual_assets::table
+                    .inner_join(visual_asset_blobs::table.on(
+                        session_visual_assets::content_hash.eq(visual_asset_blobs::content_hash),
+                    ))
+                    .filter(session_visual_assets::visual_id.eq(&id))
+                    .order(session_visual_assets::asset_key.asc())
+                    .select((
+                        session_visual_assets::asset_key,
+                        session_visual_assets::content_hash,
+                        visual_asset_blobs::mime_type,
+                        visual_asset_blobs::bytes,
+                    ))
+                    .load::<(String, String, String, Vec<u8>)>(&mut connection)
+                    .map_err(|error| StorageError::Read(error.to_string()))?;
+
+            let Some(parsed_id) = VisualId::parse(&id) else {
+                return Err(StorageError::Read(format!(
+                    "stored visual id is invalid: {id}"
+                )));
+            };
+
+            let assets = asset_rows
+                .into_iter()
+                .map(|(key, content_hash, mime_type, bytes)| NewVisualAsset {
+                    key,
+                    content_hash,
+                    mime_type,
+                    bytes,
+                })
+                .collect();
+
+            Ok(Some(PublishedVisualBundle {
+                visual_id: parsed_id,
+                title,
+                description,
+                measurements: VisualMeasurements {
+                    viewport_width: u32::try_from(viewport_width).unwrap_or(0),
+                    content_width: u32::try_from(content_width).unwrap_or(0),
+                    content_height: u32::try_from(content_height).unwrap_or(0),
+                    captured_height: u32::try_from(captured_height).unwrap_or(0),
+                    truncated: truncated != 0,
+                    horizontal_overflow: horizontal_overflow != 0,
+                },
+                document_html,
+                assets,
+            }))
         })
         .await
     }
