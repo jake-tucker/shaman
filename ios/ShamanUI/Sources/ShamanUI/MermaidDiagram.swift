@@ -583,6 +583,7 @@ struct WorkAgentBlocksView: View {
   var resolveMarkdown: (@MainActor () -> String?)?
   var scopeID: String?
   var toggles: MermaidToggleStore?
+  var onOpenVisual: (@MainActor (String) -> Void)?
   @ScaledMetric(relativeTo: .subheadline) private var em: CGFloat = 15
 
   var body: some View {
@@ -602,7 +603,8 @@ struct WorkAgentBlocksView: View {
           diagram: block.diagram,
           diagramID: scopeID.map { "\($0):\(block.id)" } ?? block.id,
           resolveMarkdown: resolveMarkdown,
-          mermaidToggles: toggles)
+          mermaidToggles: toggles,
+          onOpenVisual: onOpenVisual)
       }
     }
     .font(.subheadline)

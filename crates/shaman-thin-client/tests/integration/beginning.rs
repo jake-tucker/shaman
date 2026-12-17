@@ -92,7 +92,7 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
             ItemKind::Turn { .. } => "card".to_owned(),
             ItemKind::Error { .. } => "error".to_owned(),
             ItemKind::Compaction { .. } => "compaction".to_owned(),
-            ItemKind::Visual { title, .. } => format!("visual: {title}"),
+            ItemKind::Visual { preview, .. } => format!("visual: {}", preview.title),
         })
         .collect()
 }

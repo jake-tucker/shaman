@@ -354,6 +354,24 @@ final class LiveOpenedSession: OpenedSession {
     session.messageMarkdown(message: message)
   }
 
+  func visualSummary(_ visualID: String) async throws(VisualFetchError) -> VisualSummary {
+    try await visual { try await session.visualSummary(visualId: visualID) }
+  }
+
+  func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+    try await visual { try await session.visualStill(visualId: visualID) }
+  }
+
+  private func visual<T>(_ fetch: () async throws -> T) async throws(VisualFetchError) -> T {
+    do {
+      return try await fetch()
+    } catch let error as VisualFetchError {
+      throw error
+    } catch {
+      throw .Failed(message: "This phone could not load the visual preview: \(error)")
+    }
+  }
+
   func send(_ text: String) async throws(ActError) {
     try await acted { try await session.send(text: text) }
   }

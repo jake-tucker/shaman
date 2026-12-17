@@ -118,7 +118,10 @@ pub use session::{
     TreeListener, WatchAction, WorkListener,
 };
 pub use tree::{SubagentTree, TreeButton, TreeRow};
-pub use visuals::{VisualAsset, VisualFetchError, VisualPayload, VisualSummary};
+pub use visuals::{
+    VisualAsset, VisualFetchError, VisualPayload, VisualPreview, VisualSummary, VisualWords,
+    prepare_visual_preview, visual_viewport_description, visual_words, visual_zoom_percent,
+};
 pub use window::ThinClientWindow;
 pub use work::{
     ActivityDetail, BodyStyle, DetailSection, Fact, Tap, TurnWork, WorkItem, WorkKind, WorkRow,

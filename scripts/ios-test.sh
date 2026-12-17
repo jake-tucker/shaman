@@ -44,7 +44,7 @@ set -euo pipefail
 # does for no test.
 columns=(AsideTests AsideWaitsTests NoticeTests NothingOpenTests PairingColumnTests PlaceBesideTests SidebarTests)
 one_column=(OneColumnTests)
-turning=(PlaceTests TurningTests MermaidViewerTurningTests)
+turning=(PlaceTests TurningTests MermaidViewerTurningTests VisualViewerTurningTests)
 simulators=(pro duo pro-max)
 row_of() {
   case "$1" in

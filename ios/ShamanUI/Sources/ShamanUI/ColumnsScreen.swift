@@ -69,7 +69,10 @@ struct ColumnsScreen: View {
         },
         aside: AnyView(AsideScreen(stack: stack)),
         handed: {
-          [notices, arming, scanner, mermaidActions, mermaidStatusStands, mermaidViewer = stack.mermaidViewer] screen in
+          [
+            notices, arming, scanner, mermaidActions, mermaidStatusStands,
+            mermaidViewer = stack.mermaidViewer, visualViewer = stack.visualViewer
+          ] screen in
           AnyView(
             screen
               .environment(notices)
@@ -77,7 +80,8 @@ struct ColumnsScreen: View {
               .environment(\.codeScanner, scanner)
               .environment(\.mermaidActions, mermaidActions)
               .environment(\.mermaidStatusStands, mermaidStatusStands)
-              .environment(\.mermaidViewer, mermaidViewer))
+              .environment(\.mermaidViewer, mermaidViewer)
+              .environment(\.visualViewer, visualViewer))
         })
     )
     // Each column keeps its own screens clear of the display's edges and the keyboard.
@@ -92,6 +96,14 @@ struct ColumnsScreen: View {
       }
       .environment(\.mermaidActions, mermaidActions)
       .environment(\.mermaidStatusStands, mermaidStatusStands)
+    }
+    .fullScreenCover(
+      item: Bindable(stack.visualViewer).presented,
+      onDismiss: { stack.visualViewer.handleCoverDismissed() }
+    ) { presentation in
+      VisualViewerScreen(presentation: presentation) {
+        stack.visualViewer.dismiss()
+      }
     }
     .task { await model.follow(restoring: restoring) }
     .onChange(of: stack.openSession, initial: true) { _, route in

@@ -172,7 +172,9 @@ fn approval(turn: TurnId, subject: ApprovalSubject) -> Activity {
 fn row_of(work: &TurnWork, index: usize) -> &WorkRow {
     match &work.items[index].kind {
         WorkKind::Row { row } => row,
-        WorkKind::AgentMessage { .. } => panic!("a row at {index}: {work:?}"),
+        WorkKind::AgentMessage { .. } | WorkKind::Visual { .. } => {
+            panic!("a row at {index}: {work:?}")
+        }
     }
 }
 
@@ -183,6 +185,7 @@ fn read_as(work: &TurnWork) -> Vec<String> {
         .map(|item| match &item.kind {
             WorkKind::Row { row } => format!("row: {}", row.title),
             WorkKind::AgentMessage { markdown, .. } => format!("agent: {markdown}"),
+            WorkKind::Visual { preview } => format!("visual: {}", preview.title),
         })
         .collect()
 }

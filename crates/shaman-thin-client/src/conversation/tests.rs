@@ -225,9 +225,9 @@ fn read_as(items: &[ConversationItem]) -> Vec<String> {
             ItemKind::Error { text } => format!("error: {text}"),
             ItemKind::Compaction { words, .. } => format!("compaction: {words}"),
             ItemKind::Refused { words, .. } => format!("refused: {words}"),
-            ItemKind::Visual {
-                title, description, ..
-            } => format!("visual: {title} — {description}"),
+            ItemKind::Visual { preview, .. } => {
+                format!("visual: {} — {}", preview.title, preview.description)
+            }
         })
         .collect()
 }
@@ -648,12 +648,13 @@ fn the_model_that_answered_is_named_where_it_differs_from_the_one_selected() {
         truncated: false,
         author: None,
     };
+    let empty = SessionVisuals::default();
     assert_eq!(
-        models(&message_items(&attributed("auto", "gpt-5.5"))),
+        models(&message_items(&attributed("auto", "gpt-5.5"), &empty)),
         [Some("auto · gpt-5.5")]
     );
     assert_eq!(
-        models(&message_items(&attributed("gpt-5.5", "gpt-5.5"))),
+        models(&message_items(&attributed("gpt-5.5", "gpt-5.5"), &empty)),
         [None]
     );
 }
@@ -877,8 +878,9 @@ fn a_bubble_says_what_its_message_carried_beside_its_text() {
         truncated: false,
         author: None,
     };
+    let empty = SessionVisuals::default();
     assert_eq!(
-        message_items(&message)[0].kind,
+        message_items(&message, &empty)[0].kind,
         ItemKind::UserMessage {
             text: "$review this".to_owned(),
             note: Some("review".to_owned()),
@@ -887,7 +889,7 @@ fn a_bubble_says_what_its_message_carried_beside_its_text() {
     );
     message.skill_invocations.clear();
     assert_eq!(
-        message_items(&message)[0].kind,
+        message_items(&message, &empty)[0].kind,
         ItemKind::UserMessage {
             text: "$review this".to_owned(),
             note: None,
@@ -989,7 +991,7 @@ fn a_turn_standing_as_a_newer_server_says_is_held_open_and_a_sender_it_names_rea
         .find(|message| message.id == unknown)
         .unwrap();
     assert_eq!(
-        read_as(&message_items(message)),
+        read_as(&message_items(message, &SessionVisuals::default())),
         ["agent: From someone unknown"]
     );
 }
@@ -1080,18 +1082,38 @@ fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates
             "user: Compare charts",
             "card: Worked for 3s",
             "agent: Final: [Chart B](shaman-visual://vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+            "visual: Chart B — Chart summarizing Chart B.",
             "visual: Chart A — Chart summarizing Chart A.",
         ]
     );
-    assert_eq!(items[3].id, format!("visual:{pub_a}"));
-    assert_eq!(
-        items[3].kind,
-        ItemKind::Visual {
-            visual_id: "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            title: "Chart A".to_owned(),
-            description: "Chart summarizing Chart A.".to_owned(),
-        }
+    assert!(
+        items[3]
+            .id
+            .ends_with("#visual:vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb#0"),
+        "placed visual carries stable message-scoped visual id: {}",
+        items[3].id
     );
+    assert!(matches!(
+        &items[3].kind,
+        ItemKind::Visual {
+            preview,
+            message: Some(_),
+            model: None,
+        } if preview.visual_id == "vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            && preview.title == "Chart B"
+            && preview.description == "Chart summarizing Chart B."
+    ));
+    assert_eq!(items[4].id, format!("visual:{pub_a}"));
+    assert!(matches!(
+        &items[4].kind,
+        ItemKind::Visual {
+            preview,
+            message: None,
+            model: None,
+        } if preview.visual_id == "vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            && preview.title == "Chart A"
+            && preview.description == "Chart summarizing Chart A."
+    ));
 
     // Failed turn: unplaced visual appears at turn end after the terminal Error.
     let t2 = built.turn(TurnStatus::Failed, 4_000, Some(5_000));
@@ -1106,7 +1128,7 @@ fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates
 
     let items = built.read();
     assert_eq!(
-        read_as(&items[4..]),
+        read_as(&items[5..]),
         [
             "user: Try again",
             "card: Failed after 5s",
@@ -1114,13 +1136,302 @@ fn settled_turns_preserve_unplaced_visuals_outside_turn_cards_without_duplicates
             "visual: Chart C — Chart summarizing Chart C.",
         ]
     );
-    assert_eq!(items[7].id, format!("visual:{pub_c}"));
-    assert_eq!(
-        items[7].kind,
+    assert_eq!(items[8].id, format!("visual:{pub_c}"));
+    assert!(matches!(
+        &items[8].kind,
         ItemKind::Visual {
-            visual_id: "vis_cccccccccccccccccccccccccccccccc".to_owned(),
-            title: "Chart C".to_owned(),
-            description: "Chart summarizing Chart C.".to_owned(),
-        }
+            preview,
+            message: None,
+            model: None,
+        } if preview.visual_id == "vis_cccccccccccccccccccccccccccccccc"
+            && preview.title == "Chart C"
+            && preview.description == "Chart summarizing Chart C."
+    ));
+}
+
+#[test]
+fn streaming_visual_placement_keeps_stable_ids_renders_unresolved_as_labels_and_avoids_duplicates()
+{
+    use shaman_protocol::{PublishVisualResult, VisualId, VisualMeasurements};
+
+    let mut built = Built::new();
+    let t1 = built.turn(TurnStatus::Active, 1_000, None);
+    built.user(t1, "Show regional latency");
+
+    let vis_a = VisualId::parse("vis_11111111111111111111111111111111").expect("valid");
+    let vis_b = VisualId::parse("vis_22222222222222222222222222222222").expect("valid");
+    let result_a = PublishVisualResult {
+        visual_id: vis_a,
+        title: "Latency chart".to_owned(),
+        description: "Regional P50 and P95 latency.".to_owned(),
+        measurements: VisualMeasurements {
+            viewport_width: 960,
+            content_width: 960,
+            content_height: 600,
+            captured_height: 600,
+            truncated: false,
+            horizontal_overflow: false,
+        },
+        markdown_reference: "[Latency chart](shaman-visual://vis_11111111111111111111111111111111)"
+            .to_owned(),
+        document_bytes: 2048,
+        still_bytes: 16384,
+        assets: Vec::new(),
+    };
+    let result_b = PublishVisualResult {
+        visual_id: vis_b,
+        title: "Error budget".to_owned(),
+        description: "Remaining monthly error budget.".to_owned(),
+        measurements: VisualMeasurements {
+            viewport_width: 960,
+            content_width: 960,
+            content_height: 2000,
+            captured_height: 1200,
+            truncated: true,
+            horizontal_overflow: false,
+        },
+        markdown_reference: "[Error budget](shaman-visual://vis_22222222222222222222222222222222)"
+            .to_owned(),
+        document_bytes: 2048,
+        still_bytes: 16384,
+        assets: Vec::new(),
+    };
+    for (id_suffix, res) in [("a", &result_a), ("b", &result_b)] {
+        let id = ActivityId::new();
+        built.snapshot.activities.push(Activity::ToolCall {
+            id,
+            turn_id: t1,
+            name: "publish_visual".to_owned(),
+            server: Some("shaman".to_owned()),
+            input: format!(r#"{{"preview_id":"pv_{id_suffix}"}}"#),
+            input_truncated: false,
+            output: serde_json::to_string(res).expect("serialize"),
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+            status: ActivityStatus::Completed,
+        });
+        built
+            .snapshot
+            .transcript
+            .push(TranscriptItem::Activity { activity_id: id });
+    }
+
+    // 1. Streaming chunk with partial URI does NOT emit ItemKind::Visual yet.
+    let msg_id = MessageId::new();
+    built.snapshot.messages.push(Message {
+        id: msg_id,
+        turn_id: t1,
+        role: MessageRole::Agent,
+        content: "Intro paragraph.\n\n[Latency chart](shaman-visual://vis_11111111".to_owned(),
+        status: MessageStatus::Streaming,
+        attachments: Vec::new(),
+        pictures: Vec::new(),
+        truncated: false,
+        author: None,
+        skill_invocations: Vec::new(),
+        model: None,
+    });
+    built
+        .snapshot
+        .transcript
+        .push(TranscriptItem::Message { message_id: msg_id });
+
+    let mut cuts = Cuts::default();
+    let chunk1 = conversation(&built.snapshot, &mut cuts);
+    assert!(
+        !chunk1
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::Visual { .. })),
+        "incomplete streaming URI must not place a visual prematurely"
     );
+
+    // 2. Link completes while still streaming: visual placed inline; unplaced
+    //    visual B stays hidden until turn settles.
+    built.snapshot.messages.last_mut().unwrap().content = concat!(
+        "Intro paragraph.\n\n",
+        "[Latency chart](shaman-visual://vis_11111111111111111111111111111111)\n\n",
+        "[Foreign chart](shaman-visual://vis_ffffffffffffffffffffffffffffffff)"
+    )
+    .to_owned();
+    let chunk2 = conversation(&built.snapshot, &mut cuts);
+    let visual_id_chunk2 = chunk2
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Visual { preview, .. }
+                if preview.visual_id == "vis_11111111111111111111111111111111" =>
+            {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .expect("placed inline once link completes");
+    assert!(
+        !chunk2.iter().any(|item| matches!(
+            &item.kind,
+            ItemKind::Visual { preview, .. }
+                if preview.visual_id == "vis_22222222222222222222222222222222"
+        )),
+        "unplaced visual waits for turn settlement"
+    );
+    assert!(
+        chunk2.iter().any(|item| matches!(
+            &item.kind,
+            ItemKind::AgentBlock { markdown, .. }
+                if markdown == "Foreign chart" && !markdown.contains("shaman-visual:")
+        )),
+        "unresolved foreign reference renders as safe readable label"
+    );
+
+    // 3. More prose streams after the placed visual -> visual keeps the exact
+    //    same ConversationItem.id so SwiftUI does not tear down its cell.
+    built
+        .snapshot
+        .messages
+        .last_mut()
+        .unwrap()
+        .content
+        .push_str("\n\nClosing takeaways.");
+    let chunk3 = conversation(&built.snapshot, &mut cuts);
+    let visual_id_chunk3 = chunk3
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Visual { preview, .. }
+                if preview.visual_id == "vis_11111111111111111111111111111111" =>
+            {
+                Some(item.id.clone())
+            }
+            _ => None,
+        })
+        .expect("still placed inline");
+    assert_eq!(visual_id_chunk2, visual_id_chunk3);
+
+    // 4. Turn settles: placed visual A stays inline (once), unplaced visual B
+    //    appears outside the folded Turn card (once) with truncated note.
+    built.snapshot.messages.last_mut().unwrap().status = MessageStatus::Completed;
+    built.snapshot.turns[0].status = TurnStatus::Completed;
+    built.snapshot.turns[0].settled_at = Some(SessionTimestamp(2_000));
+    let settled = conversation(&built.snapshot, &mut cuts);
+    let visual_ids: Vec<&str> = settled
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Visual { preview, .. } => Some(preview.visual_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        visual_ids,
+        [
+            "vis_11111111111111111111111111111111",
+            "vis_22222222222222222222222222222222",
+        ],
+        "no duplicate visuals after settlement"
+    );
+    let unplaced_preview = settled
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Visual {
+                preview,
+                message: None,
+                ..
+            } => Some(preview),
+            _ => None,
+        })
+        .expect("unplaced preview present");
+    assert!(unplaced_preview.truncated);
+    assert!(unplaced_preview.truncated_note.is_some());
+    assert_eq!(unplaced_preview.expand_label, "Expand, Error budget");
+}
+
+#[test]
+fn intermediate_agent_message_visual_renders_in_turn_work_and_unresolved_stays_plain() {
+    use shaman_protocol::{PublishVisualResult, VisualId, VisualMeasurements};
+
+    let mut built = Built::new();
+    let t1 = built.turn(TurnStatus::Completed, 1_000, Some(3_000));
+    built.user(t1, "Draft a benchmark chart");
+    let vis_a = VisualId::parse("vis_33333333333333333333333333333333").expect("valid");
+    let result_a = PublishVisualResult {
+        visual_id: vis_a,
+        title: "Draft chart".to_owned(),
+        description: "Intermediate chart.".to_owned(),
+        measurements: VisualMeasurements {
+            viewport_width: 800,
+            content_width: 800,
+            content_height: 450,
+            captured_height: 450,
+            truncated: false,
+            horizontal_overflow: false,
+        },
+        markdown_reference: "[Draft chart](shaman-visual://vis_33333333333333333333333333333333)"
+            .to_owned(),
+        document_bytes: 2048,
+        still_bytes: 16384,
+        assets: Vec::new(),
+    };
+    let pub_id = ActivityId::new();
+    built.snapshot.activities.push(Activity::ToolCall {
+        id: pub_id,
+        turn_id: t1,
+        name: "publish_visual".to_owned(),
+        server: Some("shaman".to_owned()),
+        input: r#"{"preview_id":"pv_1"}"#.to_owned(),
+        input_truncated: false,
+        output: serde_json::to_string(&result_a).expect("serialize"),
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+        status: ActivityStatus::Completed,
+    });
+    built.snapshot.transcript.push(TranscriptItem::Activity {
+        activity_id: pub_id,
+    });
+    built.agent(
+        t1,
+        concat!(
+            "Checking draft:\n\n",
+            "[Draft chart](shaman-visual://vis_33333333333333333333333333333333)\n\n",
+            "[Missing](shaman-visual://vis_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)"
+        ),
+    );
+    built.agent(t1, "Final answer without inline chart.");
+
+    let work = crate::work::turn_work(
+        Ok(&built.snapshot),
+        Some(&t1.to_string()),
+        "remote",
+        &crate::tree::Pairings::default(),
+    );
+    assert!(
+        work.items.iter().any(|item| matches!(
+            &item.kind,
+            crate::work::WorkKind::Visual { preview }
+                if preview.visual_id == "vis_33333333333333333333333333333333"
+                    && preview.title == "Draft chart"
+        )),
+        "intermediate placed visual appears in Turn work: {:?}",
+        work.items
+    );
+    assert!(
+        work.items.iter().any(|item| matches!(
+            &item.kind,
+            crate::work::WorkKind::AgentMessage { markdown, .. }
+                if markdown == "Missing" && !markdown.contains("shaman-visual:")
+        )),
+        "unresolved visual in Turn work degrades to plain label"
+    );
+    // And in main conversation, Draft chart is still preserved outside folded work!
+    let conv = built.read();
+    assert!(conv.iter().any(|item| matches!(
+        &item.kind,
+        ItemKind::Visual {
+            preview,
+            message: None,
+            ..
+        } if preview.visual_id == "vis_33333333333333333333333333333333"
+    )));
 }

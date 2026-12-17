@@ -20,6 +20,7 @@ struct TurnWorkScreen: View {
   /// The Turn whose work that is.
   @State private var shown: String?
   @Environment(\.asideAppearances) private var appearances
+  @Environment(\.visualViewer) private var visualViewer
 
   var body: some View {
     ScrollViewReader { list in
@@ -69,9 +70,17 @@ struct TurnWorkScreen: View {
             blocks: blocks,
             resolveMarkdown: { session.messageMarkdown(for: item.id) ?? markdown },
             scopeID: item.id,
-            toggles: session.mermaidToggles
+            toggles: session.mermaidToggles,
+            onOpenVisual: { visualID in
+              session.openVisual(id: visualID, using: visualViewer ?? session.visualViewer)
+            }
           )
           .accessibilityIdentifier("work.agentMessage")
+        case .visual(let preview):
+          VisualPreviewCard(
+            preview: preview, originID: item.id, stillStore: session.visualStills
+          )
+          .accessibilityIdentifier("work.visual")
         }
       }
     }

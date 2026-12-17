@@ -26,6 +26,7 @@ struct SessionScreen: View {
   /// The Session an entry of the tree handed back, shown once its sheet has gone.
   @State private var chosen: String?
   @Environment(\.mermaidViewer) private var environmentMermaidViewer
+  @Environment(\.visualViewer) private var environmentVisualViewer
   @Environment(\.mermaidActions) private var mermaidActions
   @Environment(\.mermaidStatusStands) private var mermaidStatusStands
 
@@ -33,10 +34,15 @@ struct SessionScreen: View {
     environmentMermaidViewer ?? stack?.mermaidViewer ?? model.mermaidViewer
   }
 
+  private var activeVisualViewer: VisualViewerCoordinator {
+    environmentVisualViewer ?? stack?.visualViewer ?? model.visualViewer
+  }
+
   var body: some View {
     ConversationView(
       model: model, turnInAside: { stack?.turnInAside(of: model) }, push: { pushed in stack?.lead(to: pushed) },
-      mermaidViewer: activeMermaidViewer, mermaidActions: mermaidActions, mermaidStatusStands: mermaidStatusStands
+      mermaidViewer: activeMermaidViewer, visualViewer: activeVisualViewer, mermaidActions: mermaidActions,
+      mermaidStatusStands: mermaidStatusStands
     )
     .composerFoot(
       model.frame.flatMap { $0.bar == nil && $0.composer == nil && $0.withheld == nil ? nil : $0 }, pose: stack?.pose
@@ -181,6 +187,20 @@ struct SessionScreen: View {
       .environment(\.mermaidActions, mermaidActions)
       .environment(\.mermaidStatusStands, mermaidStatusStands)
     }
+    .fullScreenCover(
+      item: Binding(
+        get: { environmentVisualViewer == nil && stack == nil ? model.visualViewer.presented : nil },
+        set: { value in
+          if value == nil {
+            model.visualViewer.dismiss()
+          }
+        }),
+      onDismiss: { model.visualViewer.handleCoverDismissed() }
+    ) { presentation in
+      VisualViewerScreen(presentation: presentation) {
+        model.visualViewer.dismiss()
+      }
+    }
     .task { await model.follow() }
   }
 
@@ -212,6 +232,7 @@ private struct ConversationView: View {
   /// Pushes what a row leads to over the Session's screen.
   let push: (Pushed) -> Void
   let mermaidViewer: MermaidViewerCoordinator
+  let visualViewer: VisualViewerCoordinator
   let mermaidActions: MermaidActionHandlers
   let mermaidStatusStands: Duration
 
@@ -223,6 +244,7 @@ private struct ConversationView: View {
     let turnInAside = turnInAside
     let push = push
     let mermaidViewer = mermaidViewer
+    let visualViewer = visualViewer
     let mermaidActions = mermaidActions
     let mermaidStatusStands = mermaidStatusStands
     GeometryReader { column in
@@ -231,6 +253,7 @@ private struct ConversationView: View {
         case .item(let item):
           ItemView(item: item, route: model.route, model: model, turnInAside: turnInAside, push: push)
             .environment(\.mermaidViewer, mermaidViewer)
+            .environment(\.visualViewer, visualViewer)
             .environment(\.mermaidActions, mermaidActions)
             .environment(\.mermaidStatusStands, mermaidStatusStands)
         case .queued(let queued):
@@ -493,6 +516,7 @@ private struct ItemView: View {
   let model: SessionModel
   let turnInAside: () -> String?
   let push: (Pushed) -> Void
+  @Environment(\.visualViewer) private var visualViewer
 
   var body: some View {
     switch item.kind {
@@ -522,7 +546,10 @@ private struct ItemView: View {
     case .agentBlock(let message, let kind, _, let markdown, let agentModel, let diagram):
       AgentBlockView(
         kind: kind, markdown: markdown, model: agentModel, diagram: diagram, diagramID: item.id,
-        resolveMarkdown: { model.messageMarkdown(for: message) }, mermaidToggles: model.mermaidToggles)
+        resolveMarkdown: { model.messageMarkdown(for: message) }, mermaidToggles: model.mermaidToggles,
+        onOpenVisual: { visualID in
+          model.openVisual(id: visualID, using: visualViewer ?? model.visualViewer)
+        })
     case .turn(let card):
       // The card leads to the Turn's work.
       let marked = turnInAside() == card.work
@@ -577,21 +604,9 @@ private struct ItemView: View {
           .accessibilityElement(children: .combine)
           .accessibilityIdentifier("session.compaction")
       }
-    case .visual(_, let title, let description):
-      VStack(alignment: .leading, spacing: 4) {
-        Text(verbatim: title)
-          .font(.subheadline.weight(.semibold))
-        if !description.isEmpty {
-          Text(verbatim: description)
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
-      }
-      .padding(10)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-      .accessibilityElement(children: .combine)
-      .accessibilityIdentifier("session.visual")
+    case .visual(let preview, _, let agentModel):
+      VisualPreviewCard(
+        preview: preview, originID: item.id, stillStore: model.visualStills, model: agentModel)
     }
   }
 }
@@ -1118,6 +1133,10 @@ final class SessionModel {
   let mermaidToggles = MermaidToggleStore()
   /// Fallback Mermaid viewer coordinator used when `SessionScreen` is hosted standalone without `ColumnsScreen`.
   let mermaidViewer = MermaidViewerCoordinator()
+  /// Bounded loader and cache for published visual still previews in this Session, fetched through `OpenedSession`.
+  let visualStills: VisualStillStore
+  /// Fallback visual viewer coordinator used when `SessionScreen` is hosted standalone without `ColumnsScreen`.
+  let visualViewer = VisualViewerCoordinator()
   /// What the composer's field holds, each change of which the core is handed, written over the version of the
   /// draft it last heard of.
   var text: String {
@@ -1186,6 +1205,9 @@ final class SessionModel {
     self.core = core
     self.failureStands = failureStands
     self.opened = opened
+    self.visualStills = VisualStillStore { (visualID: String) async throws(VisualFetchError) in
+      try await opened.visualStill(visualID)
+    }
     let draft = core.draft(for: session)
     text = draft.text
     draftVersion = draft.version
@@ -1410,8 +1432,20 @@ final class SessionModel {
   }
 
   private func followFrame() async {
+    var wasUnreachable = false
+    var wasWithheld = false
     for await frame in opened.frame() {
       self.frame = frame
+      let isUnreachable = frame.composer?.unreachable != nil
+      let isWithheld = frame.withheld != nil
+      if wasUnreachable && !isUnreachable {
+        visualStills.retryTransientFailures()
+      }
+      if wasWithheld && !isWithheld {
+        visualStills.retryForbiddenFailures()
+      }
+      wasUnreachable = isUnreachable
+      wasWithheld = isWithheld
       forgetSettled(frame)
       if frame.gone != nil {
         whenGone?()
@@ -1448,7 +1482,11 @@ final class SessionModel {
       reading = Task { [weak self, opened] in
         for await change in opened.conversation() {
           guard let self, !Task.isCancelled else { return }
+          let wasRead = conversation.read
           conversation.take(change)
+          if !wasRead && conversation.read {
+            visualStills.retryRecoverableFailures()
+          }
           if whenGone != nil, conversation.read {
             whenGone = nil
           }
@@ -1518,8 +1556,24 @@ final class SessionModel {
     }
   }
 
+  /// Opens the expanded still viewer for a known published visual in this Session when invoked from a `shaman-visual:`
+  /// link inside an agent block.
+  func openVisual(id visualID: String, using coordinator: VisualViewerCoordinator) {
+    guard
+      let match = conversation.rows.first(where: { item in
+        if case .visual(let preview, _, _) = item.kind {
+          return preview.visualId == visualID
+        }
+        return false
+      }),
+      case .visual(let preview, _, _) = match.kind
+    else { return }
+    coordinator.open(originID: match.id, preview: preview, stillStore: visualStills)
+  }
+
   /// Ends the Session in the core, as its screen is popped.
   func close() {
+    visualStills.cancelAll()
     opened.close()
   }
 }

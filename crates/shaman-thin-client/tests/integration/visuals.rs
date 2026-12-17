@@ -26,7 +26,7 @@ use shaman::{
         VisualPreviewRunner,
     },
 };
-use shaman_thin_client::{ItemKind, PairingOutcome, VisualFetchError};
+use shaman_thin_client::{ItemKind, PairingOutcome, VisualFetchError, WorkKind};
 
 use crate::support::{self, Gate, Phone, SCRIPTED, Script, ServingServer};
 
@@ -269,10 +269,13 @@ async fn thin_client_reopens_visual_without_creator_filesystem_enforces_isolatio
             items.iter().any(|item| {
                 matches!(
                     &item.kind,
-                    ItemKind::Visual { visual_id, title, description }
-                        if visual_id == pub_a.visual_id.as_str()
-                            && title == "Quarterly report"
-                            && description.contains("revenue and latency")
+                    ItemKind::Visual {
+                        preview,
+                        message: None,
+                        ..
+                    } if preview.visual_id == pub_a.visual_id.as_str()
+                        && preview.title == "Quarterly report"
+                        && preview.description.contains("revenue and latency")
                 )
             })
         })
@@ -556,12 +559,22 @@ async fn thin_client_reads_visual_beyond_picture_limit_and_handles_protocol_comp
             items.iter().any(|item| {
                 matches!(
                     &item.kind,
-                    ItemKind::AgentBlock { markdown, .. }
-                        if markdown.contains("[Dense chart](shaman-visual://")
+                    ItemKind::Visual {
+                        preview,
+                        message: Some(_),
+                        ..
+                    } if preview.visual_id == published.visual_id.as_str()
+                        && preview.title == "Dense chart"
                 )
             })
         })
         .await;
+    let visual_count = older_conv
+        .items
+        .iter()
+        .filter(|item| matches!(&item.kind, ItemKind::Visual { .. }))
+        .count();
+    assert_eq!(visual_count, 1, "placed visual is not duplicated");
     assert!(
         older_conv
             .items
@@ -651,6 +664,257 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
     assert!(
         matches!(&forbidden, VisualFetchError::Forbidden { message } if plain(message)),
         "{forbidden:?}"
+    );
+
+    open.session.close();
+    phone.shutdown();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thin_client_streams_inline_visual_placement_settles_unplaced_visuals_and_keeps_turn_work_clean()
+ {
+    let server = ServingServer::start_with_visual_runner(
+        "thin-visuals-streaming",
+        ControlledRunner::small(),
+    )
+    .await;
+    let phone = Phone::new();
+    pair_at(&phone, &server, server.serving_address(), "desk").await;
+
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let ws = holder.path().join(SCRIPTED);
+    std::fs::create_dir_all(&ws).expect("create workspace");
+
+    let _session_id = server.begin(&ws, "Stream charts and settle").await;
+    let script = server.script().await;
+    let mut broker = server.broker().await;
+
+    let pv_placed = preview_id_of(
+        &broker
+            .call(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<!doctype html><main><p>Placed chart</p></main>" }),
+            )
+            .await,
+    );
+    let pub_placed = publish_result_of(
+        &broker
+            .call(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_placed.as_str(),
+                    "title": "Latency by region",
+                    "description": "P50 and P95 latency across regions.",
+                }),
+            )
+            .await,
+    );
+    let pv_unplaced = preview_id_of(
+        &broker
+            .call(
+                PREVIEW_VISUAL_TOOL,
+                json!({ "html": "<!doctype html><main><p>Unplaced chart</p></main>" }),
+            )
+            .await,
+    );
+    let pub_unplaced = publish_result_of(
+        &broker
+            .call(
+                PUBLISH_VISUAL_TOOL,
+                json!({
+                    "preview_id": pv_unplaced.as_str(),
+                    "title": "Error budget",
+                    "description": "Unplaced visual preserved outside folded work.",
+                }),
+            )
+            .await,
+    );
+
+    let listing = phone.listing_until(|l| l.active.len() == 1).await;
+    let open = phone.open(&listing.active[0].session);
+
+    // Emit both publish_visual calls in an active Turn, then stream the answer
+    // across multiple chunks starting with an incomplete visual URI.
+    for (suffix, published) in [("placed", &pub_placed), ("unplaced", &pub_unplaced)] {
+        let call_id = ProviderActivityId::new(format!("pub-{suffix}"));
+        let args = json!({ "title": published.title });
+        for event in [
+            ProviderEvent::ToolCallStarted {
+                activity_id: call_id.clone(),
+                server: Some("shaman".to_owned()),
+                name: PUBLISH_VISUAL_TOOL.to_owned(),
+                input: Some(ToolCallInput::of(
+                    Some("shaman"),
+                    PUBLISH_VISUAL_TOOL,
+                    &args,
+                )),
+                read: None,
+            },
+            ProviderEvent::ToolCallOutputDelta {
+                activity_id: call_id.clone(),
+                content: serde_json::to_string(published).expect("encode publish result"),
+            },
+            ProviderEvent::ToolCallCompleted {
+                activity_id: call_id,
+                status: ProviderToolCallStatus::Completed,
+                omitted_parts: 0,
+                pictures: ToolCallPictures::new(),
+            },
+        ] {
+            script
+                .send(Ok(event.into()))
+                .expect("scripted Session accepts tool event");
+        }
+    }
+
+    // Stream an intermediate chunk with a partial URI: must NOT place yet.
+    let partial_prefix = &pub_placed.markdown_reference[..pub_placed.markdown_reference.len() - 6];
+    script
+        .send(Ok(ProviderEvent::AgentMessageStarted.into()))
+        .expect("start streaming message");
+    script
+        .send(Ok(ProviderEvent::AgentMessageDelta {
+            content: format!("Summary:\n\n{partial_prefix}"),
+        }
+        .into()))
+        .expect("stream partial URI");
+    let streaming_partial = open
+        .conversation_until(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::AgentBlock { markdown, .. } if markdown.contains("Summary:")
+                )
+            })
+        })
+        .await;
+    assert!(
+        !streaming_partial
+            .items
+            .iter()
+            .any(|item| matches!(&item.kind, ItemKind::Visual { .. })),
+        "partial streaming URI must not place a visual prematurely"
+    );
+
+    // Complete the link and append an unresolved foreign visual reference while
+    // the Turn is still active.
+    let remainder = &pub_placed.markdown_reference[pub_placed.markdown_reference.len() - 6..];
+    script
+        .send(Ok(ProviderEvent::AgentMessageDelta {
+            content: format!(
+                "{remainder}\n\n[Missing foreign visual](shaman-visual://vis_ffffffffffffffffffffffffffffffff)\n\nClosing notes."
+            ),
+        }
+        .into()))
+        .expect("stream completed link");
+    let streaming_placed = open
+        .conversation_until(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::Visual {
+                        preview,
+                        message: Some(_),
+                        ..
+                    } if preview.visual_id == pub_placed.visual_id.as_str()
+                )
+            })
+        })
+        .await;
+    let placed_item_id = streaming_placed
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Visual {
+                preview,
+                message: Some(_),
+                ..
+            } if preview.visual_id == pub_placed.visual_id.as_str() => Some(item.id.clone()),
+            _ => None,
+        })
+        .expect("placed visual id");
+    assert!(
+        !streaming_placed.items.iter().any(|item| matches!(
+            &item.kind,
+            ItemKind::Visual { preview, .. }
+                if preview.visual_id == pub_unplaced.visual_id.as_str()
+        )),
+        "unplaced visual stays hidden until the Turn settles"
+    );
+    assert!(
+        streaming_placed.items.iter().any(|item| matches!(
+            &item.kind,
+            ItemKind::AgentBlock { markdown, .. }
+                if markdown == "Missing foreign visual" && !markdown.contains("shaman-visual:")
+        )),
+        "unresolved visual reference renders as plain readable label"
+    );
+
+    // Settle the Turn: placed visual keeps its exact item id, unplaced visual
+    // appears outside the folded Turn card, and there are zero duplicates.
+    script
+        .send(Ok(ProviderEvent::AgentMessageCompleted.into()))
+        .expect("complete message");
+    script
+        .send(Ok(ProviderEvent::TurnCompleted.into()))
+        .expect("complete turn");
+    let settled = open
+        .conversation_until(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::Visual {
+                        preview,
+                        message: None,
+                        ..
+                    } if preview.visual_id == pub_unplaced.visual_id.as_str()
+                )
+            })
+        })
+        .await;
+    let settled_visuals: Vec<(&str, &str, bool)> = settled
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Visual {
+                preview, message, ..
+            } => Some((
+                item.id.as_str(),
+                preview.visual_id.as_str(),
+                message.is_some(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled_visuals,
+        vec![
+            (placed_item_id.as_str(), pub_placed.visual_id.as_str(), true),
+            (settled_visuals[1].0, pub_unplaced.visual_id.as_str(), false),
+        ],
+        "placed visual stays inline with stable id and unplaced visual settles once outside folded work"
+    );
+
+    // Turn work stays clean: shows publish_visual rows without duplicating the
+    // final answer or injecting raw HTML.
+    let turn_work_id = settled
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Turn { card } => Some(card.work.clone()),
+            _ => None,
+        })
+        .expect("turn card present");
+    let work = open.work(&turn_work_id);
+    let turn_work = work.until(|work| work.items.len() >= 2).await;
+    assert_eq!(turn_work.items.len(), 2);
+    assert!(
+        turn_work
+            .items
+            .iter()
+            .all(|item| matches!(&item.kind, WorkKind::Row { .. })),
+        "Turn work stays clean with only the publish_visual tool rows"
     );
 
     open.session.close();

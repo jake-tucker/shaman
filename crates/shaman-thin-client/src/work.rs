@@ -15,8 +15,11 @@
 //! only while their screen is up, attached to the open Session they were
 //! pushed from.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
+use shaman_client_model::visuals::{
+    MessageVisualSegmentKind, may_mention_visual_uri, segment_agent_message_visuals,
+};
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, Approval, ApprovalOutcome, ApprovalSubject, Author,
     CommandAction, CompactionTrigger, Decision, FileChange, MessageRole, MessageStatus, Question,
@@ -25,12 +28,14 @@ use shaman_protocol::{
 use shaman_text::ansi::{AnsiScanner, FragmentRole};
 
 use crate::{
-    blocks::{AgentBlock, agent_blocks},
+    blocks::{AgentBlock, AgentBlockKind, agent_blocks},
     conversation::{
-        Entry, Read, Tone, TurnOutcome, compact_count, compaction_words, humanized_duration,
+        Entry, Read, Tone, TurnOutcome, compact_count, compaction_words,
+        escape_plain_markdown_label, humanized_duration,
     },
     providers::Providers,
     tree::{Naming, Pairings, Reached},
+    visuals::VisualPreview,
 };
 
 /// A Turn's work, on the screen its card pushes.
@@ -67,6 +72,8 @@ pub enum WorkKind {
         blocks: Vec<AgentBlock>,
         streaming: bool,
     },
+    /// A published visual placed inline inside an intermediate Agent Message.
+    Visual { preview: VisualPreview },
 }
 
 /// One Activity among a Turn's work.
@@ -286,10 +293,10 @@ pub(crate) fn turn_work(
             card.line
         }
     };
-    let items = read
-        .work(turn.id)
-        .filter_map(|entry| match entry {
-            Entry::Activity(activity) => Some(WorkItem {
+    let mut items = Vec::new();
+    for entry in read.work(turn.id) {
+        match entry {
+            Entry::Activity(activity) => items.push(WorkItem {
                 id: format!("activity:{}", activity.id()),
                 kind: WorkKind::Row {
                     row: spawned_where(
@@ -312,20 +319,88 @@ pub(crate) fn turn_work(
             Entry::Message(message) => match message.role {
                 MessageRole::Agent | MessageRole::Unknown => {
                     let id = format!("message:{}", message.id);
-                    let blocks = agent_blocks(&id, &message.content);
-                    Some(WorkItem {
-                        id,
-                        kind: WorkKind::AgentMessage {
-                            markdown: message.content.clone(),
-                            blocks,
-                            streaming: message.status == MessageStatus::Streaming,
-                        },
-                    })
+                    let streaming = message.status == MessageStatus::Streaming;
+                    if !may_mention_visual_uri(&message.content) {
+                        let blocks = agent_blocks(&id, &message.content);
+                        items.push(WorkItem {
+                            id,
+                            kind: WorkKind::AgentMessage {
+                                markdown: message.content.clone(),
+                                blocks,
+                                streaming,
+                            },
+                        });
+                    } else {
+                        let segments =
+                            segment_agent_message_visuals(&message.content, read.visuals());
+                        let mut part_index = 0usize;
+                        let mut visual_counts: HashMap<String, usize> = HashMap::new();
+                        for segment in segments {
+                            match segment.kind {
+                                MessageVisualSegmentKind::Markdown(segment_md) => {
+                                    let part_id = if part_index == 0 {
+                                        id.clone()
+                                    } else {
+                                        format!("{id}#part:{part_index}")
+                                    };
+                                    let blocks = agent_blocks(&part_id, &segment_md);
+                                    part_index += 1;
+                                    items.push(WorkItem {
+                                        id: part_id,
+                                        kind: WorkKind::AgentMessage {
+                                            markdown: segment_md,
+                                            blocks,
+                                            streaming,
+                                        },
+                                    });
+                                }
+                                MessageVisualSegmentKind::Visual(placed) => {
+                                    let vid = placed.visual.visual_id.as_str().to_owned();
+                                    let occurrence = *visual_counts
+                                        .entry(vid.clone())
+                                        .and_modify(|n| *n += 1)
+                                        .or_insert(0);
+                                    let preview = VisualPreview::from_published(
+                                        &placed.visual,
+                                        Some(&placed.label),
+                                    );
+                                    items.push(WorkItem {
+                                        id: format!("{id}#visual:{vid}#{occurrence}"),
+                                        kind: WorkKind::Visual { preview },
+                                    });
+                                }
+                                MessageVisualSegmentKind::Unresolved(unresolved) => {
+                                    let label = escape_plain_markdown_label(&unresolved.label);
+                                    let part_id = if part_index == 0 {
+                                        id.clone()
+                                    } else {
+                                        format!("{id}#part:{part_index}")
+                                    };
+                                    part_index += 1;
+                                    let block = AgentBlock {
+                                        id: format!("{part_id}#0"),
+                                        kind: AgentBlockKind::Paragraph,
+                                        holds: Vec::new(),
+                                        markdown: label.clone(),
+                                        diagram: None,
+                                    };
+                                    items.push(WorkItem {
+                                        id: part_id,
+                                        kind: WorkKind::AgentMessage {
+                                            markdown: label,
+                                            blocks: vec![block],
+                                            streaming,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
-                MessageRole::User | MessageRole::Delegation(_) => None,
+                MessageRole::User | MessageRole::Delegation(_) => {}
             },
-        })
-        .collect::<Vec<_>>();
+        }
+    }
     let empty = items.is_empty().then(|| {
         if turn.status.is_open() {
             NOTHING_YET.to_owned()
