@@ -139,39 +139,9 @@ impl fmt::Debug for VisualDocumentBundle {
 }
 
 /// Why a published visual's HTML document or captured assets could not be
-/// fetched for interactive display.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum VisualDocumentFailure {
-    /// The visual or its Session no longer exists on the owning Server.
-    NotFound,
-    /// The visual document or one of its assets exceeded the published visual
-    /// size bound.
-    TooLarge,
-    /// The Server refused the request (for example, lacking read capability or
-    /// too old to serve visual documents).
-    Refused(String),
-    /// The owning Server could not be reached or did not answer.
-    Unanswered,
-}
-
-impl VisualDocumentFailure {
-    /// Whether this failure was a transient connection or timeout failure that
-    /// should be cleared automatically once the owning Server reconnects.
-    pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Unanswered)
-    }
-
-    /// Concise reader-facing explanation when interactive content cannot load.
-    pub fn message(&self) -> &str {
-        match self {
-            Self::NotFound => "This visual is no longer available on its server.",
-            Self::TooLarge => "This visual exceeds the 25 MiB visual size limit.",
-            Self::Refused(message) if !message.is_empty() => message.as_str(),
-            Self::Refused(_) => "Could not load interactive visual.",
-            Self::Unanswered => "Could not reach the server to load this interactive visual.",
-        }
-    }
-}
+/// fetched for interactive display (shares the same fetch failure taxonomy as
+/// [`VisualStillFailure`]).
+pub type VisualDocumentFailure = VisualStillFailure;
 
 /// Whether `uri` uses the `shaman-visual:` URI scheme (regardless of case or
 /// whether its visual ID suffix is valid). Clients must never hand any

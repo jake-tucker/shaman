@@ -5,7 +5,7 @@
 //! owning Server (`GET /v1/sessions/{session_id}/visuals/{visual_id}/still` via
 //! [`RuntimeRequest::FetchVisualStill`]), held in a bounded in-memory byte
 //! cache ([`HeldImages`]), and decoded on the window's waker-backed Rune
-//! [`ImageCache`]. When the platform [`host::VisualHost`] is available and can
+//! [`ImageCache`]. When the platform [`crate::os::VisualHost`] is available and can
 //! enforce isolation, visible inline visuals also fetch their immutable HTML
 //! document and captured assets (`RuntimeRequest::FetchVisualDocument`), mount
 //! into a window-scoped Rune [`NativeView`], receive live CSS theme variable
@@ -43,9 +43,11 @@ use shaman_protocol::{
     VisualMeasurements,
 };
 
-use self::host::{HostedVisual, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest};
 use self::theme_css::VisualThemeCss;
 use crate::chords::is_mac_quit_or_close;
+use crate::os::{
+    HostedVisual, VisualHost, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest,
+};
 use crate::pictures::viewer;
 use crate::pictures::{Decoding, HeldImages, PictureState};
 use crate::run::Ask;
@@ -213,10 +215,23 @@ struct VisibleVisualCard {
     initial_size: [f32; 2],
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum LiveVisualStatus {
+    /// Rune's [`NativeView`] slot is placed inside the reserved card frame so
+    /// its platform container attaches and receives its real measured non-zero
+    /// size before [`VisualHost::mount`] constructs the web view.
+    AwaitingContainer {
+        title: String,
+        initial_size: [f32; 2],
+    },
+    /// Native web view is mounted inside the sized container and hidden while
+    /// initial navigation completes (stored still stays visible).
     Loading,
+    /// Initial navigation finished and the live interactive web view is
+    /// revealed over the card's reserved frame.
     Ready,
+    /// Isolation or web content execution failed; native view is torn down and
+    /// the card fails closed to its stored still preview.
     Failed(String),
 }
 
@@ -225,6 +240,8 @@ struct LiveVisualInstance {
     slot: NativeView,
     hosted: Option<Box<dyn HostedVisual>>,
     status: LiveVisualStatus,
+    #[cfg(any(debug_assertions, test))]
+    scene_seeded: bool,
 }
 
 /// Window-owned published visual still cache, immutable document bundle cache,
@@ -326,12 +343,20 @@ impl VisualStore {
         self.failures.get(key).map(|(message, _)| message.as_str())
     }
 
-    /// Returns the mounted Rune [`NativeView`] slot for `card_key` once its
-    /// isolated web view has finished loading and is ready to display.
-    pub(crate) fn live_slot_if_ready(&self, card_key: &str) -> Option<NativeView> {
+    /// Returns the Rune [`NativeView`] slot for `card_key` and whether its
+    /// isolated web view is ready to be revealed (`false` while awaiting the
+    /// sized container or loading, `true` once ready; `None` if not mounted or
+    /// failed closed).
+    pub(crate) fn live_slot(&self, card_key: &str) -> Option<(NativeView, bool)> {
         let instances = self.live_instances.borrow();
         let instance = instances.get(card_key)?;
-        (instance.status == LiveVisualStatus::Ready).then(|| instance.slot.clone())
+        match instance.status {
+            LiveVisualStatus::AwaitingContainer { .. } | LiveVisualStatus::Loading => {
+                Some((instance.slot.clone(), false))
+            }
+            LiveVisualStatus::Ready => Some((instance.slot.clone(), true)),
+            LiveVisualStatus::Failed(_) => None,
+        }
     }
 
     /// Whether `card_key` currently has a ready live interactive instance.
@@ -339,7 +364,7 @@ impl VisualStore {
         let instances = self.live_instances.borrow();
         instances
             .get(card_key)
-            .is_some_and(|instance| instance.status == LiveVisualStatus::Ready)
+            .is_some_and(|instance| matches!(instance.status, LiveVisualStatus::Ready))
     }
 
     /// Synchronizes documented `--shaman-*` CSS variables to every mounted live
@@ -466,6 +491,224 @@ impl VisualStore {
     /// Checks background Rune decodes that completed since the last frame.
     pub(crate) fn poll_decoded(&mut self) -> bool {
         self.held.poll_decoded()
+    }
+
+    /// Stages newly fetched visible cards into sized [`NativeView`] containers,
+    /// mounts isolated web views once their platform containers are ready,
+    /// drains lifecycle events, and tears down instances when the host is
+    /// unavailable or the open Session changes.
+    pub(crate) fn poll_live(
+        &mut self,
+        open_session: Option<&SessionReference>,
+        host: &mut dyn VisualHost,
+        theme: Theme,
+        fallback_form: Form,
+    ) -> bool {
+        let mut changed = false;
+
+        // Drop live instances belonging to a closed or switched Session.
+        {
+            let mut instances = self.live_instances.borrow_mut();
+            let before = instances.len();
+            instances.retain(|_, instance| open_session == Some(&instance.key.session));
+            if instances.len() != before {
+                drop(instances);
+                self.bump_live_revision();
+                changed = true;
+            }
+        }
+
+        if host.availability() != VisualHostAvailability::Available {
+            let mut instances = self.live_instances.borrow_mut();
+            let before = instances.len();
+            #[cfg(any(debug_assertions, test))]
+            instances.retain(|_, instance| instance.scene_seeded);
+            #[cfg(not(any(debug_assertions, test)))]
+            instances.clear();
+            if instances.len() != before {
+                drop(instances);
+                self.bump_live_revision();
+                changed = true;
+            }
+            return changed;
+        }
+
+        // First promote awaiting slots whose platform containers have been laid
+        // out and attached to the window so `mount` sees non-zero measured bounds.
+        let ready_to_mount: Vec<(
+            String,
+            VisualKey,
+            String,
+            [f32; 2],
+            NativeView,
+            VisualDocumentBundle,
+        )> = {
+            let instances = self.live_instances.borrow();
+            instances
+                .iter()
+                .filter_map(|(card_key, instance)| {
+                    let LiveVisualStatus::AwaitingContainer {
+                        title,
+                        initial_size,
+                    } = &instance.status
+                    else {
+                        return None;
+                    };
+                    if !host.ready_to_mount(&instance.slot) {
+                        return None;
+                    }
+                    let bundle = self.doc_bundles.get(&instance.key)?.clone();
+                    Some((
+                        card_key.clone(),
+                        instance.key.clone(),
+                        title.clone(),
+                        *initial_size,
+                        instance.slot.clone(),
+                        bundle,
+                    ))
+                })
+                .collect()
+        };
+
+        if !ready_to_mount.is_empty() {
+            let theme_css = self.current_or_build_theme(theme, fallback_form);
+            for (card_key, key, title, initial_size, slot, bundle) in ready_to_mount {
+                let wake: Arc<dyn Fn() + Send + Sync> =
+                    self.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+                let request = VisualMountRequest {
+                    key,
+                    title,
+                    bundle,
+                    theme: theme_css.clone(),
+                    initial_size,
+                };
+                let mounted = host.mount(&slot, request, wake);
+                let mut instances = self.live_instances.borrow_mut();
+                if let Some(instance) = instances.get_mut(&card_key) {
+                    match mounted {
+                        Ok(hosted) => {
+                            instance.hosted = Some(hosted);
+                            instance.status = LiveVisualStatus::Loading;
+                        }
+                        Err(reason) => {
+                            instance.hosted = None;
+                            instance.status = LiveVisualStatus::Failed(reason);
+                        }
+                    }
+                }
+                drop(instances);
+                self.bump_live_revision();
+                changed = true;
+            }
+        }
+
+        // Next stage newly ready visible cards into `AwaitingContainer` so Rune
+        // lays out and attaches their `NativeView` slot at its reserved frame
+        // before `VisualHost::mount` runs on the following frame.
+        let to_stage: Vec<VisibleVisualCard> = {
+            let instances = self.live_instances.borrow();
+            self.visible_cards
+                .iter()
+                .filter(|card| {
+                    open_session == Some(&card.key.session)
+                        && !instances.contains_key(&card.card_key)
+                        && self.doc_bundles.contains_key(&card.key)
+                })
+                .cloned()
+                .collect()
+        };
+
+        if !to_stage.is_empty() {
+            {
+                let mut instances = self.live_instances.borrow_mut();
+                for card in to_stage {
+                    instances.insert(
+                        card.card_key,
+                        LiveVisualInstance {
+                            key: card.key,
+                            slot: NativeView::new(),
+                            hosted: None,
+                            status: LiveVisualStatus::AwaitingContainer {
+                                title: card.title,
+                                initial_size: card.initial_size,
+                            },
+                            #[cfg(any(debug_assertions, test))]
+                            scene_seeded: false,
+                        },
+                    );
+                }
+            }
+            self.bump_live_revision();
+            if let Some(waker) = &self.waker {
+                waker();
+            }
+            changed = true;
+        }
+
+        // Drain readiness / failure events from mounted web views.
+        let mut status_changed = false;
+        {
+            let mut instances = self.live_instances.borrow_mut();
+            for instance in instances.values_mut() {
+                let events = match instance.hosted.as_mut() {
+                    Some(hosted) => hosted.poll_events(),
+                    None => continue,
+                };
+                for event in events {
+                    match event {
+                        VisualInstanceEvent::Ready => {
+                            if let Some(hosted) = instance.hosted.as_mut() {
+                                hosted.set_revealed(true);
+                            }
+                            if !matches!(instance.status, LiveVisualStatus::Ready) {
+                                instance.status = LiveVisualStatus::Ready;
+                                status_changed = true;
+                            }
+                        }
+                        VisualInstanceEvent::Failed(reason) => {
+                            // Fail closed: tear down the native web view and fall back to the still.
+                            instance.hosted = None;
+                            instance.status = LiveVisualStatus::Failed(reason);
+                            status_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if status_changed {
+            self.bump_live_revision();
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Restarts the mounted live visual at `card_key`, hiding the native web
+    /// view back behind the stored still until its reload finishes.
+    pub(crate) fn restart_live(
+        &mut self,
+        card_key: &str,
+        theme: Theme,
+        fallback_form: Form,
+    ) -> bool {
+        let theme_css = self.current_or_build_theme(theme, fallback_form);
+        let restarted = {
+            let mut instances = self.live_instances.borrow_mut();
+            if let Some(instance) = instances.get_mut(card_key)
+                && let Some(hosted) = instance.hosted.as_mut()
+            {
+                hosted.set_revealed(false);
+                hosted.restart(&theme_css);
+                instance.status = LiveVisualStatus::Loading;
+                true
+            } else {
+                false
+            }
+        };
+        if restarted {
+            self.bump_live_revision();
+        }
+        restarted
     }
 
     /// Clears in-flight fetches, transient failures, live interactive
@@ -619,6 +862,28 @@ impl VisualStore {
         self.bump_live_revision();
     }
 
+    /// Seeds a ready live interactive visual slot for debug scenes (`--snap`)
+    /// and headless tests without launching a platform web view.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn seed_live_scene(
+        &mut self,
+        card_key: String,
+        session: SessionReference,
+        visual_id: VisualId,
+    ) {
+        self.live_instances.borrow_mut().insert(
+            card_key,
+            LiveVisualInstance {
+                key: VisualKey { session, visual_id },
+                slot: NativeView::new(),
+                hosted: None,
+                status: LiveVisualStatus::Ready,
+                scene_seeded: true,
+            },
+        );
+        self.bump_live_revision();
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_all_decoded(&mut self) {
         self.held.wait_all_decoded();
@@ -738,25 +1003,8 @@ impl Window {
             return false;
         };
         let fallback_form = self.pinned().unwrap_or(Form::Light);
-        let theme_css = self
-            .visuals
-            .current_or_build_theme(self.theme, fallback_form);
-        let restarted = {
-            let mut instances = self.visuals.live_instances.borrow_mut();
-            if let Some(instance) = instances.get_mut(&card_key)
-                && let Some(hosted) = instance.hosted.as_mut()
-            {
-                hosted.restart(&theme_css);
-                instance.status = LiveVisualStatus::Loading;
-                true
-            } else {
-                false
-            }
-        };
-        if restarted {
-            self.visuals.bump_live_revision();
-        }
-        restarted
+        self.visuals
+            .restart_live(&card_key, self.theme, fallback_form)
     }
 
     /// Closes the visual still viewer and restores keyboard focus to the
@@ -786,119 +1034,13 @@ impl Window {
             self.visuals.close_viewer_quietly();
             changed = true;
         }
-
-        // Drop live instances belonging to a closed or switched Session.
-        {
-            let mut instances = self.visuals.live_instances.borrow_mut();
-            let before = instances.len();
-            instances.retain(|_, instance| open_session.as_ref() == Some(&instance.key.session));
-            if instances.len() != before {
-                drop(instances);
-                self.visuals.bump_live_revision();
-                changed = true;
-            }
-        }
-
-        if self.services.visual_host.availability() != VisualHostAvailability::Available {
-            if !self.visuals.live_instances.borrow().is_empty() {
-                self.visuals.live_instances.borrow_mut().clear();
-                self.visuals.bump_live_revision();
-                changed = true;
-            }
-            return changed;
-        }
-
-        // Mount newly ready visible cards that do not yet have a live instance.
-        let to_mount: Vec<(VisibleVisualCard, VisualDocumentBundle)> = {
-            let instances = self.visuals.live_instances.borrow();
-            self.visuals
-                .visible_cards
-                .iter()
-                .filter(|card| {
-                    open_session.as_ref() == Some(&card.key.session)
-                        && !instances.contains_key(&card.card_key)
-                })
-                .filter_map(|card| {
-                    let bundle = self.visuals.doc_bundles.get(&card.key)?.clone();
-                    Some((card.clone(), bundle))
-                })
-                .collect()
-        };
-
-        if !to_mount.is_empty() {
-            let fallback_form = self.pinned().unwrap_or(Form::Light);
-            let theme_css = self
-                .visuals
-                .current_or_build_theme(self.theme, fallback_form);
-            for (card, bundle) in to_mount {
-                let slot = NativeView::new();
-                let wake: Arc<dyn Fn() + Send + Sync> = self
-                    .visuals
-                    .waker
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(|| {}));
-                let request = VisualMountRequest {
-                    key: card.key.clone(),
-                    title: card.title,
-                    bundle,
-                    theme: theme_css.clone(),
-                    initial_size: card.initial_size,
-                };
-                let instance = match self.services.visual_host.mount(&slot, request, wake) {
-                    Ok(hosted) => LiveVisualInstance {
-                        key: card.key,
-                        slot,
-                        hosted: Some(hosted),
-                        status: LiveVisualStatus::Loading,
-                    },
-                    Err(reason) => LiveVisualInstance {
-                        key: card.key,
-                        slot,
-                        hosted: None,
-                        status: LiveVisualStatus::Failed(reason),
-                    },
-                };
-                self.visuals
-                    .live_instances
-                    .borrow_mut()
-                    .insert(card.card_key, instance);
-                self.visuals.bump_live_revision();
-                changed = true;
-            }
-        }
-
-        // Drain readiness / failure events from mounted web views.
-        let mut status_changed = false;
-        {
-            let mut instances = self.visuals.live_instances.borrow_mut();
-            for instance in instances.values_mut() {
-                let events = match instance.hosted.as_mut() {
-                    Some(hosted) => hosted.poll_events(),
-                    None => continue,
-                };
-                for event in events {
-                    match event {
-                        VisualInstanceEvent::Ready => {
-                            if instance.status != LiveVisualStatus::Ready {
-                                instance.status = LiveVisualStatus::Ready;
-                                status_changed = true;
-                            }
-                        }
-                        VisualInstanceEvent::Failed(reason) => {
-                            // Fail closed: tear down the native web view and fall back to the still.
-                            instance.hosted = None;
-                            instance.status = LiveVisualStatus::Failed(reason);
-                            status_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if status_changed {
-            self.visuals.bump_live_revision();
-            changed = true;
-        }
-
+        let fallback_form = self.pinned().unwrap_or(Form::Light);
+        changed |= self.visuals.poll_live(
+            open_session.as_ref(),
+            self.services.visual_host.as_mut(),
+            self.theme,
+            fallback_form,
+        );
         changed
     }
 
@@ -1082,7 +1224,7 @@ pub(crate) fn inline_card(
     };
     let [max_w, preview_h] = measured_inline_frame(&visual.measurements, window.viewport[1]);
     let accessible_image_label = format!("{display_title} — {}", visual.description);
-    let live_slot = window.visuals.live_slot_if_ready(card_key);
+    let live_slot = window.visuals.live_slot(card_key);
 
     let open_session = session.clone();
     let open_visual = visual.clone();
@@ -1146,7 +1288,7 @@ pub(crate) fn inline_card(
     }
     header = header.child(expand);
 
-    let body = if let Some(slot) = live_slot {
+    let body = if let Some((slot, true)) = live_slot {
         el().key(inline_live_key(card_key))
             .w_full()
             .max_w(max_w)
@@ -1158,7 +1300,7 @@ pub(crate) fn inline_card(
             .native_view(&slot)
     } else {
         let preview_key = inline_preview_key(card_key);
-        match window.visuals.state_of(&key) {
+        let still_preview = match window.visuals.state_of(&key) {
             PictureState::Ready(image) => {
                 let press_session = session.clone();
                 let press_visual = visual.clone();
@@ -1248,6 +1390,27 @@ pub(crate) fn inline_card(
                     })
                     .child(Spinner::new().size(16.0).color(kit.c.icon_muted).build(kit))
             }
+        };
+        if let Some((slot, false)) = live_slot {
+            // Keep the NativeView slot attached inside the reserved measured
+            // frame while loading (inert for input/Tab; native web view hidden
+            // via `set_revealed(false)`) so the web view loads at real non-zero
+            // dimensions while the stored still remains visible and clickable.
+            el().w_full()
+                .max_w(max_w)
+                .h(preview_h)
+                .child(still_preview)
+                .child(
+                    el().key(inline_live_key(card_key))
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .radius(kit.radius.md)
+                        .inert()
+                        .native_view(&slot),
+                )
+        } else {
+            still_preview
         }
     };
 

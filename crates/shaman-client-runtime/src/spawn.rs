@@ -20,8 +20,8 @@ use shaman_client_model::{
     session::AttachFailure,
     submission::{CreationAttempt, PreparationAttempt, PreparationFailure},
     visuals::{
-        VisualCapturedAsset, VisualDocumentBundle, VisualDocumentFailure, VisualDocumentRequest,
-        VisualStillBytes, VisualStillFailure, VisualStillRequest,
+        VisualCapturedAsset, VisualDocumentBundle, VisualDocumentRequest, VisualStillBytes,
+        VisualStillFailure, VisualStillRequest,
     },
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
     worktree_picker::CheckoutRemovalId,
@@ -1981,6 +1981,37 @@ pub(crate) fn spawn_forge_media(
     })
 }
 
+fn classify_visual_fetch_error(error: &anyhow::Error) -> VisualStillFailure {
+    if error.downcast_ref::<PayloadTooLarge>().is_some() {
+        return VisualStillFailure::TooLarge;
+    }
+    match error.downcast_ref::<SessionError>() {
+        Some(refusal)
+            if matches!(
+                refusal.code,
+                SessionErrorCode::VisualNotFound | SessionErrorCode::SessionNotFound
+            ) =>
+        {
+            VisualStillFailure::NotFound
+        }
+        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
+            VisualStillFailure::TooLarge
+        }
+        Some(refusal)
+            if matches!(
+                refusal.code,
+                SessionErrorCode::PairingConnectionFailed
+                    | SessionErrorCode::PairingOutcomeUnknown
+                    | SessionErrorCode::ServerUnreachable
+            ) =>
+        {
+            VisualStillFailure::Unanswered
+        }
+        Some(refusal) => VisualStillFailure::Refused(refusal.message.clone()),
+        None => VisualStillFailure::Unanswered,
+    }
+}
+
 /// Fetches the captured still preview bytes for one published visual owned by
 /// `session_id` through `commands`.
 pub(crate) fn spawn_visual_still(
@@ -2001,36 +2032,7 @@ pub(crate) fn spawn_visual_still(
                     "could not fetch published visual still: {}",
                     refusal.map_or("its server didn't answer with it", |refusal| &refusal.message)
                 );
-                Err(if error.downcast_ref::<PayloadTooLarge>().is_some() {
-                    VisualStillFailure::TooLarge
-                } else {
-                    match refusal {
-                        Some(refusal)
-                            if matches!(
-                                refusal.code,
-                                SessionErrorCode::VisualNotFound
-                                    | SessionErrorCode::SessionNotFound
-                            ) =>
-                        {
-                            VisualStillFailure::NotFound
-                        }
-                        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
-                            VisualStillFailure::TooLarge
-                        }
-                        Some(refusal)
-                            if matches!(
-                                refusal.code,
-                                SessionErrorCode::PairingConnectionFailed
-                                    | SessionErrorCode::PairingOutcomeUnknown
-                                    | SessionErrorCode::ServerUnreachable
-                            ) =>
-                        {
-                            VisualStillFailure::Unanswered
-                        }
-                        Some(refusal) => VisualStillFailure::Refused(refusal.message.clone()),
-                        None => VisualStillFailure::Unanswered,
-                    }
-                })
+                Err(classify_visual_fetch_error(&error))
             }
         };
         let _ = arrivals.send(Arrival::Answer(RuntimeEvent::VisualStillFetched {
@@ -2038,37 +2040,6 @@ pub(crate) fn spawn_visual_still(
             result,
         }));
     })
-}
-
-fn classify_visual_document_error(error: &anyhow::Error) -> VisualDocumentFailure {
-    if error.downcast_ref::<PayloadTooLarge>().is_some() {
-        return VisualDocumentFailure::TooLarge;
-    }
-    match error.downcast_ref::<SessionError>() {
-        Some(refusal)
-            if matches!(
-                refusal.code,
-                SessionErrorCode::VisualNotFound | SessionErrorCode::SessionNotFound
-            ) =>
-        {
-            VisualDocumentFailure::NotFound
-        }
-        Some(refusal) if refusal.code == SessionErrorCode::VisualTooLarge => {
-            VisualDocumentFailure::TooLarge
-        }
-        Some(refusal)
-            if matches!(
-                refusal.code,
-                SessionErrorCode::PairingConnectionFailed
-                    | SessionErrorCode::PairingOutcomeUnknown
-                    | SessionErrorCode::ServerUnreachable
-            ) =>
-        {
-            VisualDocumentFailure::Unanswered
-        }
-        Some(refusal) => VisualDocumentFailure::Refused(refusal.message.clone()),
-        None => VisualDocumentFailure::Unanswered,
-    }
 }
 
 /// Fetches the immutable HTML document and all bound captured assets for one
@@ -2091,7 +2062,7 @@ pub(crate) fn spawn_visual_document(
                         %visual_id,
                         "could not fetch published visual summary: {error}"
                     );
-                    classify_visual_document_error(&error)
+                    classify_visual_fetch_error(&error)
                 })?;
             let (_, html) = commands
                 .fetch_visual_document(session_id, &visual_id)
@@ -2102,7 +2073,7 @@ pub(crate) fn spawn_visual_document(
                         %visual_id,
                         "could not fetch published visual document: {error}"
                     );
-                    classify_visual_document_error(&error)
+                    classify_visual_fetch_error(&error)
                 })?;
 
             let mut fetched_by_hash: std::collections::HashMap<
@@ -2125,7 +2096,7 @@ pub(crate) fn spawn_visual_document(
                                     content_hash = %binding.content_hash,
                                     "could not fetch published visual asset: {error}"
                                 );
-                                classify_visual_document_error(&error)
+                                classify_visual_fetch_error(&error)
                             })?;
                         let mime = if binding.mime_type.is_empty() {
                             content_type

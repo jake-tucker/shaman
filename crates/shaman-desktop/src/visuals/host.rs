@@ -1,27 +1,16 @@
-//! Reusable desktop interactive visual hosting interface and strict virtual
-//! origin isolation policy (`#1228`, `#1211`).
+//! Pure platform-agnostic isolation policy and in-memory resource resolver for
+//! interactive desktop visuals (`#1228`, `#1211`).
 //!
 //! Platform backends — macOS `WKWebView` (`#1228`), Windows WebView2 (`#1229`),
-//! supported Linux hosts (`#1230`), the fail-closed unavailable fallback, and
-//! the headless recording stand-in — implement [`VisualHost`] and
-//! [`HostedVisual`]. Every backend consumes [`VisualResourceResolver`],
+//! and supported Linux hosts (`#1230`) — implement [`crate::os::VisualHost`]
+//! and [`crate::os::HostedVisual`] while sharing [`VisualResourceResolver`],
 //! [`VISUAL_CSP_HEADER`], and [`allow_navigation`] so isolation rules are
 //! uniform and unit-tested on every platform.
 
-#[cfg(any(debug_assertions, test))]
-use std::cell::RefCell;
 use std::collections::HashMap;
-#[cfg(any(debug_assertions, test))]
-use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::NativeView;
-#[cfg(any(debug_assertions, test))]
-use rune::NativeViewId;
 use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
-
-use super::VisualKey;
-use super::theme_css::VisualThemeCss;
 
 /// Internal custom URL scheme used strictly between a desktop web view and
 /// Shaman's in-memory [`VisualResourceResolver`]. Distinct from the Markdown
@@ -35,14 +24,17 @@ pub(crate) const VISUAL_DOCUMENT_SCHEME: &str = "shaman-visual-doc";
 pub(crate) const VISUAL_DOCUMENT_HOST: &str = "visual.invalid";
 
 /// Base origin for one isolated interactive visual.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const VISUAL_DOCUMENT_ORIGIN: &str = "shaman-visual-doc://visual.invalid/";
 
 /// Exact main-frame entry URL loaded into the isolated web view.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const VISUAL_DOCUMENT_URL: &str = "shaman-visual-doc://visual.invalid/index.html";
 
 /// Strict Content-Security-Policy matching `preview_visual`'s sandboxed
 /// execution policy while allowing captured local/bundled assets strictly from
 /// `shaman-visual-doc://visual.invalid/`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) const VISUAL_CSP_HEADER: &str = "sandbox allow-scripts; \
 default-src 'none'; \
 script-src 'unsafe-inline' shaman-visual-doc://visual.invalid/; \
@@ -81,109 +73,6 @@ pub(crate) const VISUAL_CONTENT_RULE_LIST_JSON: &str = r#"[
     "action": { "type": "ignore-previous-rules" }
   }
 ]"#;
-
-/// Whether interactive visual hosting can enforce isolation on this host right
-/// now.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum VisualHostAvailability {
-    /// Native isolated web views can be created and hosted inside Rune
-    /// [`NativeView`] slots.
-    Available,
-    /// Interactive hosting is unavailable or cannot enforce isolation; callers
-    /// fail closed to the stored still preview.
-    Unavailable(String),
-}
-
-/// Lifecycle event reported by a mounted [`HostedVisual`] back to the window.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) enum VisualInstanceEvent {
-    /// Initial navigation finished and the live visual is ready to present.
-    Ready,
-    /// Isolation enforcement or web content execution failed; fail closed to
-    /// the stored still preview.
-    Failed(String),
-}
-
-/// Immutable payload and initial configuration handed to [`VisualHost::mount`].
-#[derive(Clone, Debug)]
-#[cfg_attr(
-    not(any(target_os = "macos", debug_assertions, test)),
-    allow(dead_code)
-)]
-pub(crate) struct VisualMountRequest {
-    pub(crate) key: VisualKey,
-    pub(crate) title: String,
-    pub(crate) bundle: VisualDocumentBundle,
-    pub(crate) theme: VisualThemeCss,
-    pub(crate) initial_size: [f32; 2],
-}
-
-/// One live native web view hosted inside a Rune [`NativeView`] slot.
-///
-/// Dropping a `HostedVisual` tears down the native web view, removes it from
-/// its Rune container subview, and releases its ephemeral data store.
-pub(crate) trait HostedVisual {
-    /// Drains pending lifecycle events emitted since the previous frame.
-    fn poll_events(&mut self) -> Vec<VisualInstanceEvent>;
-
-    /// Pushes updated CSS custom properties into the running document without
-    /// reloading or losing interaction state.
-    fn apply_theme(&mut self, theme: &VisualThemeCss);
-
-    /// Reloads the captured published document from its initial authored state.
-    fn restart(&mut self, theme: &VisualThemeCss);
-}
-
-/// OS service mounting isolated interactive visuals into Rune [`NativeView`]
-/// slots (`Services::visual_host`).
-pub(crate) trait VisualHost {
-    /// Whether this host can enforce isolation and mount interactive visuals.
-    fn availability(&self) -> VisualHostAvailability;
-
-    /// Mounts an isolated web view serving only `request.bundle` into `slot`,
-    /// invoking `wake` whenever lifecycle events arrive so Rune polls again.
-    ///
-    /// Must fail closed (`Err`) whenever isolation cannot be enforced.
-    fn mount(
-        &mut self,
-        slot: &NativeView,
-        request: VisualMountRequest,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Box<dyn HostedVisual>, String>;
-}
-
-/// Fail-closed visual host used on platforms where isolated native web view
-/// embedding is not yet implemented (`#1229` Windows, `#1230` Linux).
-#[cfg(not(target_os = "macos"))]
-pub(crate) struct UnavailableVisualHost {
-    reason: String,
-}
-
-#[cfg(not(target_os = "macos"))]
-impl UnavailableVisualHost {
-    pub(crate) fn new(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-impl VisualHost for UnavailableVisualHost {
-    fn availability(&self) -> VisualHostAvailability {
-        VisualHostAvailability::Unavailable(self.reason.clone())
-    }
-
-    fn mount(
-        &mut self,
-        _slot: &NativeView,
-        _request: VisualMountRequest,
-        _wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Box<dyn HostedVisual>, String> {
-        Err(self.reason.clone())
-    }
-}
 
 /// Outcome of resolving one URL requested by an embedded web view against a
 /// visual's immutable captured bundle.
@@ -328,221 +217,6 @@ fn normalize_asset_path(raw: &str) -> Option<String> {
         segments.push(part);
     }
     Some(segments.join("/"))
-}
-
-// ---------------------------------------------------------------------------
-// Recording stand-in for headless desktop tests and debug scenes
-// ---------------------------------------------------------------------------
-
-/// Recorded state of one mounted visual instance inside [`RecordingVisualHost`].
-#[cfg(any(debug_assertions, test))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "scenes take the window's own services")
-)]
-#[derive(Clone, Debug)]
-pub(crate) struct RecordedMountedVisual {
-    pub(crate) id: usize,
-    pub(crate) key: VisualKey,
-    pub(crate) title: String,
-    pub(crate) view_id: NativeViewId,
-    pub(crate) bundle: VisualDocumentBundle,
-    pub(crate) initial_size: [f32; 2],
-    pub(crate) themes: Vec<VisualThemeCss>,
-    pub(crate) restarts: Vec<VisualThemeCss>,
-    pub(crate) dropped: bool,
-}
-
-#[cfg(any(debug_assertions, test))]
-struct RecordingHostInner {
-    availability: VisualHostAvailability,
-    fail_mounts: Option<String>,
-    auto_ready: bool,
-    mounts: Vec<RecordedMountedVisual>,
-    queues: Vec<Vec<VisualInstanceEvent>>,
-    wakers: Vec<Arc<dyn Fn() + Send + Sync>>,
-}
-
-#[cfg(any(debug_assertions, test))]
-impl Default for RecordingHostInner {
-    fn default() -> Self {
-        Self {
-            availability: VisualHostAvailability::Available,
-            fail_mounts: None,
-            auto_ready: false,
-            mounts: Vec::new(),
-            queues: Vec::new(),
-            wakers: Vec::new(),
-        }
-    }
-}
-
-/// Test handle for inspecting and driving [`RecordingVisualHost`] in headless
-/// desktop tests.
-#[cfg(any(debug_assertions, test))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "scenes take the window's own services")
-)]
-#[derive(Clone, Default)]
-pub(crate) struct RecordedVisualHost {
-    inner: Rc<RefCell<RecordingHostInner>>,
-}
-
-#[cfg(any(debug_assertions, test))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "scenes take the window's own services")
-)]
-impl RecordedVisualHost {
-    /// Poses the host's availability (e.g. `Unavailable(...)` to verify still
-    /// fallback on unsupported/unsafe hosts).
-    pub(crate) fn set_availability(&self, availability: VisualHostAvailability) {
-        self.inner.borrow_mut().availability = availability;
-    }
-
-    /// Causes subsequent [`VisualHost::mount`] calls to fail closed with
-    /// `reason` (simulating isolation setup failure at mount time).
-    pub(crate) fn set_fail_mounts(&self, reason: Option<String>) {
-        self.inner.borrow_mut().fail_mounts = reason;
-    }
-
-    /// When `true`, newly mounted visuals immediately queue
-    /// [`VisualInstanceEvent::Ready`].
-    pub(crate) fn set_auto_ready(&self, auto_ready: bool) {
-        self.inner.borrow_mut().auto_ready = auto_ready;
-    }
-
-    /// Returns a snapshot of every visual mount recorded so far, in order.
-    pub(crate) fn mounts(&self) -> Vec<RecordedMountedVisual> {
-        self.inner.borrow().mounts.clone()
-    }
-
-    /// Pushes `event` into the `mount_id`th mounted visual's event queue and
-    /// invokes its Rune waker.
-    pub(crate) fn emit(&self, mount_id: usize, event: VisualInstanceEvent) {
-        let wake = {
-            let mut inner = self.inner.borrow_mut();
-            if let Some(queue) = inner.queues.get_mut(mount_id) {
-                queue.push(event);
-            }
-            inner.wakers.get(mount_id).cloned()
-        };
-        if let Some(wake) = wake {
-            wake();
-        }
-    }
-}
-
-#[cfg(any(debug_assertions, test))]
-#[derive(Default)]
-pub(crate) struct RecordingVisualHost {
-    recorded: RecordedVisualHost,
-}
-
-#[cfg(any(debug_assertions, test))]
-impl RecordingVisualHost {
-    pub(crate) fn new() -> (Self, RecordedVisualHost) {
-        let recorded = RecordedVisualHost::default();
-        (
-            Self {
-                recorded: recorded.clone(),
-            },
-            recorded,
-        )
-    }
-}
-
-#[cfg(any(debug_assertions, test))]
-struct RecordingHostedVisual {
-    id: usize,
-    inner: Rc<RefCell<RecordingHostInner>>,
-}
-
-#[cfg(any(debug_assertions, test))]
-impl HostedVisual for RecordingHostedVisual {
-    fn poll_events(&mut self) -> Vec<VisualInstanceEvent> {
-        let mut inner = self.inner.borrow_mut();
-        inner
-            .queues
-            .get_mut(self.id)
-            .map(std::mem::take)
-            .unwrap_or_default()
-    }
-
-    fn apply_theme(&mut self, theme: &VisualThemeCss) {
-        let mut inner = self.inner.borrow_mut();
-        if let Some(mount) = inner.mounts.get_mut(self.id) {
-            mount.themes.push(theme.clone());
-        }
-    }
-
-    fn restart(&mut self, theme: &VisualThemeCss) {
-        let mut inner = self.inner.borrow_mut();
-        if let Some(mount) = inner.mounts.get_mut(self.id) {
-            mount.restarts.push(theme.clone());
-        }
-        if inner.auto_ready
-            && let Some(queue) = inner.queues.get_mut(self.id)
-        {
-            queue.push(VisualInstanceEvent::Ready);
-        }
-    }
-}
-
-#[cfg(any(debug_assertions, test))]
-impl Drop for RecordingHostedVisual {
-    fn drop(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        if let Some(mount) = inner.mounts.get_mut(self.id) {
-            mount.dropped = true;
-        }
-    }
-}
-
-#[cfg(any(debug_assertions, test))]
-impl VisualHost for RecordingVisualHost {
-    fn availability(&self) -> VisualHostAvailability {
-        self.recorded.inner.borrow().availability.clone()
-    }
-
-    fn mount(
-        &mut self,
-        slot: &NativeView,
-        request: VisualMountRequest,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Box<dyn HostedVisual>, String> {
-        let mut inner = self.recorded.inner.borrow_mut();
-        if let VisualHostAvailability::Unavailable(reason) = &inner.availability {
-            return Err(reason.clone());
-        }
-        if let Some(reason) = &inner.fail_mounts {
-            return Err(reason.clone());
-        }
-        let id = inner.mounts.len();
-        inner.mounts.push(RecordedMountedVisual {
-            id,
-            key: request.key,
-            title: request.title,
-            view_id: slot.id(),
-            bundle: request.bundle,
-            initial_size: request.initial_size,
-            themes: vec![request.theme],
-            restarts: Vec::new(),
-            dropped: false,
-        });
-        let initial_events = if inner.auto_ready {
-            vec![VisualInstanceEvent::Ready]
-        } else {
-            Vec::new()
-        };
-        inner.queues.push(initial_events);
-        inner.wakers.push(wake);
-        Ok(Box::new(RecordingHostedVisual {
-            id,
-            inner: Rc::clone(&self.recorded.inner),
-        }))
-    }
 }
 
 #[cfg(test)]

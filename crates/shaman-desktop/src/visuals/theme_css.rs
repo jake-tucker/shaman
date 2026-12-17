@@ -218,8 +218,7 @@ impl VisualThemeCss {
     }
 
     /// Renders a `:root` CSS stylesheet declaring every Shaman theme custom
-    /// property and allowing internal scrolling for content taller than the
-    /// reserved inline viewport.
+    /// property without overriding authored `body` styles.
     pub(crate) fn stylesheet(&self) -> String {
         let scheme = self.appearance();
         let mut out = String::with_capacity(2048);
@@ -233,11 +232,7 @@ impl VisualThemeCss {
             out.push_str(value);
             out.push_str(";\n");
         }
-        out.push_str("}\nhtml {\n  color-scheme: ");
-        out.push_str(scheme);
-        out.push_str(
-            ";\n  overflow-x: auto;\n  overflow-y: auto;\n}\nbody {\n  color: var(--shaman-fg);\n  background: var(--shaman-bg-elevated);\n  font-family: var(--shaman-font-sans);\n}\n",
-        );
+        out.push_str("}\n");
         out
     }
 
@@ -445,7 +440,10 @@ mod tests {
 
         let css = dark.stylesheet();
         assert!(css.contains("color-scheme: dark;"));
-        assert!(css.contains("overflow-y: auto;"));
+        assert!(
+            !css.contains("body {"),
+            "theme stylesheet must only inject :root custom properties without overriding body styles"
+        );
         for &var in DOCUMENTED_THEME_VARIABLES {
             assert!(css.contains(var), "stylesheet missing {var}");
         }

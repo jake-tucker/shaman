@@ -83,7 +83,7 @@ To add one, push `("name", |w| …)` onto `SCENES`, setting only what the window
 say, it lands in the window's model directly: [`src/fixtures.rs`](src/fixtures.rs), compiled where the scenes are,
 holds Sessions with no Server behind them and puts them in the model as their Server would (`settled`, `listing`,
 `open`); `sessions` and `transcript` are the first window's scenes, a Transcript's states are scenes of their own
-(`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `mermaid`, `mermaid-viewer`, `visual-viewer`, `visual-placed`, `opening-loading`, `opening-failed`), the
+(`fold-shut`, `fold-open`, `group-open`, `activity-open`, `command-colours`, `mermaid`, `mermaid-viewer`, `visual-viewer`, `visual-placed`, `visual-interactive`, `opening-loading`, `opening-failed`), the
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`), a row's menu (`sidebar-menu`, `sidebar-menu-working`, `sidebar-menu-unreadable`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
 `provisional`, `provisional-worktree`, `provisional-refused`), queued Prompt cards (`queued-prompts`,
@@ -255,9 +255,9 @@ it does not take, so a run it cannot honour fails rather than passing by running
   via `Clipboard::copy_image`), opening a link in the system's browser, the OS's light or dark appearance (read for
   "system", and forced on the native frame for a pinned form), quitting, updating the macOS menu bar (`MenuBar`),
   posting and withdrawing Notifications (through one process-wide `NotificationPoster` keyed by top-level Session,
-  behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost` in
-  `src/visuals/host.rs`, backed by `WKWebView` on macOS in `src/visuals/macos.rs` and failing closed to the stored still
-  on unavailable or unsafe hosts), and what the OS says of
+  behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
+  backed by `WKWebView` on macOS in `src/visuals/macos.rs` and failing closed to the stored still on unavailable or
+  unsafe hosts), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read

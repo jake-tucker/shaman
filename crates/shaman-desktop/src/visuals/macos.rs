@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::NSView;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -44,11 +44,13 @@ use rune::NativeView;
 use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::host::{
-    HostedVisual, VISUAL_CONTENT_RULE_LIST_JSON, VISUAL_DOCUMENT_SCHEME, VISUAL_DOCUMENT_URL,
-    VisualHost, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest,
+    VISUAL_CONTENT_RULE_LIST_JSON, VISUAL_DOCUMENT_SCHEME, VISUAL_DOCUMENT_URL,
     VisualResourceResolver, VisualResourceResponse, allow_navigation, allow_navigation_response,
 };
 use super::theme_css::VisualThemeCss;
+use crate::os::{
+    HostedVisual, VisualHost, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest,
+};
 
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
@@ -504,6 +506,16 @@ impl HostedVisual for MacOsHostedVisual {
         self.sink.drain()
     }
 
+    fn set_revealed(&mut self, revealed: bool) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // SAFETY: `web_view` is a live `WKWebView` (`NSView`) on the AppKit main thread.
+        unsafe {
+            let _: () = msg_send![&*self.web_view, setHidden: !revealed];
+        }
+    }
+
     fn apply_theme(&mut self, theme: &VisualThemeCss) {
         if MainThreadMarker::new().is_none() {
             return;
@@ -533,6 +545,7 @@ impl HostedVisual for MacOsHostedVisual {
         if MainThreadMarker::new().is_none() {
             return;
         }
+        self.set_revealed(false);
         if let Ok(classes) = WebKitClasses::resolve() {
             let _ = install_bootstrap_user_script(&classes, &self.user_content_controller, theme);
         }
@@ -571,27 +584,15 @@ impl MacOsVisualHost {
     pub(crate) fn new() -> Self {
         Self
     }
-}
 
-impl VisualHost for MacOsVisualHost {
-    fn availability(&self) -> VisualHostAvailability {
-        if MainThreadMarker::new().is_none() {
-            return VisualHostAvailability::Unavailable(
-                "Interactive visuals require the macOS main thread.".to_owned(),
-            );
-        }
-        match WebKitClasses::resolve() {
-            Ok(_) => VisualHostAvailability::Available,
-            Err(reason) => VisualHostAvailability::Unavailable(reason),
-        }
-    }
-
-    fn mount(
+    /// Mounts directly into `slot`'s AppKit container `NSView`, used both by
+    /// [`VisualHost::mount`] and by macOS native `WKWebView` verification tests.
+    fn mount_inner(
         &mut self,
         slot: &NativeView,
         request: VisualMountRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Box<dyn HostedVisual>, String> {
+    ) -> Result<MacOsHostedVisual, String> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Err("Interactive visuals require the macOS main thread.".to_owned());
         };
@@ -617,7 +618,14 @@ impl VisualHost for MacOsVisualHost {
 
         // SAFETY: `mtm` proves we are on the AppKit main thread; each Obj-C object is retained
         // through `Retained` and released on drop.
-        unsafe {
+        let (
+            scheme_handler,
+            navigation_delegate,
+            ui_delegate,
+            user_content_controller,
+            rule_store,
+            web_view,
+        ) = unsafe {
             let scheme_handler: Retained<SchemeHandler> = msg_send![
                 super(
                     mtm.alloc::<SchemeHandler>()
@@ -693,6 +701,9 @@ impl VisualHost for MacOsVisualHost {
                 msg_send![alloc, initWithFrame: frame, configuration: &*config];
             let web_view = web_view.ok_or_else(|| "WKWebView initialization failed.".to_owned())?;
 
+            // Keep the WKWebView hidden while loading so the stored still remains visible beneath
+            // Rune's overlay host until `didFinishNavigation:` fires and `set_revealed(true)` runs.
+            let _: () = msg_send![&*web_view, setHidden: true];
             let _: () = msg_send![&*web_view, setNavigationDelegate: &*navigation_delegate];
             let _: () = msg_send![&*web_view, setUIDelegate: &*ui_delegate];
 
@@ -700,79 +711,125 @@ impl VisualHost for MacOsVisualHost {
             // automatically keeps its bounds synchronized with Rune layout & clipping.
             let _: () = msg_send![container, addSubview: &*web_view];
 
-            let alive = Arc::new(AtomicBool::new(true));
-            let rules_installed = Arc::new(AtomicBool::new(false));
+            (
+                scheme_handler,
+                navigation_delegate,
+                ui_delegate,
+                user_content_controller,
+                rule_store,
+                web_view,
+            )
+        };
 
-            // Fail-closed rule installation: HTML is only loaded after WebKit compiles and
-            // attaches the allowlist content rule list.
-            let pending_state = RefCell::new(Some((
-                Retained::clone(&web_view),
-                Retained::clone(&user_content_controller),
-                Arc::clone(&sink),
-                Arc::clone(&alive),
-                Arc::clone(&rules_installed),
-            )));
-            let completion = RcBlock::new(move |rule_list: *mut AnyObject, error: *mut NSError| {
-                drop(catch_unwind(AssertUnwindSafe(|| {
-                    let Some((wv, ucc, sink, alive, rules_installed)) =
-                        pending_state.borrow_mut().take()
-                    else {
-                        return;
-                    };
-                    if !alive.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if !error.is_null() || rule_list.is_null() {
-                        // SAFETY: `error` is either null or a live `NSError` supplied by
-                        // WebKit on the main thread.
-                        let detail = unsafe { error.as_ref() }
-                            .map(|e| e.localizedDescription().to_string())
-                            .unwrap_or_else(|| {
-                                "Could not compile WebKit isolation rules.".to_owned()
-                            });
-                        sink.push(VisualInstanceEvent::Failed(detail));
-                        return;
-                    }
-                    // SAFETY: `ucc` is our retained `WKUserContentController` and `rule_list`
-                    // is a non-null `WKContentRuleList` returned by WebKit on the main thread.
-                    unsafe {
-                        let _: () = msg_send![&*ucc, addContentRuleList: rule_list];
-                    }
-                    rules_installed.store(true, Ordering::Release);
-                    if !load_visual_document(&wv) {
-                        sink.push(VisualInstanceEvent::Failed(
-                            "Could not construct isolated visual request URL.".to_owned(),
-                        ));
-                    }
-                })));
-            });
+        let alive = Arc::new(AtomicBool::new(true));
+        let rules_installed = Arc::new(AtomicBool::new(false));
 
-            let rule_id = NSString::from_str(CONTENT_RULE_IDENTIFIER);
-            let rule_json = NSString::from_str(VISUAL_CONTENT_RULE_LIST_JSON);
+        // Fail-closed rule installation: HTML is only loaded after WebKit compiles and
+        // attaches the allowlist content rule list.
+        let pending_state = RefCell::new(Some((
+            Retained::clone(&web_view),
+            Retained::clone(&user_content_controller),
+            Arc::clone(&sink),
+            Arc::clone(&alive),
+            Arc::clone(&rules_installed),
+        )));
+        let completion = RcBlock::new(move |rule_list: *mut AnyObject, error: *mut NSError| {
+            drop(catch_unwind(AssertUnwindSafe(|| {
+                let Some((wv, ucc, sink, alive, rules_installed)) =
+                    pending_state.borrow_mut().take()
+                else {
+                    return;
+                };
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                if !error.is_null() || rule_list.is_null() {
+                    // SAFETY: `error` is either null or a live `NSError` supplied by
+                    // WebKit on the main thread.
+                    let detail = unsafe { error.as_ref() }
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "Could not compile WebKit isolation rules.".to_owned());
+                    sink.push(VisualInstanceEvent::Failed(detail));
+                    return;
+                }
+                // SAFETY: `ucc` is our retained `WKUserContentController` and `rule_list`
+                // is a non-null `WKContentRuleList` returned by WebKit on the main thread.
+                unsafe {
+                    let _: () = msg_send![&*ucc, addContentRuleList: rule_list];
+                }
+                rules_installed.store(true, Ordering::Release);
+                if !load_visual_document(&wv) {
+                    sink.push(VisualInstanceEvent::Failed(
+                        "Could not construct isolated visual request URL.".to_owned(),
+                    ));
+                }
+            })));
+        });
+
+        let rule_id = NSString::from_str(CONTENT_RULE_IDENTIFIER);
+        let rule_json = NSString::from_str(VISUAL_CONTENT_RULE_LIST_JSON);
+        // SAFETY: `rule_store` is a live `WKContentRuleListStore` on the main thread and
+        // `completion` matches its `(WKContentRuleList *, NSError *)` block ABI.
+        unsafe {
             let _: () = msg_send![
                 &*rule_store,
                 compileContentRuleListForIdentifier: &*rule_id,
                 encodedContentRuleList: &*rule_json,
                 completionHandler: &*completion
             ];
-
-            Ok(Box::new(MacOsHostedVisual {
-                web_view,
-                user_content_controller,
-                _scheme_handler: scheme_handler,
-                _navigation_delegate: navigation_delegate,
-                _ui_delegate: ui_delegate,
-                sink,
-                alive,
-                rules_installed,
-            }))
         }
+
+        Ok(MacOsHostedVisual {
+            web_view,
+            user_content_controller,
+            _scheme_handler: scheme_handler,
+            _navigation_delegate: navigation_delegate,
+            _ui_delegate: ui_delegate,
+            sink,
+            alive,
+            rules_installed,
+        })
+    }
+}
+
+impl VisualHost for MacOsVisualHost {
+    fn availability(&self) -> VisualHostAvailability {
+        if MainThreadMarker::new().is_none() {
+            return VisualHostAvailability::Unavailable(
+                "Interactive visuals require the macOS main thread.".to_owned(),
+            );
+        }
+        match WebKitClasses::resolve() {
+            Ok(_) => VisualHostAvailability::Available,
+            Err(reason) => VisualHostAvailability::Unavailable(reason),
+        }
+    }
+
+    fn ready_to_mount(&self, slot: &NativeView) -> bool {
+        slot.in_window()
+    }
+
+    fn mount(
+        &mut self,
+        slot: &NativeView,
+        request: VisualMountRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn HostedVisual>, String> {
+        self.mount_inner(slot, request, wake)
+            .map(|hosted| Box::new(hosted) as Box<dyn HostedVisual>)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
+    use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
+
     use super::*;
+    use crate::theme::{self, Form, Theme};
+    use crate::visuals::VisualKey;
 
     #[test]
     fn off_main_thread_macos_host_fails_closed() {
@@ -784,5 +841,252 @@ mod tests {
             host.availability(),
             VisualHostAvailability::Unavailable(_)
         ));
+    }
+
+    fn pump_run_loop(seconds: f64) {
+        let Some(run_loop_cls) = AnyClass::get(c"NSRunLoop") else {
+            return;
+        };
+        let Some(date_cls) = AnyClass::get(c"NSDate") else {
+            return;
+        };
+        // SAFETY: pumps the current thread's `NSRunLoop` for `seconds`.
+        unsafe {
+            let run_loop: Option<Retained<AnyObject>> = msg_send![run_loop_cls, currentRunLoop];
+            let date: Option<Retained<AnyObject>> =
+                msg_send![date_cls, dateWithTimeIntervalSinceNow: seconds];
+            if let (Some(run_loop), Some(date)) = (run_loop, date) {
+                let _: () = msg_send![&*run_loop, runUntilDate: &*date];
+            }
+        }
+    }
+
+    fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> {
+        let classes = WebKitClasses::resolve()?;
+        let done: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+        let done_c = Arc::clone(&done);
+        let completion = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+            let outcome = if let Some(err) = unsafe { error.as_ref() } {
+                Err(err.localizedDescription().to_string())
+            } else if let Some(val) = unsafe { value.as_ref() } {
+                let desc: Option<Retained<NSString>> = unsafe { msg_send![val, description] };
+                Ok(desc.map(|s| s.to_string()).unwrap_or_default())
+            } else {
+                Ok(String::new())
+            };
+            if let Ok(mut guard) = done_c.lock() {
+                *guard = Some(outcome);
+            }
+        });
+        let js = NSString::from_str(script);
+        // SAFETY: main-thread `WKWebView` JS evaluation in `WKContentWorld.pageWorld`.
+        unsafe {
+            let page_world: Option<Retained<AnyObject>> =
+                msg_send![classes.content_world, pageWorld];
+            let page_world =
+                page_world.ok_or_else(|| "WKContentWorld.pageWorld was nil".to_owned())?;
+            let _: () = msg_send![
+                web_view,
+                evaluateJavaScript: &*js,
+                inFrame: ptr::null::<AnyObject>(),
+                inContentWorld: &*page_world,
+                completionHandler: &*completion
+            ];
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(result) = done.lock().unwrap().take() {
+                return result;
+            }
+            pump_run_loop(0.02);
+        }
+        Err("timed out waiting for evaluateJavaScript".to_owned())
+    }
+
+    /// Native macOS `WKWebView` verification: exercises real mounting inside a
+    /// sized `NativeView` container, captured asset loading, interactive DOM
+    /// state, live CSS theme variable updates without reload, and blocked
+    /// external network / image / navigation attempts.
+    ///
+    /// Run on a Mac main thread with:
+    /// `cargo test -p shaman-desktop visuals::macos::tests::wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads -- --ignored --test-threads=1`
+    #[test]
+    #[ignore = "requires macOS main thread with AppKit/WebKit run loop"]
+    fn wkwebview_renders_interactive_visual_updates_theme_and_blocks_external_loads() {
+        assert!(
+            MainThreadMarker::new().is_some(),
+            "run this ignored test on the macOS main thread"
+        );
+        let mut host = MacOsVisualHost::new();
+        assert_eq!(host.availability(), VisualHostAvailability::Available);
+
+        let slot = NativeView::new();
+        let container_ptr = match slot
+            .window_handle()
+            .expect("AppKit container handle")
+            .as_raw()
+        {
+            RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast::<NSView>(),
+            other => panic!("expected AppKit handle, got {other:?}"),
+        };
+        // Give Rune's container its measured non-zero frame before mounting, mirroring layout.
+        // SAFETY: `slot` owns a live `NSView` on the main thread.
+        unsafe {
+            let container: &NSView = &*container_ptr;
+            container.setFrame(CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 640.0,
+                    height: 360.0,
+                },
+            });
+        }
+
+        let png = crate::pictures::assets::solid_png(4, 4, [0x22, 0x77, 0xcc]);
+        let html = br#"<!doctype html>
+<html>
+<body>
+  <button id="inc" onclick="this.textContent = String(Number(this.textContent) + 1)">0</button>
+  <img id="local-img" src="assets/pixel.png">
+  <img id="ext-img" src="https://example.com/blocked.png" onerror="window.__extImgBlocked = true">
+  <a id="ext-link" href="https://example.com/escape">Escape</a>
+  <script>
+    window.__initialSize = window.innerWidth + 'x' + window.innerHeight;
+    window.__extFetchBlocked = false;
+    fetch('https://example.com/exfil').then(
+      () => { window.__extFetchBlocked = false; },
+      () => { window.__extFetchBlocked = true; }
+    );
+  </script>
+</body>
+</html>"#;
+        let bundle = VisualDocumentBundle {
+            html: Arc::from(html.to_vec()),
+            assets: Arc::from(vec![VisualCapturedAsset {
+                key: "assets/pixel.png".to_owned(),
+                content_hash: "pixel".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(png),
+            }]),
+        };
+
+        let light_theme = VisualThemeCss::from_styles(
+            &theme::styles(Theme::NEUTRAL, Form::Light),
+            Theme::NEUTRAL,
+            Form::Light,
+        );
+        let dark_theme = VisualThemeCss::from_styles(
+            &theme::styles(Theme::NEUTRAL, Form::Dark),
+            Theme::NEUTRAL,
+            Form::Dark,
+        );
+
+        let request = VisualMountRequest {
+            key: VisualKey {
+                session: SessionReference::new(Outlook::Local, SessionId::new()),
+                visual_id: VisualId::parse("vis_0123456789abcdef0123456789abcdef").unwrap(),
+            },
+            title: "Native macOS chart".to_owned(),
+            bundle,
+            theme: light_theme.clone(),
+            initial_size: [640.0, 360.0],
+        };
+
+        let mut hosted = host
+            .mount_inner(&slot, request, Arc::new(|| {}))
+            .expect("mount WKWebView");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            for ev in hosted.poll_events() {
+                match ev {
+                    VisualInstanceEvent::Ready => ready = true,
+                    VisualInstanceEvent::Failed(err) => panic!("WKWebView failed: {err}"),
+                }
+            }
+            if ready {
+                break;
+            }
+            pump_run_loop(0.05);
+        }
+        assert!(ready, "WKWebView did not emit Ready before deadline");
+        hosted.set_revealed(true);
+
+        // Let async fetch rejection and image load/onerror settle.
+        pump_run_loop(0.2);
+
+        assert_eq!(
+            eval_js_string(&hosted.web_view, "window.__initialSize").unwrap(),
+            "640x360"
+        );
+        assert_eq!(
+            eval_js_string(
+                &hosted.web_view,
+                "String(document.getElementById('local-img').naturalWidth)"
+            )
+            .unwrap(),
+            "4"
+        );
+        assert_eq!(
+            eval_js_string(
+                &hosted.web_view,
+                "document.getElementById('inc').click(); document.getElementById('inc').textContent"
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_js_string(&hosted.web_view, "String(window.__extFetchBlocked)").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            eval_js_string(&hosted.web_view, "String(window.__extImgBlocked === true)").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            eval_js_string(&hosted.web_view, "window.shaman.appearance").unwrap(),
+            "light"
+        );
+        let light_bg = eval_js_string(
+            &hosted.web_view,
+            "getComputedStyle(document.documentElement).getPropertyValue('--shaman-bg').trim()",
+        )
+        .unwrap();
+        assert_eq!(Some(light_bg.as_str()), light_theme.get("--shaman-bg"));
+
+        // Live theme update updates CSS variables and preserves DOM interaction state (`inc == 1`).
+        hosted.apply_theme(&dark_theme);
+        pump_run_loop(0.1);
+        let dark_bg = eval_js_string(
+            &hosted.web_view,
+            "getComputedStyle(document.documentElement).getPropertyValue('--shaman-bg').trim()",
+        )
+        .unwrap();
+        assert_eq!(Some(dark_bg.as_str()), dark_theme.get("--shaman-bg"));
+        assert_ne!(light_bg, dark_bg);
+        assert_eq!(
+            eval_js_string(
+                &hosted.web_view,
+                "document.getElementById('inc').textContent"
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_js_string(&hosted.web_view, "window.shaman.appearance").unwrap(),
+            "dark"
+        );
+
+        // External navigation click is cancelled and leaves the document on the visual origin.
+        let _ = eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('ext-link').click(); 'clicked'",
+        );
+        pump_run_loop(0.2);
+        assert_eq!(
+            eval_js_string(&hosted.web_view, "location.href").unwrap(),
+            VISUAL_DOCUMENT_URL
+        );
     }
 }

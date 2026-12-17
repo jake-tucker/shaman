@@ -1809,17 +1809,47 @@ fn interactive_visual_shows_still_while_loading_mounts_native_view_updates_theme
     assert_eq!(mounts[0].themes.len(), 1);
     assert_eq!(mounts[0].themes[0].appearance(), "light");
     assert!(
-        opened.rt.native_views().is_empty(),
+        !mounts[0].revealed,
+        "native web view stays hidden until initial navigation finishes"
+    );
+    assert!(
+        find(&opened.rt, &preview_key).is_some(),
         "stored still stays visible while mounted web view is still loading"
     );
-    assert!(find(&opened.rt, &preview_key).is_some());
+    // Rune attaches and sizes the NativeView inside the reserved non-zero frame
+    // while loading (inert so input/Tab stay on the stored still) rather than
+    // loading into a detached 0x0 container.
+    let loading_live_el = element(&opened.rt, &live_key);
+    assert_eq!(
+        loading_live_el.rect[2].round(),
+        reserved_rect[2].round(),
+        "loading native view container has non-zero measured width"
+    );
+    assert_eq!(
+        loading_live_el.rect[3].round(),
+        reserved_rect[3].round(),
+        "loading native view container has non-zero measured height"
+    );
+    let loading_views = opened.rt.native_views();
+    assert_eq!(loading_views.len(), 1);
+    assert_eq!(loading_views[0].view_id, mounts[0].view_id);
+    assert!(
+        loading_views[0].inert,
+        "loading native view slot is inert while the stored still is shown"
+    );
+    let loading_physical_rect = loading_views[0].rect;
+    assert!(
+        loading_physical_rect[2] > 0.0 && loading_physical_rect[3] > 0.0,
+        "loading native view physical rect is non-zero: {loading_physical_rect:?}"
+    );
 
-    // Emit Ready from the web view: swaps into Rune's NativeView with zero layout shift and
-    // exposes accessible Expand + Restart controls alongside the text description.
+    // Emit Ready from the web view: reveals the native web view over the same
+    // reserved frame with zero layout shift and exposes accessible Expand +
+    // Restart controls alongside the text description.
     opened
         .recorded
         .visual_host
-        .emit(mounts[0].id, super::host::VisualInstanceEvent::Ready);
+        .emit(mounts[0].id, crate::os::VisualInstanceEvent::Ready);
     settle(&mut opened.rt);
 
     assert!(find(&opened.rt, &preview_key).is_none());
@@ -1846,6 +1876,18 @@ fn interactive_visual_shows_still_while_loading_mounts_native_view_updates_theme
     let native_views = opened.rt.native_views();
     assert_eq!(native_views.len(), 1);
     assert_eq!(native_views[0].view_id, mounts[0].view_id);
+    assert_eq!(
+        native_views[0].rect, loading_physical_rect,
+        "ready native view keeps the exact physical frame established while loading"
+    );
+    assert!(
+        !native_views[0].inert,
+        "ready native view accepts interaction and keyboard focus"
+    );
+    assert!(
+        opened.recorded.visual_host.mounts()[0].revealed,
+        "native web view is revealed once Ready fires"
+    );
 
     let expand_btn = element(&opened.rt, &expand_key);
     assert_eq!(expand_btn.role, "button");
@@ -1911,17 +1953,27 @@ fn interactive_visual_shows_still_while_loading_mounts_native_view_updates_theme
     assert_eq!(after_restart[0].restarts.len(), 1);
     assert_eq!(after_restart[0].restarts[0].appearance(), "dark");
     assert!(
-        opened.rt.native_views().is_empty(),
-        "stored still shows while restarted visual reloads"
+        !after_restart[0].revealed,
+        "restarted native web view hides behind stored still while reloading"
     );
     assert!(find(&opened.rt, &preview_key).is_some());
+    let restarting_views = opened.rt.native_views();
+    assert_eq!(restarting_views.len(), 1);
+    assert!(
+        restarting_views[0].inert,
+        "restarting native view stays inert at full measured size while reloading"
+    );
+    assert_eq!(restarting_views[0].rect, loading_physical_rect);
 
     opened
         .recorded
         .visual_host
-        .emit(mounts[0].id, super::host::VisualInstanceEvent::Ready);
+        .emit(mounts[0].id, crate::os::VisualInstanceEvent::Ready);
     settle(&mut opened.rt);
-    assert_eq!(opened.rt.native_views().len(), 1);
+    let restored_views = opened.rt.native_views();
+    assert_eq!(restored_views.len(), 1);
+    assert!(!restored_views[0].inert);
+    assert!(opened.recorded.visual_host.mounts()[0].revealed);
 }
 
 #[test]
@@ -1938,11 +1990,11 @@ fn unavailable_or_unsafe_visual_host_fails_closed_to_still_preview() {
     // Case 1: Host reports Unavailable (e.g. unsupported OS or unsafe environment).
     let (mut opened, mut replies, _session_ref, msg_id, _visual_id) =
         open_session_with_placed_visual(measurements, |recorded| {
-            recorded.visual_host.set_availability(
-                super::host::VisualHostAvailability::Unavailable(
+            recorded
+                .visual_host
+                .set_availability(crate::os::VisualHostAvailability::Unavailable(
                     "Interactive visual isolation is unavailable.".to_owned(),
-                ),
-            );
+                ));
         });
     let all_asks = asked(&mut replies);
     let still_req = all_asks.iter().find_map(|ask| match ask {
@@ -2052,7 +2104,7 @@ fn unavailable_or_unsafe_visual_host_fails_closed_to_still_preview() {
 
     runtime_fail.recorded.visual_host.emit(
         0,
-        super::host::VisualInstanceEvent::Failed("content rule list failed".to_owned()),
+        crate::os::VisualInstanceEvent::Failed("content rule list failed".to_owned()),
     );
     settle(&mut runtime_fail.rt);
 
@@ -2160,4 +2212,57 @@ fn visual_store_seed_document_ready_mounts_live_view_without_server_run() {
 
     assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
     assert_eq!(opened.rt.native_views().len(), 1);
+}
+
+#[test]
+fn visual_interactive_debug_scene_draws_live_visual_card_and_controls() {
+    let mut opened = crate::testing::opened();
+    // Posed scene renders cleanly even when the host reports Unavailable (as on non-macOS smoke runs).
+    opened
+        .recorded
+        .visual_host
+        .set_availability(crate::os::VisualHostAvailability::Unavailable(
+            "non-macOS".to_owned(),
+        ));
+    pose(&mut opened.rt, "visual-interactive");
+    settle(&mut opened.rt);
+
+    let snapshot = opened
+        .rt
+        .state
+        .model
+        .open()
+        .snapshot()
+        .expect("scene opens session");
+    let answer_id = snapshot
+        .messages
+        .iter()
+        .find(|m| m.role == MessageRole::Agent)
+        .expect("agent answer")
+        .id;
+    let msg_unit = UnitKey::Message(answer_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+
+    let live_el = element(&opened.rt, &super::inline_live_key(&card_key));
+    assert_eq!(live_el.role, "region");
+    assert!(live_el.rect[2] > 0.0 && live_el.rect[3] > 0.0);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(!opened.rt.native_views()[0].inert);
+
+    let restart_btn = element(&opened.rt, &super::inline_restart_key(&card_key));
+    assert_eq!(restart_btn.role, "button");
+    assert_eq!(
+        restart_btn.label.as_deref(),
+        Some("Restart visual: Build latency explorer")
+    );
+    let expand_btn = element(&opened.rt, &inline_expand_key(&msg_unit, 0));
+    assert_eq!(expand_btn.role, "button");
+    assert_eq!(
+        expand_btn.label.as_deref(),
+        Some("Expand visual: Build latency explorer")
+    );
+    assert!(
+        text_of(&opened.rt, &inline_description_key(&card_key))
+            .contains("Interactive chart comparing p50 and p95")
+    );
 }
