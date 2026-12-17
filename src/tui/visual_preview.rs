@@ -819,7 +819,9 @@ pub(super) fn write_visual_export_atomically(
                 destination.display()
             ))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+        Err(_) => {
+            // Fall back to `create_new` on filesystems (e.g. FAT/exFAT) where
+            // `hard_link` fails with EPERM, Unsupported, or another OS error.
             let _ = std::fs::remove_file(&tmp_path);
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -846,13 +848,6 @@ pub(super) fn write_visual_export_atomically(
                 )
             })?;
             Ok(destination.to_path_buf())
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!(
-                "Could not finalize export file `{}`: {err}",
-                destination.display()
-            ))
         }
     }
 }

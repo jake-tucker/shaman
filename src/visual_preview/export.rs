@@ -959,6 +959,7 @@ const STANDALONE_WRAPPER_STYLE: &str = r#"<style>
 @media (prefers-color-scheme: dark) {
   :root {
     --stage-bg: #0f1115;
+    --frame-bg: #15181e;
     --frame-border: rgba(248, 250, 252, 0.10);
   }
 }
@@ -1375,6 +1376,13 @@ mod tests {
         let (before_srcdoc, after_srcdoc) = exported.split_once("srcdoc=\"").expect("srcdoc attr");
         assert!(!before_srcdoc.to_ascii_lowercase().contains("shaman"));
         assert!(!before_srcdoc.contains("warning"));
+        // Outer wrapper adapts `--frame-bg` for dark mode so authored documents
+        // that declare `color-scheme: light dark` keep light text on a dark
+        // surface, while documents without `color-scheme` stay light on white.
+        assert!(
+            before_srcdoc.contains("--frame-bg: #15181e;"),
+            "outer wrapper dark media rule must define dark --frame-bg"
+        );
         // Inner authored document receives `--shaman-*` CSS custom properties
         // without injecting `color-scheme: light dark` or `:where(body)` overrides.
         assert!(after_srcdoc.contains("--shaman-bg:"));
