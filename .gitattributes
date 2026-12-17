@@ -1,4 +1,6 @@
-# Preserve exact checked-in bytes of vendored visual libraries, their manifest,
-# and licence notices so Git for Windows' `core.autocrlf=true` never alters LF
-# bytes and breaks length or SHA-256 verification.
+# Preserve exact checked-in bytes of vendored visual libraries, reviewed visual
+# guide snapshots, their manifests, and licence notices so Git for Windows'
+# `core.autocrlf=true` never alters LF bytes and breaks length or SHA-256
+# verification.
 assets/visual-libs/** -text
+assets/visual-guides/** -text

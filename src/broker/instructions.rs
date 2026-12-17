@@ -132,9 +132,9 @@ pub(crate) fn refresh_for(
 }
 
 /// What every Agent handed the Broker is told: the Tools through which it reaches any Provider,
-/// the one through which it learns where the user's other work lives, concise guidance on prose,
-/// tables, and Mermaid diagrams, and — where `profile` reaches them — that its Subagents may work
-/// in other directories or on Remotes.
+/// the one through which it learns where the user's other work lives, concise capability-gated
+/// guidance on prose, tables, Mermaid diagrams, and (when enabled) interactive HTML visuals, and
+/// — where `profile` reaches them — that its Subagents may work in other directories or on Remotes.
 fn agent_note(
     profile: BrokerProfile,
     native_subagents: NativeSubagents,
@@ -145,20 +145,33 @@ fn agent_note(
         Some(reach) => format!("{note} {reach}"),
         None => note,
     };
-    format!("{note} {}", visual_note(tool_name))
+    format!("{note} {}", visual_note(profile, tool_name))
 }
 
 /// Concise shared visual guidance appended for every Agent: prefer clear prose or tables for
-/// simple answers, volunteer Mermaid where it clarifies relationships, honour explicit user
-/// preferences, and consult `read_visual_guide` when needed.
-fn visual_note(tool_name: &impl Fn(&str) -> String) -> String {
+/// simple answers, volunteer Mermaid where it clarifies relationships, volunteer interactive HTML
+/// visuals for comparisons or exploration when enabled, honour explicit user preferences, and
+/// consult `read_visual_guide` for focused topics. Advertises only capabilities available under
+/// `profile`.
+fn visual_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> String {
     let read_visual_guide = tool_name(BrokerTool::ReadVisualGuide.name());
-    format!(
-        "Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram when it \
-         clarifies relationships or flows, and honour explicit user preferences for plain text or \
-         a specific format; call {read_visual_guide} for the portable Mermaid subset and renderer \
-         limits."
-    )
+    if profile.html_authoring_enabled() {
+        let preview_visual = tool_name(BrokerTool::PreviewVisual.name());
+        let publish_visual = tool_name(BrokerTool::PublishVisual.name());
+        format!(
+            "Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram for \
+             flows or relationships, volunteer interactive HTML visuals ({preview_visual}, \
+             {publish_visual}) when comparisons or exploration benefit, and honour explicit user \
+             preferences; call {read_visual_guide} for authoring and library topics."
+        )
+    } else {
+        format!(
+            "Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram when it \
+             clarifies relationships or flows, and honour explicit user preferences for plain text \
+             or a specific format; call {read_visual_guide} for the portable Mermaid subset and \
+             renderer limits."
+        )
+    }
 }
 
 /// What an Agent offered what `profile` offers is told of where the Subagents it spawns may work
@@ -1227,21 +1240,31 @@ mod tests {
 
         type ToolSpelling = fn(&str) -> String;
 
-        let spellings: [(&str, ToolSpelling, &str); 3] = [
+        let spellings: [(&str, ToolSpelling, &str, &str, &str); 3] = [
             (
                 "claude/codex",
                 claude_named,
                 "mcp__shaman__read_visual_guide",
+                "mcp__shaman__preview_visual",
+                "mcp__shaman__publish_visual",
             ),
             (
                 "copilot",
                 |tool| format!("shaman-{tool}"),
                 "shaman-read_visual_guide",
+                "shaman-preview_visual",
+                "shaman-publish_visual",
             ),
-            ("acp", str::to_owned, "read_visual_guide"),
+            (
+                "acp",
+                str::to_owned,
+                "read_visual_guide",
+                "preview_visual",
+                "publish_visual",
+            ),
         ];
 
-        for (provider, spell, expected_tool) in spellings {
+        for (provider, spell, expected_guide, expected_preview, expected_publish) in spellings {
             for profile in [
                 BrokerProfile::CONFINED,
                 BrokerProfile::REACHING,
@@ -1257,8 +1280,8 @@ mod tests {
                     spell,
                 );
                 assert!(
-                    note.contains(expected_tool),
-                    "{provider} ({profile:?}) missing {expected_tool}: {note}"
+                    note.contains(expected_guide),
+                    "{provider} ({profile:?}) missing {expected_guide}: {note}"
                 );
                 assert!(
                     note.contains("Prefer clear prose or tables for simple answers")
@@ -1266,6 +1289,22 @@ mod tests {
                         && note.contains("honour explicit user preferences"),
                     "{provider} ({profile:?}) missing visual startup guidance: {note}"
                 );
+                if profile.html_authoring_enabled() {
+                    assert!(
+                        note.contains("interactive HTML visuals")
+                            && note.contains(expected_preview)
+                            && note.contains(expected_publish)
+                            && note.contains("comparisons or exploration"),
+                        "{provider} ({profile:?}) must advertise interactive HTML authoring when enabled: {note}"
+                    );
+                } else {
+                    assert!(
+                        !note.contains("interactive HTML visuals")
+                            && !note.contains(expected_preview)
+                            && !note.contains(expected_publish),
+                        "{provider} ({profile:?}) must not advertise disabled HTML authoring: {note}"
+                    );
+                }
                 assert!(
                     !note.to_ascii_lowercase().contains("skill"),
                     "{provider} ({profile:?}) must keep visual guide separate from skills: {note}"

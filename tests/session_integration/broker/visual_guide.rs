@@ -1,11 +1,13 @@
 //! Broker `read_visual_guide` integration tests at the real Server + Broker +
-//! ControlledProvider boundary (issue #1217).
+//! ControlledProvider boundary (issues #1217, #1236).
 //!
-//! Verifies tool discovery, topic index and `mermaid` topic lookup, unknown-topic
-//! guidance, availability across ordinary / read-only / non-editing / Sidekick /
-//! subagent / remote sessions and when `visuals.previewBrowser` is `disabled`,
-//! provider-neutral startup instructions, and separation from provider-owned
-//! skill discovery.
+//! Verifies tool discovery, capability-gated topic index and focused topic
+//! lookup (Mermaid, design, interaction, animation, theme, sizing, isolation,
+//! preview, publish, libraries, and per-library references), alias resolution,
+//! unknown/unavailable topic refusals, availability across ordinary / read-only
+//! / non-editing / Sidekick / subagent / remote sessions and when
+//! `visuals.previewBrowser` is `disabled`, provider-neutral capability-gated
+//! startup instructions, and separation from provider-owned skill discovery.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -36,6 +38,24 @@ fn identity_for(selection: AgentSelection) -> AgentIdentity {
     }
 }
 
+const HTML_AUTHORING_TOPICS: &[&str] = &[
+    "design",
+    "interaction",
+    "animation",
+    "theme",
+    "sizing",
+    "isolation",
+    "preview",
+    "publish",
+    "libraries",
+    "chartjs",
+    "motion",
+    "d3",
+    "lucide",
+    "three",
+    "katex",
+];
+
 fn assert_index_response(result: &Value, expected_html_enabled: bool) {
     assert_ne!(
         result["isError"],
@@ -53,8 +73,12 @@ fn assert_index_response(result: &Value, expected_html_enabled: bool) {
     let topics = body["topics"]
         .as_array()
         .expect("index carries topics array");
+    let ids: Vec<&str> = topics
+        .iter()
+        .filter_map(|topic| topic["id"].as_str())
+        .collect();
     assert!(
-        topics.iter().any(|topic| topic["id"] == json!("mermaid")),
+        ids.contains(&"mermaid"),
         "index advertises the mermaid topic: {body}"
     );
     let summary = body["summary"].as_str().expect("index carries summary");
@@ -64,6 +88,28 @@ fn assert_index_response(result: &Value, expected_html_enabled: bool) {
             && summary.contains("honour explicit user requests"),
         "index summary guides prose/tables vs Mermaid and honours user requests: {summary}"
     );
+    if expected_html_enabled {
+        for &topic_id in HTML_AUTHORING_TOPICS {
+            assert!(
+                ids.contains(&topic_id),
+                "enabled index must advertise `{topic_id}`: {ids:?}"
+            );
+        }
+        assert!(
+            summary.contains("interactive HTML visual"),
+            "enabled index summary must mention interactive HTML visuals: {summary}"
+        );
+    } else {
+        assert_eq!(
+            ids,
+            vec!["mermaid"],
+            "disabled index must advertise ONLY mermaid: {ids:?}"
+        );
+        assert!(
+            !summary.contains("interactive HTML"),
+            "disabled index summary must not advertise HTML authoring: {summary}"
+        );
+    }
 }
 
 fn assert_mermaid_topic_response(result: &Value) {
@@ -127,6 +173,8 @@ async fn read_visual_guide_discovers_index_mermaid_topic_and_guides_unknown_topi
     assert!(
         instructions.contains("Prefer clear prose or tables for simple answers")
             && instructions.contains("volunteer a Mermaid diagram")
+            && instructions.contains("interactive HTML visuals")
+            && instructions.contains("comparisons or exploration")
             && instructions.contains("honour explicit user preferences")
             && instructions.contains(READ_VISUAL_GUIDE_TOOL),
         "MCP initialize instructions carry concise visual guidance: {instructions}"
@@ -139,6 +187,14 @@ async fn read_visual_guide_discovers_index_mermaid_topic_and_guides_unknown_topi
         .iter()
         .find(|t| t["name"] == json!(READ_VISUAL_GUIDE_TOOL))
         .expect("read_visual_guide is advertised in tools/list");
+    let tool_desc = tool["description"].as_str().expect("tool description");
+    assert!(
+        tool_desc.contains("design")
+            && tool_desc.contains("theme")
+            && tool_desc.contains("chartjs")
+            && tool_desc.contains("interactive HTML visuals"),
+        "enabled tool description advertises interactive visual topics: {tool_desc}"
+    );
     assert_eq!(tool["annotations"]["readOnlyHint"], json!(true));
     assert_eq!(tool["annotations"]["destructiveHint"], json!(false));
     assert_eq!(tool["annotations"]["idempotentHint"], json!(true));
@@ -164,6 +220,88 @@ async fn read_visual_guide_discovers_index_mermaid_topic_and_guides_unknown_topi
             .call_tool(READ_VISUAL_GUIDE_TOOL, json!({ "topic": topic }))
             .await;
         assert_mermaid_topic_response(&answer);
+    }
+
+    // Every interactive HTML authoring and per-library topic resolves cleanly,
+    // omits worked examples, and includes verified provenance metadata.
+    for &topic_id in HTML_AUTHORING_TOPICS {
+        let answer = client
+            .call_tool(READ_VISUAL_GUIDE_TOOL, json!({ "topic": topic_id }))
+            .await;
+        assert_ne!(
+            answer["isError"],
+            json!(true),
+            "expected successful lookup for `{topic_id}`: {answer}"
+        );
+        let body = &answer["structuredContent"];
+        assert_eq!(body["kind"], json!("topic"), "{body}");
+        assert_eq!(body["topic"], json!(topic_id), "{body}");
+        let content = body["content"].as_str().expect("topic content");
+        assert!(!content.trim().is_empty(), "`{topic_id}` content non-empty");
+        assert!(
+            !content.contains("```"),
+            "`{topic_id}` must omit worked example fences"
+        );
+        assert!(
+            body["provenance"]["license_spdx"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                && body["provenance"]["attribution"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+            "`{topic_id}` carries provenance licence and attribution: {body}"
+        );
+    }
+
+    // Focused aliases resolve to their canonical topics.
+    for (alias, canonical) in [
+        ("style", "design"),
+        ("controls", "interaction"),
+        ("playback", "animation"),
+        ("themes", "theme"),
+        ("layout", "sizing"),
+        ("security", "isolation"),
+        ("preview_visual", "preview"),
+        ("export_visual", "publish"),
+        ("libs", "libraries"),
+        ("chart.js", "chartjs"),
+        ("motion-js", "motion"),
+        ("d3.js", "d3"),
+        ("icons", "lucide"),
+        ("three.js", "three"),
+        ("latex", "katex"),
+    ] {
+        let answer = client
+            .call_tool(READ_VISUAL_GUIDE_TOOL, json!({ "topic": alias }))
+            .await;
+        assert_ne!(answer["isError"], json!(true), "alias `{alias}`: {answer}");
+        assert_eq!(
+            answer["structuredContent"]["topic"],
+            json!(canonical),
+            "alias `{alias}` resolves to `{canonical}`"
+        );
+    }
+
+    // Per-library topics expose pinned library id & version matching the server's catalog.
+    for (topic_id, lib_id) in [
+        ("chartjs", "chart.js"),
+        ("motion", "motion"),
+        ("d3", "d3"),
+        ("lucide", "lucide"),
+        ("three", "three"),
+        ("katex", "katex"),
+    ] {
+        let answer = client
+            .call_tool(READ_VISUAL_GUIDE_TOOL, json!({ "topic": topic_id }))
+            .await;
+        let prov = &answer["structuredContent"]["provenance"];
+        assert_eq!(prov["library_id"], json!(lib_id), "{prov}");
+        assert!(
+            prov["library_version"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty()),
+            "`{topic_id}` pins library_version: {prov}"
+        );
     }
 
     // Unknown topic returns actionable guidance listing available topics and the index.
@@ -323,15 +461,39 @@ async fn read_visual_guide_works_across_roles_postures_remote_and_disabled_previ
         ("read-only", &mut ro_client),
         ("subagent", &mut sub_client),
     ] {
-        let tools = client.listed_tools().await;
+        let listed = client.request("tools/list", json!({})).await;
+        let listed_tools = listed["tools"].as_array().expect("tools/list array");
+        let tools: Vec<String> = listed_tools
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect();
         assert!(
             tools.contains(&READ_VISUAL_GUIDE_TOOL.to_owned()),
             "{label} must still discover read_visual_guide when previewBrowser=disabled: {tools:?}"
+        );
+        let guide_desc = listed_tools
+            .iter()
+            .find(|t| t["name"] == json!(READ_VISUAL_GUIDE_TOOL))
+            .and_then(|t| t["description"].as_str())
+            .expect("read_visual_guide carries description");
+        assert!(
+            !guide_desc.contains("chartjs") && !guide_desc.contains("interactive HTML visuals"),
+            "{label} disabled read_visual_guide description must advertise only available capabilities: {guide_desc}"
         );
         assert!(
             !tools.contains(&PREVIEW_VISUAL_TOOL.to_owned())
                 && !tools.contains(&PUBLISH_VISUAL_TOOL.to_owned()),
             "{label} must withhold HTML authoring tools when previewBrowser=disabled: {tools:?}"
+        );
+        let disabled_init = client.initialize().await;
+        let disabled_instructions = disabled_init["instructions"]
+            .as_str()
+            .expect("initialize instructions");
+        assert!(
+            disabled_instructions.contains(READ_VISUAL_GUIDE_TOOL)
+                && !disabled_instructions.contains("interactive HTML visuals")
+                && !disabled_instructions.contains(PREVIEW_VISUAL_TOOL),
+            "{label} disabled initialize instructions must not advertise HTML authoring: {disabled_instructions}"
         );
         let idx = client.call_tool(READ_VISUAL_GUIDE_TOOL, json!({})).await;
         assert_index_response(&idx, false);
@@ -339,6 +501,17 @@ async fn read_visual_guide_works_across_roles_postures_remote_and_disabled_previ
             .call_tool(READ_VISUAL_GUIDE_TOOL, json!({ "topic": "mermaid" }))
             .await;
         assert_mermaid_topic_response(&mermaid);
+        for gated in ["design", "theme", "chartjs", "three", "publish"] {
+            let refused = client
+                .refusal(READ_VISUAL_GUIDE_TOOL, json!({ "topic": gated }))
+                .await;
+            assert!(
+                refused.contains("visuals.previewBrowser")
+                    && refused.contains("disabled")
+                    && refused.contains("mermaid"),
+                "{label} must refuse HTML topic `{gated}` when disabled: {refused}"
+            );
+        }
     }
 
     // 8. Remote brokered subagent on a paired Serving Server with previewBrowser=disabled.
@@ -463,6 +636,13 @@ async fn read_visual_guide_works_across_roles_postures_remote_and_disabled_previ
             .call_tool(READ_VISUAL_GUIDE_TOOL, json!({ "topic": "mermaid" }))
             .await,
     );
+    let remote_refused = remote_client
+        .refusal(READ_VISUAL_GUIDE_TOOL, json!({ "topic": "design" }))
+        .await;
+    assert!(
+        remote_refused.contains("visuals.previewBrowser") && remote_refused.contains("mermaid"),
+        "remote subagent refuses HTML guide topics when remote previewBrowser=disabled: {remote_refused}"
+    );
 
     hosted.server.shutdown().await.expect("shut down local");
     remote_server.shutdown().await.expect("shut down remote");
@@ -514,43 +694,103 @@ async fn startup_visual_guidance_reaches_all_providers_and_leaves_native_skills_
     .await;
 
     // Provider-specific startup notes all carry concise visual guidance and name
-    // `read_visual_guide` using that provider's MCP spelling without mentioning skills.
-    for (provider_name, spell, expected_tool) in [
+    // `read_visual_guide`, `preview_visual`, and `publish_visual` using that
+    // provider's MCP spelling without mentioning skills.
+    for (provider_name, spell, expected_guide, expected_preview, expected_publish) in [
         (
             "claude",
             (|tool: &str| format!("mcp__shaman__{tool}")) as fn(&str) -> String,
             "mcp__shaman__read_visual_guide",
+            "mcp__shaman__preview_visual",
+            "mcp__shaman__publish_visual",
         ),
         (
             "codex",
             (|tool: &str| format!("mcp__shaman__{tool}")) as fn(&str) -> String,
             "mcp__shaman__read_visual_guide",
+            "mcp__shaman__preview_visual",
+            "mcp__shaman__publish_visual",
         ),
         (
             "copilot",
             (|tool: &str| format!("shaman-{tool}")) as fn(&str) -> String,
             "shaman-read_visual_guide",
+            "shaman-preview_visual",
+            "shaman-publish_visual",
         ),
         (
             "acp",
             str::to_owned as fn(&str) -> String,
             "read_visual_guide",
+            "preview_visual",
+            "publish_visual",
         ),
     ] {
         let note = handoff.instruction_note(spell);
         assert!(
-            note.contains(expected_tool),
-            "{provider_name} startup note missing {expected_tool}: {note}"
+            note.contains(expected_guide)
+                && note.contains(expected_preview)
+                && note.contains(expected_publish),
+            "{provider_name} startup note missing visual tools: {note}"
         );
         assert!(
             note.contains("Prefer clear prose or tables for simple answers")
                 && note.contains("volunteer a Mermaid diagram")
+                && note.contains("interactive HTML visuals")
+                && note.contains("comparisons or exploration")
                 && note.contains("honour explicit user preferences"),
             "{provider_name} startup note missing visual guidance: {note}"
         );
         assert!(
             !note.to_ascii_lowercase().contains("skill"),
             "{provider_name} startup note must not conflate guide with provider skills: {note}"
+        );
+    }
+
+    // When `visuals.previewBrowser` is disabled before a session starts, new
+    // sessions' provider startup notes omit HTML visual authoring while keeping
+    // Mermaid guidance and `read_visual_guide`.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::VisualsPreviewBrowser {
+            value: Some(PreviewBrowserMode::Disabled),
+        },
+    )
+    .await;
+    let (_disabled_session_id, disabled_handoff, _disabled_provider) = start_session(
+        &descriptor,
+        &mut claude,
+        workspace.path(),
+        default_selection(&claude_models()),
+    )
+    .await;
+    for (provider_name, spell, expected_guide, forbidden_preview) in [
+        (
+            "claude",
+            (|tool: &str| format!("mcp__shaman__{tool}")) as fn(&str) -> String,
+            "mcp__shaman__read_visual_guide",
+            "mcp__shaman__preview_visual",
+        ),
+        (
+            "copilot",
+            (|tool: &str| format!("shaman-{tool}")) as fn(&str) -> String,
+            "shaman-read_visual_guide",
+            "shaman-preview_visual",
+        ),
+        (
+            "acp",
+            str::to_owned as fn(&str) -> String,
+            "read_visual_guide",
+            "preview_visual",
+        ),
+    ] {
+        let disabled_note = disabled_handoff.instruction_note(spell);
+        assert!(
+            disabled_note.contains(expected_guide)
+                && disabled_note.contains("volunteer a Mermaid diagram")
+                && !disabled_note.contains("interactive HTML visuals")
+                && !disabled_note.contains(forbidden_preview),
+            "{provider_name} disabled startup note must advertise only available capabilities: {disabled_note}"
         );
     }
 

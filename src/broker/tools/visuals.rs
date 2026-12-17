@@ -71,7 +71,9 @@ lvh, vb, dvb, svb, lvb, vmin, vmax) are rejected to prevent resize feedback loop
 are capped at 4,000 px high (setting \"truncated\": true when content is taller), and provider \
 payload limits are enforced explicitly (omitted screenshots are always flagged in diagnostics and \
 labels, never silently truncated). Unpublished previews remain private to your session and are \
-discarded when your turn settles. If the preview browser is unavailable, use Mermaid diagrams or \
+discarded when your turn settles. Call `read_visual_guide` for focused authoring topics \
+(design, interaction, animation, theme variables, sizing, isolation, preview, publish, and \
+per-library references). If the preview browser is unavailable, use Mermaid diagrams or \
 ordinary Markdown instead.";
 
 pub(super) fn input_schema() -> Value {

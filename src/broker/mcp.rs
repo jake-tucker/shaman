@@ -85,7 +85,19 @@ once you have nothing left to do but wait on one, end your turn. Call \
 wait_subagents only when you must have a subagent's result before your turn ends. \
 Call list_workspaces to learn where the user's other work lives: the workspaces \
 they work in (often called \"projects\"), each with what it is for. Call move_session to change where a \
-session works; its description says which sessions and directories you reach. \
+session works; its description says which sessions and directories you reach.";
+
+/// Visual authoring sentence appended to [`INSTRUCTIONS`] when HTML visual
+/// authoring (`visuals.previewBrowser != disabled`) is available.
+const VISUAL_INSTRUCTIONS_WITH_HTML: &str = "\
+Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram for flows or \
+relationships, volunteer interactive HTML visuals (preview_visual, publish_visual) when \
+comparisons or exploration benefit, and honour explicit user preferences; call read_visual_guide \
+for authoring and library topics.";
+
+/// Visual authoring sentence appended to [`INSTRUCTIONS`] when HTML visual
+/// authoring is disabled (`visuals.previewBrowser == disabled`).
+const VISUAL_INSTRUCTIONS_MERMAID_ONLY: &str = "\
 Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram when it clarifies \
 relationships or flows, and honour explicit user preferences for plain text or a specific format; \
 call read_visual_guide for the portable Mermaid subset and renderer limits.";
@@ -181,14 +193,20 @@ impl BrokerServer {
         if let Some(note) = caller_note(context) {
             return note.to_string();
         }
-        let reaches_a_forge = match caller(context) {
-            Some(caller) => any_forge_tool_offered(self.tools.profile(caller).await),
-            None => false,
+        let profile = match caller(context) {
+            Some(caller) => Some(self.tools.profile(caller).await),
+            None => None,
         };
-        if reaches_a_forge {
-            format!("{INSTRUCTIONS} {FORGE_INSTRUCTIONS}")
+        let visual = if profile.is_some_and(BrokerProfile::html_authoring_enabled) {
+            VISUAL_INSTRUCTIONS_WITH_HTML
         } else {
-            INSTRUCTIONS.to_owned()
+            VISUAL_INSTRUCTIONS_MERMAID_ONLY
+        };
+        let reaches_a_forge = profile.is_some_and(any_forge_tool_offered);
+        if reaches_a_forge {
+            format!("{INSTRUCTIONS} {visual} {FORGE_INSTRUCTIONS}")
+        } else {
+            format!("{INSTRUCTIONS} {visual}")
         }
     }
 }
