@@ -85,7 +85,10 @@ once you have nothing left to do but wait on one, end your turn. Call \
 wait_subagents only when you must have a subagent's result before your turn ends. \
 Call list_workspaces to learn where the user's other work lives: the workspaces \
 they work in (often called \"projects\"), each with what it is for. Call move_session to change where a \
-session works; its description says which sessions and directories you reach.";
+session works; its description says which sessions and directories you reach. \
+Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram when it clarifies \
+relationships or flows, and honour explicit user preferences for plain text or a specific format; \
+call read_visual_guide for the portable Mermaid subset and renderer limits.";
 
 /// What the Broker adds to [`INSTRUCTIONS`] for an Agent offered any Tool
 /// reaching a Forge as the MCP session opens (ADR-0112).

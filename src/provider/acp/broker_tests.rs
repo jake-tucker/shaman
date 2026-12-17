@@ -174,6 +174,11 @@ async fn a_provider_reaching_http_is_handed_the_broker_and_told_of_it_in_its_fir
         .as_str()
         .expect("the Broker's instructions");
     assert!(instructions.contains(" spawn_subagent, "), "{instructions}");
+    assert!(
+        instructions.contains("read_visual_guide")
+            && instructions.contains("Prefer clear prose or tables for simple answers"),
+        "ACP broker instructions carry concise visual guidance: {instructions}"
+    );
     // An ACP Provider cannot Move its own Session, so its Agent is told what move_session still
     // reaches.
     assert!(

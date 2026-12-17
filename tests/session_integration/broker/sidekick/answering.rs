@@ -949,11 +949,22 @@ async fn no_tool_a_sidekick_is_offered_decides_an_approval() {
             vec![json!({ "html": "<p>Accept it.</p>", "approval_id": id })],
         ),
         (
+            "read_visual_guide",
+            vec![json!({ "topic": "mermaid", "approval_id": id })],
+        ),
+        (
             "publish_visual",
             vec![json!({
                 "preview_id": "pv_1",
                 "title": "Accept it",
                 "description": "Meaningful chart description for approval test.",
+                "approval_id": id,
+            })],
+        ),
+        (
+            "export_visual",
+            vec![json!({
+                "visual_id": "vis_00000000000000000000000000000001",
                 "approval_id": id,
             })],
         ),

@@ -36,7 +36,7 @@ pub(super) mod workspaces;
 /// The Tools every Agent is offered while `broker.crossWorkspaceSubagents`
 /// is on, as it is unless the user turns it off: those reaching any Provider,
 /// and `list_remotes`, in the Broker's order.
-pub(super) const ORDINARY_TOOLS: [&str; 11] = [
+pub(super) const ORDINARY_TOOLS: [&str; 13] = [
     "list_providers",
     "spawn_subagent",
     "read_subagent",
@@ -46,14 +46,16 @@ pub(super) const ORDINARY_TOOLS: [&str; 11] = [
     "list_workspaces",
     "list_remotes",
     "move_session",
+    "read_visual_guide",
     "preview_visual",
     "publish_visual",
+    "export_visual",
 ];
 
 /// The Tools any Agent but a Sidekick is offered while
 /// `broker.crossWorkspaceSubagents` is off, and a Subagent a Peer spawned
 /// whatever it holds: no `list_remotes`.
-pub(super) const CONFINED_TOOLS: [&str; 10] = [
+pub(super) const CONFINED_TOOLS: [&str; 12] = [
     "list_providers",
     "spawn_subagent",
     "read_subagent",
@@ -62,12 +64,14 @@ pub(super) const CONFINED_TOOLS: [&str; 10] = [
     "stop_subagent",
     "list_workspaces",
     "move_session",
+    "read_visual_guide",
     "preview_visual",
     "publish_visual",
+    "export_visual",
 ];
 
 /// The Tools a Sidekick is offered: the ordinary ones, then its own.
-pub(super) const SIDEKICK_TOOLS: [&str; 28] = [
+pub(super) const SIDEKICK_TOOLS: [&str; 30] = [
     "list_providers",
     "spawn_subagent",
     "read_subagent",
@@ -77,8 +81,10 @@ pub(super) const SIDEKICK_TOOLS: [&str; 28] = [
     "list_workspaces",
     "list_remotes",
     "move_session",
+    "read_visual_guide",
     "preview_visual",
     "publish_visual",
+    "export_visual",
     "list_sessions",
     "read_session",
     "send_prompt",

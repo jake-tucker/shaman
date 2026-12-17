@@ -18,6 +18,11 @@ use uuid::Uuid;
 
 use crate::{SessionId, SessionTimestamp};
 
+/// The Broker Tool through which an Agent reads Shaman's concise visual
+/// authoring guide by topic (index + Mermaid subset, extensible for interactive
+/// HTML visual topics).
+pub const READ_VISUAL_GUIDE_TOOL: &str = "read_visual_guide";
+
 /// The Broker Tool through which an Agent previews an isolated inline HTML
 /// visual before publication.
 pub const PREVIEW_VISUAL_TOOL: &str = "preview_visual";

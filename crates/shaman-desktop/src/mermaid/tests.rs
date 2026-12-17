@@ -1143,3 +1143,168 @@ fn settled_unclosed_fence_matches_rune_open_fence_rule_and_keeps_source_trimming
     assert_eq!(invalid_source, "kanban\n  Todo");
     assert!(!valid_source.ends_with('\n') && !invalid_source.ends_with('\n'));
 }
+
+#[test]
+fn shared_mermaid_corpus_verifies_desktop_rune_subset_labels_and_fallbacks() {
+    use shaman_client_model::mermaid::corpus;
+
+    let styles = theme::styles(Theme::NEUTRAL, Form::Light);
+
+    // 1. Every portable valid AND desktop-extended diagram must render cleanly
+    // through Rune's native renderer and preserve every common semantic label
+    // (without demanding identical layout to TUI mmdflux).
+    for case in corpus::PORTABLE_VALID
+        .iter()
+        .chain(corpus::DESKTOP_EXTENDED.iter())
+    {
+        let svg = export::render_svg(case.source, &styles.markdown).unwrap_or_else(|err| {
+            panic!(
+                "desktop Rune must render corpus case {} ({:?}): {err}",
+                case.id, case.category
+            )
+        });
+        assert!(
+            svg.contains("<svg"),
+            "corpus case {} produced non-SVG output",
+            case.id
+        );
+        let meta = metadata(case.source);
+        assert_eq!(meta.kind, case.expected_kind, "case {}", case.id);
+        assert_eq!(
+            meta.title.as_deref(),
+            case.expected_title,
+            "case {}",
+            case.id
+        );
+        for label in case.semantic_labels {
+            assert!(
+                svg.contains(label),
+                "desktop Rune SVG for corpus case {} missing semantic label {label:?}",
+                case.id
+            );
+        }
+    }
+
+    // 2. Partial cases: styled flowchart and lenient unrecognized-statement
+    // flowchart both render their valid semantic labels and keep Show source
+    // accessible; unclosed streaming prefix draws complete lines progressively.
+    for case in corpus::PARTIAL {
+        match case.id {
+            "partial_styled_flowchart" | "partial_unrecognized_statement" => {
+                let svg = export::render_svg(case.source, &styles.markdown).unwrap_or_else(|err| {
+                    panic!("desktop Rune should leniently render {}: {err}", case.id)
+                });
+                for label in case.semantic_labels {
+                    assert!(
+                        svg.contains(label),
+                        "desktop Rune partial case {} missing label {label:?}",
+                        case.id
+                    );
+                }
+                let md = format!("```mermaid\n{}\n```", case.source);
+                assert_eq!(
+                    diagram_keyboard_stops(&md, false, &styles.markdown),
+                    vec![DiagramKeyboardStop::Rendered { index: 0 }],
+                    "partial case {} must still offer Show source toggle",
+                    case.id
+                );
+            }
+            "partial_unclosed_stream_prefix" => {
+                let md = format!("```mermaid\n{}", case.source);
+                assert_eq!(
+                    diagram_keyboard_stops(&md, true, &styles.markdown),
+                    vec![DiagramKeyboardStop::Rendered { index: 0 }],
+                    "streaming unclosed prefix should draw complete lines"
+                );
+                let completed_lines = case
+                    .source
+                    .rfind('\n')
+                    .map_or("", |idx| &case.source[..idx]);
+                let svg = export::render_svg(completed_lines, &styles.markdown)
+                    .expect("complete prefix lines render");
+                for label in case.semantic_labels {
+                    assert!(
+                        svg.contains(label),
+                        "streaming prefix missing label {label:?}"
+                    );
+                }
+            }
+            other => panic!("unhandled partial corpus case: {other}"),
+        }
+    }
+
+    // 3. Unsupported cases must fail cleanly with a short reader-facing reason
+    // and route to the highlighted source fallback.
+    for case in corpus::UNSUPPORTED {
+        let err = rune_kit::mermaid::try_render(case.source, &styles.markdown)
+            .err()
+            .unwrap_or_else(|| {
+                panic!(
+                    "unsupported corpus case {} must fail on desktop Rune",
+                    case.id
+                )
+            });
+        let reason = short_reason(&err);
+        assert!(
+            !reason.is_empty(),
+            "unsupported case {} must produce a short reason",
+            case.id
+        );
+        let md = format!("```mermaid\n{}\n```", case.source);
+        assert!(
+            matches!(
+                diagram_keyboard_stops(&md, false, &styles.markdown).as_slice(),
+                [DiagramKeyboardStop::Fallback { index: 0, .. }]
+            ),
+            "unsupported case {} must classify as Fallback",
+            case.id
+        );
+    }
+
+    // 4. Oversized cases: wide LR flow still renders natively on desktop (vector
+    // scaling + Expand), while >400 items and >8 nested subgraphs exceed Rune's
+    // default complexity bounds and fall back cleanly with short reasons.
+    for case in corpus::OVERSIZED {
+        let svg = export::render_svg(case.source, &styles.markdown).unwrap_or_else(|err| {
+            panic!(
+                "wide LR flow {} must render on desktop Rune: {err}",
+                case.id
+            )
+        });
+        for label in case.semantic_labels {
+            assert!(
+                svg.contains(label),
+                "wide LR flow {} missing label {label:?} on desktop",
+                case.id
+            );
+        }
+    }
+
+    let too_many_items = corpus::oversized_item_limit_flowchart();
+    let item_err = rune_kit::mermaid::try_render(&too_many_items, &styles.markdown)
+        .err()
+        .expect(">400 items must hit Rune default item limit");
+    assert!(
+        matches!(item_err, MermaidError::ItemLimitExceeded { limit: 400, .. }),
+        "expected ItemLimitExceeded(400), got: {item_err:?}"
+    );
+    assert!(
+        short_reason(&item_err).contains("400"),
+        "short reason must explain item limit: {}",
+        short_reason(&item_err)
+    );
+
+    let too_deep = corpus::oversized_nesting_depth_flowchart();
+    let depth_err = rune_kit::mermaid::try_render(&too_deep, &styles.markdown)
+        .err()
+        .expect(">8 nested subgraphs must hit Rune default depth limit");
+    assert!(
+        matches!(depth_err, MermaidError::DepthLimitExceeded { limit: 8, .. }),
+        "expected DepthLimitExceeded(8), got: {depth_err:?}"
+    );
+    assert!(
+        short_reason(&depth_err).contains("8"),
+        "short reason must explain depth limit: {}",
+        short_reason(&depth_err)
+    );
+}

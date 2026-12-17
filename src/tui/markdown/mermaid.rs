@@ -379,4 +379,177 @@ mod tests {
         assert_eq!(lines[0].spans[0].style.fg, theme.syntax.comment.fg);
         assert_eq!(lines[1].spans[0].style.fg, theme.syntax.r#type.fg);
     }
+
+    #[test]
+    fn shared_mermaid_corpus_verifies_portable_subset_and_tui_fallbacks() {
+        use shaman_client_model::mermaid::corpus;
+
+        // 1. Every portable valid diagram must render as Unicode within a wide
+        // terminal width and preserve its common diagram kind and semantic labels.
+        for case in corpus::PORTABLE_VALID {
+            match render_unicode(case.source, 120) {
+                DiagramOutcome::Rendered { meta, lines } => {
+                    assert_eq!(meta.kind, case.expected_kind, "case {}", case.id);
+                    assert_eq!(
+                        meta.title.as_deref(),
+                        case.expected_title,
+                        "case {}",
+                        case.id
+                    );
+                    assert!(!lines.is_empty(), "case {} rendered empty", case.id);
+                    let text = lines.join("\n");
+                    assert!(
+                        !text.contains('\x1b'),
+                        "case {} leaked ANSI escapes:\n{text}",
+                        case.id
+                    );
+                    for label in case.semantic_labels {
+                        assert!(
+                            text.contains(label),
+                            "TUI mmdflux output for portable case {} missing label {label:?}:\n{text}",
+                            case.id
+                        );
+                    }
+                }
+                DiagramOutcome::Fallback { reason } => {
+                    panic!(
+                        "portable corpus case {} must render in TUI mmdflux, fell back: {reason}",
+                        case.id
+                    );
+                }
+            }
+        }
+
+        // 2. Desktop-extended diagram families fall back cleanly on TUI with an
+        // explicit unsupported-type reason.
+        for case in corpus::DESKTOP_EXTENDED {
+            match render_unicode(case.source, 120) {
+                DiagramOutcome::Fallback { reason } => {
+                    assert!(
+                        reason.starts_with("Unsupported diagram type:"),
+                        "desktop-extended case {} expected unsupported reason, got: {reason}",
+                        case.id
+                    );
+                }
+                DiagramOutcome::Rendered { lines, .. } => {
+                    panic!(
+                        "desktop-extended case {} unexpectedly rendered in mmdflux:\n{}",
+                        case.id,
+                        lines.join("\n")
+                    );
+                }
+            }
+        }
+
+        // 3. Partial cases: styled flowchart renders its semantic labels cleanly;
+        // unrecognized-statement flowchart either renders core labels or falls back
+        // cleanly with a non-empty reason (source always remains accessible).
+        for case in corpus::PARTIAL {
+            match case.id {
+                "partial_styled_flowchart" => match render_unicode(case.source, 120) {
+                    DiagramOutcome::Rendered { lines, .. } => {
+                        let text = lines.join("\n");
+                        for label in case.semantic_labels {
+                            assert!(
+                                text.contains(label),
+                                "partial case {} missing label {label:?}:\n{text}",
+                                case.id
+                            );
+                        }
+                    }
+                    DiagramOutcome::Fallback { reason } => {
+                        panic!("partial styled flowchart unexpectedly fell back: {reason}");
+                    }
+                },
+                "partial_unrecognized_statement" => match render_unicode(case.source, 120) {
+                    DiagramOutcome::Rendered { lines, .. } => {
+                        let text = lines.join("\n");
+                        for label in case.semantic_labels {
+                            assert!(text.contains(label), "missing {label:?}:\n{text}");
+                        }
+                    }
+                    DiagramOutcome::Fallback { reason } => {
+                        assert!(!reason.is_empty(), "fallback must explain why");
+                    }
+                },
+                "partial_unclosed_stream_prefix" => {
+                    // Tested at full Markdown fence level in TUI integration tests;
+                    // direct render_unicode on truncated line never panics.
+                    let _ = render_unicode(case.source, 120);
+                }
+                other => panic!("unhandled partial corpus case: {other}"),
+            }
+        }
+
+        // 4. Unsupported diagrams fall back cleanly with a short non-empty reason.
+        for case in corpus::UNSUPPORTED {
+            match render_unicode(case.source, 120) {
+                DiagramOutcome::Fallback { reason } => {
+                    assert!(
+                        !reason.is_empty(),
+                        "unsupported case {} must include a short reason",
+                        case.id
+                    );
+                }
+                DiagramOutcome::Rendered { lines, .. } => {
+                    panic!(
+                        "unsupported case {} must fall back, rendered:\n{}",
+                        case.id,
+                        lines.join("\n")
+                    );
+                }
+            }
+        }
+
+        // 5. Oversized diagrams: wide LR flow falls back narrow and renders wide;
+        // >64 KiB source hits the source byte cap cleanly.
+        for case in corpus::OVERSIZED {
+            match render_unicode(case.source, 40) {
+                DiagramOutcome::Fallback { reason } => {
+                    assert!(
+                        reason.contains("Too wide"),
+                        "oversized case {} narrow fallback expected width reason, got: {reason}",
+                        case.id
+                    );
+                }
+                DiagramOutcome::Rendered { lines, .. } => {
+                    panic!(
+                        "oversized case {} should fall back at 40 cols, rendered:\n{}",
+                        case.id,
+                        lines.join("\n")
+                    );
+                }
+            }
+            match render_unicode(case.source, 180) {
+                DiagramOutcome::Rendered { lines, .. } => {
+                    let text = lines.join("\n");
+                    for label in case.semantic_labels {
+                        assert!(
+                            text.contains(label),
+                            "oversized case {} at wide width missing {label:?}:\n{text}",
+                            case.id
+                        );
+                    }
+                }
+                DiagramOutcome::Fallback { reason } => {
+                    panic!(
+                        "oversized case {} should render at 180 cols: {reason}",
+                        case.id
+                    );
+                }
+            }
+        }
+
+        match render_unicode(&corpus::oversized_source_bytes_flowchart(), 120) {
+            DiagramOutcome::Fallback { reason } => {
+                assert!(
+                    reason.contains("too large"),
+                    "expected byte-limit reason, got: {reason}"
+                );
+            }
+            DiagramOutcome::Rendered { .. } => {
+                panic!("source exceeding 64 KiB must fall back");
+            }
+        }
+    }
 }

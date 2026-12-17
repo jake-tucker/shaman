@@ -56,6 +56,7 @@ impl BrokerTool {
             | Self::ListRemotes
             | Self::ListProviders
             | Self::ListWorkspaces
+            | Self::ReadVisualGuide
             | Self::PreviewVisual
             | Self::PublishVisual
             | Self::ExportVisual => WhileHeld::Stays,

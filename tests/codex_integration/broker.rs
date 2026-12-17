@@ -290,6 +290,7 @@ fn assert_is_the_broker_note(note: &str, method: &str) {
         "mcp__shaman__read_subagent",
         "mcp__shaman__stop_subagent",
         "mcp__shaman__list_workspaces",
+        "mcp__shaman__read_visual_guide",
     ] {
         assert!(
             note.contains(tool),

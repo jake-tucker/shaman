@@ -132,18 +132,33 @@ pub(crate) fn refresh_for(
 }
 
 /// What every Agent handed the Broker is told: the Tools through which it reaches any Provider,
-/// the one through which it learns where the user's other work lives, and — where `profile`
-/// reaches them — that its Subagents may work in other directories or on Remotes.
+/// the one through which it learns where the user's other work lives, concise guidance on prose,
+/// tables, and Mermaid diagrams, and — where `profile` reaches them — that its Subagents may work
+/// in other directories or on Remotes.
 fn agent_note(
     profile: BrokerProfile,
     native_subagents: NativeSubagents,
     tool_name: &impl Fn(&str) -> String,
 ) -> String {
     let note = delegation_note(profile, native_subagents, tool_name);
-    match reach_note(profile, tool_name) {
+    let note = match reach_note(profile, tool_name) {
         Some(reach) => format!("{note} {reach}"),
         None => note,
-    }
+    };
+    format!("{note} {}", visual_note(tool_name))
+}
+
+/// Concise shared visual guidance appended for every Agent: prefer clear prose or tables for
+/// simple answers, volunteer Mermaid where it clarifies relationships, honour explicit user
+/// preferences, and consult `read_visual_guide` when needed.
+fn visual_note(tool_name: &impl Fn(&str) -> String) -> String {
+    let read_visual_guide = tool_name(BrokerTool::ReadVisualGuide.name());
+    format!(
+        "Prefer clear prose or tables for simple answers, volunteer a Mermaid diagram when it \
+         clarifies relationships or flows, and honour explicit user preferences for plain text or \
+         a specific format; call {read_visual_guide} for the portable Mermaid subset and renderer \
+         limits."
+    )
 }
 
 /// What an Agent offered what `profile` offers is told of where the Subagents it spawns may work
@@ -521,7 +536,7 @@ mod tests {
                 claude_named,
             );
             let words = note.split_whitespace().count();
-            assert!(words <= 175, "the note runs to {words} words: {note}");
+            assert!(words <= 220, "the note runs to {words} words: {note}");
             assert!(!note.contains('\n'), "the note is one line: {note:?}");
         }
     }
@@ -559,7 +574,7 @@ mod tests {
             "and is named the Tool that lists Remotes among its own: {reaching}"
         );
         let words = reaching.split_whitespace().count();
-        assert!(words <= 255, "the note runs to {words} words: {reaching}");
+        assert!(words <= 300, "the note runs to {words} words: {reaching}");
         let peers = told(BrokerProfile::PEERS);
         assert!(
             peers.contains(&format!(
@@ -1204,5 +1219,59 @@ mod tests {
         );
         let index = note.chars().count() - none.chars().count();
         assert!(index <= 7_500, "the index runs to {index} characters");
+    }
+
+    #[test]
+    fn every_agent_receives_concise_visual_guidance_and_read_visual_guide_separate_from_skills() {
+        use crate::protocol::PreviewBrowserMode;
+
+        type ToolSpelling = fn(&str) -> String;
+
+        let spellings: [(&str, ToolSpelling, &str); 3] = [
+            (
+                "claude/codex",
+                claude_named,
+                "mcp__shaman__read_visual_guide",
+            ),
+            (
+                "copilot",
+                |tool| format!("shaman-{tool}"),
+                "shaman-read_visual_guide",
+            ),
+            ("acp", str::to_owned, "read_visual_guide"),
+        ];
+
+        for (provider, spell, expected_tool) in spellings {
+            for profile in [
+                BrokerProfile::CONFINED,
+                BrokerProfile::REACHING,
+                BrokerProfile::SIDEKICK,
+                BrokerProfile::CONFINED.with_preview_browser(PreviewBrowserMode::Disabled),
+            ] {
+                let note = note_for(
+                    profile,
+                    &MemoryIndex::default(),
+                    &[],
+                    OwnSession::Moves,
+                    NativeSubagents::Reported,
+                    spell,
+                );
+                assert!(
+                    note.contains(expected_tool),
+                    "{provider} ({profile:?}) missing {expected_tool}: {note}"
+                );
+                assert!(
+                    note.contains("Prefer clear prose or tables for simple answers")
+                        && note.contains("volunteer a Mermaid diagram")
+                        && note.contains("honour explicit user preferences"),
+                    "{provider} ({profile:?}) missing visual startup guidance: {note}"
+                );
+                assert!(
+                    !note.to_ascii_lowercase().contains("skill"),
+                    "{provider} ({profile:?}) must keep visual guide separate from skills: {note}"
+                );
+                assert!(!note.contains('\n'), "note must stay one line: {note:?}");
+            }
+        }
     }
 }

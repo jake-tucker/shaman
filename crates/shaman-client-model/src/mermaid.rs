@@ -1,6 +1,8 @@
 //! Shared Mermaid metadata extraction, fence info recognition, and syntax
 //! tokenization used by both the desktop app and the TUI.
 
+pub mod corpus;
+
 use std::ops::Range;
 
 /// Whether a fenced code block's info string names Mermaid (case-insensitive

@@ -778,3 +778,90 @@ fn keyboard_diagram_toggle_uses_full_extent_and_ignores_offscreen_diagrams() {
         "second Ctrl+X D should restore Unicode rendering:\n{restored}"
     );
 }
+
+#[test]
+fn shared_mermaid_corpus_renders_portable_subset_and_falls_back_cleanly_in_tui() {
+    use shaman_client_model::mermaid::corpus;
+
+    let workspace = workspace_dir();
+
+    // Every portable valid diagram renders as Unicode in a standard wide TUI and
+    // preserves its common semantic labels plus the per-diagram Show source toggle.
+    for case in corpus::PORTABLE_VALID {
+        let markdown = format!("```mermaid\n{}\n```", case.source);
+        let (application, _) = app_with_agent_markdown(
+            workspace.path(),
+            TerminalFacts::unprobed(true),
+            &markdown,
+            |_| {},
+        );
+        let buffer = rendered_application_buffer(&application, WIDE_WIDTH, 80);
+        assert_no_graphics_or_control_leaks(&buffer);
+        let screen = buffer_rows(&buffer).join("\n");
+        assert!(
+            screen.contains(&format!("{} · Show source", case.expected_kind))
+                || screen.contains("· Show source"),
+            "portable case {} missing Show source header:\n{screen}",
+            case.id
+        );
+        assert!(
+            has_unicode_box_drawing(&screen),
+            "portable case {} should render Unicode box drawing:\n{screen}",
+            case.id
+        );
+        for label in case.semantic_labels {
+            assert!(
+                screen.contains(label),
+                "portable case {} missing semantic label {label:?} in TUI:\n{screen}",
+                case.id
+            );
+        }
+    }
+
+    // Desktop-extended diagrams fall back cleanly to readable source with reason in TUI.
+    for case in corpus::DESKTOP_EXTENDED {
+        let markdown = format!("```mermaid\n{}\n```", case.source);
+        let (application, _) = app_with_agent_markdown(
+            workspace.path(),
+            TerminalFacts::unprobed(true),
+            &markdown,
+            |_| {},
+        );
+        let buffer = rendered_application_buffer(&application, WIDE_WIDTH, HEIGHT);
+        assert_no_graphics_or_control_leaks(&buffer);
+        let screen = buffer_rows(&buffer).join("\n");
+        let normalized = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("mermaid · Unsupported diagram type:"),
+            "desktop-extended case {} should show unsupported reason in TUI:\n{screen}",
+            case.id
+        );
+        assert!(
+            !screen.contains("Show source"),
+            "desktop-extended fallback must not offer Show source:\n{screen}"
+        );
+    }
+
+    // Unsupported diagrams fall back to readable source without panicking.
+    for case in corpus::UNSUPPORTED {
+        let markdown = format!("```mermaid\n{}\n```", case.source);
+        let (application, _) = app_with_agent_markdown(
+            workspace.path(),
+            TerminalFacts::unprobed(true),
+            &markdown,
+            |_| {},
+        );
+        let buffer = rendered_application_buffer(&application, WIDE_WIDTH, HEIGHT);
+        assert_no_graphics_or_control_leaks(&buffer);
+        let screen = buffer_rows(&buffer).join("\n");
+        assert!(
+            screen.contains("mermaid · "),
+            "unsupported case {} should show fallback header with reason:\n{screen}",
+            case.id
+        );
+        assert!(
+            !screen.contains("Show source"),
+            "unsupported fallback must not offer Show source:\n{screen}"
+        );
+    }
+}

@@ -27,6 +27,7 @@ mod session_moves;
 mod session_reading;
 mod settings;
 mod subagent_spawns;
+mod visual_guide;
 mod visuals;
 mod workspaces;
 
@@ -94,6 +95,9 @@ pub(super) enum BrokerTool {
     /// Moved no further than where it works — and for a Sidekick, any other
     /// Session, on its own Server or a Remote, anywhere there.
     MoveSession,
+    /// Every Agent's: reads Shaman's concise visual authoring index or a
+    /// focused topic guide (such as `mermaid`), available in every mode.
+    ReadVisualGuide,
     /// Every Agent's: renders a self-contained inline HTML document privately
     /// in isolated sandboxed Chrome Headless Shell on the owning Server.
     PreviewVisual,
@@ -154,8 +158,8 @@ impl BrokerTool {
     /// Every Tool, in the order `tools/list` lists those a caller is offered:
     /// every Agent's first, then a Sidekick's own, then those reaching a
     /// Forge.
-    pub(super) const ALL: [Self; 53] = {
-        let mut all = [Self::ListProviders; 53];
+    pub(super) const ALL: [Self; 54] = {
+        let mut all = [Self::ListProviders; 54];
         let mut at = 0;
         while at < Self::OWN.len() {
             all[at] = Self::OWN[at];
@@ -169,7 +173,7 @@ impl BrokerTool {
     };
 
     /// Those that work across Shaman itself.
-    const OWN: [Self; 29] = [
+    const OWN: [Self; 30] = [
         Self::ListProviders,
         Self::SpawnSubagent,
         Self::ReadSubagent,
@@ -179,6 +183,7 @@ impl BrokerTool {
         Self::ListWorkspaces,
         Self::ListRemotes,
         Self::MoveSession,
+        Self::ReadVisualGuide,
         Self::PreviewVisual,
         Self::PublishVisual,
         Self::ExportVisual,
@@ -235,6 +240,7 @@ impl BrokerTool {
             | Self::ListWorkspaces
             | Self::ListRemotes
             | Self::MoveSession
+            | Self::ReadVisualGuide
             | Self::PreviewVisual
             | Self::PublishVisual
             | Self::ExportVisual
@@ -278,6 +284,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListRemotes
+            | Self::ReadVisualGuide
             | Self::PreviewVisual
             | Self::PublishVisual
             | Self::ExportVisual
@@ -319,6 +326,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListRemotes
+            | Self::ReadVisualGuide
             | Self::PreviewVisual
             | Self::PublishVisual
             | Self::ExportVisual
@@ -348,6 +356,7 @@ impl BrokerTool {
             | Self::StopSubagent
             | Self::ListWorkspaces
             | Self::MoveSession
+            | Self::ReadVisualGuide
             | Self::ExportVisual => true,
             Self::ListSessions
             | Self::ReadSession
@@ -386,6 +395,7 @@ impl BrokerTool {
             Self::WaitSubagents => crate::protocol::WAIT_SUBAGENTS_TOOL,
             Self::StopSubagent => "stop_subagent",
             Self::MoveSession => "move_session",
+            Self::ReadVisualGuide => crate::protocol::READ_VISUAL_GUIDE_TOOL,
             Self::PreviewVisual => crate::protocol::PREVIEW_VISUAL_TOOL,
             Self::PublishVisual => crate::protocol::PUBLISH_VISUAL_TOOL,
             Self::ExportVisual => crate::protocol::EXPORT_VISUAL_TOOL,
@@ -431,6 +441,7 @@ impl BrokerTool {
             | Self::AnswerQuestionnaire
             | Self::ListWorkspaces
             | Self::MoveSession
+            | Self::ReadVisualGuide
             | Self::PreviewVisual
             | Self::PublishVisual
             | Self::ExportVisual
@@ -481,6 +492,7 @@ impl BrokerTool {
             Self::WaitSubagents => "Wait on Subagents",
             Self::StopSubagent => "Stop Subagent",
             Self::MoveSession => "Move Session",
+            Self::ReadVisualGuide => "Read Visual Guide",
             Self::PreviewVisual => "Preview Visual",
             Self::PublishVisual => "Publish Visual",
             Self::ExportVisual => "Export Visual",
@@ -526,6 +538,7 @@ impl BrokerTool {
                 BrokerRole::Sidekick => session_moves::SIDEKICK_DESCRIPTION,
                 BrokerRole::Agent | BrokerRole::PeersSubagent => session_moves::DESCRIPTION,
             },
+            Self::ReadVisualGuide => visual_guide::DESCRIPTION,
             Self::PreviewVisual => visuals::DESCRIPTION,
             Self::PublishVisual => visuals::PUBLISH_DESCRIPTION,
             Self::ExportVisual => visuals::EXPORT_DESCRIPTION,
@@ -640,6 +653,7 @@ impl BrokerTool {
                 "additionalProperties": false,
             }),
             Self::MoveSession => session_moves::input_schema(profile.role()),
+            Self::ReadVisualGuide => visual_guide::input_schema(),
             Self::PreviewVisual => visuals::input_schema(),
             Self::PublishVisual => visuals::publish_input_schema(),
             Self::ExportVisual => visuals::export_input_schema(),
@@ -690,6 +704,7 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::MoveSession
+            | Self::ReadVisualGuide
             | Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
@@ -726,6 +741,7 @@ impl BrokerTool {
             | Self::DescribeSetting
             | Self::SearchMemory
             | Self::RecallMemory
+            | Self::ReadVisualGuide
             | Self::PreviewVisual
             | Self::ExportVisual => true,
             Self::SpawnSubagent
@@ -1264,6 +1280,7 @@ impl BrokerTools {
         call: ToolCall,
     ) -> Result<Value, ToolRefusal> {
         match tool {
+            BrokerTool::ReadVisualGuide => self.read_visual_guide(&call),
             BrokerTool::PreviewVisual => unreachable!("handled in answer()"),
             BrokerTool::PublishVisual => self.publish_visual(call).await,
             BrokerTool::ExportVisual => self.export_visual(call).await,
@@ -3117,6 +3134,7 @@ mod tests {
             "stop_subagent",
             "list_workspaces",
             "move_session",
+            "read_visual_guide",
             "preview_visual",
             "publish_visual",
             "export_visual",
@@ -3143,6 +3161,7 @@ mod tests {
                 "list_workspaces",
                 "list_remotes",
                 "move_session",
+                "read_visual_guide",
                 "preview_visual",
                 "publish_visual",
                 "export_visual",
