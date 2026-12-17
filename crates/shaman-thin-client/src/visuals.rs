@@ -11,7 +11,8 @@ use std::fmt;
 use shaman_client::{NotReached, PayloadTooLarge};
 use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
-    PublishVisualResult, PublishedVisualSummary, SessionError, SessionErrorCode, VisualAssetBinding,
+    PeerCapability, PublishVisualResult, PublishedVisualSummary, SessionError, SessionErrorCode,
+    TOO_OLD_FOR_THIS, VisualAssetBinding, VisualId, VisualMeasurements,
 };
 
 use crate::{behind::Behind, frame::GONE_REMOTE};
@@ -63,7 +64,41 @@ pub struct VisualWords {
     pub description_heading: String,
 }
 
+/// Core-authored visual retrieval refusal and error strings, exported so
+/// fakes present the exact same copy as the live core.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct VisualErrorWords {
+    pub not_found: String,
+    pub unreachable: String,
+    pub forbidden: String,
+    pub server_too_old: String,
+    pub app_too_old: String,
+    pub too_large: String,
+}
+
 impl VisualPreview {
+    pub(crate) fn to_published(&self) -> Option<PublishVisualResult> {
+        let visual_id = VisualId::parse(&self.visual_id)?;
+        let markdown_reference = visual_id.markdown_reference(&self.title);
+        Some(PublishVisualResult {
+            visual_id,
+            title: self.title.clone(),
+            description: self.description.clone(),
+            markdown_reference,
+            measurements: VisualMeasurements {
+                viewport_width: self.viewport_width,
+                content_width: self.content_width,
+                content_height: self.content_height,
+                captured_height: self.captured_height,
+                truncated: self.truncated,
+                horizontal_overflow: false,
+            },
+            document_bytes: 0,
+            still_bytes: 0,
+            assets: Vec::new(),
+        })
+    }
+
     pub(crate) fn from_published(
         visual: &PublishVisualResult,
         label_override: Option<&str>,
@@ -156,6 +191,30 @@ pub fn visual_words() -> VisualWords {
         viewer_hint: "Drag to pan, pinch to zoom, or use the controls below".to_owned(),
         unreadable_image: "Could not display this visual preview.".to_owned(),
         description_heading: "Description".to_owned(),
+    }
+}
+
+/// Parses a `shaman-visual:` or `shaman-visual://` URI strictly using the
+/// protocol [`VisualId::parse_uri`] rule, rejecting queries, fragments, extra
+/// path segments, and unknown schemes.
+#[uniffi::export]
+pub fn parse_visual_uri(uri: &str) -> Option<String> {
+    VisualId::parse_uri(uri).map(|id| id.as_str().to_owned())
+}
+
+/// Core-authored visual retrieval error words for fakes and tests, matching
+/// the exact strings returned by [`classify_error`].
+#[uniffi::export]
+pub fn visual_error_words() -> VisualErrorWords {
+    VisualErrorWords {
+        not_found: MISSING_VISUAL.to_owned(),
+        unreachable: UNREACHABLE_VISUAL.to_owned(),
+        forbidden: PeerCapability::SessionsRead.refusal().to_owned(),
+        server_too_old: TOO_OLD_FOR_THIS.to_owned(),
+        app_too_old: Behind::App.refusal(),
+        too_large: shaman_client_model::visuals::VisualStillFailure::TooLarge
+            .message()
+            .to_owned(),
     }
 }
 
@@ -438,5 +497,37 @@ mod tests {
             &access,
         );
         assert!(matches!(disconnected, VisualFetchError::Unreachable { .. }));
+    }
+
+    #[test]
+    fn parse_visual_uri_matches_protocol_strictly_and_error_words_stay_plain() {
+        assert_eq!(
+            parse_visual_uri("shaman-visual:vis_abc-1"),
+            Some("vis_abc-1".to_owned())
+        );
+        assert_eq!(
+            parse_visual_uri("shaman-visual://vis_abc-1"),
+            Some("vis_abc-1".to_owned())
+        );
+        assert_eq!(parse_visual_uri("shaman-visual:vis_abc-1?x=1"), None);
+        assert_eq!(parse_visual_uri("shaman-visual:vis_abc-1#frag"), None);
+        assert_eq!(parse_visual_uri("shaman-visual://vis_abc-1/extra"), None);
+        assert_eq!(parse_visual_uri("https://example.com/vis_abc-1"), None);
+        assert_eq!(parse_visual_uri("shaman-visual:"), None);
+
+        let words = visual_error_words();
+        for text in [
+            &words.not_found,
+            &words.unreachable,
+            &words.forbidden,
+            &words.server_too_old,
+            &words.app_too_old,
+            &words.too_large,
+        ] {
+            assert!(!text.is_empty());
+            assert!(plain(text), "must stay plain without version/floor: {text}");
+        }
+        assert!(words.server_too_old.contains("update Shaman there"));
+        assert!(words.app_too_old.contains("update the app"));
     }
 }

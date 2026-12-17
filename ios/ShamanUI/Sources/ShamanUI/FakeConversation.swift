@@ -227,17 +227,28 @@
           ConversationItem(
             id: "visual:\(retryVisualID)",
             kind: .visual(preview: retryVisualPreview, message: nil, model: nil)),
-        ] + agent("answer-before", "Here is the latency breakdown after the edge rollout:")
-          + [
-            ConversationItem(
-              id: "message:answer#visual:\(placedVisualID)#0",
-              kind: .visual(preview: placedVisualPreview, message: "message:answer", model: nil))
-          ]
-          + agent(
-            "answer-after",
-            "Regional spikes cluster around cache warmup; compare with the Draft spike snapshot notes.")
+        ]
+          + agentMessageItemsWithVisuals(
+            message: "message:answer",
+            markdown: visualAnswerMarkdown,
+            model: nil,
+            visuals: [placedVisualPreview])
       }
     }
+
+    static let visualAnswerMarkdown = """
+      Here is the latency breakdown after the edge rollout:
+
+      [\(placedVisualPreview.title)](shaman-visual:\(placedVisualID))
+
+      Regional spikes cluster around cache warmup; revisit [\(placedVisualPreview.title)](shaman-visual:\(placedVisualID)) for the breakdown, and compare with the pending snapshot below:
+
+      [Draft spike snapshot](shaman-visual:visual-unresolved)
+      """
+
+    static let visualWorkMarkdown = """
+      Captured a mid-turn flamegraph before tuning lock contention. See [\(workVisualPreview.title)](shaman-visual:\(workVisualID)) for the trace.
+      """
 
     /// The Interventions the Session whose last Turn stands as `scenario` waits on, oldest first, as the core
     /// presents them.

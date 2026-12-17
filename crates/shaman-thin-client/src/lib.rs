@@ -66,6 +66,7 @@ pub use beginning::{Landing, LandingWorkspace, WorktreeChoice};
 pub use blocks::{AgentBlock, AgentBlockKind, agent_blocks};
 pub use conversation::{
     ConversationItem, ItemKind, Tone, TurnCard, TurnOutcome, agent_message_items,
+    agent_message_items_with_visuals,
 };
 use device::{DeviceRecord, Records};
 pub use device::{LocalPhoneIdentityState, ThisDevice};
@@ -119,8 +120,9 @@ pub use session::{
 };
 pub use tree::{SubagentTree, TreeButton, TreeRow};
 pub use visuals::{
-    VisualAsset, VisualFetchError, VisualPayload, VisualPreview, VisualSummary, VisualWords,
-    prepare_visual_preview, visual_viewport_description, visual_words, visual_zoom_percent,
+    VisualAsset, VisualErrorWords, VisualFetchError, VisualPayload, VisualPreview, VisualSummary,
+    VisualWords, parse_visual_uri, prepare_visual_preview, visual_error_words,
+    visual_viewport_description, visual_words, visual_zoom_percent,
 };
 pub use window::ThinClientWindow;
 pub use work::{

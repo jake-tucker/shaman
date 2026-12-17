@@ -40,18 +40,7 @@ struct AgentBlockView: View {
           .environment(
             \.openURL,
             OpenURLAction { url in
-              if url.scheme?.lowercased() == "shaman-visual" {
-                let visualID =
-                  url.host?.isEmpty == false
-                  ? (url.host ?? "") + url.path
-                  : url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                let trimmed = visualID.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                  onOpenVisual?(trimmed)
-                }
-                return .handled
-              }
-              parentOpenURL(url)
+              Self.handleLink(url, onOpenVisual: onOpenVisual, fallback: { parentOpenURL($0) })
               return .handled
             }
           )
@@ -68,6 +57,24 @@ struct AgentBlockView: View {
     .accessibilityIdentifier("session.agentMessage")
     // A rule alone holds nothing to read.
     .accessibilityHidden(kind == .rule && model == nil)
+  }
+
+  /// Resolves `shaman-visual:` links strictly through the Rust core (`VisualId::parse_uri`), rejecting malformed
+  /// `shaman-visual:` URIs without passing them to iOS, and forwards all other links to `fallback`.
+  @MainActor
+  static func handleLink(
+    _ url: URL,
+    onOpenVisual: (@MainActor (String) -> Void)?,
+    fallback: (URL) -> Void
+  ) {
+    if let visualID = parseVisualUri(uri: url.absoluteString) {
+      onOpenVisual?(visualID)
+      return
+    }
+    if url.scheme?.lowercased() == "shaman-visual" {
+      return
+    }
+    fallback(url)
   }
 }
 

@@ -88,6 +88,13 @@ pub struct SessionFrame {
     /// this phone's Pairing with its own Server has ended. A notice of the
     /// window's says so.
     pub stepped_back: bool,
+    /// Whether the Session's owning Server is currently reachable (neither
+    /// gone nor cut off by a disconnect or an incompatible peer).
+    pub server_reachable: bool,
+    /// Whether the Session's owning Server currently lets this phone read
+    /// Sessions there (true for read-only and higher; false while paused or
+    /// gone).
+    pub sessions_readable: bool,
 }
 
 /// The actions a phone may take while inspecting server-run watches.
@@ -471,6 +478,8 @@ pub(crate) fn frame_of(
             watch_controls: None,
             waiting: Vec::new(),
             stepped_back,
+            server_reachable: false,
+            sessions_readable: false,
         };
     };
     if let (Some(provisional), None, None) = (&local.provisional, snapshot, &gone) {
@@ -543,6 +552,8 @@ pub(crate) fn frame_of(
             watch_controls: None,
             waiting: Vec::new(),
             stepped_back,
+            server_reachable: false,
+            sessions_readable: false,
         };
     }
     let operates = listed.access.operates();
@@ -658,6 +669,8 @@ pub(crate) fn frame_of(
                 .collect()
         }),
         stepped_back: false,
+        server_reachable: !unreachable,
+        sessions_readable: listed.access.reads(),
     }
 }
 
@@ -794,6 +807,8 @@ fn provisional_frame(
         tree: None,
         watch_controls: None,
         stepped_back: false,
+        server_reachable: cut.is_none(),
+        sessions_readable: listed.access.reads(),
     }
 }
 

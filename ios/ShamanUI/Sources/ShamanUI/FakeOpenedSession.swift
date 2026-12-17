@@ -225,7 +225,13 @@
       /// its own, with "Review" where there is anything to lead to. Nothing is reviewed on an Unreachable Origin.
       func shown(unreachable: Bool) -> SessionFrame {
         var shown = answering(unreachable: unreachable || access.withheld(named) != nil)
-        guard shown.gone == nil else { return shown }
+        guard shown.gone == nil else {
+          shown.serverReachable = false
+          shown.sessionsReadable = false
+          return shown
+        }
+        shown.serverReachable = !unreachable
+        shown.sessionsReadable = access != .paused
         shown.tags += [access.tag].compactMap(\.self)
         if unreachable || access == .paused || !landed {
           shown.watchControls = nil
@@ -562,7 +568,8 @@
         composer: Composer(
           placeholder: answered ? "Write a new prompt instead" : "Message", queue: nil, unreachable: nil, note: nil,
           aboveCeiling: nil, canSend: answered),
-        withheld: nil, queued: [], intervention: nil, tree: nil, watchControls: nil, waiting: [], steppedBack: false)
+        withheld: nil, queued: [], intervention: nil, tree: nil, watchControls: nil, waiting: [], steppedBack: false,
+        serverReachable: true, sessionsReadable: true)
     }
 
     private static func provisionalItems(_ provisional: Provisional) -> [ConversationItem] {
@@ -600,7 +607,7 @@
         bar: Bar(kind: .working, words: "Working", since: Date(), watching: nil, stop: "Stop", review: nil),
         composer: composer(working: true, unreachable: nil), withheld: nil, queued: [], intervention: nil, tree: nil,
         watchControls: .fake,
-        waiting: [], steppedBack: false)
+        waiting: [], steppedBack: false, serverReachable: true, sessionsReadable: true)
     }
 
     private static func begunItems(_ text: String) -> [ConversationItem] {
@@ -739,6 +746,8 @@
         state.frame.queued = []
         state.frame.intervention = nil
         state.frame.tree = nil
+        state.frame.serverReachable = false
+        state.frame.sessionsReadable = false
       }
       // What is said where its work would be says it too.
       change { _ in }
@@ -768,12 +777,25 @@
     }
 
     func messageMarkdown(_ message: String) -> String? {
-      guard scenario == .mermaid else { return nil }
-      switch message {
-      case "answer", "message:answer":
-        return FakeConversation.mermaidAnswerMarkdown
-      case "message:mermaid-note":
-        return FakeConversation.mermaidWorkMarkdown
+      switch scenario {
+      case .mermaid:
+        switch message {
+        case "answer", "message:answer":
+          return FakeConversation.mermaidAnswerMarkdown
+        case "message:mermaid-note":
+          return FakeConversation.mermaidWorkMarkdown
+        default:
+          return nil
+        }
+      case .visuals:
+        switch message {
+        case "answer", "message:answer":
+          return FakeConversation.visualAnswerMarkdown
+        case "message:visual-note":
+          return FakeConversation.visualWorkMarkdown
+        default:
+          return nil
+        }
       default:
         return nil
       }
@@ -781,6 +803,7 @@
 
     func visualSummary(_ visualID: String) async throws(VisualFetchError) -> VisualSummary {
       try checkVisualAccess(visualID)
+      let errors = visualErrorWords()
       let preview: VisualPreview
       switch visualID {
       case FakeConversation.placedVisualID:
@@ -790,7 +813,7 @@
       case FakeConversation.workVisualID:
         preview = FakeConversation.workVisualPreview
       default:
-        throw .NotFound(message: "That visual is no longer available")
+        throw .NotFound(message: errors.notFound)
       }
       return VisualSummary(
         visualId: preview.visualId,
@@ -812,6 +835,7 @@
 
     func visualStill(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
       try checkVisualAccess(visualID)
+      let errors = visualErrorWords()
       switch visualID {
       case FakeConversation.placedVisualID:
         let png = FakeConversation.fakeVisualPNG(
@@ -826,7 +850,7 @@
           return next
         }
         if attempt == 1 {
-          throw .Unreachable(message: "That server did not answer")
+          throw .Unreachable(message: errors.unreachable)
         }
         let png = FakeConversation.fakeVisualPNG(
           title: FakeConversation.retryVisualPreview.title,
@@ -840,27 +864,28 @@
           size: CGSize(width: 800, height: 500))
         return VisualPayload(mimeType: "image/png", bytes: png)
       default:
-        throw .NotFound(message: "That visual is no longer available")
+        throw .NotFound(message: errors.notFound)
       }
     }
 
     private func checkVisualAccess(_ visualID: String) throws(VisualFetchError) {
+      let errors = visualErrorWords()
       if unreachable {
-        throw .Unreachable(message: "That server did not answer")
+        throw .Unreachable(message: errors.unreachable)
       }
       let access = state.withLock { $0.access }
       if access == .paused {
-        throw .Forbidden(message: "Your access to this server is paused")
+        throw .Forbidden(message: errors.forbidden)
       }
       switch visualID {
       case "visual-forbidden":
-        throw .Forbidden(message: "This phone does not have permission to read that visual")
+        throw .Forbidden(message: errors.forbidden)
       case "visual-behind":
-        throw .Behind(message: "That server runs an older Shaman that does not serve visual previews yet")
+        throw .Behind(message: errors.serverTooOld)
       case "visual-too-large":
-        throw .TooLarge(message: "That visual preview is too large to load on this phone")
+        throw .TooLarge(message: errors.tooLarge)
       case "visual-failed":
-        throw .Failed(message: "The server could not load that visual preview")
+        throw .Failed(message: errors.unreachable)
       default:
         break
       }

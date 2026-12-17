@@ -278,6 +278,69 @@ See [the docs][d].
 }
 
 #[test]
+fn split_intermediate_agent_message_keeps_parent_message_id_on_every_part() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Completed, Some(5_000));
+    built.message(turn, MessageRole::User, "Inspect latency");
+    let visual = shaman_protocol::PublishVisualResult {
+        visual_id: shaman_protocol::VisualId::parse("vis_turn_work").expect("valid id"),
+        title: "Latency".to_owned(),
+        description: "P95 breakdown".to_owned(),
+        markdown_reference: "[Latency](shaman-visual://vis_turn_work)".to_owned(),
+        measurements: shaman_protocol::VisualMeasurements {
+            viewport_width: 800,
+            content_width: 800,
+            content_height: 400,
+            captured_height: 400,
+            truncated: false,
+            horizontal_overflow: false,
+        },
+        document_bytes: 512,
+        still_bytes: 1024,
+        assets: Vec::new(),
+    };
+    let mut published = tool(
+        turn,
+        shaman_protocol::PUBLISH_VISUAL_TOOL,
+        &serde_json::json!({"title": "Latency"}).to_string(),
+    );
+    if let Activity::ToolCall { server, output, .. } = &mut published {
+        *server = Some(shaman_protocol::BROKER_SERVER_NAME.to_owned());
+        *output = serde_json::to_string(&visual).expect("serializes visual");
+    }
+    built.activity(published);
+    let full_body = "Before chart.\n\n[Latency](shaman-visual://vis_turn_work)\n\nAfter chart.";
+    let message_id = built.message(turn, MessageRole::Agent, full_body);
+    built.activity(command(turn, "cargo test", ActivityStatus::Completed));
+    built.message(turn, MessageRole::Agent, "Final answer.");
+
+    let work = built.work(turn);
+    let expected_parent = format!("message:{message_id}");
+    let agent_parts: Vec<(&str, &str, &str)> = work
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            WorkKind::AgentMessage {
+                message, markdown, ..
+            } => Some((item.id.as_str(), message.as_str(), markdown.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(agent_parts.len(), 2);
+    assert_eq!(agent_parts[0].0, expected_parent);
+    assert_eq!(agent_parts[0].1, expected_parent);
+    assert_eq!(agent_parts[1].0, format!("{expected_parent}#part:1"));
+    assert_eq!(
+        agent_parts[1].1, expected_parent,
+        "every split part must carry the parent message:<id> for Copy Markdown"
+    );
+    assert!(work.items.iter().any(|item| matches!(
+        &item.kind,
+        WorkKind::Visual { preview } if preview.visual_id == "vis_turn_work"
+    )));
+}
+
+#[test]
 fn with_no_turn_named_the_work_is_the_latest_turns_and_says_where_there_is_none() {
     let mut built = Built::new();
     let nothing = TurnWork {
