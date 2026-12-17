@@ -136,6 +136,8 @@ enum TranscriptRowAction {
         card_key: String,
         session: SessionReference,
         visual_id: shaman_protocol::VisualId,
+        focus_after: String,
+        focus_after_selector: String,
     },
     OpenSubagentPicker,
     ToggleMermaidSource(crate::mermaid::DiagramId),
@@ -402,6 +404,11 @@ fn push_visual_stops(
             let card_key = crate::visuals::inline_card_key(unit_key, 0);
             if window.can_activate_visual_card(&card_key) {
                 let activate = crate::visuals::inline_activate_key(&card_key);
+                let focus_after_selector = if row_key == unit_key {
+                    row_key.to_owned()
+                } else {
+                    format!("{row_key}/{unit_key}")
+                };
                 stops.push(TranscriptStop {
                     scroll_selector: format!("{row_key}/{activate}"),
                     focus_key: activate,
@@ -409,6 +416,8 @@ fn push_visual_stops(
                         card_key,
                         session: session.clone(),
                         visual_id: visual.visual_id.clone(),
+                        focus_after: unit_key.to_owned(),
+                        focus_after_selector,
                     },
                     toolbar: None,
                 });
@@ -429,6 +438,7 @@ fn push_visual_stops(
                 if let MessageVisualSegmentKind::Visual(placed) = segment.kind {
                     let card_key = crate::visuals::inline_card_key(unit_key, index);
                     let expand = crate::visuals::inline_expand_key(unit_key, index);
+                    let expand_selector = format!("{row_key}/{expand}");
                     index += 1;
                     if window.can_activate_visual_card(&card_key) {
                         let activate = crate::visuals::inline_activate_key(&card_key);
@@ -439,12 +449,14 @@ fn push_visual_stops(
                                 card_key,
                                 session: session.clone(),
                                 visual_id: placed.visual.visual_id.clone(),
+                                focus_after: expand.clone(),
+                                focus_after_selector: expand_selector.clone(),
                             },
                             toolbar: None,
                         });
                     }
                     stops.push(TranscriptStop {
-                        scroll_selector: format!("{row_key}/{expand}"),
+                        scroll_selector: expand_selector,
                         focus_key: expand.clone(),
                         action: TranscriptRowAction::OpenVisual {
                             session: session.clone(),
@@ -736,8 +748,12 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
             card_key,
             session,
             visual_id,
+            focus_after,
+            focus_after_selector,
         } => {
-            window.dispatch_visual_activate(card_key, session, visual_id, tx);
+            if window.dispatch_visual_activate(card_key, session.clone(), visual_id, tx) {
+                scroll_and_focus_key(window, &session, &focus_after_selector, &focus_after, tx);
+            }
         }
         TranscriptRowAction::OpenSubagentPicker => {
             if window.open_subagent_picker() {

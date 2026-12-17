@@ -344,7 +344,7 @@ pub(crate) struct VisualStore {
     next_export_request: u64,
     visible_cards: Vec<VisibleVisualCard>,
     display_mode: VisualDisplayMode,
-    activated_cards: HashSet<String>,
+    activated_cards: HashMap<String, VisualKey>,
     open_session_for_activations: Option<SessionReference>,
     live_instances: RefCell<HashMap<String, LiveVisualInstance>>,
     current_theme: RefCell<Option<VisualThemeCss>>,
@@ -382,7 +382,7 @@ impl VisualStore {
             next_export_request: 1,
             visible_cards: Vec::new(),
             display_mode: VisualDisplayMode::default(),
-            activated_cards: HashSet::new(),
+            activated_cards: HashMap::new(),
             open_session_for_activations: None,
             live_instances: RefCell::new(HashMap::new()),
             current_theme: RefCell::new(None),
@@ -549,7 +549,7 @@ impl VisualStore {
     /// Whether `card_key` has been activated on demand or already has a live
     /// instance entry (including awaiting/loading/failed-closed).
     pub(crate) fn has_live_or_activated(&self, card_key: &str) -> bool {
-        self.activated_cards.contains(card_key)
+        self.activated_cards.contains_key(card_key)
             || self.live_instances.borrow().contains_key(card_key)
     }
 
@@ -558,7 +558,7 @@ impl VisualStore {
     fn should_host_card(&self, mode: VisualDisplayMode, card_key: &str) -> bool {
         match mode {
             VisualDisplayMode::Interactive => true,
-            VisualDisplayMode::OnDemand => self.activated_cards.contains(card_key),
+            VisualDisplayMode::OnDemand => self.activated_cards.contains_key(card_key),
             VisualDisplayMode::Static => false,
         }
     }
@@ -632,13 +632,21 @@ impl VisualStore {
         changed
     }
 
-    /// Marks `card_key` activated for on-demand interactive display and queues
-    /// its immutable document bundle fetch if not already cached.
+    /// Marks `card_key` activated for on-demand interactive display, clears any
+    /// prior document fetch or mount failure so explicit retries succeed, and
+    /// queues its immutable document bundle fetch if not already cached.
     fn activate_card(&mut self, card_key: String, key: VisualKey) -> Option<Ask> {
-        self.activated_cards.insert(card_key);
-        if let Some((_, true)) = self.doc_failures.get(&key) {
-            self.doc_failures.remove(&key);
+        self.doc_failures.remove(&key);
+        {
+            let mut instances = self.live_instances.borrow_mut();
+            if instances
+                .get(&card_key)
+                .is_some_and(|instance| matches!(instance.status, LiveVisualStatus::Failed(_)))
+            {
+                instances.remove(&card_key);
+            }
         }
+        self.activated_cards.insert(card_key, key.clone());
         self.bump_live_revision();
         if let Some(waker) = &self.waker {
             waker();
@@ -742,16 +750,19 @@ impl VisualStore {
     }
 
     /// Lands a completed document + asset bundle fetch from
-    /// [`RuntimeEvent::VisualDocumentFetched`].
+    /// [`RuntimeEvent::VisualDocumentFetched`]. Returns whether store state
+    /// changed and, if an explicitly activated on-demand card failed to fetch,
+    /// the failure message to announce while restoring `"Load interactive"`.
     pub(crate) fn finish_document_fetch(
         &mut self,
         request: VisualDocumentRequest,
         result: Result<VisualDocumentBundle, VisualDocumentFailure>,
-    ) -> bool {
+    ) -> (bool, Option<String>) {
         let Some(key) = self.doc_in_flight.remove(&request) else {
-            return false;
+            return (false, None);
         };
         self.doc_pending_keys.remove(&key);
+        let mut failed_activation = None;
         match result {
             Ok(bundle) => {
                 self.doc_failures.remove(&key);
@@ -759,12 +770,24 @@ impl VisualStore {
             }
             Err(failure) => {
                 let transient = failure.is_transient();
-                self.doc_failures
-                    .insert(key, (failure.message().to_owned(), transient));
+                let message = failure.message().to_owned();
+                let mut deactivated = false;
+                self.activated_cards.retain(|_, activated_key| {
+                    if *activated_key == key {
+                        deactivated = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if deactivated {
+                    failed_activation = Some(message.clone());
+                }
+                self.doc_failures.insert(key, (message, transient));
             }
         }
         self.bump_live_revision();
-        true
+        (true, failed_activation)
     }
 
     /// Checks background Rune decodes that completed since the last frame.
@@ -775,7 +798,8 @@ impl VisualStore {
     /// Stages newly fetched visible cards into sized [`NativeView`] containers,
     /// mounts isolated web views once their platform containers are ready,
     /// drains lifecycle events, and tears down instances when the display mode,
-    /// host availability, or open Session changes.
+    /// host availability, or open Session changes. Returns whether state
+    /// changed along with any on-demand activation failure reasons to announce.
     pub(crate) fn poll_live(
         &mut self,
         open_session: Option<&SessionReference>,
@@ -783,9 +807,10 @@ impl VisualStore {
         host: &mut dyn VisualHost,
         theme: Theme,
         fallback_form: Form,
-    ) -> bool {
+    ) -> (bool, Vec<String>) {
         let mut changed = self.sync_open_session(open_session);
         changed |= self.apply_display_mode(display_mode);
+        let mut failed_activations = Vec::new();
 
         if display_mode == VisualDisplayMode::Static {
             let mut instances = self.live_instances.borrow_mut();
@@ -795,7 +820,7 @@ impl VisualStore {
                 self.bump_live_revision();
                 changed = true;
             }
-            return changed;
+            return (changed, failed_activations);
         }
 
         if host.availability() != VisualHostAvailability::Available {
@@ -810,7 +835,7 @@ impl VisualStore {
                 self.bump_live_revision();
                 changed = true;
             }
-            return changed;
+            return (changed, failed_activations);
         }
 
         // First promote awaiting slots whose platform containers have been laid
@@ -867,13 +892,21 @@ impl VisualStore {
                 };
                 let mounted = host.mount(&slot, request, wake);
                 let mut instances = self.live_instances.borrow_mut();
-                if let Some(instance) = instances.get_mut(&card_key) {
-                    match mounted {
-                        Ok(hosted) => {
+                match mounted {
+                    Ok(hosted) => {
+                        if let Some(instance) = instances.get_mut(&card_key) {
                             instance.hosted = Some(hosted);
                             instance.status = LiveVisualStatus::Loading;
                         }
-                        Err(reason) => {
+                    }
+                    Err(reason) => {
+                        if display_mode == VisualDisplayMode::OnDemand {
+                            // Restore the card to its unactivated still so
+                            // "Load interactive" returns for clean retry.
+                            instances.remove(&card_key);
+                            self.activated_cards.remove(&card_key);
+                            failed_activations.push(reason);
+                        } else if let Some(instance) = instances.get_mut(&card_key) {
                             instance.hosted = None;
                             instance.status = LiveVisualStatus::Failed(reason);
                         }
@@ -931,9 +964,10 @@ impl VisualStore {
 
         // Drain readiness / failure events from mounted web views.
         let mut status_changed = false;
+        let mut failed_on_demand_cards: Vec<(String, String)> = Vec::new();
         {
             let mut instances = self.live_instances.borrow_mut();
-            for instance in instances.values_mut() {
+            for (card_key, instance) in instances.iter_mut() {
                 let events = match instance.hosted.as_mut() {
                     Some(hosted) => hosted.poll_events(),
                     None => continue,
@@ -952,11 +986,20 @@ impl VisualStore {
                         VisualInstanceEvent::Failed(reason) => {
                             // Fail closed: tear down the native web view and fall back to the still.
                             instance.hosted = None;
-                            instance.status = LiveVisualStatus::Failed(reason);
+                            if display_mode == VisualDisplayMode::OnDemand {
+                                failed_on_demand_cards.push((card_key.clone(), reason));
+                            } else {
+                                instance.status = LiveVisualStatus::Failed(reason);
+                            }
                             status_changed = true;
                         }
                     }
                 }
+            }
+            for (card_key, reason) in failed_on_demand_cards {
+                instances.remove(&card_key);
+                self.activated_cards.remove(&card_key);
+                failed_activations.push(reason);
             }
         }
         if status_changed {
@@ -964,7 +1007,7 @@ impl VisualStore {
             changed = true;
         }
 
-        changed
+        (changed, failed_activations)
     }
 
     /// Restarts the mounted live visual at `card_key`, hiding the native web
@@ -1112,6 +1155,9 @@ impl VisualStore {
         for pending in self.pending_exports.values_mut() {
             renames.apply_reference(&mut pending.session);
         }
+        for key in self.activated_cards.values_mut() {
+            renames.apply_reference(&mut key.session);
+        }
         if let Some(open) = &mut self.open_session_for_activations {
             renames.apply_reference(open);
         }
@@ -1233,13 +1279,13 @@ impl Window {
         session: SessionReference,
         visual_id: VisualId,
         tx: &mut Tx,
-    ) {
+    ) -> bool {
         self.visuals.pending_activate = Some(VisualActivateTarget {
             card_key,
             session,
             visual_id,
         });
-        let _ = self.run_command(SemanticCommandId::VisualActivate, tx);
+        self.run_command(SemanticCommandId::VisualActivate, tx)
     }
 
     /// Executes [`SemanticCommandId::VisualActivate`] against the staged
@@ -1633,13 +1679,23 @@ impl Window {
     }
 
     /// Lands a completed immutable document + asset bundle fetch from the
-    /// runtime.
+    /// runtime, announcing any failed on-demand activation so the reader knows
+    /// why `"Load interactive"` returned for retry.
     pub(crate) fn land_visual_document(
         &mut self,
         request: VisualDocumentRequest,
         result: Result<VisualDocumentBundle, VisualDocumentFailure>,
+        tx: &mut Tx,
     ) {
-        let _ = self.visuals.finish_document_fetch(request, result);
+        let (_, failed_activation) = self.visuals.finish_document_fetch(request, result);
+        if let Some(reason) = failed_activation {
+            self.report_visual_feedback(
+                format!("Could not load interactive visual: {reason}"),
+                false,
+                true,
+                tx,
+            );
+        }
     }
 
     /// Stages `card_key` and dispatches [`SemanticCommandId::VisualRestart`]
@@ -1769,7 +1825,7 @@ impl Window {
     /// closes the viewer and cancels pending exports if the open Session
     /// changed underneath them, and tears down instances when the host is
     /// unavailable.
-    pub(crate) fn poll_visuals(&mut self) -> bool {
+    pub(crate) fn poll_visuals(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.visuals.poll_decoded();
         let open_session = self.model.open().reference().cloned();
         if let Some(viewer) = self.visuals.viewer.as_ref()
@@ -1783,13 +1839,22 @@ impl Window {
         }
         let fallback_form = self.pinned().unwrap_or(Form::Light);
         let display_mode = self.visual_display_mode();
-        changed |= self.visuals.poll_live(
+        let (live_changed, failed_activations) = self.visuals.poll_live(
             open_session.as_ref(),
             display_mode,
             self.services.visual_host.as_mut(),
             self.theme,
             fallback_form,
         );
+        changed |= live_changed;
+        for reason in failed_activations {
+            self.report_visual_feedback(
+                format!("Could not load interactive visual: {reason}"),
+                false,
+                true,
+                tx,
+            );
+        }
         changed
     }
 

@@ -2839,11 +2839,36 @@ fn on_demand_visual_shows_still_with_accessible_activation_and_loads_on_command(
         reached_activate_a,
         "keyboard transcript navigation must reach card A's activation stop"
     );
+    let expand_a = inline_expand_key(&msg_unit, 0);
     opened.rt.key(KeyEvent {
         key: Key::Enter,
         mods: Mods::default(),
     });
     settle(&mut opened.rt);
+    assert_eq!(
+        opened.rt.state.transcript_focus.active_key(&session_ref),
+        Some(expand_a.as_str()),
+        "keyboard activation preserves transcript focus on the card's surviving Expand stop"
+    );
+    assert_eq!(
+        focused(&opened.rt).as_deref(),
+        Some(expand_a.as_str()),
+        "Rune focus lands on the card's Expand button as Load interactive unmounts"
+    );
+    // Stepping Down from card A's Expand moves directly to card B's activation stop
+    // rather than jumping to the end or blurring the Transcript.
+    opened.rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    settle(&mut opened.rt);
+    assert_eq!(
+        opened.rt.state.transcript_focus.active_key(&session_ref),
+        Some(activate_b.as_str()),
+        "next Down after activation steps cleanly to card B's activation stop"
+    );
+    assert_eq!(focused(&opened.rt).as_deref(), Some(activate_b.as_str()));
+
     let docs_a = visual_document_fetches(&mut replies);
     assert_eq!(docs_a.len(), 1);
     assert_eq!(docs_a[0].2, id_a);
@@ -3360,4 +3385,145 @@ fn visual_on_demand_debug_scene_draws_still_and_accessible_activation_action() {
             .contains("Interactive chart comparing p50 and p95 build times across targets.")
     );
     assert!(opened.rt.native_views().is_empty());
+}
+
+fn focused(rt: &rune::Runtime<Window>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.focused && !e.exiting)
+        .and_then(|e| e.key)
+}
+
+#[test]
+fn on_demand_activation_recovers_and_retries_after_document_fetch_or_mount_failure() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 240,
+        captured_height: 240,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+
+    let (mut opened, mut replies, _session_ref, msg_id, visual_id) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    // Start cleanly in On demand mode before delivering any document bundle.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::OnDemand;
+        }),
+    );
+    settle(&mut opened.rt);
+    let initial_asks = asked(&mut replies);
+    let still_req = initial_asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => Some(*request),
+            _ => None,
+        })
+        .expect("still fetched");
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: still_req,
+            result: Ok(VisualStillBytes(Arc::from(solid_png(
+                760,
+                240,
+                [0x24, 0x5c, 0x99],
+            )))),
+        },
+    );
+    opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut opened.rt);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    let preview_key = inline_preview_key(&card_key);
+    let activate_key = super::inline_activate_key(&card_key);
+    let restart_key = super::inline_restart_key(&card_key);
+
+    assert!(find(&opened.rt, &activate_key).is_some());
+
+    // 1. Document fetch failure (including non-transient failure):
+    //    restores "Load interactive", keeps the stored still, announces the failure,
+    //    and allows an immediate explicit retry.
+    press(&mut opened.rt, &activate_key);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, &activate_key).is_none());
+    let first_doc = visual_document_fetches(&mut replies);
+    assert_eq!(first_doc.len(), 1);
+    assert_eq!(first_doc[0].2, visual_id);
+
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: first_doc[0].0,
+            result: Err(
+                shaman_client_model::visuals::VisualDocumentFailure::Refused(
+                    "Visual bundle unavailable".to_owned(),
+                ),
+            ),
+        },
+    );
+    settle(&mut opened.rt);
+
+    assert!(
+        find(&opened.rt, &activate_key).is_some(),
+        "Load interactive returns after a document fetch failure"
+    );
+    assert_eq!(element(&opened.rt, &preview_key).role, "image");
+    assert!(opened.recorded.visual_host.mounts().is_empty());
+    assert!(opened.rt.native_views().is_empty());
+    let fetch_a11y = opened.rt.accessibility_json().to_string();
+    assert!(
+        fetch_a11y.contains("Visual bundle unavailable"),
+        "document fetch failure reason is announced: {fetch_a11y}"
+    );
+
+    // 2. Explicit retry clears prior doc_failures and dispatches a fresh document fetch.
+    //    Simulate a host mount failure when that bundle arrives:
+    //    restores "Load interactive", announces the failure, and allows a second retry.
+    opened
+        .recorded
+        .visual_host
+        .set_fail_mounts(Some("sandbox setup failed".to_owned()));
+    press(&mut opened.rt, &activate_key);
+    settle(&mut opened.rt);
+    let retry_doc = visual_document_fetches(&mut replies);
+    assert_eq!(
+        retry_doc.len(),
+        1,
+        "explicit activation clears prior doc_failures and dispatches a fresh fetch"
+    );
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: retry_doc[0].0,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+
+    assert!(
+        find(&opened.rt, &activate_key).is_some(),
+        "Load interactive returns after a mount failure"
+    );
+    assert_eq!(element(&opened.rt, &preview_key).role, "image");
+    assert!(opened.rt.native_views().is_empty());
+    let mount_a11y = opened.rt.accessibility_json().to_string();
+    assert!(
+        mount_a11y.contains("sandbox setup failed"),
+        "mount failure reason is announced: {mount_a11y}"
+    );
+
+    // 3. Clearing the host failure and retrying mounts cleanly and reaches Ready live state.
+    opened.recorded.visual_host.set_fail_mounts(None);
+    press(&mut opened.rt, &activate_key);
+    settle(&mut opened.rt);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(find(&opened.rt, &activate_key).is_none());
+    assert!(find(&opened.rt, &restart_key).is_some());
 }

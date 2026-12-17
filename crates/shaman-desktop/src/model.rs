@@ -582,7 +582,7 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::VisualDocumentFetched { request, result } => {
-                self.land_visual_document(request, result);
+                self.land_visual_document(request, result, tx);
                 return Vec::new();
             }
             RuntimeEvent::VisualExportFetched { request, result } => {

@@ -563,7 +563,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let counted = transcript::poll(window, tx);
     let pictures = window.poll_pictures(clock, tx);
     let forge_media = window.poll_forge_media(clock, tx);
-    let visuals = window.poll_visuals();
+    let visuals = window.poll_visuals(tx);
     let mermaid = window.poll_mermaid_viewer(tx);
     let diffs = window.sync_diffs();
     let update = window.poll_update(clock, tx);
