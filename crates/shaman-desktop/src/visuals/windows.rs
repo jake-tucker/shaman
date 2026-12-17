@@ -67,14 +67,16 @@ use uuid::Uuid;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, CreateCoreWebView2EnvironmentWithOptions,
     GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_11,
-    ICoreWebView2_22, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3,
-    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
-    ICoreWebView2Settings8,
+    ICoreWebView2_13, ICoreWebView2_22, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2Controller3, ICoreWebView2Environment, ICoreWebView2Environment10,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3, ICoreWebView2Settings4,
+    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, ContextMenuRequestedEventHandler,
@@ -86,9 +88,10 @@ use webview2_com::{
     WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HMODULE, HWND, LPARAM,
-    LRESULT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+    CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HINSTANCE,
+    HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, IStream};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -112,6 +115,7 @@ use super::theme_css::VisualThemeCss;
 use crate::os::{
     HostedVisual, VisualHost, VisualHostAvailability, VisualInstanceEvent, VisualMountRequest,
 };
+use crate::theme::Form;
 
 /// Prefix for Shaman's ephemeral WebView2 user-data folders in `%TEMP%`.
 const UDF_DIR_PREFIX: &str = "shaman-visual-wv2-";
@@ -163,6 +167,7 @@ thread_local! {
     /// Thread-local map from our `ShamanVisualWebViewHost` `HWND` (`usize`) to the
     /// live single-threaded [`VisualState`] so `host_wndproc` can synchronize bounds,
     /// position, and keyboard focus safely without storing raw pointers in `GWLP_USERDATA`.
+    /// Holds only `Weak` dispatch pointers; ownership stays with the window's `HostedVisual`.
     static HOST_STATES: RefCell<HashMap<usize, Weak<RefCell<VisualState>>>> =
         RefCell::new(HashMap::new());
 }
@@ -232,7 +237,7 @@ unsafe extern "system" fn host_wndproc(
             }
             WM_MOVE | WM_WINDOWPOSCHANGED | WM_DPICHANGED_AFTERPARENT => {
                 if let Some(state_rc) = lookup_host_state(hwnd) {
-                    notify_controller_position(&state_rc);
+                    sync_controller_position(&state_rc, true);
                     if msg == WM_DPICHANGED_AFTERPARENT {
                         sync_controller_bounds(&state_rc, hwnd);
                     }
@@ -269,6 +274,20 @@ unsafe extern "system" fn host_wndproc(
     }
 }
 
+fn host_screen_origin(hwnd: HWND) -> Option<(i32, i32)> {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return None;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: `hwnd` is a live window on the UI thread; `ClientToScreen` maps client `(0, 0)`
+    // into screen coordinates so ancestor scroll moves and top-level drags are detected.
+    if unsafe { ClientToScreen(hwnd, &mut pt).as_bool() } {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
 fn sync_controller_bounds(state_rc: &Rc<RefCell<VisualState>>, hwnd: HWND) {
     let controller = state_rc.borrow().controller.clone();
     let Some(controller) = controller else {
@@ -279,15 +298,79 @@ fn sync_controller_bounds(state_rc: &Rc<RefCell<VisualState>>, hwnd: HWND) {
     if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok() {
         // SAFETY: updates WebView2 composition bounds to fill our host `HWND` client rect.
         let _ = unsafe { controller.SetBounds(rc) };
-        let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+        sync_controller_position(state_rc, true);
     }
 }
 
-fn notify_controller_position(state_rc: &Rc<RefCell<VisualState>>) {
-    let controller = state_rc.borrow().controller.clone();
-    if let Some(controller) = controller {
-        // SAFETY: notifies WebView2 on the UI thread that its parent window moved/changed.
-        let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+/// Checks `host_hwnd`'s current screen-space origin via `ClientToScreen` and calls
+/// `ICoreWebView2Controller::NotifyParentWindowPositionChanged` whenever the origin
+/// moved (including ancestor scroll moves and top-level window drags) or `force` is set.
+fn sync_controller_position(state_rc: &Rc<RefCell<VisualState>>, force: bool) -> bool {
+    let (hwnd_alive, host_hwnd, controller, last_origin) = {
+        let state = state_rc.borrow();
+        (
+            state.hwnd_alive,
+            state.host_hwnd,
+            state.controller.clone(),
+            state.last_screen_origin,
+        )
+    };
+    let Some(controller) = controller else {
+        return false;
+    };
+    if !hwnd_alive {
+        return false;
+    }
+    let current_origin = host_screen_origin(host_hwnd);
+    let moved = current_origin.is_some() && current_origin != last_origin;
+    if !force && !moved {
+        return false;
+    }
+    {
+        let mut state = state_rc.borrow_mut();
+        state.last_screen_origin = current_origin;
+        #[cfg(debug_assertions)]
+        {
+            state.position_notifications = state.position_notifications.saturating_add(1);
+        }
+    }
+    // SAFETY: notifies WebView2 on the UI thread that its screen-space position changed so
+    // `<select>` popups, tooltips, IME candidate windows, and UIA bounds stay aligned.
+    let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+    true
+}
+
+fn preferred_color_scheme(form: Form) -> COREWEBVIEW2_PREFERRED_COLOR_SCHEME {
+    match form {
+        Form::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        Form::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    }
+}
+
+/// Keeps the per-visual InPrivate WebView2 profile's `PreferredColorScheme` and
+/// Blink's `prefers-color-scheme` media feature synchronized with Shaman's active
+/// light/dark theme form so `@media (prefers-color-scheme: ...)` follows Shaman's
+/// theme even when pinned opposite to the Windows OS setting or running InPrivate.
+fn apply_preferred_color_scheme(webview: &ICoreWebView2, theme: &VisualThemeCss) {
+    let scheme = preferred_color_scheme(theme.form);
+    let media_params = match theme.form {
+        Form::Light => w!(r#"{"features":[{"name":"prefers-color-scheme","value":"light"}]}"#),
+        Form::Dark => w!(r#"{"features":[{"name":"prefers-color-scheme","value":"dark"}]}"#),
+    };
+    // SAFETY: UI-thread COM calls updating `PreferredColorScheme` on this visual's private profile
+    // and applying Blink's emulated `prefers-color-scheme` media feature (host-side COM call only;
+    // `AreDevToolsEnabled` remains `false` for web content).
+    unsafe {
+        if let Ok(webview13) = webview.cast::<ICoreWebView2_13>()
+            && let Ok(profile) = webview13.Profile()
+        {
+            let _ = profile.SetPreferredColorScheme(scheme);
+        }
+        let _ = webview.CallDevToolsProtocolMethod(
+            w!("Emulation.setEmulatedMedia"),
+            media_params,
+            None,
+        );
     }
 }
 
@@ -396,7 +479,7 @@ fn is_process_alive(pid: u32) -> bool {
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         // Treat failure to open an existing process (e.g. access denied) conservatively unless
         // the OS explicitly reports invalid parameter (process no longer exists).
-        return unsafe { GetLastError().0 != 87 };
+        return unsafe { GetLastError() != ERROR_INVALID_PARAMETER };
     };
     let mut exit_code: u32 = 0;
     // SAFETY: `handle` is a valid process handle closed immediately below.
@@ -668,7 +751,7 @@ impl SharedEnvironment {
             }));
 
         // SAFETY: UI-thread STA call creating an isolated WebView2 environment with our
-        // custom scheme registration and ephemeral UDF directory.
+        // hardened environment options and ephemeral UDF directory.
         let start_res = unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
@@ -733,6 +816,9 @@ struct VisualState {
     webview: Option<ICoreWebView2>,
     bootstrap_script_id: Option<String>,
     canceled_navigations: HashSet<u64>,
+    last_screen_origin: Option<(i32, i32)>,
+    #[cfg(debug_assertions)]
+    position_notifications: usize,
 }
 
 fn create_memory_stream(bytes: &[u8]) -> Result<IStream, String> {
@@ -889,7 +975,7 @@ fn install_isolation_handlers(
             .add_WebResourceRequested(&resource_handler, &mut token)
             .map_err(|e| format!("add_WebResourceRequested failed: {e}"))?;
 
-        // Strict main-frame navigation allowlist: only `VISUAL_DOCUMENT_URL` (and its `#` fragments).
+        // Strict main-frame navigation allowlist: only `VISUAL_HTTPS_DOCUMENT_URL` (and its `#` fragments).
         let nav_state = Rc::downgrade(state_rc);
         let nav_starting_handler =
             NavigationStartingEventHandler::create(Box::new(move |_sender, args_opt| {
@@ -1117,7 +1203,7 @@ fn install_isolation_handlers(
 }
 
 /// Replaces the document-start bootstrap script (`AddScriptToExecuteOnDocumentCreated`),
-/// optionally navigating to [`VISUAL_DOCUMENT_URL`] once registration succeeds.
+/// optionally navigating to [`VISUAL_HTTPS_DOCUMENT_URL`] once registration succeeds.
 fn install_bootstrap_script(
     state_rc: &Rc<RefCell<VisualState>>,
     webview: &ICoreWebView2,
@@ -1261,9 +1347,13 @@ fn finish_controller_setup(
 
     if revealed {
         apply_host_visibility(state_rc, host_hwnd, true);
+    } else {
+        sync_controller_position(state_rc, true);
     }
 
-    // Install document-start theme + `window.shaman` bootstrap and navigate only once registered.
+    // Align the per-visual InPrivate profile's `PreferredColorScheme` with Shaman's active form
+    // before initial document navigation, then install the document-start bootstrap script.
+    apply_preferred_color_scheme(&webview, &theme);
     install_bootstrap_script(state_rc, &webview, &theme, true);
 }
 
@@ -1298,6 +1388,9 @@ struct WindowsHostedVisual {
 
 impl HostedVisual for WindowsHostedVisual {
     fn poll_events(&mut self) -> Vec<VisualInstanceEvent> {
+        // Detect ancestor scroll moves and top-level window drags that do not send `WM_MOVE`
+        // directly to `host_hwnd`, keeping WebView2 popups, IME, tooltips, and UIA aligned.
+        sync_controller_position(&self.state, false);
         self.sink.drain()
     }
 
@@ -1317,8 +1410,11 @@ impl HostedVisual for WindowsHostedVisual {
             state.webview.clone()
         };
         if let Some(webview) = webview {
-            // Update document-created bootstrap for any future restart, and push live CSS vars
-            // into the running document without reloading or discarding DOM state.
+            // Update `PreferredColorScheme` on the visual's InPrivate profile so
+            // `@media (prefers-color-scheme: ...)` tracks Shaman's active form, update the
+            // document-created bootstrap for any future restart, and push live CSS vars into
+            // the running document without reloading or discarding DOM state.
+            apply_preferred_color_scheme(&webview, theme);
             install_bootstrap_script(&self.state, &webview, theme, false);
             let live_js = HSTRING::from(theme.live_update_script());
             // SAFETY: UI-thread COM call evaluating live `--shaman-*` CSS custom property update.
@@ -1336,6 +1432,7 @@ impl HostedVisual for WindowsHostedVisual {
             state.webview.clone()
         };
         if let Some(webview) = webview {
+            apply_preferred_color_scheme(&webview, theme);
             install_bootstrap_script(&self.state, &webview, theme, true);
         }
     }
@@ -1497,6 +1594,9 @@ impl WindowsVisualHost {
             webview: None,
             bootstrap_script_id: None,
             canceled_navigations: HashSet::new(),
+            last_screen_origin: None,
+            #[cfg(debug_assertions)]
+            position_notifications: 0,
         }));
         register_host_hwnd(host_hwnd, &state_rc);
 
@@ -1792,7 +1892,7 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         GetActiveWindow, GetFocus, SetActiveWindow, SetFocus,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetParent, SW_SHOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetParent,
+        GetParent, SW_SHOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetParent,
         SetWindowPos, WS_OVERLAPPEDWINDOW,
     };
 
@@ -2145,8 +2245,7 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         "true",
     )?;
     // Verify the WebView2 runtime genuinely created an InPrivate profile.
-    if let Ok(webview13) =
-        webview.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_13>()
+    if let Ok(webview13) = webview.cast::<ICoreWebView2_13>()
         && let Ok(profile) = unsafe { webview13.Profile() }
     {
         let mut in_private = BOOL(0);
@@ -2229,11 +2328,19 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         "true",
     )?;
 
-    // 4. Initial theme CSS custom properties (no forced color-scheme).
+    // 4. Initial theme CSS custom properties & `prefers-color-scheme` (no forced inline color-scheme).
     check_eq(
         "initial appearance",
         &eval_js_string(&webview, "window.shaman.appearance")?,
         "light",
+    )?;
+    check_eq(
+        "initial prefers-color-scheme matches light",
+        &eval_js_string(
+            &webview,
+            "String(window.matchMedia('(prefers-color-scheme: dark)').matches)",
+        )?,
+        "false",
     )?;
     check_eq(
         "does not inject inline color-scheme",
@@ -2274,6 +2381,14 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         "updated appearance",
         &eval_js_string(&webview, "window.shaman.appearance")?,
         "dark",
+    )?;
+    check_eq(
+        "updated prefers-color-scheme matches dark",
+        &eval_js_string(
+            &webview,
+            "String(window.matchMedia('(prefers-color-scheme: dark)').matches)",
+        )?,
+        "true",
     )?;
     check_eq(
         "shaman-theme-change event fired",
@@ -2368,6 +2483,64 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         );
     }
     pump_win32_messages(Duration::from_millis(100));
+
+    // 7b. Ancestor / top-level window movement: dragging `top_hwnd` and scrolling `clip_hwnd`
+    //     shift `host_hwnd`'s screen origin without sending `WM_MOVE` to `host_hwnd` itself;
+    //     `poll_events()` detects the screen-origin delta via `ClientToScreen` and calls
+    //     `NotifyParentWindowPositionChanged`, and stays quiet on subsequent stationary polls.
+    let _ = hosted.poll_events();
+    let (before_notifs, before_origin) = {
+        let st = hosted.state.borrow();
+        (st.position_notifications, st.last_screen_origin)
+    };
+    let before_origin =
+        before_origin.ok_or_else(|| "expected recorded screen origin before move".to_owned())?;
+    unsafe {
+        let _ = SetWindowPos(
+            top_hwnd,
+            None,
+            -1940,
+            -1960,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            clip_hwnd,
+            None,
+            20,
+            35,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+    pump_win32_messages(Duration::from_millis(50));
+    let _ = hosted.poll_events();
+    let (after_notifs, after_origin) = {
+        let st = hosted.state.borrow();
+        (st.position_notifications, st.last_screen_origin)
+    };
+    let after_origin =
+        after_origin.ok_or_else(|| "expected recorded screen origin after move".to_owned())?;
+    if after_notifs <= before_notifs {
+        return Err(format!(
+            "expected NotifyParentWindowPositionChanged on ancestor/top-level move (before={before_notifs}, after={after_notifs})"
+        ));
+    }
+    if after_origin != (before_origin.0 + 80, before_origin.1 + 75) {
+        return Err(format!(
+            "expected screen origin shift by (+80, +75), before={before_origin:?}, after={after_origin:?}"
+        ));
+    }
+    // Stationary poll must not spam redundant notifications.
+    let _ = hosted.poll_events();
+    let stationary_notifs = hosted.state.borrow().position_notifications;
+    if stationary_notifs != after_notifs {
+        return Err(format!(
+            "expected no position notification when stationary (after={after_notifs}, stationary={stationary_notifs})"
+        ));
+    }
 
     // 8. Overlays: hiding under a modal (`set_revealed(false)` + hiding `clip_hwnd`) hides the
     //    controller cleanly while preserving live DOM state (`#inc == 1`) when revealed again.
@@ -2479,6 +2652,14 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         "restart preserves dark appearance",
         &eval_js_string(&webview, "window.shaman.appearance")?,
         "dark",
+    )?;
+    check_eq(
+        "restart preserves dark prefers-color-scheme",
+        &eval_js_string(
+            &webview,
+            "String(window.matchMedia('(prefers-color-scheme: dark)').matches)",
+        )?,
+        "true",
     )?;
 
     // 12. Teardown & ephemeral UDF cleanup.
@@ -2615,6 +2796,18 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("WebView2 runtime missing"));
+    }
+
+    #[test]
+    fn preferred_color_scheme_maps_shaman_light_and_dark_forms() {
+        assert_eq!(
+            preferred_color_scheme(Form::Light),
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+        );
+        assert_eq!(
+            preferred_color_scheme(Form::Dark),
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+        );
     }
 
     #[test]
