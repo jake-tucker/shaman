@@ -300,6 +300,22 @@ impl VisualThemeCss {
     configurable: false,
   }});
 
+  let inputCapture = false;
+  Object.defineProperty(globalThis, '__shamanSetInputCapture', {{
+    value: (enabled) => {{
+      inputCapture = Boolean(enabled);
+    }},
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  }});
+  window.addEventListener('wheel', (event) => {{
+    if (!inputCapture) {{
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }}
+  }}, {{ capture: true, passive: false }});
+
   const shamanApi = Object.freeze({{
     isPreview: false,
     get appearance() {{ return currentAppearance; }},
@@ -350,6 +366,21 @@ impl VisualThemeCss {
   if (style) style.textContent = {css_json};
 }})();"#
         )
+    }
+
+    /// JavaScript snippet updating wheel-input capture inside an already-loaded
+    /// visual (`false` while unfocused inline so transcript scrolling keeps
+    /// priority; `true` once deliberately focused or expanded).
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows", test)),
+        allow(dead_code)
+    )]
+    pub(crate) fn input_capture_script(capture: bool) -> &'static str {
+        if capture {
+            "if (typeof globalThis.__shamanSetInputCapture === 'function') globalThis.__shamanSetInputCapture(true);"
+        } else {
+            "if (typeof globalThis.__shamanSetInputCapture === 'function') globalThis.__shamanSetInputCapture(false);"
+        }
     }
 }
 
@@ -459,6 +490,7 @@ mod tests {
         let bootstrap = light.bootstrap_script();
         assert!(bootstrap.contains("isPreview: false"));
         assert!(bootstrap.contains("Object.freeze"));
+        assert!(bootstrap.contains("__shamanSetInputCapture"));
         assert!(!bootstrap.contains("colorScheme"));
         assert!(!bootstrap.contains("token"));
 
@@ -466,5 +498,8 @@ mod tests {
         assert!(update.contains("__shamanApplyTheme"));
         assert!(update.contains("'dark'"));
         assert!(!update.contains("colorScheme"));
+
+        assert!(VisualThemeCss::input_capture_script(true).contains("true"));
+        assert!(VisualThemeCss::input_capture_script(false).contains("false"));
     }
 }

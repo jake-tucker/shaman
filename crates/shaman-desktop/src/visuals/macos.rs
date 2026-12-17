@@ -29,12 +29,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::NSView;
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSResponder, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSData, NSDictionary, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
@@ -74,6 +77,14 @@ const NS_URL_ERROR_RESOURCE_UNAVAILABLE: isize = -1008;
 /// Identifier under which Shaman's allowlist-only content rule list is compiled
 /// in `WKContentRuleListStore`.
 const CONTENT_RULE_IDENTIFIER: &str = "ai.shaman.visual.isolation.v1";
+
+/// Minimum interval between macOS VM memory pressure checks.
+const MEMORY_PRESSURE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// `NSViewWidthSizable | NSViewHeightSizable` for keeping `WKWebView` locked to
+/// its wrapper view bounds on inline/expanded resize.
+const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions =
+    NSAutoresizingMaskOptions::ViewWidthSizable.union(NSAutoresizingMaskOptions::ViewHeightSizable);
 
 struct WebKitClasses {
     web_view: &'static AnyClass,
@@ -415,6 +426,29 @@ define_class!(
     }
 );
 
+struct KeyCaptureIvars {
+    sink: Arc<SharedEventSink>,
+}
+
+define_class!(
+    /// Lightweight `NSView` wrapper between Rune's container view and `WKWebView`
+    /// that intercepts bare `Escape` (`cancelOperation:`) on the AppKit responder
+    /// chain so Escape releases inline visual focus or closes the expanded viewer.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[name = "ShamanVisualKeyCaptureView"]
+    #[ivars = KeyCaptureIvars]
+    struct KeyCaptureView;
+
+    impl KeyCaptureView {
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: *mut AnyObject) {
+            drop(catch_unwind(AssertUnwindSafe(|| {
+                self.ivars().sink.push(VisualInstanceEvent::EscapePressed);
+            })));
+        }
+    }
+);
+
 /// Reads `NSURL.absoluteString` as a Rust `String`, returning an empty string
 /// for null pointers.
 ///
@@ -488,8 +522,45 @@ fn load_visual_document(web_view: &AnyObject) -> bool {
     true
 }
 
+fn push_input_capture_js(web_view: &AnyObject, capture: bool) {
+    let Ok(classes) = WebKitClasses::resolve() else {
+        return;
+    };
+    let script = NSString::from_str(VisualThemeCss::input_capture_script(capture));
+    // SAFETY: main-thread JS evaluation in `WKContentWorld.pageWorld` updating wheel capture.
+    unsafe {
+        let page_world: Option<Retained<AnyObject>> = msg_send![classes.content_world, pageWorld];
+        if let Some(page_world) = page_world {
+            let _: () = msg_send![
+                web_view,
+                evaluateJavaScript: &*script,
+                inFrame: ptr::null::<AnyObject>(),
+                inContentWorld: &*page_world,
+                completionHandler: ptr::null::<AnyObject>()
+            ];
+        }
+    }
+}
+
+fn query_macos_memory_pressure() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: read-only `sysctlbyname` query for macOS VM pressure level (1 normal, 2 warn, 4 critical).
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &raw mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && level >= 2
+}
+
 /// Live isolated `WKWebView` attached to one Rune [`NativeView`] container.
 struct MacOsHostedVisual {
+    wrapper: Retained<KeyCaptureView>,
     web_view: Retained<AnyObject>,
     user_content_controller: Retained<AnyObject>,
     // Retained for the lifetime of `web_view`, whose delegate properties are weak.
@@ -499,20 +570,70 @@ struct MacOsHostedVisual {
     sink: Arc<SharedEventSink>,
     alive: Arc<AtomicBool>,
     rules_installed: Arc<AtomicBool>,
+    revealed: bool,
+    suspended: bool,
+    input_capture: bool,
 }
 
 impl HostedVisual for MacOsHostedVisual {
     fn poll_events(&mut self) -> Vec<VisualInstanceEvent> {
-        self.sink.drain()
+        let events = self.sink.drain();
+        if MainThreadMarker::new().is_some()
+            && events
+                .iter()
+                .any(|ev| matches!(ev, VisualInstanceEvent::Ready))
+        {
+            push_input_capture_js(&self.web_view, self.input_capture);
+        }
+        events
     }
 
     fn set_revealed(&mut self, revealed: bool) {
+        self.revealed = revealed;
         if MainThreadMarker::new().is_none() {
             return;
         }
+        let hidden = !(revealed && !self.suspended);
         // SAFETY: `web_view` is a live `WKWebView` (`NSView`) on the AppKit main thread.
         unsafe {
-            let _: () = msg_send![&*self.web_view, setHidden: !revealed];
+            let _: () = msg_send![&*self.web_view, setHidden: hidden];
+        }
+    }
+
+    fn set_suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let hidden = !(self.revealed && !suspended);
+        // SAFETY: `web_view` is a live `WKWebView` on the AppKit main thread; checks selector
+        // availability before calling macOS 12+ media suspension API.
+        unsafe {
+            let _: () = msg_send![&*self.web_view, setHidden: hidden];
+            let responds: Bool = msg_send![
+                &*self.web_view,
+                respondsToSelector: sel!(setAllMediaPlaybackSuspended:completionHandler:)
+            ];
+            if responds.as_bool() {
+                let _: () = msg_send![
+                    &*self.web_view,
+                    setAllMediaPlaybackSuspended: suspended,
+                    completionHandler: ptr::null::<AnyObject>()
+                ];
+            }
+        }
+    }
+
+    fn set_input_capture(&mut self, capture: bool) {
+        if self.input_capture == capture {
+            return;
+        }
+        self.input_capture = capture;
+        if MainThreadMarker::new().is_some() {
+            push_input_capture_js(&self.web_view, capture);
         }
     }
 
@@ -571,6 +692,7 @@ impl Drop for MacOsHostedVisual {
                 let _: () = msg_send![&*self.user_content_controller, removeAllUserScripts];
                 let _: () = msg_send![&*self.user_content_controller, removeAllContentRuleLists];
                 let _: () = msg_send![&*self.web_view, removeFromSuperview];
+                self.wrapper.removeFromSuperview();
             }
         }
     }
@@ -578,11 +700,15 @@ impl Drop for MacOsHostedVisual {
 
 /// macOS [`VisualHost`] backed by isolated `WKWebView` instances embedded inside
 /// Rune's [`NativeView`] slots.
-pub(crate) struct MacOsVisualHost;
+pub(crate) struct MacOsVisualHost {
+    last_memory_check: Option<Instant>,
+}
 
 impl MacOsVisualHost {
     pub(crate) fn new() -> Self {
-        Self
+        Self {
+            last_memory_check: None,
+        }
     }
 
     /// Mounts directly into `slot`'s AppKit container `NSView`, used both by
@@ -624,6 +750,7 @@ impl MacOsVisualHost {
             ui_delegate,
             user_content_controller,
             rule_store,
+            wrapper,
             web_view,
         ) = unsafe {
             let scheme_handler: Retained<SchemeHandler> = msg_send![
@@ -696,20 +823,34 @@ impl MacOsVisualHost {
                 }
             };
 
+            let wrapper: Retained<KeyCaptureView> = msg_send![
+                super(
+                    mtm.alloc::<KeyCaptureView>()
+                        .set_ivars(KeyCaptureIvars {
+                            sink: Arc::clone(&sink),
+                        })
+                ),
+                initWithFrame: frame
+            ];
+            wrapper.setAutoresizingMask(AUTORESIZE_WIDTH_HEIGHT);
+
             let alloc: Allocated<AnyObject> = msg_send![classes.web_view, alloc];
             let web_view: Option<Retained<AnyObject>> =
-                msg_send![alloc, initWithFrame: frame, configuration: &*config];
+                msg_send![alloc, initWithFrame: wrapper.bounds(), configuration: &*config];
             let web_view = web_view.ok_or_else(|| "WKWebView initialization failed.".to_owned())?;
 
             // Keep the WKWebView hidden while loading so the stored still remains visible beneath
             // Rune's overlay host until `didFinishNavigation:` fires and `set_revealed(true)` runs.
             let _: () = msg_send![&*web_view, setHidden: true];
+            let _: () = msg_send![&*web_view, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
             let _: () = msg_send![&*web_view, setNavigationDelegate: &*navigation_delegate];
             let _: () = msg_send![&*web_view, setUIDelegate: &*ui_delegate];
 
-            // Attach the WKWebView into Rune's ContainerView; ContainerView::didAddSubview
-            // automatically keeps its bounds synchronized with Rune layout & clipping.
-            let _: () = msg_send![container, addSubview: &*web_view];
+            // Attach the WKWebView inside our Escape-capturing wrapper, and attach the wrapper
+            // into Rune's ContainerView; ContainerView::didAddSubview automatically keeps the
+            // wrapper's bounds synchronized with Rune layout & clipping (including expand/collapse).
+            let _: () = msg_send![&*wrapper, addSubview: &*web_view];
+            let _: () = msg_send![container, addSubview: &*wrapper];
 
             (
                 scheme_handler,
@@ -717,6 +858,7 @@ impl MacOsVisualHost {
                 ui_delegate,
                 user_content_controller,
                 rule_store,
+                wrapper,
                 web_view,
             )
         };
@@ -780,6 +922,7 @@ impl MacOsVisualHost {
         }
 
         Ok(MacOsHostedVisual {
+            wrapper,
             web_view,
             user_content_controller,
             _scheme_handler: scheme_handler,
@@ -788,6 +931,9 @@ impl MacOsVisualHost {
             sink,
             alive,
             rules_installed,
+            revealed: false,
+            suspended: false,
+            input_capture: false,
         })
     }
 }
@@ -818,6 +964,17 @@ impl VisualHost for MacOsVisualHost {
         self.mount_inner(slot, request, wake)
             .map(|hosted| Box::new(hosted) as Box<dyn HostedVisual>)
     }
+
+    fn poll_memory_pressure(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(prev) = self.last_memory_check
+            && now.duration_since(prev) < MEMORY_PRESSURE_POLL_INTERVAL
+        {
+            return false;
+        }
+        self.last_memory_check = Some(now);
+        query_macos_memory_pressure()
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -841,8 +998,6 @@ fn pump_run_loop(seconds: f64) {
 
 #[cfg(debug_assertions)]
 fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> {
-    use std::time::{Duration, Instant};
-
     let classes = WebKitClasses::resolve()?;
     let done: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
     let done_c = Arc::clone(&done);
@@ -883,16 +1038,14 @@ fn eval_js_string(web_view: &AnyObject, script: &str) -> Result<String, String> 
 }
 
 #[cfg(debug_assertions)]
-fn wait_for_ready(
-    hosted: &mut MacOsHostedVisual,
-    timeout: std::time::Duration,
-) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
+fn wait_for_ready(hosted: &mut MacOsHostedVisual, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
         for ev in hosted.poll_events() {
             match ev {
                 VisualInstanceEvent::Ready => return Ok(()),
                 VisualInstanceEvent::Failed(err) => return Err(format!("WKWebView failed: {err}")),
+                VisualInstanceEvent::EscapePressed => {}
             }
         }
         pump_run_loop(0.05);
@@ -919,8 +1072,6 @@ fn check_eq(label: &str, actual: &str, expected: &str) -> Result<(), String> {
 /// `restart`.
 #[cfg(debug_assertions)]
 pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
-    use std::time::Duration;
-
     use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
     use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
 
@@ -1128,6 +1279,43 @@ pub(crate) fn verify_wkwebview_on_main_thread(captured_png: &[u8]) -> Result<(),
         "external navigation blocked",
         &eval_js_string(&hosted.web_view, "location.href")?,
         VISUAL_DOCUMENT_URL,
+    )?;
+
+    // Resize (expand/collapse) and offscreen suspend/resume preserve live DOM state (`inc == 1`).
+    unsafe {
+        let container: &NSView = &*container_ptr;
+        container.setFrame(CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 820.0,
+                height: 520.0,
+            },
+        });
+    }
+    hosted.set_input_capture(true);
+    pump_run_loop(0.1);
+    check_eq(
+        "DOM state preserved across expansion resize",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "1",
+    )?;
+    hosted.set_input_capture(false);
+    hosted.set_revealed(false);
+    hosted.set_suspended(true);
+    pump_run_loop(0.1);
+    hosted.set_suspended(false);
+    hosted.set_revealed(true);
+    pump_run_loop(0.1);
+    check_eq(
+        "DOM state preserved across offscreen suspend and resume",
+        &eval_js_string(
+            &hosted.web_view,
+            "document.getElementById('inc').textContent",
+        )?,
+        "1",
     )?;
 
     // Restart reloads the document from its initial state while preserving the active theme.

@@ -27,7 +27,7 @@ use shaman_client_model::visuals::{
 };
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, ApprovalId, Message, MessageRole, MessageStatus,
-    PictureNaming, PublishVisualResult, QuestionnaireId, SessionReference, TurnId,
+    PictureNaming, QuestionnaireId, SessionReference, TurnId,
 };
 
 use crate::chords::{ListStep, list_step};
@@ -127,11 +127,7 @@ enum TranscriptRowAction {
     OpenQuestionnaire(QuestionnaireId),
     OpenSession(SessionReference),
     OpenPicture(PictureSource),
-    OpenVisual {
-        session: SessionReference,
-        visual: PublishVisualResult,
-        returns_to: Option<String>,
-    },
+    OpenVisual(Box<crate::visuals::VisualActionTarget>),
     ActivateVisual {
         card_key: String,
         session: SessionReference,
@@ -439,6 +435,12 @@ fn push_visual_stops(
                     let card_key = crate::visuals::inline_card_key(unit_key, index);
                     let expand = crate::visuals::inline_expand_key(unit_key, index);
                     let expand_selector = format!("{row_key}/{expand}");
+                    let mut toolbar_keys = Vec::new();
+                    if window.visuals.has_live_instance(&card_key) {
+                        toolbar_keys.push(crate::visuals::inline_restart_key(&card_key));
+                    }
+                    toolbar_keys.push(expand.clone());
+                    toolbar_keys.push(crate::visuals::inline_more_key(&card_key));
                     index += 1;
                     if window.can_activate_visual_card(&card_key) {
                         let activate = crate::visuals::inline_activate_key(&card_key);
@@ -446,7 +448,7 @@ fn push_visual_stops(
                             scroll_selector: format!("{row_key}/{activate}"),
                             focus_key: activate,
                             action: TranscriptRowAction::ActivateVisual {
-                                card_key,
+                                card_key: card_key.clone(),
                                 session: session.clone(),
                                 visual_id: placed.visual.visual_id.clone(),
                                 focus_after: expand.clone(),
@@ -458,12 +460,17 @@ fn push_visual_stops(
                     stops.push(TranscriptStop {
                         scroll_selector: expand_selector,
                         focus_key: expand.clone(),
-                        action: TranscriptRowAction::OpenVisual {
-                            session: session.clone(),
-                            visual: placed.visual,
-                            returns_to: Some(expand),
-                        },
-                        toolbar: None,
+                        action: TranscriptRowAction::OpenVisual(Box::new(
+                            crate::visuals::VisualActionTarget {
+                                session: session.clone(),
+                                display_title: placed.label,
+                                visual: placed.visual,
+                                instance_key: card_key,
+                                returns_to: Some(expand),
+                                in_viewer: false,
+                            },
+                        )),
+                        toolbar: Some((row_key.to_owned(), toolbar_keys)),
                     });
                 }
             }
@@ -507,11 +514,14 @@ fn action_for_unit(window: &Window, unit: &TranscriptUnit<'_>, key: &str) -> Tra
             .reference()
             .cloned()
             .map_or(TranscriptRowAction::None, |session| {
-                TranscriptRowAction::OpenVisual {
+                TranscriptRowAction::OpenVisual(Box::new(crate::visuals::VisualActionTarget {
                     session,
+                    display_title: visual.title.clone(),
                     visual: visual.clone(),
+                    instance_key: crate::visuals::inline_card_key(key, 0),
                     returns_to: Some(key.to_owned()),
-                }
+                    in_viewer: false,
+                }))
             }),
     }
 }
@@ -608,7 +618,10 @@ fn first_agent_message_picture(message: &Message) -> Option<PictureSource> {
 
 /// Key handler mounted on the Transcript scroll container (`viewport_key(session)`).
 pub(crate) fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if window.overlay_open() || window.model.key_surface() != KeySurface::Transcript {
+    if window.overlay_open()
+        || window.visuals.has_interactive_focus()
+        || window.model.key_surface() != KeySurface::Transcript
+    {
         return false;
     }
     let Some(session) = window.model.open().reference().cloned() else {
@@ -737,12 +750,15 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
         TranscriptRowAction::OpenPicture(source) => {
             window.open_viewer(source, tx);
         }
-        TranscriptRowAction::OpenVisual {
-            session,
-            visual,
-            returns_to,
-        } => {
-            window.dispatch_visual_open(session, visual, returns_to, tx);
+        TranscriptRowAction::OpenVisual(target) => {
+            window.dispatch_visual_open_instance(
+                target.session,
+                target.visual,
+                target.display_title,
+                target.instance_key,
+                target.returns_to,
+                tx,
+            );
         }
         TranscriptRowAction::ActivateVisual {
             card_key,

@@ -419,6 +419,8 @@ pub(crate) enum VisualHostAvailability {
 pub(crate) enum VisualInstanceEvent {
     /// Initial navigation finished and the live visual is ready to present.
     Ready,
+    /// Bare `Escape` was pressed while the hosted native web view held keyboard focus.
+    EscapePressed,
     /// Isolation enforcement or web content execution failed; fail closed to the stored still preview.
     Failed(String),
 }
@@ -451,8 +453,17 @@ pub(crate) trait HostedVisual {
     fn poll_events(&mut self) -> Vec<VisualInstanceEvent>;
 
     /// Controls whether the mounted native web view is visually revealed over the stored still preview (`false` while
-    /// loading or restarting, `true` once ready).
+    /// loading, restarting, or offscreen, `true` once ready and visible).
     fn set_revealed(&mut self, revealed: bool);
+
+    /// Suspends (`true`) or resumes (`false`) an offscreen live visual where the platform web view supports it,
+    /// preserving JavaScript state, filters, camera position, and DOM state for fast remounting.
+    fn set_suspended(&mut self, suspended: bool);
+
+    /// Controls whether wheel and keyboard input are captured by this visual (`true` once deliberately focused inline
+    /// or immediately in the expanded viewer; `false` while unfocused inline so transcript scrolling keeps wheel
+    /// priority while hover, clicks, and drag remain immediate).
+    fn set_input_capture(&mut self, capture: bool);
 
     /// Pushes updated CSS custom properties into the running document without reloading or losing interaction state.
     fn apply_theme(&mut self, theme: &VisualThemeCss);
@@ -480,6 +491,11 @@ pub(crate) trait VisualHost {
         request: VisualMountRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn HostedVisual>, String>;
+
+    /// Returns `true` when the host observes OS memory pressure that warrants evicting cached offscreen visuals.
+    fn poll_memory_pressure(&mut self) -> bool {
+        false
+    }
 }
 
 /// Fail-closed visual host used on platforms where isolated native web view embedding is not yet implemented (`#1230`
@@ -933,6 +949,10 @@ pub(crate) struct RecordedMountedVisual {
     pub(crate) themes: Vec<VisualThemeCss>,
     pub(crate) restarts: Vec<VisualThemeCss>,
     pub(crate) revealed: bool,
+    pub(crate) suspended: bool,
+    pub(crate) suspend_transitions: Vec<bool>,
+    pub(crate) input_capture: bool,
+    pub(crate) input_capture_transitions: Vec<bool>,
     pub(crate) dropped: bool,
 }
 
@@ -941,6 +961,7 @@ struct RecordingVisualHostInner {
     availability: VisualHostAvailability,
     fail_mounts: Option<String>,
     auto_ready: bool,
+    memory_pressure: bool,
     mounts: Vec<RecordedMountedVisual>,
     queues: Vec<Vec<VisualInstanceEvent>>,
     wakers: Vec<Arc<dyn Fn() + Send + Sync>>,
@@ -953,6 +974,7 @@ impl Default for RecordingVisualHostInner {
             availability: VisualHostAvailability::Available,
             fail_mounts: None,
             auto_ready: false,
+            memory_pressure: false,
             mounts: Vec::new(),
             queues: Vec::new(),
             wakers: Vec::new(),
@@ -990,6 +1012,11 @@ impl RecordedVisualHost {
     /// When `true`, newly mounted visuals immediately queue [`VisualInstanceEvent::Ready`].
     pub(crate) fn set_auto_ready(&self, auto_ready: bool) {
         self.inner.borrow_mut().auto_ready = auto_ready;
+    }
+
+    /// Signals one OS memory pressure event to be consumed on the next [`VisualHost::poll_memory_pressure`].
+    pub(crate) fn trigger_memory_pressure(&self) {
+        self.inner.borrow_mut().memory_pressure = true;
     }
 
     /// Returns a snapshot of every visual mount recorded so far, in order.
@@ -1052,6 +1079,26 @@ impl HostedVisual for RecordingHostedVisual {
         let mut inner = self.inner.borrow_mut();
         if let Some(mount) = inner.mounts.get_mut(self.id) {
             mount.revealed = revealed;
+        }
+    }
+
+    fn set_suspended(&mut self, suspended: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id)
+            && mount.suspended != suspended
+        {
+            mount.suspended = suspended;
+            mount.suspend_transitions.push(suspended);
+        }
+    }
+
+    fn set_input_capture(&mut self, capture: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(mount) = inner.mounts.get_mut(self.id)
+            && mount.input_capture != capture
+        {
+            mount.input_capture = capture;
+            mount.input_capture_transitions.push(capture);
         }
     }
 
@@ -1120,6 +1167,10 @@ impl VisualHost for RecordingVisualHost {
             themes: vec![request.theme],
             restarts: Vec::new(),
             revealed: false,
+            suspended: false,
+            suspend_transitions: Vec::new(),
+            input_capture: false,
+            input_capture_transitions: Vec::new(),
             dropped: false,
         });
         let initial_events = if inner.auto_ready {
@@ -1133,6 +1184,10 @@ impl VisualHost for RecordingVisualHost {
             id,
             inner: Rc::clone(&self.recorded.inner),
         }))
+    }
+
+    fn poll_memory_pressure(&mut self) -> bool {
+        std::mem::take(&mut self.recorded.inner.borrow_mut().memory_pressure)
     }
 }
 

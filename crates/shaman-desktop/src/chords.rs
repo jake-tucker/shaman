@@ -332,6 +332,10 @@ impl Window {
             self.dismiss_completion();
             return true;
         }
+        if !surface.is_modal() && self.visuals.has_interactive_focus() {
+            self.release_active_visual_focus(tx);
+            return true;
+        }
         match surface {
             KeySurface::CommandPalette
             | KeySurface::ModelPicker
@@ -634,7 +638,7 @@ impl Window {
             | SemanticCommandId::DiagramViewerClose => {
                 self.dispatch_active_mermaid_viewer_command(id, tx)
             }
-            SemanticCommandId::VisualOpen => self.run_visual_open_command(),
+            SemanticCommandId::VisualOpen => self.run_visual_open_command(tx),
             SemanticCommandId::VisualActivate => self.run_visual_activate_command(),
             SemanticCommandId::VisualRestart => self.run_visual_restart_command(),
             SemanticCommandId::VisualViewerClose => self.run_visual_viewer_close_command(tx),

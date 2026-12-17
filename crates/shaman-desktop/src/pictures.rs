@@ -161,6 +161,24 @@ impl PictureStore {
         self.held.revision()
     }
 
+    /// Returns the exact visible Transcript row range (without prefetch margin)
+    /// for `session`, used to distinguish live onscreen visuals from offscreen
+    /// suspended instances.
+    pub(crate) fn exact_visible_row_range(
+        &self,
+        session: &SessionReference,
+        row_count: usize,
+    ) -> Option<Range<usize>> {
+        if row_count == 0 {
+            return None;
+        }
+        let (recorded, range) = self.visible_rows.as_ref()?;
+        if recorded != session {
+            return None;
+        }
+        Some(range.start.min(row_count)..range.end.min(row_count))
+    }
+
     pub(crate) fn visible_row_range(
         &self,
         session: &SessionReference,
@@ -432,11 +450,11 @@ impl Window {
         self.pictures.visible_rows = Some((session, clamped));
         let mut asks = Vec::new();
         self.collect_visible_picture_asks(&mut asks);
-        self.collect_visible_visual_asks(&mut asks);
+        let visuals_changed = self.collect_visible_visual_asks(&mut asks);
         if !asks.is_empty() {
             self.reply(asks);
         }
-        false
+        visuals_changed
     }
 
     /// Collects lazy [`Ask::Thumbnail`] fetches for every readable kept Picture

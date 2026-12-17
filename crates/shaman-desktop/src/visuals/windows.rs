@@ -59,33 +59,36 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::NativeView;
 use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use uuid::Uuid;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT,
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
-    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT, COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, CreateCoreWebView2EnvironmentWithOptions,
-    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_11,
-    ICoreWebView2_13, ICoreWebView2_22, ICoreWebView2Controller, ICoreWebView2Controller2,
-    ICoreWebView2Controller3, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3, ICoreWebView2Settings4,
-    ICoreWebView2Settings5, ICoreWebView2Settings6, ICoreWebView2Settings8,
+    GetAvailableCoreWebView2BrowserVersionString, ICoreWebView2, ICoreWebView2_3, ICoreWebView2_4,
+    ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22,
+    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller3,
+    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    ICoreWebView2Settings8,
 };
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler, ContextMenuRequestedEventHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
-    MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DownloadStartingEventHandler, MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
-    WebResourceRequestedEventHandler, take_pwstr,
+    TrySuspendCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CLASS_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HINSTANCE,
@@ -98,12 +101,16 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, GetExitCodeProcess, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowThreadProcessId,
-    IsWindow, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, WM_DPICHANGED_AFTERPARENT,
-    WM_ERASEBKGND, WM_MOVE, WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GetAncestor, GetClientRect,
+    GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    ShowWindow, WM_DPICHANGED_AFTERPARENT, WM_ERASEBKGND, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCDESTROY, WM_SETFOCUS, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP,
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w};
 
@@ -251,6 +258,21 @@ unsafe extern "system" fn host_wndproc(
                         let _ = unsafe {
                             controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
                         };
+                    }
+                }
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if let Some(state_rc) = lookup_host_state(hwnd)
+                    && !state_rc.borrow().input_capture
+                {
+                    // Prioritize transcript scrolling until deliberate focus gives wheel input
+                    // to the visual.
+                    // SAFETY: `hwnd` is a live child window; forwards wheel to the top-level
+                    // Rune window.
+                    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+                    if !root.0.is_null() && root != hwnd {
+                        let _ = unsafe { PostMessageW(Some(root), msg, wparam, lparam) };
+                        return Some(LRESULT(0));
                     }
                 }
             }
@@ -808,6 +830,9 @@ struct VisualState {
     host_hwnd: HWND,
     slot: NativeView,
     revealed: bool,
+    suspended: bool,
+    webview_suspended: bool,
+    input_capture: bool,
     latest_theme: VisualThemeCss,
     resolver: Arc<VisualResourceResolver>,
     sink: Arc<SharedEventSink>,
@@ -819,6 +844,63 @@ struct VisualState {
     last_screen_origin: Option<(i32, i32)>,
     #[cfg(debug_assertions)]
     position_notifications: usize,
+}
+
+/// Minimum interval between OS memory pressure probes.
+const MEMORY_PRESSURE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Physical memory load threshold (%) at which offscreen cached visuals are evicted.
+const MEMORY_PRESSURE_LOAD_THRESHOLD: u32 = 90;
+
+/// Available physical RAM floor (256 MiB) below which offscreen cached visuals are evicted.
+const MEMORY_PRESSURE_AVAIL_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+
+#[repr(C)]
+struct Win32MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalMemoryStatusEx(buffer: *mut Win32MemoryStatusEx) -> i32;
+}
+
+fn is_windows_memory_pressure(memory_load_pct: u32, avail_phys_bytes: u64) -> bool {
+    memory_load_pct >= MEMORY_PRESSURE_LOAD_THRESHOLD
+        || avail_phys_bytes < MEMORY_PRESSURE_AVAIL_FLOOR_BYTES
+}
+
+fn query_windows_memory_pressure() -> bool {
+    let mut status = Win32MemoryStatusEx {
+        dw_length: size_of::<Win32MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status.dw_length` is set to `size_of::<Win32MemoryStatusEx>()` as documented by MSDN.
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    ok != 0 && is_windows_memory_pressure(status.dw_memory_load, status.ull_avail_phys)
+}
+
+fn push_input_capture_script(webview: &ICoreWebView2, capture: bool) {
+    let js_h = HSTRING::from(VisualThemeCss::input_capture_script(capture));
+    // SAFETY: UI-thread COM call updating wheel capture gating inside the document.
+    unsafe {
+        let _ = webview.ExecuteScript(PCWSTR::from_raw(js_h.as_ptr()), None);
+    }
 }
 
 fn create_memory_stream(bytes: &[u8]) -> Result<IStream, String> {
@@ -1046,7 +1128,14 @@ fn install_isolation_handlers(
 
                     if is_success.as_bool() {
                         state.canceled_navigations.remove(&nav_id);
-                        state.sink.push(VisualInstanceEvent::Ready);
+                        let capture = state.input_capture;
+                        let wv = state.webview.clone();
+                        let sink = Arc::clone(&state.sink);
+                        drop(state);
+                        if let Some(wv) = wv {
+                            push_input_capture_script(&wv, capture);
+                        }
+                        sink.push(VisualInstanceEvent::Ready);
                     } else if !is_canceled_navigation_error(
                         status.0,
                         nav_id,
@@ -1197,6 +1286,44 @@ fn install_isolation_handlers(
         controller
             .add_MoveFocusRequested(&move_focus_handler, &mut token)
             .map_err(|e| format!("add_MoveFocusRequested failed: {e}"))?;
+
+        // Intercept bare Escape inside the focused WebView2 so Escape releases inline focus
+        // or dismisses the expanded viewer cleanly.
+        let esc_state = Rc::downgrade(state_rc);
+        let accel_handler =
+            AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args_opt| {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let Some(args) = args_opt else {
+                        return;
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                    let mut vk = 0u32;
+                    if args.KeyEventKind(&mut kind).is_err() || args.VirtualKey(&mut vk).is_err() {
+                        return;
+                    }
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || vk != u32::from(VK_ESCAPE.0)
+                    {
+                        return;
+                    }
+                    let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                    let alt = (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+                    let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                    if ctrl || alt || shift {
+                        return;
+                    }
+                    let _ = args.SetHandled(true);
+                    if let Some(state_rc) = esc_state.upgrade() {
+                        let state = state_rc.borrow();
+                        if state.alive {
+                            state.sink.push(VisualInstanceEvent::EscapePressed);
+                        }
+                    }
+                }));
+                Ok(())
+            }));
+        controller
+            .add_AcceleratorKeyPressed(&accel_handler, &mut token)
+            .map_err(|e| format!("add_AcceleratorKeyPressed failed: {e}"))?;
     }
 
     Ok(())
@@ -1338,14 +1465,19 @@ fn finish_controller_setup(
         }
     };
 
-    let (theme, revealed, host_hwnd) = {
+    let (theme, revealed, suspended, host_hwnd) = {
         let mut state = state_rc.borrow_mut();
         state.controller = Some(controller);
         state.webview = Some(webview.clone());
-        (state.latest_theme.clone(), state.revealed, state.host_hwnd)
+        (
+            state.latest_theme.clone(),
+            state.revealed,
+            state.suspended,
+            state.host_hwnd,
+        )
     };
 
-    if revealed {
+    if revealed && !suspended {
         apply_host_visibility(state_rc, host_hwnd, true);
     } else {
         sync_controller_position(state_rc, true);
@@ -1395,12 +1527,102 @@ impl HostedVisual for WindowsHostedVisual {
     }
 
     fn set_revealed(&mut self, revealed: bool) {
-        let host_hwnd = {
+        let (host_hwnd, effective) = {
             let mut state = self.state.borrow_mut();
             state.revealed = revealed;
-            state.host_hwnd
+            (state.host_hwnd, revealed && !state.suspended)
         };
-        apply_host_visibility(&self.state, host_hwnd, revealed);
+        apply_host_visibility(&self.state, host_hwnd, effective);
+    }
+
+    fn set_suspended(&mut self, suspended: bool) {
+        let (host_hwnd, webview, should_reveal) = {
+            let mut state = self.state.borrow_mut();
+            if state.suspended == suspended {
+                return;
+            }
+            state.suspended = suspended;
+            (
+                state.host_hwnd,
+                state.webview.clone(),
+                state.revealed && !suspended,
+            )
+        };
+
+        if suspended {
+            // WebView2 requires `IsVisible == false` before `TrySuspend` can succeed.
+            apply_host_visibility(&self.state, host_hwnd, false);
+            if let Some(webview) = webview {
+                // SAFETY: UI-thread COM calls lowering memory usage and requesting suspension.
+                unsafe {
+                    if let Ok(webview19) = webview.cast::<ICoreWebView2_19>() {
+                        let _ = webview19
+                            .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                    }
+                    if let Ok(webview3) = webview.cast::<ICoreWebView2_3>() {
+                        let state_weak = Rc::downgrade(&self.state);
+                        let wv3_for_cb = webview3.clone();
+                        let handler = TrySuspendCompletedHandler::create(Box::new(
+                            move |hr, is_successful| {
+                                let _ = catch_unwind(AssertUnwindSafe(|| {
+                                    let Some(state_rc) = state_weak.upgrade() else {
+                                        return;
+                                    };
+                                    let mut state = state_rc.borrow_mut();
+                                    if !state.alive {
+                                        return;
+                                    }
+                                    if hr.is_ok() && is_successful {
+                                        if state.suspended {
+                                            state.webview_suspended = true;
+                                        } else {
+                                            // Visual resumed while `TrySuspend` was in flight:
+                                            // immediately resume WebView2 so it never stalls.
+                                            state.webview_suspended = false;
+                                            let _ = wv3_for_cb.Resume();
+                                        }
+                                    }
+                                }));
+                                Ok(())
+                            },
+                        ));
+                        let _ = webview3.TrySuspend(&handler);
+                    }
+                }
+            }
+        } else {
+            if let Some(webview) = webview {
+                // SAFETY: UI-thread COM calls restoring normal memory level and resuming WebView2.
+                unsafe {
+                    if let Ok(webview19) = webview.cast::<ICoreWebView2_19>() {
+                        let _ = webview19.SetMemoryUsageTargetLevel(
+                            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                        );
+                    }
+                    if let Ok(webview3) = webview.cast::<ICoreWebView2_3>() {
+                        let _ = webview3.Resume();
+                    }
+                }
+            }
+            self.state.borrow_mut().webview_suspended = false;
+            if should_reveal {
+                apply_host_visibility(&self.state, host_hwnd, true);
+            }
+        }
+    }
+
+    fn set_input_capture(&mut self, capture: bool) {
+        let webview = {
+            let mut state = self.state.borrow_mut();
+            if state.input_capture == capture {
+                return;
+            }
+            state.input_capture = capture;
+            state.webview.clone()
+        };
+        if let Some(webview) = webview {
+            push_input_capture_script(&webview, capture);
+        }
     }
 
     fn apply_theme(&mut self, theme: &VisualThemeCss) {
@@ -1467,6 +1689,7 @@ impl Drop for WindowsHostedVisual {
 pub(crate) struct WindowsVisualHost {
     availability: VisualHostAvailability,
     shared_env: Rc<SharedEnvironment>,
+    last_memory_check: Option<Instant>,
 }
 
 impl WindowsVisualHost {
@@ -1474,6 +1697,7 @@ impl WindowsVisualHost {
         Self {
             availability: probe_webview2_runtime(),
             shared_env: SharedEnvironment::new(),
+            last_memory_check: None,
         }
     }
 
@@ -1482,6 +1706,7 @@ impl WindowsVisualHost {
         Self {
             availability,
             shared_env: SharedEnvironment::new(),
+            last_memory_check: None,
         }
     }
 
@@ -1586,6 +1811,9 @@ impl WindowsVisualHost {
             host_hwnd,
             slot: slot.clone(),
             revealed: false,
+            suspended: false,
+            webview_suspended: false,
+            input_capture: false,
             latest_theme: request.theme,
             resolver,
             sink: Arc::clone(&sink),
@@ -1731,6 +1959,17 @@ impl VisualHost for WindowsVisualHost {
         self.mount_inner(slot, request, wake)
             .map(|hosted| Box::new(hosted) as Box<dyn HostedVisual>)
     }
+
+    fn poll_memory_pressure(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(prev) = self.last_memory_check
+            && now.duration_since(prev) < MEMORY_PRESSURE_POLL_INTERVAL
+        {
+            return false;
+        }
+        self.last_memory_check = Some(now);
+        query_windows_memory_pressure()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,7 +1978,6 @@ impl VisualHost for WindowsVisualHost {
 
 #[cfg(debug_assertions)]
 fn pump_win32_messages(duration: Duration) {
-    use std::time::Instant;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
@@ -1767,7 +2005,6 @@ fn pump_win32_messages(duration: Duration) {
 
 #[cfg(debug_assertions)]
 fn eval_js_string(webview: &ICoreWebView2, script: &str) -> Result<String, String> {
-    use std::time::Instant;
     use webview2_com::ExecuteScriptCompletedHandler;
 
     let done: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
@@ -1841,16 +2078,15 @@ fn unquote_js_json_result(raw: &str) -> String {
 
 #[cfg(debug_assertions)]
 fn wait_for_ready(hosted: &mut WindowsHostedVisual, timeout: Duration) -> Result<(), String> {
-    use std::time::Instant;
-
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(ev) = hosted.poll_events().into_iter().next() {
+        for ev in hosted.poll_events() {
             match ev {
                 VisualInstanceEvent::Ready => return Ok(()),
                 VisualInstanceEvent::Failed(err) => {
                     return Err(format!("Windows WebView2 failed: {err}"));
                 }
+                VisualInstanceEvent::EscapePressed => {}
             }
         }
         pump_win32_messages(Duration::from_millis(25));
@@ -1881,8 +2117,6 @@ fn check_eq(label: &str, actual: &str, expected: &str) -> Result<(), String> {
 /// user-data folder cleanup.
 #[cfg(debug_assertions)]
 pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), String> {
-    use std::time::Instant;
-
     use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
     use shaman_protocol::{Outlook, SessionId, SessionReference, VisualId};
     use windows::Win32::UI::HiDpi::{
@@ -2085,6 +2319,13 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
     }
 
     window.__popupBlocked = (window.open('https://example.com/popup') === null);
+
+    // State exercised across expand/collapse resize, offscreen suspend/resume,
+    // restart, eviction, and second-window isolation (#1231).
+    window.__filter = 'all';
+    window.__camera = { zoom: 1, panX: 0 };
+    window.__wheelCount = 0;
+    window.addEventListener('wheel', () => { window.__wheelCount += 1; });
   </script>
 </body>
 </html>"#;
@@ -2138,10 +2379,11 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
             visual_id,
         },
         title: "Native Windows chart".to_owned(),
-        bundle,
+        bundle: bundle.clone(),
         theme: light_theme.clone(),
         initial_size: [640.0, 360.0],
     };
+    let request_key = request.key.clone();
 
     let mut hosted = host.mount_inner(&slot, request, Arc::new(|| {}))?;
     wait_for_ready(&mut hosted, Duration::from_secs(20))?;
@@ -2638,15 +2880,255 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         }
     }
 
+    // 10b. Wheel input-capture gating (#1231): unfocused inline visual blocks page wheel
+    //      handlers; deliberate focus (`set_input_capture(true)`) delivers wheel events;
+    //      releasing focus blocks them again.
+    check_eq(
+        "wheel blocked while unfocused (input_capture=false)",
+        &eval_js_string(
+            &webview,
+            "window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true })); String(window.__wheelCount)",
+        )?,
+        "0",
+    )?;
+    hosted.set_input_capture(true);
+    pump_win32_messages(Duration::from_millis(120));
+    check_eq(
+        "wheel delivered once focused (input_capture=true)",
+        &eval_js_string(
+            &webview,
+            "window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true })); String(window.__wheelCount)",
+        )?,
+        "1",
+    )?;
+    hosted.set_input_capture(false);
+    pump_win32_messages(Duration::from_millis(120));
+    check_eq(
+        "wheel blocked again after focus release",
+        &eval_js_string(
+            &webview,
+            "window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, cancelable: true })); String(window.__wheelCount)",
+        )?,
+        "1",
+    )?;
+
+    // 10c. Expansion & collapse resize the SAME live WebView2 preserving JS interaction state
+    //      (counter, filter, camera zoom & pan) without reloading (#1231).
+    check_eq(
+        "mutate interactive JS state before expand",
+        &eval_js_string(
+            &webview,
+            "document.getElementById('inc').click(); window.__filter = 'p95'; window.__camera = { zoom: 1.75, panX: 42 }; document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom + '|' + window.__camera.panX",
+        )?,
+        "2|p95|1.75|42",
+    )?;
+    hosted.set_input_capture(true);
+    unsafe {
+        let _ = SetWindowPos(
+            clip_hwnd,
+            None,
+            0,
+            0,
+            phys(860.0),
+            phys(560.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            container_hwnd,
+            None,
+            0,
+            0,
+            phys(860.0),
+            phys(560.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+    pump_win32_messages(Duration::from_millis(200));
+    check_eq(
+        "expanded viewport dimensions",
+        &eval_js_string(&webview, "window.innerWidth + 'x' + window.innerHeight")?,
+        "860x560",
+    )?;
+    check_eq(
+        "JS state preserved through expansion",
+        &eval_js_string(
+            &webview,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom + '|' + window.__camera.panX",
+        )?,
+        "2|p95|1.75|42",
+    )?;
+    // Collapse back to inline size.
+    hosted.set_input_capture(false);
+    unsafe {
+        let _ = SetWindowPos(
+            clip_hwnd,
+            None,
+            0,
+            0,
+            phys(500.0),
+            phys(300.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            container_hwnd,
+            None,
+            0,
+            0,
+            phys(500.0),
+            phys(300.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+    pump_win32_messages(Duration::from_millis(200));
+    check_eq(
+        "collapsed viewport dimensions",
+        &eval_js_string(&webview, "window.innerWidth + 'x' + window.innerHeight")?,
+        "500x300",
+    )?;
+    check_eq(
+        "JS state preserved through collapse",
+        &eval_js_string(
+            &webview,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom + '|' + window.__camera.panX",
+        )?,
+        "2|p95|1.75|42",
+    )?;
+
+    // 10d. Offscreen suspend (`ICoreWebView2_3::TrySuspend`) and resume (`Resume`) preserve
+    //      live JS state intact (#1231).
+    hosted.set_revealed(false);
+    hosted.set_suspended(true);
+    unsafe {
+        let _ = ShowWindow(clip_hwnd, SW_HIDE);
+    }
+    let suspend_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < suspend_deadline {
+        pump_win32_messages(Duration::from_millis(40));
+        if let Ok(webview3) = webview.cast::<ICoreWebView2_3>() {
+            let mut is_suspended = BOOL(0);
+            if unsafe { webview3.IsSuspended(&mut is_suspended) }.is_ok() && is_suspended.as_bool()
+            {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    hosted.set_suspended(false);
+    unsafe {
+        let _ = ShowWindow(clip_hwnd, SW_SHOWNOACTIVATE);
+    }
+    hosted.set_revealed(true);
+    pump_win32_messages(Duration::from_millis(200));
+    check_eq(
+        "JS state preserved across offscreen suspend and resume",
+        &eval_js_string(
+            &webview,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom + '|' + window.__camera.panX",
+        )?,
+        "2|p95|1.75|42",
+    )?;
+
+    // 10e. Second independent window mounting the exact same visual starts at the published
+    //      initial state without sharing JS state with Window 1 (#1231).
+    let mut host2 = WindowsVisualHost::new();
+    let slot2 = NativeView::new();
+    let container2_hwnd = match slot2
+        .window_handle()
+        .map_err(|err| format!("expected Win32 container handle for window 2: {err:?}"))?
+        .as_raw()
+    {
+        RawWindowHandle::Win32(win32) => HWND(win32.hwnd.get() as *mut _),
+        other => return Err(format!("expected Win32 handle for window 2, got {other:?}")),
+    };
+    let clip2_hwnd = unsafe { GetParent(container2_hwnd) }
+        .map_err(|e| format!("GetParent(container2_hwnd) failed: {e}"))?;
+    unsafe {
+        let _ = SetParent(clip2_hwnd, Some(top_hwnd));
+        let _ = SetWindowPos(
+            clip2_hwnd,
+            None,
+            0,
+            0,
+            phys(480.0),
+            phys(280.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            container2_hwnd,
+            None,
+            0,
+            0,
+            phys(480.0),
+            phys(280.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = ShowWindow(clip2_hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(container2_hwnd, SW_SHOWNOACTIVATE);
+    }
+    let request2 = VisualMountRequest {
+        key: request_key.clone(),
+        title: "Native Windows chart (window 2)".to_owned(),
+        bundle: bundle.clone(),
+        theme: light_theme.clone(),
+        initial_size: [480.0, 280.0],
+    };
+    let mut hosted2 = host2.mount_inner(&slot2, request2, Arc::new(|| {}))?;
+    wait_for_ready(&mut hosted2, Duration::from_secs(20))?;
+    hosted2.set_revealed(true);
+    let udf_dir2 = host2
+        .shared_env
+        .current_udf_dir()
+        .ok_or_else(|| "expected ephemeral UDF dir for window 2".to_owned())?;
+    let webview2 = hosted2
+        .state
+        .borrow()
+        .webview
+        .clone()
+        .ok_or_else(|| "expected live ICoreWebView2 for window 2".to_owned())?;
+    check_eq(
+        "second window starts from published initial state",
+        &eval_js_string(
+            &webview2,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom",
+        )?,
+        "0|all|1",
+    )?;
+    check_eq(
+        "window 1 keeps its mutated state independently of window 2",
+        &eval_js_string(
+            &webview,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom",
+        )?,
+        "2|p95|1.75",
+    )?;
+    drop(webview2);
+    drop(hosted2);
+    drop(host2);
+    let cleanup2_deadline = Instant::now() + Duration::from_secs(5);
+    while udf_dir2.exists() && Instant::now() < cleanup2_deadline {
+        pump_win32_messages(Duration::from_millis(50));
+        let _ = std::fs::remove_dir_all(&udf_dir2);
+    }
+    if udf_dir2.exists() {
+        return Err(format!(
+            "second window ephemeral UDF directory was not cleaned up: {}",
+            udf_dir2.display()
+        ));
+    }
+
     // 11. Restart reloads the document from its initial authored state while keeping dark theme.
     hosted.restart(&dark_theme);
     wait_for_ready(&mut hosted, Duration::from_secs(15))?;
     hosted.set_revealed(true);
     pump_win32_messages(Duration::from_millis(150));
     check_eq(
-        "restart resets DOM state",
-        &eval_js_string(&webview, "document.getElementById('inc').textContent")?,
-        "0",
+        "restart resets DOM and JS state",
+        &eval_js_string(
+            &webview,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom",
+        )?,
+        "0|all|1",
     )?;
     check_eq(
         "restart preserves dark appearance",
@@ -2662,10 +3144,82 @@ pub(crate) fn verify_webview2_on_ui_thread(captured_png: &[u8]) -> Result<(), St
         "true",
     )?;
 
-    // 12. Teardown & ephemeral UDF cleanup.
+    // 11b. Eviction (drop) followed by remounting the same visual restores published initial state (#1231).
+    let _ = eval_js_string(
+        &webview,
+        "document.getElementById('inc').click(); window.__filter = 'pre-evict'; 'mutated'",
+    )?;
     drop(webview);
     drop(controller);
     drop(hosted);
+    pump_win32_messages(Duration::from_millis(100));
+
+    let slot3 = NativeView::new();
+    let container3_hwnd = match slot3
+        .window_handle()
+        .map_err(|err| format!("expected Win32 container handle after eviction: {err:?}"))?
+        .as_raw()
+    {
+        RawWindowHandle::Win32(win32) => HWND(win32.hwnd.get() as *mut _),
+        other => {
+            return Err(format!(
+                "expected Win32 handle after eviction, got {other:?}"
+            ));
+        }
+    };
+    let clip3_hwnd = unsafe { GetParent(container3_hwnd) }
+        .map_err(|e| format!("GetParent(container3_hwnd) failed: {e}"))?;
+    unsafe {
+        let _ = SetParent(clip3_hwnd, Some(top_hwnd));
+        let _ = SetWindowPos(
+            clip3_hwnd,
+            None,
+            0,
+            0,
+            phys(500.0),
+            phys(300.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            container3_hwnd,
+            None,
+            0,
+            0,
+            phys(500.0),
+            phys(300.0),
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = ShowWindow(clip3_hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(container3_hwnd, SW_SHOWNOACTIVATE);
+    }
+    let request3 = VisualMountRequest {
+        key: request_key,
+        title: "Native Windows chart (reloaded after eviction)".to_owned(),
+        bundle,
+        theme: dark_theme,
+        initial_size: [500.0, 300.0],
+    };
+    let mut hosted3 = host.mount_inner(&slot3, request3, Arc::new(|| {}))?;
+    wait_for_ready(&mut hosted3, Duration::from_secs(20))?;
+    hosted3.set_revealed(true);
+    let webview3 = hosted3
+        .state
+        .borrow()
+        .webview
+        .clone()
+        .ok_or_else(|| "expected live ICoreWebView2 after eviction reload".to_owned())?;
+    check_eq(
+        "eviction and reload restore published initial state",
+        &eval_js_string(
+            &webview3,
+            "document.getElementById('inc').textContent + '|' + window.__filter + '|' + window.__camera.zoom",
+        )?,
+        "0|all|1",
+    )?;
+
+    // 12. Teardown & ephemeral UDF cleanup.
+    drop(webview3);
+    drop(hosted3);
     drop(host);
 
     let cleanup_deadline = Instant::now() + Duration::from_secs(5);
@@ -2817,5 +3371,15 @@ mod tests {
         assert_eq!(unquote_js_json_result(r#""a\nb\"c\\d""#), "a\nb\"c\\d");
         assert_eq!(unquote_js_json_result("null"), "");
         assert_eq!(unquote_js_json_result("true"), "true");
+    }
+
+    #[test]
+    fn windows_memory_pressure_triggers_only_under_severe_load_or_low_available_ram() {
+        assert!(!is_windows_memory_pressure(70, 4 * 1024 * 1024 * 1024));
+        assert!(!is_windows_memory_pressure(89, 512 * 1024 * 1024));
+        assert!(is_windows_memory_pressure(90, 4 * 1024 * 1024 * 1024));
+        assert!(is_windows_memory_pressure(60, 200 * 1024 * 1024));
+        assert!(!is_windows_memory_pressure(60, 256 * 1024 * 1024));
+        assert!(is_windows_memory_pressure(60, 0));
     }
 }

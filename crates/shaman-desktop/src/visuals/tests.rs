@@ -369,9 +369,12 @@ fn rename_origins_rekeys_cached_stills_in_flight_fetches_and_open_viewer() {
     };
     assert!(store.finish_fetch(fail_req, Err(VisualStillFailure::Unanswered)));
     // 4. Open viewer on the old Remote name.
+    let published = sample_published();
     store.viewer = Some(VisualViewer {
         session: old_session.clone(),
-        visual: sample_published(),
+        display_title: published.title.clone(),
+        instance_key: super::viewer_instance_key(&published.visual_id),
+        visual: published,
         show_source: false,
         status: None,
         returns_to: None,
@@ -2176,7 +2179,7 @@ fn inline_visual_reserves_measured_space_respects_transcript_width_and_viewport_
     assert_eq!(cw, 600.0);
     assert_eq!(ch, 280.0);
 
-    // Switching Sessions tears down active live visual instances cleanly.
+    // Switching Sessions suspends the offscreen live visual and retains it in the window cache.
     let (mut opened, mut replies, _, _, _) = open_session_with_placed_visual(compact, |recorded| {
         recorded.visual_host.set_auto_ready(true);
     });
@@ -2191,15 +2194,25 @@ fn inline_visual_reserves_measured_space_respects_transcript_width_and_viewport_
     settle(&mut opened.rt);
     assert_eq!(opened.rt.native_views().len(), 1);
     assert!(!opened.recorded.visual_host.mounts()[0].dropped);
+    assert!(!opened.recorded.visual_host.mounts()[0].suspended);
 
     opened.rt.update(|window, _| {
         window.new_session();
     });
     settle(&mut opened.rt);
     assert!(opened.rt.native_views().is_empty());
+    let mount = &opened.recorded.visual_host.mounts()[0];
     assert!(
-        opened.recorded.visual_host.mounts()[0].dropped,
-        "leaving the session tears down the live web view instance"
+        !mount.dropped,
+        "leaving the session retains the recently viewed offscreen visual instance in the window cache"
+    );
+    assert!(
+        mount.suspended,
+        "offscreen visual instance is suspended while away from its session"
+    );
+    assert!(
+        !mount.revealed,
+        "offscreen visual instance is hidden while suspended"
     );
 }
 
@@ -2425,6 +2438,10 @@ fn inline_frame_menu_and_context_menu_offer_save_as_html_and_view_source_with_sa
                 SemanticCommandId::VisualViewSource.as_str().to_owned(),
                 "View source".to_owned(),
             ),
+            (
+                super::VISUAL_COPY_DESCRIPTION_ACTION.to_owned(),
+                "Copy description".to_owned(),
+            ),
         ]
     );
 
@@ -2475,7 +2492,7 @@ fn inline_frame_menu_and_context_menu_offer_save_as_html_and_view_source_with_sa
 
     // 3. Context menu (secondary press on card) also offers Save as HTML and handles cancellation.
     secondary_press(&mut opened.rt, &card_key);
-    assert_eq!(popup_items(&opened.rt).len(), 3);
+    assert_eq!(popup_items(&opened.rt).len(), 4);
     opened.recorded.posed_saves.borrow_mut().push_back(Ok(None));
     opened
         .rt
@@ -2650,6 +2667,964 @@ fn visual_source_debug_scene_draws_non_executing_html_source_and_controls() {
         "VisualCopySource semantic command copies authored HTML to clipboard"
     );
     assert_eq!(text_of(&opened.rt, VIEWER_STATUS_KEY), "Copied source");
+}
+
+fn step_frames(rt: &mut Runtime<Window>, count: usize) {
+    for _ in 0..count {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn scroll_until_found(rt: &mut Runtime<Window>, viewport_key: &str, target_key: &str, dy: f32) {
+    let vp = element(rt, viewport_key).rect;
+    let (x, y) = (vp[0] + vp[2] * 0.5, vp[1] + vp[3] * 0.5);
+    for _ in 0..120 {
+        if let Some(el) = find(rt, target_key)
+            && el.rect[1] >= vp[1]
+            && el.rect[1] + el.rect[3] <= vp[1] + vp[3]
+        {
+            step_frames(rt, 6);
+            return;
+        }
+        rt.wheel(x, y, dy);
+        rt.frame(1.0 / 60.0);
+    }
+    panic!("scrolling {viewport_key:?} with dy={dy} never brought {target_key:?} into view");
+}
+
+fn scroll_until_offscreen(rt: &mut Runtime<Window>, viewport_key: &str, target_key: &str) {
+    rt.update({
+        let vp = viewport_key.to_owned();
+        move |_, tx| tx.scroll_to_bottom_instant(vp)
+    });
+    settle(rt);
+    assert!(
+        find(rt, target_key).is_none(),
+        "{target_key:?} should be scrolled offscreen at transcript bottom"
+    );
+}
+
+fn fulfill_visual_asks_frames(
+    rt: &mut Runtime<Window>,
+    replies: &mut Replies,
+    deliver_still: bool,
+    deliver_doc: bool,
+) {
+    let asks = asked(replies);
+    for ask in asks {
+        match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) if deliver_still => {
+                hand(
+                    rt,
+                    RuntimeEvent::VisualStillFetched {
+                        request,
+                        result: Ok(VisualStillBytes(Arc::from(solid_png(
+                            640,
+                            300,
+                            [0x24, 0x5c, 0x99],
+                        )))),
+                    },
+                );
+            }
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) if deliver_doc => {
+                hand(
+                    rt,
+                    RuntimeEvent::VisualDocumentFetched {
+                        request,
+                        result: Ok(sample_document_bundle()),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    rt.update(|w, _| w.visuals.wait_all_decoded());
+    step_frames(rt, 8);
+}
+
+fn focused_key(rt: &Runtime<Window>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.focused)
+        .and_then(|e| e.key)
+}
+
+fn popup_item_ids(rt: &Runtime<Window>) -> Vec<String> {
+    rt.popup_menu()
+        .map(|menu| {
+            menu.entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    rune::PopupEntry::Item(item) => Some(item.id().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn fulfill_visual_asks(
+    rt: &mut Runtime<Window>,
+    replies: &mut Replies,
+    deliver_still: bool,
+    deliver_doc: bool,
+) {
+    let asks = asked(replies);
+    for ask in asks {
+        match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) if deliver_still => {
+                hand(
+                    rt,
+                    RuntimeEvent::VisualStillFetched {
+                        request,
+                        result: Ok(VisualStillBytes(Arc::from(solid_png(
+                            640,
+                            300,
+                            [0x24, 0x5c, 0x99],
+                        )))),
+                    },
+                );
+            }
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) if deliver_doc => {
+                hand(
+                    rt,
+                    RuntimeEvent::VisualDocumentFetched {
+                        request,
+                        result: Ok(sample_document_bundle()),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(rt);
+}
+
+fn build_visual_session_snapshot(
+    label: &str,
+    visual_hex: &str,
+    title: &str,
+    filler_messages: usize,
+) -> (
+    shaman_protocol::Session,
+    SessionReference,
+    shaman_protocol::SessionSnapshot,
+    shaman_protocol::MessageId,
+    VisualId,
+) {
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, label);
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+
+    let visual_id = VisualId::parse(visual_hex).expect("valid test visual id");
+    let activity_id = ActivityId::new();
+    let output_json = format!(
+        r#"{{"visual_id":"{}","title":"{}","description":"Interactive chart for {}.","markdown_reference":"[{}]({})","measurements":{{"viewport_width":640,"content_width":640,"content_height":300,"captured_height":300}},"document_bytes":2048,"still_bytes":16384}}"#,
+        visual_id.as_str(),
+        title,
+        title,
+        title,
+        visual_id.uri(),
+    );
+    snapshot.activities.push(Activity::ToolCall {
+        id: activity_id,
+        turn_id,
+        status: ActivityStatus::Completed,
+        name: PUBLISH_VISUAL_TOOL.to_owned(),
+        server: Some(BROKER_SERVER_NAME.to_owned()),
+        input: format!("{{\"title\":\"{title}\"}}"),
+        input_truncated: false,
+        output: output_json,
+        output_truncated: false,
+        omitted_parts: 0,
+        read: None,
+        pictures: Vec::new(),
+        progress: None,
+    });
+    snapshot
+        .transcript
+        .push(TranscriptItem::Activity { activity_id });
+
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "Here is the interactive view:\n\n{}",
+            visual_id.markdown_reference(title)
+        ),
+    );
+
+    for idx in 0..filler_messages {
+        let filler_turn = fixtures::turn(TurnStatus::Completed);
+        let filler_turn_id = filler_turn.id;
+        snapshot.turns.push(filler_turn);
+        let role = if idx % 2 == 0 {
+            MessageRole::User
+        } else {
+            MessageRole::Agent
+        };
+        fixtures::say(
+            &mut snapshot,
+            filler_turn_id,
+            role,
+            MessageStatus::Completed,
+            &format!(
+                "Transcript filler entry {idx}\n\nParagraph one of filler text to give the transcript real scrollable height.\n\nParagraph two of filler text for row {idx}."
+            ),
+        );
+    }
+
+    (session, session_ref, snapshot, msg_id, visual_id)
+}
+
+#[test]
+fn expanded_viewer_resizes_same_live_view_prominently_shows_metadata_and_collapses_without_reloading()
+ {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let expand_key = inline_expand_key(&msg_unit, 0);
+
+    let inline_views = opened.rt.native_views();
+    assert_eq!(inline_views.len(), 1);
+    let inline_view_id = inline_views[0].view_id;
+    let inline_rect = inline_views[0].rect;
+    let initial_mounts = opened.recorded.visual_host.mounts();
+    assert_eq!(initial_mounts.len(), 1);
+    assert!(!initial_mounts[0].input_capture);
+
+    // Expanding resizes the EXACT SAME live NativeView into the expanded viewer, shows
+    // title & description prominently, and gives expanded view immediate input capture.
+    press(&mut opened.rt, &expand_key);
+    settle(&mut opened.rt);
+
+    let dialog = element(&opened.rt, super::VIEWER_DIALOG_KEY);
+    assert_eq!(dialog.role, "dialog");
+    assert_eq!(dialog.label.as_deref(), Some("Latency chart"));
+    assert_eq!(text_of(&opened.rt, VIEWER_TITLE_KEY), "Latency chart");
+    assert!(
+        text_of(&opened.rt, VIEWER_DESCRIPTION_KEY)
+            .contains("Interactive chart comparing build latencies")
+    );
+    let viewer_restart = element(&opened.rt, super::VIEWER_RESTART_KEY);
+    assert_eq!(viewer_restart.role, "button");
+    assert_eq!(
+        viewer_restart.label.as_deref(),
+        Some("Restart visual: Latency chart")
+    );
+    let viewer_more = element(&opened.rt, super::VIEWER_MORE_KEY);
+    assert_eq!(viewer_more.role, "button");
+    assert_eq!(
+        viewer_more.label.as_deref(),
+        Some("More actions for visual: Latency chart")
+    );
+    let viewer_close = element(&opened.rt, VIEWER_CLOSE_KEY);
+    assert_eq!(viewer_close.role, "button");
+    assert_eq!(viewer_close.label.as_deref(), Some("Close visual"));
+
+    let expanded_views = opened.rt.native_views();
+    assert_eq!(
+        expanded_views.len(),
+        1,
+        "expanded viewer moves the existing live NativeView instead of duplicating it"
+    );
+    assert_eq!(
+        expanded_views[0].view_id, inline_view_id,
+        "expanding preserves the exact same live NativeView instance"
+    );
+    assert!(
+        expanded_views[0].rect[2] > inline_rect[2] || expanded_views[0].rect[3] > inline_rect[3],
+        "expanded viewer grows the live NativeView bounds ({:?} vs inline {:?})",
+        expanded_views[0].rect,
+        inline_rect
+    );
+    assert!(!expanded_views[0].inert);
+    let mounts_expanded = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts_expanded.len(), 1, "expansion never remounts");
+    assert!(
+        mounts_expanded[0].restarts.is_empty(),
+        "expansion never reloads"
+    );
+    assert!(
+        mounts_expanded[0].input_capture,
+        "expanded view receives wheel and keyboard input immediately"
+    );
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(super::VIEWER_LIVE_KEY),
+        "expanded live view receives immediate focus"
+    );
+
+    // Restart inside the expanded viewer reloads the same instance, shows the stored still
+    // while reloading, and keeps expanded input capture once Ready fires again.
+    opened.recorded.visual_host.set_auto_ready(false);
+    press(&mut opened.rt, super::VIEWER_RESTART_KEY);
+    settle(&mut opened.rt);
+    let mounts_restarting = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts_restarting[0].restarts.len(), 1);
+    assert!(!mounts_restarting[0].revealed);
+    assert!(
+        find(&opened.rt, VIEWER_IMAGE_KEY).is_some(),
+        "expanded viewer shows stored still while restarting"
+    );
+    assert!(opened.rt.native_views()[0].inert);
+
+    opened.recorded.visual_host.emit(
+        mounts_restarting[0].id,
+        crate::os::VisualInstanceEvent::Ready,
+    );
+    settle(&mut opened.rt);
+    assert!(!opened.rt.native_views()[0].inert);
+    assert!(opened.recorded.visual_host.mounts()[0].revealed);
+    assert!(opened.recorded.visual_host.mounts()[0].input_capture);
+
+    // Closing collapses the exact same live view back into the inline card without reloading.
+    press(&mut opened.rt, VIEWER_CLOSE_KEY);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_none());
+    let collapsed_views = opened.rt.native_views();
+    assert_eq!(collapsed_views.len(), 1);
+    assert_eq!(
+        collapsed_views[0].view_id, inline_view_id,
+        "collapsing returns the exact same live NativeView to the transcript card"
+    );
+    assert_eq!(collapsed_views[0].rect, inline_rect);
+    let mounts_collapsed = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts_collapsed.len(), 1, "collapse never remounts");
+    assert_eq!(
+        mounts_collapsed[0].restarts.len(),
+        1,
+        "collapse never reloads"
+    );
+    assert!(
+        !mounts_collapsed[0].input_capture,
+        "collapse restores transcript scroll priority inline"
+    );
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(expand_key.as_str()),
+        "closing expanded viewer returns focus to the triggering Expand button"
+    );
+
+    // Expanding again and receiving native EscapePressed from the web view closes cleanly.
+    press(&mut opened.rt, &expand_key);
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+    opened.recorded.visual_host.emit(
+        mounts_collapsed[0].id,
+        crate::os::VisualInstanceEvent::EscapePressed,
+    );
+    settle(&mut opened.rt);
+    assert!(
+        find(&opened.rt, super::VIEWER_DIALOG_KEY).is_none(),
+        "native Escape inside expanded web view closes the expanded viewer"
+    );
+    assert_eq!(opened.rt.native_views()[0].view_id, inline_view_id);
+}
+
+#[test]
+fn inline_visual_controls_reveal_on_hover_and_focus_and_open_context_menu_via_more_and_secondary_press()
+ {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    let actions_key = super::inline_actions_key(&card_key);
+    let expand_key = inline_expand_key(&msg_unit, 0);
+    let restart_key = super::inline_restart_key(&card_key);
+    let more_key = super::inline_more_key(&card_key);
+
+    // Controls carry explicit roles and accessible labels, and start hidden at rest.
+    let expand_btn = element(&opened.rt, &expand_key);
+    assert_eq!(expand_btn.role, "button");
+    assert_eq!(
+        expand_btn.label.as_deref(),
+        Some("Expand visual: Latency chart")
+    );
+    let restart_btn = element(&opened.rt, &restart_key);
+    assert_eq!(restart_btn.role, "button");
+    assert_eq!(
+        restart_btn.label.as_deref(),
+        Some("Restart visual: Latency chart")
+    );
+    let more_btn = element(&opened.rt, &more_key);
+    assert_eq!(more_btn.role, "button");
+    assert_eq!(
+        more_btn.label.as_deref(),
+        Some("More actions for visual: Latency chart")
+    );
+    assert_eq!(
+        opened.rt.presented(&actions_key).map(|(_, op)| op),
+        Some(0.0),
+        "inline Expand/Restart/More bar stays hidden until hover or focus"
+    );
+
+    // Moving the pointer onto the card reveals Expand, Restart, and More; leaving hides them.
+    let (tx, ty) = opened
+        .rt
+        .find(&inline_title_key(&card_key))
+        .expect("title center");
+    opened.rt.pointer_move(tx, ty);
+    settle(&mut opened.rt);
+    assert_eq!(
+        opened.rt.presented(&actions_key).map(|(_, op)| op),
+        Some(1.0),
+        "hovering the card reveals Expand, Restart, and More"
+    );
+    opened.rt.pointer_move(2.0, 2.0);
+    settle(&mut opened.rt);
+    assert_eq!(
+        opened.rt.presented(&actions_key).map(|(_, op)| op),
+        Some(0.0),
+        "leaving the card hides the hover controls again"
+    );
+
+    // Keyboard focus inside the card also reveals the controls.
+    opened.rt.update({
+        let key = expand_key.clone();
+        move |_, tx| tx.focus(key, true)
+    });
+    settle(&mut opened.rt);
+    assert_eq!(
+        opened.rt.presented(&actions_key).map(|(_, op)| op),
+        Some(1.0),
+        "focus within the card reveals Expand, Restart, and More"
+    );
+
+    // Pressing More opens the popup menu with semantic commands & Copy description.
+    press(&mut opened.rt, &more_key);
+    let items = popup_item_ids(&opened.rt);
+    assert!(
+        items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualOpen
+                .as_str()
+                .to_owned()
+        )
+    );
+    assert!(
+        items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualRestart
+                .as_str()
+                .to_owned()
+        )
+    );
+    assert!(items.contains(&super::VISUAL_FOCUS_ACTION.to_owned()));
+    assert!(items.contains(&super::VISUAL_COPY_DESCRIPTION_ACTION.to_owned()));
+
+    opened
+        .rt
+        .resolve_popup(Some(super::VISUAL_COPY_DESCRIPTION_ACTION))
+        .expect("copy description menu item");
+    settle(&mut opened.rt);
+    assert_eq!(
+        opened.recorded.copied.borrow().as_slice(),
+        ["Interactive chart comparing build latencies across commits."]
+    );
+
+    // Secondary-press context menu on the card opens Expand via semantic command ID.
+    let (cx, cy) = opened
+        .rt
+        .find(&inline_title_key(&card_key))
+        .expect("card header center");
+    opened.rt.secondary_down(cx, cy);
+    opened.rt.secondary_up(cx, cy);
+    opened.rt.frame(0.0);
+    assert!(
+        popup_item_ids(&opened.rt).contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualOpen
+                .as_str()
+                .to_owned()
+        )
+    );
+    opened
+        .rt
+        .resolve_popup(Some(
+            shaman_client_model::commands::SemanticCommandId::VisualOpen.as_str(),
+        ))
+        .expect("expand context menu item");
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    // More menu inside the expanded viewer offers Restart, Copy description, and Close.
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    let viewer_items = popup_item_ids(&opened.rt);
+    assert!(
+        viewer_items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualRestart
+                .as_str()
+                .to_owned()
+        )
+    );
+    assert!(viewer_items.contains(&super::VISUAL_COPY_DESCRIPTION_ACTION.to_owned()));
+    assert!(
+        viewer_items.contains(
+            &shaman_client_model::commands::SemanticCommandId::VisualViewerClose
+                .as_str()
+                .to_owned()
+        )
+    );
+    opened
+        .rt
+        .resolve_popup(Some(
+            shaman_client_model::commands::SemanticCommandId::VisualViewerClose.as_str(),
+        ))
+        .expect("close viewer menu item");
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_none());
+}
+
+#[test]
+fn inline_visual_prioritizes_transcript_scroll_until_deliberate_focus_and_escape_releases_focus() {
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+        }),
+    );
+    asked(&mut replies);
+
+    let (session, session_ref, snapshot, msg_id, _) = build_visual_session_snapshot(
+        "Scroll priority session",
+        "vis_11111111111111111111111111111111",
+        "Scrollable latency chart",
+        18,
+    );
+    let listed = fixtures::listed(&session, "Scroll priority session");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    let live_key = super::inline_live_key(&card_key);
+    let expand_key = inline_expand_key(&msg_unit, 0);
+    let viewport = crate::transcript::viewport_key(&session_ref);
+
+    // Scroll up to the placed visual at the top of the Transcript so it mounts and becomes live.
+    scroll_until_found(&mut opened.rt, &viewport, &card_key, 400.0);
+    fulfill_visual_asks_frames(&mut opened.rt, &mut replies, true, true);
+
+    let mount_id = opened.recorded.visual_host.mounts()[0].id;
+    assert!(
+        !opened.recorded.visual_host.mounts()[0].input_capture,
+        "unfocused inline visual does not capture wheel input"
+    );
+
+    // Wheel directly over the unfocused inline visual scrolls the Transcript.
+    let (vx, vy) = opened
+        .rt
+        .find(&live_key)
+        .expect("inline live visual center");
+    let before_unfocused = opened.rt.presented(&card_key).map(|(r, _)| r[1]).unwrap();
+    opened
+        .rt
+        .wheel_event(rune::WheelEvent::new(0.0, -120.0).at(vx, vy));
+    step_frames(&mut opened.rt, 4);
+    let after_unfocused = opened.rt.presented(&card_key).map(|(r, _)| r[1]).unwrap();
+    assert!(
+        (after_unfocused - before_unfocused).abs() > 1.0,
+        "wheeling over an unfocused inline visual scrolls the transcript ({before_unfocused} -> {after_unfocused})"
+    );
+
+    // Deliberately focus the inline visual (clicking in / choosing Focus visual),
+    // after letting the previous unfocused scroll gesture end.
+    opened.rt.frame(0.5);
+    let (vx2, vy2) = opened
+        .rt
+        .find(&live_key)
+        .expect("inline live visual center");
+    opened.rt.pointer_down(vx2, vy2);
+    opened.rt.pointer_up(vx2, vy2);
+    step_frames(&mut opened.rt, 4);
+    assert!(
+        opened.rt.state.visuals.is_interactively_focused(&card_key),
+        "clicking into the inline visual grants deliberate interactive focus"
+    );
+    assert!(
+        opened.recorded.visual_host.mounts()[0].input_capture,
+        "deliberate focus enables wheel and keyboard input capture on the live visual"
+    );
+
+    // While deliberately focused, wheeling over the visual does NOT scroll the Transcript,
+    // and keyboard arrow keys go to the visual instead of hijacking Transcript navigation.
+    let before_focused = opened.rt.presented(&card_key).map(|(r, _)| r[1]).unwrap();
+    opened
+        .rt
+        .wheel_event(rune::WheelEvent::new(0.0, -120.0).at(vx2, vy2));
+    step_frames(&mut opened.rt, 4);
+    let after_focused = opened.rt.presented(&card_key).map(|(r, _)| r[1]).unwrap();
+    assert!(
+        (after_focused - before_focused).abs() < 0.5,
+        "focused inline visual consumes wheel input instead of scrolling the transcript ({before_focused} -> {after_focused})"
+    );
+    opened.rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::default(),
+    });
+    opened.rt.frame(0.0);
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(live_key.as_str()),
+        "arrow keys stay inside the focused visual rather than navigating transcript stops"
+    );
+
+    // Escape releases interactive focus cleanly back to the card's Expand control, restoring
+    // transcript scroll priority.
+    opened.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    opened.rt.frame(0.5);
+    step_frames(&mut opened.rt, 4);
+    assert!(!opened.rt.state.visuals.is_interactively_focused(&card_key));
+    assert!(!opened.recorded.visual_host.mounts()[0].input_capture);
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(expand_key.as_str())
+    );
+
+    let before_released = opened.rt.presented(&card_key).map(|(r, _)| r[1]).unwrap();
+    opened
+        .rt
+        .wheel_event(rune::WheelEvent::new(0.0, -120.0).at(vx2, vy2));
+    step_frames(&mut opened.rt, 4);
+    let after_released = opened.rt.presented(&card_key).map(|(r, _)| r[1]).unwrap();
+    assert!(
+        (after_released - before_released).abs() > 1.0,
+        "after Escape releases focus, wheeling over the visual scrolls the transcript again"
+    );
+
+    // Native EscapePressed from inside WebView2/WKWebView also releases inline focus.
+    opened.rt.update({
+        let card = card_key.clone();
+        move |window, tx| window.focus_inline_visual(card, tx)
+    });
+    step_frames(&mut opened.rt, 4);
+    assert!(opened.recorded.visual_host.mounts()[0].input_capture);
+    opened
+        .recorded
+        .visual_host
+        .emit(mount_id, crate::os::VisualInstanceEvent::EscapePressed);
+    step_frames(&mut opened.rt, 4);
+    assert!(!opened.rt.state.visuals.is_interactively_focused(&card_key));
+    assert!(!opened.recorded.visual_host.mounts()[0].input_capture);
+    assert_eq!(
+        focused_key(&opened.rt).as_deref(),
+        Some(expand_key.as_str())
+    );
+}
+
+#[test]
+fn offscreen_visuals_suspend_retain_three_across_scrolling_and_sessions_and_evict_lru_and_memory_pressure()
+ {
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.transcript.groups = GroupPosture::Off;
+        }),
+    );
+    asked(&mut replies);
+
+    // Build 5 sessions: Session 0 also has enough filler rows to test offscreen scrolling within
+    // a single session, while Sessions 0..5 exercise the 3-slot offscreen retention cache & LRU.
+    let specs = [
+        (
+            "Session 0",
+            "vis_0000000000000000000000000000000a",
+            "Chart A",
+            60,
+        ),
+        (
+            "Session 1",
+            "vis_0000000000000000000000000000000b",
+            "Chart B",
+            0,
+        ),
+        (
+            "Session 2",
+            "vis_0000000000000000000000000000000c",
+            "Chart C",
+            0,
+        ),
+        (
+            "Session 3",
+            "vis_0000000000000000000000000000000d",
+            "Chart D",
+            0,
+        ),
+        (
+            "Session 4",
+            "vis_0000000000000000000000000000000e",
+            "Chart E",
+            0,
+        ),
+    ];
+    let mut sessions = Vec::new();
+    let mut listed_items = Vec::new();
+    for (label, hex, title, filler) in specs {
+        let (session, session_ref, snapshot, msg_id, visual_id) =
+            build_visual_session_snapshot(label, hex, title, filler);
+        listed_items.push(fixtures::listed(&session, label));
+        sessions.push((session_ref, snapshot, msg_id, visual_id));
+    }
+    opened.rt.update(move |window, _| {
+        fixtures::listing(window, listed_items);
+    });
+
+    let open_nth =
+        |rt: &mut Runtime<Window>, replies: &mut Replies, idx: usize, deliver_doc: bool| {
+            let (ref session_ref, ref snapshot, _, _) = sessions[idx];
+            rt.update({
+                let reference = session_ref.clone();
+                move |window, _| window.open_session(reference)
+            });
+            hand(
+                rt,
+                RuntimeEvent::SessionAttached {
+                    reference: session_ref.clone(),
+                    snapshot: Box::new(snapshot.clone()),
+                },
+            );
+            settle(rt);
+            fulfill_visual_asks(rt, replies, true, deliver_doc);
+        };
+
+    // Part A: Scroll offscreen and back within Session 0 — suspends while offscreen and
+    // resumes the exact same live NativeView on return without remounting.
+    open_nth(&mut opened.rt, &mut replies, 0, true);
+    let viewport0 = crate::transcript::viewport_key(&sessions[0].0);
+    let msg_a_unit = UnitKey::Message(sessions[0].2).to_string();
+    let card_a_key = inline_card_key(&msg_a_unit, 0);
+    scroll_until_found(&mut opened.rt, &viewport0, &card_a_key, 400.0);
+    fulfill_visual_asks_frames(&mut opened.rt, &mut replies, true, true);
+
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
+    let view_a_id = opened.rt.native_views()[0].view_id;
+    assert!(!opened.recorded.visual_host.mounts()[0].suspended);
+
+    // Scroll back to the bottom so Chart A leaves the viewport.
+    scroll_until_offscreen(&mut opened.rt, &viewport0, &card_a_key);
+    assert!(opened.rt.native_views().is_empty());
+    let mount_a_offscreen = &opened.recorded.visual_host.mounts()[0];
+    assert!(
+        !mount_a_offscreen.dropped,
+        "offscreen Chart A stays retained"
+    );
+    assert!(
+        mount_a_offscreen.suspended,
+        "offscreen Chart A is suspended"
+    );
+    assert!(!mount_a_offscreen.revealed, "offscreen Chart A is hidden");
+
+    // Scroll back up to Chart A: resumes the exact same live instance with zero remount.
+    scroll_until_found(&mut opened.rt, &viewport0, &card_a_key, 400.0);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
+    assert_eq!(opened.rt.native_views()[0].view_id, view_a_id);
+    assert!(!opened.recorded.visual_host.mounts()[0].suspended);
+    assert!(opened.recorded.visual_host.mounts()[0].revealed);
+
+    // Part B: Switch across Sessions 1, 2, 3, 4 — retain up to 3 offscreen instances,
+    // and evict the LRU oldest (Chart A) when a 4th offscreen enters the cache.
+    open_nth(&mut opened.rt, &mut replies, 1, true); // live: B; offscreen: [A]
+    open_nth(&mut opened.rt, &mut replies, 2, true); // live: C; offscreen: [A, B]
+    open_nth(&mut opened.rt, &mut replies, 3, true); // live: D; offscreen: [A, B, C] (3 offscreen!)
+
+    let mounts_at_4 = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts_at_4.len(), 4);
+    assert!(
+        !mounts_at_4[0].dropped && mounts_at_4[0].suspended,
+        "A retained (1/3)"
+    );
+    assert!(
+        !mounts_at_4[1].dropped && mounts_at_4[1].suspended,
+        "B retained (2/3)"
+    );
+    assert!(
+        !mounts_at_4[2].dropped && mounts_at_4[2].suspended,
+        "C retained (3/3)"
+    );
+    assert!(
+        !mounts_at_4[3].dropped && !mounts_at_4[3].suspended,
+        "D visible & live"
+    );
+
+    open_nth(&mut opened.rt, &mut replies, 4, true); // live: E; offscreen cap 3 evicts A!
+    let mounts_at_5 = opened.recorded.visual_host.mounts();
+    assert_eq!(mounts_at_5.len(), 5);
+    assert!(
+        mounts_at_5[0].dropped,
+        "4th offscreen visual evicts the least recently viewed offscreen instance (Chart A)"
+    );
+    assert!(
+        !mounts_at_5[1].dropped && mounts_at_5[1].suspended,
+        "B still retained"
+    );
+    assert!(
+        !mounts_at_5[2].dropped && mounts_at_5[2].suspended,
+        "C still retained"
+    );
+    assert!(
+        !mounts_at_5[3].dropped && mounts_at_5[3].suspended,
+        "D still retained"
+    );
+    assert!(
+        !mounts_at_5[4].dropped && !mounts_at_5[4].suspended,
+        "E visible & live"
+    );
+
+    // Returning to retained Session 1 (Chart B) resumes its existing live view with zero remount.
+    let view_b_id = mounts_at_5[1].view_id;
+    open_nth(&mut opened.rt, &mut replies, 1, true);
+    assert_eq!(
+        opened.recorded.visual_host.mounts().len(),
+        5,
+        "returning to a retained offscreen session reuses its suspended instance"
+    );
+    assert_eq!(opened.rt.native_views()[0].view_id, view_b_id);
+    assert!(!opened.recorded.visual_host.mounts()[1].suspended);
+    assert!(opened.recorded.visual_host.mounts()[1].revealed);
+
+    // Returning to evicted Session 0 (Chart A) shows the stored still while reloading fresh.
+    opened.recorded.visual_host.set_auto_ready(false);
+    open_nth(&mut opened.rt, &mut replies, 0, true);
+    scroll_until_found(&mut opened.rt, &viewport0, &card_a_key, 400.0);
+    fulfill_visual_asks_frames(&mut opened.rt, &mut replies, true, true);
+
+    assert!(
+        find(&opened.rt, &inline_preview_key(&card_a_key)).is_some(),
+        "returning to an evicted visual shows the stored still during reload"
+    );
+    let mounts_reloaded = opened.recorded.visual_host.mounts();
+    assert_eq!(
+        mounts_reloaded.len(),
+        6,
+        "evicted visual mounts a fresh instance"
+    );
+    assert_ne!(mounts_reloaded[5].view_id, view_a_id);
+    assert!(opened.rt.native_views()[0].inert);
+    opened
+        .recorded
+        .visual_host
+        .emit(mounts_reloaded[5].id, crate::os::VisualInstanceEvent::Ready);
+    step_frames(&mut opened.rt, 6);
+    assert!(!opened.rt.native_views()[0].inert);
+    assert!(opened.recorded.visual_host.mounts()[5].revealed);
+
+    // Part C: Memory pressure evicts all offscreen cached instances while keeping visible
+    // Chart A live.
+    opened.recorded.visual_host.trigger_memory_pressure();
+    step_frames(&mut opened.rt, 6);
+    let mounts_after_pressure = opened.recorded.visual_host.mounts();
+    assert!(
+        !mounts_after_pressure[5].dropped && !mounts_after_pressure[5].suspended,
+        "visible visual remains live under memory pressure"
+    );
+    for idx in [1, 2, 3, 4] {
+        assert!(
+            mounts_after_pressure[idx].dropped,
+            "memory pressure evicts offscreen cached instance #{idx}"
+        );
+    }
+}
+
+#[test]
+fn two_desktop_windows_keep_visual_instances_and_state_independent() {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut win1, mut replies1, _, msg1, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    let (mut win2, mut replies2, _, msg2, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut win1.rt, &mut replies1, true, true);
+    fulfill_visual_asks(&mut win2.rt, &mut replies2, true, true);
+
+    assert_eq!(win1.recorded.visual_host.mounts().len(), 1);
+    assert_eq!(win2.recorded.visual_host.mounts().len(), 1);
+
+    let expand1 = inline_expand_key(&UnitKey::Message(msg1).to_string(), 0);
+    let card1 = inline_card_key(&UnitKey::Message(msg1).to_string(), 0);
+    let card2 = inline_card_key(&UnitKey::Message(msg2).to_string(), 0);
+
+    // Expand and restart in Window 1: Window 2 stays completely unaffected.
+    press(&mut win1.rt, &expand1);
+    settle(&mut win1.rt);
+    assert!(find(&win1.rt, super::VIEWER_DIALOG_KEY).is_some());
+    assert!(find(&win2.rt, super::VIEWER_DIALOG_KEY).is_none());
+    assert!(win1.recorded.visual_host.mounts()[0].input_capture);
+    assert!(!win2.recorded.visual_host.mounts()[0].input_capture);
+
+    press(&mut win1.rt, super::VIEWER_RESTART_KEY);
+    settle(&mut win1.rt);
+    assert_eq!(win1.recorded.visual_host.mounts()[0].restarts.len(), 1);
+    assert!(win2.recorded.visual_host.mounts()[0].restarts.is_empty());
+
+    // Focusing Window 2 does not affect Window 1.
+    win2.rt.update({
+        let card = card2.clone();
+        move |window, tx| window.focus_inline_visual(card, tx)
+    });
+    settle(&mut win2.rt);
+    assert!(win2.rt.state.visuals.is_interactively_focused(&card2));
+    assert!(!win1.rt.state.visuals.is_interactively_focused(&card1));
+    assert!(win2.recorded.visual_host.mounts()[0].input_capture);
 }
 
 #[test]
