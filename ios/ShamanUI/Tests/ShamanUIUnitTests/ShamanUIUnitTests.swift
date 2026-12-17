@@ -2738,6 +2738,223 @@ private final class HeldTime: BackgroundTasks {
   }
 }
 
+@Suite @MainActor struct UncertainPromptRetryTests {
+  private let working = "workstation-key/1"
+  private let settled = "workstation-key/7"
+
+  private func scratch() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appending(path: "shaman-uncertain-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+  }
+
+  private func until(_ condition: @MainActor () -> Bool) async throws {
+    for _ in 0..<300 where !condition() {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(condition())
+  }
+
+  /// Exercises the REAL Rust `ThinClient` (`LiveCore`) compiled for iOS Simulator across UniFFI:
+  /// persisted uncertain prompt metadata, separate pending + later typing, legacy draft without ID,
+  /// edit invalidation, and simultaneous windows sharing one device draft.
+  @Test func liveCorePreservesUncertainMetadataKeepsLaterTypingDistinctAndClearsIdOnEdit() async throws {
+    let base = try scratch()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let directory = try CoreDirectory.prepare(in: base)
+    let store = MemoryPhoneBlobStore()
+
+    let remotePin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let remotesJson = """
+      [
+        {
+          "name": "desk",
+          "fingerprint": "\(remotePin)",
+          "ways": [
+            { "direct": "192.168.10.20:7777" }
+          ],
+          "status": "available",
+          "server_pin": "\(remotePin)",
+          "answered": []
+        }
+      ]
+      """
+    try Data(remotesJson.utf8).write(to: directory.appending(path: "remotes.json"))
+
+    let uncertainSession = UUID().uuidString.lowercased()
+    let pendingSession = UUID().uuidString.lowercased()
+    let legacySession = UUID().uuidString.lowercased()
+    let uncertainKey = "\(remotePin)/\(uncertainSession)"
+    let pendingKey = "\(remotePin)/\(pendingSession)"
+    let legacyKey = "\(remotePin)/\(legacySession)"
+    let originalPromptId = UUID().uuidString.lowercased()
+    let pendingPromptId = UUID().uuidString.lowercased()
+
+    let seeded: [String: Any] = [
+      uncertainKey: [
+        "text": "Retry me unchanged",
+        "maybe_sent": true,
+        "uncertain": [
+          "id": originalPromptId,
+          "text": "Retry me unchanged",
+          "delivery": "steer",
+          "remote": remotePin,
+          "session_id": uncertainSession,
+        ],
+      ],
+      pendingKey: [
+        "text": "Later typing kept separate",
+        "maybe_sent": true,
+        "pending": [
+          [
+            "id": pendingPromptId,
+            "text": "In flight prompt",
+            "delivery": "queue",
+            "remote": remotePin,
+            "session_id": pendingSession,
+          ]
+        ],
+      ],
+      legacyKey: [
+        "text": "Legacy uncertain text",
+        "maybe_sent": true,
+      ],
+    ]
+    let draftsURL = directory.appending(path: "drafts.json")
+    try JSONSerialization.data(withJSONObject: seeded).write(to: draftsURL, options: .atomic)
+
+    let core = try openLiveCore(in: directory, store: store)
+    let firstWindow = core.window()
+    let secondWindow = core.window()
+
+    // 1. All three persisted forms reload cleanly on the simulator's real Rust core.
+    #expect(firstWindow.draft(for: uncertainKey).text == "Retry me unchanged")
+    #expect(firstWindow.draft(for: pendingKey).text == "In flight prompt\nLater typing kept separate")
+    #expect(firstWindow.draft(for: legacyKey).text == "Legacy uncertain text")
+
+    // 2. Writing unchanged text keeps the preserved uncertain prompt ID on disk.
+    firstWindow.setDraft("Retry me unchanged", version: 0, for: uncertainKey)
+    core.leftFront()
+    let beforeEdit = try #require(
+      JSONSerialization.jsonObject(with: try Data(contentsOf: draftsURL)) as? [String: [String: Any]]
+    )
+    let persistedUncertain = try #require(beforeEdit[uncertainKey]?["uncertain"] as? [String: Any])
+    #expect(persistedUncertain["id"] as? String == originalPromptId)
+    #expect(persistedUncertain["delivery"] as? String == "steer")
+    #expect(persistedUncertain["remote"] as? String == remotePin)
+    #expect(persistedUncertain["session_id"] as? String == uncertainSession)
+    // Legacy draft preserves text without fabricating an ID.
+    #expect(beforeEdit[legacyKey]?["uncertain"] == nil)
+    #expect(beforeEdit[legacyKey]?["text"] as? String == "Legacy uncertain text")
+
+    // 3. A newer edit from the second simultaneous window clears the preserved uncertain ID.
+    secondWindow.setDraft("Retry me edited", version: 0, for: uncertainKey)
+    core.leftFront()
+    let afterEdit = try #require(
+      JSONSerialization.jsonObject(with: try Data(contentsOf: draftsURL)) as? [String: [String: Any]]
+    )
+    #expect(afterEdit[uncertainKey]?["text"] as? String == "Retry me edited")
+    #expect(afterEdit[uncertainKey]?["uncertain"] == nil, "an edit clears the old prompt ID")
+  }
+
+  @Test func unansweredPromptPersistsAcrossRelaunchAndUnchangedRetryReusesItsId() async throws {
+    let base = try scratch()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let file = base.appending(path: "drafts.json")
+
+    let firstCore = FakeCore(.paired, keepingDraftsIn: file)
+    let firstWindow = FakeWindow(over: firstCore)
+    let firstModel = SessionModel(core: firstWindow, session: settled, failureStands: .seconds(3600))
+    let firstFollow = Task { await firstModel.follow() }
+    firstModel.text = "Unanswered, retry unchanged"
+    await firstModel.send()
+    #expect(firstModel.text == "Unanswered, retry unchanged")
+    try await until {
+      firstModel.frame?.composer?.note == "The server did not answer, so this prompt may have been sent"
+    }
+    let originalId = try #require(firstCore.acts.uncertainPrompt(for: settled)).id
+    firstCore.leftFront()
+    firstFollow.cancel()
+    await firstFollow.value
+
+    // Relaunch against the same drafts file: text & uncertainty survive with no auto-send.
+    let secondCore = FakeCore(.paired, keepingDraftsIn: file)
+    let secondWindow = FakeWindow(over: secondCore)
+    let secondModel = SessionModel(core: secondWindow, session: settled, failureStands: .seconds(3600))
+    let secondFollow = Task { await secondModel.follow() }
+    defer { secondFollow.cancel() }
+    #expect(secondModel.text == "Unanswered, retry unchanged")
+    #expect(secondCore.acts.uncertainPrompt(for: settled)?.id == originalId)
+    try await until {
+      secondModel.conversation.read
+        && secondModel.frame?.composer?.note == "The server did not answer, so this prompt may have been sent"
+    }
+
+    // Explicit unchanged retry succeeds cleanly with the original ID and clears note & draft.
+    await secondModel.send()
+    #expect(secondModel.banner == nil)
+    #expect(secondModel.text == "")
+    #expect(secondCore.acts.uncertainPrompt(for: settled) == nil)
+    try await until {
+      secondModel.frame?.composer?.note == nil
+        && secondModel.conversation.shown.contains { $0.id == "sent-\(originalId)" }
+    }
+  }
+
+  @Test func editChangedDeliveryRefusalSimultaneousWindowsLegacyAndRemovalAreHandled() async throws {
+    let base = try scratch()
+    defer { try? FileManager.default.removeItem(at: base) }
+    let file = base.appending(path: "drafts.json")
+
+    // 1. Legacy [String: String] draft preserves text without claiming an old ID.
+    try JSONEncoder().encode([working: "Legacy text"]).write(to: file, options: .atomic)
+    let core = FakeCore(.several, keepingDraftsIn: file)
+    let firstWindow = FakeWindow(over: core)
+    let secondWindow = FakeWindow(over: core)
+    #expect(firstWindow.draft(for: working).text == "Legacy text")
+    #expect(core.acts.uncertainPrompt(for: working) == nil)
+
+    // 2. Refusal does not record an uncertain prompt.
+    let model = SessionModel(core: firstWindow, session: working, failureStands: .seconds(3600))
+    model.text = "Please fail"
+    await model.send()
+    #expect(model.text == "Please fail")
+    #expect(core.acts.uncertainPrompt(for: working) == nil)
+
+    // 3. Unanswered steer -> changed delivery to queue starts a fresh prompt (fails as a new unanswered queue!).
+    model.text = "Unanswered delivery switch"
+    await model.send()
+    let steerId = try #require(core.acts.uncertainPrompt(for: working)).id
+    await model.queue()
+    let queueId = try #require(core.acts.uncertainPrompt(for: working)).id
+    #expect(queueId != steerId, "changed delivery starts a new prompt ID")
+
+    // 4. Simultaneous second window retries the queued prompt unchanged -> reuses queueId!
+    let otherModel = SessionModel(core: secondWindow, session: working, failureStands: .seconds(3600))
+    #expect(otherModel.text == "Unanswered delivery switch")
+    await otherModel.queue()
+    #expect(otherModel.banner == nil, "window 2 unchanged queue retry succeeded with preserved ID")
+    #expect(core.acts.uncertainPrompt(for: working) == nil)
+
+    // 5. Edit clears preserved ID.
+    model.text = "Unanswered edit check"
+    await model.send()
+    #expect(core.acts.uncertainPrompt(for: working) != nil)
+    model.text = "Edited wording"
+    #expect(core.acts.uncertainPrompt(for: working) == nil)
+
+    // 6. Removing the remote removes its uncertain draft from memory and disk.
+    model.text = "Unanswered before removal"
+    await model.send()
+    #expect(core.acts.uncertainPrompt(for: working) != nil)
+    var serversIter = core.servers().makeAsyncIterator()
+    let workstationRow = try #require(await serversIter.next()?.remotes.first { $0.name == "workstation" })
+    try await core.removeRemote(workstationRow.remote)
+    #expect(firstWindow.draft(for: working).text == "")
+    #expect(core.acts.uncertainPrompt(for: working) == nil)
+  }
+}
+
 @Suite @MainActor struct NewSessionModelTests {
   /// Follows `model` until `shown` holds of it, for as long as a moment.
   private func until(_ model: NewSessionModel, _ shown: @MainActor (NewSessionModel) -> Bool) async throws {

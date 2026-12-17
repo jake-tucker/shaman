@@ -46,7 +46,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use shaman_protocol::SessionId;
+use shaman_protocol::{PromptDelivery, PromptId, SessionId};
 use tokio::sync::{Notify, watch};
 
 /// The file of drafts in the core's directory.
@@ -114,6 +114,69 @@ pub(crate) struct Held {
     /// Whether what it holds may have been sent already: given back from a
     /// send whose answer never came, or on its way as the app was ended.
     maybe_sent: bool,
+    /// An uncertain existing-Session prompt returned to the composer and
+    /// eligible for an explicit unchanged retry with its original request ID
+    /// and delivery choice (Spec #1168 Phase 2, #1180).
+    uncertain: Option<UncertainPrompt>,
+    /// In-memory handoff for the brief step where Swift empties the composer
+    /// (`set_draft("", version)`) right before calling `send`/`queue`. Never
+    /// persisted to disk and cleared on any subsequent non-empty edit or drop.
+    emptied_uncertain: Option<UncertainPrompt>,
+}
+
+/// One existing-Session prompt whose delivery outcome is not yet confirmed,
+/// persisted with its original identity, content, delivery choice, and
+/// Remote/Session association so an explicit unchanged retry reconstructs the
+/// identical `AdmitPromptRequest` (Spec #1168 Phase 2, #1180).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct UncertainPrompt {
+    pub id: PromptId,
+    pub text: String,
+    pub delivery: PromptDelivery,
+    pub remote: String,
+    pub session_id: SessionId,
+}
+
+impl UncertainPrompt {
+    /// Whether this persisted record belongs to the Session `key` names and
+    /// carries a known delivery choice and non-empty prompt content.
+    fn is_valid_for(&self, key: &str) -> bool {
+        let Some((remote, session_id)) = crate::listing::referenced(key) else {
+            return false;
+        };
+        self.remote == remote
+            && self.session_id == session_id
+            && self.delivery != PromptDelivery::Unknown
+            && !self.text.trim().is_empty()
+    }
+
+    /// Whether an explicit send of `(remote, session_id, text, delivery)` is
+    /// an exact unchanged retry of this prompt.
+    fn matches(
+        &self,
+        remote: &str,
+        session_id: SessionId,
+        text: &str,
+        delivery: PromptDelivery,
+    ) -> bool {
+        self.remote == remote
+            && self.session_id == session_id
+            && self.text == text
+            && self.delivery == delivery
+            && self.delivery != PromptDelivery::Unknown
+    }
+}
+
+/// An existing-Session prompt prepared for delivery: its tracking handle,
+/// its persisted identity and parameters, and what to restore if persisting
+/// `drafts.json` fails or is interrupted before network delivery starts.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedPrompt {
+    pub sent: Sent,
+    pub prompt: UncertainPrompt,
+    pub was_uncertain: bool,
+    restored: Option<UncertainPrompt>,
+    prior_maybe_sent: bool,
 }
 
 /// Text given back to a composer, at the version it made.
@@ -141,6 +204,10 @@ struct OnItsWay {
     /// Whether its Server refused it, so that it surely was not sent: kept
     /// all the same while it stands refused, as it may be sent again.
     refused: bool,
+    /// For an existing-Session prompt (never a Landing session start), its
+    /// original identity, content, delivery choice, and Remote/Session
+    /// association persisted before possible delivery.
+    prompt: Option<UncertainPrompt>,
 }
 
 impl Held {
@@ -161,20 +228,45 @@ impl Held {
         }
     }
 
-    /// What the file keeps of it: each Prompt on its way ahead of what is
-    /// written, the latest first, which may have been sent should the app
-    /// end before it is answered.
+    /// What the file keeps of it: existing-Session prompts on their way are
+    /// kept in `pending` distinct from later typing in `text`, while Landing
+    /// prompts (whose session-start retries are kept separately) fold into
+    /// `text` as before.
     fn kept(&self) -> KeptDraft {
+        let mut text = self.text.clone();
+        let mut pending = Vec::new();
+        let mut landing_sending = false;
+        for on in &self.sending {
+            match &on.prompt {
+                Some(prompt) => {
+                    if !on.refused {
+                        pending.push(prompt.clone());
+                    }
+                }
+                None => {
+                    text = ahead(&on.text, &text);
+                    if !on.refused {
+                        landing_sending = true;
+                    }
+                }
+            }
+        }
+        let uncertain = self
+            .uncertain
+            .clone()
+            .filter(|prompt| self.text.trim() == prompt.text);
         KeptDraft {
-            text: self
-                .sending
-                .iter()
-                .fold(self.text.clone(), |written, on| ahead(&on.text, &written)),
+            text,
             remote: self
                 .remote
                 .clone()
                 .or_else(|| self.sending.iter().rev().find_map(|on| on.remote.clone())),
-            maybe_sent: self.maybe_sent || self.sending.iter().any(|on| !on.refused),
+            maybe_sent: self.maybe_sent
+                || uncertain.is_some()
+                || !pending.is_empty()
+                || landing_sending,
+            uncertain,
+            pending,
         }
     }
 
@@ -187,12 +279,18 @@ impl Held {
         self.sending.clear();
         self.remote = None;
         self.maybe_sent = false;
+        self.uncertain = None;
+        self.emptied_uncertain = None;
     }
 }
 
 /// A draft as the file keeps it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct KeptDraft {
+    /// Unsent composer text (later typing, kept distinct from pending
+    /// existing-Session sends in `pending`). For Landing drafts and legacy
+    /// drafts without `uncertain`/`pending`, this holds the draft text.
+    #[serde(default)]
     text: String,
     /// The Remote it was written for, by its key, where its key names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +298,68 @@ struct KeptDraft {
     /// Whether it may have been sent already.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     maybe_sent: bool,
+    /// An uncertain existing-Session prompt returned to the composer and
+    /// eligible for an explicit unchanged retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncertain: Option<UncertainPrompt>,
+    /// Existing-Session prompts currently in flight, persisted before
+    /// possible delivery and kept distinct from any later typing in `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<UncertainPrompt>,
+}
+
+impl KeptDraft {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.uncertain.is_none() && self.pending.is_empty()
+    }
+}
+
+/// Reconstructs an in-memory [`Held`] draft from one persisted in `drafts.json`,
+/// preserving legacy draft text without claiming an old ID and never
+/// auto-sending pending prompts on relaunch.
+fn load_kept(key: &str, kept: KeptDraft) -> Held {
+    let KeptDraft {
+        text,
+        remote,
+        maybe_sent,
+        uncertain,
+        pending,
+    } = kept;
+    let valid_pending: Vec<UncertainPrompt> = pending
+        .into_iter()
+        .filter(|prompt| prompt.is_valid_for(key))
+        .collect();
+    let valid_uncertain = uncertain.filter(|prompt| prompt.is_valid_for(key));
+
+    if !valid_pending.is_empty() {
+        let later_typing_empty = text.trim().is_empty();
+        // Keep both any pending prompt(s) and later typing so nothing typed is
+        // lost across termination, without auto-sending on relaunch.
+        let combined = valid_pending
+            .iter()
+            .fold(text, |written, prompt| ahead(&prompt.text, &written));
+        // Only a single pending prompt with no later typing mixed into the
+        // composer text is eligible for an explicit unchanged retry by ID.
+        let retryable = (later_typing_empty && valid_pending.len() == 1)
+            .then(|| valid_pending.into_iter().next())
+            .flatten();
+        return Held {
+            text: combined,
+            remote,
+            maybe_sent: true,
+            uncertain: retryable,
+            ..Held::default()
+        };
+    }
+
+    let retryable = valid_uncertain.filter(|prompt| text.trim() == prompt.text);
+    Held {
+        text,
+        remote,
+        maybe_sent: maybe_sent || retryable.is_some(),
+        uncertain: retryable,
+        ..Held::default()
+    }
 }
 
 /// A Prompt taken from a composer and on its way, kept in its draft until its
@@ -254,12 +414,7 @@ impl Drafts {
         let held = read
             .into_iter()
             .map(|(key, kept)| {
-                let held = Held {
-                    text: kept.text,
-                    remote: kept.remote,
-                    maybe_sent: kept.maybe_sent,
-                    ..Held::default()
-                };
+                let held = load_kept(&key, kept);
                 (key, watch::Sender::new(held))
             })
             .collect();
@@ -304,6 +459,16 @@ impl Drafts {
         self.shared.write();
     }
 
+    /// Writes every draft atomically on a blocking thread and returns any I/O
+    /// error, so an existing-Session prompt is persisted before network
+    /// delivery can begin.
+    pub async fn persist_now(&self) -> anyhow::Result<()> {
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || shared.write_checked())
+            .await
+            .map_err(|error| anyhow::anyhow!("the drafts write did not finish: {error}"))?
+    }
+
     /// The draft of the composer `key` names, empty where it has none, as
     /// no window asks for it.
     #[cfg(test)]
@@ -320,7 +485,9 @@ impl Drafts {
     /// Whether what the composer `key` names holds may have been sent
     /// already, which its screen says beside it.
     pub fn maybe_sent(&self, key: &str) -> bool {
-        self.of(key).borrow().maybe_sent
+        let held = self.of(key);
+        let held = held.borrow();
+        held.maybe_sent || held.uncertain.is_some()
     }
 
     /// The draft of the composer `key` names, told again each time the core
@@ -377,8 +544,21 @@ impl Drafts {
             if held.text.trim().is_empty() {
                 held.remote = None;
                 held.maybe_sent = false;
-            } else if remote.is_some() {
-                held.remote = remote;
+                if let Some(uncertain) = held.uncertain.take() {
+                    held.emptied_uncertain = Some(uncertain);
+                }
+            } else {
+                held.emptied_uncertain = None;
+                if held
+                    .uncertain
+                    .as_ref()
+                    .is_some_and(|uncertain| held.text.trim() != uncertain.text)
+                {
+                    held.uncertain = None;
+                }
+                if remote.is_some() {
+                    held.remote = remote;
+                }
             }
             told
         });
@@ -388,7 +568,89 @@ impl Drafts {
     /// Gives `text`, which a send took from the composer `key` names, back
     /// to it, ahead of anything written there since, and tells Swift.
     pub fn give_back(&self, key: &str, text: &str) {
-        self.of(key).send_modify(|held| give(held, text, None));
+        self.of(key).send_modify(|held| {
+            give(held, text, None);
+            held.emptied_uncertain = None;
+            if held
+                .uncertain
+                .as_ref()
+                .is_some_and(|uncertain| held.text.trim() != uncertain.text)
+            {
+                held.uncertain = None;
+            }
+        });
+        self.changed();
+    }
+
+    /// Prepares an existing-Session prompt for delivery: reuses the preserved
+    /// uncertain [`PromptId`] if and only if `(remote, session_id, text,
+    /// delivery)` matches an unedited uncertain prompt for `key`; otherwise
+    /// allocates a fresh [`PromptId`]. Keeps the pending send distinct from
+    /// any later typing in the composer. Callers must persist with
+    /// [`Self::persist_now`] before attempting network delivery.
+    pub fn begin_prompt_send(
+        &self,
+        key: &str,
+        remote: String,
+        session_id: SessionId,
+        text: &str,
+        delivery: PromptDelivery,
+    ) -> PreparedPrompt {
+        let sent = Sent(self.shared.sent.fetch_add(1, Ordering::Relaxed) + 1);
+        let mut prepared = None;
+        self.of(key).send_if_modified(|held| {
+            let prior_maybe_sent = held.maybe_sent;
+            let candidate = held
+                .uncertain
+                .take()
+                .or_else(|| held.emptied_uncertain.take());
+            let (id, was_uncertain, restored) = match candidate {
+                Some(existing) if existing.matches(&remote, session_id, text, delivery) => {
+                    (existing.id, true, Some(existing))
+                }
+                other => (PromptId::new(), false, other),
+            };
+            let prompt = UncertainPrompt {
+                id,
+                text: text.to_owned(),
+                delivery,
+                remote,
+                session_id,
+            };
+            held.sending.push(OnItsWay {
+                sent,
+                text: text.to_owned(),
+                remote: None,
+                refused: false,
+                prompt: Some(prompt.clone()),
+            });
+            held.maybe_sent = false;
+            prepared = Some(PreparedPrompt {
+                sent,
+                prompt,
+                was_uncertain,
+                restored,
+                prior_maybe_sent,
+            });
+            false
+        });
+        prepared.expect("send_if_modified always runs")
+    }
+
+    /// Reverts a [`PreparedPrompt`] whose persistence failed or was
+    /// interrupted before any network delivery attempt started, restoring any
+    /// prior uncertain prompt state cleanly.
+    pub fn abort_unsent_prompt(&self, key: &str, prepared: PreparedPrompt) {
+        self.of(key).send_if_modified(|held| {
+            held.sending.retain(|on| on.sent != prepared.sent);
+            held.maybe_sent |= prepared.prior_maybe_sent || prepared.was_uncertain;
+            if held.uncertain.is_none() {
+                held.uncertain = prepared
+                    .restored
+                    .filter(|u| held.text.trim().is_empty() || held.text.trim() == u.text);
+            }
+            false
+        });
         self.changed();
     }
 
@@ -405,6 +667,7 @@ impl Drafts {
                 text: text.to_owned(),
                 remote,
                 refused: false,
+                prompt: None,
             });
             held.maybe_sent = false;
             false
@@ -467,10 +730,12 @@ impl Drafts {
     pub fn give_back_sent(&self, key: &str, sent: Sent, text: &str, maybe_sent: bool) {
         self.of(key).send_if_modified(|held| {
             let mut to = None;
+            let mut prompt = None;
             match held.sending.iter().position(|on| on.sent == sent) {
                 Some(at) => {
                     let on = held.sending.remove(at);
                     to.clone_from(&on.remote);
+                    prompt = on.prompt;
                     held.remote = held.remote.take().or(on.remote);
                 }
                 None if names_no_remote(key) => return false,
@@ -478,6 +743,18 @@ impl Drafts {
             }
             give(held, text, to);
             held.maybe_sent |= maybe_sent;
+            held.emptied_uncertain = None;
+            if maybe_sent {
+                if let Some(prompt) = prompt {
+                    held.uncertain = (held.text.trim() == prompt.text).then_some(prompt);
+                }
+            } else if held
+                .uncertain
+                .as_ref()
+                .is_some_and(|uncertain| held.text.trim() != uncertain.text)
+            {
+                held.uncertain = None;
+            }
             true
         });
         self.write_now();
@@ -516,19 +793,29 @@ impl Drafts {
             .remotes
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(held.iter().cloned().collect());
-        self.drop_where(|_, remote, _| remote.is_some_and(|remote| !held.contains(&remote)));
+        let mut dropped_any =
+            self.drop_where(|_, remote, _| remote.is_some_and(|remote| !held.contains(&remote)));
         let released =
             |remote: &Option<String>| remote.as_ref().is_some_and(|remote| !held.contains(remote));
         for (key, draft) in self.lock().iter() {
             if names_no_remote(key) {
                 draft.send_if_modified(|draft| {
+                    let sending_before = draft.sending.len();
+                    let given_before = draft.given.len();
                     draft.sending.retain(|on| !released(&on.remote));
                     draft.given.retain(|given| !released(&given.remote));
+                    if draft.sending.len() != sending_before || draft.given.len() != given_before {
+                        dropped_any = true;
+                    }
                     false
                 });
             }
         }
-        self.changed();
+        if dropped_any {
+            self.write_now();
+        } else {
+            self.changed();
+        }
     }
 
     /// Drops the draft of every Session of the Remote `fingerprint` that its
@@ -559,12 +846,16 @@ impl Drafts {
     }
 
     /// Drops every draft with anything in it that `drop` says to, by its key
-    /// and the Remote it was written for, without a word to Swift.
-    fn drop_where(&self, drop: impl Fn(&str, Option<String>, &Held) -> bool) {
+    /// and the Remote it was written for, without a word to Swift. Answers
+    /// whether any draft was dropped.
+    fn drop_where(&self, drop: impl Fn(&str, Option<String>, &Held) -> bool) -> bool {
         let mut any = false;
         for (key, held) in self.lock().iter() {
             held.send_if_modified(|held| {
-                let empty = held.text.is_empty() && held.sending.is_empty();
+                let empty = held.text.is_empty()
+                    && held.sending.is_empty()
+                    && held.uncertain.is_none()
+                    && held.emptied_uncertain.is_none();
                 if !empty && drop(key, held.remote_for(key), held) {
                     held.dropped();
                     any = true;
@@ -575,6 +866,7 @@ impl Drafts {
         if any {
             self.changed();
         }
+        any
     }
 }
 
@@ -584,7 +876,16 @@ impl Held {
     fn remote_for(&self, key: &str) -> Option<String> {
         crate::listing::referenced(key)
             .map(|(remote, _)| remote.to_owned())
-            .or_else(|| self.kept().remote)
+            .or_else(|| self.uncertain.as_ref().map(|prompt| prompt.remote.clone()))
+            .or_else(|| {
+                self.sending.iter().rev().find_map(|on| {
+                    on.prompt
+                        .as_ref()
+                        .map(|prompt| prompt.remote.clone())
+                        .or_else(|| on.remote.clone())
+                })
+            })
+            .or_else(|| self.remote.clone())
     }
 }
 
@@ -609,31 +910,36 @@ impl Shared {
                         .is_none_or(|remotes| remotes.contains(&remote))
                 });
                 let kept = held.kept();
-                (held_for && !kept.text.trim().is_empty()).then(|| (key.clone(), kept))
+                (held_for && !kept.is_empty()).then(|| (key.clone(), kept))
             })
             .collect()
     }
 
     /// Writes every draft to the file, whole or not at all, or removes it
-    /// where none has anything in it.
-    fn write(&self) {
+    /// where none has anything in it, returning any I/O failure.
+    fn write_checked(&self) -> anyhow::Result<()> {
         let Some(kept) = &self.kept else {
-            return;
+            return Ok(());
         };
         let _writing = kept
             .writing
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let drafts = self.kept();
-        let written = if drafts.is_empty() {
+        if drafts.is_empty() {
             match std::fs::remove_file(&kept.path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(()),
             }
         } else {
             shaman_pairing::write_private_json(&kept.path, &drafts)
-        };
-        if let Err(error) = written {
+        }
+    }
+
+    /// Writes every draft to the file, whole or not at all, or removes it
+    /// where none has anything in it.
+    fn write(&self) {
+        if let Err(error) = self.write_checked() {
             tracing::warn!("the drafts were not kept: {error:#}");
         }
     }
@@ -1339,7 +1645,7 @@ mod tests {
             Some(&KeptDraft {
                 text: "for the lab".to_owned(),
                 remote: Some("lab".to_owned()),
-                maybe_sent: false
+                ..KeptDraft::default()
             })
         );
 
@@ -1454,5 +1760,365 @@ mod tests {
 
     fn beginning_key() -> &'static str {
         crate::beginning::LANDING_DRAFT
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_session_prompt_stays_distinct_from_later_typing_and_reloads_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+
+        // Prompt in flight with empty composer -> persisted distinctly in `pending`.
+        let prepared = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Tidy the build",
+            PromptDelivery::Steer,
+        );
+        drafts.persist_now().await.unwrap();
+        // User starts typing a newer draft while the send is still in flight.
+        drafts.set(&session, "and the docs".to_owned(), 0);
+        drafts.write_now();
+
+        let disk = kept_in(directory.path());
+        let entry = disk.get(&session).expect("kept on disk");
+        assert_eq!(entry.text, "and the docs", "later typing stays distinct");
+        assert_eq!(entry.pending, vec![prepared.prompt.clone()]);
+        assert_eq!(entry.uncertain, None);
+        assert!(entry.maybe_sent);
+
+        // If the app ends while both exist, relaunch preserves both texts
+        // without claiming the old ID for the combined text.
+        let reopened = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        assert_eq!(reopened.get(&session).text, "Tidy the build\nand the docs");
+        assert!(reopened.maybe_sent(&session));
+        let retry = reopened.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Tidy the build\nand the docs",
+            PromptDelivery::Steer,
+        );
+        assert_ne!(
+            retry.prompt.id, prepared.prompt.id,
+            "combined text with later typing must not reuse the pending prompt ID"
+        );
+
+        // Back in the live run, once the pending send is answered, later
+        // typing stays intact as an ordinary unsent draft.
+        drafts.answered(&session, prepared.sent);
+        assert_eq!(drafts.get(&session).text, "and the docs");
+        assert!(!drafts.maybe_sent(&session));
+        let disk = kept_in(directory.path());
+        assert_eq!(
+            disk.get(&session),
+            Some(&KeptDraft {
+                text: "and the docs".to_owned(),
+                ..KeptDraft::default()
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_prompt_with_no_later_typing_survives_process_kill_and_reuses_id_on_unchanged_retry()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+
+        let prepared = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Ship the fix",
+            PromptDelivery::Queue,
+        );
+        drafts.persist_now().await.unwrap();
+
+        // Simulate abrupt termination while in flight (never answered/given back).
+        let reopened = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        assert_eq!(reopened.get(&session).text, "Ship the fix");
+        assert!(reopened.maybe_sent(&session));
+
+        // Explicit unchanged retry (Swift empties field then calls send/queue).
+        reopened.set(&session, String::new(), 0);
+        let retry = reopened.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Ship the fix",
+            PromptDelivery::Queue,
+        );
+        assert!(retry.was_uncertain);
+        assert_eq!(retry.prompt, prepared.prompt);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_draft_and_corrupt_metadata_preserve_text_without_claiming_old_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let legacy_sid = SessionId::new();
+        let legacy_key = key("desk", legacy_sid);
+        let mismatched_sid = SessionId::new();
+        let mismatched_key = key("desk", mismatched_sid);
+        let unknown_delivery_sid = SessionId::new();
+        let unknown_delivery_key = key("desk", unknown_delivery_sid);
+
+        let fake_old_id = PromptId::new();
+        let raw = serde_json::json!({
+            &legacy_key: {
+                "text": "Legacy uncertain prompt",
+                "maybe_sent": true
+            },
+            &mismatched_key: {
+                "text": "Wrong session association",
+                "maybe_sent": true,
+                "uncertain": {
+                    "id": fake_old_id,
+                    "text": "Wrong session association",
+                    "delivery": "steer",
+                    "remote": "other-remote",
+                    "session_id": legacy_sid
+                }
+            },
+            &unknown_delivery_key: {
+                "text": "Future delivery mode",
+                "maybe_sent": true,
+                "uncertain": {
+                    "id": fake_old_id,
+                    "text": "Future delivery mode",
+                    "delivery": "priority_express",
+                    "remote": "desk",
+                    "session_id": unknown_delivery_sid
+                }
+            }
+        });
+        std::fs::write(
+            directory.path().join(DRAFTS_FILE),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        for (draft_key, sid, expected_text) in [
+            (&legacy_key, legacy_sid, "Legacy uncertain prompt"),
+            (&mismatched_key, mismatched_sid, "Wrong session association"),
+            (
+                &unknown_delivery_key,
+                unknown_delivery_sid,
+                "Future delivery mode",
+            ),
+        ] {
+            assert_eq!(drafts.get(draft_key).text, expected_text);
+            assert!(drafts.maybe_sent(draft_key));
+            drafts.set(draft_key, String::new(), 0);
+            let next = drafts.begin_prompt_send(
+                draft_key,
+                "desk".to_owned(),
+                sid,
+                expected_text,
+                PromptDelivery::Steer,
+            );
+            assert!(
+                !next.was_uncertain,
+                "{expected_text} must not claim an old ID"
+            );
+            assert_ne!(next.prompt.id, fake_old_id);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_write_leaves_previous_drafts_intact_and_ignores_stale_temp_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+
+        let prepared = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Keep me safe",
+            PromptDelivery::Steer,
+        );
+        drafts.persist_now().await.unwrap();
+        drafts.give_back_sent(&session, prepared.sent, "Keep me safe", true);
+
+        // Simulate a leftover truncated temp file from a crash mid-write.
+        std::fs::write(directory.path().join(".replacing-crashed.tmp"), b"{ trunc").unwrap();
+
+        let reopened = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        assert_eq!(reopened.get(&session).text, "Keep me safe");
+        reopened.set(&session, String::new(), 0);
+        let retry = reopened.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Keep me safe",
+            PromptDelivery::Steer,
+        );
+        assert!(retry.was_uncertain);
+        assert_eq!(retry.prompt.id, prepared.prompt.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn editing_or_emptying_and_retyping_clears_uncertain_prompt_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+
+        let first = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Original",
+            PromptDelivery::Steer,
+        );
+        drafts.give_back_sent(&session, first.sent, "Original", true);
+        let version = drafts.get(&session).version;
+
+        // Editing and even reverting back to the original text starts a new prompt.
+        drafts.set(&session, "Original edited".to_owned(), version);
+        drafts.set(&session, "Original".to_owned(), version);
+        drafts.write_now();
+        assert_eq!(
+            kept_in(directory.path()).get(&session).unwrap().uncertain,
+            None
+        );
+        drafts.set(&session, String::new(), version);
+        let after_edit = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Original",
+            PromptDelivery::Steer,
+        );
+        assert!(!after_edit.was_uncertain);
+        assert_ne!(after_edit.prompt.id, first.prompt.id);
+
+        // Emptying and pasting/typing the same text starts a new prompt too.
+        drafts.give_back_sent(&session, after_edit.sent, "Original", true);
+        let version = drafts.get(&session).version;
+        drafts.set(&session, String::new(), version);
+        drafts.set(&session, "Original".to_owned(), version);
+        let after_clear = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Original",
+            PromptDelivery::Steer,
+        );
+        assert!(!after_clear.was_uncertain);
+        assert_ne!(after_clear.prompt.id, after_edit.prompt.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_removal_immediately_erases_uncertain_and_pending_session_prompts() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let (desk_sid, lab_sid) = (SessionId::new(), SessionId::new());
+        let (desk, lab) = (key("desk", desk_sid), key("lab", lab_sid));
+
+        let desk_p = drafts.begin_prompt_send(
+            &desk,
+            "desk".to_owned(),
+            desk_sid,
+            "Keep desk",
+            PromptDelivery::Steer,
+        );
+        drafts.give_back_sent(&desk, desk_p.sent, "Keep desk", true);
+        let lab_p = drafts.begin_prompt_send(
+            &lab,
+            "lab".to_owned(),
+            lab_sid,
+            "Remove lab",
+            PromptDelivery::Queue,
+        );
+        drafts.persist_now().await.unwrap();
+        assert!(kept_in(directory.path()).contains_key(&lab));
+
+        drafts.keep_remotes(&["desk".to_owned()]);
+        // Persisted immediately without waiting for write_now().
+        assert!(!kept_in(directory.path()).contains_key(&lab));
+        assert!(kept_in(directory.path()).contains_key(&desk));
+        assert_eq!(drafts.get(&lab), Draft::default());
+        assert!(!drafts.maybe_sent(&lab));
+        let fresh = drafts.begin_prompt_send(
+            &lab,
+            "lab".to_owned(),
+            lab_sid,
+            "Remove lab",
+            PromptDelivery::Queue,
+        );
+        assert!(!fresh.was_uncertain);
+        assert_ne!(fresh.prompt.id, lab_p.prompt.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simultaneous_windows_share_uncertain_prompt_identity_and_respect_newer_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let session_id = SessionId::new();
+        let session = key("desk", session_id);
+        let (w1, w2) = (Some(1), Some(2));
+
+        let first = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Check metrics",
+            PromptDelivery::Steer,
+        );
+        drafts.give_back_sent(&session, first.sent, "Check metrics", true);
+        let v1 = drafts.get_for(&session, w1).version;
+        // Both windows echo the given-back text via take().
+        drafts.set_for(&session, "Check metrics".to_owned(), v1, None, w1);
+        drafts.set_for(&session, "Check metrics".to_owned(), v1, None, w2);
+
+        // Window 2 explicitly retries unchanged -> reuses the original ID.
+        drafts.set_for(&session, String::new(), v1, None, w2);
+        let retry = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Check metrics",
+            PromptDelivery::Steer,
+        );
+        assert!(retry.was_uncertain);
+        assert_eq!(retry.prompt.id, first.prompt.id);
+
+        // Reply lost again; now Window 2 edits to a newer draft -> invalidates old ID.
+        drafts.give_back_sent(&session, retry.sent, "Check metrics", true);
+        let v2 = drafts.get_for(&session, w2).version;
+        drafts.set_for(&session, "Check metrics and logs".to_owned(), v2, None, w2);
+        let newer = drafts.begin_prompt_send(
+            &session,
+            "desk".to_owned(),
+            session_id,
+            "Check metrics and logs",
+            PromptDelivery::Steer,
+        );
+        assert!(!newer.was_uncertain);
+        assert_ne!(newer.prompt.id, first.prompt.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn landing_session_start_keeps_separate_from_session_prompt_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
+        let landing = beginning_key();
+        let sent = drafts.sending(landing, "Start fresh", Some("desk".to_owned()));
+        drafts.write_now();
+        let entry = kept_in(directory.path()).remove(landing).unwrap();
+        assert_eq!(entry.text, "Start fresh");
+        assert_eq!(entry.remote.as_deref(), Some("desk"));
+        assert!(entry.maybe_sent);
+        assert!(entry.pending.is_empty());
+        assert_eq!(entry.uncertain, None);
+        drafts.answered(landing, sent);
+        assert!(kept_in(directory.path()).is_empty());
     }
 }

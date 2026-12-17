@@ -93,4 +93,41 @@ final class DraftTests: XCTestCase {
     holds(composer, "Find why the relay drops idle joins")
     attach("The new-session screen's unsent text after the app was ended")
   }
+
+  @MainActor
+  func testAnUnansweredPromptSurvivesRelaunchAndUnchangedRetryClearsItsNote() {
+    leavingNothing()
+    let opening = ["--fake", "paired", "--open", "workstation-key/7"]
+    var app = launched(opening)
+    var composer = field("session.composer", in: app)
+    XCTAssertTrue(composer.waitForExistence(timeout: 10))
+    composer.tap()
+    composer.typeText("Unanswered, retry unchanged")
+    holds(composer, "Unanswered, retry unchanged")
+    app.descendants(matching: .any)["session.send"].tap()
+
+    let note = field("session.note", in: app)
+    XCTAssertTrue(note.waitForExistence(timeout: 10))
+    XCTAssertEqual(note.label, "The server did not answer, so this prompt may have been sent")
+    holds(composer, "Unanswered, retry unchanged")
+
+    // Terminate and relaunch: text and uncertainty note survive with no auto-send.
+    ended(app)
+    app = launched(opening)
+    composer = field("session.composer", in: app)
+    XCTAssertTrue(composer.waitForExistence(timeout: 10))
+    holds(composer, "Unanswered, retry unchanged")
+    let reopenedNote = field("session.note", in: app)
+    XCTAssertTrue(reopenedNote.waitForExistence(timeout: 10))
+    XCTAssertEqual(reopenedNote.label, "The server did not answer, so this prompt may have been sent")
+    let bubble = app.descendants(matching: .any).matching(identifier: "session.userMessage")
+      .matching(NSPredicate(format: "label == %@", "Unanswered, retry unchanged")).firstMatch
+    XCTAssertFalse(bubble.exists, "must never auto-send on relaunch")
+
+    // Explicit unchanged retry delivers cleanly and clears the note.
+    app.descendants(matching: .any)["session.send"].tap()
+    XCTAssertTrue(bubble.waitForExistence(timeout: 10))
+    XCTAssertTrue(reopenedNote.waitForNonExistence(timeout: 10))
+    attach("An uncertain prompt retried unchanged after relaunch")
+  }
 }

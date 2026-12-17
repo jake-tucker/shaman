@@ -4,10 +4,32 @@
   import Synchronization
   import UIKit
 
+  /// How a fake Session prompt is delivered, mirroring `shaman_protocol::PromptDelivery`.
+  enum FakePromptDelivery: String, Codable, Equatable, Sendable {
+    case steer
+    case queue
+  }
+
+  /// An uncertain prompt preserved by `FakeActs` across relaunches so `FakeOpenedSession` mirrors the core's
+  /// explicit unchanged-retry duplicate protection.
+  struct FakeUncertainPrompt: Codable, Equatable, Sendable {
+    var id: String
+    var text: String
+    var delivery: FakePromptDelivery
+    var session: String
+  }
+
   /// What the fake's acts share with the fake core: each composer's draft, and whether any act is under way. Where it
-  /// is given a file, its drafts are kept there as text alone as the app leaves the front, and read back as it is
-  /// made, as the core keeps them from one run to the next; otherwise they last for its life.
+  /// is given a file, its drafts are kept there as the app leaves the front (and on uncertain-send state changes), and
+  /// read back as it is made, as the core keeps them from one run to the next; otherwise they last for its life.
   final class FakeActs: Sendable {
+    /// On-disk record for `FakeActs`; legacy `[String: String]` files are still decoded without claiming an old ID.
+    private struct KeptRecord: Codable, Equatable {
+      var text: String
+      var maybeSent: Bool = false
+      var uncertain: FakeUncertainPrompt?
+    }
+
     /// One composer's draft, versioned as the core versions it, and the phone's however many windows show it.
     private struct Held {
       var text = ""
@@ -18,6 +40,12 @@
       var by: Int?
       /// The latest version each writer has written over, by its window.
       var heard: [Int?: UInt64] = [:]
+      /// Whether what it holds may have been sent already.
+      var maybeSent = false
+      /// Preserved uncertain prompt eligible for an explicit unchanged retry.
+      var uncertain: FakeUncertainPrompt?
+      /// In-memory handoff for the gap where `SessionModel.prompting` empties the composer before calling send/queue.
+      var emptiedUncertain: FakeUncertainPrompt?
 
       /// The draft as a field of the window `window` is told it.
       func draft(for window: Int?) -> Draft {
@@ -26,6 +54,7 @@
     }
 
     private let drafts: Mutex<[String: Held]>
+    private let nextPromptId = Atomic<Int>(0)
     /// Where the drafts are kept, if anywhere.
     private let kept: URL?
     private let draftListeners = Mutex<[String: Listeners<Held>]>([:])
@@ -35,25 +64,94 @@
     /// The fake's acts, their drafts kept in `kept` where it names a file, and read back from it.
     init(keepingDraftsIn kept: URL? = nil) {
       self.kept = kept
-      let read =
-        kept.flatMap { try? Data(contentsOf: $0) }.flatMap {
-          try? JSONDecoder().decode([String: String].self, from: $0)
+      var loaded: [String: Held] = [:]
+      if let kept, let data = try? Data(contentsOf: kept) {
+        if let records = try? JSONDecoder().decode([String: KeptRecord].self, from: data) {
+          for (key, record) in records {
+            let trimmed = record.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let validUncertain = record.uncertain.flatMap { prompt in
+              prompt.session == key && prompt.text == trimmed && !trimmed.isEmpty ? prompt : nil
+            }
+            loaded[key] = Held(
+              text: record.text,
+              maybeSent: record.maybeSent || validUncertain != nil,
+              uncertain: validUncertain)
+          }
+        } else if let legacy = try? JSONDecoder().decode([String: String].self, from: data) {
+          loaded = legacy.mapValues { Held(text: $0) }
         }
-        ?? [:]
-      drafts = Mutex(read.mapValues { Held(text: $0) })
+      }
+      drafts = Mutex(loaded)
     }
 
     /// Keeps every draft with anything in it in the file given, as the core does as the app leaves the front.
     func keepDrafts() {
       guard let kept else { return }
-      let texts = drafts.withLock { drafts in
-        drafts.mapValues(\.text).filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+      let records: [String: KeptRecord] = drafts.withLock { drafts in
+        var keptRecords: [String: KeptRecord] = [:]
+        for (key, held) in drafts {
+          let trimmed = held.text.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !trimmed.isEmpty else { continue }
+          let uncertain = held.uncertain.flatMap { $0.text == trimmed ? $0 : nil }
+          keptRecords[key] = KeptRecord(
+            text: held.text, maybeSent: held.maybeSent || uncertain != nil, uncertain: uncertain)
+        }
+        return keptRecords
       }
       do {
-        try JSONEncoder().encode(texts).write(to: kept, options: .atomic)
+        if records.isEmpty {
+          try? FileManager.default.removeItem(at: kept)
+        } else {
+          try JSONEncoder().encode(records).write(to: kept, options: .atomic)
+        }
       } catch {
         assertionFailure("The fake's drafts could not be kept: \(error)")
       }
+    }
+
+    /// Whether what `session`'s composer holds may have been sent already.
+    func maybeSent(for session: String) -> Bool {
+      drafts.withLock { drafts in
+        guard let held = drafts[session] else { return false }
+        return held.maybeSent || held.uncertain != nil
+      }
+    }
+
+    /// The preserved uncertain prompt for `session`, if any (for unit tests verifying exact retry identity).
+    func uncertainPrompt(for session: String) -> FakeUncertainPrompt? {
+      drafts.withLock { $0[session]?.uncertain }
+    }
+
+    /// Prepares a prompt send on `session`, reusing the preserved ID only on an explicit unchanged retry with matching
+    /// text and delivery choice.
+    func beginPromptSend(text: String, delivery: FakePromptDelivery, for session: String)
+      -> (id: String, wasUncertain: Bool)
+    {
+      drafts.withLock { drafts in
+        var held = drafts[session] ?? Held()
+        let candidate = held.uncertain ?? held.emptiedUncertain
+        held.uncertain = nil
+        held.emptiedUncertain = nil
+        held.maybeSent = false
+        drafts[session] = held
+        if let candidate, candidate.session == session, candidate.text == text, candidate.delivery == delivery {
+          return (candidate.id, true)
+        }
+        let next = nextPromptId.add(1, ordering: .relaxed).newValue
+        return ("\(next)", false)
+      }
+    }
+
+    /// Marks a prompt send answered, clearing any uncertainty and flushing to disk if configured.
+    func answered(for session: String) {
+      drafts.withLock { drafts in
+        guard var held = drafts[session] else { return }
+        held.maybeSent = false
+        held.uncertain = nil
+        held.emptiedUncertain = nil
+        drafts[session] = held
+      }
+      keepDrafts()
     }
 
     func stream() -> AsyncStream<Bool> {
@@ -88,14 +186,29 @@
         let seen = max(version, held.heard[window] ?? 0)
         held.heard[window] = seen
         let unseen = held.given.filter { $0.version > seen }.map(\.text)
+        let told: Bool
         if unseen.isEmpty {
           held.text = text
-          drafts[session] = held
-          return nil
+          told = false
+        } else {
+          held.text = unseen.reduce(text) { written, given in Self.ahead(given, of: written) }
+          told = true
         }
-        held.text = unseen.reduce(text) { written, given in Self.ahead(given, of: written) }
+        let trimmed = held.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+          held.maybeSent = false
+          if let uncertain = held.uncertain {
+            held.uncertain = nil
+            held.emptiedUncertain = uncertain
+          }
+        } else {
+          held.emptiedUncertain = nil
+          if let uncertain = held.uncertain, trimmed != uncertain.text {
+            held.uncertain = nil
+          }
+        }
         drafts[session] = held
-        return held
+        return told ? held : nil
       }
       if let merged {
         draftListening(session).tell(merged)
@@ -109,10 +222,11 @@
           drafts[session] = nil
         }
       }
+      keepDrafts()
     }
 
     /// Gives `text` back to the composer of `session`, ahead of anything written there, as the core does.
-    func giveBack(_ text: String, to session: String) {
+    func giveBack(_ text: String, to session: String, uncertain: FakeUncertainPrompt? = nil) {
       let held = drafts.withLock { drafts in
         var held = drafts[session] ?? Held()
         held.version += 1
@@ -121,8 +235,19 @@
           held.given.removeFirst()
         }
         held.text = Self.ahead(text, of: held.text)
+        held.emptiedUncertain = nil
+        let trimmed = held.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let uncertain {
+          held.maybeSent = true
+          held.uncertain = trimmed == uncertain.text ? uncertain : nil
+        } else if let existing = held.uncertain, trimmed != existing.text {
+          held.uncertain = nil
+        }
         drafts[session] = held
         return held
+      }
+      if uncertain != nil {
+        keepDrafts()
       }
       draftListening(session).tell(held)
     }
@@ -193,7 +318,6 @@
       var frame: SessionFrame
       var items: [ConversationItem]
       var watches: [WatchRow] = []
-      var sent = 0
       /// The Interventions the Session waits on, oldest first.
       var pending: [Intervention] = []
       /// Those this screen dismissed.
@@ -382,9 +506,13 @@
       self.acts = acts
       place = ""
       told = nil
+      var initialFrame = frame
+      if acts.maybeSent(for: session) {
+        initialFrame.composer?.note = "The server did not answer, so this prompt may have been sent"
+      }
       state = Mutex(
         State(
-          frame: frame,
+          frame: initialFrame,
           items: [
             ConversationItem(
               id: "loading",
@@ -961,21 +1089,21 @@
         }
         // While a Turn works on a Provider that takes no steer, send queues behind it, as the core does.
         if !steers && state.withLock({ $0.frame.bar?.kind == .working }) {
-          await queueing(text)
+          try await queueing(text)
           return
         }
-        let id = state.withLock { state in
-          state.sent += 1
-          return "sent-\(state.sent)"
-        }
+        let prepared = acts.beginPromptSend(text: text, delivery: .steer, for: session)
+        let id = "sent-\(prepared.id)"
         changeFrame { $0.composer?.note = nil }
         change { $0.append(FakeConversation.user(id, text, sending: true)) }
         try? await Task.sleep(for: .milliseconds(2_500))
         let lowered = text.lowercased()
-        if lowered.contains("unanswered") {
-          // Its answer never came: it may have been sent, and is never sent again.
+        if lowered.contains("unanswered") && !prepared.wasUncertain {
+          // Its answer never came: preserve its ID and delivery choice for an explicit unchanged retry.
           change { $0.removeAll { $0.id == id } }
-          acts.giveBack(text, to: session)
+          acts.giveBack(
+            text, to: session,
+            uncertain: FakeUncertainPrompt(id: prepared.id, text: text, delivery: .steer, session: session))
           changeFrame { $0.composer?.note = "The server did not answer, so this prompt may have been sent" }
           throw .Unreachable(message: "The server did not answer")
         }
@@ -994,6 +1122,7 @@
             ? .Gone(message: "This session no longer exists")
             : .Refused(message: "The server refused the prompt: its agent is not signed in")
         }
+        acts.answered(for: session)
         change { items in
           items = items.map { $0.id == id ? FakeConversation.user(id, text) : $0 }
         }
@@ -1010,21 +1139,37 @@
 
     func queue(_ text: String) async throws(ActError) {
       try await acts.during { () async throws(ActError) in
-        await queueing(try prompt(text))
+        try await queueing(try prompt(text))
       }
     }
 
     /// Queues `text` for after the working Turn: sending, a moment, then queued.
-    private func queueing(_ text: String) async {
-      let id = state.withLock { state in
-        state.sent += 1
-        return "queued-\(state.sent)"
-      }
+    private func queueing(_ text: String) async throws(ActError) {
+      let prepared = acts.beginPromptSend(text: text, delivery: .queue, for: session)
+      let id = "queued-\(prepared.id)"
       changeFrame {
+        $0.composer?.note = nil
         $0.queued.append(
           QueuedPrompt(prompt: id, text: text, note: nil, label: "Sending", steerNow: nil, cancel: nil))
       }
       try? await Task.sleep(for: .milliseconds(500))
+      let lowered = text.lowercased()
+      if lowered.contains("unanswered") && !prepared.wasUncertain {
+        changeFrame { frame in
+          frame.queued.removeAll { $0.prompt == id }
+          frame.composer?.note = "The server did not answer, so this prompt may have been sent"
+        }
+        acts.giveBack(
+          text, to: session,
+          uncertain: FakeUncertainPrompt(id: prepared.id, text: text, delivery: .queue, session: session))
+        throw .Unreachable(message: "The server did not answer")
+      }
+      if lowered.contains("fail") {
+        changeFrame { $0.queued.removeAll { $0.prompt == id } }
+        acts.giveBack(text, to: session)
+        throw .Refused(message: "The server refused the prompt: its agent is not signed in")
+      }
+      acts.answered(for: session)
       changeFrame { frame in
         frame.queued = frame.queued.map {
           $0.prompt == id

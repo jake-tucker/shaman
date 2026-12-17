@@ -1625,10 +1625,47 @@ impl Acting {
                 return Err(gone);
             }
         };
-        // Kept in the composer's draft until its Server answers, so it is
-        // there the next run should the app end first.
-        let sent = self.drafts.sending(&self.reference, &text, None);
-        let id = PromptId::new();
+        let remote = remote_of(&self.reference).to_owned();
+        let prepared = self.drafts.begin_prompt_send(
+            &self.reference,
+            remote,
+            opening.session_id,
+            &text,
+            delivery,
+        );
+        let id = prepared.prompt.id;
+
+        // Persist the prompt's identity, content, delivery choice, and
+        // Remote/Session association before any network delivery is possible.
+        // If this task is cancelled or the write fails before delivery starts,
+        // roll back the unsent entry cleanly.
+        struct PreDeliveryRollback<'a> {
+            drafts: &'a Drafts,
+            reference: &'a str,
+            prepared: Option<drafts::PreparedPrompt>,
+        }
+        impl Drop for PreDeliveryRollback<'_> {
+            fn drop(&mut self) {
+                if let Some(prepared) = self.prepared.take() {
+                    self.drafts.abort_unsent_prompt(self.reference, prepared);
+                }
+            }
+        }
+        let mut rollback = PreDeliveryRollback {
+            drafts: &self.drafts,
+            reference: &self.reference,
+            prepared: Some(prepared.clone()),
+        };
+        if let Err(error) = self.drafts.persist_now().await {
+            tracing::warn!("the prompt could not be persisted before delivery: {error:#}");
+            drop(rollback);
+            self.drafts.give_back(&self.reference, &text);
+            return Err(ActError::Refused {
+                message: "This phone could not save the prompt before sending it".to_owned(),
+            });
+        }
+        rollback.prepared = None;
+
         self.local.send_modify(|local| {
             local.note = None;
             local.sent.insert(id);
@@ -1656,7 +1693,7 @@ impl Acting {
             .await;
         match admitted {
             Ok(_) => {
-                self.drafts.answered(&self.reference, sent);
+                self.drafts.answered(&self.reference, prepared.sent);
                 // It stands as sent until the Server is seen holding it.
                 self.local.send_modify(|local| {
                     if let Some(outgoing) = local.outgoing.iter_mut().find(|sent| sent.id == id) {
@@ -1666,7 +1703,14 @@ impl Acting {
                 Ok(())
             }
             Err(unanswered) => {
-                let maybe_sent = unanswered == Unanswered::MaybeDone;
+                // An undelivered attempt on a retry of an already-uncertain
+                // prompt says nothing about the earlier attempt that may have
+                // landed; only a definitive Server refusal clears uncertainty.
+                let maybe_sent = match &unanswered {
+                    Unanswered::MaybeDone => true,
+                    Unanswered::NotDone(ActError::Unreachable { .. }) => prepared.was_uncertain,
+                    Unanswered::NotDone(_) => false,
+                };
                 self.local.send_modify(|local| {
                     local.outgoing.retain(|outgoing| outgoing.id != id);
                     if maybe_sent {
@@ -1674,7 +1718,7 @@ impl Acting {
                     }
                 });
                 self.drafts
-                    .give_back_sent(&self.reference, sent, &text, maybe_sent);
+                    .give_back_sent(&self.reference, prepared.sent, &text, maybe_sent);
                 Err(said(unanswered, "The server did not answer"))
             }
         }
@@ -4314,6 +4358,412 @@ mod tests {
         });
         assert_eq!(opened.message_markdown(key).as_deref(), Some(full));
         drop(more);
+        opened.close();
+    }
+
+    /// Opens a Session over `over` with the provided `drafts` store and a
+    /// short act bound so unreachable tests finish fast.
+    fn opened_with_drafts(
+        runtime: &tokio::runtime::Runtime,
+        listings: &Listings,
+        reference: &str,
+        drafts: Drafts,
+        bound: Duration,
+    ) -> Arc<OpenSession> {
+        let pacing = Pacing {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(5),
+        };
+        open(
+            runtime.handle(),
+            listings,
+            reference,
+            pacing,
+            Asked {
+                drafts,
+                half_answers: crate::answers::HalfAnswers::default(),
+                acts: Acts::default(),
+                asking: Asking {
+                    initial_backoff: Duration::from_millis(1),
+                    max_backoff: Duration::from_millis(5),
+                    bound,
+                    dialling: Duration::from_millis(25),
+                },
+                trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
+                landing_note: Arc::new(watch::Sender::new(None)),
+            },
+        )
+    }
+
+    fn admitted_response(request: &AdmitPromptRequest) -> shaman_client::TransportResponse {
+        let admitted = shaman_protocol::Prompt {
+            id: request.prompt.id,
+            text: request.prompt.text.clone(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+            delivery: request.delivery,
+            admission_order: shaman_protocol::PromptOrder(1),
+            status: shaman_protocol::PromptStatus::Pending,
+            withdrawal: None,
+            taken: None,
+            author: None,
+            refused_in: None,
+        };
+        http::Response::new(shaman_client::full_body(
+            serde_json::to_vec(&admitted).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn uncertain_prompt_persists_before_delivery_and_unchanged_retry_after_relaunch_is_identical() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let draft_dir = tempfile::tempdir().unwrap();
+        let seen_requests: Arc<Mutex<Vec<AdmitPromptRequest>>> = Arc::default();
+        let disk_at_first_delivery: Arc<Mutex<Option<serde_json::Value>>> = Arc::default();
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Map the workspace");
+        let session_id = desk.sessions.as_ref().unwrap()[0].id();
+        let remote = remote_of(&reference).to_owned();
+
+        let requests_capture = seen_requests.clone();
+        let disk_capture = disk_at_first_delivery.clone();
+        let drafts_path = draft_dir.path().join(crate::drafts::DRAFTS_FILE);
+        listings.hold_over(
+            desk,
+            shaman_client::testing::Answering::new(move |request| {
+                let requests_capture = requests_capture.clone();
+                let disk_capture = disk_capture.clone();
+                let drafts_path = drafts_path.clone();
+                async move {
+                    if *request.method() == http::Method::POST
+                        && request.uri().path().ends_with("/prompts")
+                    {
+                        let parsed: AdmitPromptRequest =
+                            serde_json::from_slice(request.body()).unwrap();
+                        let count = {
+                            let mut seen = requests_capture.lock().unwrap();
+                            seen.push(parsed.clone());
+                            seen.len()
+                        };
+                        if count == 1 {
+                            let bytes = std::fs::read(&drafts_path).ok();
+                            *disk_capture.lock().unwrap() =
+                                bytes.and_then(|b| serde_json::from_slice(&b).ok());
+                            return Ok(cut_off());
+                        }
+                        return Ok(admitted_response(&parsed));
+                    }
+                    std::future::pending().await
+                }
+            }),
+        );
+
+        let never = Duration::from_secs(3_600);
+        let drafts = Drafts::open(draft_dir.path(), never, runtime.handle());
+        let opened = opened_with_drafts(
+            &runtime,
+            &listings,
+            &reference,
+            drafts.clone(),
+            SHOWN_WITHIN,
+        );
+
+        // First send loses its reply after possible delivery.
+        drafts.set(&reference, String::new(), 0);
+        let failed = runtime.block_on(opened.send("One more thing".to_owned()));
+        assert!(matches!(failed, Err(ActError::Unreachable { .. })));
+        opened.close();
+
+        // Verify the prompt ID, content, delivery choice, and remote/session
+        // association were already on disk BEFORE the server saw the request.
+        let first_req = seen_requests.lock().unwrap()[0].clone();
+        let disk_before_reply = disk_at_first_delivery
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("drafts.json must exist before possible delivery");
+        let entry = &disk_before_reply[&reference];
+        let pending = entry["pending"]
+            .as_array()
+            .expect("pending send persisted distinctly before delivery");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0]["id"],
+            serde_json::to_value(first_req.prompt.id).unwrap()
+        );
+        assert_eq!(pending[0]["text"], "One more thing");
+        assert_eq!(pending[0]["delivery"], "steer");
+        assert_eq!(pending[0]["remote"], remote);
+        assert_eq!(
+            pending[0]["session_id"],
+            serde_json::to_value(session_id).unwrap()
+        );
+
+        // Relaunch: open a fresh Drafts store from disk and a fresh OpenSession.
+        let reopened_drafts = Drafts::open(draft_dir.path(), never, runtime.handle());
+        let reopened = opened_with_drafts(
+            &runtime,
+            &listings,
+            &reference,
+            reopened_drafts.clone(),
+            SHOWN_WITHIN,
+        );
+        // Must NEVER auto-send on relaunch.
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        assert_eq!(
+            seen_requests.lock().unwrap().len(),
+            1,
+            "no auto-send on relaunch"
+        );
+        assert_eq!(reopened_drafts.get(&reference).text, "One more thing");
+        assert_eq!(
+            reopened
+                .frame
+                .borrow()
+                .composer
+                .as_ref()
+                .and_then(|c| c.note.as_deref()),
+            Some(frame::MAY_HAVE_BEEN_SENT)
+        );
+
+        // Explicit unchanged retry (including Swift emptying the field first).
+        reopened_drafts.set(&reference, String::new(), 0);
+        runtime
+            .block_on(reopened.send("One more thing".to_owned()))
+            .expect("unchanged retry succeeds");
+        let seen = seen_requests.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[1], seen[0],
+            "unchanged retry must reconstruct the identical AdmitPromptRequest"
+        );
+        reopened.close();
+    }
+
+    #[test]
+    fn edit_changed_delivery_refusal_and_unreachable_retry_follow_identity_rules() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let draft_dir = tempfile::tempdir().unwrap();
+        let seen_requests: Arc<Mutex<Vec<AdmitPromptRequest>>> = Arc::default();
+        let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("lost"));
+
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Map the workspace");
+        let requests_capture = seen_requests.clone();
+        let mode_capture = mode.clone();
+        listings.hold_over(
+            desk,
+            shaman_client::testing::Answering::new(move |request| {
+                let requests_capture = requests_capture.clone();
+                let mode_capture = mode_capture.clone();
+                async move {
+                    if *request.method() == http::Method::POST
+                        && request.uri().path().ends_with("/prompts")
+                    {
+                        let parsed: AdmitPromptRequest =
+                            serde_json::from_slice(request.body()).unwrap();
+                        requests_capture.lock().unwrap().push(parsed.clone());
+                        let current = *mode_capture.lock().unwrap();
+                        return match current {
+                            "lost" => Ok(cut_off()),
+                            "unreachable" => Err(SessionError::new(
+                                SessionErrorCode::PairingConnectionFailed,
+                                "could not reach Remote",
+                            )),
+                            "refused" => Ok(shaman_client::testing::refusal(
+                                http::StatusCode::BAD_REQUEST,
+                                &SessionError::new(
+                                    SessionErrorCode::PromptConflict,
+                                    "agent not signed in",
+                                ),
+                            )),
+                            _ => Ok(admitted_response(&parsed)),
+                        };
+                    }
+                    std::future::pending().await
+                }
+            }),
+        );
+
+        let never = Duration::from_secs(3_600);
+        let drafts = Drafts::open(draft_dir.path(), never, runtime.handle());
+        let opened = opened_with_drafts(
+            &runtime,
+            &listings,
+            &reference,
+            drafts.clone(),
+            Duration::from_millis(20),
+        );
+
+        // 1 -> 2: Steer lost, then changed delivery to Queue -> must NOT reuse P1.
+        *mode.lock().unwrap() = "lost";
+        assert!(runtime.block_on(opened.send("Alpha".to_owned())).is_err());
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "ok";
+        runtime
+            .block_on(opened.queue("Alpha".to_owned()))
+            .expect("changed delivery succeeds");
+
+        // 3 -> 4 -> 5: Queue lost (P3), retry unreachable (keeps P3!), retry succeeds (reuses P3!).
+        *mode.lock().unwrap() = "lost";
+        assert!(runtime.block_on(opened.queue("Beta".to_owned())).is_err());
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "unreachable";
+        assert!(
+            runtime.block_on(opened.queue("Beta".to_owned())).is_err(),
+            "unreachable retry fails"
+        );
+        assert!(
+            drafts.maybe_sent(&reference),
+            "undelivered retry must preserve uncertainty from attempt 3"
+        );
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "ok";
+        runtime
+            .block_on(opened.queue("Beta".to_owned()))
+            .expect("second retry succeeds");
+
+        // 6 -> 7 -> 8: Steer lost (P4), user edits text -> new P5 refused -> next send new P6.
+        *mode.lock().unwrap() = "lost";
+        assert!(runtime.block_on(opened.send("Gamma".to_owned())).is_err());
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, "Gamma edited".to_owned(), version);
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "refused";
+        assert!(
+            runtime
+                .block_on(opened.send("Gamma edited".to_owned()))
+                .is_err()
+        );
+        assert!(!drafts.maybe_sent(&reference), "refusal is not uncertain");
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "ok";
+        runtime
+            .block_on(opened.send("Gamma edited".to_owned()))
+            .expect("retry after refusal succeeds");
+
+        // 9 -> 10 -> 11: Steer lost (P7), unchanged retry gets definitive server refusal -> clears uncertainty -> next send new P8.
+        *mode.lock().unwrap() = "lost";
+        assert!(runtime.block_on(opened.send("Delta".to_owned())).is_err());
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "refused";
+        assert!(runtime.block_on(opened.send("Delta".to_owned())).is_err());
+        assert!(
+            !drafts.maybe_sent(&reference),
+            "definitive refusal clears uncertainty"
+        );
+        let version = drafts.get(&reference).version;
+        drafts.set(&reference, String::new(), version);
+        *mode.lock().unwrap() = "ok";
+        runtime
+            .block_on(opened.send("Delta".to_owned()))
+            .expect("fresh prompt after definitive refusal succeeds");
+
+        let seen = seen_requests.lock().unwrap();
+        // Requests 0 (P1 Steer) and 1 (P2 Queue) must have different IDs.
+        assert_ne!(
+            seen[0].prompt.id, seen[1].prompt.id,
+            "changed delivery starts a new prompt"
+        );
+        assert_eq!(seen[0].delivery, PromptDelivery::Steer);
+        assert_eq!(seen[1].delivery, PromptDelivery::Queue);
+
+        // Request 2 (P3 Queue) -> unreachable retries (could retry dial several times inside bound) -> final Beta must all share P3!
+        let beta_ids: Vec<PromptId> = seen
+            .iter()
+            .filter(|r| r.prompt.text == "Beta")
+            .map(|r| r.prompt.id)
+            .collect();
+        assert!(beta_ids.len() >= 3);
+        assert!(
+            beta_ids.iter().all(|id| *id == beta_ids[0]),
+            "unchanged Queue retries across unreachable attempt must reuse original ID: {beta_ids:?}"
+        );
+
+        // Gamma (P4) != Gamma edited refused (P5) != Gamma edited retry (P6).
+        let gamma = seen.iter().find(|r| r.prompt.text == "Gamma").unwrap();
+        let gamma_edited: Vec<&AdmitPromptRequest> = seen
+            .iter()
+            .filter(|r| r.prompt.text == "Gamma edited")
+            .collect();
+        assert_eq!(gamma_edited.len(), 2);
+        assert_ne!(
+            gamma.prompt.id, gamma_edited[0].prompt.id,
+            "edit starts a new prompt"
+        );
+        assert_ne!(
+            gamma_edited[0].prompt.id, gamma_edited[1].prompt.id,
+            "refused prompt starts a new prompt"
+        );
+
+        // Delta: attempt 9 (P7) == attempt 10 (P7, refused) != attempt 11 (P8).
+        let delta: Vec<&AdmitPromptRequest> =
+            seen.iter().filter(|r| r.prompt.text == "Delta").collect();
+        assert_eq!(delta.len(), 3);
+        assert_eq!(
+            delta[0].prompt.id, delta[1].prompt.id,
+            "unchanged retry reuses P7"
+        );
+        assert_ne!(
+            delta[1].prompt.id, delta[2].prompt.id,
+            "definitive refusal clears P7 so next send gets fresh ID"
+        );
+        opened.close();
+    }
+
+    #[test]
+    fn failed_write_before_delivery_never_sends_and_preserves_draft() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let draft_dir = tempfile::tempdir().unwrap();
+        // Blocking `drafts.json` with a directory makes atomic persistence fail.
+        std::fs::create_dir(draft_dir.path().join(crate::drafts::DRAFTS_FILE)).unwrap();
+
+        let sent_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = sent_count.clone();
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Map the workspace");
+        listings.hold_over(
+            desk,
+            answering(Arc::new(move |method, path| {
+                if method == http::Method::POST && path.ends_with("/prompts") {
+                    counted.fetch_add(1, Ordering::AcqRel);
+                }
+                Box::pin(std::future::pending())
+            })),
+        );
+
+        let drafts = Drafts::open(
+            draft_dir.path(),
+            Duration::from_secs(3_600),
+            runtime.handle(),
+        );
+        let opened = opened_with_drafts(
+            &runtime,
+            &listings,
+            &reference,
+            drafts.clone(),
+            SHOWN_WITHIN,
+        );
+        drafts.set(&reference, String::new(), 0);
+        let result = runtime.block_on(opened.send("Do not send unpersisted".to_owned()));
+        assert!(
+            result.is_err(),
+            "send must fail if pre-delivery persistence fails"
+        );
+        assert_eq!(
+            sent_count.load(Ordering::Acquire),
+            0,
+            "network must not be touched when pre-delivery write fails"
+        );
+        assert_eq!(drafts.get(&reference).text, "Do not send unpersisted");
         opened.close();
     }
 }
