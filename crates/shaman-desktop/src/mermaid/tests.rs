@@ -1307,4 +1307,21 @@ fn shared_mermaid_corpus_verifies_desktop_rune_subset_labels_and_fallbacks() {
         "short reason must explain depth limit: {}",
         short_reason(&depth_err)
     );
+
+    let too_many_bytes = corpus::oversized_source_bytes_flowchart();
+    let bytes_err = rune_kit::mermaid::try_render(&too_many_bytes, &styles.markdown)
+        .err()
+        .expect(">64 KiB flowchart (>400 items) must hit Rune default item limit");
+    assert!(
+        matches!(
+            bytes_err,
+            MermaidError::ItemLimitExceeded { limit: 400, .. }
+        ),
+        "expected ItemLimitExceeded(400) on >64 KiB flowchart, got: {bytes_err:?}"
+    );
+    assert!(
+        short_reason(&bytes_err).contains("400"),
+        "short reason must explain item limit: {}",
+        short_reason(&bytes_err)
+    );
 }

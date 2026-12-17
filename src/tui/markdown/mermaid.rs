@@ -441,9 +441,7 @@ mod tests {
             }
         }
 
-        // 3. Partial cases: styled flowchart renders its semantic labels cleanly;
-        // unrecognized-statement flowchart either renders core labels or falls back
-        // cleanly with a non-empty reason (source always remains accessible).
+        // 3. Partial cases: assert mmdflux's exact deterministic behaviour for each.
         for case in corpus::PARTIAL {
             match case.id {
                 "partial_styled_flowchart" => match render_unicode(case.source, 120) {
@@ -465,18 +463,32 @@ mod tests {
                     DiagramOutcome::Rendered { lines, .. } => {
                         let text = lines.join("\n");
                         for label in case.semantic_labels {
-                            assert!(text.contains(label), "missing {label:?}:\n{text}");
+                            assert!(
+                                text.contains(label),
+                                "partial unrecognized-statement case missing {label:?}:\n{text}"
+                            );
                         }
                     }
                     DiagramOutcome::Fallback { reason } => {
-                        assert!(!reason.is_empty(), "fallback must explain why");
+                        panic!(
+                            "mmdflux unexpectedly fell back on partial_unrecognized_statement: {reason}"
+                        );
                     }
                 },
-                "partial_unclosed_stream_prefix" => {
-                    // Tested at full Markdown fence level in TUI integration tests;
-                    // direct render_unicode on truncated line never panics.
-                    let _ = render_unicode(case.source, 120);
-                }
+                "partial_unclosed_stream_prefix" => match render_unicode(case.source, 120) {
+                    DiagramOutcome::Fallback { reason } => {
+                        assert!(
+                            !reason.is_empty(),
+                            "partial_unclosed_stream_prefix fallback must carry a reason"
+                        );
+                    }
+                    DiagramOutcome::Rendered { lines, .. } => {
+                        panic!(
+                            "mmdflux unexpectedly rendered truncated line in partial_unclosed_stream_prefix:\n{}",
+                            lines.join("\n")
+                        );
+                    }
+                },
                 other => panic!("unhandled partial corpus case: {other}"),
             }
         }
@@ -502,7 +514,7 @@ mod tests {
         }
 
         // 5. Oversized diagrams: wide LR flow falls back narrow and renders wide;
-        // >64 KiB source hits the source byte cap cleanly.
+        // exercise all three oversized generators against mmdflux as well.
         for case in corpus::OVERSIZED {
             match render_unicode(case.source, 40) {
                 DiagramOutcome::Fallback { reason } => {
@@ -540,12 +552,54 @@ mod tests {
             }
         }
 
-        match render_unicode(&corpus::oversized_source_bytes_flowchart(), 120) {
+        // >400-item vertical flowchart: under 64 KiB and narrow enough for 80 cols in mmdflux.
+        match render_unicode(&corpus::oversized_item_limit_flowchart(), 80) {
+            DiagramOutcome::Rendered { lines, .. } => {
+                let text = lines.join("\n");
+                assert!(
+                    text.contains("Step 0") && text.contains("Step 410"),
+                    "410-node vertical flowchart should preserve start/end labels in mmdflux"
+                );
+            }
+            DiagramOutcome::Fallback { reason } => {
+                panic!("mmdflux fell back on oversized_item_limit_flowchart: {reason}");
+            }
+        }
+
+        // 10-level nested subgraph flowchart: too wide for narrow terminals (40 cols)
+        // and renders cleanly when terminal is wide enough (120 cols).
+        let deep_source = corpus::oversized_nesting_depth_flowchart();
+        match render_unicode(&deep_source, 40) {
             DiagramOutcome::Fallback { reason } => {
                 assert!(
-                    reason.contains("too large"),
-                    "expected byte-limit reason, got: {reason}"
+                    reason.contains("Too wide"),
+                    "deeply nested flowchart at 40 cols expected width fallback, got: {reason}"
                 );
+            }
+            DiagramOutcome::Rendered { lines, .. } => {
+                panic!(
+                    "deeply nested flowchart unexpectedly fit in 40 cols:\n{}",
+                    lines.join("\n")
+                );
+            }
+        }
+        match render_unicode(&deep_source, 120) {
+            DiagramOutcome::Rendered { lines, .. } => {
+                let text = lines.join("\n");
+                assert!(
+                    text.contains("Deep") && text.contains("Node"),
+                    "deeply nested flowchart at 120 cols missing inner labels:\n{text}"
+                );
+            }
+            DiagramOutcome::Fallback { reason } => {
+                panic!("deeply nested flowchart at 120 cols fell back: {reason}");
+            }
+        }
+
+        // >64 KiB source hits TUI's MAX_MERMAID_SOURCE_BYTES cap immediately.
+        match render_unicode(&corpus::oversized_source_bytes_flowchart(), 120) {
+            DiagramOutcome::Fallback { reason } => {
+                assert_eq!(reason, "Diagram is too large to render");
             }
             DiagramOutcome::Rendered { .. } => {
                 panic!("source exceeding 64 KiB must fall back");

@@ -7,21 +7,26 @@
 //!
 //! ## Verified portable subset (desktop Rune + TUI `mmdflux`; iOS pending #1214)
 //!
-//! The diagram families and constructs verified to render reliably in common
-//! across desktop and TUI are:
-//! - **Flowcharts** (`flowchart TD` / `flowchart LR` / `graph TD`): rectangular
-//!   `[Label]`, rounded `(Label)`, and diamond `{Label}` nodes; solid (`-->`),
-//!   dotted (`-.->`), and labelled (`-->|Label|`) edges; `subgraph ... end`
-//!   grouping; optional YAML frontmatter `title:`. Prefer `TD` over wide `LR`
-//!   chains so diagrams fit typical terminal widths.
-//! - **Sequence diagrams** (`sequenceDiagram`): `participant` / `actor` with
+//! Every diagram family and construct below is verified 1-for-1 by fixtures in
+//! [`PORTABLE_VALID`] (and optional styling directives in [`PARTIAL`]) across
+//! both desktop Rune and TUI `mmdflux`:
+//! - **Flowcharts** (`flowchart TD`, `flowchart LR`, `graph TD`): rectangular
+//!   `[Label]`, rounded `(Label)`, stadium `([Label])`, and diamond `{Label}`
+//!   nodes; solid (`-->`), dotted (`-.->`), and labelled (`-->|Label|`) edges;
+//!   `subgraph id [Label] ... end` grouping; optional YAML frontmatter `title:`
+//!   and `accTitle:`. Prefer `TD` (top-down) over wide `LR` chains so diagrams
+//!   stay within typical terminal widths.
+//! - **Sequence diagrams** (`sequenceDiagram`): `participant` and `actor` with
 //!   `as` aliases, solid (`->>`) and dashed (`-->>`) messages, `Note over` /
-//!   `Note right of`, and `alt`/`else`/`end` and `loop`/`end` frames.
-//! - **State diagrams** (`stateDiagram-v2`): `[*]` start/end pseudostates,
+//!   `Note left of` / `Note right of`, and `alt`/`else`/`end` and `loop`/`end`
+//!   frames.
+//! - **State diagrams** (`stateDiagram-v2`): `[*]` start and end pseudostates,
 //!   labelled transitions (`A --> B : label`), and composite `state Name { ... }`.
 //! - **Class diagrams** (`classDiagram`): class blocks with members
 //!   (`+field`, `+method()`), inheritance (`<|--`), and labelled associations
 //!   (`-->`).
+//! - **Optional styling directives**: `classDef`, `class`, and `style` (desktop
+//!   applies tints while TUI renders the underlying structure cleanly).
 //!
 //! Desktop (`rune-mermaid`) also renders additional diagram types natively
 //! (`pie`, `erDiagram`, `gantt`, `gitGraph`, `mindmap`, `timeline`, `journey`,
@@ -74,7 +79,7 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
             "flowchart TD\n",
             "  Start([Receive prompt]) --> Check{Valid input?}\n",
             "  Check -->|Yes| Run[Run turn]\n",
-            "  Check -.->|No| Reject[Return error]\n",
+            "  Check -.->|No| Reject(Return error)\n",
             "  Run --> Done([Complete])",
         ),
         semantic_labels: &[
@@ -86,7 +91,21 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
             "Return error",
             "Complete",
         ],
-        notes: "Top-down flowchart with stadium/diamond/rect nodes and labelled solid/dotted edges.",
+        notes: "Top-down flowchart with stadium/diamond/rect/rounded nodes and labelled solid/dotted edges.",
+    },
+    CorpusCase {
+        id: "graph_td_acc_title",
+        category: CorpusCategory::PortableValid,
+        expected_kind: "Flowchart",
+        expected_title: Some("Build pipeline"),
+        source: concat!(
+            "graph TD\n",
+            "  accTitle: Build pipeline\n",
+            "  A(Fetch sources) --> B[Compile]\n",
+            "  B --> C[Run tests]",
+        ),
+        semantic_labels: &["Fetch sources", "Compile", "Run tests"],
+        notes: "Legacy `graph TD` header with rounded node and `accTitle:` accessible title.",
     },
     CorpusCase {
         id: "flowchart_td_subgraph",
@@ -135,7 +154,7 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
         expected_title: None,
         source: concat!(
             "sequenceDiagram\n",
-            "  participant U as User\n",
+            "  actor U as User\n",
             "  participant S as Server\n",
             "  U->>S: Submit prompt\n",
             "  Note over S: Stream turn\n",
@@ -155,10 +174,10 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
             "Failure",
             "Error notice",
         ],
-        notes: "Sequence diagram with aliases, note, solid/dashed arrows, and alt/else frame.",
+        notes: "Sequence diagram with actor/participant aliases, Note over, solid/dashed arrows, and alt/else frame.",
     },
     CorpusCase {
-        id: "sequence_loop",
+        id: "sequence_loop_and_side_notes",
         category: CorpusCategory::PortableValid,
         expected_kind: "Sequence diagram",
         expected_title: None,
@@ -166,19 +185,23 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
             "sequenceDiagram\n",
             "  participant A as Agent\n",
             "  participant B as Broker\n",
+            "  Note left of A: Poll loop\n",
             "  loop Until settled\n",
             "    A->>B: Read status\n",
             "    B-->>A: Snapshot\n",
-            "  end",
+            "  end\n",
+            "  Note right of B: Settled",
         ),
         semantic_labels: &[
             "Agent",
             "Broker",
+            "Poll loop",
             "Until settled",
             "Read status",
             "Snapshot",
+            "Settled",
         ],
-        notes: "Sequence diagram with loop block.",
+        notes: "Sequence diagram with Note left of, Note right of, and loop block.",
     },
     CorpusCase {
         id: "state_v2_lifecycle",
@@ -193,7 +216,8 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
             "    [*] --> Streaming\n",
             "    Streaming --> Settling\n",
             "  }\n",
-            "  Working --> Idle : settled",
+            "  Working --> Idle : settled\n",
+            "  Idle --> [*]",
         ),
         semantic_labels: &[
             "Idle",
@@ -203,7 +227,7 @@ pub const PORTABLE_VALID: &[CorpusCase] = &[
             "Settling",
             "settled",
         ],
-        notes: "State diagram v2 with start state, labelled transitions, and composite state.",
+        notes: "State diagram v2 with start and end [*] pseudostates, labelled transitions, and composite state.",
     },
     CorpusCase {
         id: "class_relationships",
@@ -249,7 +273,7 @@ pub const DESKTOP_EXTENDED: &[CorpusCase] = &[
             "  \"Output\" : 40",
         ),
         semantic_labels: &["Token share", "Input", "Output"],
-        notes: "Supported by desktop Rune; TUI falls back with unsupported diagram type.",
+        notes: "Supported by desktop Rune (with inline `title`); TUI falls back with unsupported diagram type.",
     },
     CorpusCase {
         id: "desktop_er_diagram",
@@ -278,7 +302,7 @@ pub const DESKTOP_EXTENDED: &[CorpusCase] = &[
             "  Verify :after a1, 2d",
         ),
         semantic_labels: &["Release plan", "Build", "Implement", "Verify"],
-        notes: "Supported by desktop Rune; TUI falls back with unsupported diagram type.",
+        notes: "Supported by desktop Rune (with body `title`); TUI falls back with unsupported diagram type.",
     },
     CorpusCase {
         id: "desktop_git_graph",
@@ -311,10 +335,11 @@ pub const PARTIAL: &[CorpusCase] = &[
             "flowchart TD\n",
             "  classDef accent fill:#336699,color:#ffffff\n",
             "  A[Draft] --> B[Published]\n",
-            "  class B accent",
+            "  class B accent\n",
+            "  style A fill:#224466,color:#ffffff",
         ),
         semantic_labels: &["Draft", "Published"],
-        notes: "Styling directives (`classDef`/`class`) tint desktop nodes while TUI still renders core nodes cleanly.",
+        notes: "Styling directives (`classDef`/`class`/`style`) tint desktop nodes while TUI still renders core nodes cleanly.",
     },
     CorpusCase {
         id: "partial_unrecognized_statement",
@@ -328,7 +353,7 @@ pub const PARTIAL: &[CorpusCase] = &[
             "  unknownKeyword foo bar baz",
         ),
         semantic_labels: &["Alpha", "Bravo"],
-        notes: "Desktop leniently skips unrecognized statements while keeping Show source available; stricter parsers may skip or fall back to source.",
+        notes: "Desktop leniently skips unrecognized statements while keeping Show source available; TUI mmdflux also skips unrecognized statements while keeping Show source available.",
     },
     CorpusCase {
         id: "partial_unclosed_stream_prefix",
@@ -337,7 +362,7 @@ pub const PARTIAL: &[CorpusCase] = &[
         expected_title: None,
         source: "flowchart TD\n  A[Collect] --> B[Render]\n  B --> C[Incompl",
         semantic_labels: &["Collect", "Render"],
-        notes: "Unclosed streaming prefix: desktop draws complete lines progressively while TUI waits for the closing fence.",
+        notes: "Unclosed streaming prefix: desktop draws complete lines progressively while TUI waits for the closing fence before rendering Unicode.",
     },
 ];
 
@@ -373,28 +398,42 @@ pub const UNSUPPORTED: &[CorpusCase] = &[
     },
 ];
 
-/// Diagrams that exceed narrow terminal widths while remaining valid on desktop
-/// and wide terminals.
-pub const OVERSIZED: &[CorpusCase] = &[CorpusCase {
-    id: "oversized_wide_lr_flow",
-    category: CorpusCategory::Oversized,
-    expected_kind: "Flowchart",
-    expected_title: None,
-    source: concat!(
-        "flowchart LR\n",
-        "  A[Ingress Gateway] --> B[Auth Service] --> C[Session Store] --> D[Transcript Renderer]",
-    ),
-    semantic_labels: &[
-        "Ingress Gateway",
-        "Auth Service",
-        "Session Store",
-        "Transcript Renderer",
-    ],
-    notes: "Too wide for narrow terminals (falls back with width reason), renders on desktop and wide terminals.",
-}];
+/// Diagrams that exceed narrow terminal widths (or even the default 80-column
+/// TUI transcript column) while remaining valid on desktop.
+pub const OVERSIZED: &[CorpusCase] = &[
+    CorpusCase {
+        id: "oversized_wide_lr_flow",
+        category: CorpusCategory::Oversized,
+        expected_kind: "Flowchart",
+        expected_title: None,
+        source: concat!(
+            "flowchart LR\n",
+            "  A[Ingress] --> B[Auth] --> C[Store] --> D[Renderer]",
+        ),
+        semantic_labels: &["Ingress", "Auth", "Store", "Renderer"],
+        notes: "Too wide for narrow terminals (falls back with width reason), renders on desktop and default 80-column wide TUI.",
+    },
+    CorpusCase {
+        id: "oversized_exceeds_tui_column",
+        category: CorpusCategory::Oversized,
+        expected_kind: "Flowchart",
+        expected_title: None,
+        source: concat!(
+            "flowchart LR\n",
+            "  A[Ingress Gateway] --> B[Auth Service] --> C[Session Store] --> D[Transcript Renderer]",
+        ),
+        semantic_labels: &[
+            "Ingress Gateway",
+            "Auth Service",
+            "Session Store",
+            "Transcript Renderer",
+        ],
+        notes: "Exceeds even the TUI's default 80-column transcript column (96 cols, falls back with width reason), while rendering natively on desktop.",
+    },
+];
 
 /// Generates a valid flowchart with 410 chained nodes, exceeding desktop
-/// `rune-mermaid`'s default 400-item complexity limit and narrow terminal width.
+/// `rune-mermaid`'s default 400-item complexity limit.
 pub fn oversized_item_limit_flowchart() -> String {
     use std::fmt::Write as _;
     let mut source = String::from("flowchart TD\n");
@@ -422,7 +461,8 @@ pub fn oversized_nesting_depth_flowchart() -> String {
     source
 }
 
-/// Generates a flowchart exceeding TUI `mmdflux`'s 64 KiB source byte cap.
+/// Generates a flowchart exceeding TUI `mmdflux`'s 64 KiB source byte cap (and
+/// desktop `rune-mermaid`'s 400-item limit).
 pub fn oversized_source_bytes_flowchart() -> String {
     use std::fmt::Write as _;
     let mut source = String::from("flowchart TD\n");

@@ -798,10 +798,13 @@ fn shared_mermaid_corpus_renders_portable_subset_and_falls_back_cleanly_in_tui()
         let buffer = rendered_application_buffer(&application, WIDE_WIDTH, 80);
         assert_no_graphics_or_control_leaks(&buffer);
         let screen = buffer_rows(&buffer).join("\n");
+        let expected_header = match case.expected_title {
+            Some(title) => format!("{}: {title} · Show source", case.expected_kind),
+            None => format!("{} · Show source", case.expected_kind),
+        };
         assert!(
-            screen.contains(&format!("{} · Show source", case.expected_kind))
-                || screen.contains("· Show source"),
-            "portable case {} missing Show source header:\n{screen}",
+            screen.contains(&expected_header),
+            "portable case {} missing expected header {expected_header:?}:\n{screen}",
             case.id
         );
         assert!(
@@ -817,6 +820,148 @@ fn shared_mermaid_corpus_renders_portable_subset_and_falls_back_cleanly_in_tui()
             );
         }
     }
+
+    // Partial cases in TUI: styled and lenient unrecognized-statement diagrams
+    // render Unicode with Show source accessible; unclosed streaming fence stays
+    // readable source until the closing fence arrives.
+    for case in corpus::PARTIAL {
+        match case.id {
+            "partial_styled_flowchart" | "partial_unrecognized_statement" => {
+                let markdown = format!("```mermaid\n{}\n```", case.source);
+                let (application, _) = app_with_agent_markdown(
+                    workspace.path(),
+                    TerminalFacts::unprobed(true),
+                    &markdown,
+                    |_| {},
+                );
+                let buffer = rendered_application_buffer(&application, WIDE_WIDTH, HEIGHT);
+                assert_no_graphics_or_control_leaks(&buffer);
+                let screen = buffer_rows(&buffer).join("\n");
+                assert!(
+                    screen.contains(&format!("{} · Show source", case.expected_kind)),
+                    "partial case {} missing Show source header:\n{screen}",
+                    case.id
+                );
+                assert!(
+                    has_unicode_box_drawing(&screen),
+                    "partial case {} should render Unicode box drawing:\n{screen}",
+                    case.id
+                );
+                for label in case.semantic_labels {
+                    assert!(
+                        screen.contains(label),
+                        "partial case {} missing label {label:?}:\n{screen}",
+                        case.id
+                    );
+                }
+            }
+            "partial_unclosed_stream_prefix" => {
+                let unclosed = format!("```mermaid\n{}", case.source);
+                let (application, _) = app_with_agent_markdown(
+                    workspace.path(),
+                    TerminalFacts::unprobed(true),
+                    &unclosed,
+                    |_| {},
+                );
+                let buffer = rendered_application_buffer(&application, WIDE_WIDTH, HEIGHT);
+                assert_no_graphics_or_control_leaks(&buffer);
+                let screen = buffer_rows(&buffer).join("\n");
+                assert!(
+                    screen.contains("A[Collect] --> B[Render]") && !screen.contains("Show source"),
+                    "unclosed streaming fence must remain readable source in TUI:\n{screen}"
+                );
+            }
+            other => panic!("unhandled partial corpus case: {other}"),
+        }
+    }
+
+    // Oversized corpus cases in TUI: `oversized_wide_lr_flow` falls back narrow
+    // and renders inside the default 80-column wide TUI; `oversized_exceeds_tui_column`
+    // (96 cols) exceeds even the 80-column transcript column and falls back with
+    // width reason; >64 KiB source falls back with the size reason.
+    for case in corpus::OVERSIZED {
+        let markdown = format!("```mermaid\n{}\n```", case.source);
+        let (application, _) = app_with_agent_markdown(
+            workspace.path(),
+            TerminalFacts::unprobed(true),
+            &markdown,
+            |_| {},
+        );
+        let narrow_buf = rendered_application_buffer(&application, NARROW_WIDTH, HEIGHT);
+        assert_no_graphics_or_control_leaks(&narrow_buf);
+        let narrow_screen = buffer_rows(&narrow_buf).join("\n");
+        assert!(
+            narrow_screen.contains("mermaid · Too wide") && !narrow_screen.contains("Show source"),
+            "oversized case {} narrow TUI should show width fallback:\n{narrow_screen}",
+            case.id
+        );
+
+        let wide_buf = rendered_application_buffer(&application, WIDE_WIDTH, HEIGHT);
+        assert_no_graphics_or_control_leaks(&wide_buf);
+        let wide_screen = buffer_rows(&wide_buf).join("\n");
+        match case.id {
+            "oversized_wide_lr_flow" => {
+                assert!(
+                    wide_screen.contains(&format!("{} · Show source", case.expected_kind))
+                        && has_unicode_box_drawing(&wide_screen),
+                    "oversized case {} wide TUI should render Unicode:\n{wide_screen}",
+                    case.id
+                );
+                for label in case.semantic_labels {
+                    assert!(
+                        wide_screen.contains(label),
+                        "oversized case {} wide TUI missing label {label:?}:\n{wide_screen}",
+                        case.id
+                    );
+                }
+            }
+            "oversized_exceeds_tui_column" => {
+                assert!(
+                    wide_screen.contains("mermaid · Too wide")
+                        && !wide_screen.contains("Show source"),
+                    "oversized case {} exceeds 80-col TUI column and should fall back:\n{wide_screen}",
+                    case.id
+                );
+            }
+            other => panic!("unhandled oversized corpus case: {other}"),
+        }
+    }
+
+    let huge_markdown = format!(
+        "```mermaid\n{}\n```",
+        corpus::oversized_source_bytes_flowchart()
+    );
+    let (mut huge_app, _) = app_with_agent_markdown(
+        workspace.path(),
+        TerminalFacts::unprobed(true),
+        &huge_markdown,
+        |_| {},
+    );
+    let huge_bottom_buf = rendered_application_buffer(&huge_app, WIDE_WIDTH, HEIGHT);
+    assert_no_graphics_or_control_leaks(&huge_bottom_buf);
+    let huge_bottom = buffer_rows(&huge_bottom_buf).join("\n");
+    assert!(
+        huge_bottom.contains("for byte limit check] --> N") && !huge_bottom.contains("Show source"),
+        ">64 KiB source should display readable Mermaid source at bottom without Show source:\n{huge_bottom}"
+    );
+    let mut huge_top = String::new();
+    for _ in 0..80 {
+        huge_app
+            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::PageUp,
+                KeyModifiers::NONE,
+            )))
+            .expect("page up");
+        huge_top = rendered_application_rows_at(&huge_app, WIDE_WIDTH, HEIGHT).join("\n");
+        if huge_top.contains("mermaid · Diagram is too large to render") {
+            break;
+        }
+    }
+    assert!(
+        huge_top.contains("mermaid · Diagram is too large to render")
+            && !huge_top.contains("Show source"),
+        ">64 KiB source must show size fallback header at top in TUI:\n{huge_top}"
+    );
 
     // Desktop-extended diagrams fall back cleanly to readable source with reason in TUI.
     for case in corpus::DESKTOP_EXTENDED {
