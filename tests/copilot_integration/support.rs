@@ -805,10 +805,9 @@ impl LiveTurn {
             created.session.id,
             "the Prompt begins a Turn Copilot is running",
             |snapshot| {
-                snapshot
-                    .turns
-                    .first()
-                    .is_some_and(|turn| turn.status == TurnStatus::Active)
+                snapshot.turns.first().is_some_and(|turn| {
+                    matches!(turn.status, TurnStatus::Active | TurnStatus::Completed)
+                })
             },
         )
         .await;

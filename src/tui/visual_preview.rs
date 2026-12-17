@@ -946,8 +946,15 @@ mod tests {
             assert_eq!((still.image.width(), still.image.height()), (80, 40));
         }
 
-        let bmp = encoded_bytes(40, 40, ImageFormat::Bmp);
-        assert!(VisualStill::decode(&bmp).is_err(), "BMP is refused");
+        // A BMP header, which some platforms' builds could decode, is refused
+        // before any decoder reads it.
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(64, 0);
+        let refused = VisualStill::decode(&bmp).expect_err("BMP is refused");
+        assert!(
+            format!("{refused:#}").contains("not previewed"),
+            "{refused:#}"
+        );
         assert!(VisualStill::decode(b"not an image").is_err());
     }
 

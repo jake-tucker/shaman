@@ -255,6 +255,10 @@ pub struct Redeemer {
     /// Moves on each time a Remote says what this Server may do there, whether
     /// or not that changes what it last said.
     grants_said: Arc<watch::Sender<u64>>,
+    /// Moves on each time a Remote tells its Grant over the ordered telling
+    /// stream, so an in-flight probe begun earlier never overwrites what that
+    /// stream has delivered since.
+    told_grants_seq: Arc<AtomicU64>,
     /// Moves on with every change to what the Remotes' records hold — one
     /// paired, renamed, removed, its Icon chosen, its status or its ways
     /// changed — so what lists them to a reader lists them anew.
@@ -316,6 +320,7 @@ impl Redeemer {
             pairing_changes: Arc::new(watch::channel(0).0),
             told_changes: Arc::new(watch::channel(0).0),
             grants_said: Arc::new(watch::channel(0).0),
+            told_grants_seq: Arc::default(),
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
@@ -1495,6 +1500,7 @@ impl Redeemer {
         answered.retain(|way| remote.ways.contains(way));
         let changed = *remote != before;
         drop((remotes, clients));
+        self.told_grants_seq.fetch_add(1, Ordering::Release);
         self.note_grant_said();
         if !changed {
             return true;
@@ -1507,8 +1513,13 @@ impl Redeemer {
     }
 
     /// Takes up what the Remote `remote` said, answering a probe, of what this
-    /// Server may do there — of the Pairing it was asked under alone.
-    fn take_up_grant(&self, remote: &StoredRemote, grant: Option<PeerGrant>) {
+    /// Server may do there — of the Pairing it was asked under alone, and only
+    /// where the ordered telling stream has not delivered a newer Grant since
+    /// the probe was sent.
+    fn take_up_grant(&self, remote: &StoredRemote, grant: Option<PeerGrant>, told_before: u64) {
+        if self.told_grants_seq.load(Ordering::Acquire) != told_before {
+            return;
+        }
         let mut heard = remote.remote.clone();
         heard.hear_grant(grant.clone());
         let unchanged = self
@@ -1523,6 +1534,9 @@ impl Redeemer {
             });
         if !unchanged {
             let changed = self.change_remotes_done(|remotes| {
+                if self.told_grants_seq.load(Ordering::Acquire) != told_before {
+                    return;
+                }
                 if let Some(stored) = remotes
                     .iter_mut()
                     .find(|stored| same_pairing(stored, remote))
@@ -1738,6 +1752,7 @@ impl Redeemer {
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
         let client = self.pairing_client(remote).await?;
         let protocol = self.protocol;
+        let told_before = self.told_grants_seq.load(Ordering::Acquire);
         let asking = || {
             let mut request = Request::get("/health")
                 .body(RequestBody::default())
@@ -1756,6 +1771,7 @@ impl Redeemer {
                                 self.take_up_grant(
                                     remote,
                                     health.grant.grant_spoken_at(health.protocol_version),
+                                    told_before,
                                 );
                                 RemoteStatus::Available
                             } else {

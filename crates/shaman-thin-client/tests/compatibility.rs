@@ -280,7 +280,12 @@ async fn a_newer_server_withholding_what_the_phone_may_do_says_so_and_stays_in_r
         .begin(&workspace(&holder, "docs"), "Write the guide")
         .await;
     let paused = phone
-        .listing_until(|listing| !listing.withheld.is_empty())
+        .listing_until(|listing| {
+            listing
+                .withheld
+                .first()
+                .is_some_and(|row| row.words == "Server [access paused]")
+        })
         .await;
     assert_eq!(paused.withheld[0].words, "Server [access paused]");
     assert!(paused.active.is_empty());

@@ -2090,10 +2090,11 @@ mod tests {
     #[tokio::test]
     async fn enforces_concurrency_cap_and_timeout() {
         struct HoldingRunner {
+            calls: Arc<AtomicUsize>,
             active: Arc<AtomicUsize>,
             peak: Arc<AtomicUsize>,
             entered: Arc<Barrier>,
-            release: Arc<Notify>,
+            release: tokio::sync::watch::Receiver<bool>,
         }
 
         #[async_trait]
@@ -2103,10 +2104,14 @@ mod tests {
                 request: &PreviewRequest,
                 _timeout: Duration,
             ) -> Result<PreviewRenderOutput, PreviewError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(current, Ordering::SeqCst);
-                self.entered.wait().await;
-                self.release.notified().await;
+                if call < 2 {
+                    self.entered.wait().await;
+                    let mut rx = self.release.clone();
+                    let _ = rx.wait_for(|&released| released).await;
+                }
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 let mut vp = clean_viewport_output(minimal_png());
                 vp.viewport_width = request.primary_viewport_width();
@@ -2117,23 +2122,42 @@ mod tests {
             }
         }
 
+        struct HangingRunner {
+            entered: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl VisualPreviewRunner for HangingRunner {
+            async fn render(
+                &self,
+                _request: &PreviewRequest,
+                _timeout: Duration,
+            ) -> Result<PreviewRenderOutput, PreviewError> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<Result<PreviewRenderOutput, PreviewError>>().await
+            }
+        }
+
+        // 1. Concurrency cap: at most 2 renders run simultaneously while a third waits.
+        let calls = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(Barrier::new(3));
-        let release = Arc::new(Notify::new());
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
         let runner = Arc::new(HoldingRunner {
+            calls: calls.clone(),
             active: active.clone(),
             peak: peak.clone(),
             entered: entered.clone(),
-            release: release.clone(),
+            release: release_rx,
         });
         let (clock, _hand) = ServerClock::manual();
         let service = VisualPreviewService::new(
             runner,
             clock,
             VisualPreviewConfig {
-                timeout: Duration::from_millis(80),
+                timeout: Duration::from_secs(2),
                 max_concurrent: 2,
                 ttl: Duration::from_secs(60),
                 sweep_interval: Duration::from_secs(60),
@@ -2143,6 +2167,7 @@ mod tests {
 
         let s1 = service.clone();
         let s2 = service.clone();
+        let s3 = service.clone();
         let t1 = tokio::spawn(async move {
             s1.preview_inline(SessionId::new(), None, "<p>1</p>".to_owned(), None)
                 .await
@@ -2155,21 +2180,73 @@ mod tests {
         // Wait until both concurrency slots are occupied.
         entered.wait().await;
         assert_eq!(active.load(Ordering::SeqCst), 2);
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
 
-        // A third concurrent call must wait and fail cleanly when slots stay busy past timeout.
-        let err = service
-            .preview_inline(SessionId::new(), None, "<p>3</p>".to_owned(), None)
-            .await
-            .expect_err("third concurrent call times out waiting for a slot");
-        assert!(matches!(err, PreviewError::ConcurrencyBusy(_)), "{err:?}");
+        // Start a third concurrent call while both slots are held; it must queue without entering.
+        let t3 = tokio::spawn(async move {
+            s3.preview_inline(SessionId::new(), None, "<p>3</p>".to_owned(), None)
+                .await
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(
             peak.load(Ordering::SeqCst),
             2,
             "never exceeds concurrency 2"
         );
 
-        release.notify_waiters();
-        let _ = (t1.await, t2.await);
+        let _ = release_tx.send(true);
+        assert!(t1.await.expect("join t1").is_ok());
+        assert!(t2.await.expect("join t2").is_ok());
+        assert!(t3.await.expect("join t3").is_ok());
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "never exceeds concurrency 2"
+        );
+
+        // 2. Queue saturation: when all slots remain busy past timeout, return ConcurrencyBusy.
+        let hanging_entered = Arc::new(AtomicUsize::new(0));
+        let (clock, _hand) = ServerClock::manual();
+        let bounded = VisualPreviewService::new(
+            Arc::new(HangingRunner {
+                entered: hanging_entered.clone(),
+            }),
+            clock,
+            VisualPreviewConfig {
+                timeout: Duration::from_millis(50),
+                max_concurrent: 2,
+                ttl: Duration::from_secs(60),
+                sweep_interval: Duration::from_secs(60),
+                ..VisualPreviewConfig::default()
+            },
+        );
+        let held_permits = bounded
+            .semaphore
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .expect("hold both concurrency permits");
+        let err = bounded
+            .preview_inline(SessionId::new(), None, "<p>busy</p>".to_owned(), None)
+            .await
+            .expect_err("saturated queue must time out waiting for a slot");
+        assert!(matches!(err, PreviewError::ConcurrencyBusy(_)), "{err:?}");
+        assert_eq!(
+            hanging_entered.load(Ordering::SeqCst),
+            0,
+            "busy call must not invoke runner"
+        );
+        drop(held_permits);
+
+        // 3. Render timeout: once a slot is acquired, a stuck render returns TimedOut.
+        let err = bounded
+            .preview_inline(SessionId::new(), None, "<p>hang</p>".to_owned(), None)
+            .await
+            .expect_err("hung render must time out");
+        assert!(matches!(err, PreviewError::TimedOut(_)), "{err:?}");
+        assert_eq!(hanging_entered.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
