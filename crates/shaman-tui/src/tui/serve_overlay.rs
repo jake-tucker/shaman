@@ -1235,7 +1235,8 @@ impl ServeOverlay {
     }
 
     /// Updates the overlay's live direct-address snapshot (for stale-invite
-    /// detection without mutating an already-issued fixed invite string).
+    /// detection without mutating an already-issued fixed invite string) and
+    /// keeps an open picker's automatic direct addresses in sync.
     pub(super) fn update_live_direct_addresses(&mut self, addresses: Vec<SocketAddr>) {
         let mut clean: Vec<SocketAddr> = addresses
             .into_iter()
@@ -1247,7 +1248,10 @@ impl ServeOverlay {
             .collect();
         clean.sort_unstable();
         clean.dedup();
-        self.live_direct_addresses = clean;
+        self.live_direct_addresses = clean.clone();
+        if let ServeOverlayState::Choosing(choice) = &mut self.state {
+            choice.addresses = clean.into_iter().map(Way::Direct).collect();
+        }
     }
 
     /// Enables or disables staged Phase 1 direct ways in `/serve` (defaults to
@@ -1310,6 +1314,30 @@ impl ServeOverlay {
                 .collect(),
             _ => Vec::new(),
         };
+        let hostnames = if self.staged_direct_ways {
+            ways.configured_hostnames.to_vec()
+        } else {
+            Vec::new()
+        };
+        DirectOfferFingerprint::new(ways.listener, ips, hostnames)
+    }
+
+    /// Fingerprint of the direct ways actually encoded in `invite.ways`.
+    fn fingerprint_for_invite(
+        &self,
+        invite: &IssuedInvite,
+        ways: ServeWays<'_>,
+    ) -> DirectOfferFingerprint {
+        let ips = invite
+            .ways
+            .iter()
+            .filter_map(|way| match way {
+                Way::Direct(addr) => DirectAddressPolicy::STANDARD
+                    .normalize_socket_addr(*addr)
+                    .ok(),
+                _ => None,
+            })
+            .collect();
         let hostnames = if self.staged_direct_ways {
             ways.configured_hostnames.to_vec()
         } else {
@@ -1913,7 +1941,7 @@ impl ServeOverlay {
         invite: IssuedInvite,
         ways: ServeWays<'_>,
     ) {
-        let fingerprint = self.current_fingerprint(ways);
+        let fingerprint = self.fingerprint_for_invite(&invite, ways);
         if let Some((awaited, grant)) = self.interactive_replacement.take() {
             if awaited == request {
                 let included_direct = invite.ways.iter().any(|w| matches!(w, Way::Direct(_)));

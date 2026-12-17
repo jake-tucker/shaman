@@ -3539,9 +3539,15 @@ fn event_stream(
     // them: this is the Server's own stream, refused to Peers, so its Relays
     // reach its Clients and nobody else.
     let listing = relays_event(&relays.borrow_and_update());
-    // How the Serving listener stands comes last, and then each change of
-    // it, so a Client offers this machine's addresses only while it listens.
+    // How the Serving listener stands comes next, followed by its current live
+    // direct addresses, and then each change of either, so a Client offers
+    // this machine's addresses only while it listens and detects stale invites
+    // even across disconnects.
     let listening = serving_listener_event(&listener.borrow_and_update());
+    let pushed_direct_addresses = direct_addresses
+        .borrow_and_update()
+        .active_direct_addresses();
+    let initial_direct_addresses = serving_direct_addresses_event(&pushed_direct_addresses);
     // How its latest Invite stands too, for a Client that comes back to one it
     // was showing to hear what became of it while it was away.
     let invite_standing = {
@@ -3604,6 +3610,9 @@ fn event_stream(
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(listening)
     }))
+    .chain(stream::once(async move {
+        Ok::<_, std::convert::Infallible>(initial_direct_addresses)
+    }))
     .chain(stream::iter(
         invite_standing.map(Ok::<_, std::convert::Infallible>),
     ))
@@ -3623,9 +3632,6 @@ fn event_stream(
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(identity_standing)
     }));
-    let pushed_direct_addresses = direct_addresses
-        .borrow_and_update()
-        .active_direct_addresses();
     let state = EventStreamState {
         shutdown,
         settings,
@@ -7586,11 +7592,11 @@ mod tests {
                 .expect("lifecycle stream is infallible")
         };
 
-        // Connected, Settings, Model Catalog, Relays, listener, onboarded:
-        // with no key made, the Remotes follow at once, and then the Peers and
-        // how the identity key stands.
+        // Connected, Settings, Model Catalog, Relays, listener, direct
+        // addresses, onboarded: with no key made, the Remotes follow at once,
+        // and then the Peers and how the identity key stands.
         let mut connect = Vec::new();
-        for _ in 0..9 {
+        for _ in 0..10 {
             connect.push(next().await);
         }
         assert!(
@@ -7600,15 +7606,19 @@ mod tests {
             "nothing is told of a key not yet made: {connect:?}"
         );
         assert!(
-            names(&connect[6], crate::protocol::REMOTES_EVENT),
+            names(&connect[5], SERVING_DIRECT_ADDRESSES_EVENT),
+            "connect burst emits initial direct addresses: {connect:?}"
+        );
+        assert!(
+            names(&connect[7], crate::protocol::REMOTES_EVENT),
             "{connect:?}"
         );
         assert!(
-            names(&connect[7], crate::protocol::PEERS_EVENT),
+            names(&connect[8], crate::protocol::PEERS_EVENT),
             "{connect:?}"
         );
         assert!(
-            names(&connect[8], crate::protocol::IDENTITY_STANDING_EVENT),
+            names(&connect[9], crate::protocol::IDENTITY_STANDING_EVENT),
             "{connect:?}"
         );
 
@@ -7656,6 +7666,23 @@ mod tests {
         assert!(
             format!("{pushed:?}").contains("10.20.30.40:7443"),
             "{pushed:?}"
+        );
+
+        // Sending an identical direct-address snapshot is suppressed and does
+        // not emit a duplicate event before the next real event.
+        direct_addresses.send_replace(
+            crate::serving::direct_addresses::DirectAddressSnapshot::Open {
+                listener: "[::]:7443".parse().expect("valid listener"),
+                addresses: vec![new_ip],
+                last_error: None,
+            },
+        );
+        listener.send_replace(ListenerState::Open {
+            address: "127.0.0.1:9".parse().expect("an address"),
+        });
+        assert!(
+            names(&next().await, SERVING_LISTENER_EVENT),
+            "unchanged direct-address snapshot must be suppressed"
         );
     }
 
@@ -7759,6 +7786,10 @@ mod tests {
         assert!(first.next().await.is_some(), "first listener state arrives");
         assert!(
             first.next().await.is_some(),
+            "first direct addresses snapshot arrives"
+        );
+        assert!(
+            first.next().await.is_some(),
             "whether the Server has been onboarded arrives first"
         );
         assert!(
@@ -7787,6 +7818,10 @@ mod tests {
         assert!(
             second.next().await.is_some(),
             "second listener state arrives"
+        );
+        assert!(
+            second.next().await.is_some(),
+            "second direct addresses snapshot arrives"
         );
         assert!(
             second.next().await.is_some(),

@@ -46,7 +46,10 @@ async fn serving_standing(State(state): State<AppState>, headers: HeaderMap) -> 
         hostnames: serving.hostnames,
         discovery: serving.discovery,
         opens_network_listener: serving.listener
-            && !serving.bind_address.to_canonical().is_loopback(),
+            && ListenerState::Open {
+                address: std::net::SocketAddr::new(serving.bind_address, serving.port.max(1)),
+            }
+            .reachable_by_others(),
     })
     .into_response()
 }

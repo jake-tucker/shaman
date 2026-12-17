@@ -328,7 +328,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
                 invite: long_invite.clone().into(),
                 serial: 1,
                 ways: vec![Way::Direct(SocketAddr::from((
-                    Ipv4Addr::new(10, 0, 0, 20),
+                    Ipv4Addr::new(10, 0, 0, 8),
                     7777,
                 )))],
             },
@@ -1369,29 +1369,57 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         "cannot issue an invite with zero usable ways"
     );
 
-    // Re-enabling automatic direct ways issues a single fixed invite.
+    // Re-enabling automatic direct ways and receiving a live address push while
+    // the picker is open updates the picker's offered addresses before Enter.
     assert_eq!(
         press(&mut application, KeyCode::Char(' ')),
         ApplicationTransition::Continue
     );
-    let ApplicationTransition::IssueInvite { request, .. } =
+    let updated_picker_addrs = vec![
+        SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443)),
+        SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443)),
+    ];
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Managed(
+                ManagedEvent::ServingDirectAddresses(updated_picker_addrs.clone()),
+            ))
+            .expect("update open picker addresses"),
+        ApplicationTransition::Continue
+    );
+    let ApplicationTransition::IssueInvite { request, issuance } =
         press(&mut application, KeyCode::Enter)
     else {
         panic!("Enter issues invite");
     };
+    assert_eq!(
+        issuance.ways,
+        vec![
+            Way::Direct(updated_picker_addrs[0]),
+            Way::Direct(updated_picker_addrs[1]),
+        ],
+        "picker must issue the updated live addresses pushed while it was open"
+    );
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
             invite: IssuedInvite {
                 invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
                 serial: 1,
-                ways: vec![
-                    Way::Direct(SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443))),
-                    Way::Direct(SocketAddr::from((Ipv4Addr::new(192, 168, 1, 24), 7443))),
-                ],
+                ways: issuance.ways,
             },
         })
         .expect("receive fixed invite");
+    let fresh_view = rendered_application_rows_at(&application, 120, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !fresh_view.contains("changed since this invite was issued"),
+        "invite matching live addresses must start fresh: {fresh_view}"
+    );
 
     // Read-only live address updates pushed from `DirectAddressMonitor` via
     // `ManagedEvent::ServingDirectAddresses` mark the issued invite stale even
@@ -1428,4 +1456,70 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
         press(&mut application, KeyCode::Char('r')),
         ApplicationTransition::BeginServing { .. }
     ));
+}
+
+#[test]
+fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
+    let mut application = Application::default();
+    let mut settings = EffectiveSettings::default();
+    settings.serving.enabled = true;
+    settings.serving.port = 7443;
+    deliver_settings(&mut application, settings);
+    deliver_listener(&mut application, open_at(7443));
+
+    type_terminal_text(&mut application, "/serve");
+    press(&mut application, KeyCode::Enter);
+    let ApplicationTransition::BeginServing { request } =
+        press(&mut application, KeyCode::Char('i'))
+    else {
+        panic!("i begins invite creation");
+    };
+    let old_addr = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 7443));
+    let new_addr = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 99), 7443));
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![Way::Direct(old_addr)],
+            addresses_unavailable: None,
+        })
+        .expect("prepare serving candidates");
+
+    let ApplicationTransition::IssueInvite { request, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter issues invite");
+    };
+    // Live addresses move while issuance is in flight.
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Managed(
+                ManagedEvent::ServingDirectAddresses(vec![new_addr]),
+            ))
+            .expect("push newer live direct addresses"),
+        ApplicationTransition::Continue
+    );
+    // The server returns an invite whose encoded `ways` still hold `old_addr`.
+    application
+        .handle_event(ApplicationEvent::InviteIssued {
+            request,
+            invite: IssuedInvite {
+                invite: SYNTHETIC_V2_LAN_RELAY.to_owned().into(),
+                serial: 1,
+                ways: vec![Way::Direct(old_addr)],
+            },
+        })
+        .expect("receive invite with older ways");
+
+    let stale_view = rendered_application_rows_at(&application, 120, 26)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        stale_view.contains("changed since this invite was issued"),
+        "invite encoding older ways than live addresses must immediately show stale: {stale_view}"
+    );
+    assert!(stale_view.contains("r regenerate invite"), "{stale_view}");
 }

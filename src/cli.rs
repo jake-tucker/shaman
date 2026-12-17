@@ -491,21 +491,29 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
     // when already open and when serving starts off with the network listener
     // enabled, including for `--no-addresses` and relay-only invites
     // (ADR-0119, #1176).
-    let disclosed_before = match client.administration().serving_standing().await {
+    let pre_disclosure = match client.administration().serving_standing().await {
         Ok(standing) => disclose_before_invite(&standing, &mut err),
-        Err(_) => false,
+        Err(_) => PreInviteDisclosure::Unknown,
     };
     match client.offer_invite(request).await {
-        Ok(InviteOfferAnswer::Issued(offered)) => print_invite(
-            &offered,
-            arguments.json,
-            disclosed_before,
-            &mut out,
-            &mut err,
-        ),
+        Ok(InviteOfferAnswer::Issued(offered)) => {
+            print_invite(&offered, arguments.json, pre_disclosure, &mut out, &mut err)
+        }
         Ok(refused) => invite_refused(&refused, &mut err),
         Err(error) => failed(&error, &mut err),
     }
+}
+
+/// Whether all-peer disclosure was already emitted before `offer_invite`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreInviteDisclosure {
+    /// Printed before turning Serving on / issuing.
+    PrintedBefore,
+    /// Network listener is explicitly opted out or non-reachable (e.g. loopback),
+    /// so turning Serving on alone does not open a network listener.
+    ListenerOptedOut,
+    /// Pre-issuance standing was unavailable; fall back to `OfferedInvite`.
+    Unknown,
 }
 
 /// Prints all-peer disclosure BEFORE turning Serving on or issuing an invite
@@ -514,12 +522,12 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
 fn disclose_before_invite(
     standing: &crate::protocol::ServingStanding,
     err: &mut dyn Write,
-) -> bool {
+) -> PreInviteDisclosure {
     if standing.listener.reachable_by_others() || standing.opens_network_listener {
         say(err, shaman_client_model::connectivity::ALL_PEER_DISCLOSURE);
-        true
+        PreInviteDisclosure::PrintedBefore
     } else {
-        false
+        PreInviteDisclosure::ListenerOptedOut
     }
 }
 
@@ -1134,7 +1142,7 @@ fn printed_way(way: &Way) -> PrintedWay {
 fn print_invite(
     offered: &OfferedInvite,
     json: bool,
-    disclosed_before: bool,
+    pre_disclosure: PreInviteDisclosure,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
@@ -1158,13 +1166,22 @@ fn print_invite(
     for way in &issued.ways {
         say(err, &format!("It offers {way}"));
     }
-    // If issuing this invite just opened/recovered the serving listener, show
-    // all-peer disclosure once even if it was off before `offer_invite`.
-    let listener_opened = matches!(
-        offered.serving,
-        Some(ServingChange::TurnedOn | ServingChange::Recovered)
-    ) || issued.ways.iter().any(|way| matches!(way, Way::Direct(_)));
-    if !disclosed_before && listener_opened {
+    // Emit fallback post-issuance disclosure only if it was not already
+    // printed before `offer_invite` AND the listener was not opted out
+    // (unless direct ways were actually issued).
+    let has_direct_way = issued.ways.iter().any(|way| matches!(way, Way::Direct(_)));
+    let should_disclose_after = match pre_disclosure {
+        PreInviteDisclosure::PrintedBefore => false,
+        PreInviteDisclosure::ListenerOptedOut => has_direct_way,
+        PreInviteDisclosure::Unknown => {
+            has_direct_way
+                || matches!(
+                    offered.serving,
+                    Some(ServingChange::TurnedOn | ServingChange::Recovered)
+                )
+        }
+    };
+    if should_disclose_after {
         say(err, shaman_client_model::connectivity::ALL_PEER_DISCLOSURE);
     }
     say(
@@ -1370,7 +1387,13 @@ mod tests {
         // no short code / no QR ANSI escapes on stderr.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            print_invite(&offered_v2, false, false, &mut out, &mut err),
+            print_invite(
+                &offered_v2,
+                false,
+                PreInviteDisclosure::Unknown,
+                &mut out,
+                &mut err,
+            ),
             SUCCESS
         );
         assert_eq!(said(&out), format!("{}\n", qr_code::SYNTHETIC_V2_LAN_RELAY));
@@ -1384,7 +1407,13 @@ mod tests {
         // and explicitly omits `short_code`.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            print_invite(&offered_v2, true, false, &mut out, &mut err),
+            print_invite(
+                &offered_v2,
+                true,
+                PreInviteDisclosure::Unknown,
+                &mut out,
+                &mut err,
+            ),
             SUCCESS
         );
         let parsed = serde_json::from_slice::<serde_json::Value>(&out).unwrap();
@@ -1418,7 +1447,13 @@ mod tests {
         // Broken stdout fails cleanly without leaking the v2 invite to stderr.
         let mut err = Vec::new();
         assert_eq!(
-            print_invite(&offered_v2, false, false, &mut Closed, &mut err),
+            print_invite(
+                &offered_v2,
+                false,
+                PreInviteDisclosure::Unknown,
+                &mut Closed,
+                &mut err,
+            ),
             FAILED
         );
         assert!(said(&err).contains("could not print the invite"));
@@ -1731,7 +1766,13 @@ mod tests {
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
-            print_invite(&offered_relay_opened, false, false, &mut out, &mut err),
+            print_invite(
+                &offered_relay_opened,
+                false,
+                PreInviteDisclosure::Unknown,
+                &mut out,
+                &mut err
+            ),
             SUCCESS
         );
         let stderr = said(&err);
@@ -1740,12 +1781,18 @@ mod tests {
                 .matches(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE)
                 .count(),
             1,
-            "turning the listener on prints disclosure even on a relay-only invite: {stderr}"
+            "turning the listener on prints disclosure when pre-check was unavailable: {stderr}"
         );
 
         let (mut out2, mut err2) = (Vec::new(), Vec::new());
         assert_eq!(
-            print_invite(&offered_relay_opened, false, true, &mut out2, &mut err2),
+            print_invite(
+                &offered_relay_opened,
+                false,
+                PreInviteDisclosure::PrintedBefore,
+                &mut out2,
+                &mut err2
+            ),
             SUCCESS
         );
         assert!(
@@ -1764,16 +1811,10 @@ mod tests {
             opens_network_listener: true,
         };
         let (mut out3, mut err3) = (Vec::new(), Vec::new());
-        let disclosed = disclose_before_invite(&starting_off_with_network_listener, &mut err3);
-        assert!(disclosed);
+        let pre = disclose_before_invite(&starting_off_with_network_listener, &mut err3);
+        assert_eq!(pre, PreInviteDisclosure::PrintedBefore);
         assert_eq!(
-            print_invite(
-                &offered_relay_opened,
-                false,
-                disclosed,
-                &mut out3,
-                &mut err3
-            ),
+            print_invite(&offered_relay_opened, false, pre, &mut out3, &mut err3),
             SUCCESS
         );
         let stderr3 = said(&err3);
@@ -1796,8 +1837,8 @@ mod tests {
         );
 
         // When serving starts off and the network listener is explicitly opted
-        // out (or bound to loopback), no network disclosure is printed before
-        // issuance.
+        // out (or non-reachable), neither pre-check nor post-issuance prints
+        // open-listener disclosure even when Serving turns on for relay/WSL.
         let listener_opted_out = crate::protocol::ServingStanding {
             enabled: false,
             listener: crate::protocol::ListenerState::Off,
@@ -1805,8 +1846,17 @@ mod tests {
             discovery: true,
             opens_network_listener: false,
         };
-        let mut err4 = Vec::new();
-        assert!(!disclose_before_invite(&listener_opted_out, &mut err4));
-        assert!(said(&err4).is_empty());
+        let (mut out4, mut err4) = (Vec::new(), Vec::new());
+        let pre4 = disclose_before_invite(&listener_opted_out, &mut err4);
+        assert_eq!(pre4, PreInviteDisclosure::ListenerOptedOut);
+        assert_eq!(
+            print_invite(&offered_relay_opened, false, pre4, &mut out4, &mut err4),
+            SUCCESS
+        );
+        assert!(
+            !said(&err4).contains(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE),
+            "opted-out listener must not print open-listener disclosure even when Serving turns on: {}",
+            said(&err4)
+        );
     }
 }
