@@ -456,6 +456,123 @@ impl Connection {
         this
     }
 
+    /// Poll an in-flight asynchronous crypto handshake operation (such as suspended TLS signing).
+    ///
+    /// Returns `true` when handshake state advanced or closed due to error, indicating the driver
+    /// should transmit queued packets, update timers, and forward events.
+    pub fn poll_crypto(&mut self, now: Instant, cx: &mut core::task::Context<'_>) -> bool {
+        if self.state.is_closed() {
+            return false;
+        }
+        match self.crypto_state.session.poll_handshake(cx) {
+            core::task::Poll::Pending | core::task::Poll::Ready(Ok(false)) => false,
+            core::task::Poll::Ready(Ok(true)) => {
+                self.write_crypto();
+                if self.state.is_handshake() && !self.crypto_state.session.is_handshaking() {
+                    let local_cid = self.handshake_cid;
+                    let remote_cid = self.remote_handshake_cid;
+                    if let Err(err) =
+                        self.complete_handshake(now, PathId::ZERO, local_cid, remote_cid)
+                    {
+                        self.fail_handshake_transport(now, err);
+                    }
+                }
+                true
+            }
+            core::task::Poll::Ready(Err(err)) => {
+                self.fail_handshake_transport(now, err);
+                true
+            }
+        }
+    }
+
+    fn fail_handshake_transport(&mut self, now: Instant, err: TransportError) {
+        debug!("closing connection due to async crypto error: {}", err);
+        let was_closed = self.state.is_closed();
+        self.state.move_to_closed(err);
+        if !was_closed && self.state.is_closed() {
+            self.close_common();
+            if !self.state.is_drained() {
+                self.set_close_timer(now);
+            }
+        }
+        if matches!(self.state.as_type(), StateType::Closed) {
+            self.connection_close_pending = true;
+        }
+    }
+
+    fn complete_handshake(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        local_cid: ConnectionId,
+        remote_cid: ConnectionId,
+    ) -> Result<(), TransportError> {
+        if self.side.is_client() {
+            // Client-only because server params were set from the client's Initial
+            let params = self
+                .crypto_state
+                .session
+                .transport_parameters()?
+                .ok_or_else(|| {
+                    TransportError::new(
+                        TransportErrorCode::crypto(0x6d),
+                        "transport parameters missing".to_owned(),
+                    )
+                })?;
+
+            if self.has_0rtt() {
+                if !self.crypto_state.session.early_data_accepted().unwrap() {
+                    debug_assert!(self.side.is_client());
+                    debug!("0-RTT rejected");
+                    self.crypto_state.accepted_0rtt = false;
+                    self.streams.zero_rtt_rejected();
+
+                    // Discard already-queued frames
+                    self.spaces[SpaceId::Data].pending = Retransmits::default();
+
+                    // Discard 0-RTT packets
+                    let sent_packets = mem::take(
+                        &mut self.spaces[SpaceId::Data].for_path(path_id).sent_packets,
+                    );
+                    for packet in sent_packets.into_values() {
+                        self.paths
+                            .get_mut(&path_id)
+                            .unwrap()
+                            .remove_in_flight(&packet);
+                    }
+                } else {
+                    self.crypto_state.accepted_0rtt = true;
+                    params.validate_resumption_from(&self.peer_params)?;
+                }
+            }
+            if let Some(token) = params.stateless_reset_token {
+                let remote = self.path_data(path_id).network_path.remote;
+                debug_assert!(!self.state.is_drained()); // requirement for endpoint events, checked above
+                self.endpoint_events
+                    .push_back(EndpointEventInner::ResetToken(path_id, remote, token));
+            }
+            self.handle_peer_params(params, local_cid, remote_cid, now)?;
+            self.issue_first_cids(now);
+        } else {
+            // Server-only
+            self.spaces[SpaceId::Data].pending.handshake_done = true;
+            self.discard_space(now, SpaceKind::Handshake);
+            self.events.push_back(Event::HandshakeConfirmed);
+            trace!("handshake confirmed");
+        }
+
+        self.events.push_back(Event::Connected);
+        self.state.move_to_established();
+        trace!("established");
+
+        // Multipath can only be enabled after the state has reached Established.
+        // So this can not happen any earlier.
+        self.issue_first_path_cids(now);
+        self.rearm_path_max_idle_timer(now, self.highest_space, path_id);
+        Ok(())
+    }
+
     /// Returns the next time at which `handle_timeout` should be called
     ///
     /// The value returned may change after:
@@ -4767,68 +4884,7 @@ impl Connection {
                     return Ok(());
                 }
 
-                if self.side.is_client() {
-                    // Client-only because server params were set from the client's Initial
-                    let params = self
-                        .crypto_state
-                        .session
-                        .transport_parameters()?
-                        .ok_or_else(|| {
-                            TransportError::new(
-                                TransportErrorCode::crypto(0x6d),
-                                "transport parameters missing".to_owned(),
-                            )
-                        })?;
-
-                    if self.has_0rtt() {
-                        if !self.crypto_state.session.early_data_accepted().unwrap() {
-                            debug_assert!(self.side.is_client());
-                            debug!("0-RTT rejected");
-                            self.crypto_state.accepted_0rtt = false;
-                            self.streams.zero_rtt_rejected();
-
-                            // Discard already-queued frames
-                            self.spaces[SpaceId::Data].pending = Retransmits::default();
-
-                            // Discard 0-RTT packets
-                            let sent_packets = mem::take(
-                                &mut self.spaces[SpaceId::Data].for_path(path_id).sent_packets,
-                            );
-                            for packet in sent_packets.into_values() {
-                                self.paths
-                                    .get_mut(&path_id)
-                                    .unwrap()
-                                    .remove_in_flight(&packet);
-                            }
-                        } else {
-                            self.crypto_state.accepted_0rtt = true;
-                            params.validate_resumption_from(&self.peer_params)?;
-                        }
-                    }
-                    if let Some(token) = params.stateless_reset_token {
-                        let remote = self.path_data(path_id).network_path.remote;
-                        debug_assert!(!self.state.is_drained()); // requirement for endpoint events, checked above
-                        self.endpoint_events
-                            .push_back(EndpointEventInner::ResetToken(path_id, remote, token));
-                    }
-                    self.handle_peer_params(params, local_cid, remote_cid, now)?;
-                    self.issue_first_cids(now);
-                } else {
-                    // Server-only
-                    self.spaces[SpaceId::Data].pending.handshake_done = true;
-                    self.discard_space(now, SpaceKind::Handshake);
-                    self.events.push_back(Event::HandshakeConfirmed);
-                    trace!("handshake confirmed");
-                }
-
-                self.events.push_back(Event::Connected);
-                self.state.move_to_established();
-                trace!("established");
-
-                // Multipath can only be enabled after the state has reached Established.
-                // So this can not happen any earlier.
-                self.issue_first_path_cids(now);
-                self.rearm_path_max_idle_timer(now, self.highest_space, path_id);
+                self.complete_handshake(now, path_id, local_cid, remote_cid)?;
                 Ok(())
             }
             Header::Initial(InitialHeader {
@@ -6712,6 +6768,7 @@ impl Connection {
 
     fn close_common(&mut self) {
         trace!("connection closed");
+        self.crypto_state.session.cancel_handshake();
         self.timers.reset();
     }
 

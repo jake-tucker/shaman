@@ -246,6 +246,7 @@ jobs:
             docs/validation/1175-ios-lan-discovery-checklist.md \
             docs/validation/1177-phase-1-pairing-cutover.md \
             docs/validation/phase-1-addressing-and-discovery.md \
+            docs/validation/phase-2-direct-http3.md \
             docs/validation/templates/phase-validation-report.md \
             docs/validation/fixtures/*.json \
             docs/validation/baselines/*.json
@@ -373,6 +374,15 @@ jobs:
       - name: Test isolated QUIC TLS boundary
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET"
+
+      # Explicitly require the QUIC dependency regressions (separate Initial/Retry suite,
+      # exact encryption-level forwarding, 16-strategy matrix, and non-blocking signing
+      # suspension + shared TCP/QUIC admission under held signers) on every platform (#1181, #1182).
+      - name: Verify QUIC TLS and suspended signing dependency regressions
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
+            -E 'binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission)'
 
       # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
       # combinations plus all unstable-2 relay proof tests on every platform.

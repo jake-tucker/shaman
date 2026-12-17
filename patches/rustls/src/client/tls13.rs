@@ -7,12 +7,13 @@ use subtle::ConstantTimeEq;
 
 use super::client_conn::ClientConnectionData;
 use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
-use crate::check::inappropriate_handshake_message;
+use crate::check::{inappropriate_handshake_message, inappropriate_message};
 use crate::client::common::{ClientAuthDetails, ClientHelloDetails, ServerCertDetails};
 use crate::client::ech::{self, EchState, EchStatus};
 use crate::client::{ClientConfig, ClientSessionStore, hs};
 use crate::common_state::{
-    CommonState, HandshakeFlightTls13, HandshakeKind, KxState, Protocol, Side, State,
+    CommonState, HandshakeFlightTls13, HandshakeKind, KxState, PollSigningOutcome, Protocol, Side,
+    State,
 };
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
@@ -36,7 +37,7 @@ use crate::msgs::handshake::{
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist::{self, Retrieved};
-use crate::sign::{CertifiedKey, Signer};
+use crate::sign::{CertifiedKey, PendingSign, SignOperation, Signer};
 use crate::suites::PartiallyExtractedSecrets;
 use crate::sync::Arc;
 use crate::tls13::key_schedule::{
@@ -1366,20 +1367,40 @@ fn emit_certificate_tls13(
     )));
 }
 
-fn emit_certverify_tls13(
+fn append_certverify_tls13(
     flight: &mut HandshakeFlightTls13<'_>,
-    signer: &dyn Signer,
-) -> Result<(), Error> {
-    let message = construct_client_verify_message(&flight.transcript.current_hash());
-
-    let scheme = signer.scheme();
-    let sig = signer.sign(message.as_ref())?;
+    scheme: SignatureScheme,
+    sig: Vec<u8>,
+) {
     let dss = DigitallySignedStruct::new(scheme, sig);
 
     flight.add(HandshakeMessagePayload(
         HandshakePayload::CertificateVerify(dss),
     ));
-    Ok(())
+}
+
+fn start_certverify_tls13(
+    flight: &mut HandshakeFlightTls13<'_>,
+    common: &mut CommonState,
+    signer: &dyn Signer,
+) -> Result<Option<(SignatureScheme, Box<dyn PendingSign>)>, Error> {
+    let message = construct_client_verify_message(&flight.transcript.current_hash());
+
+    let scheme = signer.scheme();
+    match signer.start_sign(message.as_ref()) {
+        SignOperation::Ready(Ok(sig)) => {
+            append_certverify_tls13(flight, scheme, sig);
+            Ok(None)
+        }
+        SignOperation::Ready(Err(err)) => {
+            if common.is_quic() {
+                Err(common.send_fatal_alert(AlertDescription::InternalError, err))
+            } else {
+                Err(err)
+            }
+        }
+        SignOperation::Pending(pending) => Ok(Some((scheme, pending))),
+    }
 }
 
 fn emit_finished_tls13(flight: &mut HandshakeFlightTls13<'_>, verify_data: &crypto::hmac::Tag) {
@@ -1497,74 +1518,206 @@ impl State<ClientConnectionData> for ExpectFinished {
                     } else {
                         emit_certificate_tls13(&mut flight, Some(&certkey), auth_context);
                     }
-                    emit_certverify_tls13(&mut flight, signer.as_ref())?;
+                    if let Some((scheme, pending)) =
+                        start_certverify_tls13(&mut flight, cx.common, signer.as_ref())?
+                    {
+                        let flight_body = flight.into_body();
+                        return Ok(Box::new(AwaitClientSignature {
+                            config: st.config,
+                            server_name: st.server_name,
+                            randoms: st.randoms,
+                            suite: st.suite,
+                            transcript: st.transcript,
+                            flight_body,
+                            hash_after_handshake,
+                            key_schedule: st.key_schedule,
+                            kx_group: st.kx_group,
+                            cert_verified: st.cert_verified,
+                            sig_verified: st.sig_verified,
+                            fin_verified: fin,
+                            ech_retry_configs: st.ech_retry_configs,
+                            scheme,
+                            pending,
+                        }));
+                    }
                 }
             }
         }
 
-        let (key_schedule_pre_finished, verify_data) = st
-            .key_schedule
-            .into_pre_finished_client_traffic(
-                hash_after_handshake,
-                flight.transcript.current_hash(),
-                &*st.config.key_log,
-                &st.randoms.client,
-            );
-
-        emit_finished_tls13(&mut flight, &verify_data);
-        flight.finish(cx.common);
-
-        // Remember what KX group the server liked for next time.
-        st.config
-            .resumption
-            .store
-            .set_kx_hint(st.server_name.clone(), st.kx_group);
-
-        /* We're now sure this server supports TLS1.3.  But if we run out of TLS1.3 tickets
-         * when connecting to it again, we definitely don't want to attempt a TLS1.2 resumption. */
-        st.config
-            .resumption
-            .store
-            .remove_tls12_session(&st.server_name);
-
-        /* Now move to our application traffic keys. */
-        cx.common.check_aligned_handshake()?;
-        let (key_schedule, resumption) =
-            key_schedule_pre_finished.into_traffic(cx.common, st.transcript.current_hash());
-
-        // Now that we've reached the end of the normal handshake we must enforce ECH acceptance by
-        // sending an alert and returning an error (potentially with retry configs) if the server
-        // did not accept our ECH offer. This must happen before the connection is made available
-        // for application data, since the server has only been authenticated for the ECH config's
-        // `public_name`.
-        if cx.data.ech_status == EchStatus::Rejected {
-            return Err(ech::fatal_alert_required(st.ech_retry_configs, cx.common));
-        }
-
-        cx.common
-            .start_traffic(&mut cx.sendable_plaintext);
-
-        let st = ExpectTraffic {
-            config: st.config.clone(),
-            session_storage: st.config.resumption.store.clone(),
-            server_name: st.server_name,
-            suite: st.suite,
-            key_schedule,
-            resumption,
-            _cert_verified: st.cert_verified,
-            _sig_verified: st.sig_verified,
-            _fin_verified: fin,
-        };
-
-        Ok(match cx.common.is_quic() {
-            true => Box::new(ExpectQuicTraffic(st)),
-            false => Box::new(st),
-        })
+        let flight_body = flight.into_body();
+        finish_client_flight(
+            st.config,
+            st.server_name,
+            st.randoms,
+            st.suite,
+            st.transcript,
+            flight_body,
+            hash_after_handshake,
+            st.key_schedule,
+            st.kx_group,
+            st.cert_verified,
+            st.sig_verified,
+            fin,
+            st.ech_retry_configs,
+            cx,
+        )
     }
 
     fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
         self
     }
+}
+
+struct AwaitClientSignature {
+    config: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    randoms: ConnectionRandoms,
+    suite: &'static Tls13CipherSuite,
+    transcript: HandshakeHash,
+    flight_body: Vec<u8>,
+    hash_after_handshake: crypto::hash::Output,
+    key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
+    cert_verified: verify::ServerCertVerified,
+    sig_verified: verify::HandshakeSignatureValid,
+    fin_verified: verify::FinishedMessageVerified,
+    ech_retry_configs: Option<Vec<EchConfigPayload>>,
+    scheme: SignatureScheme,
+    pending: Box<dyn PendingSign>,
+}
+
+impl State<ClientConnectionData> for AwaitClientSignature {
+    fn handle<'m>(
+        self: Box<Self>,
+        _cx: &mut ClientContext<'_>,
+        m: Message<'m>,
+    ) -> hs::NextStateOrError<'m>
+    where
+        Self: 'm,
+    {
+        Err(inappropriate_message(&m.payload, &[ContentType::Handshake]))
+    }
+
+    fn is_awaiting_signing(&self) -> bool {
+        true
+    }
+
+    fn poll_signing(
+        mut self: Box<Self>,
+        cx: &mut ClientContext<'_>,
+        task_cx: &mut core::task::Context<'_>,
+    ) -> Result<PollSigningOutcome<ClientConnectionData>, Error> {
+        let sig = match self.pending.poll_sign(task_cx) {
+            core::task::Poll::Pending => return Ok(PollSigningOutcome::Pending(self)),
+            core::task::Poll::Ready(Ok(sig)) => sig,
+            core::task::Poll::Ready(Err(err)) => {
+                return Err(cx
+                    .common
+                    .send_fatal_alert(AlertDescription::InternalError, err));
+            }
+        };
+
+        let mut flight = HandshakeFlightTls13::from_parts(&mut self.transcript, self.flight_body);
+        append_certverify_tls13(&mut flight, self.scheme, sig);
+        let flight_body = flight.into_body();
+        let next = finish_client_flight(
+            self.config,
+            self.server_name,
+            self.randoms,
+            self.suite,
+            self.transcript,
+            flight_body,
+            self.hash_after_handshake,
+            self.key_schedule,
+            self.kx_group,
+            self.cert_verified,
+            self.sig_verified,
+            self.fin_verified,
+            self.ech_retry_configs,
+            cx,
+        )?;
+        Ok(PollSigningOutcome::Ready(next.into_owned()))
+    }
+
+    fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_client_flight(
+    config: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    randoms: ConnectionRandoms,
+    suite: &'static Tls13CipherSuite,
+    mut transcript: HandshakeHash,
+    flight_body: Vec<u8>,
+    hash_after_handshake: crypto::hash::Output,
+    key_schedule: KeyScheduleHandshake,
+    kx_group: NamedGroup,
+    cert_verified: verify::ServerCertVerified,
+    sig_verified: verify::HandshakeSignatureValid,
+    fin_verified: verify::FinishedMessageVerified,
+    ech_retry_configs: Option<Vec<EchConfigPayload>>,
+    cx: &mut ClientContext<'_>,
+) -> hs::NextStateOrError<'static> {
+    let mut flight = HandshakeFlightTls13::from_parts(&mut transcript, flight_body);
+    let (key_schedule_pre_finished, verify_data) = key_schedule.into_pre_finished_client_traffic(
+        hash_after_handshake,
+        flight.transcript.current_hash(),
+        &*config.key_log,
+        &randoms.client,
+    );
+
+    emit_finished_tls13(&mut flight, &verify_data);
+    flight.finish(cx.common);
+
+    // Remember what KX group the server liked for next time.
+    config
+        .resumption
+        .store
+        .set_kx_hint(server_name.clone(), kx_group);
+
+    /* We're now sure this server supports TLS1.3.  But if we run out of TLS1.3 tickets
+     * when connecting to it again, we definitely don't want to attempt a TLS1.2 resumption. */
+    config
+        .resumption
+        .store
+        .remove_tls12_session(&server_name);
+
+    /* Now move to our application traffic keys. */
+    cx.common.check_aligned_handshake()?;
+    let (key_schedule, resumption) =
+        key_schedule_pre_finished.into_traffic(cx.common, transcript.current_hash());
+
+    // Now that we've reached the end of the normal handshake we must enforce ECH acceptance by
+    // sending an alert and returning an error (potentially with retry configs) if the server
+    // did not accept our ECH offer. This must happen before the connection is made available
+    // for application data, since the server has only been authenticated for the ECH config's
+    // `public_name`.
+    if cx.data.ech_status == EchStatus::Rejected {
+        return Err(ech::fatal_alert_required(ech_retry_configs, cx.common));
+    }
+
+    cx.common
+        .start_traffic(&mut cx.sendable_plaintext);
+
+    let st = ExpectTraffic {
+        config: config.clone(),
+        session_storage: config.resumption.store.clone(),
+        server_name,
+        suite,
+        key_schedule,
+        resumption,
+        _cert_verified: cert_verified,
+        _sig_verified: sig_verified,
+        _fin_verified: fin_verified,
+    };
+
+    Ok(match cx.common.is_quic() {
+        true => Box::new(ExpectQuicTraffic(st)),
+        false => Box::new(st),
+    })
 }
 
 // -- Traffic transit state (TLS1.3) --

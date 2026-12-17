@@ -930,6 +930,15 @@ impl IoState {
     }
 }
 
+pub(crate) enum PollSigningOutcome<Data> {
+    /// No asynchronous signing operation is in progress; state is unchanged.
+    NotWaiting(Box<dyn State<Data>>),
+    /// Signing is still pending; the task waker has been registered.
+    Pending(Box<dyn State<Data>>),
+    /// Signing finished and the handshake advanced to the next state.
+    Ready(Box<dyn State<Data>>),
+}
+
 pub(crate) trait State<Data>: Send + Sync {
     fn handle<'m>(
         self: Box<Self>,
@@ -938,6 +947,18 @@ pub(crate) trait State<Data>: Send + Sync {
     ) -> Result<Box<dyn State<Data> + 'm>, Error>
     where
         Self: 'm;
+
+    fn poll_signing(
+        self: Box<Self>,
+        _cx: &mut Context<'_, Data>,
+        _task_cx: &mut core::task::Context<'_>,
+    ) -> Result<PollSigningOutcome<Data>, Error> {
+        Ok(PollSigningOutcome::NotWaiting(self.into_owned()))
+    }
+
+    fn is_awaiting_signing(&self) -> bool {
+        false
+    }
 
     fn export_keying_material(
         &self,
@@ -1121,6 +1142,14 @@ impl<'a, const TLS13: bool> HandshakeFlight<'a, TLS13> {
             transcript,
             body: Vec::new(),
         }
+    }
+
+    pub(crate) fn from_parts(transcript: &'a mut HandshakeHash, body: Vec<u8>) -> Self {
+        Self { transcript, body }
+    }
+
+    pub(crate) fn into_body(self) -> Vec<u8> {
+        self.body
     }
 
     pub(crate) fn add(&mut self, hs: HandshakeMessagePayload<'_>) {

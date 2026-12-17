@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Debug;
+use core::task::{Context, Poll};
 
 use pki_types::{AlgorithmIdentifier, CertificateDer, PrivateKeyDer, SubjectPublicKeyInfoDer};
 
@@ -73,6 +74,20 @@ pub trait SigningKey: Debug + Send + Sync {
     fn algorithm(&self) -> SignatureAlgorithm;
 }
 
+/// An in-flight asynchronous TLS 1.3 handshake signature operation.
+pub trait PendingSign: Debug + Send + Sync {
+    /// Polls the signature operation for completion.
+    fn poll_sign(&mut self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>, Error>>;
+}
+
+/// Outcome of initiating a TLS 1.3 handshake signature operation.
+pub enum SignOperation {
+    /// Signature completed synchronously (or failed immediately).
+    Ready(Result<Vec<u8>, Error>),
+    /// Signature was submitted asynchronously; resume by polling once woken.
+    Pending(Box<dyn PendingSign>),
+}
+
 /// A thing that can sign a message.
 pub trait Signer: Debug + Send + Sync {
     /// Signs `message` using the selected scheme.
@@ -82,6 +97,15 @@ pub trait Signer: Debug + Send + Sync {
     ///
     /// The returned signature format is also defined by [`Self::scheme()`].
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error>;
+
+    /// Initiates signing `message` using the selected scheme.
+    ///
+    /// Asynchronous signers may return [`SignOperation::Pending`] so a QUIC TLS 1.3
+    /// handshake suspends cleanly without holding endpoint or connection locks.
+    /// The default implementation delegates synchronously to [`Self::sign()`].
+    fn start_sign(&self, message: &[u8]) -> SignOperation {
+        SignOperation::Ready(self.sign(message))
+    }
 
     /// Reveals which scheme will be used when you call [`Self::sign()`].
     fn scheme(&self) -> SignatureScheme;

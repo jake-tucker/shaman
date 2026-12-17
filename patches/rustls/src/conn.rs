@@ -7,7 +7,9 @@ use std::io;
 
 use kernel::KernelConnection;
 
-use crate::common_state::{CommonState, Context, DEFAULT_BUFFER_LIMIT, IoState, State};
+use crate::common_state::{
+    CommonState, Context, DEFAULT_BUFFER_LIMIT, IoState, PollSigningOutcome, State,
+};
 use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
 use crate::error::{Error, PeerMisbehaved};
 use crate::log::trace;
@@ -972,6 +974,55 @@ impl<Data> ConnectionCore<Data> {
         deframer_buffer.discard(buffer_progress.take_discard());
         self.state = Ok(state);
         Ok(self.common_state.current_io_state())
+    }
+
+    pub(crate) fn is_awaiting_signing(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_ok_and(|state| state.is_awaiting_signing())
+    }
+
+    pub(crate) fn poll_signing(
+        &mut self,
+        sendable_plaintext: &mut ChunkVecBuffer,
+        task_cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<bool, Error>> {
+        let state = match mem::replace(&mut self.state, Err(Error::HandshakeNotComplete)) {
+            Ok(state) => state,
+            Err(e) => {
+                self.state = Err(e.clone());
+                return core::task::Poll::Ready(Err(e));
+            }
+        };
+        let mut cx = Context {
+            common: &mut self.common_state,
+            data: &mut self.data,
+            sendable_plaintext: Some(sendable_plaintext),
+        };
+        match state.poll_signing(&mut cx, task_cx) {
+            Ok(PollSigningOutcome::NotWaiting(state)) => {
+                self.state = Ok(state);
+                core::task::Poll::Ready(Ok(false))
+            }
+            Ok(PollSigningOutcome::Pending(state)) => {
+                self.state = Ok(state);
+                core::task::Poll::Pending
+            }
+            Ok(PollSigningOutcome::Ready(next)) => {
+                self.state = Ok(next);
+                core::task::Poll::Ready(Ok(true))
+            }
+            Err(err) => {
+                self.state = Err(err.clone());
+                core::task::Poll::Ready(Err(err))
+            }
+        }
+    }
+
+    pub(crate) fn cancel_signing(&mut self) {
+        if self.is_awaiting_signing() {
+            self.state = Err(Error::General("signing cancelled".into()));
+        }
     }
 
     /// Pull a message out of the deframer and send any messages that need to be sent as a result.

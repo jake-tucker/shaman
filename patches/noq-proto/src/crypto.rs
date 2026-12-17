@@ -100,6 +100,25 @@ pub trait Session: Send + Sync + 'static {
     /// keys to encrypt data with.
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys>;
 
+    /// Poll an in-flight asynchronous handshake operation (such as suspended TLS signing).
+    ///
+    /// Returns:
+    /// - `Poll::Ready(Ok(false))`: no asynchronous handshake work is suspended.
+    /// - `Poll::Ready(Ok(true))`: asynchronous handshake work completed and the caller must
+    ///   call [`Self::write_handshake`] and re-check [`Self::is_handshaking`].
+    /// - `Poll::Ready(Err(err))`: asynchronous handshake work failed fatally.
+    /// - `Poll::Pending`: still awaiting wakeup (`cx.waker()` has been registered).
+    fn poll_handshake(
+        &mut self,
+        _cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Result<bool, TransportError>> {
+        core::task::Poll::Ready(Ok(false))
+    }
+
+    /// Cancel any in-flight asynchronous handshake operation immediately when the connection
+    /// closes or is abandoned.
+    fn cancel_handshake(&mut self) {}
+
     /// Compute keys for the next key update
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>>;
 

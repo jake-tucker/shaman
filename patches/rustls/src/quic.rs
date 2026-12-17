@@ -112,6 +112,40 @@ mod connection {
             }
         }
 
+        /// Returns `true` while this QUIC TLS 1.3 handshake is suspended awaiting an
+        /// asynchronous signature operation.
+        pub fn is_awaiting_signing(&self) -> bool {
+            match self {
+                Self::Client(conn) => conn.is_awaiting_signing(),
+                Self::Server(conn) => conn.is_awaiting_signing(),
+            }
+        }
+
+        /// Polls an in-flight asynchronous TLS 1.3 signature operation.
+        ///
+        /// Returns `Poll::Ready(Ok(true))` once signing completed and queued new handshake
+        /// flight bytes/keys for [`Self::write_hs`], `Poll::Ready(Ok(false))` if no signing
+        /// operation is suspended, `Poll::Pending` while still awaiting wakeup, or
+        /// `Poll::Ready(Err(_))` if signing failed fatally.
+        pub fn poll_signing(
+            &mut self,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<bool, Error>> {
+            match self {
+                Self::Client(conn) => conn.poll_signing(cx),
+                Self::Server(conn) => conn.poll_signing(cx),
+            }
+        }
+
+        /// Cancels any suspended asynchronous signing operation immediately, dropping the
+        /// pending signer handle.
+        pub fn cancel_signing(&mut self) {
+            match self {
+                Self::Client(conn) => conn.cancel_signing(),
+                Self::Server(conn) => conn.cancel_signing(),
+            }
+        }
+
         /// Derives key material from the agreed connection secrets.
         ///
         /// This function fills in `output` with `output.len()` bytes of key
@@ -533,6 +567,25 @@ mod connection {
         /// Check after `read_hs` returns `Err(_)`.
         pub fn alert(&self) -> Option<AlertDescription> {
             self.core.common_state.quic.alert
+        }
+
+        /// Returns `true` while this QUIC TLS 1.3 handshake is suspended awaiting an
+        /// asynchronous signature operation.
+        pub fn is_awaiting_signing(&self) -> bool {
+            self.core.is_awaiting_signing()
+        }
+
+        /// Polls an in-flight asynchronous TLS 1.3 signature operation.
+        pub fn poll_signing(
+            &mut self,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Result<bool, Error>> {
+            self.core.poll_signing(&mut self.sendable_plaintext, cx)
+        }
+
+        /// Cancels any suspended asynchronous signing operation immediately.
+        pub fn cancel_signing(&mut self) {
+            self.core.cancel_signing();
         }
     }
 

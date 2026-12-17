@@ -10,7 +10,7 @@ use super::hs::{self, HandshakeHashOrBuffer, ServerContext};
 use super::server_conn::ServerConnectionData;
 use crate::check::{inappropriate_handshake_message, inappropriate_message};
 use crate::common_state::{
-    CommonState, HandshakeFlightTls13, HandshakeKind, Protocol, Side, State,
+    CommonState, HandshakeFlightTls13, HandshakeKind, PollSigningOutcome, Protocol, Side, State,
 };
 use crate::conn::ConnectionRandoms;
 use crate::conn::kernel::{Direction, KernelContext, KernelState};
@@ -412,96 +412,204 @@ mod client_hello {
                 } else {
                     emit_certificate_tls13(&mut flight, server_key.get_cert(), ocsp_response);
                 }
-                emit_certificate_verify_tls13(
+                if let Some((scheme, pending)) = start_certificate_verify_tls13(
                     &mut flight,
                     cx.common,
                     server_key.get_key(),
                     &sigschemes_ext,
-                )?;
+                )? {
+                    let flight_body = flight.into_body();
+                    return Ok(Box::new(AwaitServerSignature {
+                        config: self.config,
+                        transcript: self.transcript,
+                        flight_body,
+                        randoms: self.randoms,
+                        suite: self.suite,
+                        key_schedule,
+                        send_tickets: self.send_tickets,
+                        doing_early_data,
+                        doing_client_auth: client_auth,
+                        scheme,
+                        pending,
+                    }));
+                }
                 client_auth
             } else {
                 false
             };
 
-            // If we're not doing early data, then the next messages we receive
-            // are encrypted with the handshake keys.
-            match doing_early_data {
-                EarlyDataDecision::Disabled => {
-                    key_schedule.set_handshake_decrypter(None, cx.common);
-                    cx.data.early_data.reject();
+            let flight_body = flight.into_body();
+            finish_server_flight(
+                self.config,
+                self.transcript,
+                flight_body,
+                self.randoms,
+                self.suite,
+                key_schedule,
+                self.send_tickets,
+                doing_early_data,
+                doing_client_auth,
+                cx,
+            )
+        }
+    }
+
+    struct AwaitServerSignature {
+        config: Arc<ServerConfig>,
+        transcript: HandshakeHash,
+        flight_body: Vec<u8>,
+        randoms: ConnectionRandoms,
+        suite: &'static Tls13CipherSuite,
+        key_schedule: KeyScheduleHandshake,
+        send_tickets: usize,
+        doing_early_data: EarlyDataDecision,
+        doing_client_auth: bool,
+        scheme: SignatureScheme,
+        pending: Box<dyn sign::PendingSign>,
+    }
+
+    impl State<ServerConnectionData> for AwaitServerSignature {
+        fn handle<'m>(
+            self: Box<Self>,
+            _cx: &mut ServerContext<'_>,
+            m: Message<'m>,
+        ) -> hs::NextStateOrError<'m>
+        where
+            Self: 'm,
+        {
+            Err(inappropriate_message(&m.payload, &[ContentType::Handshake]))
+        }
+
+        fn is_awaiting_signing(&self) -> bool {
+            true
+        }
+
+        fn poll_signing(
+            mut self: Box<Self>,
+            cx: &mut ServerContext<'_>,
+            task_cx: &mut core::task::Context<'_>,
+        ) -> Result<PollSigningOutcome<ServerConnectionData>, Error> {
+            let sig = match self.pending.poll_sign(task_cx) {
+                core::task::Poll::Pending => return Ok(PollSigningOutcome::Pending(self)),
+                core::task::Poll::Ready(Ok(sig)) => sig,
+                core::task::Poll::Ready(Err(err)) => {
+                    return Err(cx
+                        .common
+                        .send_fatal_alert(AlertDescription::InternalError, err));
                 }
-                EarlyDataDecision::RequestedButRejected => {
-                    debug!(
-                        "Client requested early_data, but not accepted: switching to handshake keys with trial decryption"
-                    );
-                    key_schedule.set_handshake_decrypter(
-                        Some(max_early_data_size(self.config.max_early_data_size)),
-                        cx.common,
-                    );
-                    cx.data.early_data.reject();
-                }
-                EarlyDataDecision::Accepted => {
-                    cx.data
-                        .early_data
-                        .accept(self.config.max_early_data_size as usize);
-                }
+            };
+
+            let mut flight = HandshakeFlightTls13::from_parts(&mut self.transcript, self.flight_body);
+            append_certificate_verify_tls13(&mut flight, self.scheme, sig);
+            let flight_body = flight.into_body();
+            let next = finish_server_flight(
+                self.config,
+                self.transcript,
+                flight_body,
+                self.randoms,
+                self.suite,
+                self.key_schedule,
+                self.send_tickets,
+                self.doing_early_data,
+                self.doing_client_auth,
+                cx,
+            )?;
+            Ok(PollSigningOutcome::Ready(next.into_owned()))
+        }
+
+        fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
+            self
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_server_flight(
+        config: Arc<ServerConfig>,
+        mut transcript: HandshakeHash,
+        flight_body: Vec<u8>,
+        randoms: ConnectionRandoms,
+        suite: &'static Tls13CipherSuite,
+        key_schedule: KeyScheduleHandshake,
+        send_tickets: usize,
+        doing_early_data: EarlyDataDecision,
+        doing_client_auth: bool,
+        cx: &mut ServerContext<'_>,
+    ) -> hs::NextStateOrError<'static> {
+        // If we're not doing early data, then the next messages we receive
+        // are encrypted with the handshake keys.
+        match doing_early_data {
+            EarlyDataDecision::Disabled => {
+                key_schedule.set_handshake_decrypter(None, cx.common);
+                cx.data.early_data.reject();
             }
-
-            cx.common.check_aligned_handshake()?;
-            let key_schedule_traffic =
-                emit_finished_tls13(flight, &self.randoms, cx, key_schedule, &self.config);
-
-            if !doing_client_auth && self.config.send_half_rtt_data {
-                // Application data can be sent immediately after Finished, in one
-                // flight.  However, if client auth is enabled, we don't want to send
-                // application data to an unauthenticated peer.
-                cx.common
-                    .start_outgoing_traffic(&mut cx.sendable_plaintext);
+            EarlyDataDecision::RequestedButRejected => {
+                debug!(
+                    "Client requested early_data, but not accepted: switching to handshake keys with trial decryption"
+                );
+                key_schedule.set_handshake_decrypter(
+                    Some(max_early_data_size(config.max_early_data_size)),
+                    cx.common,
+                );
+                cx.data.early_data.reject();
             }
+            EarlyDataDecision::Accepted => {
+                cx.data
+                    .early_data
+                    .accept(config.max_early_data_size as usize);
+            }
+        }
 
-            if doing_client_auth {
-                if self
-                    .config
-                    .cert_decompressors
-                    .is_empty()
-                {
-                    Ok(Box::new(ExpectCertificate {
-                        config: self.config,
-                        transcript: self.transcript,
-                        suite: self.suite,
-                        key_schedule: key_schedule_traffic,
-                        send_tickets: self.send_tickets,
-                        message_already_in_transcript: false,
-                    }))
-                } else {
-                    Ok(Box::new(ExpectCertificateOrCompressedCertificate {
-                        config: self.config,
-                        transcript: self.transcript,
-                        suite: self.suite,
-                        key_schedule: key_schedule_traffic,
-                        send_tickets: self.send_tickets,
-                    }))
-                }
-            } else if doing_early_data == EarlyDataDecision::Accepted && !cx.common.is_quic() {
-                // Not used for QUIC: RFC 9001 §8.3: Clients MUST NOT send the EndOfEarlyData
-                // message. A server MUST treat receipt of a CRYPTO frame in a 0-RTT packet as a
-                // connection error of type PROTOCOL_VIOLATION.
-                Ok(Box::new(ExpectEarlyData {
-                    config: self.config,
-                    transcript: self.transcript,
-                    suite: self.suite,
+        cx.common.check_aligned_handshake()?;
+        let flight = HandshakeFlightTls13::from_parts(&mut transcript, flight_body);
+        let key_schedule_traffic =
+            emit_finished_tls13(flight, &randoms, cx, key_schedule, &config);
+
+        if !doing_client_auth && config.send_half_rtt_data {
+            // Application data can be sent immediately after Finished, in one
+            // flight.  However, if client auth is enabled, we don't want to send
+            // application data to an unauthenticated peer.
+            cx.common
+                .start_outgoing_traffic(&mut cx.sendable_plaintext);
+        }
+
+        if doing_client_auth {
+            if config.cert_decompressors.is_empty() {
+                Ok(Box::new(ExpectCertificate {
+                    config,
+                    transcript,
+                    suite,
                     key_schedule: key_schedule_traffic,
-                    send_tickets: self.send_tickets,
+                    send_tickets,
+                    message_already_in_transcript: false,
                 }))
             } else {
-                Ok(Box::new(ExpectFinished {
-                    config: self.config,
-                    transcript: self.transcript,
-                    suite: self.suite,
+                Ok(Box::new(ExpectCertificateOrCompressedCertificate {
+                    config,
+                    transcript,
+                    suite,
                     key_schedule: key_schedule_traffic,
-                    send_tickets: self.send_tickets,
+                    send_tickets,
                 }))
             }
+        } else if doing_early_data == EarlyDataDecision::Accepted && !cx.common.is_quic() {
+            // Not used for QUIC: RFC 9001 §8.3: Clients MUST NOT send the EndOfEarlyData
+            // message. A server MUST treat receipt of a CRYPTO frame in a 0-RTT packet as a
+            // connection error of type PROTOCOL_VIOLATION.
+            Ok(Box::new(ExpectEarlyData {
+                config,
+                transcript,
+                suite,
+                key_schedule: key_schedule_traffic,
+                send_tickets,
+            }))
+        } else {
+            Ok(Box::new(ExpectFinished {
+                config,
+                transcript,
+                suite,
+                key_schedule: key_schedule_traffic,
+                send_tickets,
+            }))
         }
     }
 
@@ -806,12 +914,25 @@ mod client_hello {
         flight.add(c);
     }
 
-    fn emit_certificate_verify_tls13(
+    fn append_certificate_verify_tls13(
+        flight: &mut HandshakeFlightTls13<'_>,
+        scheme: SignatureScheme,
+        sig: Vec<u8>,
+    ) {
+        let cv = DigitallySignedStruct::new(scheme, sig);
+
+        let cv = HandshakeMessagePayload(HandshakePayload::CertificateVerify(cv));
+
+        trace!("sending certificate-verify {cv:?}");
+        flight.add(cv);
+    }
+
+    fn start_certificate_verify_tls13(
         flight: &mut HandshakeFlightTls13<'_>,
         common: &mut CommonState,
         signing_key: &dyn sign::SigningKey,
         schemes: &[SignatureScheme],
-    ) -> Result<(), Error> {
+    ) -> Result<Option<(SignatureScheme, Box<dyn sign::PendingSign>)>, Error> {
         let message = construct_server_verify_message(&flight.transcript.current_hash());
 
         let signer = signing_key
@@ -824,15 +945,20 @@ mod client_hello {
             })?;
 
         let scheme = signer.scheme();
-        let sig = signer.sign(message.as_ref())?;
-
-        let cv = DigitallySignedStruct::new(scheme, sig);
-
-        let cv = HandshakeMessagePayload(HandshakePayload::CertificateVerify(cv));
-
-        trace!("sending certificate-verify {cv:?}");
-        flight.add(cv);
-        Ok(())
+        match signer.start_sign(message.as_ref()) {
+            sign::SignOperation::Ready(Ok(sig)) => {
+                append_certificate_verify_tls13(flight, scheme, sig);
+                Ok(None)
+            }
+            sign::SignOperation::Ready(Err(err)) => {
+                if common.is_quic() {
+                    Err(common.send_fatal_alert(AlertDescription::InternalError, err))
+                } else {
+                    Err(err)
+                }
+            }
+            sign::SignOperation::Pending(pending) => Ok(Some((scheme, pending))),
+        }
     }
 
     fn emit_finished_tls13(

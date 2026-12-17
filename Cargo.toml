@@ -77,12 +77,13 @@ members = [
     "crates/shaman-tls",
     "crates/shaman-tui",
 ]
-# Isolated QUIC TLS boundary workspace and its maintained local upstream patches (#1181),
+# Isolated QUIC TLS boundary workspace and its maintained local upstream patches (#1181, #1182),
 # excluded so shipping binaries and root `Cargo.lock` stay untouched until direct HTTP/3 integration.
 exclude = [
     "crates/shaman-quic",
     "patches/rustls",
     "patches/noq-proto",
+    "patches/noq",
 ]
 # The Relay, the protocol it shares with the Server and the way a Relay's address is written beneath it, the protocol
 # every Client shares with the Server, the readers and commands every Client reads a Server with, the model both Clients

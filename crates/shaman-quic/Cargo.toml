@@ -32,6 +32,7 @@ shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
 shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
 tokio = { version = "1.47.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -46,3 +47,4 @@ debug = 0
 # untouched and link zero QUIC dependencies until direct HTTP/3 integration.
 rustls = { path = "../../patches/rustls" }
 noq-proto = { path = "../../patches/noq-proto" }
+noq = { path = "../../patches/noq" }

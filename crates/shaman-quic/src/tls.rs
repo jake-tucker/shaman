@@ -8,6 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context as TaskContext, Poll},
 };
 
 use noq_proto::{
@@ -20,21 +21,18 @@ use rustls::{
     ServerConfig as RustlsServerConfig,
     client::{ResolvesClientCert, Resumption},
     crypto::CryptoProvider,
-    pki_types::ServerName,
+    pki_types::{CertificateDer, ServerName},
     quic::{
         ClientConnection as RustlsQuicClientConnection, Connection as RustlsQuicConnection,
         KeyChange, Secrets, ServerConnection as RustlsQuicServerConnection, Space, Suite, Version,
     },
-    server::{NoServerSessionStorage, ResolvesServerCert},
-    sign::SingleCertAndKey,
+    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    sign::{CertifiedKey, SingleCertAndKey},
 };
-use shaman_identity::{Fingerprint, IdentitySigner};
+use shaman_identity::{Fingerprint, IdentitySigner, SignContext, SignOrigin};
 use shaman_pairing::{
     invite_v2::InviteToken,
-    pq::tls::{
-        ClientEligibility, PqClientVerifier, PqPinnedServerVerifier, certified_client_leaf,
-        certified_server_leaf,
-    },
+    pq::tls::{ClientEligibility, PqClientVerifier, PqPinnedServerVerifier},
 };
 use shaman_tls::{PQ_SIGNATURE_SCHEMES, pq_pairing_provider};
 
@@ -46,6 +44,10 @@ use crate::{
     initial_retry::{
         derive_initial_keys, interpret_quic_v1, quic_v1_initial_suite, quic_v1_retry_tag,
         verify_quic_v1_retry_tag, wrap_rustls_keys, wrap_rustls_packet_keys,
+    },
+    signing::{
+        QuicSignFailureLatch, certified_quic_server_leaf_from_parts, prebuilt_client_leaf,
+        prebuilt_server_leaf,
     },
 };
 
@@ -306,8 +308,18 @@ pub struct QuicHandshakeData {
     pub negotiated_key_exchange_group: Option<NamedGroup>,
 }
 
+#[derive(Clone)]
+enum ClientCertSource {
+    Signer {
+        signer: IdentitySigner,
+        leaf: CertificateDer<'static>,
+    },
+    CustomResolver(Arc<dyn ResolvesClientCert>),
+}
+
 /// Reusable client policy factory that constructs an isolated, per-attempt
-/// [`QuicTlsClientAttempt`] with its own fresh [`PqPinnedServerVerifier`].
+/// [`QuicTlsClientAttempt`] with its own fresh [`PqPinnedServerVerifier`] and
+/// explicit per-job [`SignContext`].
 ///
 /// Mirrors `shaman_pairing::PinnedTls::for_attempt`: no verifier is shared
 /// across dial attempts, resumption is unconditionally disabled, and client
@@ -315,7 +327,7 @@ pub struct QuicHandshakeData {
 #[derive(Clone)]
 pub struct QuicPinnedClient {
     expected_pin: Fingerprint,
-    resolver: Arc<dyn ResolvesClientCert>,
+    cert_source: ClientCertSource,
     suite_policy: QuicCipherSuitePolicy,
     initial: Suite,
 }
@@ -329,10 +341,19 @@ impl QuicPinnedClient {
         enrollment_token: Option<&InviteToken>,
         suite_policy: QuicCipherSuitePolicy,
     ) -> Result<Self, QuicTlsConfigError> {
-        let resolver: Arc<dyn ResolvesClientCert> = Arc::new(SingleCertAndKey::from(
-            certified_client_leaf(signer, enrollment_token),
-        ));
-        Self::with_resolver(expected_pin, resolver, suite_policy)
+        let leaf = prebuilt_client_leaf(signer, enrollment_token);
+        let factory = Self {
+            expected_pin,
+            cert_source: ClientCertSource::Signer {
+                signer: signer.clone(),
+                leaf,
+            },
+            suite_policy,
+            initial: quic_v1_initial_suite(),
+        };
+        // Validate fallibly right away so bad policies fail at construction.
+        let _ = factory.for_attempt()?;
+        Ok(factory)
     }
 
     /// Creates a validated client factory with an explicit client certificate
@@ -344,7 +365,7 @@ impl QuicPinnedClient {
     ) -> Result<Self, QuicTlsConfigError> {
         let factory = Self {
             expected_pin,
-            resolver,
+            cert_source: ClientCertSource::CustomResolver(resolver),
             suite_policy,
             initial: quic_v1_initial_suite(),
         };
@@ -354,15 +375,41 @@ impl QuicPinnedClient {
     }
 
     /// Builds a fresh, single-attempt QUIC TLS client config with a brand-new
-    /// per-attempt [`PqPinnedServerVerifier`].
+    /// per-attempt [`PqPinnedServerVerifier`] and default [`SignOrigin::Local`]
+    /// signing context.
     pub fn for_attempt(&self) -> Result<QuicTlsClientAttempt, QuicTlsConfigError> {
+        self.for_attempt_with_context(SignContext::local())
+    }
+
+    /// Builds a fresh, single-attempt QUIC TLS client config with an explicit
+    /// per-job [`SignContext`] (origin, carried deadline, and cancellation token)
+    /// wired directly to Shaman's non-blocking signing scheduler.
+    ///
+    /// Pass [`SignOrigin::Inbound`] when dialling out to accept a relay-requested
+    /// join so relay requests never claim local signing priority.
+    pub fn for_attempt_with_context(
+        &self,
+        sign_context: SignContext,
+    ) -> Result<QuicTlsClientAttempt, QuicTlsConfigError> {
         let verifier = Arc::new(PqPinnedServerVerifier::new(self.expected_pin));
+        let failure_latch = QuicSignFailureLatch::new();
+        let resolver: Arc<dyn ResolvesClientCert> = match &self.cert_source {
+            ClientCertSource::Signer { signer, leaf } => Arc::new(SingleCertAndKey::from(
+                certified_quic_server_leaf_from_parts(
+                    leaf.clone(),
+                    signer.clone(),
+                    sign_context,
+                    failure_latch.clone(),
+                ),
+            )),
+            ClientCertSource::CustomResolver(resolver) => resolver.clone(),
+        };
         let mut tls = RustlsClientConfig::builder_with_provider(self.suite_policy.provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(verifier.clone())
-            .with_client_cert_resolver(self.resolver.clone());
+            .with_client_cert_resolver(resolver);
         tls.resumption = Resumption::disabled();
         tls.enable_early_data = false;
         tls.enable_sni = false;
@@ -379,6 +426,7 @@ impl QuicPinnedClient {
                 started: AtomicBool::new(false),
             }),
             verifier,
+            failure_latch,
         })
     }
 }
@@ -388,6 +436,7 @@ impl QuicPinnedClient {
 pub struct QuicTlsClientAttempt {
     pub config: Arc<QuicTlsClientConfig>,
     pub verifier: Arc<PqPinnedServerVerifier>,
+    pub(crate) failure_latch: QuicSignFailureLatch,
 }
 
 impl QuicTlsClientAttempt {
@@ -395,12 +444,26 @@ impl QuicTlsClientAttempt {
     pub fn into_noq_client_config(self) -> (noq::ClientConfig, Arc<PqPinnedServerVerifier>) {
         (noq::ClientConfig::new(self.config), self.verifier)
     }
+
+    /// Wraps this attempt's validated TLS configuration into a `noq::ClientConfig`
+    /// with an optional custom [`noq::TransportConfig`].
+    pub fn into_noq_client_config_with_transport(
+        self,
+        transport: Option<Arc<noq::TransportConfig>>,
+    ) -> (noq::ClientConfig, Arc<PqPinnedServerVerifier>) {
+        let mut cfg = noq::ClientConfig::new(self.config);
+        if let Some(transport) = transport {
+            cfg.transport_config(transport);
+        }
+        (cfg, self.verifier)
+    }
 }
 
 /// Validated, single-attempt QUIC v1 client TLS configuration implementing
 /// [`noq_proto::crypto::ClientConfig`].
 ///
-/// Can only be constructed via [`QuicPinnedClient::for_attempt`], ensuring
+/// Can only be constructed via [`QuicPinnedClient::for_attempt`] or
+/// [`QuicPinnedClient::for_attempt_with_context`], ensuring
 /// `Resumption::disabled()`, a fresh per-attempt [`PqPinnedServerVerifier`],
 /// and mandatory client authentication.
 pub struct QuicTlsClientConfig {
@@ -453,6 +516,35 @@ impl crypto::ClientConfig for QuicTlsClientConfig {
     }
 }
 
+/// Default per-connection server certificate resolver that assigns each
+/// incoming QUIC handshake its own independent [`SignOrigin::Inbound`]
+/// [`SignContext`] when accepted without an explicit [`HandshakeSlot`].
+#[derive(Debug)]
+struct PerIncomingInboundCertResolver {
+    signer: IdentitySigner,
+    leaf: CertificateDer<'static>,
+}
+
+impl ResolvesServerCert for PerIncomingInboundCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(certified_quic_server_leaf_from_parts(
+            self.leaf.clone(),
+            self.signer.clone(),
+            SignContext::new(SignOrigin::Inbound),
+            QuicSignFailureLatch::new(),
+        ))
+    }
+}
+
+#[derive(Clone)]
+enum ServerCertSource {
+    Signer {
+        signer: IdentitySigner,
+        leaf: CertificateDer<'static>,
+    },
+    CustomResolver(Arc<dyn ResolvesServerCert>),
+}
+
 /// Validated QUIC v1 server TLS configuration implementing
 /// [`noq_proto::crypto::ServerConfig`].
 #[derive(Clone)]
@@ -460,6 +552,9 @@ pub struct QuicTlsServerConfig {
     inner: Arc<RustlsServerConfig>,
     initial: Suite,
     verifier: Arc<PqClientVerifier>,
+    suite_policy: QuicCipherSuitePolicy,
+    cert_source: ServerCertSource,
+    failure_latch: QuicSignFailureLatch,
 }
 
 impl QuicTlsServerConfig {
@@ -470,9 +565,22 @@ impl QuicTlsServerConfig {
         eligibility: Arc<dyn ClientEligibility>,
         suite_policy: QuicCipherSuitePolicy,
     ) -> Result<Self, QuicTlsConfigError> {
-        let certified = certified_server_leaf(signer);
-        let resolver: Arc<dyn ResolvesServerCert> = Arc::new(SingleCertAndKey::from(certified));
-        Self::with_resolver(resolver, eligibility, suite_policy)
+        let leaf = prebuilt_server_leaf(signer);
+        let resolver: Arc<dyn ResolvesServerCert> = Arc::new(PerIncomingInboundCertResolver {
+            signer: signer.clone(),
+            leaf: leaf.clone(),
+        });
+        Self::build(
+            resolver,
+            ServerCertSource::Signer {
+                signer: signer.clone(),
+                leaf,
+            },
+            Arc::new(PqClientVerifier::new(eligibility)),
+            suite_policy,
+            QuicSignFailureLatch::new(),
+            true,
+        )
     }
 
     /// Builds and fallibly validates a QUIC v1 server TLS config with an
@@ -482,8 +590,25 @@ impl QuicTlsServerConfig {
         eligibility: Arc<dyn ClientEligibility>,
         suite_policy: QuicCipherSuitePolicy,
     ) -> Result<Self, QuicTlsConfigError> {
+        Self::build(
+            cert_resolver.clone(),
+            ServerCertSource::CustomResolver(cert_resolver),
+            Arc::new(PqClientVerifier::new(eligibility)),
+            suite_policy,
+            QuicSignFailureLatch::new(),
+            true,
+        )
+    }
+
+    fn build(
+        cert_resolver: Arc<dyn ResolvesServerCert>,
+        cert_source: ServerCertSource,
+        verifier: Arc<PqClientVerifier>,
+        suite_policy: QuicCipherSuitePolicy,
+        failure_latch: QuicSignFailureLatch,
+        dry_run: bool,
+    ) -> Result<Self, QuicTlsConfigError> {
         let initial = quic_v1_initial_suite();
-        let verifier = Arc::new(PqClientVerifier::new(eligibility));
         let mut tls = RustlsServerConfig::builder_with_provider(suite_policy.provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?
@@ -497,21 +622,56 @@ impl QuicTlsServerConfig {
         validate_server_rustls_config(&tls, initial)?;
         let inner = Arc::new(tls);
 
-        // Dry-run session initialization fallibly at config creation time so
-        // `crypto::ServerConfig::start_session` cannot fail on QUIC v1.
-        RustlsQuicServerConnection::new_with_initial(
-            inner.clone(),
-            Version::V1,
-            Vec::new(),
-            initial,
-        )
-        .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
+        if dry_run {
+            // Dry-run session initialization fallibly at config creation time so
+            // `crypto::ServerConfig::start_session` cannot fail on QUIC v1.
+            RustlsQuicServerConnection::new_with_initial(
+                inner.clone(),
+                Version::V1,
+                Vec::new(),
+                initial,
+            )
+            .map_err(|err| QuicTlsConfigError::RustlsValidation(err.to_string()))?;
+        }
 
         Ok(Self {
             inner,
             initial,
             verifier,
+            suite_policy,
+            cert_source,
+            failure_latch,
         })
+    }
+
+    /// Derives a per-incoming [`QuicTlsServerConfig`] binding `sign_context`
+    /// (origin, carried deadline, and cancellation token) directly to that
+    /// handshake's non-blocking signing job.
+    pub fn for_sign_context(&self, sign_context: SignContext) -> Result<Self, QuicTlsConfigError> {
+        let failure_latch = QuicSignFailureLatch::new();
+        let cert_resolver: Arc<dyn ResolvesServerCert> = match &self.cert_source {
+            ServerCertSource::Signer { signer, leaf } => Arc::new(SingleCertAndKey::from(
+                certified_quic_server_leaf_from_parts(
+                    leaf.clone(),
+                    signer.clone(),
+                    sign_context,
+                    failure_latch.clone(),
+                ),
+            )),
+            ServerCertSource::CustomResolver(resolver) => resolver.clone(),
+        };
+        Self::build(
+            cert_resolver,
+            self.cert_source.clone(),
+            self.verifier.clone(),
+            self.suite_policy,
+            failure_latch,
+            false,
+        )
+    }
+
+    pub(crate) fn failure_latch(&self) -> QuicSignFailureLatch {
+        self.failure_latch.clone()
     }
 
     pub fn rustls_config(&self) -> &Arc<RustlsServerConfig> {
@@ -528,6 +688,19 @@ impl QuicTlsServerConfig {
     /// Wraps this validated TLS configuration into a `noq::ServerConfig`.
     pub fn into_noq_server_config(self) -> noq::ServerConfig {
         noq::ServerConfig::with_crypto(Arc::new(self))
+    }
+
+    /// Wraps this validated TLS configuration into a `noq::ServerConfig` with
+    /// an optional custom [`noq::TransportConfig`].
+    pub fn into_noq_server_config_with_transport(
+        self,
+        transport: Option<Arc<noq::TransportConfig>>,
+    ) -> noq::ServerConfig {
+        let mut cfg = noq::ServerConfig::with_crypto(Arc::new(self));
+        if let Some(transport) = transport {
+            cfg.transport_config(transport);
+        }
+        cfg
     }
 }
 
@@ -574,6 +747,8 @@ impl crypto::ServerConfig for QuicTlsServerConfig {
 ///   `Initial` to `Handshake` once handshake key exchange completes (before
 ///   `write_handshake()` runs) and rejecting any message arriving at an
 ///   incorrect encryption level across frames or concatenated within one frame.
+/// - Non-blocking TLS 1.3 signing suspension and wakeup via `poll_handshake`
+///   and immediate cancellation on close or drop via `cancel_handshake`.
 /// - Zero early data (`early_crypto() == None`).
 /// - Immutable completed connection facts extracted directly from `self.inner`.
 pub struct ShamanQuicTlsSession {
@@ -618,6 +793,26 @@ impl ShamanQuicTlsSession {
             inner: RustlsQuicConnection::Server(conn),
             initial,
             expected_server_pin: None,
+        }
+    }
+
+    /// Returns `true` while this TLS session is suspended awaiting an
+    /// asynchronous signing job.
+    pub fn is_awaiting_signing(&self) -> bool {
+        self.inner.is_awaiting_signing()
+    }
+
+    fn tls_error_to_transport(&self, err: rustls::Error) -> TransportError {
+        if let Some(alert) = self.inner.alert() {
+            let mut transport_err =
+                TransportError::new(TransportErrorCode::crypto(alert.into()), err.to_string());
+            transport_err.crypto = Some(Arc::new(err));
+            transport_err
+        } else {
+            TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                format!("TLS error: {err}"),
+            )
         }
     }
 
@@ -774,21 +969,9 @@ impl crypto::Session for ShamanQuicTlsSession {
             let (chunk, remaining) = self.next_handshake_slice(rest);
             rest = remaining;
 
-            self.inner.read_hs_in_space(chunk, space).map_err(|err| {
-                if let Some(alert) = self.inner.alert() {
-                    let mut transport_err = TransportError::new(
-                        TransportErrorCode::crypto(alert.into()),
-                        err.to_string(),
-                    );
-                    transport_err.crypto = Some(Arc::new(err));
-                    transport_err
-                } else {
-                    TransportError::new(
-                        TransportErrorCode::PROTOCOL_VIOLATION,
-                        format!("TLS error: {err}"),
-                    )
-                }
-            })?;
+            self.inner
+                .read_hs_in_space(chunk, space)
+                .map_err(|err| self.tls_error_to_transport(err))?;
         }
 
         if !self.got_handshake_data
@@ -824,6 +1007,18 @@ impl crypto::Session for ShamanQuicTlsSession {
         Some(wrap_rustls_keys(keys))
     }
 
+    fn poll_handshake(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<bool, TransportError>> {
+        match self.inner.poll_signing(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(progressed)) => Poll::Ready(Ok(progressed)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(self.tls_error_to_transport(err))),
+        }
+    }
+
+    fn cancel_handshake(&mut self) {
+        self.inner.cancel_signing();
+    }
+
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn crypto::PacketKey>>> {
         let secrets = self.next_secrets.as_mut()?;
         Some(wrap_rustls_packet_keys(secrets.next_packet_keys()))
@@ -843,6 +1038,12 @@ impl crypto::Session for ShamanQuicTlsSession {
             .export_keying_material(output, label, Some(context))
             .map_err(|_| ExportKeyingMaterialError)?;
         Ok(())
+    }
+}
+
+impl Drop for ShamanQuicTlsSession {
+    fn drop(&mut self) {
+        self.inner.cancel_signing();
     }
 }
 

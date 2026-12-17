@@ -1042,6 +1042,15 @@ async fn noq_proto_forwards_actual_encryption_levels_over_live_sockets() {
         fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<noq_proto::crypto::Keys> {
             self.inner.write_handshake(buf)
         }
+        fn poll_handshake(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<bool, noq_proto::TransportError>> {
+            self.inner.poll_handshake(cx)
+        }
+        fn cancel_handshake(&mut self) {
+            self.inner.cancel_handshake();
+        }
         fn next_1rtt_keys(
             &mut self,
         ) -> Option<noq_proto::crypto::KeyPair<Box<dyn noq_proto::crypto::PacketKey>>> {

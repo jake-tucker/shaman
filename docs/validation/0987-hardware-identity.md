@@ -16,6 +16,8 @@ legacy P-256 pairings and relay logins across upgrade, `SHAMAN_IDENTITY_STORE=ha
 have been replaced by the clean post-quantum cutover at pairing floor `147` (ADR-0117), the four canonical strategies,
 `shaman-v2-` invites, mutual TLS 1.3 (`X25519MLKEM768` only), and `unstable-2` relay proofs.
 
+- **Phase 2 direct HTTP/3 & native QUIC signer checks**: see [phase-2-direct-http3.md](phase-2-direct-http3.md) for physical native Secure Enclave, TPM 2.0, and software-worker QUIC signing suspension, shared 64-slot admission, and suspend/resume reopen checks (`#1182`, `#1192`).
+
 ---
 
 ## 1. Separation of virtual/CI evidence from physical release sign-off

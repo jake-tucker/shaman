@@ -207,6 +207,15 @@ impl ProtoSession for CorruptFinishedSession {
         }
         keys
     }
+    fn poll_handshake(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<bool, TransportError>> {
+        self.inner.poll_handshake(cx)
+    }
+    fn cancel_handshake(&mut self) {
+        self.inner.cancel_handshake();
+    }
     fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
         self.inner.next_1rtt_keys()
     }

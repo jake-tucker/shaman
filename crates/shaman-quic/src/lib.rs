@@ -1,13 +1,20 @@
 //! Production QUIC v1 mutual TLS 1.3 boundary for `noq` under Shaman's existing
-//! post-quantum identity, cipher-suite, and fresh-handshake policy
-//! (ADRs 0108, 0115–0118, 0121; #1181).
+//! post-quantum identity, cipher-suite, fresh-handshake, non-blocking signing,
+//! and shared serving admission policies (ADRs 0108, 0115–0118, 0121; #1181, #1182).
 //!
 //! Kept isolated from shipping binaries until direct HTTP/3 integration.
 
+mod admission;
 mod facts;
 mod initial_retry;
+mod signing;
 mod tls;
 
+pub use admission::{
+    EstablishedQuicClientConnection, EstablishedQuicConnection, QuicClientConnectError,
+    QuicServingHandshakeError, accept_quic_incoming, accept_quic_with_slot,
+    connect_quic_with_context,
+};
 pub use facts::{
     CompletedQuicPeerFacts, CompletedQuicServerFacts, CompletedQuicTlsFacts, H3_ALPN, QuicAlpn,
     QuicConnectionAuthError, QuicNegotiatedSuite, extract_completed_facts_from_rustls_quic,
