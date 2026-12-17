@@ -250,7 +250,8 @@ jobs:
     if: ${{ inputs.tag != '' }}
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      # Reading a draft release and downloading its assets requires push access.
+      contents: write
       packages: write
       # For attesting the image: a Sigstore certificate from the run's OIDC token, the attestation stored against the
       # repository, and the record of where the image is stored.
