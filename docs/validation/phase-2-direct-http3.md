@@ -5,7 +5,7 @@
 > Automated CI checks, loopback rehearsals, and closed implementation issues never grant Phase 2 release approval.
 > Physical installed-build observations across real macOS, Linux, Windows, and iPhone devices and explicit maintainer ratification under [`#1192`](https://github.com/jake-tucker/shaman/issues/1192) are required before shipping Phase 2.
 >
-> Spec: [Spec #1168](https://github.com/jake-tucker/shaman/issues/1168) · Verification matrix: [Decision #1164](https://github.com/jake-tucker/shaman/issues/1164#issuecomment-7737400110) · Signing suspension: [`#1182`](https://github.com/jake-tucker/shaman/issues/1182) · Physical release hold: [`#1192`](https://github.com/jake-tucker/shaman/issues/1192) · Hardware identity custody baseline: [0987-hardware-identity.md](0987-hardware-identity.md)
+> Spec: [Spec #1168](https://github.com/jake-tucker/shaman/issues/1168) · Verification matrix: [Decision #1164](https://github.com/jake-tucker/shaman/issues/1164#issuecomment-7737400110) · Signing suspension: [`#1182`](https://github.com/jake-tucker/shaman/issues/1182) · Pre-validation budget: [`#1183`](https://github.com/jake-tucker/shaman/issues/1183) · HTTP/3 streams & cancellation: [`#1184`](https://github.com/jake-tucker/shaman/issues/1184) · Physical release hold: [`#1192`](https://github.com/jake-tucker/shaman/issues/1192) · Hardware identity custody baseline: [0987-hardware-identity.md](0987-hardware-identity.md)
 
 ---
 
@@ -27,7 +27,7 @@ Confirm every item before committing recorded physical observations:
 
 | Evidence class | What it proves | Can it sign off Phase 2? |
 | --- | --- | --- |
-| **Isolated CI regression gate** (`.github/workflows/build.yml` on `crates/shaman-quic`) | Fallible QUIC mutual TLS 1.3 startup without AES-128 negotiation; exact `read_hs_in_space` encryption-level enforcement; all 16 ordered strategy pairs across AES-256-GCM and ChaCha20-Poly1305; non-blocking server and client signing suspension on a single-threaded Tokio runtime; negative control proving stock synchronous callbacks stall established connections; shared 64-slot serving admission across TCP and QUIC; 4/16 local reservations and 2:1 fairness; inbound relay classification; one worker per hardware identity; bounded software workers; hybrid composite jobs as one; single reopen on `HandleLost`; queue expiry, queued cancellation, late-result disposal, full permit recovery, and zero weaker retries. | **No.** Synthetic signers and loopback sockets never prove physical hardware custody latency, OS lock/suspend behavior, or real-network path migration. |
+| **Isolated CI regression gate** (`.github/workflows/build.yml` on `crates/shaman-quic`) | Fallible QUIC mutual TLS 1.3 startup without AES-128 negotiation; exact `read_hs_in_space` encryption-level enforcement; all 16 ordered strategy pairs across AES-256-GCM and ChaCha20-Poly1305; non-blocking server and client signing suspension on a single-threaded Tokio runtime; negative control proving stock synchronous callbacks stall established connections; shared 64-slot serving admission across TCP and QUIC; 4/16 local reservations and 2:1 fairness; inbound relay classification; one worker per hardware identity; bounded software workers; hybrid composite jobs as one; single reopen on `HandleLost`; queue expiry, queued cancellation, late-result disposal, full permit recovery, and zero weaker retries; strict 3× pre-validation send budget enforcement under loss, Retry, migration, and failed sends; maintained `h3-noq` adapter and `http_body::Body` / `tower_service::Service` bridge with bounded headers/streams/flow control/queues, zero-buffering SSE/NDJSON/partial uploads, trailers, independent control drivers, graceful `GOAWAY`/abrupt close, immediate peer-visible `H3_REQUEST_CANCELLED` (`0x10c`) on pending reads and unfinished send resets, producer exit, restored stream/byte credit, sibling progress, and negative-control regression of the lab's code-zero failure. | **No.** Synthetic signers and loopback sockets never prove physical hardware custody latency, OS lock/suspend behavior, or real-network path migration. |
 | **Physical native signer & HTTP/3 validation** (Sections 3–4 below) | Real Apple Secure Enclave (macOS 26+ and physical iPhone), real Windows 11 TPM 2.0 + KSP/DPAPI, and real Linux `/dev/tpmrm0` executing suspended QUIC TLS 1.3 signing under concurrent TCP + QUIC arrivals while established HTTP/3 streams, ACKs, timers, and cancellations continue unimpeded, plus physical network handoffs and fallback under [`#1192`](https://github.com/jake-tucker/shaman/issues/1192). | **Yes — required before Phase 2 release.** |
 
 ---
@@ -65,9 +65,9 @@ Always use installed release builds on isolated disposable channels (`<DISPOSABL
 cargo fmt --manifest-path crates/shaman-quic/Cargo.toml --check
 cargo clippy --locked --manifest-path crates/shaman-quic/Cargo.toml --all-targets -- -D warnings
 
-# 2. Full isolated QUIC TLS + suspended signing dependency regression gate
+# 2. Full isolated QUIC TLS, signing, pre-validation budget, and HTTP/3 adapter regression gate
 cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target <TARGET> --no-tests=fail \
-  -E 'binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission)'
+  -E 'binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation)'
 
 # 3. Public-safety scan on validation plans
 cargo run --locked --example release_baselines -- check-public-safe docs/validation/phase-2-direct-http3.md

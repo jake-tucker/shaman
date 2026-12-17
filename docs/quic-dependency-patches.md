@@ -1,6 +1,6 @@
 # Maintained QUIC dependency patches
 
-Shaman carries three narrow, pinned local patches under [`patches/`](../patches/) to support Phase 2 direct HTTP/3 over `noq` without weakening Shaman's post-quantum mutual TLS 1.3 policy, stalling established traffic during signing, or exceeding QUIC's 3× pre-validation send budget (ADRs 0108, 0115–0118, 0121; #1168, #1181, #1182, #1183).
+Shaman carries three narrow, pinned local patches under [`patches/`](../patches/) plus a maintained in-crate `h3-quinn` adaptation (`crates/shaman-quic/src/h3_noq.rs`) to support Phase 2 direct HTTP/3 over `noq` without weakening Shaman's post-quantum mutual TLS 1.3 policy, stalling established traffic during signing, exceeding QUIC's 3× pre-validation send budget, or emitting code-zero cancellations on pending reads (ADRs 0108, 0115–0118, 0121; #1168, #1181, #1182, #1183, #1184).
 
 Upstream fixes are used whenever available. **No upstream pull requests are opened as part of this work**; Shaman maintains these patches, including security updates and regression coverage, until suitable upstream releases meet the retirement conditions below.
 
@@ -8,7 +8,7 @@ Upstream fixes are used whenever available. **No upstream pull requests are open
 
 - `crates/shaman-quic` is an **isolated standalone Cargo workspace** with its own `crates/shaman-quic/Cargo.lock` and `[patch.crates-io]`, listed in the root `Cargo.toml`'s `[workspace].exclude` alongside `patches/rustls`, `patches/noq-proto`, and `patches/noq`.
 - Root `Cargo.toml`'s `[patch.crates-io]` contains Rune's pinned entries alone, and root `Cargo.lock` is untouched. Every shipping binary (`shaman`, `shaman-relay`, `shaman-thin-client`, `shaman-desktop`) continues to link crates.io `rustls 0.23.49` with zero QUIC crates until direct HTTP/3 integration.
-- Cross-platform CI (`.github/workflows/build.yml`) explicitly runs `cargo fmt`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --tests`, and an explicit `--no-tests=fail` dependency-regression gate (`stock_failures_and_validation`, `security_and_facts`, `strategy_suite_matrix`, `suspended_signing_and_admission`, and `pre_validation_budget_and_loss`) on `crates/shaman-quic/Cargo.toml` across Linux (`x86_64` & `aarch64`), macOS (`aarch64`), and Windows (`x86_64` & `aarch64`).
+- Cross-platform CI (`.github/workflows/build.yml`) explicitly runs `cargo fmt`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --tests`, and an explicit `--no-tests=fail` dependency-regression gate (`stock_failures_and_validation`, `security_and_facts`, `strategy_suite_matrix`, `suspended_signing_and_admission`, `pre_validation_budget_and_loss`, and `h3_streams_and_cancellation`) on `crates/shaman-quic/Cargo.toml` across Linux (`x86_64` & `aarch64`), macOS (`aarch64`), and Windows (`x86_64` & `aarch64`).
 - When direct HTTP/3 integration promotes these patches into the root workspace and shipping binaries in a later Phase 2 slice, update `.github/workflows/desktop.yml`, `.github/workflows/ios.yml`, `.github/workflows/relay-build.yml`, `scripts/relay-changed.sh`, and the root `[patch.crates-io]` / Rune pin documentation together in that integration change.
 
 ## Inventory
@@ -18,6 +18,7 @@ Upstream fixes are used whenever available. **No upstream pull requests are open
 | `patches/rustls` | `rustls` `0.23.49` | `https://github.com/rustls/rustls` (`rustls/`) | `b2228364e2f5165f81be82d9d1e8f871a22cf190` | Shaman maintainers (`jake-tucker`) |
 | `patches/noq-proto` | `noq-proto` `1.7.0` | `https://github.com/n0-computer/noq` (`noq-proto/`) | `192aa482b8f4cdbf39f97b757cebb6b4a787f023` | Shaman maintainers (`jake-tucker`) |
 | `patches/noq` | `noq` `1.7.0` | `https://github.com/n0-computer/noq` (`noq/`) | `192aa482b8f4cdbf39f97b757cebb6b4a787f023` | Shaman maintainers (`jake-tucker`) |
+| `crates/shaman-quic/src/h3_noq.rs` | `h3-quinn` `0.0.12` (paired with crates.io `h3` `0.0.9`) | `https://github.com/hyperium/h3` (`h3-quinn/`, `h3/`) | `911f34cd5240f2b581d2fce6c5a5fc27ce23af2b` (`h3`: `e67c8802a56c3763a42ffdd888d30506580b4a24`) | Shaman maintainers (`jake-tucker`) |
 
 ---
 
@@ -206,11 +207,77 @@ Retire `patches/noq` and remove the `noq` line from `crates/shaman-quic/Cargo.to
 
 ---
 
+## 4. `crates/shaman-quic/src/h3_noq.rs` (`h3-quinn` 0.0.12 adapted for `noq` 1.7.0) and `http3` bridge (#1184)
+
+### Source and pinned revision
+
+- Upstream adapter base: `h3-quinn` `0.0.12` (crates.io release tarball, MIT License)
+- Upstream repository: `https://github.com/hyperium/h3`, subdirectory `h3-quinn`
+- Upstream commit: `911f34cd5240f2b581d2fce6c5a5fc27ce23af2b` (from `h3-quinn-0.0.12/.cargo_vcs_info.json`)
+- Paired HTTP/3 protocol crate: stock crates.io `h3` `=0.0.9` (`default-features = false`; upstream commit `e67c8802a56c3763a42ffdd888d30506580b4a24`)
+- Owner: Shaman maintainers (`jake-tucker`)
+
+### Rationale
+
+1. **`noq` multipath transport integration (ADR-0121, #1184):** Upstream `h3-quinn 0.0.12` targets single-path `quinn 0.11.7` (`quinn::Chunk`, `read_chunk(usize::MAX, true)`, `ReadError::IllegalOrderedRead`, and `quinn/futures-io`). Shaman uses `noq 1.7.0` for negotiated multipath and maintains its own narrow `h3::quic` trait adapter (`h3_noq`) directly in `crates/shaman-quic` without linking `quinn` or `h3-quinn`.
+2. **Elimination of the prototype lab's code-zero cancellation failure (#1166, #1184):** In stock `h3-quinn 0.0.12`, `RecvStream::poll_data` moves `quinn::RecvStream` out of `Option<RecvStream>` into a `ReusableBoxFuture` while a read is pending. Calling `stop_sending(H3_REQUEST_CANCELLED)` during a pending read can only record `pending_stop`, so `STOP_SENDING` is never transmitted while the peer is silent and dropping the stream falls through to `noq::RecvStream::drop`, which emits QUIC error code zero (`0`) instead of `H3_REQUEST_CANCELLED` (`0x10c`).
+3. **Unfinished send resets and immediate producer exit:** `noq::SendStream::drop` implicitly calls `finish()` (`FIN`), which turns an aborted upload, timed-out header resolution, or mid-stream handler failure into a clean EOF or connection-closing `H3_FRAME_UNEXPECTED`. Furthermore, `h3`'s traits expose no `stopped()` poll on `SendStream`, so idle SSE/NDJSON producers would remain parked after a client's `STOP_SENDING`.
+4. **Bounded HTTP/3 bridge behind standard HTTP body interfaces:** Stock `h3 0.0.9` defaults `max_field_section_size` to `VarInt::MAX` and `max_buffered_extension_streams` to `usize::MAX`. Shaman's `http3` bridge (`crates/shaman-quic/src/http3/`) enforces explicit bounds (`H3Limits`) matching Shaman's HTTP/2 pairing windows (`STREAMS_IN_ALL = 101`, `STREAM_WINDOW = 256 KiB`, `CONNECTION_WINDOW = 101 * 256 KiB`, `16 KiB` header limit, `0` buffered extension streams), drives client and server HTTP/3 control loops independently of stalled streams, and bridges directly to `http::Request`, `http::Response`, `http_body::Body<Data = Bytes>`, and `tower_service::Service`.
+
+### Exact adaptations vs upstream `h3-quinn` `0.0.12`
+
+1. Replaced `quinn 0.11.7` (`features = ["futures-io"]`) and `tokio-util` (`ReusableBoxFuture`) with `noq 1.7.0` (`default-features = false`, using inherent `noq::SendStream::poll_write` and cancel-safe `noq::RecvStream::read_chunk(usize::MAX)` returning `Option<Bytes>`).
+2. Removed the unreachable `ReadError::IllegalOrderedRead` branch (ordered and unordered receive streams are distinct types in `noq`) and replaced `VarInt::from_u64(...).expect(...)` / `poll_send` panics with saturating `VarInt` conversion and `ConnectionErrorIncoming::InternalError`.
+3. Kept `noq::RecvStream` directly owned in `h3_noq::RecvStream` and polled `pin!(self.stream.read_chunk(usize::MAX)).poll(cx)` under a single-poll mutable borrow so `stop_sending(code)` transmits `STOP_SENDING(code)` immediately during pending reads.
+4. Added bidirectional unfinished-drop guards: dropping an unfinished bidirectional `h3_noq::RecvStream` emits `STOP_SENDING(H3_REQUEST_CANCELLED)` (`0x10c`) instead of code zero; dropping an unwritten bidirectional `h3_noq::SendStream` emits `RESET_STREAM(H3_REQUEST_CANCELLED)` instead of an empty `FIN`; and `http3`'s `ClientSendGuard` / `ServerSendGuard` reset any unfinished send half with `H3_REQUEST_CANCELLED` on cancellation or error.
+5. Added a leak-free, drop-cleaned `StreamStopRegistry` recording `noq::SendStream::stopped()` per bidirectional `StreamId` so server response pumps and client upload pumps wake immediately on peer `STOP_SENDING` even while idle, and so graceful `GOAWAY` server drains wait for QUIC acknowledgement of the final response before closing.
+
+### Measured dependency and feature costs
+
+Measured via `cargo tree --manifest-path crates/shaman-quic/Cargo.toml -e normal` against base commit `7311dde41a2e989464a9a3bd2229849d231e4639`:
+
+| Dimension | Measurement | Notes |
+| --- | --- | --- |
+| Net new crates in `crates/shaman-quic/Cargo.lock` | **+1** (`h3 v0.0.9`) | Normal dependency graph grew from **236 → 237** unique crates (`http-body-util` stays dev-only). |
+| Enabled features on `h3` | `[]` (`default-features = false`) | `tracing` and `i-implement-a-third-party-backend-and-opt-into-breaking-changes` remain off. |
+| Enabled features on `noq` / `noq-proto` | `noq`: `[bloom, ring, runtime-tokio]`; `noq-proto`: `[bloom, ring]` | Unchanged; `noq/futures-io` is **not** enabled. |
+| Newly activated transitive feature | `futures-util/io` (`futures-io v0.3.34`) | Required unconditionally by `h3 v0.0.9`; `memchr`, `fastrand`, `bytes`, `http`, `http-body`, `pin-project-lite`, `tokio`, and `tower-service` were already in `shaman-pairing`. |
+| Crates avoided vs stock `h3-quinn` / framework bridge | `h3-quinn`, `quinn`, `h3-datagram`, `tokio-util` (adapter), `axum` (lib) | Zero duplicate QUIC stacks; server bridges via `tower-service`. |
+| New duplicate dependencies (`cargo tree -d`) | **0** | Pre-existing duplicates (`base64`, `cpufeatures`, `getrandom`, `rand`, `rand_core`, `smallvec`, `syn`) unchanged. |
+| Shipping binary impact (`Cargo.lock`, `shaman`, `shaman-relay`, `shaman-thin-client`, `shaman-desktop`) | **0** | Root `Cargo.lock` untouched; shipping binaries link crates.io `rustls` and zero QUIC/`h3` crates until direct integration. |
+
+### Regression coverage
+
+Covered in `crates/shaman-quic/src/h3_noq.rs`, `crates/shaman-quic/src/http3/limits.rs`, and `crates/shaman-quic/tests/h3_streams_and_cancellation.rs`:
+
+- Unit tests: `h3_noq::tests::{connection_closed_maps_to_structured_variant, types_satisfy_send_bounds}` and `http3::limits::tests::{default_limits_are_valid_and_bounded, rejects_invalid_bounds_fallibly}`.
+- `h3_streams_and_cancellation::code_zero_failure_regression_stock_h3_quinn_vs_shaman_h3_noq` (direct negative control reproducing stock `h3-quinn 0.0.12`'s code-zero failure vs immediate `0x10c` in `h3_noq::RecvStream` and drop-safety).
+- `h3_streams_and_cancellation::streaming_sse_ndjson_and_partial_uploads_without_whole_body_buffering` (barrier-gated SSE, NDJSON, and full-duplex partial upload echoing).
+- `h3_streams_and_cancellation::request_and_response_trailers_stream_cleanly`.
+- `h3_streams_and_cancellation::bounds_enforce_max_headers_streams_flow_control_and_backpressure` (oversized request/response headers, `max_concurrent_bidi_streams`, per-stream/connection flow-control stalling & resumption, and `header_read_timeout` without connection death).
+- `h3_streams_and_cancellation::immediate_cancellation_during_pending_read_restores_credit_exits_producers_and_preserves_siblings` (peer-visible `H3_REQUEST_CANCELLED` on silent + backpressured streams, immediate producer exit, restored stream & byte credit, and uninterrupted sibling NDJSON revisions).
+- `h3_streams_and_cancellation::unfinished_send_reset_on_client_upload_cancel_and_server_abort` (client upload cancel -> server sees `RESET_STREAM(0x10c)` not `FIN`; server early `413` drop -> client upload exits with `STOP_SENDING(0x10c)`; mid-stream server body error -> client sees `0x10c`; pre-header request abort cancels both handler and upload).
+- `h3_streams_and_cancellation::peer_resets_with_distinct_codes_and_independent_control_driver`.
+- `h3_streams_and_cancellation::graceful_server_goaway_shutdown_drains_inflight_and_rejects_new_streams`.
+- `h3_streams_and_cancellation::abrupt_connection_close_terminates_active_streams_and_producers_promptly`.
+- `h3_streams_and_cancellation::independent_control_driver_advances_while_all_streams_stalled_and_stop_registry_cleans_up`.
+
+### Conditions for retiring this maintained adaptation
+
+Retire `crates/shaman-quic/src/h3_noq.rs` only once a maintained upstream `h3` transport adapter for `noq`:
+
+1. Targets Shaman's supported `noq` and `h3` versions without pulling `quinn`, `noq/futures-io`, or unnecessary runtime dependencies;
+2. Keeps `noq::RecvStream` accessible across pending reads so `stop_sending(code)` emits `STOP_SENDING(code)` immediately (never deferring or falling back to code zero on drop);
+3. Resets unwritten/unfinished bidirectional streams safely rather than sending empty `FIN` frames on drop, and exposes peer `STOP_SENDING` wakeups for idle producers; and
+4. Passes the full `shaman-quic` and Phase 2 regression suites across Linux, macOS, Windows, and iOS.
+
+---
+
 ## Security-update procedure
 
-Because Shaman maintains and tests these local patched crates in `crates/shaman-quic` (and will link them in shipping builds upon direct HTTP/3 integration), maintainers treat them with the same urgency as upstream security advisories:
+Because Shaman maintains and tests these local patched crates and `h3_noq` adapter in `crates/shaman-quic` (and will link them in shipping builds upon direct HTTP/3 integration), maintainers treat them with the same urgency as upstream security advisories:
 
-1. **Monitor advisories**: Track RustSec (`RUSTSEC-*`), `rustls` security advisories (`https://github.com/rustls/rustls/security/advisories`), and `noq` / `quinn` security advisories (`https://github.com/n0-computer/noq/security/advisories`).
+1. **Monitor advisories**: Track RustSec (`RUSTSEC-*`), `rustls` security advisories (`https://github.com/rustls/rustls/security/advisories`), `noq` / `quinn` security advisories (`https://github.com/n0-computer/noq/security/advisories`), and `hyperium/h3` security advisories (`https://github.com/hyperium/h3/security/advisories`).
 2. **Fetch clean upstream base**: Download the new crates.io release (or verified upstream tag) into a temporary directory and inspect `diff -ru` between the old upstream base and the local `patches/<crate>` directory to confirm the exact narrow patch set before rebasing.
 3. **Re-apply narrow diff**: Copy the new upstream crate into `patches/<crate>` (removing `.cargo-ok` and any nested `Cargo.lock`), re-apply only the documented narrow changes (dropping any piece upstream now provides), and bump the version requirement in `crates/shaman-quic/Cargo.toml` (and root manifests once integrated).
 4. **Update lockfile and pin records**: Run `cargo update --manifest-path crates/shaman-quic/Cargo.toml -p <crate>` (never hand-edit `Cargo.lock`), and update the version and upstream `.cargo_vcs_info.json` commit SHA in this document.

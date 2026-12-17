@@ -6,6 +6,8 @@
 
 mod admission;
 mod facts;
+pub mod h3_noq;
+pub mod http3;
 mod initial_retry;
 mod signing;
 mod tls;
@@ -20,6 +22,11 @@ pub use facts::{
     CompletedQuicPeerFacts, CompletedQuicServerFacts, CompletedQuicTlsFacts, H3_ALPN, QuicAlpn,
     QuicConnectionAuthError, QuicNegotiatedSuite, extract_completed_facts_from_rustls_quic,
     extract_completed_peer_facts, extract_completed_server_facts,
+};
+pub use http3::{
+    H3BodyError, H3Client, H3ClientDriver, H3ClientError, H3ConfigError, H3ErrorCode, H3Limits,
+    H3RequestBody, H3ResponseBody, H3ServerConnection, H3ServerError, H3ServerHandle,
+    H3StreamEvent, H3StreamId,
 };
 pub use initial_retry::{
     QUIC_V1_VERSION, interpret_quic_v1, quic_v1_initial_suite, quic_v1_retry_tag,
