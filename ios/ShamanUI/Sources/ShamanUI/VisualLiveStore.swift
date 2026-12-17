@@ -23,7 +23,7 @@ public struct VisualInstanceKey: Hashable, Sendable {
 /// - Same-instance `IsolatedVisualHost` reuse across inline presentation and full-screen expansion.
 /// - Bounded per-window offscreen live retention (`maxRetainedOffscreen = 3` LRU eviction back to still).
 /// - Immediate offscreen teardown under iOS memory pressure (`UIApplication.didReceiveMemoryWarningNotification`).
-/// - Local, transient interaction state (never serialized or persisted to `UserDefaults` or the Server).
+/// - Local, transient interaction state (never serialized or persisted to iOS preferences or the Server).
 /// - Fail-closed fallback to still preview + text description when document fetch, rule compilation, or web content
 ///   process fails.
 @MainActor @Observable
@@ -54,8 +54,10 @@ public final class VisualLiveStore {
 
   /// Live isolated hosts keyed by placement.
   @ObservationIgnored private var hosts: [VisualInstanceKey: IsolatedVisualHost] = [:]
-  /// Currently visible inline placements.
-  @ObservationIgnored private var inlineVisible: Set<VisualInstanceKey> = []
+  /// Currently visible inline placements keyed to the active card token(s) so an outgoing view's delayed `onDisappear`
+  /// during a navigation transition cannot clobber a newly appeared card for the same session/placement.
+  @ObservationIgnored private var inlineTokens: [VisualInstanceKey: Set<UUID>] = [:]
+  @ObservationIgnored private static let defaultInlineToken = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
   /// Currently expanded placement in `VisualViewerScreen` (kept visible even if the inline cell scrolls offscreen).
   /// Observed so `VisualPreviewCard` waits until the modal finishes disappearing before re-attaching the `WKWebView`.
   public private(set) var expandedKey: VisualInstanceKey?
@@ -140,7 +142,39 @@ public final class VisualLiveStore {
     fetchers[sessionKey] = fetcher
   }
 
-  /// Tears down all live instances, cancels in-flight fetches, and drops cached bundles for a closed Session.
+  /// Parks a navigated-away Session without destroying its warm live visuals: removes the closed bundle fetcher and
+  /// cancels in-flight fetches, marks placements hidden, and moves live hosts into the window-scoped 3-slot offscreen
+  /// LRU so returning to a recent Session preserves live JS state across session changes.
+  public func parkSession(_ sessionKey: String) {
+    fetchers.removeValue(forKey: sessionKey)
+    for (cacheKey, task) in inFlightFetches where cacheKey.sessionKey == sessionKey {
+      task.cancel()
+      inFlightFetches.removeValue(forKey: cacheKey)
+      if let keys = waitingKeys.removeValue(forKey: cacheKey) {
+        for key in keys where stages[key] == .loadingDocument {
+          stages[key] = .idle
+        }
+      }
+    }
+    if expandedKey?.sessionKey == sessionKey {
+      expandedKey = nil
+    }
+    let sessionKeys = Set(hosts.keys).union(inlineTokens.keys).filter { $0.sessionKey == sessionKey }
+    for key in sessionKeys {
+      inlineTokens.removeValue(forKey: key)
+      inlineScrollActive.remove(key)
+      if let host = hosts[key] {
+        host.setScrollInteractive(false)
+        if case .failed = stages[key] {
+          evictHost(for: key)
+        } else {
+          moveToOffscreenLRU(key)
+        }
+      }
+    }
+  }
+
+  /// Tears down all live instances, cancels in-flight fetches, and drops cached bundles for a deleted or gone Session.
   public func releaseSession(_ sessionKey: String) {
     fetchers.removeValue(forKey: sessionKey)
     for (cacheKey, task) in inFlightFetches where cacheKey.sessionKey == sessionKey {
@@ -151,10 +185,12 @@ public final class VisualLiveStore {
     bundles = bundles.filter { $0.key.sessionKey != sessionKey }
     bundleOrder.removeAll { $0.sessionKey == sessionKey }
 
-    let matchingKeys = Set(hosts.keys).union(stages.keys).union(inlineVisible).filter { $0.sessionKey == sessionKey }
+    let matchingKeys = Set(hosts.keys).union(stages.keys).union(inlineTokens.keys).filter {
+      $0.sessionKey == sessionKey
+    }
     for key in matchingKeys {
       evictHost(for: key)
-      inlineVisible.remove(key)
+      inlineTokens.removeValue(forKey: key)
       if expandedKey == key {
         expandedKey = nil
       }
@@ -210,26 +246,28 @@ public final class VisualLiveStore {
     inlineScrollActive.contains(key)
   }
 
-  /// Number of currently live `IsolatedVisualHost` instances in this window (exposed for unit & hosted tests).
-  public var liveHostCount: Int {
-    hosts.count
-  }
+  #if DEBUG
+    /// Number of currently live `IsolatedVisualHost` instances in this window (exposed for debug unit & hosted tests).
+    public var liveHostCount: Int {
+      hosts.count
+    }
 
-  /// Number of currently retained offscreen `IsolatedVisualHost` instances (exposed for unit & hosted tests).
-  public var retainedOffscreenCount: Int {
-    offscreenLRU.count
-  }
+    /// Number of currently retained offscreen `IsolatedVisualHost` instances (exposed for debug unit & hosted tests).
+    public var retainedOffscreenCount: Int {
+      offscreenLRU.count
+    }
 
-  /// Ordered offscreen LRU keys (oldest first, exposed for unit & hosted tests).
-  public var offscreenKeys: [VisualInstanceKey] {
-    offscreenLRU
-  }
+    /// Ordered offscreen LRU keys (oldest first, exposed for debug unit & hosted tests).
+    public var offscreenKeys: [VisualInstanceKey] {
+      offscreenLRU
+    }
+  #endif
 
   // MARK: - Visibility & Same-Instance Reparenting Lifecycle
 
   /// Called when an inline card appears on screen.
-  public func markInlineVisible(_ key: VisualInstanceKey) {
-    inlineVisible.insert(key)
+  public func markInlineVisible(_ key: VisualInstanceKey, token: UUID? = nil) {
+    inlineTokens[key, default: []].insert(token ?? Self.defaultInlineToken)
     offscreenLRU.removeAll { $0 == key }
     if shouldMount(key) {
       ensureMounted(key)
@@ -238,12 +276,24 @@ public final class VisualLiveStore {
 
   /// Called when an inline card scrolls off screen or unmounts.
   ///
-  /// If `key` is currently expanded in `VisualViewerScreen`, it remains visible and is NOT moved to offscreen LRU.
-  public func markInlineHidden(_ key: VisualInstanceKey) {
-    inlineVisible.remove(key)
-    inlineScrollActive.remove(key)
-    if !isVisible(key), hosts[key] != nil {
-      moveToOffscreenLRU(key)
+  /// If `key` is currently expanded in `VisualViewerScreen` or still owned by a newer inline card token, it remains
+  /// visible and is NOT moved to offscreen LRU.
+  public func markInlineHidden(_ key: VisualInstanceKey, token: UUID? = nil) {
+    if let token {
+      guard var tokens = inlineTokens[key], tokens.remove(token) != nil else { return }
+      if tokens.isEmpty {
+        inlineTokens.removeValue(forKey: key)
+      } else {
+        inlineTokens[key] = tokens
+      }
+    } else {
+      inlineTokens.removeValue(forKey: key)
+    }
+    if !isVisible(key) {
+      inlineScrollActive.remove(key)
+      if hosts[key] != nil {
+        moveToOffscreenLRU(key)
+      }
     }
   }
 
@@ -348,11 +398,11 @@ public final class VisualLiveStore {
   // MARK: - Internals
 
   private func isVisible(_ key: VisualInstanceKey) -> Bool {
-    inlineVisible.contains(key) || expandedKey == key
+    !(inlineTokens[key]?.isEmpty ?? true) || expandedKey == key
   }
 
   private func allVisibleKeys() -> Set<VisualInstanceKey> {
-    var set = inlineVisible
+    var set = Set(inlineTokens.keys)
     if let expandedKey {
       set.insert(expandedKey)
     }

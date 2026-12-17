@@ -196,7 +196,10 @@ struct VisualInteractiveTests {
     store.markInlineVisible(expanded)
     store.markInlineVisible(off1)
     store.markInlineVisible(off2)
-    try await Task.sleep(for: .milliseconds(80))
+    #expect(
+      try await waitForCondition {
+        store.host(for: expanded) != nil && store.host(for: off1) != nil && store.host(for: off2) != nil
+      })
 
     let originalHost = store.host(for: expanded)
     #expect(originalHost != nil)
@@ -220,14 +223,63 @@ struct VisualInteractiveTests {
     store.releaseSession("s1")
   }
 
+  @Test("VisualLiveStore parks up to 3 offscreen live visuals across session changes and releases gone sessions")
+  @MainActor
+  func parkSessionRetainsUpToThreeAcrossSessions() async throws {
+    let store = VisualLiveStore(displayMode: .interactive, maxRetainedOffscreen: 3)
+    for session in ["s1", "s2", "s3", "s4"] {
+      store.registerSession(session) { id in sampleBundle(id: id) }
+    }
+
+    let k1 = VisualInstanceKey(sessionKey: "s1", originID: "o1", visualID: "v1")
+    let k2 = VisualInstanceKey(sessionKey: "s2", originID: "o2", visualID: "v2")
+    let k3 = VisualInstanceKey(sessionKey: "s3", originID: "o3", visualID: "v3")
+    let k4 = VisualInstanceKey(sessionKey: "s4", originID: "o4", visualID: "v4")
+
+    // Visit s1 -> park s1 -> host stays warm in offscreen LRU.
+    store.markInlineVisible(k1)
+    #expect(try await waitForCondition { store.host(for: k1) != nil })
+    let host1 = store.host(for: k1)
+    store.parkSession("s1")
+    #expect(store.retainedOffscreenCount == 1)
+    #expect(store.host(for: k1) === host1)
+
+    // Reopening s1 reuses the exact same live host instance without refiring a fresh mount.
+    store.registerSession("s1") { id in sampleBundle(id: id) }
+    store.markInlineVisible(k1)
+    #expect(store.host(for: k1) === host1)
+    #expect(store.retainedOffscreenCount == 0)
+
+    // Park s1, s2, s3, then s4: only the oldest (s1) is evicted, retaining 3 across sessions.
+    store.parkSession("s1")
+    for (session, key) in [("s2", k2), ("s3", k3), ("s4", k4)] {
+      store.markInlineVisible(key)
+      #expect(try await waitForCondition { store.host(for: key) != nil })
+      store.parkSession(session)
+    }
+
+    #expect(store.retainedOffscreenCount == 3)
+    #expect(store.offscreenKeys == [k2, k3, k4])
+    #expect(store.host(for: k1) == nil)
+    #expect(store.host(for: k2) != nil)
+    #expect(store.host(for: k3) != nil)
+    #expect(store.host(for: k4) != nil)
+
+    // Deleting / releasing a gone session tears down its parked host immediately.
+    store.releaseSession("s3")
+    #expect(store.host(for: k3) == nil)
+    #expect(store.offscreenKeys == [k2, k4])
+  }
+
   @Test("VisualLiveStore honors Interactive, OnDemand, and Static display modes and deduplicates bundle fetches")
   @MainActor
   func displayModesAndFetchDeduplication() async throws {
     let fetchCount = Atomic<Int>(0)
+    let (gate, releaseGate) = AsyncStream<Void>.makeStream()
     let store = VisualLiveStore(displayMode: .onDemand, maxRetainedOffscreen: 3)
     store.registerSession("s1") { id in
       _ = fetchCount.add(1, ordering: .relaxed)
-      try? await Task.sleep(for: .milliseconds(30))
+      for await _ in gate { break }
       return sampleBundle(id: id)
     }
 
@@ -237,16 +289,18 @@ struct VisualInteractiveTests {
     // On-demand does not fetch or mount until activated.
     store.markInlineVisible(k1)
     store.markInlineVisible(k2)
-    try await Task.sleep(for: .milliseconds(50))
+    await Task.yield()
     #expect(store.needsOnDemandActivation(for: k1))
     #expect(fetchCount.load(ordering: .relaxed) == 0)
     #expect(store.liveHostCount == 0)
 
     // Switching to interactive fetches once for both placements sharing the same visualID.
     store.setDisplayMode(.interactive)
-    try await Task.sleep(for: .milliseconds(100))
+    #expect(try await waitForCondition { fetchCount.load(ordering: .relaxed) == 1 })
+    releaseGate.yield()
+    releaseGate.finish()
+    #expect(try await waitForCondition { store.liveHostCount == 2 })
     #expect(fetchCount.load(ordering: .relaxed) == 1)
-    #expect(store.liveHostCount == 2)
 
     // Switching to static tears down all live instances immediately and refuses activation.
     store.setDisplayMode(.static)
@@ -266,7 +320,7 @@ struct VisualInteractiveTests {
 
     let key = VisualInstanceKey(sessionKey: "s1", originID: "o1", visualID: "v-denied")
     store.markInlineVisible(key)
-    try await Task.sleep(for: .milliseconds(60))
+    #expect(try await waitForCondition { store.stage(for: key) == .failed(visualErrorWords().forbidden) })
 
     #expect(store.host(for: key) == nil)
     #expect(store.stage(for: key) == .failed(visualErrorWords().forbidden))
@@ -275,19 +329,36 @@ struct VisualInteractiveTests {
   @Test("FakeCore setVisualDisplay updates ThisDevice.visualDisplay live for observers")
   func fakeCoreVisualDisplayStreamUpdates() async throws {
     let core = FakeCore(.visuals)
+    let (subscribed, markSubscribed) = AsyncStream<Void>.makeStream()
     let task = Task<[VisualDisplay], Never> {
       var seen: [VisualDisplay] = []
       for await device in core.thisDevice() {
         seen.append(device.visualDisplay.selected)
+        if seen.count == 1 {
+          markSubscribed.yield()
+          markSubscribed.finish()
+        }
         if seen.count == 3 { break }
       }
       return seen
     }
+    defer { task.cancel() }
 
-    try await Task.sleep(for: .milliseconds(30))
+    // Wait deterministically for the initial emission before writing updates.
+    for await _ in subscribed { break }
     try await core.setVisualDisplay(.onDemand)
     try await core.setVisualDisplay(.static)
-    let seen = await task.value
+
+    let seen = try await withThrowingTaskGroup(of: [VisualDisplay].self) { group in
+      group.addTask { await task.value }
+      group.addTask {
+        try await Task.sleep(for: .seconds(5))
+        throw CancellationError()
+      }
+      let result = try await group.next() ?? []
+      group.cancelAll()
+      return result
+    }
 
     #expect(seen == [.interactive, .onDemand, .static])
   }

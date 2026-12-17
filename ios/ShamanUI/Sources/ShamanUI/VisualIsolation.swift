@@ -21,6 +21,137 @@ public enum VisualIsolationPolicy {
   public static let cspHeader =
     "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' shaman-visual-doc://visual.invalid/; style-src 'unsafe-inline' shaman-visual-doc://visual.invalid/; img-src shaman-visual-doc://visual.invalid/ data: blob:; font-src shaman-visual-doc://visual.invalid/ data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
 
+  /// Document-start hardening script injected into EVERY frame (`forMainFrameOnly: false`) to block WebRTC STUN/TURN
+  /// socket exfiltration, media capture, Beacon, File System Access pickers, and `<input type="file">` sheet activation.
+  public static let hardeningScript = """
+    (() => {
+      const neutralize = (obj, prop) => {
+        if (!obj) return;
+        try {
+          Object.defineProperty(obj, prop, {
+            value: undefined,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+          });
+        } catch (_) {}
+      };
+
+      const blockedGlobals = [
+        'RTCPeerConnection',
+        'webkitRTCPeerConnection',
+        'mozRTCPeerConnection',
+        'RTCDataChannel',
+        'RTCSessionDescription',
+        'RTCIceCandidate',
+        'RTCRtpSender',
+        'RTCRtpReceiver',
+        'RTCRtpTransceiver',
+        'RTCDtlsTransport',
+        'RTCIceTransport',
+        'RTCSctpTransport',
+        'MediaStream',
+        'webkitMediaStream',
+        'showOpenFilePicker',
+        'showSaveFilePicker',
+        'showDirectoryPicker',
+      ];
+      for (const name of blockedGlobals) {
+        neutralize(globalThis, name);
+      }
+
+      if (typeof navigator !== 'undefined' && navigator) {
+        const blockedNavigator = [
+          'mediaDevices',
+          'getUserMedia',
+          'webkitGetUserMedia',
+          'mozGetUserMedia',
+          'sendBeacon',
+        ];
+        for (const name of blockedNavigator) {
+          neutralize(navigator, name);
+        }
+      }
+
+      const isFileInput = (node) =>
+        Boolean(node && node.tagName === 'INPUT' && typeof node.type === 'string' && node.type.toLowerCase() === 'file');
+
+      const targetsFileInput = (node) => {
+        let cur = node;
+        while (cur) {
+          if (isFileInput(cur)) return true;
+          if (cur.tagName === 'LABEL') {
+            if (isFileInput(cur.control)) return true;
+            const htmlFor = cur.getAttribute && cur.getAttribute('for');
+            if (htmlFor && document.getElementById && isFileInput(document.getElementById(htmlFor))) return true;
+            if (cur.querySelector && cur.querySelector('input[type="file" i]')) return true;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      };
+
+      if (typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype) {
+        const origClick = HTMLInputElement.prototype.click;
+        try {
+          Object.defineProperty(HTMLInputElement.prototype, 'click', {
+            value: function click() {
+              if (isFileInput(this)) return;
+              return origClick.apply(this, arguments);
+            },
+            writable: false,
+            configurable: false,
+          });
+        } catch (_) {}
+
+        const origShowPicker = HTMLInputElement.prototype.showPicker;
+        if (typeof origShowPicker === 'function') {
+          try {
+            Object.defineProperty(HTMLInputElement.prototype, 'showPicker', {
+              value: function showPicker() {
+                if (isFileInput(this)) {
+                  throw new DOMException('File picker is disabled in isolated visuals', 'SecurityError');
+                }
+                return origShowPicker.apply(this, arguments);
+              },
+              writable: false,
+              configurable: false,
+            });
+          } catch (_) {}
+        }
+      }
+
+      if (typeof HTMLLabelElement !== 'undefined' && HTMLLabelElement.prototype) {
+        const origLabelClick = HTMLLabelElement.prototype.click;
+        try {
+          Object.defineProperty(HTMLLabelElement.prototype, 'click', {
+            value: function click() {
+              if (targetsFileInput(this)) return;
+              return origLabelClick.apply(this, arguments);
+            },
+            writable: false,
+            configurable: false,
+          });
+        } catch (_) {}
+      }
+
+      const blockFileEvent = (event) => {
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+        for (const node of path) {
+          if (targetsFileInput(node)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return;
+          }
+        }
+      };
+
+      for (const type of ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'keydown', 'keypress']) {
+        window.addEventListener(type, blockFileEvent, true);
+      }
+    })();
+    """
+
   /// Allowlist-only `WKContentRuleList` blocking every outbound URL except the immutable in-memory document scheme,
   /// `data:`, and `blob:`. Compiled before loading any visual; compilation failure fails closed.
   public static let contentRuleListJSON = """
@@ -674,17 +805,19 @@ public final class IsolatedVisualHost: NSObject {
     webView.removeFromSuperview()
   }
 
-  /// Evaluates JavaScript inside the isolated `WKWebView` (exposed for hosted integration tests).
-  public func evaluateJavaScript(_ script: String) async throws -> Any? {
-    guard let webView else { return nil }
-    return try await webView.evaluateJavaScript(script)
-  }
+  #if DEBUG
+    /// Evaluates JavaScript inside the isolated `WKWebView` (exposed for debug hosted tests).
+    public func evaluateJavaScript(_ script: String) async throws -> Any? {
+      guard let webView else { return nil }
+      return try await webView.evaluateJavaScript(script)
+    }
 
-  /// Simulates a web-content process termination so tests can deterministically exercise fail-closed recovery.
-  public func simulateProcessTermination() {
-    guard let webView else { return }
-    webViewWebContentProcessDidTerminate(webView)
-  }
+    /// Simulates a web-content process termination so debug tests can deterministically exercise fail-closed recovery.
+    public func simulateProcessTermination() {
+      guard let webView else { return }
+      webViewWebContentProcessDidTerminate(webView)
+    }
+  #endif
 
   /// Permanently tears down the `WKWebView` and releases WebContent memory (used on LRU eviction, memory pressure,
   /// `.static` mode, and session closure).
@@ -717,12 +850,21 @@ public final class IsolatedVisualHost: NSObject {
     config.websiteDataStore = .nonPersistent()
     config.defaultWebpagePreferences.allowsContentJavaScript = true
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
+    config.preferences.isElementFullscreenEnabled = false
     config.allowsInlineMediaPlayback = false
     config.allowsAirPlayForMediaPlayback = false
     config.allowsPictureInPictureMediaPlayback = false
+    config.mediaTypesRequiringUserActionForPlayback = .all
+    config.dataDetectorTypes = []
     // 2. Custom scheme serving ONLY the fetched immutable HTML and bound captured assets from memory.
     config.setURLSchemeHandler(VisualSchemeHandler(resolver: resolver), forURLScheme: VisualIsolationPolicy.scheme)
-    // 3. Zero WKScriptMessageHandlers; only unprivileged document-start theme & `window.shaman` bootstrap.
+    // 3. Zero WKScriptMessageHandlers; inject all-frame WebRTC/file-picker hardening before main-frame theme bootstrap.
+    let hardeningScript = WKUserScript(
+      source: VisualIsolationPolicy.hardeningScript,
+      injectionTime: .atDocumentStart,
+      forMainFrameOnly: false,
+      in: .page)
+    config.userContentController.addUserScript(hardeningScript)
     let bootstrap = VisualThemeCSS(traitCollection: traitCollection).bootstrapScript()
     let userScript = WKUserScript(
       source: bootstrap,
@@ -924,6 +1066,16 @@ extension IsolatedVisualHost: WKUIDelegate {
     decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
   ) {
     decisionHandler(.deny)
+  }
+
+  public func webView(
+    _ webView: WKWebView,
+    runOpenPanelWith parameters: WKOpenPanelParameters,
+    initiatedByFrame frame: WKFrameInfo,
+    completionHandler: @escaping @MainActor ([URL]?) -> Void
+  ) {
+    // Deny all `<input type="file">` / Photo Library / Camera / Files pickers at the native WebKit layer.
+    completionHandler(nil)
   }
 
   public func webView(

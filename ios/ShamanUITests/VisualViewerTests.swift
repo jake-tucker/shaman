@@ -131,22 +131,23 @@ final class VisualViewerTests: XCTestCase {
   @MainActor
   func testInteractiveVisualPreservesStateAcrossExpandAndResetsOnRestart() {
     let app = launchVisualSession()
+    let conversation = element("session.conversation", in: app)
 
     let placedExpand = app.buttons.matching(
       NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "visual.expand", "Gateway latency overview")
     ).firstMatch
-    app.scrolled(to: placedExpand)
+    app.scrolled(to: placedExpand, over: conversation)
 
     // Interact directly inside the inline isolated WKWebView.
     let inlineIncrement = app.webViews.buttons["Increment counter"].firstMatch
     XCTAssertTrue(inlineIncrement.waitForExistence(timeout: 8), "interactive DOM button should mount inline")
-    inlineIncrement.tap()
+    app.scrolled(to: inlineIncrement, over: conversation).tap()
     XCTAssertTrue(
       app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5),
       "tapping inline control should update live DOM state")
 
     // Expand: exact same WKWebView instance must keep Count: 1 without resetting.
-    placedExpand.tap()
+    app.scrolled(to: placedExpand, over: conversation).tap()
     XCTAssertTrue(
       app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5),
       "expanded viewer must preserve inline JS state")
@@ -166,7 +167,7 @@ final class VisualViewerTests: XCTestCase {
       "returning to conversation must keep expanded JS state")
 
     // Expand again and tap Restart -> resets Count back to 0.
-    placedExpand.tap()
+    app.scrolled(to: placedExpand, over: conversation).tap()
     let restart = element("visual.viewer.restart", in: app)
     XCTAssertTrue(restart.waitForExistence(timeout: 5))
     restart.tap()
@@ -226,7 +227,8 @@ final class VisualViewerTests: XCTestCase {
       "tapping Load interactive should mount the live isolated visual")
 
     // Return to listing, switch visual display to Static, and confirm no interactive controls or live web views mount.
-    app.navigationBars.buttons.element(boundBy: 0).tap()
+    XCTAssertTrue(app.back.waitForExistence(timeout: 5))
+    app.back.tap()
     openDeviceSheet(app)
     let staticOption = element("device.visualDisplay.static", in: app)
     app.scrolled(to: staticOption).tap()
