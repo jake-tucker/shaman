@@ -94,7 +94,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 150;
+pub const PROTOCOL_VERSION: u32 = 151;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -2863,11 +2863,36 @@ pub enum UpdateMode {
 }
 
 /// How this Server prepares the managed preview browser and offers HTML visual
-/// authoring tools.
+/// authoring tools, together with the client display mode for published HTML
+/// visuals in the transcript.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VisualSettings {
     pub preview_browser: PreviewBrowserMode,
+    /// Client display setting governing whether visible published HTML visuals
+    /// load interactively automatically, wait for reader activation, or stay
+    /// static stills. Independent of `preview_browser` and Mermaid.
+    #[serde(default)]
+    pub display: VisualDisplayMode,
+}
+
+/// Client display mode for published HTML visuals in the transcript.
+///
+/// Independent of the Server's `visuals.previewBrowser` authoring policy and
+/// of Mermaid diagram rendering, which stays enabled in every mode.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VisualDisplayMode {
+    /// Loads visible published HTML visuals as live interactive pages
+    /// automatically where the host supports isolated web views.
+    #[default]
+    Interactive,
+    /// Shows the stored still preview until the reader activates an individual
+    /// visual card.
+    OnDemand,
+    /// Keeps the stored still preview throughout and runs no page scripts.
+    Static,
 }
 
 /// Server policy governing automatic preview browser installation and HTML
@@ -4306,6 +4331,9 @@ pub enum SettingMutation {
     },
     VisualsPreviewBrowser {
         value: Option<PreviewBrowserMode>,
+    },
+    VisualsDisplay {
+        value: Option<VisualDisplayMode>,
     },
 }
 

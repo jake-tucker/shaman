@@ -449,14 +449,15 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 36 (24 Fixed + 4 pure Numeric + 3 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 37 (25 Fixed + 4 pure Numeric + 3 hybrid Numeric +
     // serving.bindAddress + 2 TextList + 1 Text + 1 AgentSelection).
-    assert_eq!(all_seen.len(), 36);
+    assert_eq!(all_seen.len(), 37);
 
-    // All 9 Fixed Server Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress, 2 TextList, and
-    // AgentSelection Open Settings are present.
+    // All Fixed Server and Desktop visual Settings plus the 4 pure Numeric, 3 hybrid Numeric, serving.bindAddress,
+    // 2 TextList, and AgentSelection Open Settings are present.
     for expected_key in [
         "derivation.errand",
+        "visuals.display",
         "visuals.previewBrowser",
         "broker.enabled",
         "broker.crossWorkspaceSubagents",
@@ -5001,7 +5002,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 }
 
 #[test]
-fn all_forty_four_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
+fn all_forty_five_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only()
  {
     use shaman_protocol::{ClientKind, ProviderId, settings::keys};
 
@@ -5020,7 +5021,7 @@ fn all_forty_four_in_scope_schema_settings_render_across_all_eight_groups_with_n
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 44);
+    assert_eq!(expected_in_scope.len(), 45);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])
@@ -5623,5 +5624,54 @@ fn preview_browser_policy_setting_edits_and_resets_from_general_tab() {
             .map(|(_, m)| m)
             .collect::<Vec<_>>(),
         vec![SettingMutation::VisualsPreviewBrowser { value: None }]
+    );
+}
+
+#[test]
+fn visual_display_setting_edits_and_resets_from_transcript_tab() {
+    let key = shaman_protocol::settings::keys::VISUALS_DISPLAY;
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+
+    press(&mut rt, &nav_key(SettingGroup::Transcript));
+    let index = group_rows(SCHEMA, SettingGroup::Transcript)
+        .iter()
+        .position(|d| d.key == key)
+        .expect("visuals.display stands in Transcript");
+    rt.update(move |w, tx| w.focus_setting_row(index, true, tx));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some(row_key(key).as_str()));
+
+    // Interactive (default) -> On demand -> Static via →, then ⌘D resets to default.
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsDisplay {
+            value: Some(shaman_protocol::VisualDisplayMode::OnDemand),
+        }]
+    );
+
+    send_key(&mut rt, Key::Right, BARE);
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsDisplay {
+            value: Some(shaman_protocol::VisualDisplayMode::Static),
+        }]
+    );
+
+    send_char(&mut rt, 'd', primary_mods(Platform::Mac));
+    assert_eq!(
+        setting_mutations(&mut replies)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>(),
+        vec![SettingMutation::VisualsDisplay { value: None }]
     );
 }

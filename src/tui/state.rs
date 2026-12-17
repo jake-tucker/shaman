@@ -11379,6 +11379,7 @@ impl Application {
             | SemanticCommandId::DiagramViewerReset
             | SemanticCommandId::DiagramViewerClose
             | SemanticCommandId::VisualOpen
+            | SemanticCommandId::VisualActivate
             | SemanticCommandId::VisualRestart
             | SemanticCommandId::VisualViewerClose
             | SemanticCommandId::VisualViewSource

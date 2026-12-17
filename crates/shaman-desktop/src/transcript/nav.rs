@@ -132,6 +132,11 @@ enum TranscriptRowAction {
         visual: PublishVisualResult,
         returns_to: Option<String>,
     },
+    ActivateVisual {
+        card_key: String,
+        session: SessionReference,
+        visual_id: shaman_protocol::VisualId,
+    },
     OpenSubagentPicker,
     ToggleMermaidSource(crate::mermaid::DiagramId),
     CopyMermaidSource(String),
@@ -392,35 +397,66 @@ fn push_visual_stops(
     unit_key: &str,
     stops: &mut Vec<TranscriptStop>,
 ) {
-    let TranscriptUnit::Message(message, _) = unwrap_turn_member(unit) else {
-        return;
-    };
-    if message.role != MessageRole::Agent || !may_mention_visual_uri(&message.content) {
-        return;
-    }
-    let Some(snapshot) = window.model.open().snapshot() else {
-        return;
-    };
-    let visuals = SessionVisuals::of(snapshot);
-    if visuals.is_empty() {
-        return;
-    }
-    let mut index = 0usize;
-    for segment in segment_agent_message_visuals(&message.content, &visuals) {
-        if let MessageVisualSegmentKind::Visual(placed) = segment.kind {
-            let expand = crate::visuals::inline_expand_key(unit_key, index);
-            index += 1;
-            stops.push(TranscriptStop {
-                scroll_selector: format!("{row_key}/{expand}"),
-                focus_key: expand.clone(),
-                action: TranscriptRowAction::OpenVisual {
-                    session: session.clone(),
-                    visual: placed.visual,
-                    returns_to: Some(expand),
-                },
-                toolbar: None,
-            });
+    match unwrap_turn_member(unit) {
+        TranscriptUnit::UnplacedVisual { visual, .. } => {
+            let card_key = crate::visuals::inline_card_key(unit_key, 0);
+            if window.can_activate_visual_card(&card_key) {
+                let activate = crate::visuals::inline_activate_key(&card_key);
+                stops.push(TranscriptStop {
+                    scroll_selector: format!("{row_key}/{activate}"),
+                    focus_key: activate,
+                    action: TranscriptRowAction::ActivateVisual {
+                        card_key,
+                        session: session.clone(),
+                        visual_id: visual.visual_id.clone(),
+                    },
+                    toolbar: None,
+                });
+            }
         }
+        TranscriptUnit::Message(message, _)
+            if message.role == MessageRole::Agent && may_mention_visual_uri(&message.content) =>
+        {
+            let Some(snapshot) = window.model.open().snapshot() else {
+                return;
+            };
+            let visuals = SessionVisuals::of(snapshot);
+            if visuals.is_empty() {
+                return;
+            }
+            let mut index = 0usize;
+            for segment in segment_agent_message_visuals(&message.content, &visuals) {
+                if let MessageVisualSegmentKind::Visual(placed) = segment.kind {
+                    let card_key = crate::visuals::inline_card_key(unit_key, index);
+                    let expand = crate::visuals::inline_expand_key(unit_key, index);
+                    index += 1;
+                    if window.can_activate_visual_card(&card_key) {
+                        let activate = crate::visuals::inline_activate_key(&card_key);
+                        stops.push(TranscriptStop {
+                            scroll_selector: format!("{row_key}/{activate}"),
+                            focus_key: activate,
+                            action: TranscriptRowAction::ActivateVisual {
+                                card_key,
+                                session: session.clone(),
+                                visual_id: placed.visual.visual_id.clone(),
+                            },
+                            toolbar: None,
+                        });
+                    }
+                    stops.push(TranscriptStop {
+                        scroll_selector: format!("{row_key}/{expand}"),
+                        focus_key: expand.clone(),
+                        action: TranscriptRowAction::OpenVisual {
+                            session: session.clone(),
+                            visual: placed.visual,
+                            returns_to: Some(expand),
+                        },
+                        toolbar: None,
+                    });
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -695,6 +731,13 @@ fn activate_stop(window: &mut Window, stop: TranscriptStop, tx: &mut Tx) {
             returns_to,
         } => {
             window.dispatch_visual_open(session, visual, returns_to, tx);
+        }
+        TranscriptRowAction::ActivateVisual {
+            card_key,
+            session,
+            visual_id,
+        } => {
+            window.dispatch_visual_activate(card_key, session, visual_id, tx);
         }
         TranscriptRowAction::OpenSubagentPicker => {
             if window.open_subagent_picker() {

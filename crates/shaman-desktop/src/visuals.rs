@@ -46,8 +46,8 @@ use shaman_client_model::visuals::{
 };
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    MessageRole, PublishVisualResult, SessionReference, SessionTimestamp, VisualId,
-    VisualMeasurements, suggested_visual_export_filename,
+    MessageRole, PublishVisualResult, SessionReference, SessionTimestamp, VisualDisplayMode,
+    VisualId, VisualMeasurements, suggested_visual_export_filename,
 };
 
 use self::theme_css::VisualThemeCss;
@@ -120,6 +120,12 @@ pub(crate) fn inline_restart_key(card_key: &str) -> String {
     format!("{card_key}-restart")
 }
 
+/// Element key for the `"Load interactive"` activation button inside an
+/// on-demand visual card keyed `card_key`.
+pub(crate) fn inline_activate_key(card_key: &str) -> String {
+    format!("{card_key}-activate")
+}
+
 /// Element key for the `"Try again"` button inside a failed inline visual card
 /// keyed `card_key`.
 pub(crate) fn inline_retry_key(card_key: &str) -> String {
@@ -158,8 +164,8 @@ pub(crate) fn parse_segment_index(segment: &str, unit_key: &str) -> Option<usize
 }
 
 /// Whether `target_key` is a placed visual's inline control button (`"Expand"`,
-/// `"More"`, `"Restart"`, or `"Try again"`) belonging to Transcript row/unit
-/// `row_key`.
+/// `"More"`, `"Load interactive"`, `"Restart"`, or `"Try again"`) belonging to
+/// Transcript row/unit `row_key`.
 pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool {
     let Some(rest) = target_key
         .strip_prefix(row_key)
@@ -167,7 +173,7 @@ pub(crate) fn is_inline_control_key_for(row_key: &str, target_key: &str) -> bool
     else {
         return false;
     };
-    const SUFFIXES: &[&str] = &["-expand", "-more", "-restart", "-retry"];
+    const SUFFIXES: &[&str] = &["-activate", "-expand", "-more", "-restart", "-retry"];
     SUFFIXES.iter().any(|suffix| {
         rest.strip_suffix(suffix)
             .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -247,6 +253,23 @@ struct VisualActionTarget {
     in_viewer: bool,
 }
 
+/// Subject and placement metadata passed to [`Window::open_visual_menu`].
+pub(crate) struct VisualMenuTarget {
+    pub(crate) session: SessionReference,
+    pub(crate) visual: PublishVisualResult,
+    pub(crate) card_key: Option<String>,
+    pub(crate) returns_to: Option<String>,
+    pub(crate) in_viewer: bool,
+}
+
+/// Staged subject passed to [`SemanticCommandId::VisualActivate`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VisualActivateTarget {
+    card_key: String,
+    session: SessionReference,
+    visual_id: VisualId,
+}
+
 /// On-demand authored HTML source projection for one `(session, visual_id)`,
 /// backed by the shared immutable document bundle cache.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -320,11 +343,15 @@ pub(crate) struct VisualStore {
     pending_exports: HashMap<VisualExportRequest, PendingVisualExport>,
     next_export_request: u64,
     visible_cards: Vec<VisibleVisualCard>,
+    display_mode: VisualDisplayMode,
+    activated_cards: HashSet<String>,
+    open_session_for_activations: Option<SessionReference>,
     live_instances: RefCell<HashMap<String, LiveVisualInstance>>,
     current_theme: RefCell<Option<VisualThemeCss>>,
     pub(crate) viewer: Option<VisualViewer>,
     pub(crate) viewer_zoom: ImageZoom,
     pending_open: Option<VisualViewer>,
+    pending_activate: Option<VisualActivateTarget>,
     pending_restart: Option<String>,
     pending_action: Option<VisualActionTarget>,
 }
@@ -354,11 +381,15 @@ impl VisualStore {
             pending_exports: HashMap::new(),
             next_export_request: 1,
             visible_cards: Vec::new(),
+            display_mode: VisualDisplayMode::default(),
+            activated_cards: HashSet::new(),
+            open_session_for_activations: None,
             live_instances: RefCell::new(HashMap::new()),
             current_theme: RefCell::new(None),
             viewer: None,
             viewer_zoom: ImageZoom::new(),
             pending_open: None,
+            pending_activate: None,
             pending_restart: None,
             pending_action: None,
         }
@@ -515,6 +546,106 @@ impl VisualStore {
             .is_some_and(|instance| matches!(instance.status, LiveVisualStatus::Ready))
     }
 
+    /// Whether `card_key` has been activated on demand or already has a live
+    /// instance entry (including awaiting/loading/failed-closed).
+    pub(crate) fn has_live_or_activated(&self, card_key: &str) -> bool {
+        self.activated_cards.contains(card_key)
+            || self.live_instances.borrow().contains_key(card_key)
+    }
+
+    /// Whether `card_key` should fetch its document and host a live interactive
+    /// web view under `mode`.
+    fn should_host_card(&self, mode: VisualDisplayMode, card_key: &str) -> bool {
+        match mode {
+            VisualDisplayMode::Interactive => true,
+            VisualDisplayMode::OnDemand => self.activated_cards.contains(card_key),
+            VisualDisplayMode::Static => false,
+        }
+    }
+
+    /// Applies a live change to `visuals.display` immediately to open visuals.
+    pub(crate) fn apply_display_mode(&mut self, mode: VisualDisplayMode) -> bool {
+        if self.display_mode == mode {
+            return false;
+        }
+        self.display_mode = mode;
+        match mode {
+            VisualDisplayMode::Interactive => {
+                // Keep already-mounted live instances intact; newly eligible
+                // visible cards fetch and mount on the next poll/collect pass.
+                self.activated_cards.clear();
+            }
+            VisualDisplayMode::OnDemand | VisualDisplayMode::Static => {
+                // Tear down open live instances immediately so On demand
+                // returns to stills awaiting activation and Static runs no
+                // page scripts.
+                self.live_instances.borrow_mut().clear();
+                self.activated_cards.clear();
+                self.cancel_inline_document_fetches();
+            }
+        }
+        self.bump_live_revision();
+        true
+    }
+
+    /// Cancels in-flight document fetches that were only for inline live
+    /// display, preserving any fetch backing an open `View source` viewer.
+    fn cancel_inline_document_fetches(&mut self) {
+        let source_viewer_key = self
+            .viewer
+            .as_ref()
+            .filter(|viewer| viewer.show_source)
+            .map(|viewer| VisualKey {
+                session: viewer.session.clone(),
+                visual_id: viewer.visual.visual_id.clone(),
+            });
+        self.doc_in_flight
+            .retain(|_, key| source_viewer_key.as_ref() == Some(key));
+        self.doc_pending_keys
+            .retain(|key| source_viewer_key.as_ref() == Some(key));
+    }
+
+    /// Reconciles per-session activation state and live instances when the open
+    /// Session changes or closes so reopening a Session in On demand mode
+    /// always starts on stills awaiting activation.
+    fn sync_open_session(&mut self, open_session: Option<&SessionReference>) -> bool {
+        let mut changed = false;
+        if self.open_session_for_activations.as_ref() != open_session {
+            self.open_session_for_activations = open_session.cloned();
+            if !self.activated_cards.is_empty() {
+                self.activated_cards.clear();
+                changed = true;
+            }
+        }
+        let dropped_instances = {
+            let mut instances = self.live_instances.borrow_mut();
+            let before = instances.len();
+            instances.retain(|_, instance| open_session == Some(&instance.key.session));
+            instances.len() != before
+        };
+        if dropped_instances {
+            changed = true;
+        }
+        if changed {
+            self.bump_live_revision();
+        }
+        changed
+    }
+
+    /// Marks `card_key` activated for on-demand interactive display and queues
+    /// its immutable document bundle fetch if not already cached.
+    fn activate_card(&mut self, card_key: String, key: VisualKey) -> Option<Ask> {
+        self.activated_cards.insert(card_key);
+        if let Some((_, true)) = self.doc_failures.get(&key) {
+            self.doc_failures.remove(&key);
+        }
+        self.bump_live_revision();
+        if let Some(waker) = &self.waker {
+            waker();
+        }
+        self.ensure_document_fetched(key)
+    }
+
     /// Synchronizes documented `--shaman-*` CSS variables to every mounted live
     /// interactive visual whenever the viewing window's theme or light/dark
     /// form changes, without reloading pages or losing interaction state.
@@ -643,27 +774,28 @@ impl VisualStore {
 
     /// Stages newly fetched visible cards into sized [`NativeView`] containers,
     /// mounts isolated web views once their platform containers are ready,
-    /// drains lifecycle events, and tears down instances when the host is
-    /// unavailable or the open Session changes.
+    /// drains lifecycle events, and tears down instances when the display mode,
+    /// host availability, or open Session changes.
     pub(crate) fn poll_live(
         &mut self,
         open_session: Option<&SessionReference>,
+        display_mode: VisualDisplayMode,
         host: &mut dyn VisualHost,
         theme: Theme,
         fallback_form: Form,
     ) -> bool {
-        let mut changed = false;
+        let mut changed = self.sync_open_session(open_session);
+        changed |= self.apply_display_mode(display_mode);
 
-        // Drop live instances belonging to a closed or switched Session.
-        {
+        if display_mode == VisualDisplayMode::Static {
             let mut instances = self.live_instances.borrow_mut();
-            let before = instances.len();
-            instances.retain(|_, instance| open_session == Some(&instance.key.session));
-            if instances.len() != before {
+            if !instances.is_empty() {
+                instances.clear();
                 drop(instances);
                 self.bump_live_revision();
                 changed = true;
             }
+            return changed;
         }
 
         if host.availability() != VisualHostAvailability::Available {
@@ -695,6 +827,9 @@ impl VisualStore {
             instances
                 .iter()
                 .filter_map(|(card_key, instance)| {
+                    if !self.should_host_card(display_mode, card_key) {
+                        return None;
+                    }
                     let LiveVisualStatus::AwaitingContainer {
                         title,
                         initial_size,
@@ -750,15 +885,16 @@ impl VisualStore {
             }
         }
 
-        // Next stage newly ready visible cards into `AwaitingContainer` so Rune
-        // lays out and attaches their `NativeView` slot at its reserved frame
-        // before `VisualHost::mount` runs on the following frame.
+        // Next stage newly ready eligible visible cards into `AwaitingContainer`
+        // so Rune lays out and attaches their `NativeView` slot at its reserved
+        // frame before `VisualHost::mount` runs on the following frame.
         let to_stage: Vec<VisibleVisualCard> = {
             let instances = self.live_instances.borrow();
             self.visible_cards
                 .iter()
                 .filter(|card| {
                     open_session == Some(&card.key.session)
+                        && self.should_host_card(display_mode, &card.card_key)
                         && !instances.contains_key(&card.card_key)
                         && self.doc_bundles.contains_key(&card.key)
                 })
@@ -868,6 +1004,9 @@ impl VisualStore {
         self.doc_pending_keys.clear();
         self.doc_failures.retain(|_, (_, transient)| !*transient);
         self.pending_exports.clear();
+        self.activated_cards.clear();
+        self.open_session_for_activations = None;
+        self.pending_activate = None;
         if !self.live_instances.borrow().is_empty() {
             self.live_instances.borrow_mut().clear();
             self.bump_live_revision();
@@ -973,10 +1112,16 @@ impl VisualStore {
         for pending in self.pending_exports.values_mut() {
             renames.apply_reference(&mut pending.session);
         }
+        if let Some(open) = &mut self.open_session_for_activations {
+            renames.apply_reference(open);
+        }
         if let Some(viewer) = &mut self.viewer {
             renames.apply_reference(&mut viewer.session);
         }
         if let Some(pending) = &mut self.pending_open {
+            renames.apply_reference(&mut pending.session);
+        }
+        if let Some(pending) = &mut self.pending_activate {
             renames.apply_reference(&mut pending.session);
         }
         if let Some(action) = &mut self.pending_action {
@@ -1065,6 +1210,60 @@ impl Window {
         self.visuals.viewer_open()
     }
 
+    /// Current client visual display setting (`visuals.display`), defaulting
+    /// to [`VisualDisplayMode::Interactive`].
+    pub(crate) fn visual_display_mode(&self) -> VisualDisplayMode {
+        self.model.settings().visuals.display
+    }
+
+    /// Whether inline card `card_key` currently offers an on-demand activation
+    /// action (mode is `OnDemand`, platform host is available, and the card is
+    /// not yet activated or mounted).
+    pub(crate) fn can_activate_visual_card(&self, card_key: &str) -> bool {
+        self.services.visual_host.availability() == VisualHostAvailability::Available
+            && self.visual_display_mode() == VisualDisplayMode::OnDemand
+            && !self.visuals.has_live_or_activated(card_key)
+    }
+
+    /// Stages `card_key` and dispatches [`SemanticCommandId::VisualActivate`]
+    /// through [`Window::run_command`].
+    pub(crate) fn dispatch_visual_activate(
+        &mut self,
+        card_key: String,
+        session: SessionReference,
+        visual_id: VisualId,
+        tx: &mut Tx,
+    ) {
+        self.visuals.pending_activate = Some(VisualActivateTarget {
+            card_key,
+            session,
+            visual_id,
+        });
+        let _ = self.run_command(SemanticCommandId::VisualActivate, tx);
+    }
+
+    /// Executes [`SemanticCommandId::VisualActivate`] against the staged
+    /// on-demand visual card.
+    pub(crate) fn run_visual_activate_command(&mut self) -> bool {
+        let Some(target) = self.visuals.pending_activate.take() else {
+            return false;
+        };
+        if self.services.visual_host.availability() != VisualHostAvailability::Available
+            || self.visual_display_mode() != VisualDisplayMode::OnDemand
+            || self.model.open().reference() != Some(&target.session)
+        {
+            return false;
+        }
+        let key = VisualKey {
+            session: target.session,
+            visual_id: target.visual_id,
+        };
+        if let Some(ask) = self.visuals.activate_card(target.card_key, key) {
+            self.reply(vec![ask]);
+        }
+        true
+    }
+
     /// Stages `visual` in `session` and dispatches [`SemanticCommandId::VisualOpen`]
     /// through [`Window::run_command`].
     pub(crate) fn dispatch_visual_open(
@@ -1121,19 +1320,34 @@ impl Window {
         let _ = self.run_command(SemanticCommandId::VisualViewSource, tx);
     }
 
-    /// Opens the popup menu of visual actions (`Expand`, `Save as HTML`,
-    /// `View source`) from a card's frame menu button, context menu, or the
-    /// expanded viewer.
+    /// Opens the popup menu of visual actions (`Load interactive` when awaiting
+    /// on-demand activation, `Expand`, `Save as HTML`, `View source`) from a
+    /// card's frame menu button, context menu, or the expanded viewer.
     pub(crate) fn open_visual_menu(
         &mut self,
         tx: &mut Tx,
         anchor: impl Into<PopupAnchor>,
-        session: SessionReference,
-        visual: PublishVisualResult,
-        returns_to: Option<String>,
-        in_viewer: bool,
+        target: VisualMenuTarget,
     ) {
+        let VisualMenuTarget {
+            session,
+            visual,
+            card_key,
+            returns_to,
+            in_viewer,
+        } = target;
         let mut menu = PopupMenu::new();
+        let activate_card = if !in_viewer {
+            card_key.filter(|key| self.can_activate_visual_card(key))
+        } else {
+            None
+        };
+        if activate_card.is_some() {
+            menu = menu.item(PopupItem::new(
+                SemanticCommandId::VisualActivate.as_str(),
+                "Load interactive",
+            ));
+        }
         if !in_viewer {
             menu = menu.item(PopupItem::new(
                 SemanticCommandId::VisualOpen.as_str(),
@@ -1164,6 +1378,16 @@ impl Window {
                 return;
             };
             match chosen {
+                id if id == SemanticCommandId::VisualActivate.as_str() => {
+                    if let Some(card_key) = activate_card.clone() {
+                        window.dispatch_visual_activate(
+                            card_key,
+                            session.clone(),
+                            visual.visual_id.clone(),
+                            tx,
+                        );
+                    }
+                }
                 id if id == SemanticCommandId::VisualOpen.as_str() => {
                     window.dispatch_visual_open(
                         session.clone(),
@@ -1558,8 +1782,10 @@ impl Window {
             changed = true;
         }
         let fallback_form = self.pinned().unwrap_or(Form::Light);
+        let display_mode = self.visual_display_mode();
         changed |= self.visuals.poll_live(
             open_session.as_ref(),
+            display_mode,
             self.services.visual_host.as_mut(),
             self.theme,
             fallback_form,
@@ -1613,8 +1839,12 @@ impl Window {
     pub(crate) fn collect_visible_visual_asks(&mut self, asks: &mut Vec<Ask>) {
         let Some(session) = self.model.open().reference().cloned() else {
             self.visuals.visible_cards.clear();
+            let _ = self.visuals.sync_open_session(None);
             return;
         };
+        let _ = self.visuals.sync_open_session(Some(&session));
+        let display_mode = self.visual_display_mode();
+        let _ = self.visuals.apply_display_mode(display_mode);
         let Some(snapshot) = self.model.open().snapshot() else {
             self.visuals.visible_cards.clear();
             return;
@@ -1654,7 +1884,10 @@ impl Window {
             if let Some(ask) = self.visuals.ensure_fetched(card.key.clone()) {
                 asks.push(ask);
             }
-            if host_available && let Some(ask) = self.visuals.ensure_document_fetched(card.key) {
+            if host_available
+                && self.visuals.should_host_card(display_mode, &card.card_key)
+                && let Some(ask) = self.visuals.ensure_document_fetched(card.key)
+            {
                 asks.push(ask);
             }
         }
@@ -1772,6 +2005,7 @@ pub(crate) fn inline_card(
     let more_key = inline_more_key(card_key);
     let more_session = session.clone();
     let more_visual = visual.clone();
+    let more_card = card_key.to_owned();
     let more_return = more_key.clone();
     let more = Button::new("More")
         .variant(ButtonVariant::Ghost)
@@ -1780,10 +2014,13 @@ pub(crate) fn inline_card(
             window.open_visual_menu(
                 tx,
                 more_return.clone(),
-                more_session.clone(),
-                more_visual.clone(),
-                Some(more_return.clone()),
-                false,
+                VisualMenuTarget {
+                    session: more_session.clone(),
+                    visual: more_visual.clone(),
+                    card_key: Some(more_card.clone()),
+                    returns_to: Some(more_return.clone()),
+                    in_viewer: false,
+                },
             );
         })
         .build(kit)
@@ -1817,7 +2054,28 @@ pub(crate) fn inline_card(
         )
         .child(text(dimensions).font(kit.ty.small).color(kit.c.text_faint));
 
-    if window.visuals.has_live_instance(card_key) {
+    if window.can_activate_visual_card(card_key) {
+        let activate_card = card_key.to_owned();
+        let activate_session = session.clone();
+        let activate_id = visual.visual_id.clone();
+        let activate = Button::new("Load interactive")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.dispatch_visual_activate(
+                    activate_card.clone(),
+                    activate_session.clone(),
+                    activate_id.clone(),
+                    tx,
+                );
+            })
+            .build(kit)
+            .key(inline_activate_key(card_key))
+            .label(format!("Load interactive visual: {display_title}"))
+            .tab_index(-1)
+            .preserve_focus_on_press(true);
+        header = header.child(activate);
+    } else if window.visuals.has_live_instance(card_key) {
         let restart_card = card_key.to_owned();
         let restart = Button::new("Restart")
             .variant(ButtonVariant::Ghost)
@@ -1962,6 +2220,7 @@ pub(crate) fn inline_card(
 
     let ctx_session = session.clone();
     let ctx_visual = visual.clone();
+    let ctx_card = card_key.to_owned();
     let ctx_return = expand_key.to_owned();
     col()
         .key(card_key.to_owned())
@@ -1979,10 +2238,13 @@ pub(crate) fn inline_card(
                 window.open_visual_menu(
                     tx,
                     press,
-                    ctx_session.clone(),
-                    ctx_visual.clone(),
-                    Some(ctx_return.clone()),
-                    false,
+                    VisualMenuTarget {
+                        session: ctx_session.clone(),
+                        visual: ctx_visual.clone(),
+                        card_key: Some(ctx_card.clone()),
+                        returns_to: Some(ctx_return.clone()),
+                        in_viewer: false,
+                    },
                 );
             },
         )
@@ -2180,10 +2442,13 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
                     window.open_visual_menu(
                         tx,
                         press,
-                        ctx_session.clone(),
-                        ctx_visual.clone(),
-                        ctx_return.clone(),
-                        true,
+                        VisualMenuTarget {
+                            session: ctx_session.clone(),
+                            visual: ctx_visual.clone(),
+                            card_key: None,
+                            returns_to: ctx_return.clone(),
+                            in_viewer: true,
+                        },
                     );
                 },
             )
@@ -2311,10 +2576,13 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
                     window.open_visual_menu(
                         tx,
                         press,
-                        ctx_session.clone(),
-                        ctx_visual.clone(),
-                        ctx_return.clone(),
-                        true,
+                        VisualMenuTarget {
+                            session: ctx_session.clone(),
+                            visual: ctx_visual.clone(),
+                            card_key: None,
+                            returns_to: ctx_return.clone(),
+                            in_viewer: true,
+                        },
                     );
                 },
             )

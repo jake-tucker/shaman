@@ -1829,10 +1829,13 @@ fn activity_row(
                 window.open_visual_menu(
                     tx,
                     press,
-                    ctx_session.clone(),
-                    ctx_published.clone(),
-                    Some(ctx_return.clone()),
-                    false,
+                    crate::visuals::VisualMenuTarget {
+                        session: ctx_session.clone(),
+                        visual: ctx_published.clone(),
+                        card_key: None,
+                        returns_to: Some(ctx_return.clone()),
+                        in_viewer: false,
+                    },
                 );
             });
         row()

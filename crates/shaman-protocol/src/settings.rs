@@ -28,8 +28,8 @@ use crate::{
     ProviderId, ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError,
     ScheduledCompactionSessions, SessionContentWidth, SettingMutation, SettingScope,
     SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy, TextSelectionPlainText,
-    ToolCallVisibility, UpdateMode, WritingStyle, holdable_relay_address, holdable_relay_addresses,
-    parse_relay_address,
+    ToolCallVisibility, UpdateMode, VisualDisplayMode, WritingStyle, holdable_relay_address,
+    holdable_relay_addresses, parse_relay_address,
 };
 
 use keys::*;
@@ -95,6 +95,7 @@ pub mod keys {
     pub const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
     pub const UPDATES_MODE: &str = "updates.mode";
     pub const VISUALS_PREVIEW_BROWSER: &str = "visuals.previewBrowser";
+    pub const VISUALS_DISPLAY: &str = "visuals.display";
     pub const FORGE_HOSTS: &str = "forge.hosts";
     /// The group every Provider's Settings are keyed under, an ACP
     /// Provider's as `provider.<id>.<name>`.
@@ -1334,6 +1335,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::VisualsPreviewBrowser { .. } => SettingMutation::VisualsPreviewBrowser {
             value: Some(settings.visuals.preview_browser),
         },
+        SettingMutation::VisualsDisplay { .. } => SettingMutation::VisualsDisplay {
+            value: Some(settings.visuals.display),
+        },
     }
 }
 
@@ -1605,6 +1609,51 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             },
         ]),
         reset: SettingMutation::TranscriptImagePreviews { value: None },
+    },
+    SettingDescriptor {
+        key: VISUALS_DISPLAY,
+        label: "Visual display",
+        description: "Whether published HTML visuals in the transcript start interactively, wait for activation, or stay static stills",
+        group: SettingGroup::Transcript,
+        scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "whether interactive HTML visuals run page scripts automatically on this device \
+                  is the user's alone to choose",
+        },
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "interactive",
+                plain: Some(PlainWords {
+                    words: "Interactive",
+                    meaning: "Load visible published HTML visuals as live interactive pages \
+                              automatically",
+                }),
+                build_mutation: || SettingMutation::VisualsDisplay {
+                    value: Some(VisualDisplayMode::Interactive),
+                },
+            },
+            SettingChoice {
+                value: "on_demand",
+                plain: Some(PlainWords {
+                    words: "On demand",
+                    meaning: "Show the still preview until you activate a visual",
+                }),
+                build_mutation: || SettingMutation::VisualsDisplay {
+                    value: Some(VisualDisplayMode::OnDemand),
+                },
+            },
+            SettingChoice {
+                value: "static",
+                plain: Some(PlainWords {
+                    words: "Static",
+                    meaning: "Keep the still preview and run no page scripts",
+                }),
+                build_mutation: || SettingMutation::VisualsDisplay {
+                    value: Some(VisualDisplayMode::Static),
+                },
+            },
+        ]),
+        reset: SettingMutation::VisualsDisplay { value: None },
     },
     SettingDescriptor {
         key: SESSION_CONTENT_WIDTH,
@@ -3438,6 +3487,30 @@ mod tests {
             .map(|c| c.plain.expect("plain label").words)
             .collect();
         assert_eq!(labels, vec!["Automatic", "Manual", "Disabled"]);
+    }
+
+    #[test]
+    fn visuals_display_is_a_desktop_transcript_setting_defaulting_to_interactive() {
+        let descriptor = setting(keys::VISUALS_DISPLAY);
+        assert_eq!(descriptor.label, "Visual display");
+        assert_eq!(descriptor.scope, SettingScope::DESKTOP);
+        assert_eq!(descriptor.group, SettingGroup::Transcript);
+        assert!(matches!(
+            descriptor.sidekick,
+            SidekickAccess::ReadOnly { .. }
+        ));
+        assert_eq!(
+            EffectiveSettings::default().visuals.display,
+            VisualDisplayMode::Interactive
+        );
+        let choices = descriptor.values.named();
+        let values: Vec<&str> = choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, vec!["interactive", "on_demand", "static"]);
+        let labels: Vec<&str> = choices
+            .iter()
+            .map(|c| c.plain.expect("plain label").words)
+            .collect();
+        assert_eq!(labels, vec!["Interactive", "On demand", "Static"]);
     }
 
     /// What Agents may change on a Forge is a Server Setting the user alone

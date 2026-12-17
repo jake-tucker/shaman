@@ -2651,3 +2651,713 @@ fn visual_source_debug_scene_draws_non_executing_html_source_and_controls() {
     );
     assert_eq!(text_of(&opened.rt, VIEWER_STATUS_KEY), "Copied source");
 }
+
+#[test]
+fn on_demand_visual_shows_still_with_accessible_activation_and_loads_on_command() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 160,
+        captured_height: 160,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::OnDemand;
+        }),
+    );
+
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "On demand visuals");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let id_a = VisualId::parse("vis_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+    let id_b = VisualId::parse("vis_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+    for (id, title, description) in [
+        (
+            &id_a,
+            "Throughput chart",
+            "Requests per second across workers.",
+        ),
+        (&id_b, "Memory chart", "Heap usage over time."),
+    ] {
+        let output_json = serde_json::to_string(&PublishVisualResult {
+            visual_id: id.clone(),
+            title: title.to_owned(),
+            description: description.to_owned(),
+            markdown_reference: id.markdown_reference(title),
+            measurements,
+            document_bytes: 2048,
+            still_bytes: 8192,
+            assets: Vec::new(),
+        })
+        .unwrap();
+        fixtures::act(
+            &mut snapshot,
+            Activity::ToolCall {
+                id: ActivityId::new(),
+                turn_id,
+                status: ActivityStatus::Completed,
+                name: PUBLISH_VISUAL_TOOL.to_owned(),
+                server: Some(BROKER_SERVER_NAME.to_owned()),
+                input: format!("{{\"title\":\"{title}\"}}"),
+                input_truncated: false,
+                output: output_json,
+                output_truncated: false,
+                omitted_parts: 0,
+                read: None,
+                pictures: Vec::new(),
+                progress: None,
+            },
+        );
+    }
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "First:\n\n{}\n\nSecond:\n\n{}",
+            id_a.markdown_reference("Throughput chart"),
+            id_b.markdown_reference("Memory chart"),
+        ),
+    );
+    let listed = fixtures::listed(&session, "On demand visuals");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    // Only still previews are fetched automatically; no documents fetched and no web views mounted.
+    let initial_asks = asked(&mut replies);
+    let still_reqs: Vec<_> = initial_asks
+        .iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill {
+                request, visual_id, ..
+            }) => Some((*request, visual_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(still_reqs.len(), 2);
+    assert!(
+        !initial_asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { .. })
+        )),
+        "On demand mode must not fetch visual documents before activation"
+    );
+    assert!(opened.recorded.visual_host.mounts().is_empty());
+    assert!(opened.rt.native_views().is_empty());
+
+    for (req, _) in still_reqs {
+        hand(
+            &mut opened.rt,
+            RuntimeEvent::VisualStillFetched {
+                request: req,
+                result: Ok(VisualStillBytes(Arc::from(solid_png(
+                    760,
+                    360,
+                    [0x24, 0x5c, 0x99],
+                )))),
+            },
+        );
+    }
+    opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut opened.rt);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_a = inline_card_key(&msg_unit, 0);
+    let card_b = inline_card_key(&msg_unit, 1);
+    let activate_a = super::inline_activate_key(&card_a);
+    let activate_b = super::inline_activate_key(&card_b);
+
+    // Both cards render still preview, description, and an accessible activation button.
+    assert_eq!(
+        element(&opened.rt, &inline_preview_key(&card_a)).role,
+        "image"
+    );
+    assert_eq!(
+        element(&opened.rt, &inline_preview_key(&card_b)).role,
+        "image"
+    );
+    assert_eq!(
+        text_of(&opened.rt, &inline_description_key(&card_a)),
+        "Requests per second across workers."
+    );
+    let btn_a = element(&opened.rt, &activate_a);
+    assert_eq!(btn_a.role, "button");
+    assert_eq!(
+        btn_a.label.as_deref(),
+        Some("Load interactive visual: Throughput chart")
+    );
+    let btn_b = element(&opened.rt, &activate_b);
+    assert_eq!(btn_b.role, "button");
+    assert_eq!(
+        btn_b.label.as_deref(),
+        Some("Load interactive visual: Memory chart")
+    );
+
+    // Activating card A via transcript keyboard navigation (Enter on the activation stop)
+    // dispatches SemanticCommandId::VisualActivate and fetches/mounts ONLY card A.
+    opened.rt.update(|window, tx| {
+        window.focus_transcript(tx);
+    });
+    settle(&mut opened.rt);
+    let mut reached_activate_a = false;
+    for _ in 0..8 {
+        if opened.rt.state.transcript_focus.active_key(&session_ref) == Some(activate_a.as_str()) {
+            reached_activate_a = true;
+            break;
+        }
+        opened.rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        settle(&mut opened.rt);
+    }
+    assert!(
+        reached_activate_a,
+        "keyboard transcript navigation must reach card A's activation stop"
+    );
+    opened.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    settle(&mut opened.rt);
+    let docs_a = visual_document_fetches(&mut replies);
+    assert_eq!(docs_a.len(), 1);
+    assert_eq!(docs_a[0].2, id_a);
+
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: docs_a[0].0,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
+    assert_eq!(opened.recorded.visual_host.mounts()[0].key.visual_id, id_a);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(find(&opened.rt, &activate_a).is_none());
+    assert!(find(&opened.rt, &super::inline_restart_key(&card_a)).is_some());
+
+    // Card B remains a still awaiting activation until explicitly activated via its More menu.
+    assert!(find(&opened.rt, &activate_b).is_some());
+    assert_eq!(
+        element(&opened.rt, &inline_preview_key(&card_b)).role,
+        "image"
+    );
+
+    press(&mut opened.rt, &inline_more_key(&card_b));
+    settle(&mut opened.rt);
+    assert!(
+        popup_items(&opened.rt).iter().any(|(id, label)| id
+            == SemanticCommandId::VisualActivate.as_str()
+            && label == "Load interactive"),
+        "More menu offers VisualActivate on unactivated on-demand cards"
+    );
+    opened
+        .rt
+        .resolve_popup(Some(SemanticCommandId::VisualActivate.as_str()))
+        .expect("resolve VisualActivate");
+    settle(&mut opened.rt);
+    let docs_b = visual_document_fetches(&mut replies);
+    assert_eq!(docs_b.len(), 1);
+    assert_eq!(docs_b[0].2, id_b);
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: docs_b[0].0,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 2);
+    assert_eq!(opened.rt.native_views().len(), 2);
+    assert!(find(&opened.rt, &activate_b).is_none());
+}
+
+#[test]
+fn static_visual_display_keeps_still_runs_no_scripts_and_preserves_text_and_mermaid() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 360,
+        captured_height: 360,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+
+    let mut opened = crate::testing::opened();
+    opened.recorded.visual_host.set_auto_ready(true);
+    let mut replies = running(&mut opened.rt);
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::Static;
+            settings.visuals.preview_browser = shaman_protocol::PreviewBrowserMode::Automatic;
+        }),
+    );
+
+    let session = fixtures::session();
+    let session_ref = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Static visual");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let visual_id = VisualId::parse("vis_cccccccccccccccccccccccccccccccc").unwrap();
+    let output_json = serde_json::to_string(&PublishVisualResult {
+        visual_id: visual_id.clone(),
+        title: "Latency chart".to_owned(),
+        description: "Build latency stayed under 2 seconds across all targets.".to_owned(),
+        markdown_reference: visual_id.markdown_reference("Latency chart"),
+        measurements,
+        document_bytes: 2048,
+        still_bytes: 8192,
+        assets: Vec::new(),
+    })
+    .unwrap();
+    fixtures::act(
+        &mut snapshot,
+        Activity::ToolCall {
+            id: ActivityId::new(),
+            turn_id,
+            status: ActivityStatus::Completed,
+            name: PUBLISH_VISUAL_TOOL.to_owned(),
+            server: Some(BROKER_SERVER_NAME.to_owned()),
+            input: "{\"title\":\"Latency chart\"}".to_owned(),
+            input_truncated: false,
+            output: output_json,
+            output_truncated: false,
+            omitted_parts: 0,
+            read: None,
+            pictures: Vec::new(),
+            progress: None,
+        },
+    );
+    let msg_id = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        &format!(
+            "Architecture:\n\n```mermaid\ngraph LR\n  A[Client] --> B[Server]\n```\n\nMeasured timings:\n\n{}",
+            visual_id.markdown_reference("Latency chart"),
+        ),
+    );
+    let listed = fixtures::listed(&session, "Static visual");
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            fixtures::listing(window, vec![listed]);
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let asks = asked(&mut replies);
+    let still_req = asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => Some(*request),
+            _ => None,
+        })
+        .expect("still preview is fetched in Static mode");
+    assert!(
+        !asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { .. })
+        )),
+        "Static mode never fetches visual documents for inline execution"
+    );
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: still_req,
+            result: Ok(VisualStillBytes(Arc::from(solid_png(
+                760,
+                360,
+                [0x24, 0x5c, 0x99],
+            )))),
+        },
+    );
+    opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut opened.rt);
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    assert_eq!(
+        element(&opened.rt, &inline_preview_key(&card_key)).role,
+        "image"
+    );
+    assert_eq!(
+        text_of(&opened.rt, &inline_description_key(&card_key)),
+        "Build latency stayed under 2 seconds across all targets."
+    );
+    assert!(find(&opened.rt, &super::inline_activate_key(&card_key)).is_none());
+    assert!(find(&opened.rt, &super::inline_restart_key(&card_key)).is_none());
+    assert!(find(&opened.rt, &super::inline_live_key(&card_key)).is_none());
+    assert!(opened.recorded.visual_host.mounts().is_empty());
+    assert!(opened.rt.native_views().is_empty());
+
+    // Programmatic activation command is refused in Static mode and mounts nothing.
+    opened.rt.update({
+        let card = card_key.clone();
+        let reference = session_ref.clone();
+        let id = visual_id.clone();
+        move |window, tx| {
+            window.dispatch_visual_activate(card, reference, id, tx);
+        }
+    });
+    settle(&mut opened.rt);
+    assert!(opened.recorded.visual_host.mounts().is_empty());
+    assert!(opened.rt.native_views().is_empty());
+    assert!(visual_document_fetches(&mut replies).is_empty());
+
+    // Mermaid diagram in the same message continues rendering natively, independent of visuals.display.
+    let mermaid_toggle = crate::mermaid::toggle_key(&msg_unit, 0);
+    assert!(
+        find(&opened.rt, &mermaid_toggle).is_some(),
+        "Mermaid diagram stays rendered in Static visual display mode"
+    );
+
+    // Switching live from Static -> Interactive (when no document was ever cached) immediately
+    // fetches the immutable document bundle and mounts the live interactive view without
+    // disturbing Mermaid.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::Interactive;
+        }),
+    );
+    settle(&mut opened.rt);
+    let live_docs = visual_document_fetches(&mut replies);
+    assert_eq!(live_docs.len(), 1);
+    assert_eq!(live_docs[0].2, visual_id);
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: live_docs[0].0,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(find(&opened.rt, &mermaid_toggle).is_some());
+}
+
+#[test]
+fn live_visual_display_setting_changes_apply_to_open_visuals_and_session_reopening() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 360,
+        captured_height: 360,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, session_ref, msg_id, _visual_id) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+
+    let msg_unit = UnitKey::Message(msg_id).to_string();
+    let card_key = inline_card_key(&msg_unit, 0);
+    let preview_key = inline_preview_key(&card_key);
+    let activate_key = super::inline_activate_key(&card_key);
+    let restart_key = super::inline_restart_key(&card_key);
+
+    let initial_asks = asked(&mut replies);
+    let still_req = initial_asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => Some(*request),
+            _ => None,
+        })
+        .unwrap();
+    let doc_req = initial_asks
+        .iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) => Some(*request),
+            _ => None,
+        })
+        .unwrap();
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualStillFetched {
+            request: still_req,
+            result: Ok(VisualStillBytes(Arc::from(solid_png(
+                760,
+                360,
+                [0x24, 0x5c, 0x99],
+            )))),
+        },
+    );
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request: doc_req,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 1);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(find(&opened.rt, &restart_key).is_some());
+
+    // Live switch: Interactive -> On demand tears down the open web view and shows still + Activate.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::OnDemand;
+        }),
+    );
+    settle(&mut opened.rt);
+    assert!(opened.recorded.visual_host.mounts()[0].dropped);
+    assert!(opened.rt.native_views().is_empty());
+    assert_eq!(element(&opened.rt, &preview_key).role, "image");
+    assert_eq!(element(&opened.rt, &activate_key).role, "button");
+    assert!(find(&opened.rt, &restart_key).is_none());
+
+    // Activating in On demand remounts immediately using the cached immutable document bundle.
+    press(&mut opened.rt, &activate_key);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 2);
+    assert!(!opened.recorded.visual_host.mounts()[1].dropped);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(find(&opened.rt, &activate_key).is_none());
+    assert!(find(&opened.rt, &restart_key).is_some());
+
+    // Live switch: On demand (activated) -> Static tears down immediately with no activation control.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::Static;
+        }),
+    );
+    settle(&mut opened.rt);
+    assert!(opened.recorded.visual_host.mounts()[1].dropped);
+    assert!(opened.rt.native_views().is_empty());
+    assert_eq!(element(&opened.rt, &preview_key).role, "image");
+    assert!(find(&opened.rt, &activate_key).is_none());
+    assert!(find(&opened.rt, &restart_key).is_none());
+
+    // Live switch: Static -> On demand shows Activate without mounting any web view.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::OnDemand;
+        }),
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 2);
+    assert!(opened.rt.native_views().is_empty());
+    assert!(find(&opened.rt, &activate_key).is_some());
+
+    // Live switch: On demand -> Interactive mounts automatically even if server authoring is disabled.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::Interactive;
+            settings.visuals.preview_browser = shaman_protocol::PreviewBrowserMode::Disabled;
+        }),
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 3);
+    assert!(!opened.recorded.visual_host.mounts()[2].dropped);
+    assert_eq!(opened.rt.native_views().len(), 1);
+    assert!(find(&opened.rt, &restart_key).is_some());
+
+    // Switch back to On demand, activate, leave the Session, and reopen it:
+    // reopening starts fresh on the still awaiting activation rather than auto-running scripts.
+    land(
+        &mut opened.rt,
+        settings_as(|settings| {
+            settings.visuals.display = shaman_protocol::VisualDisplayMode::OnDemand;
+        }),
+    );
+    settle(&mut opened.rt);
+    press(&mut opened.rt, &activate_key);
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.visual_host.mounts().len(), 4);
+    assert_eq!(opened.rt.native_views().len(), 1);
+
+    let snapshot_for_reopen = opened.rt.state.model.open().snapshot().unwrap().clone();
+    opened.rt.update(|window, _| {
+        window.new_session();
+    });
+    settle(&mut opened.rt);
+    assert!(opened.recorded.visual_host.mounts()[3].dropped);
+    assert!(opened.rt.native_views().is_empty());
+
+    opened.rt.update({
+        let reference = session_ref.clone();
+        move |window, _| {
+            window.open_session(reference);
+        }
+    });
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::SessionAttached {
+            reference: session_ref,
+            snapshot: Box::new(snapshot_for_reopen),
+        },
+    );
+    settle(&mut opened.rt);
+    assert_eq!(
+        opened.recorded.visual_host.mounts().len(),
+        4,
+        "reopening a Session in On demand mode must not auto-mount previously activated visuals"
+    );
+    assert!(opened.rt.native_views().is_empty());
+    assert_eq!(element(&opened.rt, &preview_key).role, "image");
+    assert!(find(&opened.rt, &activate_key).is_some());
+}
+
+#[test]
+fn unavailable_visual_host_respects_still_fallback_and_text_alternative_in_every_display_mode() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 360,
+        captured_height: 360,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+
+    for mode in [
+        shaman_protocol::VisualDisplayMode::Interactive,
+        shaman_protocol::VisualDisplayMode::OnDemand,
+        shaman_protocol::VisualDisplayMode::Static,
+    ] {
+        let (mut opened, mut replies, _session_ref, msg_id, _visual_id) =
+            open_session_with_placed_visual(measurements, |recorded| {
+                recorded.visual_host.set_availability(
+                    crate::os::VisualHostAvailability::Unavailable(
+                        "Interactive visual isolation is unavailable.".to_owned(),
+                    ),
+                );
+            });
+        land(
+            &mut opened.rt,
+            settings_as(|settings| {
+                settings.visuals.display = mode;
+            }),
+        );
+        settle(&mut opened.rt);
+
+        let all_asks = asked(&mut replies);
+        let still_req = all_asks
+            .iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::FetchVisualStill { request, .. }) => Some(*request),
+                _ => None,
+            })
+            .expect("still preview is fetched on unavailable host");
+        assert!(
+            !all_asks.iter().any(|ask| matches!(
+                ask,
+                Ask::Runtime(RuntimeRequest::FetchVisualDocument { .. })
+            )),
+            "unavailable host never fetches visual documents in {mode:?}"
+        );
+        hand(
+            &mut opened.rt,
+            RuntimeEvent::VisualStillFetched {
+                request: still_req,
+                result: Ok(VisualStillBytes(Arc::from(solid_png(
+                    760,
+                    360,
+                    [0x2e, 0x7d, 0x5b],
+                )))),
+            },
+        );
+        opened.rt.update(|w, _| w.visuals.wait_all_decoded());
+        settle(&mut opened.rt);
+
+        let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+        assert_eq!(
+            element(&opened.rt, &inline_preview_key(&card_key)).role,
+            "image"
+        );
+        assert!(
+            text_of(&opened.rt, &inline_description_key(&card_key))
+                .contains("Interactive chart comparing build latencies"),
+            "text alternative preserved in {mode:?}"
+        );
+        assert!(
+            find(&opened.rt, &super::inline_activate_key(&card_key)).is_none(),
+            "unavailable host never offers misleading activation action in {mode:?}"
+        );
+        assert!(find(&opened.rt, &super::inline_live_key(&card_key)).is_none());
+        assert!(opened.recorded.visual_host.mounts().is_empty());
+        assert!(opened.rt.native_views().is_empty());
+    }
+}
+
+#[test]
+fn visual_on_demand_debug_scene_draws_still_and_accessible_activation_action() {
+    let mut opened = crate::testing::opened();
+    pose(&mut opened.rt, "visual-on-demand");
+    settle(&mut opened.rt);
+
+    let msg_id = opened
+        .rt
+        .state
+        .model
+        .open()
+        .snapshot()
+        .unwrap()
+        .messages
+        .iter()
+        .find(|m| m.role == MessageRole::Agent)
+        .unwrap()
+        .id;
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    assert_eq!(
+        element(&opened.rt, &inline_preview_key(&card_key)).role,
+        "image"
+    );
+    let activate_btn = element(&opened.rt, &super::inline_activate_key(&card_key));
+    assert_eq!(activate_btn.role, "button");
+    assert_eq!(
+        activate_btn.label.as_deref(),
+        Some("Load interactive visual: Build latency explorer")
+    );
+    assert!(
+        text_of(&opened.rt, &inline_description_key(&card_key))
+            .contains("Interactive chart comparing p50 and p95 build times across targets.")
+    );
+    assert!(opened.rt.native_views().is_empty());
+}

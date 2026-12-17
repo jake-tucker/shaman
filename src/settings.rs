@@ -632,6 +632,16 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        // A change through `POST /v1/settings` applies live to open visuals; an
+        // outside edit waits for the next start.
+        SettingMutation::VisualsDisplay { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |mode| {
+                    settings.visuals.display = mode;
+                })
+            },
+        },
     }
 }
 
@@ -1414,6 +1424,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::VisualsPreviewBrowser { value } => {
             (VISUALS_PREVIEW_BROWSER, pinned(value))
         }
+        SettingMutation::VisualsDisplay { value } => (VISUALS_DISPLAY, pinned(value)),
     };
     (Cow::Borrowed(key), value)
 }
@@ -2275,6 +2286,7 @@ mod tests {
                 "one of \"shown\" or \"hidden\"".to_owned(),
                 "one of false or a whole number of milliseconds".to_owned(),
                 "one of true or false".to_owned(),
+                "one of \"interactive\", \"on_demand\", or \"static\"".to_owned(),
                 "one of \"fill\" or an integer of at least 50".to_owned(),
                 // A Setting the schema can only partly enumerate names what it
                 // can and describes the rest, in the same breath.
@@ -3090,6 +3102,7 @@ mod tests {
         assert_eq!(
             declaring(|access| matches!(access, SidekickAccess::ReadOnly { .. })),
             [
+                "visuals.display",
                 "worktree.autoReclaim",
                 "workspace.roots",
                 "sourceControl.writingStyle",
@@ -3111,7 +3124,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 22
+            SCHEMA.len() - 23
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3154,7 +3167,10 @@ mod tests {
                 "transcript.imagePreviews",
             ]
         );
-        assert_eq!(governing(SettingScope::DESKTOP), ["notifications.events"]);
+        assert_eq!(
+            governing(SettingScope::DESKTOP),
+            ["visuals.display", "notifications.events"]
+        );
         for key in [
             "appearance.mode",
             "composer.collapsePastes",
@@ -3554,6 +3570,109 @@ mod tests {
             diag.message.contains("automatic")
                 && diag.message.contains("manual")
                 && diag.message.contains("disabled"),
+            "{}",
+            diag.message
+        );
+    }
+
+    #[test]
+    fn visuals_display_setting_pins_resets_diagnoses_and_stays_independent_of_preview_browser() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let file = dir.path().join(PRIMARY_CONFIG_FILE);
+        let docs = ConfigDocuments::new(Some(dir.path()));
+
+        // Default is Interactive, independent of previewBrowser (Automatic).
+        let initial = docs.load();
+        assert_eq!(
+            initial.settings.visuals.display,
+            crate::protocol::VisualDisplayMode::Interactive
+        );
+        assert_eq!(
+            initial.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Automatic
+        );
+
+        // Pin OnDemand, Static, then reset back to Interactive without disturbing previewBrowser.
+        let on_demand = docs
+            .mutate(
+                &SettingMutation::VisualsDisplay {
+                    value: Some(crate::protocol::VisualDisplayMode::OnDemand),
+                },
+                &initial,
+            )
+            .expect("pin on_demand");
+        assert_eq!(
+            on_demand.settings.visuals.display,
+            crate::protocol::VisualDisplayMode::OnDemand
+        );
+        assert_eq!(
+            on_demand.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Automatic
+        );
+
+        let static_mode = docs
+            .mutate(
+                &SettingMutation::VisualsDisplay {
+                    value: Some(crate::protocol::VisualDisplayMode::Static),
+                },
+                &on_demand,
+            )
+            .expect("pin static");
+        assert_eq!(
+            static_mode.settings.visuals.display,
+            crate::protocol::VisualDisplayMode::Static
+        );
+
+        // Changing previewBrowser leaves visuals.display untouched.
+        let disabled_authoring = docs
+            .mutate(
+                &SettingMutation::VisualsPreviewBrowser {
+                    value: Some(crate::protocol::PreviewBrowserMode::Disabled),
+                },
+                &static_mode,
+            )
+            .expect("pin previewBrowser disabled");
+        assert_eq!(
+            disabled_authoring.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Disabled
+        );
+        assert_eq!(
+            disabled_authoring.settings.visuals.display,
+            crate::protocol::VisualDisplayMode::Static
+        );
+
+        let reset = docs
+            .mutate(
+                &SettingMutation::VisualsDisplay { value: None },
+                &disabled_authoring,
+            )
+            .expect("reset visuals.display to interactive");
+        assert_eq!(
+            reset.settings.visuals.display,
+            crate::protocol::VisualDisplayMode::Interactive
+        );
+        assert_eq!(
+            reset.settings.visuals.preview_browser,
+            crate::protocol::PreviewBrowserMode::Disabled
+        );
+
+        // Invalid value in Config Document produces a diagnostic naming accepted choices.
+        fs::write(&file, "{\n  \"visuals\": { \"display\": \"bogus\" }\n}\n")
+            .expect("write invalid config");
+        let snap = docs.load();
+        assert_eq!(
+            snap.settings.visuals.display,
+            crate::protocol::VisualDisplayMode::Interactive
+        );
+        let diag = snap
+            .diagnostics
+            .iter()
+            .find(|d| d.key.as_deref() == Some(VISUALS_DISPLAY))
+            .expect("diagnostic for invalid visuals.display");
+        assert!(
+            diag.message.contains("interactive")
+                && diag.message.contains("on_demand")
+                && diag.message.contains("static"),
             "{}",
             diag.message
         );

@@ -403,6 +403,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::DiagramViewerReset
         | Id::DiagramViewerClose
         | Id::VisualOpen
+        | Id::VisualActivate
         | Id::VisualRestart
         | Id::VisualViewerClose
         | Id::VisualSaveHtml

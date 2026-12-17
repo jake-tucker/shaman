@@ -3812,6 +3812,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::VisualActivate,
+        over_issues: OverIssues::Stands,
+        title: "Activate visual",
+        reach: SemanticReach::Client,
+        description: "Load an interactive visual on demand",
+        only: Some(ClientKind::Desktop),
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::VisualRestart,
         over_issues: OverIssues::Stands,
         title: "Restart visual",

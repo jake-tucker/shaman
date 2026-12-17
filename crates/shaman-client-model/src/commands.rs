@@ -783,6 +783,8 @@ pub enum SemanticCommandId {
     DiagramViewerClose,
     /// Opens a published visual in the still preview viewer.
     VisualOpen,
+    /// Activates an on-demand published visual to load interactively.
+    VisualActivate,
     /// Restarts an interactive visual to its published initial state.
     VisualRestart,
     /// Closes the published visual preview viewer and restores focus.
@@ -1283,6 +1285,7 @@ impl SemanticCommandId {
             Self::DiagramViewerReset => "diagram.viewer.reset",
             Self::DiagramViewerClose => "diagram.viewer.close",
             Self::VisualOpen => "visual.open",
+            Self::VisualActivate => "visual.activate",
             Self::VisualRestart => "visual.restart",
             Self::VisualViewerClose => "visual.viewer.close",
             Self::VisualSaveHtml => "visual.export.html",

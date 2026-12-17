@@ -929,6 +929,8 @@ impl Window {
         if pinned != was_pinned {
             self.services.appearance.force(tx, pinned);
         }
+        let display_mode = self.visual_display_mode();
+        self.visuals.apply_display_mode(display_mode);
     }
 
     /// Clears desktop-only UI state referencing `origin` once that Remote has
