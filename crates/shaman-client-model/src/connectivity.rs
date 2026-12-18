@@ -19,10 +19,12 @@
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use shaman_protocol::{
-    DirectAddressPolicy, DirectIpEndpoint, DirectPorts, HostnameProvenance, HostnameSpec,
-    IpProvenance, ListenerState, ManualIpEndpoint, Remote, RemoteStatus, ServingSettings,
-    StagedDirectWay, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay, UnreachableReason,
-    Way,
+    ActiveConnectionDetail, DirectAddressPolicy, DirectIpEndpoint, DirectPorts, HostnameProvenance,
+    HostnameSpec, IpProvenance, ListenerState, ManualIpEndpoint, RedactedHistoryEntry, Remote,
+    RemoteAttemptDetail, RemoteConnectivitySnapshot, RemoteDiagnosticReason, RemoteStatus,
+    ServingForwardingWarning, ServingPathKind, ServingSettings, StagedDirectWay, StagedOffer,
+    StagedOfferError, StagedOfferInput, StagedWay, UDP_DID_NOT_ANSWER, UdpBindStatus,
+    UnreachableReason, Way, format_check_age,
 };
 
 use crate::remote_access::{Barred, RemoteAccess};
@@ -63,6 +65,14 @@ pub const LOCAL_NETWORK_PERMISSION_REMEDY: &str = "Local network access is turne
 
 /// Shared bounded Check connectivity action label (sentence-cased, ADR-0124).
 pub const CHECK_CONNECTIVITY_LABEL: &str = "Check connectivity";
+
+/// Guidance shown when a paired server's direct listener is closed on the
+/// serving machine (ADR-0124, #1163).
+pub const LISTENER_CLOSED_REMEDY: &str = "Direct connections are turned off on that server. Enable \
+    direct connections in Serving settings there to reach it directly.";
+
+/// Label for copying a redacted connectivity history account (ADR-0124).
+pub const COPY_REDACTED_HISTORY_LABEL: &str = "Copy redacted history";
 
 /// Snapshot of the Serving listener's actual TCP state (Phase 1 makes no UDP
 /// claims).
@@ -183,14 +193,16 @@ impl ServingDiscoveryState {
     }
 }
 
-/// Passive local summary of how this machine serves: actual TCP listener,
-/// discovery state, configured hostnames, relays, peer count, and all-peer
-/// disclosure notice. Strictly local and passive (never dials, never exposes
-/// discovery secrets, and makes no UDP claims in Phase 1).
+/// Passive local summary of how this machine serves: actual TCP & UDP
+/// listeners, bind diagnostics, forwarding warnings, discovery state,
+/// configured hostnames, relays, peer count, and all-peer disclosure notice.
+/// Strictly local and passive (never dials, never exposes discovery secrets).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PassiveServingSummary {
     pub serving_enabled: bool,
     pub tcp_listener: TcpListenerSummary,
+    pub udp_listener: UdpBindStatus,
+    pub forwarding_warnings: Vec<ServingForwardingWarning>,
     pub discovery: ServingDiscoveryState,
     pub configured_hostnames: Vec<String>,
     pub serving_relays: Vec<String>,
@@ -207,6 +219,27 @@ impl PassiveServingSummary {
         peer_count: Option<usize>,
         live_publishing_enabled: bool,
     ) -> Self {
+        Self::with_udp(
+            settings,
+            listener,
+            UdpBindStatus::Off,
+            Vec::new(),
+            serving_relays,
+            peer_count,
+            live_publishing_enabled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_udp(
+        settings: &ServingSettings,
+        listener: &ListenerState,
+        udp_listener: UdpBindStatus,
+        forwarding_warnings: Vec<ServingForwardingWarning>,
+        serving_relays: Vec<String>,
+        peer_count: Option<usize>,
+        live_publishing_enabled: bool,
+    ) -> Self {
         let tcp_listener = TcpListenerSummary::from_listener(listener);
         let discovery =
             ServingDiscoveryState::of(settings, listener, peer_count, live_publishing_enabled);
@@ -215,6 +248,8 @@ impl PassiveServingSummary {
         Self {
             serving_enabled: settings.enabled,
             tcp_listener,
+            udp_listener,
+            forwarding_warnings,
             discovery,
             configured_hostnames: settings.hostnames.clone(),
             serving_relays,
@@ -224,7 +259,7 @@ impl PassiveServingSummary {
     }
 
     /// Formats the passive local Serving summary for `shaman server status`.
-    /// Never dials, never prints discovery material, and makes no UDP claims.
+    /// Never dials and never prints discovery material.
     pub fn cli_status_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         let state = if self.serving_enabled { "on" } else { "off" };
@@ -235,6 +270,12 @@ impl PassiveServingSummary {
         };
         lines.push(format!("Serving: {state} ({peers_label})"));
         lines.push(format!("TCP listener: {}", self.tcp_listener.words()));
+        if self.udp_listener != UdpBindStatus::Off {
+            lines.push(format!("UDP listener: {}", self.udp_listener.words()));
+        }
+        for warning in &self.forwarding_warnings {
+            lines.push(format!("Warning: {}", warning.message()));
+        }
         lines.push(format!("LAN discovery: {}", self.discovery.words()));
         let hostnames = if self.configured_hostnames.is_empty() {
             "none".to_owned()
@@ -696,10 +737,12 @@ impl PresentedAccess {
 }
 
 /// Passive details snapshot for one paired Remote across TUI `/connect`,
-/// desktop details, and thin-client device screen (ADR-0124, #1176).
+/// desktop details, and thin-client device screen (ADR-0124, #1176, #1190).
 ///
-/// Never exposes discovery secrets, never performs network I/O on construction,
-/// and makes zero UDP claims in Phase 1.
+/// Strictly separates the path carrying selected work, overlapping
+/// connections, validated backups, attempts in progress, check age, access,
+/// offered ways, and bounded redacted history. Never exposes discovery secrets
+/// and never performs network I/O on construction.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PassiveRemoteDetails {
     pub name: String,
@@ -709,9 +752,55 @@ pub struct PassiveRemoteDetails {
     pub ways: Vec<PresentedWay>,
     pub checking: bool,
     pub remedies: Vec<ConnectivityRemedy>,
+    /// Path currently carrying selected work, separate from offered ways.
+    pub selected_work_path: Option<ServingPathKind>,
+    /// All active connections, distinguishing overlapping connections.
+    pub connections: Vec<ActiveConnectionDetail>,
+    /// Validated standby backup path (present only after end-to-end validation).
+    pub validated_backup: Option<ServingPathKind>,
+    /// Attempts currently in progress, separate from active connections.
+    pub attempts: Vec<RemoteAttemptDetail>,
+    /// Formatted age of the last explicit check (`None` when not checked or expired).
+    pub last_check_age: Option<String>,
+    /// Whether per-network/per-destination UDP suppression is active.
+    pub udp_suppressed: bool,
+    /// Typed diagnostic note (e.g. `"UDP didn't answer"` without guessing why).
+    pub diagnostic_note: Option<String>,
+    /// Bounded redacted history lines for this remote.
+    pub history: Vec<RedactedHistoryEntry>,
+    /// Clipboard-ready redacted history account.
+    pub redacted_history_copy: String,
 }
 
 impl PassiveRemoteDetails {
+    /// Enriches passive remote details with live local observations from the
+    /// pairing core (selected work path, overlapping connections, attempts,
+    /// check age, UDP suppression, and bounded redacted history).
+    pub fn with_observation(mut self, obs: &RemoteConnectivitySnapshot) -> Self {
+        self.selected_work_path = obs.selected_work_path;
+        self.connections = obs.connections.clone();
+        self.validated_backup = obs.validated_backup;
+        self.attempts = obs.attempts.clone();
+        self.last_check_age = obs.last_check_age_ms.map(format_check_age);
+        self.udp_suppressed = obs.udp_suppressed;
+        self.diagnostic_note = if obs.udp_suppressed {
+            Some(format!(
+                "{UDP_DID_NOT_ANSWER}; preferring TCP for this destination on this network."
+            ))
+        } else {
+            obs.diagnostic_reason
+                .and_then(RemoteDiagnosticReason::detail_note)
+                .map(str::to_owned)
+        };
+        self.history = obs.history.clone();
+        self.redacted_history_copy = if obs.redacted_history_copy.is_empty() {
+            RemoteConnectivitySnapshot::format_redacted_history_copy(&obs.history)
+        } else {
+            obs.redacted_history_copy.clone()
+        };
+        self
+    }
+
     /// Builds passive remote details from locally known state alone.
     pub fn from_local(
         remote: &Remote,
@@ -778,6 +867,15 @@ impl PassiveRemoteDetails {
             ways,
             checking,
             remedies,
+            selected_work_path: None,
+            connections: Vec::new(),
+            validated_backup: None,
+            attempts: Vec::new(),
+            last_check_age: None,
+            udp_suppressed: false,
+            diagnostic_note: None,
+            history: Vec::new(),
+            redacted_history_copy: RemoteConnectivitySnapshot::format_redacted_history_copy(&[]),
         }
     }
 }
@@ -1054,5 +1152,100 @@ mod tests {
             assert!(!out.contains("version"), "must not say version: {out}");
             assert!(!out.contains("floor"), "must not say floor: {out}");
         }
+    }
+
+    #[test]
+    fn phase_2_serving_udp_diagnostics_and_remote_observation_distinguish_paths_and_redact_history()
+    {
+        let settings = ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 7777,
+            udp_port: shaman_protocol::ServingUdpPort::Auto,
+            bind_address: "::".parse().unwrap(),
+            relays: Vec::new(),
+            hostnames: vec!["workstation.example".to_owned()],
+            discovery: true,
+        };
+        let listener = ListenerState::Open {
+            address: "[::]:7777".parse::<SocketAddr>().unwrap(),
+        };
+        let failed = PassiveServingSummary::with_udp(
+            &settings,
+            &listener,
+            UdpBindStatus::Failed {
+                requested_port: Some(8888),
+                reason: "address in use".to_owned(),
+            },
+            vec![ServingForwardingWarning::ExplicitUdpBindFailed {
+                requested_port: 8888,
+                reason: "address in use".to_owned(),
+            }],
+            Vec::new(),
+            Some(1),
+            false,
+        );
+        let cli = failed.cli_status_lines().join("\n");
+        assert!(cli.contains("UDP listener: failed to bind fixed UDP port 8888"));
+        assert!(cli.contains("TCP remains available"));
+        assert!(cli.contains("Warning: Fixed serving.udpPort 8888"));
+
+        let remote = sample_remote(RemoteStatus::Available, false);
+        let obs = RemoteConnectivitySnapshot {
+            remote: "studio".to_owned(),
+            selected_work_path: Some(ServingPathKind::DirectQuic),
+            connections: vec![
+                ActiveConnectionDetail {
+                    path: ServingPathKind::DirectQuic,
+                    connections: 1,
+                    carrying_selected_work: true,
+                    this_device_carrier: None,
+                    remote_carrier: None,
+                },
+                ActiveConnectionDetail {
+                    path: ServingPathKind::DirectTcp,
+                    connections: 1,
+                    carrying_selected_work: false,
+                    this_device_carrier: None,
+                    remote_carrier: None,
+                },
+            ],
+            validated_backup: None,
+            attempts: vec![RemoteAttemptDetail {
+                label: "Trying direct HTTP/3".to_owned(),
+            }],
+            last_check_age_ms: Some(15_000),
+            udp_suppressed: true,
+            diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            history: vec![RedactedHistoryEntry {
+                elapsed_ms: 4_000,
+                remote_slot: 1,
+                transition: shaman_protocol::ConnectivityTransitionKind::UdpSuppressed,
+                path: Some(ServingPathKind::DirectTcp),
+                reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+                repeat_count: 2,
+            }],
+            redacted_history_copy: String::new(),
+        };
+        let details = PassiveRemoteDetails::from_local(
+            &remote,
+            BrowsingDiscoveryState::Browsing,
+            Vec::new(),
+            None,
+            false,
+        )
+        .with_observation(&obs);
+        assert_eq!(
+            details.selected_work_path,
+            Some(ServingPathKind::DirectQuic)
+        );
+        assert_eq!(details.connections.len(), 2);
+        assert_eq!(details.last_check_age.as_deref(), Some("Checked 15s ago"));
+        let note = details.diagnostic_note.as_deref().expect("UDP note");
+        assert!(note.contains(UDP_DID_NOT_ANSWER), "{note}");
+        assert!(!note.to_ascii_lowercase().contains("firewall"), "{note}");
+        assert!(details.redacted_history_copy.contains("UDP didn't answer"));
+        assert!(!details.redacted_history_copy.contains("studio"));
+        assert!(!details.redacted_history_copy.contains("192.168."));
     }
 }

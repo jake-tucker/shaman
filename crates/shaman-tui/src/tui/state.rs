@@ -742,6 +742,12 @@ pub struct TuiState {
     /// How the Server's Serving listener stands, as it last pushed it, which
     /// is what `/serve` offers this machine's addresses by.
     pub(super) serving_listener: ListenerState,
+    /// Actual local UDP listener bind status for direct HTTP/3 (passive local read).
+    pub(super) serving_udp_listener: crate::protocol::UdpBindStatus,
+    /// Active serving forwarding warnings (e.g. external port mismatch on rebind).
+    pub(super) serving_forwarding_warnings: Vec<crate::protocol::ServingForwardingWarning>,
+    /// Passive local connectivity snapshots keyed by remote name (ADR-0124, #1190).
+    pub(super) remote_connectivity: HashMap<String, crate::protocol::RemoteConnectivitySnapshot>,
     /// How the Client's own Server's latest Invite stands, as it last said.
     pub(super) invite_standing: crate::protocol::InviteStanding,
     /// The offers to pair back the Client's own Server holds and has made, as
@@ -758,6 +764,9 @@ pub struct TuiState {
     /// were last drained, so arriving on the tab and leaving it are each
     /// noticed once.
     pub(super) integrations_shown: bool,
+    /// Whether `/serve` already triggered a passive `ServingStanding` read on
+    /// its current opening.
+    pub(super) serve_standing_synced: bool,
     /// The Issues browser's columns, scroll and drawn places.
     pub(super) issues: super::issues::IssuesSurface,
     /// The caret, scroll and drawn places of the work on pull requests.
@@ -921,6 +930,9 @@ impl TuiState {
             access_moved: AccessMoved::default(),
             outlook_unresolved: false,
             serving_listener: ListenerState::default(),
+            serving_udp_listener: crate::protocol::UdpBindStatus::default(),
+            serving_forwarding_warnings: Vec::new(),
+            remote_connectivity: HashMap::new(),
             invite_standing: crate::protocol::InviteStanding::default(),
             offers: crate::protocol::PairBackOffers::default(),
             relay_overlay: RelayOverlay::default(),
@@ -928,6 +940,7 @@ impl TuiState {
             update: super::update::UpdateSurface::default(),
             wsl: super::wsl::WslSurface::default(),
             integrations_shown: false,
+            serve_standing_synced: false,
             issues: super::issues::IssuesSurface::default(),
             work: super::pull_requests::WorkSurface::default(),
             integrations_countdown_drawn: Cell::new(false),
@@ -2134,10 +2147,22 @@ impl TuiState {
         self.apply_event(ClientEvent::RemoteFailed(message));
     }
 
+    /// Advances a recovering Remote past the 1-second threshold to subdued
+    /// `"Reconnecting"`.
+    pub(super) fn present_reconnecting(&mut self, outlook: &Outlook) {
+        self.apply_event(ClientEvent::ReconnectingElapsed(outlook.clone()));
+    }
+
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see.
     pub(super) fn present_recovery(&mut self, outlook: &Outlook) {
         self.apply_event(ClientEvent::GraceElapsed(outlook.clone()));
+    }
+
+    /// Every Remote Origin whose loss is waiting out the 1-second silent
+    /// handoff window.
+    pub(super) fn origins_awaiting_reconnecting(&self) -> std::collections::BTreeSet<Outlook> {
+        self.model.connection().origins_awaiting_reconnecting()
     }
 
     /// Every Origin whose loss is still waiting out its grace period.
@@ -4241,6 +4266,7 @@ pub enum ApplicationEvent {
     OpeningLoadingDelayElapsed,
     /// One Origin's loss has outlived its grace period and is now the
     /// reader's to see.
+    ReconnectingElapsed(Outlook),
     ReconnectGraceElapsed(Outlook),
     Managed(ManagedEvent),
     OriginCatalog {
@@ -4573,6 +4599,8 @@ pub enum ApplicationEvent {
         name: String,
         result: Result<crate::protocol::RemoteHealth, String>,
     },
+    RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
+    ServingStandingRead(crate::protocol::ServingStanding),
     /// The Client's own Server's Relays, each with how it stands and the
     /// latest login begun there, answering the listing `request` asked for.
     RelaysListed {
@@ -6127,6 +6155,10 @@ impl Application {
                     .apply_event(ClientEvent::OpeningLoadingDelayElapsed(moment));
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::ReconnectingElapsed(outlook) => {
+                self.state.present_reconnecting(&outlook);
+                Ok(ApplicationTransition::Continue)
+            }
             ApplicationEvent::ReconnectGraceElapsed(outlook) => {
                 Ok(self.elapse_reconnect_grace(&outlook))
             }
@@ -6873,6 +6905,19 @@ impl Application {
             },
             ApplicationEvent::RemoteProbed { name, result } => {
                 self.state.connect_overlay.remote_probed(&name, result);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::RemoteConnectivityUpdated(snapshots) => {
+                self.state.remote_connectivity = snapshots
+                    .into_iter()
+                    .map(|snapshot| (snapshot.remote.clone(), snapshot))
+                    .collect();
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::ServingStandingRead(standing) => {
+                self.state.serving_listener = standing.listener;
+                self.state.serving_udp_listener = standing.udp_listener;
+                self.state.serving_forwarding_warnings = standing.forwarding_warnings;
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RelaysListed { request, listing } => {
@@ -12279,6 +12324,30 @@ impl Application {
                     ApplicationTransition::CopyToClipboard,
                 ))
             }
+            SemanticCommandId::ConnectCopyRedactedHistory => {
+                let text = if self.state.connect_remote_details_open {
+                    match self.state.connect_overlay.selected_row() {
+                        Some(super::pair_back::PickerRow::Remote(remote)) => Some(
+                            self.state
+                                .remote_connectivity
+                                .get(&remote.name)
+                                .map(|snapshot| snapshot.redacted_history_copy.clone())
+                                .filter(|copy| !copy.is_empty())
+                                .unwrap_or_else(|| {
+                                    "No connectivity transitions recorded in the last 15 minutes."
+                                        .to_owned()
+                                }),
+                        ),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(text.map(Into::into).map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::CopyToClipboard,
+                ))
+            }
             SemanticCommandId::IdentityStepPrevious => {
                 self.state.identity_step.step_selection(-1);
                 Ok(ApplicationTransition::Continue)
@@ -15552,6 +15621,10 @@ impl Application {
 
     /// Every Origin still owed its grace period, which is what the runtime
     /// arms one timer apiece from.
+    pub(super) fn origins_awaiting_reconnecting(&self) -> std::collections::BTreeSet<Outlook> {
+        self.state.origins_awaiting_reconnecting()
+    }
+
     pub(super) fn origins_awaiting_grace(&self) -> std::collections::BTreeSet<Outlook> {
         self.state.origins_awaiting_grace()
     }
@@ -15745,6 +15818,13 @@ impl Application {
     /// The owning `Uuid`s of any currently live interactive pairing sessions on
     /// `/serve` (`D`) and `/pair` (`L`), so the event loop drops any SSE stream
     /// whose UI has closed.
+    pub(super) fn take_serving_standing_sync(&mut self) -> bool {
+        let open = self.state.serve_overlay.is_open();
+        let trigger = open && !self.state.serve_standing_synced;
+        self.state.serve_standing_synced = open;
+        trigger
+    }
+
     pub(super) fn live_interactive_owners(&self) -> (Option<uuid::Uuid>, Option<uuid::Uuid>) {
         let desktop = self
             .state

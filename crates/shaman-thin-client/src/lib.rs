@@ -933,7 +933,8 @@ impl ThinClient {
             timings.redeemer,
         )
         .map_err(OpenError::from)?
-        .with_wsl_transport(Arc::new(shaman_pairing::UnsupportedWslTransport));
+        .with_wsl_transport(Arc::new(shaman_pairing::UnsupportedWslTransport))
+        .with_direct_quic_dialer(Arc::new(shaman_quic::DirectH3Dialer::default()));
         let (device, _) = watch::channel(ThisDevice::of(&record, records.directory(), protocol));
         let relays = Relays::open(
             records.directory(),

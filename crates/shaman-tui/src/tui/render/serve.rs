@@ -238,6 +238,27 @@ fn serving_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'stati
         ),
     };
     let mut lines = wrapped_lines(&said, width, style);
+    let udp_summary = match &state.serving_udp_listener {
+        crate::protocol::UdpBindStatus::Open { .. } => Some((
+            format!("UDP listener: {}", state.serving_udp_listener.words()),
+            theme.text.subdued,
+        )),
+        crate::protocol::UdpBindStatus::Off => None,
+        crate::protocol::UdpBindStatus::Failed { .. } => Some((
+            format!("UDP listener: {}", state.serving_udp_listener.words()),
+            theme.feedback.warning,
+        )),
+    };
+    if let Some((udp_line, udp_style)) = udp_summary {
+        lines.extend(wrapped_lines(&udp_line, width, udp_style));
+    }
+    for warning in &state.serving_forwarding_warnings {
+        lines.extend(wrapped_lines(
+            &format!("Warning: {}", warning.message()),
+            width,
+            theme.feedback.warning,
+        ));
+    }
     let discovery = ServingDiscoveryState::of(
         &state.settings().serving,
         ways.listener,
@@ -422,9 +443,14 @@ fn peer_lines(
     } else {
         theme.text.subdued
     };
+    let standing_text = if reading.connected && !reading.active_paths.is_empty() {
+        format!(" · {} ({})", reading.seen, reading.active_paths.join(", "))
+    } else {
+        format!(" · {}", reading.seen)
+    };
     let mut lines = vec![Line::from(vec![
         Span::styled(name, style.add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" · {}", reading.seen), standing),
+        Span::styled(standing_text, standing),
     ])];
     let beneath = |text: &str, style: Style| {
         wrapped_lines(text, width.saturating_sub(2), style)

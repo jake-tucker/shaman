@@ -315,12 +315,13 @@ Mac, the ad-hoc signed development bundle `scripts/desktop-dev.sh` asks for). Th
 ## Rune's pin
 
 Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it, `rune`,
-`rune-kit`, and `rune-notify` beside it (so a bump rewrites more lines than the spec counts), and so does every `[patch.crates-io]`
-entry in the workspace's root `Cargo.toml`, which Rune needs because Cargo does not inherit a dependency's patches. The
-patches are exactly the list in Rune's root `Cargo.toml` at that revision. `ci/check-rune-pins.sh` checks all of this
-with `ci/check_rune_pins.py`, a copy of Rune's own `scripts/check_rune_pins.py`. Shaman never adds a `[patch]` entry of
-its own beside Rune's, and nobody edits `Cargo.lock` by hand: a resolve that would need it is fixed at its cause or with
-`cargo update --precise`.
+`rune-kit`, and `rune-notify` beside it (so a bump rewrites more lines than the spec counts), and so does every Rune git
+entry in `[patch.crates-io]` in the workspace's root `Cargo.toml`, which Rune needs because Cargo does not inherit a
+dependency's patches. Rune's git patches are exactly the list in Rune's root `Cargo.toml` at that revision.
+`ci/check-rune-pins.sh` checks all of this with `ci/check_rune_pins.py`, a copy of Rune's own
+`scripts/check_rune_pins.py`. Beside Rune's git pins, root `[patch.crates-io]` carries only ADR-0121's three maintained
+narrow local path patches (`rustls`, `noq-proto`, `noq`; see `docs/quic-dependency-patches.md`), and nobody edits
+`Cargo.lock` by hand: a resolve that would need it is fixed at its cause or with `cargo update --precise`.
 
 Rune's manifests understate what it needs, and its own `Cargo.lock` is the truth. So every crate both locks hold is
 raised to at least Rune's version, and every crate only Rune brings in is held at Rune's version. A crate only Rune

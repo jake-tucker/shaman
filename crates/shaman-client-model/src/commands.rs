@@ -495,6 +495,8 @@ pub enum SemanticCommandId {
     ConnectCheckConnectivity,
     /// Copies the full fingerprint shown in `/connect` preview or remote details.
     ConnectCopyFingerprint,
+    /// Copies the redacted connectivity history shown in `/connect` remote details.
+    ConnectCopyRedactedHistory,
     /// Moves backward in the inline first-use identity step.
     IdentityStepPrevious,
     /// Moves forward in the inline first-use identity step.
@@ -1169,6 +1171,7 @@ impl SemanticCommandId {
             Self::ConnectToggleRemoteDetails => "connect.remote.toggle-details",
             Self::ConnectCheckConnectivity => "connect.remote.check-connectivity",
             Self::ConnectCopyFingerprint => "connect.fingerprint.copy",
+            Self::ConnectCopyRedactedHistory => "connect.history.copy",
             Self::IdentityStepPrevious => "identity.step.previous",
             Self::IdentityStepNext => "identity.step.next",
             Self::IdentityStepConfirm => "identity.step.confirm",

@@ -31,18 +31,21 @@ pub const PAIRING_UPDATES_PATH: &str = "/v1/pairing/updates";
 pub const MAX_PAIRING_UPDATE_LINE_BYTES: usize = 64 * 1024;
 
 /// A transport feature independently advertised on `PairingUpdate` and
-/// `PairingHealth` (separate from grants; Spec #1168).
+/// `PairingHealth` (separate from grants; Spec #1168, ADR-0121).
 ///
-/// Phase 1 ships with no operational optional transport features; unknown
-/// entries from newer builds are skipped on deserialization rather than failing
-/// the update.
+/// Phase 2 advertises only [`Self::DirectH3`] when direct HTTP/3 over UDP is
+/// open and enabled; unavailable relay packet/UDP features are never
+/// advertised. Unknown entries from newer builds are skipped on
+/// deserialization rather than failing the update.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportFeature {
+    /// Direct HTTP/3 over QUIC v1 on the Serving Server's opened direct UDP
+    /// listener (Spec #1168 Phase 2, ADR-0121, #1190).
+    DirectH3,
     /// Synthetic transport feature available only in tests / test-support so
     /// tests can exercise non-empty transport support propagation, independent
-    /// diff emission, and separation from grants without advertising any
-    /// operational Phase 2+ carrier.
+    /// diff emission, and separation from grants.
     #[cfg(any(test, feature = "test-support"))]
     SyntheticTestTransport,
     /// Feature advertised by a newer Shaman build, skipped when building
@@ -59,11 +62,11 @@ impl schemars::JsonSchema for TransportFeature {
 
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         // Deterministic wire schema independent of test-only synthetic variants:
-        // Phase 1 advertises no operational optional transport features, and
+        // Phase 2 advertises `direct_h3` when direct QUIC is available, and
         // unknown future feature names are tolerated and skipped by readers.
         serde_json::json!({
             "type": "string",
-            "enum": ["unknown"],
+            "enum": ["direct_h3", "unknown"],
             "x-unknown-kinds": "tolerated"
         })
         .try_into()

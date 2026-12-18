@@ -1,8 +1,7 @@
-//! Production QUIC v1 mutual TLS 1.3 boundary for `noq` under Shaman's existing
-//! post-quantum identity, cipher-suite, fresh-handshake, non-blocking signing,
-//! and shared serving admission policies (ADRs 0108, 0115–0118, 0121; #1181, #1182).
-//!
-//! Kept isolated from shipping binaries until direct HTTP/3 integration.
+//! Production QUIC v1 mutual TLS 1.3 and direct HTTP/3 transport over `noq`
+//! under Shaman's existing post-quantum identity, cipher-suite,
+//! fresh-handshake, non-blocking signing, and shared serving admission
+//! policies (ADRs 0108, 0115–0118, 0121; #1181, #1182, #1190).
 
 mod admission;
 mod facts;

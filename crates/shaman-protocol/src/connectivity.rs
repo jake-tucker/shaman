@@ -1,0 +1,990 @@
+//! Shared connectivity diagnostics, per-peer serving paths, bind status,
+//! interruption thresholds, and bounded redacted history across CLI, TUI,
+//! desktop, and iPhone clients (Spec #1168 Phase 2, ADRs 0121, 0123, 0124,
+//! #1190).
+//!
+//! All types in this module are local/loopback administration or in-memory
+//! client presentation types — none of them cross the held Pairing wire.
+//!
+//! Invariants:
+//! - Bounded redacted history is strictly memory-only, capped at 15 minutes
+//!   retention, 32 events per remote, and 512 events total.
+//! - Redacted history entries and copy outputs NEVER contain remote/peer/host
+//!   names, IP addresses, hostnames, relay URLs, fingerprints, stable IDs,
+//!   invites, discovery secrets/nonces/tags, tokens, credentials, personal
+//!   file paths, or raw error strings that could embed them.
+//! - User-facing labels use ordinary English sentence case and never guess why
+//!   UDP failed (`"UDP didn't answer"` rather than blaming a firewall).
+
+use std::{
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+
+/// Default elapsed time without usable progress before showing a subdued
+/// `"Reconnecting"` indication (ADR-0123, ADR-0124).
+pub const DEFAULT_RECONNECTING_AFTER: Duration = Duration::from_secs(1);
+
+/// Default elapsed time without a usable connection before showing
+/// `"Unreachable"` (ADR-0123, ADR-0124).
+pub const DEFAULT_UNREACHABLE_AFTER: Duration = Duration::from_secs(3);
+
+/// Default silence window (including 10 s keepalives) for a single stalled
+/// session stream on an otherwise working connection before showing
+/// `"Refreshing session"` (ADR-0123, ADR-0124).
+pub const DEFAULT_SESSION_REFRESH_AFTER: Duration = Duration::from_secs(30);
+
+/// Maximum in-memory retention window for connectivity history entries
+/// (ADR-0124, #1163: 15 minutes).
+pub const CONNECTIVITY_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum retained connectivity history entries per paired remote (ADR-0124,
+/// #1163: 32).
+pub const MAX_HISTORY_EVENTS_PER_REMOTE: usize = 32;
+
+/// Maximum retained connectivity history entries across all remotes (ADR-0124,
+/// #1163: 512).
+pub const MAX_HISTORY_EVENTS_TOTAL: usize = 512;
+
+/// Canonical UDP timeout phrasing (ADR-0124, #1163): states the observation
+/// without guessing whether a firewall, NAT, or router caused it.
+pub const UDP_DID_NOT_ANSWER: &str = "UDP didn't answer";
+
+/// Transport path carrying a paired connection, shown in sentence case
+/// (ADR-0124, #1163).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ServingPathKind {
+    DirectQuic,
+    DirectTcp,
+    DirectWsl,
+    RelayQuic,
+    RelayHttp2WebSocket,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ServingPathKind {
+    /// Human-readable label in ordinary sentence case (ADR-0124).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DirectQuic => "Direct · QUIC",
+            Self::DirectTcp => "Direct · TCP",
+            Self::DirectWsl => "Direct · WSL",
+            Self::RelayQuic => "Relay · QUIC",
+            Self::RelayHttp2WebSocket => "Relay · HTTP/2 over WebSocket",
+            Self::Unknown => "Connected",
+        }
+    }
+
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::DirectQuic | Self::DirectTcp | Self::DirectWsl)
+    }
+
+    pub const fn is_relay(self) -> bool {
+        matches!(self, Self::RelayQuic | Self::RelayHttp2WebSocket)
+    }
+}
+
+/// Carrier used on one leg of a relay path, shown ONLY where known (ADR-0124).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RelayLegCarrier {
+    Udp,
+    WebSocket,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RelayLegCarrier {
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Udp => Some("UDP"),
+            Self::WebSocket => Some("WebSocket"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// One active serving path observed for an enrolled peer on the Serving Server
+/// (local administration only; never crosses the Pairing wire).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PeerActivePath {
+    pub kind: ServingPathKind,
+    /// Number of currently open connections for this peer on this path kind.
+    #[serde(default = "one_connection")]
+    pub connections: u32,
+    /// Carrier on this machine's relay leg, present ONLY where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub this_device_carrier: Option<RelayLegCarrier>,
+    /// Carrier on the remote peer's relay leg, present ONLY where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_carrier: Option<RelayLegCarrier>,
+}
+
+const fn one_connection() -> u32 {
+    1
+}
+
+impl PeerActivePath {
+    pub const fn new(kind: ServingPathKind, connections: u32) -> Self {
+        Self {
+            kind,
+            connections,
+            this_device_carrier: None,
+            remote_carrier: None,
+        }
+    }
+
+    /// Formats this active path in ordinary sentence case, naming overlapping
+    /// connection counts and known relay leg carriers without guessing.
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.kind.label().to_owned()];
+        if self.connections > 1 {
+            parts.push(format!("{} connections", self.connections));
+        }
+        if let Some(carrier) = self.this_device_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on this device"));
+        }
+        if let Some(carrier) = self.remote_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on remote"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Passive status of the Serving Server's direct UDP listener bound alongside
+/// TCP (local administration only).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UdpBindStatus {
+    /// Direct listener or Serving is off.
+    #[default]
+    Off,
+    /// Direct UDP listener is open and accepting direct HTTP/3 connections.
+    Open {
+        address: SocketAddr,
+        tcp_port: u16,
+        /// `true` when pinned via `serving.udpPort`.
+        #[serde(default)]
+        explicit: bool,
+        /// `true` when automatic selection fell back to an OS-assigned UDP port
+        /// because the TCP port was unavailable on UDP.
+        #[serde(default)]
+        os_assigned_fallback: bool,
+    },
+    /// Direct UDP bind failed while TCP stayed open; no QUIC port is offered.
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_port: Option<u16>,
+        reason: String,
+    },
+}
+
+impl UdpBindStatus {
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            Self::Open { address, .. } => Some(address.port()),
+            Self::Off | Self::Failed { .. } => None,
+        }
+    }
+
+    /// Concise passive sentence describing the actual UDP listener state.
+    pub fn words(&self) -> String {
+        match self {
+            Self::Off => "off".to_owned(),
+            Self::Open {
+                address,
+                tcp_port,
+                explicit: true,
+                ..
+            } => format!("listening on UDP {address} (fixed port; TCP {tcp_port})"),
+            Self::Open {
+                address,
+                tcp_port,
+                explicit: false,
+                os_assigned_fallback: true,
+            } => format!("listening on UDP {address} (OS-assigned fallback; TCP {tcp_port})"),
+            Self::Open {
+                address,
+                tcp_port,
+                explicit: false,
+                os_assigned_fallback: false,
+            } if address.port() == *tcp_port => {
+                format!("listening on UDP {address} (matches TCP port)")
+            }
+            Self::Open { address, .. } => format!("listening on UDP {address}"),
+            Self::Failed {
+                requested_port: Some(port),
+                reason,
+            } => format!("failed to bind fixed UDP port {port}: {reason} (TCP remains available)"),
+            Self::Failed {
+                requested_port: None,
+                reason,
+            } => format!("failed to bind UDP: {reason} (TCP remains available)"),
+        }
+    }
+}
+
+/// Advisory port-forwarding diagnostic exposed by the local Serving Server
+/// (ADR-0124; never alters router settings).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServingForwardingWarning {
+    ExternalTcpWithoutUdp {
+        endpoint: String,
+    },
+    UnfixedLocalUdpPort {
+        tcp_port: u16,
+        udp_port: u16,
+        os_assigned_fallback: bool,
+    },
+    ExplicitUdpBindFailed {
+        requested_port: u16,
+        reason: String,
+    },
+}
+
+impl ServingForwardingWarning {
+    pub fn message(&self) -> String {
+        match self {
+            Self::ExternalTcpWithoutUdp { endpoint } => format!(
+                "{endpoint} specifies an explicit external TCP port without an external UDP port; \
+                 clients will use TCP unless UDP forwarding is configured and supplied explicitly."
+            ),
+            Self::UnfixedLocalUdpPort {
+                tcp_port,
+                udp_port,
+                os_assigned_fallback: true,
+            } => format!(
+                "UDP fell back to OS-assigned port {udp_port} (TCP is {tcp_port}); set \
+                 serving.udpPort if you forward a fixed UDP port on your router."
+            ),
+            Self::UnfixedLocalUdpPort {
+                tcp_port,
+                udp_port,
+                os_assigned_fallback: false,
+            } => format!(
+                "UDP is using automatic port {udp_port} (matching TCP {tcp_port}); set \
+                 serving.udpPort if router forwarding requires a fixed local UDP port."
+            ),
+            Self::ExplicitUdpBindFailed {
+                requested_port,
+                reason,
+            } => format!(
+                "Fixed serving.udpPort {requested_port} could not bind ({reason}); TCP remains \
+                 open with no QUIC port advertised."
+            ),
+        }
+    }
+}
+
+/// Typed, public-safe reason category for connectivity fallback, suppression,
+/// interruption, and redacted history (ADR-0124, #1163).
+///
+/// Strictly free of raw error strings, hostnames, IPs, names, fingerprints,
+/// discovery material, or credentials.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteDiagnosticReason {
+    #[default]
+    None,
+    /// No UDP reply arrived in time (`"UDP didn't answer"` — never blames a
+    /// firewall).
+    UdpDidNotAnswer,
+    /// Local policy prevented the path (HTTP proxy, Low Data Mode, interface
+    /// confinement unavailable, ineligible address).
+    Policy,
+    /// Serving server does not advertise direct HTTP/3 support or no UDP port
+    /// was offered.
+    AbsentSupport,
+    /// Local UDP socket failed to bind.
+    BindFailure,
+    /// Previously working path went stale or lost progress.
+    StalePath,
+    /// Path validation failed or timed out.
+    ValidationFailure,
+    /// Serving server shed or refused the attempt due to load/capacity.
+    Overload,
+    /// Attempt was cancelled because another path won the race or superseded it.
+    CancelledRace,
+    /// Endpoint answered TLS with a different server identity pin (attempt
+    /// failed locally; saved pairing intact).
+    WrongIdentity,
+    /// Relay requires a login on this device.
+    LoginNeeded,
+    /// Relay is logged in under another account than the remote.
+    OtherAccount,
+    /// Relay did not answer.
+    RelayUnreachable,
+    /// Direct listener is closed on the serving machine.
+    ListenerClosed,
+    /// OS denied local network permission.
+    LocalNetworkDenied,
+    /// Access is paused on the serving server while the connection can remain up.
+    AccessPaused,
+    /// Pairing requires updating Shaman on one side (never says "version" or
+    /// "floor").
+    Incompatible,
+    /// Network interface, route, VPN, or address family changed.
+    NetworkChanged,
+    /// Single session stream stalled and refreshed from a fresh snapshot.
+    SessionRefresh,
+    /// Device currently has no network path.
+    NoNetwork,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RemoteDiagnosticReason {
+    /// Ordinary sentence-case wording for details and redacted history.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::UdpDidNotAnswer => UDP_DID_NOT_ANSWER,
+            Self::Policy => "local policy restriction",
+            Self::AbsentSupport => "direct HTTP/3 not advertised",
+            Self::BindFailure => "UDP bind failed",
+            Self::StalePath => "stale path",
+            Self::ValidationFailure => "path validation failed",
+            Self::Overload => "server busy",
+            Self::CancelledRace => "cancelled race",
+            Self::WrongIdentity => "wrong server identity",
+            Self::LoginNeeded => "relay login needed",
+            Self::OtherAccount => "relay under another account",
+            Self::RelayUnreachable => "relay unreachable",
+            Self::ListenerClosed => "serving listener closed",
+            Self::LocalNetworkDenied => "local network access denied",
+            Self::AccessPaused => "access paused",
+            Self::Incompatible => "update needed",
+            Self::NetworkChanged => "network changed",
+            Self::SessionRefresh => "session refreshed",
+            Self::NoNetwork => "no network",
+            Self::Unknown => "connection interrupted",
+        }
+    }
+
+    /// Detailed explanation shown inside connection details when UDP fallback
+    /// or suppression is active.
+    pub const fn detail_note(self) -> Option<&'static str> {
+        match self {
+            Self::UdpDidNotAnswer => Some(
+                "UDP didn't answer; using TCP fallback for this destination on the current network.",
+            ),
+            Self::Policy => Some("Direct UDP was skipped due to local connection policy."),
+            Self::AbsentSupport => {
+                Some("Direct HTTP/3 is not currently advertised by this server; using TCP.")
+            }
+            Self::BindFailure => Some("Could not open a local UDP socket; using TCP fallback."),
+            Self::StalePath => Some("Previous path stopped answering; revalidating routes."),
+            Self::ValidationFailure => Some("Replacement path did not finish validation in time."),
+            Self::Overload => {
+                Some("Server was busy during handshake; retrying without blaming UDP.")
+            }
+            Self::CancelledRace => Some("Another path answered first."),
+            _ => None,
+        }
+    }
+}
+
+/// Significant transition recorded in bounded redacted connectivity history
+/// (ADR-0124, #1163).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectivityTransitionKind {
+    Connected,
+    PathChanged,
+    Fallback,
+    UdpSuppressed,
+    Interruption,
+    Recovered,
+    CheckCompleted,
+    BindFailed,
+    AccessChanged,
+    Incompatible,
+    Disconnected,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ConnectivityTransitionKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connected => "Connected",
+            Self::PathChanged => "Path changed",
+            Self::Fallback => "Fallback",
+            Self::UdpSuppressed => "Preferring TCP",
+            Self::Interruption => "Interrupted",
+            Self::Recovered => "Recovered",
+            Self::CheckCompleted => "Check completed",
+            Self::BindFailed => "Bind failed",
+            Self::AccessChanged => "Access changed",
+            Self::Incompatible => "Update needed",
+            Self::Disconnected => "Disconnected",
+            Self::Unknown => "Event",
+        }
+    }
+}
+
+/// One active connection entry shown in remote connection details,
+/// distinguishing overlapping connections rather than collapsing to one guess
+/// (ADR-0124, #1163).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ActiveConnectionDetail {
+    pub path: ServingPathKind,
+    #[serde(default = "one_connection")]
+    pub connections: u32,
+    #[serde(default)]
+    pub carrying_selected_work: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub this_device_carrier: Option<RelayLegCarrier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_carrier: Option<RelayLegCarrier>,
+}
+
+impl ActiveConnectionDetail {
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.path.label().to_owned()];
+        if self.connections > 1 {
+            parts.push(format!("{} connections", self.connections));
+        }
+        if self.carrying_selected_work {
+            parts.push("carrying selected work".to_owned());
+        }
+        if let Some(carrier) = self.this_device_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on this device"));
+        }
+        if let Some(carrier) = self.remote_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on remote"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// An in-progress attempt displayed separately from active connections and
+/// offered ways (ADR-0124).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteAttemptDetail {
+    pub label: String,
+}
+
+/// One redacted connectivity history record safe for UI display and clipboard
+/// copy (never contains names, addresses, fingerprints, IDs, invites,
+/// discovery data, secrets, credentials, or raw error text).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RedactedHistoryEntry {
+    /// Ephemeral anonymous per-process remote slot (`1`, `2`, …); never a name,
+    /// hostname, IP, fingerprint, or stable identifier.
+    pub remote_slot: u32,
+    pub transition: ConnectivityTransitionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ServingPathKind>,
+    #[serde(default)]
+    pub reason: RemoteDiagnosticReason,
+    pub repeat_count: u32,
+    /// Age of the latest occurrence in milliseconds at snapshot time.
+    pub elapsed_ms: u64,
+}
+
+impl RedactedHistoryEntry {
+    /// Formats this redacted entry as a single anonymous, public-safe line.
+    pub fn format_line(&self) -> String {
+        let mut parts = vec![
+            format_elapsed_age(self.elapsed_ms),
+            format!("remote-{}", self.remote_slot),
+            self.transition.label().to_owned(),
+        ];
+        if let Some(path) = self.path {
+            parts.push(path.label().to_owned());
+        }
+        if self.reason != RemoteDiagnosticReason::None {
+            parts.push(self.reason.label().to_owned());
+        }
+        if self.repeat_count > 1 {
+            parts.push(format!("×{}", self.repeat_count));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Formats an age in milliseconds as a concise human-readable relative string
+/// (e.g. `"just now"`, `"12s ago"`, `"4m ago"`).
+pub fn format_elapsed_age(elapsed_ms: u64) -> String {
+    let secs = elapsed_ms / 1000;
+    if secs == 0 {
+        "just now".to_owned()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else {
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        if rem_secs == 0 {
+            format!("{mins}m ago")
+        } else {
+            format!("{mins}m {rem_secs}s ago")
+        }
+    }
+}
+
+/// Formats an explicit `Check connectivity` age label (e.g. `"Checked 15s ago"`).
+pub fn format_check_age(age_ms: u64) -> String {
+    format!("Checked {}", format_elapsed_age(age_ms))
+}
+
+/// Passive local connectivity observation snapshot for one paired remote,
+/// strictly separating the path carrying selected work, overlapping
+/// connections, validated backups, attempts in progress, check age, repeated
+/// fallback diagnostics, and bounded redacted history (ADR-0124, #1163,
+/// #1190).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteConnectivitySnapshot {
+    pub remote: String,
+    /// Path currently carrying selected work, if connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_work_path: Option<ServingPathKind>,
+    /// All currently active connections (distinguishing overlapping
+    /// connections when more than one exists).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<ActiveConnectionDetail>,
+    /// Validated standby backup path, present ONLY after end-to-end
+    /// validation (never inferred from a relay login or open association).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_backup: Option<ServingPathKind>,
+    /// Attempts currently in progress (separate from active connections and
+    /// offered ways).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<RemoteAttemptDetail>,
+    /// Age of the latest explicit `Check connectivity` result in milliseconds;
+    /// `None` when not checked or after network/pairing/way changes expired it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check_age_ms: Option<u64>,
+    /// `true` when per-network/per-destination UDP suppression is active after
+    /// consecutive UDP reachability failures with TCP working.
+    #[serde(default)]
+    pub udp_suppressed: bool,
+    /// Typed diagnostic category explaining fallback or failure without raw
+    /// strings or guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_reason: Option<RemoteDiagnosticReason>,
+    /// Bounded redacted history entries for this remote (<= 32, <= 15 min).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<RedactedHistoryEntry>,
+    /// Pre-formatted anonymous redacted history text safe for clipboard copy.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redacted_history_copy: String,
+}
+
+impl RemoteConnectivitySnapshot {
+    /// Formats a redacted plain-text copy account for this remote's history.
+    pub fn format_redacted_history_copy(entries: &[RedactedHistoryEntry]) -> String {
+        if entries.is_empty() {
+            return "Shaman connectivity history (redacted)\nNo recent transitions.".to_owned();
+        }
+        let mut out = String::from("Shaman connectivity history (redacted)\n");
+        for entry in entries {
+            out.push_str("- ");
+            out.push_str(&entry.format_line());
+            out.push('\n');
+        }
+        out.trim_end().to_owned()
+    }
+}
+
+/// Bounded in-memory connectivity history store enforcing 15-minute retention,
+/// 32 events per remote, 512 events total, repeat-count coalescing, immediate
+/// clearing on removal or identity replacement, and strictly anonymous
+/// redacted snapshots (ADR-0124, #1163, #1190).
+///
+/// Uses caller-supplied monotonic millisecond timestamps so tests can drive
+/// 15-minute expiry deterministically without sleeping.
+#[derive(Clone, Debug)]
+pub struct ConnectivityHistory {
+    ttl_ms: u64,
+    max_per_remote: usize,
+    max_total: usize,
+    next_slot: u32,
+    remote_slots: HashMap<String, u32>,
+    entries: VecDeque<StoredHistoryEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct StoredHistoryEntry {
+    remote_key: String,
+    remote_slot: u32,
+    transition: ConnectivityTransitionKind,
+    path: Option<ServingPathKind>,
+    reason: RemoteDiagnosticReason,
+    repeat_count: u32,
+    last_seen_ms: u64,
+}
+
+impl Default for ConnectivityHistory {
+    fn default() -> Self {
+        Self::new(
+            CONNECTIVITY_HISTORY_TTL,
+            MAX_HISTORY_EVENTS_PER_REMOTE,
+            MAX_HISTORY_EVENTS_TOTAL,
+        )
+    }
+}
+
+impl ConnectivityHistory {
+    pub fn new(ttl: Duration, max_per_remote: usize, max_total: usize) -> Self {
+        Self {
+            ttl_ms: ttl.as_millis().min(u128::from(u64::MAX)) as u64,
+            max_per_remote: max_per_remote.max(1),
+            max_total: max_total.max(1),
+            next_slot: 1,
+            remote_slots: HashMap::new(),
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn slot_for(&mut self, remote_key: &str) -> u32 {
+        if let Some(&slot) = self.remote_slots.get(remote_key) {
+            return slot;
+        }
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1).max(1);
+        self.remote_slots.insert(remote_key.to_owned(), slot);
+        slot
+    }
+
+    /// Prunes entries older than `ttl_ms` relative to `now_ms`.
+    pub fn prune(&mut self, now_ms: u64) {
+        self.entries
+            .retain(|entry| now_ms.saturating_sub(entry.last_seen_ms) <= self.ttl_ms);
+    }
+
+    /// Records one significant connectivity transition for `remote_key` at
+    /// monotonic millisecond timestamp `now_ms`. Consecutive identical
+    /// `(remote_key, transition, path, reason)` events coalesce by
+    /// incrementing `repeat_count`.
+    pub fn record(
+        &mut self,
+        remote_key: &str,
+        transition: ConnectivityTransitionKind,
+        path: Option<ServingPathKind>,
+        reason: RemoteDiagnosticReason,
+        now_ms: u64,
+    ) {
+        self.prune(now_ms);
+        let slot = self.slot_for(remote_key);
+        if let Some(last) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.remote_key == remote_key)
+            && last.transition == transition
+            && last.path == path
+            && last.reason == reason
+        {
+            last.repeat_count = last.repeat_count.saturating_add(1);
+            last.last_seen_ms = now_ms;
+            return;
+        }
+        self.entries.push_back(StoredHistoryEntry {
+            remote_key: remote_key.to_owned(),
+            remote_slot: slot,
+            transition,
+            path,
+            reason,
+            repeat_count: 1,
+            last_seen_ms: now_ms,
+        });
+        // Enforce per-remote cap (32) by dropping oldest entry for this remote.
+        let mut count_for_remote = self
+            .entries
+            .iter()
+            .filter(|entry| entry.remote_key == remote_key)
+            .count();
+        while count_for_remote > self.max_per_remote {
+            if let Some(idx) = self
+                .entries
+                .iter()
+                .position(|entry| entry.remote_key == remote_key)
+            {
+                self.entries.remove(idx);
+                count_for_remote -= 1;
+            } else {
+                break;
+            }
+        }
+        // Enforce global cap (512) by dropping globally oldest entries.
+        while self.entries.len() > self.max_total {
+            self.entries.pop_front();
+        }
+    }
+
+    /// Rekeys retained history when a paired remote is renamed (preserving
+    /// anonymous slot and bounded entries without leaking the name).
+    pub fn rename_remote(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        if let Some(slot) = self.remote_slots.remove(from) {
+            self.remote_slots.insert(to.to_owned(), slot);
+        }
+        for entry in &mut self.entries {
+            if entry.remote_key == from {
+                entry.remote_key = to.to_owned();
+            }
+        }
+    }
+
+    /// Clears all retained history for `remote_key` (must be called on remote
+    /// removal or remote identity replacement; ADR-0124).
+    pub fn clear_remote(&mut self, remote_key: &str) {
+        self.entries.retain(|entry| entry.remote_key != remote_key);
+        self.remote_slots.remove(remote_key);
+    }
+
+    /// Clears all retained history across every remote (must be called on
+    /// local identity replacement; ADR-0124).
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+        self.remote_slots.clear();
+    }
+
+    /// Returns bounded redacted history entries for `remote_key` (newest
+    /// first), pruned against `now_ms`.
+    pub fn entries_for_remote(
+        &mut self,
+        remote_key: &str,
+        now_ms: u64,
+    ) -> Vec<RedactedHistoryEntry> {
+        self.prune(now_ms);
+        self.entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.remote_key == remote_key)
+            .map(|entry| RedactedHistoryEntry {
+                remote_slot: entry.remote_slot,
+                transition: entry.transition,
+                path: entry.path,
+                reason: entry.reason,
+                repeat_count: entry.repeat_count,
+                elapsed_ms: now_ms.saturating_sub(entry.last_seen_ms),
+            })
+            .collect()
+    }
+
+    /// Returns all retained redacted history entries across remotes (newest
+    /// first), pruned against `now_ms`.
+    pub fn all_entries(&mut self, now_ms: u64) -> Vec<RedactedHistoryEntry> {
+        self.prune(now_ms);
+        self.entries
+            .iter()
+            .rev()
+            .map(|entry| RedactedHistoryEntry {
+                remote_slot: entry.remote_slot,
+                transition: entry.transition,
+                path: entry.path,
+                reason: entry.reason,
+                repeat_count: entry.repeat_count,
+                elapsed_ms: now_ms.saturating_sub(entry.last_seen_ms),
+            })
+            .collect()
+    }
+
+    /// Formats a redacted clipboard-ready copy for one remote (when `Some`) or
+    /// all remotes (when `None`).
+    pub fn redacted_copy(&mut self, remote_key: Option<&str>, now_ms: u64) -> String {
+        let entries = match remote_key {
+            Some(key) => self.entries_for_remote(key, now_ms),
+            None => self.all_entries(now_ms),
+        };
+        RemoteConnectivitySnapshot::format_redacted_history_copy(&entries)
+    }
+
+    /// Total retained entries before pruning (for tests and assertions).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Shared interruption presentation phase across clients (ADR-0123, ADR-0124).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptionPhase {
+    #[default]
+    Connected,
+    /// 0..1 s: keep last view and disable stale actions immediately, without
+    /// showing a banner yet.
+    SilentStale,
+    /// 1..3 s without usable progress: subdued `"Reconnecting"`.
+    Reconnecting,
+    /// >= 3 s without a usable connection, or immediate definitive failure.
+    Unreachable,
+    /// Single session stream silent past threshold on a working connection:
+    /// `"Refreshing session"`.
+    RefreshingSession,
+}
+
+impl InterruptionPhase {
+    pub const fn disables_stale_actions(self) -> bool {
+        !matches!(self, Self::Connected)
+    }
+
+    pub const fn banner_label(self) -> Option<&'static str> {
+        match self {
+            Self::Connected | Self::SilentStale => None,
+            Self::Reconnecting => Some("Reconnecting"),
+            Self::Unreachable => Some("Unreachable"),
+            Self::RefreshingSession => Some("Refreshing session"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_enforces_15_min_ttl_32_per_remote_and_512_total_with_repeats_and_redaction() {
+        let mut history = ConnectivityHistory::default();
+
+        // Consecutive identical events coalesce into repeat_count.
+        history.record(
+            "secret-workstation.local",
+            ConnectivityTransitionKind::Fallback,
+            Some(ServingPathKind::DirectTcp),
+            RemoteDiagnosticReason::UdpDidNotAnswer,
+            1_000,
+        );
+        history.record(
+            "secret-workstation.local",
+            ConnectivityTransitionKind::Fallback,
+            Some(ServingPathKind::DirectTcp),
+            RemoteDiagnosticReason::UdpDidNotAnswer,
+            2_500,
+        );
+        let entries = history.entries_for_remote("secret-workstation.local", 5_500);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].repeat_count, 2);
+        assert_eq!(entries[0].elapsed_ms, 3_000);
+        let copy = history.redacted_copy(Some("secret-workstation.local"), 5_500);
+        assert!(copy.contains("UDP didn't answer"));
+        assert!(copy.contains("×2"));
+        assert!(!copy.contains("secret-workstation"));
+        assert!(!copy.contains("firewall"));
+
+        // Per-remote cap is 32 distinct entries.
+        for i in 0..40u64 {
+            let reason = if i % 2 == 0 {
+                RemoteDiagnosticReason::StalePath
+            } else {
+                RemoteDiagnosticReason::NetworkChanged
+            };
+            history.record(
+                "secret-workstation.local",
+                ConnectivityTransitionKind::PathChanged,
+                Some(ServingPathKind::DirectQuic),
+                reason,
+                10_000 + i * 100,
+            );
+        }
+        assert_eq!(
+            history
+                .entries_for_remote("secret-workstation.local", 20_000)
+                .len(),
+            MAX_HISTORY_EVENTS_PER_REMOTE
+        );
+
+        // Global cap is 512 entries across many remotes.
+        for r in 0..25u32 {
+            let remote = format!("remote-host-{r}.corp.internal");
+            for i in 0..32u64 {
+                let reason = if i % 2 == 0 {
+                    RemoteDiagnosticReason::Overload
+                } else {
+                    RemoteDiagnosticReason::CancelledRace
+                };
+                history.record(
+                    &remote,
+                    ConnectivityTransitionKind::Connected,
+                    Some(ServingPathKind::DirectQuic),
+                    reason,
+                    30_000 + u64::from(r) * 1000 + i * 10,
+                );
+            }
+        }
+        assert_eq!(history.len(), MAX_HISTORY_EVENTS_TOTAL);
+        let all_copy = history.redacted_copy(None, 60_000);
+        assert!(!all_copy.contains("corp.internal"));
+        assert!(!all_copy.contains("remote-host-"));
+
+        // Clear one remote on removal/identity replacement.
+        history.clear_remote("remote-host-24.corp.internal");
+        assert!(
+            history
+                .entries_for_remote("remote-host-24.corp.internal", 60_000)
+                .is_empty()
+        );
+
+        // 15-minute TTL expiry prunes everything past 900_000 ms.
+        let expired = history.all_entries(60_000 + CONNECTIVITY_HISTORY_TTL.as_millis() as u64 + 1);
+        assert!(expired.is_empty());
+
+        // Clear all on local identity replacement.
+        history.record(
+            "laptop",
+            ConnectivityTransitionKind::Connected,
+            Some(ServingPathKind::DirectQuic),
+            RemoteDiagnosticReason::None,
+            1_000_000,
+        );
+        assert_eq!(history.len(), 1);
+        history.clear_all();
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn active_paths_distinguish_overlapping_connections_and_known_carriers() {
+        let mut path = PeerActivePath::new(ServingPathKind::DirectQuic, 2);
+        assert_eq!(path.label(), "Direct · QUIC · 2 connections");
+        path.kind = ServingPathKind::RelayQuic;
+        path.connections = 1;
+        path.this_device_carrier = Some(RelayLegCarrier::WebSocket);
+        assert_eq!(path.label(), "Relay · QUIC · WebSocket on this device");
+    }
+
+    #[test]
+    fn udp_bind_status_and_forwarding_warnings_stay_plain_and_accurate() {
+        let failed = UdpBindStatus::Failed {
+            requested_port: Some(8443),
+            reason: "address in use".to_owned(),
+        };
+        assert!(failed.words().contains("8443"));
+        assert!(failed.words().contains("TCP remains available"));
+
+        let equal = UdpBindStatus::Open {
+            address: "0.0.0.0:7777".parse().unwrap(),
+            tcp_port: 7777,
+            explicit: false,
+            os_assigned_fallback: false,
+        };
+        assert!(equal.words().contains("7777"));
+        assert!(equal.words().contains("matches TCP port"));
+    }
+}

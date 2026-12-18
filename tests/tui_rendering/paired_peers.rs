@@ -47,6 +47,7 @@ fn peer(name: &str, grant: PeerGrant) -> Peer {
         last_seen_at: None,
         grant: grant.into(),
         identity: None,
+        active_paths: Vec::new(),
     }
 }
 

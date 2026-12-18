@@ -10,9 +10,9 @@ publish = false
 # `--package shaman` build none of Rune. `AGENTS.md` here says how it is checked.
 
 [dependencies]
-# Every Rune line here and every `[patch.crates-io]` entry in the workspace root names one revision, Rune's pin, which
-# `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none of Rune's
-# flags; a debug build always has it.
+# Every Rune line here and every Rune git `[patch.crates-io]` entry in the workspace root names one revision, Rune's
+# pin, which `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none
+# of Rune's flags; a debug build always has it.
 rune = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96", features = ["native-file-dialog"] }
 # Rune's components and the neutral kit the theme is drawn from, with the Markdown style the theme holds for the
 # Transcript (`markdown`), Rune's syntax highlighting (`syntax`), and native Mermaid diagram rendering (`mermaid`).

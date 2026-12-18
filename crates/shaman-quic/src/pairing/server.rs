@@ -325,10 +325,36 @@ impl H3PairingServerHandle {
     }
 }
 
-/// Entrypoint for running an isolated HTTP/3 pairing server over `noq` + `h3`.
+/// Entrypoint for running an HTTP/3 pairing server over `noq` + `h3`.
 pub struct H3PairingServer;
 
 impl H3PairingServer {
+    /// Adopts an already bound OS UDP `socket` into a `noq::Endpoint` and
+    /// starts serving incoming QUIC pairing connections over it.
+    pub fn start_with_udp_socket<B>(
+        socket: std::net::UdpSocket,
+        tls_config: QuicTlsServerConfig,
+        admission: ServingHandshakeAdmission,
+        binder: Arc<B>,
+        config: H3PairingServerConfig,
+    ) -> Result<H3PairingServerHandle, String>
+    where
+        B: H3PairingBinder,
+        <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
+        <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
+        <B::ResBody as http_body::Body>::Error: Send + 'static,
+    {
+        let endpoint = noq::Endpoint::new(
+            noq::EndpointConfig::default(),
+            Some(tls_config.clone().into_noq_server_config()),
+            socket,
+            Arc::new(noq::TokioRuntime),
+        )
+        .map_err(|err| format!("adopt UDP socket in noq Endpoint: {err}"))?;
+        Self::start(endpoint, tls_config, admission, binder, config)
+            .map_err(|err| format!("start H3PairingServer: {err}"))
+    }
+
     /// Starts serving incoming QUIC pairing connections on `endpoint`, sharing
     /// `admission`'s 64 serving slots and mounting `binder`'s pairing application
     /// over verified per-connection mutual TLS 1.3 facts.
@@ -341,6 +367,9 @@ impl H3PairingServer {
     ) -> Result<H3PairingServerHandle, H3ConfigError>
     where
         B: H3PairingBinder,
+        <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
+        <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
+        <B::ResBody as http_body::Body>::Error: Send + 'static,
         <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
         <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
         <B::ResBody as http_body::Body>::Error: Send + 'static,

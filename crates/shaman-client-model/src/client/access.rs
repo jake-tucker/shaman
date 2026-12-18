@@ -543,6 +543,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectToggleRemoteDetails
         | Id::ConnectCheckConnectivity
         | Id::ConnectCopyFingerprint
+        | Id::ConnectCopyRedactedHistory
         | Id::IdentityStepPrevious
         | Id::IdentityStepNext
         | Id::IdentityStepConfirm

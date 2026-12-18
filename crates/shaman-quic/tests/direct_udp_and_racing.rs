@@ -570,18 +570,33 @@ async fn real_server_binds_tcp_first_then_udp_supports_explicit_udp_port_rebind_
         );
         let seam = server_h.server.serving_transport_seam();
         assert!(
-            !seam.advertise_direct_quic(),
-            "live direct QUIC advertisements MUST stay off by default until #1190"
+            seam.advertise_direct_quic(),
+            "Phase 2 (#1190) enables live direct QUIC advertisements by default"
         );
 
-        // Default invite stays TCP-only even though UDP is open!
+        // Default invite emits matching equal TCP+UDP ports when UDP is open!
         let default_invite = server_h.issue_invite(vec![Way::Direct(tcp_addr)]).await;
         let parsed_default = parse_invite(&default_invite.invite)
             .unwrap_or_else(|e| panic!("parse default invite failed: {}", e.message));
-        assert!(parsed_default.staged_ways.iter().all(|w| !matches!(
+        assert!(
+            parsed_default.staged_ways.iter().any(|w| matches!(
+                w,
+                StagedWay::Direct(StagedDirectWay::Ip(ip))
+                    if ip.ports == DirectPorts::from_dual(tcp_addr.port(), udp_addr.port()).unwrap()
+            )),
+            "default Phase 2 invite must emit matching TCP+UDP ports"
+        );
+
+        // Explicitly disabling direct QUIC advertisements strips UDP back to TCP-only.
+        seam.set_advertise_direct_quic(false);
+        let tcp_only_invite = server_h.issue_invite(vec![Way::Direct(tcp_addr)]).await;
+        let parsed_tcp_only = parse_invite(&tcp_only_invite.invite)
+            .unwrap_or_else(|e| panic!("parse TCP-only invite failed: {}", e.message));
+        assert!(parsed_tcp_only.staged_ways.iter().all(|w| !matches!(
             w,
             StagedWay::Direct(d) if d.ports().has_udp()
         )));
+        seam.set_advertise_direct_quic(true);
 
         // Explicit serving.udpPort on an occupied UDP port leaves TCP working with NO alternate UDP!
         let blocker = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1013,11 +1028,20 @@ async fn real_blocked_udp_suppression_active_retry_resets_and_excluded_failures(
         // (b) Server overload shedding (saturate all 64 shared admission slots -> CONNECTION_REFUSED)
         {
             let admission = seam.handshake_admission();
-            let mut held_slots = Vec::new();
-            while let Ok(slot) = admission.try_acquire_slot(ArrivalKind::Direct, None) {
-                held_slots.push(slot);
+            let target_slots = admission.config().max_handshakes;
+            let mut held_slots = Vec::with_capacity(target_slots);
+            // Wait for any server-side slot from step (a)'s failed handshake to
+            // finish releasing so we deterministically hold every single slot.
+            for _ in 0..40 {
+                while let Ok(slot) = admission.try_acquire_slot(ArrivalKind::Direct, None) {
+                    held_slots.push(slot);
+                }
+                if held_slots.len() == target_slots {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
             }
-            assert!(!held_slots.is_empty());
+            assert_eq!(held_slots.len(), target_slots);
 
             let (_tx, rx) = tokio::sync::watch::channel(());
             let err = direct_dialer
@@ -1472,6 +1496,277 @@ async fn real_proxy_restriction_failure_isolation_and_route_cuts() {
             );
         }
 
+        server_h.shutdown().await;
+    })
+    .await
+    .expect("test completed within timeout");
+}
+
+// ---------------------------------------------------------------------------
+// Test 6 (#1190): Default Phase 2 direct HTTP/3 end-to-end activation,
+// per-peer active paths, passive connectivity/status diagnostics, forwarding
+// warnings on rebind/failure, and no-survivor snapshot recovery over actual H3.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_2_default_direct_http3_reports_per_peer_paths_passive_status_and_no_survivor_recovery()
+ {
+    timeout(TEST_TIMEOUT, async {
+        // Start TWO real RunningServers with ZERO manual hook installation:
+        // Phase 2 wires DirectH3ServerHook + DirectH3Dialer + advertise_direct_quic=true by default!
+        let server_h = RealServerHarness::start("p2-default-serve").await;
+        let (tcp_addr, udp_addr) = server_h.enable_loopback_serving().await;
+        assert_eq!(
+            udp_addr.port(),
+            tcp_addr.port(),
+            "default serving binds equal TCP and UDP ports when free"
+        );
+
+        // Passive GET /v1/serving/status reports open UDP listener and zero warnings.
+        let standing: shaman::protocol::ServingStanding = server_h
+            .http
+            .get(format!(
+                "{}/v1/pairing/serving",
+                server_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&server_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(standing.udp_listener.port(), Some(udp_addr.port()));
+        assert!(standing.forwarding_warnings.is_empty());
+
+        // Issue a default invite and redeem it from a second real RunningServer
+        // using ONLY default production wiring (no manual DirectH3Dialer injection!).
+        let invite = server_h.issue_invite(vec![Way::Direct(tcp_addr)]).await;
+        let peer_h = RealServerHarness::start("p2-default-peer").await;
+        let redeem_resp = peer_h
+            .http
+            .post(format!(
+                "{}/v1/pairing/remotes",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .json(&shaman::protocol::RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some("default-h3".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            redeem_resp.status().is_success(),
+            "default direct HTTP/3 redemption must succeed: {}",
+            redeem_resp.status()
+        );
+
+        // Hold a standing pairing client (just as a live TUI/Desktop session or
+        // catalog subscription does) and exercise a real proxied request over
+        // the default direct HTTP/3 connection (proving HTTP/3 -> loopback
+        // HTTP/1.1 version normalization too!).
+        let peer_redeemer = peer_h.server.serving_transport_seam().redeemer();
+        let stored_remote = peer_redeemer
+            .records()
+            .into_iter()
+            .find(|r| r.remote.name == "default-h3")
+            .expect("default-h3 record present");
+        let _live_client = peer_redeemer
+            .staged_pairing_client(&stored_remote)
+            .await
+            .unwrap_or_else(|e| panic!("hold standing pairing client: {}", e.message));
+        let proxied = peer_h
+            .http
+            .get(format!(
+                "{}/v1/remotes/default-h3/v1/sessions",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            proxied.status().is_success(),
+            "proxied session list over direct HTTP/3 must succeed: {}",
+            proxied.status()
+        );
+
+        // Verify loopback-only admin route `/v1/pairing/connectivity` is refused to peers!
+        let peer_admin_probe = peer_h
+            .http
+            .get(format!(
+                "{}/v1/remotes/default-h3/v1/pairing/connectivity",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            !peer_admin_probe.status().is_success(),
+            "peers must never access loopback-only /v1/pairing/connectivity: {}",
+            peer_admin_probe.status()
+        );
+
+        // Serving server's GET /v1/pairing/peers reports per-peer DirectQuic path!
+        let peers: Vec<shaman::protocol::Peer> = server_h
+            .http
+            .get(format!(
+                "{}/v1/pairing/peers",
+                server_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&server_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            peers.iter().any(|p| p
+                .active_paths
+                .iter()
+                .any(|ap| ap.kind == shaman::protocol::ServingPathKind::DirectQuic)),
+            "serving server must report DirectQuic in Peer::active_paths: {peers:?}"
+        );
+
+        // Redeeming server's passive loopback GET /v1/pairing/connectivity reports
+        // DirectQuic carrying selected work + redacted history without dialing.
+        let snapshots: Vec<shaman::protocol::RemoteConnectivitySnapshot> = peer_h
+            .http
+            .get(format!(
+                "{}/v1/pairing/connectivity",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let snap = snapshots
+            .iter()
+            .find(|s| s.remote == "default-h3")
+            .expect("connectivity snapshot present for default-h3");
+        assert_eq!(
+            snap.selected_work_path,
+            Some(shaman::protocol::ServingPathKind::DirectQuic),
+            "default direct connection must carry selected work over Direct · QUIC: {snap:?}"
+        );
+        assert!(
+            !snap.redacted_history_copy.contains("default-h3"),
+            "redacted history must never leak remote names: {}",
+            snap.redacted_history_copy
+        );
+        assert!(
+            !snap.redacted_history_copy.contains("127.0.0.1"),
+            "redacted history must never leak IP addresses: {}",
+            snap.redacted_history_copy
+        );
+        drop(_live_client);
+
+        // Fixed UDP bind failure emits a forwarding warning while keeping TCP open!
+        let blocker = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blocked_port = NonZeroU16::new(blocker.local_addr().unwrap().port()).unwrap();
+        server_h
+            .apply_setting(SettingMutation::ServingUdpPort {
+                value: Some(ServingUdpPort::Fixed(blocked_port)),
+            })
+            .await;
+        let failed_standing: shaman::protocol::ServingStanding = server_h
+            .http
+            .get(format!(
+                "{}/v1/pairing/serving",
+                server_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&server_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(
+            failed_standing.udp_listener,
+            shaman::protocol::UdpBindStatus::Failed {
+                requested_port: Some(p),
+                ..
+            } if p == blocked_port.get()
+        ));
+        assert!(
+            !failed_standing.forwarding_warnings.is_empty(),
+            "fixed UDP bind failure must emit a forwarding warning"
+        );
+        assert_eq!(
+            server_h.server.serving_address(),
+            Some(tcp_addr),
+            "TCP listener must remain open when fixed UDP port fails"
+        );
+        drop(blocker);
+
+        // Restore auto UDP, then perform a no-survivor route cut (listener off +
+        // re-open on same fixed port) and verify direct HTTP/3 recovery succeeds!
+        server_h
+            .apply_setting(SettingMutation::ServingUdpPort {
+                value: Some(ServingUdpPort::Auto),
+            })
+            .await;
+        server_h
+            .apply_setting(SettingMutation::ServingPort {
+                value: Some(tcp_addr.port()),
+            })
+            .await;
+        server_h
+            .apply_setting(SettingMutation::ServingListener { value: Some(false) })
+            .await;
+        server_h
+            .apply_setting(SettingMutation::ServingListener { value: Some(true) })
+            .await;
+
+        let peer_redeemer = peer_h.server.serving_transport_seam().redeemer();
+        peer_redeemer.note_network_change();
+        let recovered = peer_h
+            .http
+            .get(format!(
+                "{}/v1/remotes/default-h3/v1/sessions",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            recovered.status().is_success(),
+            "no-survivor recovery over fresh direct HTTP/3 must succeed: {}",
+            recovered.status()
+        );
+
+        // Removing the remote clears its bounded connectivity history completely.
+        let del = peer_h
+            .http
+            .delete(format!(
+                "{}/v1/pairing/remotes/default-h3",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(del.status().is_success());
+        assert!(
+            peer_redeemer
+                .connectivity_snapshot("default-h3")
+                .history
+                .is_empty(),
+            "removing a remote must clear its connectivity history"
+        );
+
+        peer_h.shutdown().await;
         server_h.shutdown().await;
     })
     .await

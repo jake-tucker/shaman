@@ -30,6 +30,7 @@ use crate::{
 pub(super) fn routes() -> crate::route_table::Routes<AppState> {
     crate::route_table::Routes::new()
         .get("/v1/pairing/serving", serving_standing)
+        .get("/v1/pairing/connectivity", remote_connectivity)
         .post("/v1/pairing/serving", prepare_serving)
         .post("/v1/pairing/serving/wsl", enable_wsl_serving)
         .post("/v1/pairing/invites/offered", offer_invite)
@@ -50,8 +51,20 @@ async fn serving_standing(State(state): State<AppState>, headers: HeaderMap) -> 
                 address: std::net::SocketAddr::new(serving.bind_address, serving.port.max(1)),
             }
             .reachable_by_others(),
+        udp_listener: state.serving.udp_bind_status(),
+        forwarding_warnings: state.serving.protocol_forwarding_warnings(),
     })
     .into_response()
+}
+
+/// Passive local read of per-remote connectivity details, active/overlapping
+/// paths, attempts, check age, and bounded redacted history (ADR-0124, #1190).
+/// Strictly local administration: never initiates network probes.
+async fn remote_connectivity(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(state.serving.redeemer().all_connectivity_snapshots()).into_response()
 }
 
 /// What turning Serving on did, what that left in force, and why its listener

@@ -707,3 +707,118 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
     assert!(load_self.all_within_budget);
     assert_eq!(load_base.join_failures, 0);
 }
+
+#[test]
+fn floor_151_tcp_only_reader_accepts_phase_2_dual_port_invites_health_updates_and_lan_txt() {
+    use shaman_pairing::{
+        DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectPorts, HostnameProvenance,
+        IpProvenance, StagedDirectWay, StagedWay, TransportFeature,
+        invite_v2::{
+            StagedInviteV2, decode_staged_invite_v2_binary, encode_staged_invite_v2_binary,
+        },
+        lan_discovery::{format_discovery_txt_records, parse_discovery_txt_quic_port},
+    };
+    use std::num::NonZeroU16;
+
+    // 1. Current Phase 2 server emits dual-port v2 invites with BOTH equal
+    //    (tcp == udp) and unequal (tcp != udp) ports. Floor-151 TCP-only
+    //    readers MUST parse the TCP ways cleanly and ignore/skip UDP fields.
+    let equal_ports = DirectPorts::from_dual(7443, 7443).expect("equal dual ports");
+    let unequal_ports = DirectPorts::from_dual(7443, 8443).expect("unequal dual ports");
+    let phase2_invite = StagedInviteV2 {
+        serving_pin: IdentityPin::from_bytes([0x33; 32]),
+        token: InviteToken::from_bytes([0x44; 32]),
+        hostname: "synthetic-phase2".to_owned(),
+        ways: vec![
+            StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
+                ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                ports: equal_ports,
+                provenance: IpProvenance::Automatic,
+            })),
+            StagedWay::Direct(StagedDirectWay::Hostname(DirectHostnameEndpoint {
+                host: DirectHostname::parse("studio.example").expect("valid hostname"),
+                ports: unequal_ports,
+                provenance: HostnameProvenance::Persistent,
+                follows_listener: false,
+            })),
+        ],
+    };
+    let wire_bytes = encode_staged_invite_v2_binary(&phase2_invite).expect("encode Phase 2 invite");
+    let decoded = decode_staged_invite_v2_binary(&wire_bytes).expect("decode Phase 2 invite");
+    assert_eq!(decoded.ways.len(), 2);
+    // Floor-151 TCP-only projection retains every TCP endpoint cleanly.
+    let tcp_only_ways: Vec<Way> = decoded
+        .ways
+        .iter()
+        .map(|way| match way {
+            StagedWay::Direct(StagedDirectWay::Ip(ep)) => {
+                Way::Direct(SocketAddr::new(ep.ip, ep.ports.tcp.get()))
+            }
+            StagedWay::Direct(StagedDirectWay::Hostname(ep)) => Way::Hostname {
+                host: ep.host.display().to_owned(),
+                port: ep.ports.tcp.get(),
+            },
+            StagedWay::Relay(r) => Way::Relay(r.clone()),
+            StagedWay::Wsl { port } => Way::Wsl { port: *port },
+        })
+        .collect();
+    assert_eq!(tcp_only_ways.len(), 2);
+
+    // 2. PairingHealth with `direct_h3` stays within floor-151 compatibility
+    //    and carries ZERO ports, discovery secrets, or candidates, and NEVER
+    //    advertises unavailable relay features.
+    let health = PairingHealth {
+        protocol_version: PROTOCOL_VERSION,
+        host: None,
+        grant: Default::default(),
+        transport_support: TransportSupport::from_features([TransportFeature::DirectH3]),
+    };
+    let health_json = serde_json::to_value(&health).expect("serialize Phase 2 health");
+    let obj = health_json.as_object().expect("health JSON object");
+    assert!(!obj.contains_key("port"));
+    assert!(!obj.contains_key("udp"));
+    assert!(!obj.contains_key("discovery_secret"));
+    assert!(!obj.contains_key("candidates"));
+    assert_eq!(health_json["transport_support"], json!(["direct_h3"]));
+
+    // Unknown or unavailable relay transport features are ignored on read.
+    let future_health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": PROTOCOL_FLOOR,
+        "transport_support": ["direct_h3", "relay_udp_future", "relay_datagrams_future"]
+    }))
+    .expect("floor reader parses health with unknown transport features");
+    assert_eq!(
+        future_health.transport_support,
+        TransportSupport::from_features([TransportFeature::DirectH3])
+    );
+
+    // 3. PairingUpdate with equal and unequal UDP ports + `direct_h3` parses
+    //    cleanly under floor-151 rules and skips unknown relay features.
+    let update_json = json!({
+        "direct": {
+            "state": "open",
+            "addresses": [{ "ip": "192.0.2.10", "tcp": 7443, "udp": 7443 }],
+            "hostnames": [{ "host": "studio.example", "tcp": 7443, "udp": 8443 }]
+        },
+        "relays": ["https://relay.example.com"],
+        "transport_support": ["direct_h3", "unavailable_relay_feature"]
+    });
+    let update: PairingUpdate =
+        serde_json::from_value(update_json).expect("Phase 2 PairingUpdate parses");
+    assert_eq!(
+        update.transport_support,
+        TransportSupport::from_features([TransportFeature::DirectH3])
+    );
+
+    // 4. LAN TXT record with `q=<port>` (including equal TCP/UDP port) parses
+    //    cleanly; floor-151 TCP-only readers ignore unknown `q=` keys cleanly.
+    let txt = format_discovery_txt_records(NonZeroU16::new(7443));
+    let txt_refs: Vec<(&str, Option<&[u8]>)> = txt
+        .iter()
+        .map(|(k, v)| (k.as_str(), Some(v.as_bytes())))
+        .collect();
+    assert_eq!(
+        parse_discovery_txt_quic_port(txt_refs),
+        NonZeroU16::new(7443)
+    );
+}

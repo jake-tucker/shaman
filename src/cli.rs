@@ -427,9 +427,11 @@ pub async fn serving_status_lines(
         discovery: standing.discovery,
         ..Default::default()
     };
-    shaman_client_model::connectivity::PassiveServingSummary::of(
+    shaman_client_model::connectivity::PassiveServingSummary::with_udp(
         &settings,
         &standing.listener,
+        standing.udp_listener,
+        standing.forwarding_warnings,
         serving_relays,
         peer_count,
         true,
@@ -494,6 +496,11 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
     };
     match client.offer_invite(request).await {
         Ok(InviteOfferAnswer::Issued(offered)) => {
+            if let Ok(post_standing) = client.administration().serving_standing().await {
+                for warning in &post_standing.forwarding_warnings {
+                    say(&mut err, &format!("Warning: {}", warning.message()));
+                }
+            }
             print_invite(&offered, arguments.json, pre_disclosure, &mut out, &mut err)
         }
         Ok(refused) => invite_refused(&refused, &mut err),
@@ -1814,6 +1821,8 @@ mod tests {
             hostnames: Vec::new(),
             discovery: true,
             opens_network_listener: true,
+            udp_listener: crate::protocol::UdpBindStatus::Off,
+            forwarding_warnings: Vec::new(),
         };
         let (mut out3, mut err3) = (Vec::new(), Vec::new());
         let pre = disclose_before_invite(&starting_off_with_network_listener, &mut err3);
@@ -1850,6 +1859,8 @@ mod tests {
             hostnames: Vec::new(),
             discovery: true,
             opens_network_listener: false,
+            udp_listener: crate::protocol::UdpBindStatus::Off,
+            forwarding_warnings: Vec::new(),
         };
         let (mut out4, mut err4) = (Vec::new(), Vec::new());
         let pre4 = disclose_before_invite(&listener_opted_out, &mut err4);

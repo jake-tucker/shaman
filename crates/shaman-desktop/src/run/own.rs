@@ -14,8 +14,8 @@ use shaman_client_model::{
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
     AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
-    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate, RemoteHealth,
-    SessionError, UpdatePeerRequest,
+    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate,
+    RemoteConnectivitySnapshot, RemoteHealth, ServingStanding, SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -41,6 +41,12 @@ pub enum OwnRequest {
         request_id: u64,
         remote: String,
     },
+    /// Passive local loopback read of `GET /v1/serving/status` and
+    /// `GET /v1/pairing/connectivity` (never dials peers or relays; ADR-0124,
+    /// #1190).
+    ReadPassiveServingDiagnostics {
+        request_id: u64,
+    },
 }
 
 /// What one of the window's own requests answered.
@@ -60,6 +66,11 @@ pub enum OwnAnswer {
         request_id: u64,
         remote: String,
         result: Result<RemoteHealth, ProviderFailure>,
+    },
+    PassiveServingDiagnosticsRead {
+        request_id: u64,
+        standing: Option<ServingStanding>,
+        connectivity: Vec<RemoteConnectivitySnapshot>,
     },
 }
 
@@ -258,6 +269,26 @@ pub(crate) fn carry_out(
                     request_id,
                     remote,
                     result,
+                });
+                if let Ok(connectivity) = administration.remote_connectivity().await {
+                    let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
+                        request_id,
+                        standing: None,
+                        connectivity,
+                    });
+                }
+            }
+            OwnRequest::ReadPassiveServingDiagnostics { request_id } => {
+                let standing = administration.serving_standing().await.ok();
+                let connectivity = administration
+                    .remote_connectivity()
+                    .await
+                    .ok()
+                    .unwrap_or_default();
+                let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
+                    request_id,
+                    standing,
+                    connectivity,
                 });
             }
             OwnRequest::Peers(request) => {

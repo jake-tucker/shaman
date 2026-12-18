@@ -1773,6 +1773,18 @@ impl ClientModel {
         self.connection.end_recovery(origin);
     }
 
+    /// Advances a recovering Remote past the 1-second threshold to subdued
+    /// `"Reconnecting"`.
+    pub(crate) fn present_reconnecting(&mut self, origin: &Outlook) {
+        self.connection.present_reconnecting(origin);
+    }
+
+    /// Marks or clears session-only refresh (`"Refreshing session"`) on a
+    /// working connection.
+    pub fn set_session_refreshing(&mut self, origin: Outlook, refreshing: bool) {
+        self.connection.set_session_refreshing(origin, refreshing);
+    }
+
     /// One Origin's loss has outlived its grace and becomes the reader's to
     /// see.
     pub(crate) fn present_recovery(&mut self, origin: &Outlook) {

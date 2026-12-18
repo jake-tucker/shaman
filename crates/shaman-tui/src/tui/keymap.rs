@@ -1060,6 +1060,9 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Picker, KeyCode::Char('y'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyFingerprint),
         ),
+        (ConnectInputMode::Picker, KeyCode::Char('h'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::ConnectCopyRedactedHistory),
+        ),
         (ConnectInputMode::PairBack, KeyCode::Char(' '), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectPairBackAct),
         ),

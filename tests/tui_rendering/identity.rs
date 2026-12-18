@@ -894,6 +894,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
+            active_paths: Vec::new(),
         }],
     );
     assert!(shown(&application).contains("laptop-f"));
@@ -1083,6 +1084,7 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
                 algorithm: IdentityAlgorithmTag::MlDsa87,
                 unknown_attempt: false,
             }),
+            active_paths: Vec::new(),
         }],
     );
 

@@ -29,7 +29,10 @@ use shaman_client_model::{
     remote_access::{Barred, RemoteAccess},
 };
 use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
-use shaman_protocol::{Remote, Way};
+use shaman_protocol::{
+    Remote, RemoteConnectivitySnapshot, RemoteDiagnosticReason, UDP_DID_NOT_ANSWER, Way,
+    format_check_age,
+};
 use tokio::sync::watch;
 
 use crate::{
@@ -54,6 +57,85 @@ pub struct Servers {
     pub discovery_remedy: Option<String>,
 }
 
+/// Passive connection details, active overlapping connections, check age,
+/// repeated fallback diagnostics, and bounded redacted history for a Remote
+/// (ADR-0124, #1190). Never initiates network probes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct ServerConnectionDetails {
+    /// Path currently carrying selected work (e.g. `"Direct · QUIC"`), or
+    /// `None` when idle.
+    pub selected_work_path: Option<String>,
+    /// Active connections currently open for this remote, distinguishing
+    /// overlapping connections (e.g. `"Direct · QUIC (selected work)"`,
+    /// `"Direct · TCP"`).
+    pub active_connections: Vec<String>,
+    /// Validated standby backup path, present only after end-to-end validation.
+    pub validated_backup: Option<String>,
+    /// Attempts currently in progress, separate from active connections.
+    pub attempts: Vec<String>,
+    /// Formatted age of the last explicit connectivity check (`None` when not
+    /// checked or expired on network/pairing/way changes).
+    pub last_check_age: Option<String>,
+    /// Typed diagnostic note (e.g. `"UDP didn't answer; preferring TCP for
+    /// this destination on this network."`), never guessing why.
+    pub diagnostic_note: Option<String>,
+    /// Bounded memory-only redacted history entries (15 min TTL, 32/remote,
+    /// 512 total; anonymous slots, elapsed ages, transitions, repeat counts,
+    /// and reason categories).
+    pub history_lines: Vec<String>,
+    /// Clipboard-safe redacted history copy.
+    pub redacted_history_copy: String,
+}
+
+impl ServerConnectionDetails {
+    fn from_snapshot(obs: &RemoteConnectivitySnapshot) -> Self {
+        let selected_work_path = obs.selected_work_path.map(|path| path.label().to_owned());
+        let active_connections = obs
+            .connections
+            .iter()
+            .map(|conn| {
+                let mut label = conn.path.label().to_owned();
+                if let Some(carrier) = conn.this_device_carrier.and_then(|c| c.label()) {
+                    label = format!("{label} ({carrier})");
+                }
+                if conn.carrying_selected_work {
+                    format!("{label} (selected work)")
+                } else {
+                    label
+                }
+            })
+            .collect();
+        let validated_backup = obs.validated_backup.map(|path| path.label().to_owned());
+        let attempts = obs.attempts.iter().map(|a| a.label.clone()).collect();
+        let last_check_age = obs.last_check_age_ms.map(format_check_age);
+        let diagnostic_note = if obs.udp_suppressed {
+            Some(format!(
+                "{UDP_DID_NOT_ANSWER}; preferring TCP for this destination on this network."
+            ))
+        } else {
+            obs.diagnostic_reason
+                .and_then(RemoteDiagnosticReason::detail_note)
+                .map(str::to_owned)
+        };
+        let history_lines = obs.history.iter().map(|e| e.format_line()).collect();
+        let redacted_history_copy = if obs.redacted_history_copy.is_empty() {
+            RemoteConnectivitySnapshot::format_redacted_history_copy(&obs.history)
+        } else {
+            obs.redacted_history_copy.clone()
+        };
+        Self {
+            selected_work_path,
+            active_connections,
+            validated_backup,
+            attempts,
+            last_check_age,
+            diagnostic_note,
+            history_lines,
+            redacted_history_copy,
+        }
+    }
+}
+
 /// One Remote, as the sheet lists it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ServerRow {
@@ -75,6 +157,9 @@ pub struct ServerRow {
     /// Attempt-scoped wrong-pin guidance when a way answered with a different
     /// server identity pin; never calls the saved pairing revoked.
     pub wrong_pin_note: Option<String>,
+    /// Passive connection details, active paths, check age, diagnostics, and
+    /// bounded redacted history (ADR-0124, #1190).
+    pub connection: ServerConnectionDetails,
     /// Its ways, in the order they are dialled in.
     pub ways: Vec<WayRow>,
     /// What removing it asks before it is done.
@@ -751,7 +836,8 @@ impl Remotes {
                         .and_then(|asked| asked.standings.as_ref());
                     let checking =
                         checking_keys.contains(&(stored.remote.name.clone(), stored.generation));
-                    row(&stored.remote, asked, checking, &self.relays)
+                    let snapshot = self.redeemer.connectivity_snapshot(&stored.remote.name);
+                    row(&stored.remote, asked, checking, &snapshot, &self.relays)
                 })
                 .collect(),
             relays: self.relays.rows(),
@@ -845,6 +931,7 @@ impl Remotes {
     /// Expires cached Check connectivity standings across every Remote (e.g.
     /// after a network path or VPN change).
     pub fn forget_all_ways(&self) {
+        self.redeemer.expire_check_results(None);
         let names = self.names();
         for name in names {
             self.forget_ways(&name);
@@ -877,6 +964,7 @@ impl Remotes {
     /// Forgets how the ways of the Remote `name` stood, so they read as
     /// being asked again: what an asking begun before finds is not shown.
     pub fn forget_ways(&self, name: &str) {
+        self.redeemer.expire_check_results(Some(name));
         let begun = self.askings.load(Ordering::SeqCst);
         let generation = self.generation_of(name);
         let mut shown = self
@@ -1037,6 +1125,7 @@ fn row(
     remote: &Remote,
     standings: Option<&Standings>,
     checking: bool,
+    snapshot: &RemoteConnectivitySnapshot,
     relays: &Relays,
 ) -> ServerRow {
     let default_state = if checking {
@@ -1092,6 +1181,7 @@ fn row(
         access_remedy,
         checking,
         wrong_pin_note: any_wrong_pin.then(|| WRONG_PIN_ATTEMPT_MESSAGE.to_owned()),
+        connection: ServerConnectionDetails::from_snapshot(snapshot),
         ways,
         removal: format!(
             "This phone removes {name}, with what it was writing there, and asks {name} to \

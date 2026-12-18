@@ -1284,6 +1284,129 @@ pub fn next_observation(counter: &AtomicU64) -> u64 {
 }
 
 impl PairingHttpClient {
+    /// Passively inspects all currently live non-closed connections held by
+    /// this client across `over_ways`, ephemeral hostname carriers, and
+    /// ephemeral LAN carriers, distinguishing overlapping connections by path
+    /// kind and count and marking the highest-priority active path as carrying
+    /// selected work (ADR-0124, #1190). Performs zero network I/O.
+    pub fn active_connections(&self) -> Vec<shaman_protocol::ActiveConnectionDetail> {
+        use shaman_protocol::{ActiveConnectionDetail, RelayLegCarrier, ServingPathKind};
+        use std::collections::BTreeMap;
+
+        let mut counts: BTreeMap<ServingPathKind, u32> = BTreeMap::new();
+        {
+            let over = self
+                .over_ways
+                .lock()
+                .expect("over_ways lock is not poisoned");
+            for shared in over.values() {
+                if let Some(kind) = shared.peek_standing_kind() {
+                    let path = kind.to_serving_path_kind();
+                    *counts.entry(path).or_default() += 1;
+                }
+            }
+        }
+        {
+            let host = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing_direct_hostname lock is not poisoned");
+            if let Some((_, _, carrier)) = host.as_ref()
+                && !carrier.is_closed()
+            {
+                let path = carrier.kind().to_serving_path_kind();
+                *counts.entry(path).or_default() += 1;
+            }
+        }
+        {
+            let lan = self
+                .standing_direct_lan
+                .lock()
+                .expect("standing_direct_lan lock is not poisoned");
+            if let Some((_, carrier)) = lan.as_ref()
+                && !carrier.is_closed()
+            {
+                let path = carrier.kind().to_serving_path_kind();
+                *counts.entry(path).or_default() += 1;
+            }
+        }
+
+        const ORDER: [ServingPathKind; 5] = [
+            ServingPathKind::DirectWsl,
+            ServingPathKind::DirectQuic,
+            ServingPathKind::DirectTcp,
+            ServingPathKind::RelayQuic,
+            ServingPathKind::RelayHttp2WebSocket,
+        ];
+        let mut details = Vec::new();
+        let mut selected_marked = false;
+        for kind in ORDER {
+            if let Some(&connections) = counts.get(&kind)
+                && connections > 0
+            {
+                let carrying_selected_work = !selected_marked;
+                selected_marked = true;
+                let this_device_carrier = (kind == ServingPathKind::RelayHttp2WebSocket)
+                    .then_some(RelayLegCarrier::WebSocket);
+                details.push(ActiveConnectionDetail {
+                    path: kind,
+                    connections,
+                    carrying_selected_work,
+                    this_device_carrier,
+                    remote_carrier: None,
+                });
+            }
+        }
+        details
+    }
+
+    /// Passively inspects in-progress dial or upgrade attempts for this remote
+    /// without starting any network I/O (ADR-0124, #1190).
+    pub fn active_attempts(&self) -> Vec<shaman_protocol::RemoteAttemptDetail> {
+        let mut attempts = Vec::new();
+        if self
+            .late_upgrade_cancel
+            .lock()
+            .expect("late_upgrade_cancel lock is not poisoned")
+            .is_some()
+        {
+            attempts.push(shaman_protocol::RemoteAttemptDetail {
+                label: "Trying direct HTTP/3".to_owned(),
+            });
+        }
+        let trying_direct = self
+            .changed_offer_retry
+            .lock()
+            .expect("changed_offer_retry lock is not poisoned")
+            .trying
+            || self
+                .direct_retry
+                .lock()
+                .expect("direct_retry lock is not poisoned")
+                .trying;
+        if trying_direct {
+            attempts.push(shaman_protocol::RemoteAttemptDetail {
+                label: "Trying direct".to_owned(),
+            });
+        }
+        let dialing = !self
+            .in_flight_dial
+            .lock()
+            .expect("in_flight_dial lock is not poisoned")
+            .is_empty()
+            || !self
+                .in_flight_staged_dial
+                .lock()
+                .expect("in_flight_staged_dial lock is not poisoned")
+                .is_empty();
+        if dialing && attempts.is_empty() {
+            attempts.push(shaman_protocol::RemoteAttemptDetail {
+                label: "Connecting".to_owned(),
+            });
+        }
+        attempts
+    }
+
     /// Takes up following what the Serving Server tells, answering whether
     /// nothing did so already.
     pub fn begin_following(&self) -> bool {
@@ -3972,6 +4095,18 @@ pub enum CheckedConnection {
 
 impl SharedConnection {
     /// The connection standing, where one is, to carry a request at once.
+    pub fn peek_standing_kind(&self) -> Option<CarrierKind> {
+        let current = self
+            .current
+            .lock()
+            .expect("shared connection lock is not poisoned");
+        let made = current.as_ref()?;
+        match made.connection.peek() {
+            Some(Ok(carrier)) if !carrier.is_closed() => Some(carrier.kind()),
+            _ => None,
+        }
+    }
+
     pub fn standing(&self) -> Option<Carrier> {
         let mut current = self
             .current

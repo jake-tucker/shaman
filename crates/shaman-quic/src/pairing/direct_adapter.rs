@@ -1,9 +1,6 @@
-//! Concrete `noq` + `h3` implementations of `shaman_pairing`'s QUIC-free
+//! Concrete `noq` + `h3` implementations of `shaman_pairing`'s
 //! [`CustomCarrier`] and [`DirectQuicDialer`] seams (Spec #1168, ADR-0121,
-//! #1189).
-//!
-//! Kept strictly inside the isolated `crates/shaman-quic` workspace until
-//! general direct HTTP/3 activation (#1190).
+//! #1189, #1190).
 
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -111,7 +108,13 @@ impl CustomCarrier for DirectH3Carrier {
         let conn = self.conn.clone();
         Box::pin(async move {
             match conn.send_pairing_request(request).await {
-                Ok(resp) => Ok(resp.map(|body| Box::pin(H3BoxedBody(body)) as BoxAnswerBody)),
+                Ok(mut resp) => {
+                    // Normalize HTTP/3.0 to HTTP/1.1 at the transport-agnostic
+                    // carrier seam so loopback HTTP/1.1 proxies (hyper's H1
+                    // server encoder) never panic on `Version::HTTP_3`.
+                    *resp.version_mut() = http::Version::HTTP_11;
+                    Ok(resp.map(|body| Box::pin(H3BoxedBody(body)) as BoxAnswerBody))
+                }
                 Err(unanswered) => {
                     let stale = !unanswered.delivered
                         && (matches!(unanswered.error, H3ClientError::DriverClosed)

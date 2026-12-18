@@ -25,9 +25,10 @@ current=${2:-HEAD}
 changed=()
 
 if ! git diff --quiet "$previous" "$current" -- crates/shaman-identity crates/shaman-relay \
-  crates/shaman-relay-address crates/shaman-relay-protocol ':(exclude)crates/shaman-identity/tests' \
-  ':(exclude)crates/shaman-relay/tests' ':(exclude)crates/shaman-relay-address/tests' \
-  ':(exclude)crates/shaman-relay-protocol/tests'; then
+  crates/shaman-relay-address crates/shaman-relay-protocol crates/shaman-tls patches/rustls \
+  ':(exclude)crates/shaman-identity/tests' ':(exclude)crates/shaman-relay/tests' \
+  ':(exclude)crates/shaman-relay-address/tests' ':(exclude)crates/shaman-relay-protocol/tests' \
+  ':(exclude)crates/shaman-tls/tests' ':(exclude)patches/rustls/tests'; then
   changed+=("the Relay's crates")
 fi
 if ! git diff --quiet "$previous" "$current" -- rust-toolchain.toml .cargo/config.toml; then

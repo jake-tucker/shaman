@@ -3239,6 +3239,18 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ConnectCopyRedactedHistory,
+        over_issues: OverIssues::Leaves,
+        title: "Copy redacted history",
+        reach: SemanticReach::Client,
+        description: "Copy redacted connectivity history for the selected remote",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::IdentityStepPrevious,
         over_issues: OverIssues::Leaves,
         title: "Previous identity option",

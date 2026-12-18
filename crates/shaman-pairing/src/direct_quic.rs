@@ -1,11 +1,10 @@
-//! QUIC-free direct HTTP/3 transport seam, failure classification, and
+//! Transport-agnostic direct HTTP/3 seam, failure classification, and
 //! per-network / per-destination UDP suppression table (Spec #1168, ADR-0121,
-//! #1189).
+//! #1189, #1190).
 //!
-//! Keeps shipping workspace crates free of QUIC/`h3` dependencies until general
-//! direct HTTP/3 activation (#1190), while allowing release-candidate harnesses
-//! and `crates/shaman-quic` to attach real HTTP/3 carriers directly into
-//! [`crate::direct_resolver`] and [`crate::Redeemer`].
+//! Allows `crates/shaman-quic` and synthetic unit-test harnesses to attach
+//! HTTP/3 carriers directly into [`crate::direct_resolver`] and
+//! [`crate::Redeemer`].
 
 use std::{
     collections::HashMap,
@@ -63,6 +62,19 @@ pub enum CarrierKind {
     Http2Wsl,
     Http2Relay,
     Http3DirectQuic,
+}
+
+impl CarrierKind {
+    /// Projects this transport carrier into the shared sentence-case
+    /// [`shaman_protocol::ServingPathKind`].
+    pub const fn to_serving_path_kind(self) -> shaman_protocol::ServingPathKind {
+        match self {
+            Self::Http3DirectQuic => shaman_protocol::ServingPathKind::DirectQuic,
+            Self::Http2Tcp => shaman_protocol::ServingPathKind::DirectTcp,
+            Self::Http2Wsl => shaman_protocol::ServingPathKind::DirectWsl,
+            Self::Http2Relay => shaman_protocol::ServingPathKind::RelayHttp2WebSocket,
+        }
+    }
 }
 
 /// Failure sending a request over a [`CustomCarrier`].
@@ -471,6 +483,27 @@ impl UdpSuppressionTable {
             .lock()
             .expect("UDP suppression lock is not poisoned")
             .retain(|key, _| key.server_pin != server_pin);
+    }
+
+    /// Returns `true` when any destination for `server_pin` on
+    /// `network_generation` is currently inside an active UDP suppression
+    /// window at `now` (passive read for connection details; never mutates
+    /// active retry budgets).
+    pub fn is_any_suppressed_for(
+        &self,
+        network_generation: u64,
+        server_pin: Fingerprint,
+        now: Instant,
+    ) -> bool {
+        self.entries
+            .lock()
+            .expect("UDP suppression lock is not poisoned")
+            .iter()
+            .any(|(key, entry)| {
+                key.network_generation == network_generation
+                    && key.server_pin == server_pin
+                    && entry.suppressed_until.is_some_and(|until| now < until)
+            })
     }
 }
 

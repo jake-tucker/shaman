@@ -101,6 +101,7 @@ impl Window {
     /// accord, Rune moves.
     fn wants(&self) -> Wants {
         Wants {
+            awaiting_reconnecting: self.model.connection().origins_awaiting_reconnecting(),
             awaiting_grace: self.model.connection().origins_awaiting_grace(),
             opening_loading: self.model.open().loading_deadline(),
             tree_loading: self

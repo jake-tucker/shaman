@@ -1311,6 +1311,7 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         last_seen_at: None,
         grant: Default::default(),
         identity: None,
+        active_paths: Vec::new(),
     };
     assert_eq!(
         serde_json::to_value(&peer).expect("encode a Peer"),

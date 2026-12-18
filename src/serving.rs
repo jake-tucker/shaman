@@ -486,8 +486,10 @@ impl PeerRecords {
 
     /// `peer` as this Server's own Clients are told of it now.
     fn listed(&self, peer: &StoredPeer) -> Peer {
+        let active_paths = self.active_paths(&peer.id);
         Peer {
             last_seen_at: self.last_seen(peer),
+            active_paths,
             ..peer.listed(self.is_behind(&peer.id), self.is_connected(&peer.id))
         }
     }
@@ -875,9 +877,95 @@ pub trait DirectQuicListenerGuard: Send + Sync {
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
 
-/// Transport-agnostic hook allowing a staged direct QUIC / HTTP/3 server to
-/// adopt the bound OS UDP socket opened by [`ServingController`] without
-/// linking QUIC into shipping builds.
+/// Production direct QUIC / HTTP/3 server hook adopting the OS UDP socket
+/// bound by [`ServingController`] into [`shaman_quic::H3PairingServer`] over
+/// Shaman's shared Axum pairing application, 64-slot admission budget, and
+/// live connection revocation lifecycle (Spec #1168 Phase 2, ADR-0121, #1190).
+struct DirectH3ServerHook;
+
+struct DirectH3Binder {
+    seam: ServingTransportSeam,
+    listener_cut: ServingConnectionCut,
+}
+
+impl shaman_quic::H3PairingBinder for DirectH3Binder {
+    type Service =
+        shaman_quic::MapRequestBody<Router, fn(shaman_quic::H3RequestBody) -> axum::body::Body>;
+    type ResBody = axum::body::Body;
+
+    fn bind_peer(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let verified = VerifiedPeerFacts::new(
+            facts.peer_identity().clone(),
+            facts.enrollment_token().cloned(),
+            facts.arrived_via_wsl(),
+        );
+        let (router, cut, activity) = self
+            .seam
+            .bind_direct_connection_on(
+                verified,
+                self.listener_cut.clone(),
+                crate::protocol::ServingPathKind::DirectQuic,
+            )
+            .into_parts();
+        shaman_quic::H3BoundPeerService::new(
+            shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
+            Box::pin(async move { cut.revoked().await }),
+            Box::new(activity),
+        )
+    }
+}
+
+struct DirectH3Guard {
+    handle: shaman_quic::H3PairingServerHandle,
+}
+
+impl DirectQuicListenerGuard for DirectH3Guard {
+    fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+        Box::pin(async move {
+            self.handle.shutdown_abrupt().await;
+        })
+    }
+}
+
+impl DirectQuicServerHook for DirectH3ServerHook {
+    fn attach_udp(
+        &self,
+        seam: ServingTransportSeam,
+        socket: std::net::UdpSocket,
+        _open: OpenUdpListener,
+        listener_cut: ServingConnectionCut,
+    ) -> BoxFuture<'static, std::result::Result<Box<dyn DirectQuicListenerGuard>, String>> {
+        Box::pin(async move {
+            let server_signer = seam
+                .identity_signer()
+                .await
+                .map_err(|err| format!("load server signer: {err}"))?;
+            let eligibility = seam.client_eligibility();
+            let tls_config = shaman_quic::QuicTlsServerConfig::new(
+                &server_signer,
+                eligibility,
+                shaman_quic::QuicCipherSuitePolicy::Standard,
+            )
+            .map_err(|err| format!("build QUIC TLS config: {err}"))?;
+            let admission = seam.handshake_admission();
+            let binder = Arc::new(DirectH3Binder { seam, listener_cut });
+            let handle = shaman_quic::H3PairingServer::start_with_udp_socket(
+                socket,
+                tls_config,
+                admission,
+                binder,
+                shaman_quic::H3PairingServerConfig::default(),
+            )?;
+            Ok(Box::new(DirectH3Guard { handle }) as Box<dyn DirectQuicListenerGuard>)
+        })
+    }
+}
+
+/// Transport-agnostic hook allowing a direct QUIC / HTTP/3 server to adopt the
+/// bound OS UDP socket opened by [`ServingController`].
 pub trait DirectQuicServerHook: Send + Sync + 'static {
     fn attach_udp(
         &self,
@@ -932,6 +1020,8 @@ impl ServingListener {
         dialled: mpsc::Sender<Dialled>,
         listening: watch::Sender<ListenerState>,
         udp_listening: Arc<watch::Sender<UdpListenerState>>,
+        advertise_direct_quic: Arc<watch::Sender<bool>>,
+        transport_support: Arc<watch::Sender<shaman_pairing::TransportSupport>>,
         direct_addresses: Arc<DirectAddressMonitor>,
         direct_generation: u64,
     ) -> Self {
@@ -946,7 +1036,12 @@ impl ServingListener {
             // to hand on to.
             tracing::error!("Serving listener stopped on its own");
             direct_addresses.listener_closed_if_generation(direct_generation);
-            tell_udp(&udp_listening, UdpListenerState::Off);
+            tell_udp(
+                &udp_listening,
+                &advertise_direct_quic,
+                &transport_support,
+                UdpListenerState::Off,
+            );
             listening.send_if_modified(|state| {
                 let listened_here = *state == ListenerState::Open { address };
                 if listened_here {
@@ -1201,6 +1296,7 @@ impl StoredPeer {
             name: self.name(),
             behind,
             connected,
+            active_paths: Vec::new(),
             paired_at: self.paired_at,
             last_seen_at: self.last_seen_at,
             grant: self.grant().into(),
@@ -1286,6 +1382,8 @@ impl IdentityPause {
             &mut self.active,
             &controller.listening,
             &controller.udp_listening,
+            &controller.advertise_direct_quic,
+            &controller.transport_support,
             &controller.direct_addresses,
             &controller.wsl_listening,
             &controller.external_connections,
@@ -1488,7 +1586,7 @@ impl ServingController {
         let relays = redeemer.relays();
         let configured_hostnames = Arc::new(watch::channel(Vec::new()).0);
         let udp_listening = Arc::new(watch::channel(UdpListenerState::Off).0);
-        let advertise_direct_quic = Arc::new(watch::channel(false).0);
+        let advertise_direct_quic = Arc::new(watch::channel(true).0);
         let handshake_admission = ServingHandshakeAdmission::new(
             ServingAdmissionConfig::default()
                 .with_handshake_timeout(defaults.serving_handshake_timeout),
@@ -1523,7 +1621,9 @@ impl ServingController {
             udp_listening,
             advertise_direct_quic,
             handshake_admission,
-            direct_quic_hook: Arc::default(),
+            direct_quic_hook: Arc::new(StdMutex::new(Some(
+                Arc::new(DirectH3ServerHook) as Arc<dyn DirectQuicServerHook>
+            ))),
             direct_addresses,
             direct_address_scanner,
             direct_address_refresh_interval,
@@ -1603,6 +1703,9 @@ impl ServingController {
                         ..crate::pairing::RedeemerTimings::default()
                     },
                 )
+                .map(|r| {
+                    r.with_direct_quic_dialer(Arc::new(shaman_quic::DirectH3Dialer::default()))
+                })
             },
             tokio::time::Duration::from_secs(60),
             local_base_url.into(),
@@ -1934,9 +2037,9 @@ impl ServingController {
         self.udp_listening.subscribe()
     }
 
-    /// Explicit opt-in gate for emitting opened direct UDP ports in invites,
-    /// `PairingUpdate`s, and LAN DNS-SD TXT `q=<port>` records (default
-    /// `false` until Phase 2 advertisement activation, #1190).
+    /// Gate for emitting opened direct UDP ports in invites, `PairingUpdate`s,
+    /// and LAN DNS-SD TXT `q=<port>` records (default `true` in Phase 2,
+    /// #1190; can be disabled in tests simulating Phase 1 TCP-only servers).
     pub(crate) fn set_advertise_direct_quic(&self, enabled: bool) {
         self.advertise_direct_quic.send_if_modified(|current| {
             if *current == enabled {
@@ -1946,6 +2049,11 @@ impl ServingController {
                 true
             }
         });
+        sync_transport_support(
+            &self.udp_listening,
+            &self.advertise_direct_quic,
+            &self.transport_support,
+        );
     }
 
     /// Whether direct UDP/QUIC advertisement is currently enabled.
@@ -1964,6 +2072,62 @@ impl ServingController {
         self.advertise_direct_quic()
             .then(|| self.udp_listening.borrow().open())
             .flatten()
+    }
+
+    /// Projects the live direct UDP bind state into the loopback
+    /// administration [`crate::protocol::UdpBindStatus`] representation.
+    pub(crate) fn udp_bind_status(&self) -> crate::protocol::UdpBindStatus {
+        let tcp_port = match &*self.listening.borrow() {
+            ListenerState::Open { address } => address.port(),
+            ListenerState::Off | ListenerState::Failed { .. } => 0,
+        };
+        match self.udp_listener_state() {
+            UdpListenerState::Off => crate::protocol::UdpBindStatus::Off,
+            UdpListenerState::Open(open) => crate::protocol::UdpBindStatus::Open {
+                address: open.address,
+                tcp_port,
+                explicit: open.explicit,
+                os_assigned_fallback: open.os_assigned_fallback,
+            },
+            UdpListenerState::Failed {
+                requested_port,
+                reason,
+            } => crate::protocol::UdpBindStatus::Failed {
+                requested_port: requested_port.map(std::num::NonZeroU16::get),
+                reason,
+            },
+        }
+    }
+
+    /// Projects advisory forwarding warnings into loopback administration
+    /// [`crate::protocol::ServingForwardingWarning`] values.
+    pub(crate) fn protocol_forwarding_warnings(
+        &self,
+    ) -> Vec<crate::protocol::ServingForwardingWarning> {
+        self.forwarding_warnings()
+            .into_iter()
+            .map(|warning| match warning {
+                ForwardingWarning::ExternalTcpWithoutUdp { endpoint } => {
+                    crate::protocol::ServingForwardingWarning::ExternalTcpWithoutUdp { endpoint }
+                }
+                ForwardingWarning::UnfixedLocalUdpPort {
+                    tcp_port,
+                    udp_port,
+                    os_assigned_fallback,
+                } => crate::protocol::ServingForwardingWarning::UnfixedLocalUdpPort {
+                    tcp_port,
+                    udp_port,
+                    os_assigned_fallback,
+                },
+                ForwardingWarning::ExplicitUdpBindFailed {
+                    requested_port,
+                    reason,
+                } => crate::protocol::ServingForwardingWarning::ExplicitUdpBindFailed {
+                    requested_port: requested_port.get(),
+                    reason,
+                },
+            })
+            .collect()
     }
 
     /// Computes advisory port-forwarding warnings for the current listener and
@@ -3053,6 +3217,8 @@ impl ServingController {
                 active,
                 &self.listening,
                 &self.udp_listening,
+                &self.advertise_direct_quic,
+                &self.transport_support,
                 &self.direct_addresses,
                 &self.wsl_listening,
                 &self.external_connections,
@@ -3157,7 +3323,12 @@ impl ServingController {
         if !settings.listener {
             stop_listening(&mut running.listener).await;
             self.direct_addresses.listener_closed();
-            tell_udp(&self.udp_listening, UdpListenerState::Off);
+            tell_udp(
+                &self.udp_listening,
+                &self.advertise_direct_quic,
+                &self.transport_support,
+                UdpListenerState::Off,
+            );
             tell(&self.listening, ListenerState::Off);
             return Ok(());
         }
@@ -3186,7 +3357,12 @@ impl ServingController {
                     listening.requested_udp = requested_udp;
                     listening.udp_handle = udp_handle;
                     let next_udp = udp_state.open_port();
-                    tell_udp(&self.udp_listening, udp_state);
+                    tell_udp(
+                        &self.udp_listening,
+                        &self.advertise_direct_quic,
+                        &self.transport_support,
+                        udp_state,
+                    );
                     if self.advertise_direct_quic() && prev_udp != next_udp {
                         self.discard_invites();
                     }
@@ -3201,7 +3377,12 @@ impl ServingController {
             .is_some_and(|listening| listening.task.is_finished())
         {
             stop_listening(&mut running.listener).await;
-            tell_udp(&self.udp_listening, UdpListenerState::Off);
+            tell_udp(
+                &self.udp_listening,
+                &self.advertise_direct_quic,
+                &self.transport_support,
+                UdpListenerState::Off,
+            );
         }
         let opened = bind_listener(requested)
             .with_context(|| format!("bind Serving listener to {requested}"));
@@ -3212,7 +3393,12 @@ impl ServingController {
                 // listener stands failed, saying why.
                 if running.listener.is_none() {
                     self.direct_addresses.listener_closed();
-                    tell_udp(&self.udp_listening, UdpListenerState::Off);
+                    tell_udp(
+                        &self.udp_listening,
+                        &self.advertise_direct_quic,
+                        &self.transport_support,
+                        UdpListenerState::Off,
+                    );
                     tell(
                         &self.listening,
                         ListenerState::Failed {
@@ -3242,10 +3428,17 @@ impl ServingController {
             running.dialled.clone(),
             self.listening.clone(),
             self.udp_listening.clone(),
+            self.advertise_direct_quic.clone(),
+            self.transport_support.clone(),
             self.direct_addresses.clone(),
             direct_generation,
         ));
-        tell_udp(&self.udp_listening, udp_state);
+        tell_udp(
+            &self.udp_listening,
+            &self.advertise_direct_quic,
+            &self.transport_support,
+            udp_state,
+        );
         tell(&self.listening, ListenerState::Open { address });
         tracing::info!(%address, "Serving listener ready");
         Ok(())
@@ -3416,6 +3609,8 @@ impl ServingController {
             &mut active,
             &self.listening,
             &self.udp_listening,
+            &self.advertise_direct_quic,
+            &self.transport_support,
             &self.direct_addresses,
             &self.wsl_listening,
             &self.external_connections,
@@ -4280,10 +4475,13 @@ fn compute_forwarding_warnings(
 /// Stops Serving: the listener, the acceptor, and every connection either
 /// took, whichever way it came, telling the Server's Clients the listener is
 /// off.
+#[allow(clippy::too_many_arguments)]
 async fn stop_active(
     active: &mut Option<ActiveServing>,
     listening: &watch::Sender<ListenerState>,
     udp_listening: &watch::Sender<UdpListenerState>,
+    advertise_direct_quic: &watch::Sender<bool>,
+    transport_support: &watch::Sender<shaman_pairing::TransportSupport>,
     direct_addresses: &DirectAddressMonitor,
     wsl_listening: &watch::Sender<WslListenerState>,
     external_connections: &Arc<RevocableConnections>,
@@ -4298,7 +4496,12 @@ async fn stop_active(
     }
     external_connections.revoke_all();
     direct_addresses.listener_closed();
-    tell_udp(udp_listening, UdpListenerState::Off);
+    tell_udp(
+        udp_listening,
+        advertise_direct_quic,
+        transport_support,
+        UdpListenerState::Off,
+    );
     tell(listening, ListenerState::Off);
     tell_wsl(wsl_listening, WslListenerState::Off);
 }
@@ -4371,7 +4574,34 @@ async fn stop_listening(listener: &mut Option<ServingListener>) {
     }
 }
 
-fn tell_udp(udp_listening: &watch::Sender<UdpListenerState>, state: UdpListenerState) {
+fn sync_transport_support(
+    udp_listening: &watch::Sender<UdpListenerState>,
+    advertise_direct_quic: &watch::Sender<bool>,
+    transport_support: &watch::Sender<shaman_pairing::TransportSupport>,
+) {
+    let next = if *advertise_direct_quic.borrow() && udp_listening.borrow().open().is_some() {
+        shaman_pairing::TransportSupport::from_features([
+            shaman_pairing::TransportFeature::DirectH3,
+        ])
+    } else {
+        shaman_pairing::TransportSupport::empty()
+    };
+    transport_support.send_if_modified(|current| {
+        if *current == next {
+            false
+        } else {
+            *current = next;
+            true
+        }
+    });
+}
+
+fn tell_udp(
+    udp_listening: &watch::Sender<UdpListenerState>,
+    advertise_direct_quic: &watch::Sender<bool>,
+    transport_support: &watch::Sender<shaman_pairing::TransportSupport>,
+    state: UdpListenerState,
+) {
     udp_listening.send_if_modified(|told| {
         let news = *told != state;
         if news {
@@ -4379,6 +4609,7 @@ fn tell_udp(udp_listening: &watch::Sender<UdpListenerState>, state: UdpListenerS
         }
         news
     });
+    sync_transport_support(udp_listening, advertise_direct_quic, transport_support);
 }
 
 /// Tells the Server's Clients the listener stands as `state`, where that is
@@ -4451,7 +4682,14 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
-    let _connected = connection.peer_pin.map(|pin| peers.connected(pin));
+    let path_kind = match &stream.from {
+        ArrivedFrom::Direct(_) => crate::protocol::ServingPathKind::DirectTcp,
+        ArrivedFrom::Wsl { .. } => crate::protocol::ServingPathKind::DirectWsl,
+        ArrivedFrom::Relay(_) => crate::protocol::ServingPathKind::RelayHttp2WebSocket,
+    };
+    let _connected = connection
+        .peer_pin
+        .map(|pin| peers.connected_on(pin, path_kind));
     let app = app.layer(axum::Extension(ConnectInfo(connection)));
     // However the connection ends — closed, revoked, failing, or given up —
     // there is nothing more to do with it.
@@ -4826,7 +5064,10 @@ pub(crate) async fn proxy_remote(
     };
     Ok(
         match redeemer.ask_remote(name, request, author, limit).await? {
-            Carried::Answered(answer) => answer.map(Body::new),
+            Carried::Answered(mut answer) => {
+                *answer.version_mut() = axum::http::Version::HTTP_11;
+                answer.map(Body::new)
+            }
             Carried::TooLarge => too_large(),
         },
     )
@@ -5447,7 +5688,7 @@ impl ServingTransportSeam {
     /// Binds one authenticated peer connection's verified facts to the shared
     /// Pairing router, peer activity counter, and revocation lifecycle.
     pub fn bind_connection(&self, facts: VerifiedPeerFacts) -> BoundServingConnection {
-        self.bind_connection_with_cut(facts, None)
+        self.bind_connection_with_cut(facts, None, crate::protocol::ServingPathKind::DirectQuic)
     }
 
     /// Binds one authenticated direct-listener peer connection so disabling or
@@ -5458,19 +5699,35 @@ impl ServingTransportSeam {
         facts: VerifiedPeerFacts,
         listener_cut: ServingConnectionCut,
     ) -> BoundServingConnection {
-        self.bind_connection_with_cut(facts, Some(listener_cut.primary))
+        self.bind_direct_connection_on(
+            facts,
+            listener_cut,
+            crate::protocol::ServingPathKind::DirectQuic,
+        )
+    }
+
+    /// Binds one authenticated direct-listener peer connection on an explicit
+    /// [`crate::protocol::ServingPathKind`].
+    pub fn bind_direct_connection_on(
+        &self,
+        facts: VerifiedPeerFacts,
+        listener_cut: ServingConnectionCut,
+        path_kind: crate::protocol::ServingPathKind,
+    ) -> BoundServingConnection {
+        self.bind_connection_with_cut(facts, Some(listener_cut.primary), path_kind)
     }
 
     fn bind_connection_with_cut(
         &self,
         facts: VerifiedPeerFacts,
         listener_revocation: Option<Arc<ConnectionRevocation>>,
+        path_kind: crate::protocol::ServingPathKind,
     ) -> BoundServingConnection {
         let pin = facts.peer_fingerprint();
         let connection_revocation = self.controller.external_connections.register();
         self.controller
             .answer_to_peer(pin.to_hex(), &connection_revocation);
-        let activity = self.controller.peers.connected(pin);
+        let activity = self.controller.peers.connected_on(pin, path_kind);
         let connection = ServingConnectionInfo {
             peer_pin: Some(pin),
             peer_identity: Some(facts.peer_identity),
@@ -10846,9 +11103,9 @@ mod tests {
                     if ep.ip == active_ip
                         && ep.ports.tcp.get() == port
                         && ep.provenance == IpProvenance::Automatic
-                        && ep.ports.udp.is_none()
+                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(port)
             )),
-            "expected automatic IP in {:?}",
+            "expected automatic IP with matching UDP port in {:?}",
             decoded.ways
         );
         assert!(
@@ -10869,10 +11126,10 @@ mod tests {
                 StagedWay::Direct(StagedDirectWay::Hostname(ep))
                     if ep.host.display() == "home.example"
                         && ep.ports.tcp.get() == port
-                        && ep.ports.udp.is_none()
+                        && ep.ports.udp.map(std::num::NonZeroU16::get) == Some(port)
                         && ep.provenance == HostnameProvenance::Persistent
             )),
-            "expected persistent hostname in {:?}",
+            "expected persistent hostname with matching UDP port in {:?}",
             decoded.ways
         );
         assert!(

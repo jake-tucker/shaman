@@ -68,6 +68,7 @@ members = [
     "crates/shaman-pairing-wire",
     "crates/shaman-private-files",
     "crates/shaman-protocol",
+    "crates/shaman-quic",
     "crates/shaman-release-manifest",
     "crates/shaman-relay",
     "crates/shaman-relay-address",
@@ -77,10 +78,9 @@ members = [
     "crates/shaman-tls",
     "crates/shaman-tui",
 ]
-# Isolated QUIC TLS boundary workspace and its maintained local upstream patches (#1181, #1182),
-# excluded so shipping binaries and root `Cargo.lock` stay untouched until direct HTTP/3 integration.
+# Maintained local upstream QUIC patches (ADR-0121, docs/quic-dependency-patches.md),
+# excluded from workspace membership and linked via `[patch.crates-io]` below.
 exclude = [
-    "crates/shaman-quic",
     "patches/rustls",
     "patches/noq-proto",
     "patches/noq",
@@ -104,6 +104,7 @@ default-members = [
     "crates/shaman-pairing-wire",
     "crates/shaman-private-files",
     "crates/shaman-protocol",
+    "crates/shaman-quic",
     "crates/shaman-release-manifest",
     "crates/shaman-relay",
     "crates/shaman-relay-address",
@@ -140,6 +141,7 @@ shaman-managed-client = { path = "crates/shaman-managed-client" }
 shaman-pairing = { path = "crates/shaman-pairing" }
 shaman-protocol = { path = "crates/shaman-protocol" }
 shaman-private-files = { path = "crates/shaman-private-files" }
+shaman-quic = { path = "crates/shaman-quic" }
 shaman-relay-protocol = { path = "crates/shaman-relay-protocol" }
 # Verifies a release's signed manifest before an update is staged (ADR-0098), without the release tooling.
 shaman-release-manifest = { path = "crates/shaman-release-manifest", default-features = false }
@@ -368,10 +370,12 @@ debug = 0
 opt-level = 3
 debug = 0
 
-# Rune's pin (see `crates/shaman-desktop/AGENTS.md`). Rune builds against its own forks of these crates, and Cargo does
-# not inherit a dependency's patches, so the workspace that builds Rune carries them: exactly the list in Rune's root
+# Rune's pin (see `crates/shaman-desktop/AGENTS.md`) and Shaman's three maintained narrow local QUIC patches
+# (ADR-0121; see `docs/quic-dependency-patches.md`). Rune builds against its own git forks of the first nine crates,
+# and Cargo does not inherit a dependency's patches, so the workspace carries them: exactly the list in Rune's root
 # `Cargo.toml`, at the same revision as every Rune line in `crates/shaman-desktop/Cargo.toml`, which
-# `crates/shaman-desktop/ci/check-rune-pins.sh` checks. Shaman adds no patch of its own beside them.
+# `crates/shaman-desktop/ci/check-rune-pins.sh` checks. Beside them stand only ADR-0121's three pinned path patches
+# (`rustls`, `noq-proto`, `noq`) for post-quantum direct HTTP/3.
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
@@ -382,3 +386,7 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5df8fadf
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+# Maintained narrow local QUIC patches (ADR-0121; see `docs/quic-dependency-patches.md`).
+rustls = { path = "patches/rustls" }
+noq-proto = { path = "patches/noq-proto" }
+noq = { path = "patches/noq" }

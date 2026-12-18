@@ -1510,6 +1510,9 @@ impl Window {
         if was != SettingGroup::Providers && group == SettingGroup::Providers {
             self.read_providers();
         }
+        if was != SettingGroup::Orchestration && group == SettingGroup::Orchestration {
+            self.read_passive_serving_diagnostics();
+        }
     }
 
     /// Moves keyboard focus to `group` inside the category rail/pill strip (selection-follows-focus).

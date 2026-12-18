@@ -771,6 +771,14 @@ impl Window {
                 self.land_remote_connectivity_checked(remote, result);
                 return Vec::new();
             }
+            OwnAnswer::PassiveServingDiagnosticsRead {
+                request_id: _,
+                standing,
+                connectivity,
+            } => {
+                self.land_passive_serving_diagnostics(standing, connectivity);
+                return Vec::new();
+            }
         };
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {

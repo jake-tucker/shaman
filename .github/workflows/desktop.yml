@@ -47,6 +47,7 @@ on:
       - crates/shaman-pairing/**
       - crates/shaman-private-files/**
       - crates/shaman-protocol/**
+      - crates/shaman-quic/**
       - crates/shaman-relay-address/**
       - crates/shaman-relay-protocol/**
       # The signed release manifest, which names the desktop archives each release carries for its updater.
@@ -54,6 +55,10 @@ on:
       - crates/shaman-text/**
       - crates/shaman-tls/**
       - crates/shaman-tui/**
+      # Maintained local QUIC dependency patches linked into the root workspace (ADR-0121).
+      - patches/rustls/**
+      - patches/noq-proto/**
+      - patches/noq/**
       # The root package, which the Server-backed tests run a Server of: what it is built from.
       - src/**
       # The GitHub its issues test stands in.

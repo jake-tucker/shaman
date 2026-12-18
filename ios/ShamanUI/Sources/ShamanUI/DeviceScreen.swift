@@ -146,6 +146,12 @@ public struct DeviceScreen: View {
               .foregroundStyle(.red)
               .accessibilityIdentifier("server.\(remote.name).refusal")
           }
+          if let carrying = remote.connection.selectedWorkPath {
+            Text(verbatim: "Carrying: \(carrying)")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .accessibilityIdentifier("server.\(remote.name).carrying")
+          }
           if let access = remote.access {
             Text(verbatim: access)
               .font(.footnote)
@@ -157,6 +163,12 @@ public struct DeviceScreen: View {
               .font(.footnote)
               .foregroundStyle(.orange)
               .accessibilityIdentifier("server.\(remote.name).accessRemedy")
+          }
+          if let diagnostic = remote.connection.diagnosticNote {
+            Text(diagnostic)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .accessibilityIdentifier("server.\(remote.name).diagnostic")
           }
           if let wrongPinNote = remote.wrongPinNote {
             Text(wrongPinNote)
@@ -198,7 +210,7 @@ public struct DeviceScreen: View {
             .disabled(remote.checking)
             .accessibilityIdentifier("server.\(remote.name).check")
             Spacer()
-            Button("Identity details") { path.append(.serverDetails(remote)) }
+            Button("Details") { path.append(.serverDetails(remote)) }
               .buttonStyle(.borderless)
               .font(.footnote)
               .accessibilityIdentifier("server.\(remote.name).details")
@@ -372,12 +384,66 @@ public struct DeviceScreen: View {
   }
 }
 
-/// Saved identity details for a paired server, readable offline without storage ratings or warnings.
+/// Passive connection details, bounded redacted history, and saved identity details for a paired server.
 struct ServerDetailsScreen: View {
   let remote: ServerRow
 
   var body: some View {
     Form {
+      Section("Connection") {
+        LabeledContent("Carrying", value: remote.connection.selectedWorkPath ?? "Idle")
+          .accessibilityIdentifier("server.details.carrying")
+        if remote.connection.activeConnections.count > 1 {
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Active connections")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+            ForEach(Array(remote.connection.activeConnections.enumerated()), id: \.offset) { _, line in
+              Text(verbatim: line)
+                .font(.footnote)
+            }
+          }
+          .accessibilityIdentifier("server.details.connections")
+        }
+        if let backup = remote.connection.validatedBackup {
+          LabeledContent("Validated backup", value: backup)
+            .accessibilityIdentifier("server.details.backup")
+        }
+        if !remote.connection.attempts.isEmpty {
+          LabeledContent("Attempts", value: remote.connection.attempts.joined(separator: ", "))
+            .accessibilityIdentifier("server.details.attempts")
+        }
+        if let lastCheckAge = remote.connection.lastCheckAge {
+          LabeledContent("Last checked", value: lastCheckAge)
+            .accessibilityIdentifier("server.details.lastChecked")
+        }
+        if let diagnostic = remote.connection.diagnosticNote {
+          Text(diagnostic)
+            .font(.footnote)
+            .foregroundStyle(.orange)
+            .accessibilityIdentifier("server.details.diagnostic")
+        }
+      }
+      Section("Recent history") {
+        if remote.connection.historyLines.isEmpty {
+          Text("No connectivity transitions recorded in the last 15 minutes.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("server.details.history")
+        } else {
+          VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(remote.connection.historyLines.enumerated()), id: \.offset) { _, line in
+              Text(verbatim: line)
+                .font(.footnote.monospaced())
+            }
+          }
+          .accessibilityIdentifier("server.details.history")
+        }
+        Button("Copy redacted history", systemImage: "doc.on.doc") {
+          UIPasteboard.general.string = remote.connection.redactedHistoryCopy
+        }
+        .accessibilityIdentifier("server.details.copyHistory")
+      }
       Section("Identity") {
         VStack(alignment: .leading, spacing: 4) {
           Text("Fingerprint")

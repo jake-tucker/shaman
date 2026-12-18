@@ -302,6 +302,7 @@ impl PqStoredPeer {
             name: self.name.clone(),
             behind: false,
             connected,
+            active_paths: Vec::new(),
             paired_at: Some(self.paired_at),
             last_seen_at: Some(self.last_seen_at),
             grant: crate::protocol::StatedGrant::from(self.grant.clone()),

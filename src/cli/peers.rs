@@ -275,6 +275,8 @@ struct PrintedPeer<'a> {
     name: &'a str,
     fingerprint: &'a str,
     connected: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    active_paths: Vec<String>,
     behind: bool,
     capabilities: Vec<&'static str>,
     posture_ceiling: &'static str,
@@ -317,6 +319,11 @@ fn printed(peer: &Peer) -> Result<PrintedPeer<'_>> {
         name: &peer.name,
         fingerprint: &peer.fingerprint,
         connected: peer.connected,
+        active_paths: peer
+            .active_paths
+            .iter()
+            .map(crate::protocol::PeerActivePath::label)
+            .collect(),
         behind: peer.behind,
         capabilities: capability_names(&grant),
         posture_ceiling: grant.posture_ceiling().wire_name(),
@@ -344,9 +351,19 @@ fn listing_lines(peer: &Peer) -> Result<String> {
             .unwrap_or_else(|| "not recorded".to_owned())
     };
     let connected = if peer.connected {
-        "Connected"
+        if peer.active_paths.is_empty() {
+            "Connected".to_owned()
+        } else {
+            let paths = peer
+                .active_paths
+                .iter()
+                .map(crate::protocol::PeerActivePath::label)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Connected ({paths})")
+        }
     } else {
-        "Not connected"
+        "Not connected".to_owned()
     };
     let mut lines = format!("{}\n  {connected} · {}", peer.name, grant.summary());
     if peer.behind {
@@ -586,6 +603,7 @@ mod tests {
             name: name.to_owned(),
             behind: false,
             connected: false,
+            active_paths: Vec::new(),
             paired_at: None,
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),

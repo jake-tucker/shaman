@@ -7,18 +7,20 @@
 //! the latest, and as the Server stops. A Peer coming or going is told as any
 //! change of the Peers is; one merely heard from again is not.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use shaman_identity::Fingerprint;
 
 use super::{Arc, PeerRecords, StdMutex, StoredPeer, watch};
-use crate::protocol::{Peer, SessionTimestamp};
+use crate::protocol::{Peer, PeerActivePath, RelayLegCarrier, ServingPathKind, SessionTimestamp};
 
 #[derive(Clone)]
 pub(super) struct PeerActivity {
-    /// How many connections each key holds, by its fingerprint, enrolled or
-    /// yet to: a connection a key enrolls over goes on as its Peer's.
-    connections: Arc<StdMutex<HashMap<String, usize>>>,
+    /// Active connection counts per serving path for each key, by its
+    /// fingerprint, enrolled or yet to: a connection a key enrolls over goes
+    /// on as its Peer's, and overlapping connections (e.g. direct QUIC +
+    /// direct TCP) are preserved distinctly.
+    connections: Arc<StdMutex<HashMap<String, BTreeMap<ServingPathKind, u32>>>>,
     /// When each Peer, by its id, was last heard from since this Server
     /// started.
     seen: Arc<StdMutex<HashMap<String, SessionTimestamp>>>,
@@ -36,63 +38,95 @@ impl Default for PeerActivity {
     }
 }
 
-/// A connection the Peer of one key holds, for as long as this is.
+/// A connection the Peer of one key holds over `path`, for as long as this is.
 pub(super) struct PeerConnection {
     peers: PeerRecords,
     id: String,
+    path: ServingPathKind,
 }
 
 impl Drop for PeerConnection {
     fn drop(&mut self) {
-        let last = {
+        let changed = {
             let mut connections = self.peers.connections();
-            let held = connections.get_mut(&self.id).map(|held| {
-                *held -= 1;
-                *held
-            });
-            if held == Some(0) {
-                connections.remove(&self.id);
+            if let Some(paths) = connections.get_mut(&self.id) {
+                let mut path_changed = false;
+                if let Some(count) = paths.get_mut(&self.path) {
+                    *count = count.saturating_sub(1);
+                    path_changed = true;
+                    if *count == 0 {
+                        paths.remove(&self.path);
+                    }
+                }
+                if paths.is_empty() {
+                    connections.remove(&self.id);
+                }
+                path_changed
+            } else {
+                false
             }
-            held == Some(0)
         };
         self.peers.note_seen(&self.id);
-        if last {
+        if changed {
             self.peers.tell_of(&self.id);
         }
     }
 }
 
 impl PeerRecords {
-    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+    fn connections(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, BTreeMap<ServingPathKind, u32>>> {
         self.activity
             .connections
             .lock()
             .expect("Peer connection lock is not poisoned")
     }
 
-    /// Takes that the holder of `pin` connected, until what this
+    /// Takes that the holder of `pin` connected over `path`, until what this
     /// answers is let go.
-    pub(super) fn connected(&self, pin: Fingerprint) -> PeerConnection {
+    pub(super) fn connected_on(&self, pin: Fingerprint, path: ServingPathKind) -> PeerConnection {
         let id = pin.to_hex();
-        let first = {
+        {
             let mut connections = self.connections();
-            let held = connections.entry(id.clone()).or_default();
-            *held += 1;
-            *held == 1
-        };
-        self.note_seen(&id);
-        if first {
-            self.tell_of(&id);
+            let paths = connections.entry(id.clone()).or_default();
+            let count = paths.entry(path).or_default();
+            *count = count.saturating_add(1);
         }
+        self.note_seen(&id);
+        self.tell_of(&id);
         PeerConnection {
             peers: self.clone(),
             id,
+            path,
         }
     }
 
     /// Whether the Peer `id` holds a connection to this Server now.
     pub(super) fn is_connected(&self, id: &str) -> bool {
-        self.connections().contains_key(id)
+        self.connections()
+            .get(id)
+            .is_some_and(|paths| !paths.is_empty())
+    }
+
+    /// Current serving path(s) for Peer `id`, distinguishing overlapping
+    /// connections across paths and connection counts.
+    pub(super) fn active_paths(&self, id: &str) -> Vec<PeerActivePath> {
+        let connections = self.connections();
+        let Some(paths) = connections.get(id) else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .filter(|&(_, &count)| count > 0)
+            .map(|(&kind, &count)| {
+                let mut active = PeerActivePath::new(kind, count);
+                if kind == ServingPathKind::RelayHttp2WebSocket {
+                    active.this_device_carrier = Some(RelayLegCarrier::WebSocket);
+                }
+                active
+            })
+            .collect()
     }
 
     fn holds(&self, id: &str) -> bool {

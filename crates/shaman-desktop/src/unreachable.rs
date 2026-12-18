@@ -11,7 +11,7 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::connection::{
     relay_login_command, unreachable_reason_actionable_in_full, unreachable_reason_brief,
 };
-use shaman_protocol::UnreachableReason;
+use shaman_protocol::{InterruptionPhase, UnreachableReason};
 
 use crate::theme;
 use crate::window::Window;
@@ -85,22 +85,42 @@ fn banner_reading_for_origin(
     origin: &shaman_protocol::Outlook,
 ) -> Option<BannerReading> {
     let name = origin.remote_name()?;
-    let recovery = window.model.connection().presented_recovery(origin)?;
-    let reason = recovery.unreachable.as_ref();
-    let retrying = window.model.is_origin_retrying(origin);
-    let summary = summary_text(name, reason);
-    let detail = reason.and_then(unreachable_reason_actionable_in_full);
-    let login_relay = match reason {
-        Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
-        _ => None,
-    };
-    Some(BannerReading {
-        origin: origin.clone(),
-        summary,
-        detail,
-        login_relay,
-        retrying,
-    })
+    let phase = window.model.connection().interruption_phase(origin);
+    match phase {
+        InterruptionPhase::Connected | InterruptionPhase::SilentStale => None,
+        InterruptionPhase::Reconnecting => Some(BannerReading {
+            origin: origin.clone(),
+            summary: format!("{name} · Reconnecting"),
+            detail: None,
+            login_relay: None,
+            retrying: window.model.is_origin_retrying(origin),
+        }),
+        InterruptionPhase::RefreshingSession => Some(BannerReading {
+            origin: origin.clone(),
+            summary: "Refreshing session".to_owned(),
+            detail: None,
+            login_relay: None,
+            retrying: window.model.is_origin_retrying(origin),
+        }),
+        InterruptionPhase::Unreachable => {
+            let recovery = window.model.connection().presented_recovery(origin)?;
+            let reason = recovery.unreachable.as_ref();
+            let retrying = window.model.is_origin_retrying(origin);
+            let summary = summary_text(name, reason);
+            let detail = reason.and_then(unreachable_reason_actionable_in_full);
+            let login_relay = match reason {
+                Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
+                _ => None,
+            };
+            Some(BannerReading {
+                origin: origin.clone(),
+                summary,
+                detail,
+                login_relay,
+                retrying,
+            })
+        }
+    }
 }
 
 /// The standing unreachable line over the composer or the Subagent bar (when the Remote the open Session lives on, else

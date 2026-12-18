@@ -378,6 +378,7 @@ impl RunLoop {
             whereabouts,
             RuntimeTimings {
                 reconnect_grace: RECONNECT_GRACE_PERIOD,
+                unreachable_after: shaman_protocol::DEFAULT_UNREACHABLE_AFTER,
                 tick: shimmer::TICK_PERIOD,
             },
         );
@@ -546,6 +547,7 @@ impl RunLoop {
             // A terminal renders visual stills rather than interactive HTML documents.
             visual_documents: Default::default(),
             visual_exports: application.awaited_visual_exports(),
+            awaiting_reconnecting: application.origins_awaiting_reconnecting(),
             awaiting_grace: application.origins_awaiting_grace(),
             opening_loading: application.opening_loading_deadline(),
             tree_loading: application.subagent_tree_loading_deadline(),
@@ -1057,10 +1059,17 @@ impl RunLoop {
         self.sync_move_follow();
         self.sync_title_proposal();
         self.sync_interactive_owners();
+        self.sync_serving_standing();
         self.sync_update();
         self.sync_wsl();
         self.sync_forge();
         self.sync_issues();
+    }
+
+    fn sync_serving_standing(&mut self) {
+        if self.application.take_serving_standing_sync() {
+            let _ = self.carry_out(vec![Ask::Own(TuiRequest::ReadServingStanding)]);
+        }
     }
 
     /// Drops any interactive pairing SSE stream whose owning `/serve` or `/pair`
@@ -1681,6 +1690,11 @@ impl RunLoop {
                 let result = result.map(|report| *report);
                 self.apply(ApplicationEvent::InsightsRead { request_id, result }, asks)?;
             }
+            RuntimeEvent::ReconnectingElapsed(outlook) => {
+                self.needs_redraw = true;
+                self.application
+                    .handle_event(ApplicationEvent::ReconnectingElapsed(outlook))?;
+            }
             RuntimeEvent::GraceElapsed(outlook) => {
                 self.needs_redraw = true;
                 self.application
@@ -2076,6 +2090,12 @@ impl RunLoop {
             },
             PairingResult::RemoteProbed { name, result } => {
                 ApplicationEvent::RemoteProbed { name, result }
+            }
+            PairingResult::RemoteConnectivityUpdated(snapshots) => {
+                ApplicationEvent::RemoteConnectivityUpdated(snapshots)
+            }
+            PairingResult::ServingStandingRead(standing) => {
+                ApplicationEvent::ServingStandingRead(standing)
             }
             PairingResult::OperationFailed(error) => {
                 ApplicationEvent::ServingOperationFailed(error)

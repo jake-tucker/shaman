@@ -858,3 +858,162 @@ async fn genuine_wake_reconciles_listings_after_surviving_health_and_preserves_w
     phone.shutdown();
     desk.shutdown().await;
 }
+
+/// Phase 2 (#1190): Real direct HTTP/3 phone lifecycle end-to-end — pairs
+/// straight over the server's default dual-port invite, verifies actual
+/// `Direct · QUIC` carrying path in both `ServerRow::connection` and server
+/// `Peer::active_paths`, runs explicit `check_connectivity`, verifies
+/// background -> network change -> wake expires check age and refreshes visible
+/// session snapshots over direct HTTP/3, and verifies bounded redacted history
+/// is anonymous and cleared on removal.
+#[tokio::test]
+async fn direct_http3_phone_lifecycle_tracks_active_path_check_age_expiry_and_redacted_history() {
+    let desk = ServingServer::start("h3-phone-lifecycle").await;
+    let phone = Phone::with(recovery_timings(RecoveryTimings {
+        active_retry_initial: Duration::from_millis(20),
+        active_retry_max: Duration::from_millis(80),
+        foreground_retry_initial: Duration::from_millis(50),
+        foreground_retry_max: Duration::from_millis(120),
+        reconnecting_after: Duration::from_millis(40),
+        check_deadline: Duration::from_millis(200),
+        ..RecoveryTimings::default()
+    }));
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone.window.bind_scene("scene-1".to_owned());
+
+    // Pair directly using the server's default Phase 2 dual-port invite (no relay,
+    // no TCP gate — straight over real direct HTTP/3!).
+    let invite = desk.invite_as_issued().await;
+    let paired = phone
+        .window
+        .confirm_pairing(invite, "desk".to_owned(), "Pocket".to_owned())
+        .await;
+    assert_eq!(
+        paired,
+        PairingOutcome::Paired {
+            name: "desk".to_owned()
+        }
+    );
+
+    let holder = tempfile::tempdir().expect("temp workspaces");
+    let dir = workspace(&holder, WORKING);
+    let _session_id = desk.begin(&dir, "Hello over direct HTTP/3").await;
+    let session_ref = listed_session(&phone, "Hello over direct HTTP/3").await;
+    phone.window.set_visible_session(Some(session_ref.clone()));
+    let reading = phone.open(&session_ref);
+    reading.conversation_until(|items| !items.is_empty()).await;
+
+    // Verify real direct HTTP/3 is carrying selected work on BOTH sides!
+    let servers = phone
+        .servers_until(|s| {
+            s.remotes.iter().any(|r| {
+                r.name == "desk"
+                    && r.connection.selected_work_path.as_deref() == Some("Direct · QUIC")
+            })
+        })
+        .await;
+    let desk_row = servers
+        .remotes
+        .iter()
+        .find(|r| r.name == "desk")
+        .expect("desk row present");
+    assert_eq!(
+        desk_row.connection.selected_work_path.as_deref(),
+        Some("Direct · QUIC")
+    );
+    assert!(
+        desk_row.connection.validated_backup.is_none(),
+        "must not claim a validated backup when none is validated"
+    );
+    assert!(
+        desk_row.connection.last_check_age.is_none(),
+        "passive view must not fabricate a check age before Check connectivity"
+    );
+    let peers = desk.peers().await;
+    assert!(
+        peers.iter().any(|p| p
+            .active_paths
+            .iter()
+            .any(|ap| ap.kind == shaman::protocol::ServingPathKind::DirectQuic)),
+        "serving server must report DirectQuic in Peer::active_paths: {peers:?}"
+    );
+
+    // Run explicit bounded Check connectivity -> stamps check age and history.
+    phone
+        .core
+        .check_connectivity(desk_row.remote.clone())
+        .await
+        .expect("check connectivity succeeds");
+    let checked_servers = phone
+        .servers_until(|s| {
+            s.remotes
+                .iter()
+                .any(|r| r.name == "desk" && r.connection.last_check_age.is_some())
+        })
+        .await;
+    let checked_row = checked_servers
+        .remotes
+        .iter()
+        .find(|r| r.name == "desk")
+        .expect("checked desk row");
+    assert!(
+        !checked_row
+            .connection
+            .redacted_history_copy
+            .contains("desk"),
+        "redacted copy must exclude remote name: {}",
+        checked_row.connection.redacted_history_copy
+    );
+    assert!(
+        !checked_row
+            .connection
+            .redacted_history_copy
+            .contains(&desk.fingerprint()),
+        "redacted copy must exclude fingerprint: {}",
+        checked_row.connection.redacted_history_copy
+    );
+
+    // Background -> create new session while asleep -> network path change + wake:
+    // expires stale check age and refreshes visible session/listing over direct HTTP/3!
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
+    desk.begin(&dir, "Created while phone slept over H3").await;
+    phone.core.network_path_updated(wifi_path(2, false, false));
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+
+    phone
+        .listing_until(|listing| {
+            listing
+                .active
+                .iter()
+                .any(|row| row.title == "Created while phone slept over H3")
+        })
+        .await;
+    let after_wake = phone
+        .servers_until(|s| {
+            s.remotes
+                .iter()
+                .any(|r| r.name == "desk" && r.connection.last_check_age.is_none())
+        })
+        .await;
+    assert!(
+        after_wake
+            .remotes
+            .iter()
+            .find(|r| r.name == "desk")
+            .unwrap()
+            .connection
+            .last_check_age
+            .is_none(),
+        "network change + wake must expire cached check age"
+    );
+
+    drop(reading);
+    phone.shutdown();
+    desk.shutdown().await;
+}

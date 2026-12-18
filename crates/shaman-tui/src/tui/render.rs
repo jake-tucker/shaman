@@ -1250,6 +1250,64 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         } else {
             shaman_client_model::connectivity::BrowsingDiscoveryState::Browsing
         };
+        let mut passive = shaman_client_model::connectivity::PassiveRemoteDetails::from_local(
+            known,
+            browsing_state,
+            Vec::new(),
+            None,
+            overlay.is_checking_remote(&remote.name),
+        );
+        if let Some(obs) = state.remote_connectivity.get(&remote.name) {
+            passive = passive.with_observation(obs);
+        }
+        let carrying_text = passive
+            .selected_work_path
+            .map_or("Idle", |path| path.label());
+        details.extend(wrapped_lines(
+            &format!("Carrying: {carrying_text}"),
+            content_width,
+            theme.text.primary,
+        ));
+        if passive.connections.len() > 1 {
+            let conn_labels: Vec<String> = passive
+                .connections
+                .iter()
+                .map(|c| {
+                    if c.carrying_selected_work {
+                        format!("{} (selected work)", c.path.label())
+                    } else {
+                        c.path.label().to_owned()
+                    }
+                })
+                .collect();
+            details.extend(wrapped_lines(
+                &format!("Active connections: {}", conn_labels.join(", ")),
+                content_width,
+                theme.text.subdued,
+            ));
+        }
+        if let Some(backup) = passive.validated_backup {
+            details.extend(wrapped_lines(
+                &format!("Validated backup: {}", backup.label()),
+                content_width,
+                theme.text.subdued,
+            ));
+        }
+        if !passive.attempts.is_empty() {
+            let attempt_labels: Vec<&str> =
+                passive.attempts.iter().map(|a| a.label.as_str()).collect();
+            details.extend(wrapped_lines(
+                &format!("Attempts: {}", attempt_labels.join(", ")),
+                content_width,
+                theme.text.subdued,
+            ));
+        }
+        if let Some(age) = &passive.last_check_age {
+            details.extend(wrapped_lines(age, content_width, theme.text.subdued));
+        }
+        if let Some(note) = &passive.diagnostic_note {
+            details.extend(wrapped_lines(note, content_width, theme.feedback.warning));
+        }
         details.extend(wrapped_lines(
             &format!("LAN discovery: {}", browsing_state.words()),
             content_width,
@@ -1263,10 +1321,20 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 .collect::<Vec<_>>()
                 .join(", ");
             details.extend(wrapped_lines(
-                &format!("Ways: {ways_summary}"),
+                &format!("Offered ways: {ways_summary}"),
                 content_width,
                 theme.text.subdued,
             ));
+        }
+        if !passive.history.is_empty() {
+            details.push(Line::styled("Recent history", theme.text.subdued));
+            for entry in passive.history.iter().take(4) {
+                details.extend(wrapped_lines(
+                    &format!("  {}", entry.format_line()),
+                    content_width,
+                    theme.text.subdued,
+                ));
+            }
         }
         details.extend(wrapped_lines(
             &format!("Fingerprint: {}", remote.fingerprint),
@@ -1306,9 +1374,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             }
         }
         let detail_actions = if overlay.is_checking_remote(&remote.name) {
-            "Checking connectivity… · y copy fingerprint · v hide details"
+            "Checking connectivity… · y copy fingerprint · h copy redacted history · v hide details"
         } else {
-            "c check connectivity · y copy fingerprint · v hide details"
+            "c check connectivity · y copy fingerprint · h copy redacted history · v hide details"
         };
         details.extend(wrapped_lines(
             detail_actions,
@@ -10054,12 +10122,39 @@ fn render_unreachable_banner(
     composer: Rect,
     theme: &Theme,
 ) -> u16 {
-    let Some((remote, status)) = state.unreachable_remote() else {
-        return 0;
-    };
     if composer.y <= frame.area().y || composer.width == 0 {
         return 0;
     }
+    let Some((remote, status)) = state.unreachable_remote() else {
+        let origin = state.model.open_origin();
+        let phase = state.model.connection().interruption_phase(origin);
+        let label = match phase {
+            shaman_protocol::InterruptionPhase::Reconnecting => origin
+                .remote_name()
+                .map(|name| format!("{name} · Reconnecting…")),
+            shaman_protocol::InterruptionPhase::RefreshingSession => {
+                Some("Refreshing session…".to_owned())
+            }
+            shaman_protocol::InterruptionPhase::Connected
+            | shaman_protocol::InterruptionPhase::SilentStale
+            | shaman_protocol::InterruptionPhase::Unreachable => None,
+        };
+        let Some(label) = label else {
+            return 0;
+        };
+        let row = composer.y.saturating_sub(1);
+        state
+            .attachment_previews
+            .cover(Rect::new(composer.x, row, composer.width, 1));
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                pad_to_width(&label, usize::from(composer.width)),
+                theme.text.subdued,
+            )),
+            Rect::new(composer.x, row, composer.width, 1),
+        );
+        return 1;
+    };
     let row = composer.y.saturating_sub(1);
     state
         .attachment_previews

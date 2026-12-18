@@ -887,6 +887,7 @@ impl DrivenModel {
         let tx = std::sync::Mutex::new(tx);
         let start_config = start_config.with_runtime_timings(RuntimeTimings {
             reconnect_grace: Duration::from_millis(5),
+            unreachable_after: Duration::from_millis(15),
             tick: Duration::from_millis(5),
         });
         let start = ServerStart::spawn(
@@ -921,6 +922,7 @@ impl DrivenModel {
 
     fn wants(&self) -> Wants {
         Wants {
+            awaiting_reconnecting: self.model.connection().origins_awaiting_reconnecting(),
             awaiting_grace: self.model.connection().origins_awaiting_grace(),
             opening_loading: self.model.open().loading_deadline(),
             ticking: self.model.owes_live_output_growth(),
@@ -1039,6 +1041,7 @@ impl DrivenModel {
                 format!("SessionAttachFailed({failure:?})")
             }
             RuntimeEvent::SessionStreamEnded => "SessionStreamEnded".to_owned(),
+            RuntimeEvent::ReconnectingElapsed(o) => format!("ReconnectingElapsed({o:?})"),
             RuntimeEvent::GraceElapsed(o) => format!("GraceElapsed({o:?})"),
             other => format!("Other({:?})", std::mem::discriminant(other)),
         };

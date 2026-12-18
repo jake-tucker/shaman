@@ -562,9 +562,12 @@ pub struct Wants {
     /// The fetches of standalone HTML visual exports whose answers the Client
     /// still waits on; any other in flight is stopped.
     pub visual_exports: HashSet<VisualExportRequest>,
-    /// The Origins whose loss the Client holds back from the reader for a
-    /// grace, each of which is answered once with
-    /// [`crate::RuntimeEvent::GraceElapsed`].
+    /// The Remote Origins whose loss is inside the 1-second silent handoff
+    /// window, answered once with [`crate::RuntimeEvent::ReconnectingElapsed`].
+    pub awaiting_reconnecting: BTreeSet<Outlook>,
+    /// The Origins whose loss the Client holds back from the reader for its
+    /// final grace (3 s for Remotes, 1 s for Local), each of which is answered
+    /// once with [`crate::RuntimeEvent::GraceElapsed`].
     pub awaiting_grace: BTreeSet<Outlook>,
     /// When an opening Session still loading is to say so, answered with
     /// [`crate::RuntimeEvent::OpeningLoadingDelayElapsed`].

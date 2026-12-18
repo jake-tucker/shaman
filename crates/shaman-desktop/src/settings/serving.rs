@@ -15,14 +15,17 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::{
     connection::{relay_login_command, unreachable_reason_actionable_in_full},
     connectivity::{
-        BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL, PAUSED_ACCESS_REMEDY,
-        PassiveRemoteDetails, PassiveServingSummary, PresentedWay, PresentedWayOrigin,
-        PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
+        BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL, COPY_REDACTED_HISTORY_LABEL,
+        PAUSED_ACCESS_REMEDY, PassiveRemoteDetails, PassiveServingSummary, PresentedWay,
+        PresentedWayOrigin, PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
     },
     identity_copy::describe_saved_identity,
     status::StatusRole,
 };
-use shaman_protocol::{Remote, RemoteHealth, RemoteStatus, UnreachableReason, Way};
+use shaman_protocol::{
+    Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus, ServingForwardingWarning,
+    UdpBindStatus, UnreachableReason, Way,
+};
 
 use crate::run::Ask;
 use crate::run::own::{OwnRequest, ProviderFailure};
@@ -33,6 +36,8 @@ use crate::window::Window;
 pub(crate) const SUMMARY_SECTION_KEY: &str = "settings-serving-summary";
 pub(crate) const SUMMARY_HEADING_KEY: &str = "settings-serving-summary-heading";
 pub(crate) const SUMMARY_TCP_KEY: &str = "settings-serving-summary-tcp";
+pub(crate) const SUMMARY_UDP_KEY: &str = "settings-serving-summary-udp";
+pub(crate) const SUMMARY_WARNINGS_KEY: &str = "settings-serving-summary-warnings";
 pub(crate) const SUMMARY_DISCOVERY_KEY: &str = "settings-serving-summary-discovery";
 pub(crate) const SUMMARY_HOSTNAMES_KEY: &str = "settings-serving-summary-hostnames";
 pub(crate) const SUMMARY_DISCLOSURE_KEY: &str = "settings-serving-summary-disclosure";
@@ -77,6 +82,16 @@ pub(crate) struct ServingView {
     observations: HashMap<String, RemoteObservation>,
     /// Remote whose full fingerprint was copied most recently.
     copied_fingerprint: Option<String>,
+    /// Remote whose redacted connectivity history was copied most recently.
+    copied_history: Option<String>,
+    /// Passive local UDP bind status reported by this machine's Server.
+    udp_listener: UdpBindStatus,
+    /// Passive advisory port-forwarding warnings reported by this machine's Server.
+    forwarding_warnings: Vec<ServingForwardingWarning>,
+    /// Passive per-remote connectivity snapshots (selected work path,
+    /// overlapping connections, validated backup, attempts, check age,
+    /// repeated fallback diagnostics, and bounded redacted history).
+    connectivity: HashMap<String, RemoteConnectivitySnapshot>,
     /// Optional local-network permission override for browsing discovery
     /// presentation (defaults to live browsing for non-revoked remotes).
     browsing_discovery: Option<BrowsingDiscoveryState>,
@@ -100,9 +115,52 @@ impl ServingView {
     pub(crate) fn set_browsing_discovery_for_test(&mut self, state: BrowsingDiscoveryState) {
         self.browsing_discovery = Some(state);
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_udp_standing_for_test(
+        &mut self,
+        udp_listener: UdpBindStatus,
+        forwarding_warnings: Vec<ServingForwardingWarning>,
+    ) {
+        self.udp_listener = udp_listener;
+        self.forwarding_warnings = forwarding_warnings;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_connectivity_for_test(&mut self, snapshot: RemoteConnectivitySnapshot) {
+        self.connectivity.insert(snapshot.remote.clone(), snapshot);
+    }
 }
 
 impl Window {
+    /// Passively reads local serving UDP bind status, forwarding warnings, and
+    /// per-remote connectivity snapshots from this machine's loopback Server
+    /// (zero peer/relay dials; ADR-0124, #1190).
+    pub(crate) fn read_passive_serving_diagnostics(&mut self) {
+        let request_id = self.settings.serving.take_request_id();
+        self.reply(vec![Ask::Own(OwnRequest::ReadPassiveServingDiagnostics {
+            request_id,
+        })]);
+    }
+
+    /// Applies a passive loopback serving/connectivity snapshot answer.
+    pub(crate) fn land_passive_serving_diagnostics(
+        &mut self,
+        standing: Option<shaman_protocol::ServingStanding>,
+        connectivity: Vec<RemoteConnectivitySnapshot>,
+    ) {
+        if let Some(standing) = standing {
+            self.settings.serving.udp_listener = standing.udp_listener;
+            self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
+        }
+        for snapshot in connectivity {
+            self.settings
+                .serving
+                .connectivity
+                .insert(snapshot.remote.clone(), snapshot);
+        }
+    }
+
     /// Toggles the passive details panel for paired remote `name` without
     /// initiating any network probe.
     pub(crate) fn toggle_remote_details(&mut self, name: &str) {
@@ -172,11 +230,18 @@ impl Window {
             .iter()
             .map(|remote| (remote.name.as_str(), remote))
             .collect();
+        self.settings
+            .serving
+            .connectivity
+            .retain(|name, _| by_name.contains_key(name.as_str()));
         self.settings.serving.observations.retain(|name, obs| {
             let Some(remote) = by_name.get(name.as_str()) else {
                 return false;
             };
             if remote.fingerprint != obs.fingerprint || remote.ways != obs.ways {
+                if let Some(snapshot) = self.settings.serving.connectivity.get_mut(name) {
+                    snapshot.last_check_age_ms = None;
+                }
                 return false;
             }
             let obs_is_unavailable = obs.wrong_pin
@@ -210,6 +275,27 @@ impl Window {
         self.services.clipboard.copy(tx, remote.fingerprint.clone());
         self.settings.serving.copied_fingerprint = Some(name.to_owned());
     }
+
+    /// Copies the bounded redacted connectivity history account for `name`
+    /// (ADR-0124, #1190: excludes names, addresses, fingerprints, IDs, invites,
+    /// discovery data, secrets, and credentials).
+    pub(crate) fn copy_remote_redacted_history(&mut self, name: &str, tx: &mut Tx) {
+        let copy = self
+            .settings
+            .serving
+            .connectivity
+            .get(name)
+            .map(|obs| {
+                if obs.redacted_history_copy.is_empty() {
+                    RemoteConnectivitySnapshot::format_redacted_history_copy(&obs.history)
+                } else {
+                    obs.redacted_history_copy.clone()
+                }
+            })
+            .unwrap_or_else(|| RemoteConnectivitySnapshot::format_redacted_history_copy(&[]));
+        self.services.clipboard.copy(tx, copy);
+        self.settings.serving.copied_history = Some(name.to_owned());
+    }
 }
 
 /// Renders the passive **Serving status** section inside `Orchestration`
@@ -220,9 +306,11 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
     let c = &kit.c;
     let listener = window.model.serving_listener();
     let serving = &window.model.settings().serving;
-    let summary = PassiveServingSummary::of(
+    let summary = PassiveServingSummary::with_udp(
         serving,
         listener,
+        window.settings.serving.udp_listener.clone(),
+        window.settings.serving.forwarding_warnings.clone(),
         serving.relays.clone(),
         Some(window.model.peers().len()),
         true,
@@ -251,7 +339,38 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .font(kit.ty.ui_medium)
                 .color(c.text_base)
                 .wrap(),
-        )
+        );
+
+    if summary.udp_listener != UdpBindStatus::Off {
+        card = card.child(
+            text(format!("UDP listener: {}", summary.udp_listener.words()))
+                .key(SUMMARY_UDP_KEY)
+                .font(kit.ty.small)
+                .color(match summary.udp_listener {
+                    UdpBindStatus::Failed { .. } => theme::role(kit, StatusRole::Warning),
+                    _ => c.text_muted,
+                })
+                .wrap(),
+        );
+    }
+
+    if !summary.forwarding_warnings.is_empty() {
+        let warnings_text = summary
+            .forwarding_warnings
+            .iter()
+            .map(ServingForwardingWarning::message)
+            .collect::<Vec<_>>()
+            .join("\n");
+        card = card.child(
+            text(warnings_text)
+                .key(SUMMARY_WARNINGS_KEY)
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    card = card
         .child(
             text(format!("LAN discovery: {}", summary.discovery.words()))
                 .key(SUMMARY_DISCOVERY_KEY)
@@ -399,13 +518,16 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         })
         .collect();
 
-    let details = PassiveRemoteDetails::from_local(
+    let mut details = PassiveRemoteDetails::from_local(
         &effective_remote,
         discovery,
         presented_ways,
         unreachable_reason.as_ref(),
         checking,
     );
+    if let Some(obs) = view.connectivity.get(&remote.name) {
+        details = details.with_observation(obs);
+    }
 
     let connection_label = if checking {
         "Checking…".to_owned()
@@ -569,7 +691,82 @@ fn remote_details_drawer(
         .min_w(0.0)
         .pt(8.0)
         .gap(6.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted);
+
+    if let Some(selected_path) = details.selected_work_path {
+        drawer = drawer.child(
+            text(format!("Carrying selected work: {}", selected_path.label()))
+                .key(remote_part_key(&remote.name, "selected-work"))
+                .font(kit.ty.small_medium)
+                .color(c.text_base)
+                .wrap(),
+        );
+    }
+
+    if details.connections.len() > 1 || details.connections.iter().any(|conn| conn.connections > 1)
+    {
+        let conns_text = details
+            .connections
+            .iter()
+            .map(shaman_protocol::ActiveConnectionDetail::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        drawer = drawer.child(
+            text(format!("Active connections: {conns_text}"))
+                .key(remote_part_key(&remote.name, "connections"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(backup) = details.validated_backup {
+        drawer = drawer.child(
+            text(format!("Validated backup: {}", backup.label()))
+                .key(remote_part_key(&remote.name, "backup"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if !details.attempts.is_empty() {
+        let attempts_text = details
+            .attempts
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        drawer = drawer.child(
+            text(format!("Attempts: {attempts_text}"))
+                .key(remote_part_key(&remote.name, "attempts"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(check_age) = &details.last_check_age {
+        drawer = drawer.child(
+            text(check_age.clone())
+                .key(remote_part_key(&remote.name, "check-age"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    if let Some(note) = &details.diagnostic_note {
+        drawer = drawer.child(
+            text(note.clone())
+                .key(remote_part_key(&remote.name, "diagnostic"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        );
+    }
+
+    drawer = drawer
         .child(
             text(format!("LAN discovery: {}", details.discovery.words()))
                 .key(remote_part_key(&remote.name, "discovery"))
@@ -584,6 +781,41 @@ fn remote_details_drawer(
                 .color(c.text_muted)
                 .wrap(),
         );
+
+    if !details.history.is_empty() {
+        let history_lines = details
+            .history
+            .iter()
+            .take(5)
+            .map(shaman_protocol::RedactedHistoryEntry::format_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        drawer = drawer.child(
+            text(format!("Recent history (redacted):\n{history_lines}"))
+                .key(remote_part_key(&remote.name, "history"))
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+
+    let history_copy_label =
+        if window.settings.serving.copied_history.as_deref() == Some(remote.name.as_str()) {
+            "Copied history"
+        } else {
+            COPY_REDACTED_HISTORY_LABEL
+        };
+    let name_for_history = remote.name.clone();
+    drawer = drawer.child(
+        Button::new(history_copy_label)
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.copy_remote_redacted_history(&name_for_history, tx);
+            })
+            .build(kit)
+            .key(remote_part_key(&remote.name, "copy-history")),
+    );
 
     if let Some(remedy) = details.discovery.remedy() {
         drawer = drawer.child(

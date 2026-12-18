@@ -32,6 +32,10 @@ pub struct PeerReading<'a> {
     pub fingerprint: &'a str,
     /// Whether [`Self::seen`] says it is connected, for a Client to mark.
     pub connected: bool,
+    /// Current serving path(s) this Peer is connected over (e.g.
+    /// `"Direct · QUIC"`, `"Direct · TCP"`, or overlapping paths), shown in
+    /// serving details across CLI, TUI, and desktop (ADR-0124, #1190).
+    pub active_paths: Vec<String>,
     /// "Connected", or when it last was: "Last seen 2 hours ago".
     pub seen: String,
     /// "Paired 3 days ago"; none where that was not kept as it paired.
@@ -53,6 +57,11 @@ impl<'a> PeerReading<'a> {
             name: &peer.name,
             fingerprint: short_fingerprint(&peer.fingerprint),
             connected: peer.connected,
+            active_paths: peer
+                .active_paths
+                .iter()
+                .map(shaman_protocol::PeerActivePath::label)
+                .collect(),
             seen: match peer.last_seen_at {
                 _ if peer.connected => "Connected".to_owned(),
                 Some(at) => format!("Last seen {}", ago(at, now)),

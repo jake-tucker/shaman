@@ -1276,6 +1276,7 @@ fn the_peers_this_machines_server_tells_are_held_as_it_last_told_them() {
         name: name.to_owned(),
         behind: false,
         connected,
+        active_paths: Vec::new(),
         paired_at: None,
         last_seen_at: None,
         grant: StatedGrant {

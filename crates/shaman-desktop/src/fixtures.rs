@@ -769,6 +769,7 @@ pub(crate) fn peer(
         name: name.to_owned(),
         behind: false,
         connected: false,
+        active_paths: Vec::new(),
         paired_at: None,
         last_seen_at: None,
         grant: grant.into(),

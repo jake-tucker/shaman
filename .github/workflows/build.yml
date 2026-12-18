@@ -78,7 +78,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: cargo fmt --check
-      - run: cargo fmt --manifest-path crates/shaman-quic/Cargo.toml --check
       - run: rustfmt --edition 2024 --check scripts/worktree-cache.rs
 
   scripts:
@@ -325,9 +324,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
 
-      - name: Clippy isolated QUIC TLS boundary
-        run: cargo clippy --locked --manifest-path crates/shaman-quic/Cargo.toml --all-targets --target "$TARGET" -- -D warnings
-
       - name: Test the worktree cache wrapper
         run: |
           dir=$(mktemp -d)
@@ -340,7 +336,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          cargo check --locked -p shaman-protocol -p shaman-client -p shaman-pairing -p shaman-text \
+          cargo check --locked -p shaman-protocol -p shaman-client -p shaman-pairing -p shaman-quic -p shaman-text \
             -p shaman-identity -p shaman-tls -p shaman-private-files -p shaman-icons -p shaman-client-model -p shaman-thin-client \
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
 
@@ -371,26 +367,22 @@ jobs:
         # Build the test harnesses and skip linking the examples. Clippy checks all targets above.
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET"
 
-      - name: Test isolated QUIC TLS boundary
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET"
-
       # Explicitly require the QUIC dependency, HTTP/3 adapter, real pairing application parity,
-      # multipath coordination, and direct UDP binding + HTTP/3-vs-TCP racing regressions
-      # (separate Initial/Retry suite, exact encryption-level forwarding, 16-strategy matrix,
-      # non-blocking signing suspension + shared TCP/QUIC admission under held signers, full
-      # pre-validation 3x send budget enforcement under loss/Retry/migration/failed sends,
-      # maintained h3-noq HTTP/3 streaming + immediate H3_REQUEST_CANCELLED / code-zero regression,
-      # real Axum/Tower pairing application parity + enrolment + revocation + posture ceilings +
-      # compression + load cleanup, coordinated multipath reservation + scheduler failover +
-      # policy cuts + sequenced HTTP/3 continuity, and real TCP-first/UDP binding + serving.udpPort +
-      # HTTP/3-vs-TCP racing + bounded late upgrade + UDP suppression + proxy/isolation/cuts) on
-      # every platform (#1181, #1182, #1183, #1184, #1185, #1186, #1189).
+      # multipath coordination, direct UDP binding + HTTP/3-vs-TCP racing, and direct HTTP/3
+      # integration regressions (separate Initial/Retry suite, exact encryption-level forwarding,
+      # 16-strategy matrix, non-blocking signing suspension + shared TCP/QUIC admission under held
+      # signers, full pre-validation 3x send budget enforcement under loss/Retry/migration/failed
+      # sends, maintained h3-noq HTTP/3 streaming + immediate H3_REQUEST_CANCELLED / code-zero
+      # regression, real Axum/Tower pairing application parity + enrolment + revocation + posture
+      # ceilings + compression + load cleanup, coordinated multipath reservation + scheduler
+      # failover + policy cuts + sequenced HTTP/3 continuity, and real TCP-first/UDP binding +
+      # serving.udpPort + HTTP/3-vs-TCP racing + bounded late upgrade + UDP suppression +
+      # proxy/isolation/cuts) on every platform (#1181, #1182, #1183, #1184, #1185, #1186, #1189, #1190).
       - name: Verify QUIC TLS, signing, pre-validation budget, HTTP/3 pairing application, multipath, and direct UDP racing regressions
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
-          cargo nextest run --locked --manifest-path crates/shaman-quic/Cargo.toml --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E 'binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation) | binary(h3_pairing_application) | binary(multipath_coordination) | binary(direct_udp_and_racing)'
+          cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
+            -E 'package(shaman-quic) & (binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation) | binary(h3_pairing_application) | binary(multipath_coordination) | binary(direct_udp_and_racing))'
 
       # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
       # combinations plus all unstable-2 relay proof tests on every platform.

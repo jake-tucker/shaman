@@ -505,6 +505,21 @@ pub struct Redeemer {
     /// upgrades, standby, HTTP/2 idle keepalive PINGs, and `Liveness` stall
     /// expiry while backgrounded without closing primary connections.
     backgrounded: Arc<crate::KeepalivePause>,
+    /// Bounded memory-only redacted connectivity history (15 min TTL, 32 per
+    /// remote, 512 total; ADR-0124, #1190). Cleared on removal or identity
+    /// replacement.
+    connectivity_history: Arc<StdMutex<shaman_protocol::ConnectivityHistory>>,
+    /// Monotonic process epoch start used to stamp connectivity history
+    /// entries without exposing wall-clock dates.
+    history_epoch_start: std::time::Instant,
+    /// Monotonic timestamp of the latest explicit `Check connectivity`
+    /// completion per pairing, expired automatically on network, pairing, or
+    /// way changes (ADR-0124, #1190).
+    last_check_completed_at: Arc<StdMutex<HashMap<PairingKey, std::time::Instant>>>,
+    /// Latest typed diagnostic reason observed per pairing (never raw error
+    /// strings; ADR-0124, #1190).
+    last_diagnostic_reason:
+        Arc<StdMutex<HashMap<PairingKey, shaman_protocol::RemoteDiagnosticReason>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -591,6 +606,10 @@ impl Redeemer {
             hooks: Arc::default(),
             low_data_mode: Arc::default(),
             backgrounded: Arc::default(),
+            connectivity_history: Arc::default(),
+            history_epoch_start: std::time::Instant::now(),
+            last_check_completed_at: Arc::default(),
+            last_diagnostic_reason: Arc::default(),
         })
     }
 
@@ -782,6 +801,15 @@ impl Redeemer {
         let _ = self.lan_discovery_cache.on_network_change();
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
+        self.expire_check_results(None);
+        for remote in self.list_remotes() {
+            self.note_connectivity_transition(
+                &remote.name,
+                shaman_protocol::ConnectivityTransitionKind::PathChanged,
+                None,
+                shaman_protocol::RemoteDiagnosticReason::NetworkChanged,
+            );
+        }
         next
     }
 
@@ -796,7 +824,177 @@ impl Redeemer {
         let (browse_gen, _) = self.lan_discovery_cache.on_wake();
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
+        self.expire_check_results(None);
         (net_gen, browse_gen)
+    }
+
+    fn history_now_ms(&self) -> u64 {
+        self.history_epoch_start
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    /// Records one significant redacted connectivity transition in memory
+    /// (15 min TTL, 32/remote, 512 total; ADR-0124, #1190).
+    pub fn note_connectivity_transition(
+        &self,
+        remote_name: &str,
+        transition: shaman_protocol::ConnectivityTransitionKind,
+        path: Option<shaman_protocol::ServingPathKind>,
+        reason: shaman_protocol::RemoteDiagnosticReason,
+    ) {
+        let now_ms = self.history_now_ms();
+        self.connectivity_history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .record(remote_name, transition, path, reason, now_ms);
+        if reason != shaman_protocol::RemoteDiagnosticReason::None
+            && let Ok(stored) = self.stored_remote(remote_name)
+        {
+            self.last_diagnostic_reason
+                .lock()
+                .expect("last diagnostic reason lock is not poisoned")
+                .insert(PairingKey::of(&stored), reason);
+        }
+    }
+
+    /// Records that an explicit `Check connectivity` completed for `remote_name`.
+    pub fn note_explicit_check_completed(&self, remote_name: &str) {
+        if let Ok(stored) = self.stored_remote(remote_name) {
+            self.last_check_completed_at
+                .lock()
+                .expect("last check timestamp lock is not poisoned")
+                .insert(PairingKey::of(&stored), std::time::Instant::now());
+        }
+        self.note_connectivity_transition(
+            remote_name,
+            shaman_protocol::ConnectivityTransitionKind::CheckCompleted,
+            None,
+            shaman_protocol::RemoteDiagnosticReason::None,
+        );
+    }
+
+    /// Expires cached `Check connectivity` evidence for one remote (`Some`) or
+    /// every remote (`None`) on network, pairing, or way changes (ADR-0124).
+    pub fn expire_check_results(&self, remote_name: Option<&str>) {
+        let mut checks = self
+            .last_check_completed_at
+            .lock()
+            .expect("last check timestamp lock is not poisoned");
+        match remote_name {
+            Some(name) => {
+                if let Ok(stored) = self.stored_remote(name) {
+                    checks.remove(&PairingKey::of(&stored));
+                }
+            }
+            None => checks.clear(),
+        }
+    }
+
+    /// Passively reads current connectivity observations, overlapping
+    /// connections, attempts in progress, check age, UDP suppression status,
+    /// and bounded redacted history for `remote_name` (ADR-0124, #1190).
+    /// Performs zero network I/O.
+    pub fn connectivity_snapshot(
+        &self,
+        remote_name: &str,
+    ) -> shaman_protocol::RemoteConnectivitySnapshot {
+        let stored = self.stored_remote(remote_name).ok();
+        let client = self
+            .remote_clients
+            .lock()
+            .expect("remote_clients lock is not poisoned")
+            .get(remote_name)
+            .and_then(|weak| weak.upgrade());
+        let connections = client
+            .as_ref()
+            .map(|c| c.active_connections())
+            .unwrap_or_default();
+        let selected_work_path = connections
+            .iter()
+            .find(|c| c.carrying_selected_work)
+            .or_else(|| connections.first())
+            .map(|c| c.path);
+        let attempts = client
+            .as_ref()
+            .map(|c| c.active_attempts())
+            .unwrap_or_default();
+        let net_gen = self.network_generation.load(Ordering::Acquire);
+        let udp_suppressed = stored.as_ref().is_some_and(|s| {
+            self.udp_suppression.is_any_suppressed_for(
+                net_gen,
+                s.server_pin,
+                tokio::time::Instant::now(),
+            )
+        });
+        let last_check_age_ms = stored.as_ref().and_then(|s| {
+            self.last_check_completed_at
+                .lock()
+                .expect("last check timestamp lock is not poisoned")
+                .get(&PairingKey::of(s))
+                .map(|at| at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+        });
+        let stored_reason = stored.as_ref().and_then(|s| {
+            self.last_diagnostic_reason
+                .lock()
+                .expect("last diagnostic reason lock is not poisoned")
+                .get(&PairingKey::of(s))
+                .copied()
+        });
+        let diagnostic_reason = if udp_suppressed {
+            Some(shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer)
+        } else {
+            stored_reason
+        };
+        let now_ms = self.history_now_ms();
+        let (history, redacted_history_copy) = {
+            let mut guard = self
+                .connectivity_history
+                .lock()
+                .expect("connectivity history lock is not poisoned");
+            let entries = guard.entries_for_remote(remote_name, now_ms);
+            let copy =
+                shaman_protocol::RemoteConnectivitySnapshot::format_redacted_history_copy(&entries);
+            (entries, copy)
+        };
+        shaman_protocol::RemoteConnectivitySnapshot {
+            remote: remote_name.to_owned(),
+            selected_work_path,
+            connections,
+            // Phase 2 direct HTTP/3 has no relayed standby backup yet; never
+            // infer backup readiness from a relay login or open association.
+            validated_backup: None,
+            attempts,
+            last_check_age_ms,
+            udp_suppressed,
+            diagnostic_reason,
+            history,
+            redacted_history_copy,
+        }
+    }
+
+    /// Passively reads connectivity snapshots for every paired Remote.
+    pub fn all_connectivity_snapshots(&self) -> Vec<shaman_protocol::RemoteConnectivitySnapshot> {
+        let names: Vec<String> = self
+            .list_remotes()
+            .into_iter()
+            .map(|remote| remote.name)
+            .collect();
+        names
+            .into_iter()
+            .map(|name| self.connectivity_snapshot(&name))
+            .collect()
+    }
+
+    /// Formats a redacted clipboard-safe connectivity history copy for one
+    /// remote (`Some`) or all remotes (`None`) (ADR-0124, #1190).
+    pub fn redacted_history_copy(&self, remote_name: Option<&str>) -> String {
+        let now_ms = self.history_now_ms();
+        self.connectivity_history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .redacted_copy(remote_name, now_ms)
     }
 
     /// Enables or disables LAN discovery policy (evicting all cached candidates
@@ -1259,6 +1457,12 @@ impl Redeemer {
             .lock()
             .expect("transport support lock is not poisoned")
             .insert(key, update.transport_support.clone());
+        if ways_changed {
+            self.last_check_completed_at
+                .lock()
+                .expect("last check timestamp lock is not poisoned")
+                .remove(&key);
+        }
 
         let new_grant_epoch = current_grant_epoch.wrapping_add(1);
         {
@@ -1604,6 +1808,7 @@ impl Redeemer {
             return None;
         };
         let winner_way = winner.way.clone();
+        let winner_path = winner.carrier.kind.to_serving_path_kind();
         let lan_key = winner.lan_candidate;
         let mut pending_winner = Some(winner);
 
@@ -1649,6 +1854,12 @@ impl Redeemer {
         // Notify every attached subscription to fence its old publisher locally
         // and reopen on the freshly proven upgraded connection.
         let _ = self.bump_connection_epoch(fence.key);
+        self.note_connectivity_transition(
+            &current_remote.remote.name,
+            shaman_protocol::ConnectivityTransitionKind::PathChanged,
+            Some(winner_path),
+            shaman_protocol::RemoteDiagnosticReason::None,
+        );
         Some(direct_key)
     }
 
@@ -2056,6 +2267,7 @@ impl Redeemer {
         let health = Box::new((*health_arc).clone());
         let observation = client.next_observation();
         let winner_way = winner.way.clone();
+        let winner_path = winner.carrier.kind.to_serving_path_kind();
         let lan_key = winner.lan_candidate;
         let mut pending_winner = Some(winner);
 
@@ -2096,6 +2308,12 @@ impl Redeemer {
 
         self.keep_up_with(&current_remote, client);
         let epoch = self.bump_connection_epoch(fence.key);
+        self.note_connectivity_transition(
+            &current_remote.remote.name,
+            shaman_protocol::ConnectivityTransitionKind::PathChanged,
+            Some(winner_path),
+            shaman_protocol::RemoteDiagnosticReason::None,
+        );
         Ok(ConnectionCheckOrReplaceOutcome::Replaced {
             epoch,
             way: installed_way,
@@ -3377,7 +3595,7 @@ impl Redeemer {
         let remote = self.stored_remote(name)?;
         let _awaiting = self.await_answer(name, 0)?;
         let started = self.next_observation();
-        match self.probe_remote_connection_with_facts(&remote).await {
+        let probe_result = match self.probe_remote_connection_with_facts(&remote).await {
             Ok(health) => Ok(RemoteProbe::answered(health)),
             // Unavailable as any Remote no way reaches is — including wrong-pin
             // or unsupported-identity attempts, which never revoke a Pairing —
@@ -3415,7 +3633,43 @@ impl Redeemer {
                 Ok(RemoteProbe::answered(health))
             }
             Err(ProbeConnectionError::Failure(error)) => Err(error),
+        };
+        if let Ok(ref probe) = probe_result {
+            if let Ok(stored) = self.stored_remote(name) {
+                self.last_check_completed_at
+                    .lock()
+                    .expect("last check timestamp lock is not poisoned")
+                    .insert(PairingKey::of(&stored), std::time::Instant::now());
+            }
+            let reason = if probe.health.wrong_pin {
+                shaman_protocol::RemoteDiagnosticReason::WrongIdentity
+            } else if let Some(ref unreachable) = probe.health.unreachable {
+                match unreachable {
+                    shaman_protocol::UnreachableReason::RelayLoginNeeded { .. } => {
+                        shaman_protocol::RemoteDiagnosticReason::LoginNeeded
+                    }
+                    shaman_protocol::UnreachableReason::RelayDifferentAccounts { .. } => {
+                        shaman_protocol::RemoteDiagnosticReason::OtherAccount
+                    }
+                    shaman_protocol::UnreachableReason::RelayCapReached { .. } => {
+                        shaman_protocol::RemoteDiagnosticReason::Overload
+                    }
+                    _ => shaman_protocol::RemoteDiagnosticReason::StalePath,
+                }
+            } else if probe.health.status == RemoteStatus::Unavailable {
+                shaman_protocol::RemoteDiagnosticReason::StalePath
+            } else {
+                shaman_protocol::RemoteDiagnosticReason::None
+            };
+            let current_path = self.connectivity_snapshot(name).selected_work_path;
+            self.note_connectivity_transition(
+                name,
+                shaman_protocol::ConnectivityTransitionKind::CheckCompleted,
+                current_path,
+                reason,
+            );
         }
+        probe_result
     }
 
     /// Asks the Remote `name` whether it answers by each of its ways alone,
@@ -3548,7 +3802,9 @@ impl Redeemer {
                 (way.clone(), standing)
             }
         });
-        Ok(futures_util::future::join_all(probes).await)
+        let results = futures_util::future::join_all(probes).await;
+        self.note_explicit_check_completed(name);
+        Ok(results)
     }
 
     /// Carries `request` to the Remote `name`'s Session API through the
@@ -3760,6 +4016,18 @@ impl Redeemer {
         }
         let _ = self.lan_discovery_cache.on_identity_replacement();
         self.clear_all_standing_lan_carriers();
+        self.connectivity_history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .clear_all();
+        self.last_check_completed_at
+            .lock()
+            .expect("last check timestamp lock is not poisoned")
+            .clear();
+        self.last_diagnostic_reason
+            .lock()
+            .expect("last diagnostic reason lock is not poisoned")
+            .clear();
         self.note_discovery_eligibility_change();
         if !removed.is_empty() {
             self.note_pairing_change();
@@ -3880,6 +4148,10 @@ impl Redeemer {
             .expect("Remote discovery store lock is not poisoned")
             .rename_best_effort(name, new_name);
         self.lan_discovery_cache.rename_remote(name, new_name);
+        self.connectivity_history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .rename_remote(name, new_name);
         before_notify();
         if changed {
             self.note_listing_change();
@@ -3951,6 +4223,18 @@ impl Redeemer {
         self.latest_transport_support
             .lock()
             .expect("transport support lock is not poisoned")
+            .remove(&key);
+        self.connectivity_history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .clear_remote(&remote.remote.name);
+        self.last_check_completed_at
+            .lock()
+            .expect("last check timestamp lock is not poisoned")
+            .remove(&key);
+        self.last_diagnostic_reason
+            .lock()
+            .expect("last diagnostic reason lock is not poisoned")
             .remove(&key);
         self.discovery
             .lock()

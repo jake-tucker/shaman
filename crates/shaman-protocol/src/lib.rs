@@ -80,6 +80,7 @@ macro_rules! travels_as {
 }
 
 pub mod approval;
+pub mod connectivity;
 pub mod direct_address;
 pub mod direct_hostname;
 mod file_change_diffs;
@@ -92,6 +93,15 @@ pub mod update;
 pub mod wsl;
 
 mod workspace_paths;
+pub use connectivity::{
+    ActiveConnectionDetail, CONNECTIVITY_HISTORY_TTL, ConnectivityHistory,
+    ConnectivityTransitionKind, DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER,
+    DEFAULT_UNREACHABLE_AFTER, InterruptionPhase, MAX_HISTORY_EVENTS_PER_REMOTE,
+    MAX_HISTORY_EVENTS_TOTAL, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier,
+    RemoteAttemptDetail, RemoteConnectivitySnapshot, RemoteDiagnosticReason,
+    ServingForwardingWarning, ServingPathKind, UDP_DID_NOT_ANSWER, UdpBindStatus, format_check_age,
+    format_elapsed_age,
+};
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
 };
@@ -109,7 +119,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 152;
+pub const PROTOCOL_VERSION: u32 = 153;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3387,6 +3397,14 @@ pub struct ServingStanding {
     /// (`serving.listener` is true and `serving.bind_address` satisfies
     /// [`ListenerState::reachable_by_others`]).
     pub opens_network_listener: bool,
+    /// Actual direct UDP listener bind status alongside TCP (local
+    /// administration only; ADR-0124, #1190).
+    #[serde(default)]
+    pub udp_listener: UdpBindStatus,
+    /// Advisory port-forwarding and UDP bind warnings (local administration
+    /// only; ADR-0124, #1190).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarding_warnings: Vec<ServingForwardingWarning>,
 }
 
 /// What came of making a Server ready to issue an Invite, as every surface that
@@ -3757,6 +3775,11 @@ pub struct Peer {
     /// Whether it holds a connection to this Server now, by any way.
     #[serde(default)]
     pub connected: bool,
+    /// Current serving path(s) this Peer is connected over (distinguishing
+    /// overlapping connections when more than one is open; local
+    /// administration only, ADR-0124, #1190).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_paths: Vec<PeerActivePath>,
     /// When it last enrolled here, by whichever Invite it did; none for one
     /// enrolled before that was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]

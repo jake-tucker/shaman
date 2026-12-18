@@ -155,8 +155,15 @@ pub enum ClientEvent {
     /// The Settings the Client's own Server reports, beside an answer to
     /// something else asked of it.
     SettingsReported(Box<shaman_protocol::SettingsSnapshot>),
-    /// One Origin's loss has outlived its grace and is the reader's to see.
+    /// One Remote Origin's loss has outlived the 1-second silent window and
+    /// shows subdued `"Reconnecting"` (ADR-0123, ADR-0124).
+    ReconnectingElapsed(Outlook),
+    /// One Origin's loss has outlived its grace (3 s for Remotes, 1 s for
+    /// Local) and is `"Unreachable"`.
     GraceElapsed(Outlook),
+    /// A single visible session stream stalled on an otherwise working
+    /// connection (`"Refreshing session"`), or recovered cleanly.
+    SessionRefreshing { origin: Outlook, refreshing: bool },
     /// An Origin is past recovering, its Pairing gone or its rows dropped.
     OriginGone(Outlook),
     /// A Remote's Pairing ended.
@@ -996,8 +1003,16 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
+            ClientEvent::ReconnectingElapsed(origin) => {
+                self.present_reconnecting(&origin);
+                Applied::default()
+            }
             ClientEvent::GraceElapsed(origin) => {
                 self.present_recovery(&origin);
+                Applied::default()
+            }
+            ClientEvent::SessionRefreshing { origin, refreshing } => {
+                self.set_session_refreshing(origin, refreshing);
                 Applied::default()
             }
             ClientEvent::OriginGone(origin) => {

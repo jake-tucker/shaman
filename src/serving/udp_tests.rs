@@ -340,9 +340,12 @@ async fn covered_interfaces_rebind_explicit_external_ports_and_rc_opt_in_gate() 
     assert!(udp_open.covers_address(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))));
     assert!(!udp_open.covers_address(IpAddr::V6("2001:db8::10".parse::<Ipv6Addr>().unwrap())));
 
-    // Default (`advertise_direct_quic == false`): PairingUpdate and invites stay TCP-only!
-    assert!(!serving.advertise_direct_quic());
+    // Default (`advertise_direct_quic == true` in Phase 2, #1190): invites and
+    // PairingUpdates emit actual available UDP ports for covered addresses and
+    // listener-following names, and advertise `DirectH3`.
+    assert!(serving.advertise_direct_quic());
     let peer_pin = shaman_pairing::IdentityMaterial::fresh().fingerprint();
+    let expected_udp = NonZeroU16::new(udp_open.address.port()).unwrap();
     let issued_default = serving
         .issue_invite(
             IssueInviteRequest::offering(vec![shaman_protocol::Way::Direct(SocketAddr::new(
@@ -358,9 +361,9 @@ async fn covered_interfaces_rebind_explicit_external_ports_and_rc_opt_in_gate() 
         .unwrap_or_else(|e| panic!("issue_invite failed: {}", e.message));
     let parsed_default = parse_invite(&issued_default.invite)
         .unwrap_or_else(|e| panic!("parse_invite failed: {}", e.message));
-    assert!(parsed_default.staged_ways.iter().all(|w| !matches!(
+    assert!(parsed_default.staged_ways.iter().any(|w| matches!(
         w,
-        StagedWay::Direct(d) if d.ports().has_udp()
+        StagedWay::Direct(d) if d.ports().udp == Some(expected_udp)
     )));
     serving
         .enroll(
@@ -377,9 +380,13 @@ async fn covered_interfaces_rebind_explicit_external_ports_and_rc_opt_in_gate() 
         )
         .unwrap_or_else(|e| panic!("enroll failed: {}", e.message));
 
-    let (update_default, _) = super::pairing_updates::build_pairing_update(&serving, peer_pin)
+    // When direct QUIC advertisement is explicitly disabled (TCP-only mode):
+    // PairingUpdate and invites stay TCP-only and transport_support is empty!
+    serving.set_advertise_direct_quic(false);
+    let (update_tcp_only, _) = super::pairing_updates::build_pairing_update(&serving, peer_pin)
         .expect("enrolled peer gets update");
-    match update_default.direct {
+    assert!(update_tcp_only.transport_support.is_empty());
+    match update_tcp_only.direct {
         DirectListenerOffer::Open {
             addresses,
             hostnames,
@@ -390,12 +397,17 @@ async fn covered_interfaces_rebind_explicit_external_ports_and_rc_opt_in_gate() 
         other => panic!("expected Open offer, got {other:?}"),
     }
 
-    // Opt-in RC toggle ON: dual-port emitted for covered automatic IPs and
-    // listener-following names (including equal TCP == UDP!), while explicit
-    // external TCP hostname stays TCP-only and emits a forwarding warning!
+    // Re-enable direct QUIC advertisement: dual-port emitted for covered
+    // automatic IPs and listener-following names (including equal TCP == UDP!),
+    // while explicit external TCP hostname stays TCP-only and emits a
+    // forwarding warning!
     serving.set_advertise_direct_quic(true);
     let (update_rc, _) = super::pairing_updates::build_pairing_update(&serving, peer_pin).unwrap();
-    let expected_udp = NonZeroU16::new(udp_open.address.port()).unwrap();
+    assert!(
+        update_rc
+            .transport_support
+            .contains(shaman_pairing::TransportFeature::DirectH3)
+    );
     match update_rc.direct {
         DirectListenerOffer::Open {
             addresses,

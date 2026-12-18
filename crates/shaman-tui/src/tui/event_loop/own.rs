@@ -156,6 +156,9 @@ pub(super) enum TuiRequest {
         bytes: VisualStillBytes,
         target: VisualDecodeTarget,
     },
+    /// Passively reads local `ServingStanding` (UDP bind status and forwarding
+    /// warnings) when `/serve` opens.
+    ReadServingStanding,
     /// Write fetched standalone HTML visual bytes atomically to `destination`
     /// on the viewing device without ever auto-opening the file.
     SaveVisualExport {
@@ -257,6 +260,12 @@ impl Client for TuiClient {
                 {
                     task.abort();
                 }
+            }
+            TuiRequest::ReadServingStanding => {
+                spawn_serving_standing(
+                    context.managed.administration(),
+                    Answers::to(&context, TuiAnswer::Pairing),
+                );
             }
             TuiRequest::DecodeVisualStill {
                 request,
@@ -567,6 +576,7 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::BeginServing { request } => {
+                spawn_serving_standing(managed.administration(), pairing());
                 spawn_serving_preparation(managed.administration(), request, pairing());
             }
             ApplicationTransition::IssueInvite { request, issuance } => {
@@ -972,6 +982,8 @@ pub(super) enum PairingResult {
         name: String,
         result: Result<crate::protocol::RemoteHealth, String>,
     },
+    RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
+    ServingStandingRead(crate::protocol::ServingStanding),
     OperationFailed(String),
 }
 
@@ -1396,6 +1408,17 @@ fn spawn_remote_listing(commands: Administration, results: Answers<PairingResult
             }
         };
         let _ = results.send(PairingResult::RemotesListed(remotes));
+        if let Ok(snapshots) = commands.remote_connectivity().await {
+            let _ = results.send(PairingResult::RemoteConnectivityUpdated(snapshots));
+        }
+    });
+}
+
+fn spawn_serving_standing(commands: Administration, results: Answers<PairingResult>) {
+    tokio::spawn(async move {
+        if let Ok(standing) = commands.serving_standing().await {
+            let _ = results.send(PairingResult::ServingStandingRead(standing));
+        }
     });
 }
 
@@ -1414,6 +1437,9 @@ fn spawn_check_connectivity(
             Err(_) => Err("connectivity check timed out".to_owned()),
         };
         let _ = results.send(PairingResult::RemoteProbed { name, result });
+        if let Ok(snapshots) = commands.remote_connectivity().await {
+            let _ = results.send(PairingResult::RemoteConnectivityUpdated(snapshots));
+        }
     });
 }
 

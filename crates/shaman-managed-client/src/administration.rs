@@ -110,6 +110,16 @@ impl Administration {
         self.get(&["pairing", "serving"], "Serving standing").await
     }
 
+    /// Passive local snapshot of per-remote connectivity observations, active
+    /// paths, overlapping connections, check ages, and bounded redacted
+    /// history (ADR-0124, #1190).
+    pub async fn remote_connectivity(
+        &self,
+    ) -> Result<Vec<crate::protocol::RemoteConnectivitySnapshot>> {
+        self.get(&["pairing", "connectivity"], "Remote connectivity details")
+            .await
+    }
+
     pub async fn offer_invite(
         &self,
         request: crate::protocol::OfferInviteRequest,

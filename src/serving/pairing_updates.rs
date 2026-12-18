@@ -345,7 +345,7 @@ fn tell_pairing_updates_inner(
 #[cfg(test)]
 mod tests {
     use std::{
-        net::{IpAddr, Ipv4Addr, SocketAddr},
+        net::{IpAddr, Ipv4Addr},
         sync::{Arc, Mutex as StdMutex},
         time::Duration,
     };
@@ -359,11 +359,11 @@ mod tests {
     };
     use shaman_identity::Fingerprint;
     use shaman_pairing::{
-        DirectAddressPolicy, DirectHostname, DirectHostnameOffer, DirectIpOffer,
-        DirectListenerOffer, DirectPorts, HostnameSpec, MAX_DIRECT_ADDRESSES,
-        MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingProtocol, PairingUpdate,
-        PairingUpdateStream, ToldOffer, TransportFeature, TransportSupport,
-        discovery::DiscoverySecret, parse_invite, parse_pairing_update_line_with_limit,
+        DirectHostname, DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, DirectPorts,
+        HostnameSpec, MAX_DIRECT_ADDRESSES, MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH,
+        PairingProtocol, PairingUpdate, PairingUpdateStream, ToldOffer, TransportFeature,
+        TransportSupport, discovery::DiscoverySecret, parse_invite,
+        parse_pairing_update_line_with_limit,
     };
     use uuid::Uuid;
 
@@ -692,21 +692,26 @@ mod tests {
             DirectAddressSnapshot::Open { listener, .. } => listener.port(),
             other => panic!("expected Open snapshot, got {other:?}"),
         };
+        let bound_udp_port = serving
+            .udp_listener_state()
+            .open_port()
+            .expect("UDP listener opens alongside TCP");
         let open_upd = next_line(&mut stream_a).await;
+        assert_eq!(
+            open_upd.transport_support,
+            TransportSupport::from_features([TransportFeature::DirectH3])
+        );
         assert_eq!(
             open_upd.direct,
             DirectListenerOffer::Open {
-                addresses: vec![
-                    DirectIpOffer::from_socket_addr(
-                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), bound_port),
-                        DirectAddressPolicy::STANDARD,
-                    )
-                    .unwrap()
-                ],
+                addresses: vec![DirectIpOffer {
+                    ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                    ports: DirectPorts::from_dual(bound_port, bound_udp_port.get()).unwrap(),
+                }],
                 hostnames: vec![
                     DirectHostnameOffer::new(
                         DirectHostname::parse_exact("Workstation.Example").unwrap(),
-                        DirectPorts::from_tcp(bound_port).unwrap(),
+                        DirectPorts::from_dual(bound_port, bound_udp_port.get()).unwrap(),
                     ),
                     DirectHostnameOffer::new(
                         DirectHostname::parse_exact("Edge.Example").unwrap(),
@@ -1063,6 +1068,8 @@ mod tests {
         )
         .with_direct_address_scanner(scanner.clone())
         .with_direct_address_refresh_interval(Duration::from_secs(60));
+        // Explicitly simulate Phase 1 TCP-only advertisement mode.
+        serving.set_advertise_direct_quic(false);
 
         serving
             .adopt(ServingSettings {

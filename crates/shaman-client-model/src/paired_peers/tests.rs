@@ -22,6 +22,7 @@ fn laptop(grant: PeerGrant) -> Peer {
         name: "laptop".to_owned(),
         behind: false,
         connected: false,
+        active_paths: Vec::new(),
         paired_at: before(3 * DAY),
         last_seen_at: before(2 * HOUR),
         grant: grant.into(),

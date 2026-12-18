@@ -166,6 +166,7 @@
     private let lanDiscoveryListeners = Listeners<LanDiscoveryDirective>()
     /// Remotes currently running an explicit synthetic connectivity check.
     private let checkingRemotes = Mutex<Set<String>>([])
+    private let checkedRemotes = Mutex<Set<String>>([])
     /// Number of synthetic connectivity checks executed (for unit-test coalescing assertions).
     let connectivityCheckCount = Atomic<Int>(0)
     /// The Remotes held that read Unreachable, and why.
@@ -1014,6 +1015,7 @@
       tellServers()
       try? await Task.sleep(for: .milliseconds(40))
       checkingRemotes.withLock { _ = $0.remove(remote) }
+      checkedRemotes.withLock { _ = $0.insert(remote) }
       tellServers()
     }
 
@@ -1023,6 +1025,7 @@
       let standings = relayStandings.withLock { $0 }
       let relayed = relayed.withLock { $0 }
       let checking = checkingRemotes.withLock { $0 }
+      let checked = checkedRemotes.withLock { $0 }
       let lan = lanDiscoveryState.withLock { $0 }
       let (discoveryStatus, discoveryRemedy): (String, String?) =
         switch lan.permission {
@@ -1050,6 +1053,9 @@
           accessSummary == "Paused"
           ? "Access is paused on that server. Ask its owner to resume access there." : nil
         row.checking = checking.contains(held.remote)
+        if checked.contains(held.remote) {
+          row.connection.lastCheckAge = "just now"
+        }
         if relayed.contains(held.name) {
           row.ways.append(Self.relayWay(standings[Self.relay]))
         }
@@ -1431,10 +1437,26 @@
       }
     }
 
+    private static func defaultConnection(carrying: String? = "Direct · QUIC") -> ServerConnectionDetails {
+      let active = carrying.map { ["\($0) (selected work)"] } ?? []
+      let history = carrying.map { ["just now · remote-1 · connected · \($0)"] } ?? []
+      return ServerConnectionDetails(
+        selectedWorkPath: carrying,
+        activeConnections: active,
+        validatedBackup: nil,
+        attempts: [],
+        lastCheckAge: nil,
+        diagnosticNote: nil,
+        historyLines: history,
+        redactedHistoryCopy: history.isEmpty
+          ? "No connectivity transitions recorded in the last 15 minutes."
+          : history.joined(separator: "\n"))
+    }
+
     private static func workstation(named name: String) -> ServerRow {
       ServerRow(
         remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full", accessRemedy: nil,
-        checking: false, wrongPinNote: nil,
+        checking: false, wrongPinNote: nil, connection: defaultConnection(),
         ways: [
           WayRow(address: "192.168.1.20:7791", state: .answering, words: "answering", login: nil),
           WayRow(address: "100.64.0.7:7791", state: .notAnswering, words: "not answering", login: nil),
@@ -1454,7 +1476,7 @@
     private static let scratch = ServerRow(
       remote: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", name: "scratch",
       fingerprint: "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9", access: "Full",
-      accessRemedy: nil, checking: false, wrongPinNote: nil,
+      accessRemedy: nil, checking: false, wrongPinNote: nil, connection: defaultConnection(carrying: nil),
       ways: [WayRow(address: "192.168.1.50:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "scratch"),
       identityAlgorithm: "P-256 with ML-DSA-65",
@@ -1464,7 +1486,7 @@
     private static let laptop = ServerRow(
       remote: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", name: "laptop",
       fingerprint: "5d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9e2b4d6f8a0c1e3b5d", access: "Full",
-      accessRemedy: nil, checking: false, wrongPinNote: nil,
+      accessRemedy: nil, checking: false, wrongPinNote: nil, connection: defaultConnection(),
       ways: [WayRow(address: "100.84.12.7:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "laptop"),
       identityAlgorithm: "ML-DSA-87",
@@ -1474,7 +1496,7 @@
     private static let homelab = ServerRow(
       remote: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", name: "homelab",
       fingerprint: "e2b4d6f8a0c1e3b55d1e8f0a2c4b6d8e0f1a3c5e7b9d2f4a6c8e0b1d3f5a7c9a", access: "Full",
-      accessRemedy: nil, checking: false, wrongPinNote: nil,
+      accessRemedy: nil, checking: false, wrongPinNote: nil, connection: defaultConnection(carrying: "Direct · TCP"),
       ways: [WayRow(address: "192.168.1.40:7791", state: .answering, words: "answering", login: nil)],
       removal: removal(of: "homelab"),
       identityAlgorithm: "ML-DSA-87",

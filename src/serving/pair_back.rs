@@ -3182,13 +3182,14 @@ mod tests {
         }]);
         let _ = a.refresh_direct_addresses().await;
 
-        // Already-issued strings remain FIXED to what was offered at issuance.
+        // Already-issued strings remain FIXED to what was offered at issuance
+        // (Phase 2 emits actual matching TCP and UDP ports by default).
         let decoded_bound_v1 = parse_staged_invite_v2(&bound_v1).unwrap();
         assert_eq!(
             decoded_bound_v1.ways[0],
             StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
                 ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-                ports: DirectPorts::from_tcp(first_port).unwrap(),
+                ports: DirectPorts::from_dual(first_port, first_port).unwrap(),
                 provenance: IpProvenance::Automatic,
             }))
         );
@@ -3216,7 +3217,7 @@ mod tests {
             decoded_bound_v2.ways[0],
             StagedWay::Direct(StagedDirectWay::Ip(DirectIpEndpoint {
                 ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
-                ports: DirectPorts::from_tcp(first_port).unwrap(),
+                ports: DirectPorts::from_dual(first_port, first_port).unwrap(),
                 provenance: IpProvenance::Automatic,
             }))
         );
@@ -3516,30 +3517,38 @@ mod tests {
         let b_pin = b.identity_key().fingerprint_pin().await.unwrap();
         let id = offered_to(&a, b_pin);
 
-        // Even if a caller supplies a persistent HostnameSpec with an explicit
-        // UDP port, Phase 1 staged_offerable_ways strips UDP and emits TCP-only.
+        // Phase 2 emits actual dual-port ways by default, preserving explicit
+        // UDP port overrides on persistent hostnames.
         let dual_spec = HostnameSpec::parse("edge.example:8443")
             .unwrap()
             .with_explicit_udp(NonZeroU16::new(9443).unwrap())
             .unwrap();
         let offer = a
             .pair_back
-            .staged_offerable_ways(false, &[dual_spec])
+            .staged_offerable_ways(false, std::slice::from_ref(&dual_spec))
             .expect("build staged offer");
-        assert!(
-            offer.ways.iter().all(|way| !matches!(
-                way,
-                StagedWay::Direct(direct) if direct.ports().has_udp()
-            )),
-            "Phase 1 staged offer must never emit dual-port ways"
-        );
         assert!(offer.ways.iter().any(|way| matches!(
             way,
             StagedWay::Direct(StagedDirectWay::Hostname(ep))
                 if ep.host.display() == "edge.example"
                     && ep.ports.tcp.get() == 8443
-                    && ep.ports.udp.is_none()
+                    && ep.ports.udp.map(NonZeroU16::get) == Some(9443)
         )));
+
+        // Disabling direct QUIC advertisement strips UDP ports back to TCP-only.
+        a.set_advertise_direct_quic(false);
+        let tcp_only_offer = a
+            .pair_back
+            .staged_offerable_ways(false, &[dual_spec])
+            .expect("build TCP-only staged offer");
+        assert!(
+            tcp_only_offer.ways.iter().all(|way| !matches!(
+                way,
+                StagedWay::Direct(direct) if direct.ports().has_udp()
+            )),
+            "TCP-only mode must strip dual-port ways"
+        );
+        a.set_advertise_direct_quic(true);
 
         let (_, bound) = a
             .pair_back

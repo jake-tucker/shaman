@@ -748,6 +748,7 @@ impl Served {
             .with_journal_poll(Duration::from_millis(10))
             .with_runtime_timings(RuntimeTimings {
                 reconnect_grace,
+                unreachable_after: reconnect_grace.saturating_mul(3),
                 tick: Duration::from_millis(5),
             });
         let start = ServerStart::spawn(

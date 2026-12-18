@@ -328,7 +328,11 @@ pub enum RuntimeEvent {
         request_id: uuid::Uuid,
         result: Result<Box<InsightsReport>, MetricsReadRefusal>,
     },
-    /// One Origin's loss has outlived its grace.
+    /// One Remote Origin's loss has outlived the 1-second silent window and
+    /// shows subdued `"Reconnecting"`.
+    ReconnectingElapsed(Outlook),
+    /// One Origin's loss has outlived its grace (3 s for Remotes, 1 s for
+    /// Local).
     GraceElapsed(Outlook),
     /// An opening Session still loading is to say so.
     OpeningLoadingDelayElapsed,

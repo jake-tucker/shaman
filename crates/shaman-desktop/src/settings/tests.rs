@@ -6123,3 +6123,123 @@ fn visual_display_setting_edits_and_resets_from_transcript_tab() {
         vec![SettingMutation::VisualsDisplay { value: None }]
     );
 }
+
+#[test]
+fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_copy() {
+    use crate::settings::serving::{SUMMARY_UDP_KEY, SUMMARY_WARNINGS_KEY, remote_part_key};
+    use shaman_protocol::{
+        ActiveConnectionDetail, ConnectivityTransitionKind, ListenerState, RedactedHistoryEntry,
+        Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot, RemoteDiagnosticReason,
+        RemoteStatus, ServingForwardingWarning, ServingPathKind, ServingSettings, UdpBindStatus,
+        Way,
+    };
+
+    let (mut rt, _replies) = attached_window(Platform::Mac);
+    let mut snapshot = SettingsSnapshot::default();
+    snapshot.settings.serving = ServingSettings {
+        enabled: true,
+        listener: true,
+        port: 7443,
+        udp_port: shaman_protocol::ServingUdpPort::Auto,
+        bind_address: "::".parse().unwrap(),
+        relays: Vec::new(),
+        hostnames: vec!["studio.home.arpa".to_owned()],
+        discovery: true,
+    };
+    land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
+    land(
+        &mut rt,
+        server(ManagedEvent::ServingListener(ListenerState::Open {
+            address: "[::]:7443".parse().unwrap(),
+        })),
+    );
+    let remote = Remote {
+        name: "studio".to_owned(),
+        fingerprint: "a".repeat(64),
+        ways: vec![Way::Direct("192.168.1.20:7443".parse().unwrap())],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+    };
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+
+    rt.update(|window, tx| window.open_settings(tx));
+    rt.frame(0.0);
+    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    rt.frame(0.0);
+
+    rt.update(|w, _| {
+        w.settings.serving.set_udp_standing_for_test(
+            UdpBindStatus::Failed {
+                requested_port: Some(8443),
+                reason: "address in use".to_owned(),
+            },
+            vec![ServingForwardingWarning::ExplicitUdpBindFailed {
+                requested_port: 8443,
+                reason: "address in use".to_owned(),
+            }],
+        );
+        w.settings
+            .serving
+            .set_connectivity_for_test(RemoteConnectivitySnapshot {
+                remote: "studio".to_owned(),
+                selected_work_path: Some(ServingPathKind::DirectQuic),
+                connections: vec![
+                    ActiveConnectionDetail {
+                        path: ServingPathKind::DirectQuic,
+                        connections: 1,
+                        carrying_selected_work: true,
+                        this_device_carrier: None,
+                        remote_carrier: None,
+                    },
+                    ActiveConnectionDetail {
+                        path: ServingPathKind::DirectTcp,
+                        connections: 1,
+                        carrying_selected_work: false,
+                        this_device_carrier: None,
+                        remote_carrier: None,
+                    },
+                ],
+                validated_backup: None,
+                attempts: vec![RemoteAttemptDetail {
+                    label: "Trying direct HTTP/3".to_owned(),
+                }],
+                last_check_age_ms: Some(12_000),
+                udp_suppressed: true,
+                diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+                history: vec![RedactedHistoryEntry {
+                    elapsed_ms: 4_000,
+                    remote_slot: 1,
+                    transition: ConnectivityTransitionKind::UdpSuppressed,
+                    path: Some(ServingPathKind::DirectTcp),
+                    reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+                    repeat_count: 2,
+                }],
+                redacted_history_copy: String::new(),
+            });
+    });
+    rt.frame(0.0);
+
+    assert!(text_of(&rt, SUMMARY_UDP_KEY).contains("failed to bind fixed UDP port 8443"));
+    assert!(text_of(&rt, SUMMARY_WARNINGS_KEY).contains("TCP remains open"));
+
+    scroll_list_to(&mut rt, &remote_part_key("studio", "details-toggle"));
+    settled(&mut rt);
+    press(&mut rt, &remote_part_key("studio", "details-toggle"));
+    rt.frame(0.0);
+
+    assert!(text_of(&rt, &remote_part_key("studio", "selected-work")).contains("Direct · QUIC"));
+    let active = text_of(&rt, &remote_part_key("studio", "connections"));
+    assert!(active.contains("Direct · QUIC") && active.contains("Direct · TCP"));
+    assert!(text_of(&rt, &remote_part_key("studio", "attempts")).contains("Trying direct HTTP/3"));
+    assert!(text_of(&rt, &remote_part_key("studio", "check-age")).contains("Checked 12s ago"));
+    let diag = text_of(&rt, &remote_part_key("studio", "diagnostic"));
+    assert!(diag.contains("UDP didn't answer"), "{diag}");
+    assert!(!diag.to_ascii_lowercase().contains("firewall"), "{diag}");
+    let history = text_of(&rt, &remote_part_key("studio", "history"));
+    assert!(history.contains("UDP didn't answer"), "{history}");
+    assert!(!history.contains("studio"), "{history}");
+    assert!(!history.contains("192.168."), "{history}");
+}

@@ -46,9 +46,12 @@ use crate::{
 /// How long the runtime's own timers run, which a test sets to milliseconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeTimings {
-    /// How long an Origin's loss is held back from the reader before
-    /// [`RuntimeEvent::GraceElapsed`] says it is theirs to see.
+    /// How long an Origin's loss is held back before showing subdued
+    /// `"Reconnecting"` for Remotes (or presenting Local loss) (default 1 s).
     pub reconnect_grace: Duration,
+    /// How long a Remote Origin's loss waits without a usable connection before
+    /// showing `"Unreachable"` via [`RuntimeEvent::GraceElapsed`] (default 3 s).
+    pub unreachable_after: Duration,
     /// How often [`RuntimeEvent::Tick`] comes while the Client is ticking.
     pub tick: Duration,
 }
@@ -56,7 +59,8 @@ pub struct RuntimeTimings {
 impl Default for RuntimeTimings {
     fn default() -> Self {
         Self {
-            reconnect_grace: Duration::from_secs(1),
+            reconnect_grace: shaman_protocol::DEFAULT_RECONNECTING_AFTER,
+            unreachable_after: shaman_protocol::DEFAULT_UNREACHABLE_AFTER,
             tick: Duration::from_millis(32),
         }
     }
@@ -108,9 +112,10 @@ pub struct Runtime<C: Client> {
     thumbnailed: UnboundedReceiver<ThumbnailArrival<C>>,
     answers: UnboundedSender<C::Answer>,
     answered: UnboundedReceiver<C::Answer>,
-    /// One grace period per Origin presently recovering, in the order they
-    /// were armed — which is the order they come due, every grace being the
-    /// same length.
+    /// One 1-second `"Reconnecting"` timer per recovering Remote Origin.
+    reconnecting: Vec<(Outlook, Pin<Box<Sleep>>)>,
+    /// One grace period per Origin presently recovering (1 s for Local, 3 s
+    /// for Remotes).
     grace: Vec<(Outlook, Pin<Box<Sleep>>)>,
     /// The opening Session's one-shot quiet-period wakeup, with its deadline.
     opening_loading: Option<(Instant, Pin<Box<Sleep>>)>,
@@ -218,6 +223,7 @@ enum Settling {
 /// Where the runtime's next event comes from.
 enum Source<C: Client> {
     Lifecycle(Option<ManagedEvent>),
+    Reconnecting(Outlook),
     Grace(Outlook),
     OpeningLoading,
     TreeLoading,
@@ -257,6 +263,7 @@ impl<C: Client> Runtime<C> {
             thumbnailed,
             answers,
             answered,
+            reconnecting: Vec::new(),
             grace: Vec::new(),
             opening_loading: None,
             tree_loading: None,
@@ -337,6 +344,7 @@ impl<C: Client> Runtime<C> {
         loop {
             let source = tokio::select! {
                 event = self.managed.next() => Source::Lifecycle(event),
+                outlook = wait_for_reconnect_grace(&mut self.reconnecting) => Source::Reconnecting(outlook),
                 outlook = wait_for_reconnect_grace(&mut self.grace) => Source::Grace(outlook),
                 () = wait_for_deadline(&mut self.opening_loading) => Source::OpeningLoading,
                 () = wait_for_deadline(&mut self.tree_loading) => Source::TreeLoading,
@@ -661,10 +669,26 @@ impl<C: Client> Runtime<C> {
         self.tasks
             .abort_unawaited_visual_exports(&wants.visual_exports);
         sync_reconnect_grace(
-            &mut self.grace,
-            &wants.awaiting_grace,
+            &mut self.reconnecting,
+            &wants.awaiting_reconnecting,
             self.timings.reconnect_grace,
         );
+        // Local uses `reconnect_grace` (1 s); Remotes use `unreachable_after` (3 s).
+        self.grace
+            .retain(|(armed, _)| wants.awaiting_grace.contains(armed));
+        for outlook in &wants.awaiting_grace {
+            if self.grace.iter().any(|(armed, _)| armed == outlook) {
+                continue;
+            }
+            let delay = if *outlook == Outlook::Local {
+                self.timings.reconnect_grace
+            } else {
+                self.timings.unreachable_after
+            };
+            self.grace
+                .push((outlook.clone(), Box::pin(tokio::time::sleep(delay))));
+        }
+        self.grace.sort_by_key(|(_, sleep)| sleep.deadline());
         sync_deadline(&mut self.opening_loading, wants.opening_loading);
         sync_deadline(&mut self.tree_loading, wants.tree_loading);
         sync_deadline(&mut self.notification_hold, wants.notification_hold);
@@ -685,6 +709,10 @@ impl<C: Client> Runtime<C> {
             Source::Lifecycle(event) => {
                 let event = event.ok_or_else(|| anyhow!("managed client stopped unexpectedly"))?;
                 Some(self.lifecycle(event))
+            }
+            Source::Reconnecting(outlook) => {
+                self.reconnecting.retain(|(armed, _)| armed != &outlook);
+                Some(Event::Runtime(RuntimeEvent::ReconnectingElapsed(outlook)))
             }
             Source::Grace(outlook) => {
                 self.grace.retain(|(armed, _)| armed != &outlook);

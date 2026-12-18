@@ -77,6 +77,7 @@ impl DrivenClient {
         };
         let timings = RuntimeTimings {
             reconnect_grace: Duration::from_millis(10),
+            unreachable_after: Duration::from_millis(30),
             tick: Duration::from_millis(10),
         };
         let runtime = Runtime::new(managed, HeadlessClient, whereabouts, timings);
@@ -98,6 +99,7 @@ impl DrivenClient {
 
     fn wants(&self) -> Wants {
         Wants {
+            awaiting_reconnecting: self.model.connection().origins_awaiting_reconnecting(),
             awaiting_grace: self.model.connection().origins_awaiting_grace(),
             opening_loading: self.model.open().loading_deadline(),
             ..Wants::default()

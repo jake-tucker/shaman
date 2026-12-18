@@ -2430,7 +2430,8 @@ async fn started(
                 crate::serving::AWAITED_BODY_BYTES,
             )
             .with_direct_proxies(timings.direct_proxies.clone())
-            .with_wsl_transport(wsl_transport.clone());
+            .with_wsl_transport(wsl_transport.clone())
+            .with_direct_quic_dialer(Arc::new(shaman_quic::DirectH3Dialer::default()));
             Ok(redeemer)
         },
         timings.invite_ttl,

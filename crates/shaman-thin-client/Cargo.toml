@@ -30,6 +30,7 @@ shaman-icons = { path = "../shaman-icons" }
 shaman-identity = { path = "../shaman-identity" }
 shaman-pairing = { path = "../shaman-pairing" }
 shaman-protocol = { path = "../shaman-protocol" }
+shaman-quic = { path = "../shaman-quic" }
 # What takes the escape sequences out of a command's output, which a phone draws plain.
 shaman-text = { path = "../shaman-text" }
 anyhow = "1.0.99"

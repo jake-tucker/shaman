@@ -467,6 +467,12 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             said.access
                 .map(|access| crate::restricted::pill(access, kit).key(key("access"))),
         )
+        .children((!said.active_paths.is_empty()).then(|| {
+            text(said.active_paths.join(" · "))
+                .key(key("paths"))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Success))
+        }))
         .children(said.paired.map(|paired| {
             text(paired)
                 .key(key("paired"))
