@@ -653,6 +653,26 @@ impl ProofVerifier {
         Ok(result)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn verify_v3(
+        &self,
+        challenge: shaman_relay_protocol::v3::Challenge,
+        proof: shaman_relay_protocol::v3::ServerMessage,
+        deadline: Duration,
+    ) -> Result<shaman_relay_protocol::v3::Verified, shaman_relay_protocol::Refusal> {
+        let outcome = self
+            .run_bounded(deadline, move || challenge.verify(&proof))
+            .await
+            .map_err(|_| shaman_relay_protocol::Refusal::Unavailable)?;
+        let counter = if outcome.is_ok() {
+            &self.metrics.succeeded
+        } else {
+            &self.metrics.invalid_proof
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
+        outcome
+    }
+
     /// Verifies an `unstable-2` identity proof within the bounded post-upgrade
     /// concurrency and queue limits.
     pub(crate) async fn verify_v2(

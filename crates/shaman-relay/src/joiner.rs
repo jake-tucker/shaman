@@ -37,6 +37,8 @@ struct State<T> {
     waiting: HashMap<Vec<u8>, Vec<WaitingOn>>,
     /// The joins asked and not yet taken up, by their names.
     asked: HashMap<Vec<u8>, Asked<T>>,
+    #[cfg(test)]
+    packet_requests: HashMap<Vec<u8>, usize>,
 }
 
 /// One connection a Server waits on, by its number, with what tells it of
@@ -94,6 +96,57 @@ pub(crate) struct Asking<T> {
     pub(crate) taken_up: oneshot::Receiver<T>,
 }
 
+impl<T> State<T> {
+    fn asked_of(&self, key: &[u8]) -> usize {
+        let count = self
+            .asked
+            .values()
+            .filter(|asked| asked.server_key == key)
+            .count();
+        #[cfg(test)]
+        let count = count + self.packet_requests.get(key).copied().unwrap_or_default();
+        count
+    }
+}
+
+/// Packet and byte reaches draw on the same destination allowance, but
+/// their handles and waiting sockets can never be interchanged.
+#[cfg(test)]
+pub(crate) struct PacketRequest<T> {
+    state: Arc<Mutex<State<T>>>,
+    key: Vec<u8>,
+}
+
+#[cfg(test)]
+impl<T> Drop for PacketRequest<T> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.state);
+        let count = state
+            .packet_requests
+            .get_mut(&self.key)
+            .expect("reserved request");
+        *count -= 1;
+        if *count == 0 {
+            state.packet_requests.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+impl<T> Joiner<T> {
+    pub(crate) fn reserve_packet(&self, key: &[u8]) -> Option<PacketRequest<T>> {
+        let mut state = lock(&self.state);
+        if state.asked_of(key) >= JOINS_ASKED_PER_SERVER {
+            return None;
+        }
+        *state.packet_requests.entry(key.to_vec()).or_default() += 1;
+        Some(PacketRequest {
+            state: self.state.clone(),
+            key: key.to_vec(),
+        })
+    }
+}
+
 impl<T> Joiner<T> {
     pub(crate) fn new() -> Self {
         Self {
@@ -101,6 +154,8 @@ impl<T> Joiner<T> {
                 next_waiting: 0,
                 waiting: HashMap::new(),
                 asked: HashMap::new(),
+                #[cfg(test)]
+                packet_requests: HashMap::new(),
             })),
         }
     }
@@ -145,11 +200,7 @@ impl<T> Joiner<T> {
         let name = fresh_name();
         let (taker, taken_up) = oneshot::channel();
         let mut state = lock(&self.state);
-        let asked_of_it = state
-            .asked
-            .values()
-            .filter(|asked| asked.server_key == server_key)
-            .count();
+        let asked_of_it = state.asked_of(server_key);
         if asked_of_it >= JOINS_ASKED_PER_SERVER {
             return Err(NotAsked::Busy);
         }
