@@ -117,7 +117,7 @@ impl Owner {
         })
     }
 
-    fn websocket(&self, bytes: &[u8], relay: &Relay) -> Result<bool, Refusal> {
+    pub(super) fn websocket(&self, bytes: &[u8], relay: &Relay) -> Result<bool, Refusal> {
         let standing = relay.standing.try_lock().ok();
         self.with_association(|pair, gateway| {
             let udp = gateway.as_deref().zip(udp::now(relay)).filter(|_| {
@@ -125,7 +125,12 @@ impl Owner {
                     .as_ref()
                     .is_some_and(|s| check_standing(relay, s, self.account).is_ok())
             });
-            pair.forward(self.leg, Carrier::Websocket, bytes, udp)
+            pair.forward(
+                self.leg,
+                Carrier::Websocket,
+                bytes,
+                udp.map(|(gateway, now)| (gateway, self.account, now)),
+            )
         })
     }
 
@@ -149,6 +154,7 @@ impl Owner {
 pub(crate) struct Timings {
     pub(crate) age: Duration,
     pub(crate) idle: Duration,
+    pub(crate) udp_maintenance: Duration,
 }
 
 impl Default for Timings {
@@ -156,6 +162,7 @@ impl Default for Timings {
         Self {
             age: Duration::from_millis(250),
             idle: Duration::from_secs(15),
+            udp_maintenance: Duration::from_secs(1),
         }
     }
 }
@@ -382,7 +389,7 @@ pub(super) async fn joined(
     let budget = relay.send_timeout;
     let owner = socket.owner(recovery);
     let receive = async {
-        let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+        let mut maintenance = tokio::time::interval(timings.udp_maintenance);
         maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let result = tokio::select! {
@@ -491,7 +498,7 @@ impl Association {
         leg: Leg,
         carrier: Carrier,
         bytes: &[u8],
-        udp: Option<(&udp::Gateway, u64)>,
+        udp: Option<(&udp::Gateway, i64, u64)>,
     ) -> Result<bool, Refusal> {
         let (owner, peer, sender) = match leg {
             Leg::Caller => (&self.caller, &mut self.server, &mut self.entry.joining),
@@ -504,11 +511,14 @@ impl Association {
         if peer.lost.is_some() {
             return Ok(false);
         }
-        if let Some((gateway, now)) = udp
-            && gateway.send(&mut peer.control, bytes, now).is_some()
-        {
-            sender.forwarded(bytes.len() as u64);
-            return Ok(true);
+        if let Some((gateway, account, now)) = udp {
+            let sent = gateway.send(&mut peer.control, bytes, now);
+            // Even a failed write spends a nonce.
+            gateway.rotate_if_due(peer, account, now);
+            if sent.is_some() {
+                sender.forwarded(bytes.len() as u64);
+                return Ok(true);
+            }
         }
         let queue = &mut peer.outbound;
         if queue.packets.len() == CAPACITY {

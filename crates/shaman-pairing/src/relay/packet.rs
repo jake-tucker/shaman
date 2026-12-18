@@ -29,13 +29,19 @@ type Result<T> = std::result::Result<T, Refusal>;
 const CAPACITY: usize = 32;
 type Packet = (Instant, Bytes);
 
+#[derive(Clone, Copy)]
+struct UdpTimings {
+    interval: Duration,
+    size_recheck: Duration,
+}
+
 pub struct PacketDialer<'a> {
     dialer: &'a PqDialer,
     address: &'a str,
     budget: Duration,
     age: Duration,
     recovery_grace: Duration,
-    udp_interval: Duration,
+    udp: UdpTimings,
 }
 
 impl<'a> PacketDialer<'a> {
@@ -46,12 +52,22 @@ impl<'a> PacketDialer<'a> {
             budget,
             age: Duration::from_millis(250),
             recovery_grace: Duration::from_secs(15),
-            udp_interval: Duration::from_millis(250),
+            // Each round trip consumes two of eight echo inputs per second.
+            // Leave room for immediate grant validation and timer jitter.
+            udp: UdpTimings {
+                interval: Duration::from_millis(500),
+                size_recheck: Duration::from_secs(2),
+            },
         }
     }
 
     pub fn with_udp_check_interval(mut self, interval: Duration) -> Self {
-        self.udp_interval = interval.clamp(Duration::from_millis(1), Duration::from_secs(1));
+        self.udp.interval = interval.clamp(Duration::from_millis(1), Duration::from_secs(1));
+        self
+    }
+
+    pub fn with_udp_size_recheck(mut self, interval: Duration) -> Self {
+        self.udp.size_recheck = interval;
         self
     }
 
@@ -214,7 +230,7 @@ impl<'a> PacketDialer<'a> {
             let (carrier, changes) = udp::channel(self.address);
             let driver = Driver {
                 changes,
-                udp_interval: self.udp_interval,
+                udp: self.udp,
                 terminated: terminated.clone(),
                 connection,
                 incoming,
@@ -225,6 +241,7 @@ impl<'a> PacketDialer<'a> {
             };
             let task = tokio::spawn(async move { (driver.run(selected).await, Instant::now()) });
             let leg = PacketLeg {
+                udp: self.udp,
                 carrier,
                 terminated,
                 validating,
@@ -312,6 +329,7 @@ impl PacketWait {
 /// Lossy, bounded queues on both sides of the WebSocket. Neither a slow
 /// consumer nor a full transmit queue can block a control reply.
 pub struct PacketLeg {
+    udp: UdpTimings,
     carrier: PacketCarrier,
     terminated: Arc<AtomicBool>,
     validating: bool,
@@ -343,6 +361,8 @@ impl PacketLeg {
         let address = self.address.clone();
         let dialer = self.dialer.clone();
         PacketDialer::new(&dialer, &address, self.budget)
+            .with_udp_check_interval(self.udp.interval)
+            .with_udp_size_recheck(self.udp.size_recheck)
             .with_max_age(self.age)
             .with_recovery_grace(self.recovery_grace)
             .reprove(&signer, self, || {})
@@ -436,7 +456,7 @@ impl Drop for PacketLeg {
 
 struct Driver {
     changes: udp::Changes,
-    udp_interval: Duration,
+    udp: UdpTimings,
     terminated: Arc<AtomicBool>,
     connection: Connection,
     incoming: mpsc::Sender<Packet>,
@@ -455,7 +475,7 @@ impl Driver {
         let mut changes = self.changes;
         let mut udp = udp::Path::default();
         let mut negotiating = true;
-        let mut refresh = tokio::time::interval(self.udp_interval);
+        let mut refresh = tokio::time::interval(self.udp.interval);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut outgoing = self.outgoing;
         let mut release = self.release;
@@ -492,7 +512,7 @@ impl Driver {
                         continue;
                     }
                     _ = refresh.tick(), if udp.enabled() && !releasing => {
-                        udp.check(&mut control, &replies)?;
+                        udp.check(&mut control, &replies, self.udp.size_recheck)?;
                         continue;
                     }
                     input = async {
@@ -547,6 +567,7 @@ impl Driver {
                             R::Credentials { grant } => {
                                 refresh.reset();
                                 udp.grant(grant, &mut control, &replies)?;
+                                udp.check(&mut control, &replies, self.udp.size_recheck)?;
                             }
                             R::Pong { .. } => {
                                 negotiating = false;

@@ -138,14 +138,19 @@ impl Path {
         self.relay = Some(SocketAddr::new(ip, grant.port.get()));
         self.unanswered = 0;
         self.checked = None;
-        self.check(control, queue)
+        Ok(())
     }
 
     pub(super) fn enabled(&self) -> bool {
         self.relay.is_some() && self.port.is_some()
     }
 
-    pub(super) fn check(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
+    pub(super) fn check(
+        &mut self,
+        control: &mut Control,
+        queue: &mpsc::Sender<S>,
+        size_recheck: Duration,
+    ) -> Result<()> {
         // Retry during setup while all work still uses WebSocket. Once
         // carrying data, a missed round trip must not strand the stream.
         if self.unanswered >= 3 || (self.checked.is_some() && self.unanswered != 0) {
@@ -155,9 +160,7 @@ impl Path {
             // Port replacement always withdraws the grant first.
             self.unanswered += 1;
             let now = now();
-            if self
-                .checked
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+            if self.checked.is_some_and(|at| at.elapsed() < size_recheck)
                 && control.data_path(now) == Some(addr)
             {
                 control.begin_echo(addr, 1, now, |wire| port.send(addr, wire));

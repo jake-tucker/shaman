@@ -143,7 +143,7 @@ datagram. The 16-byte clear header is the entire AEAD associated data.
 
 Reserve 0x10â€“0x1f for this format, disjoint from QUIC with fixed bit set
 and from long headers. Keep fixed-bit greasing off on shared sockets.
-Types 0x11–0x18 carry return-path and size checks. Drop invalid input without trying another parser.
+Types 0x11-0x18 carry return-path and size checks. Drop invalid input without trying another parser.
 Draw 88 random bits from the OS on every issue. Reserve by atomic insert in
 one shared table for the listener across shards, failing after eight
 collisions. The hint identifies only a candidate account, association, leg
@@ -199,7 +199,7 @@ Expire size evidence at five seconds. A short exchange cannot renew it.
 Discard it on a changed validated tuple, network, owner or grant. Keep
 using WebSocket during initial checks. The staged endpoint retries up to
 three times, then withdraws. On a working leg it checks reachability
-every 250 ms, repeating the full check every two seconds. Withdraw on
+every 500 ms, repeating the full check every two seconds. Withdraw on
 a missed round trip. Explicit withdrawal uses an ordered ping and pong
 to confirm retirement. Replacement requires a new offer and fresh keys.
 The staging adapter accepts only literal grant addresses permitted by

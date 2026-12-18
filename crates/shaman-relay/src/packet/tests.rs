@@ -1263,9 +1263,27 @@ async fn revocation_cuts_a_lost_leg_immediately_even_if_the_identity_logs_in_aga
 }
 
 enum EndOfGrant {
+    ReplaceListener,
+    Status,
+    Rotate,
     Cut,
     Loss,
     Lapse,
+}
+
+#[tokio::test]
+async fn udp_listener_replacement_withdraws_old_namespace_on_the_control_timer() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::ReplaceListener).await;
+}
+
+#[tokio::test]
+async fn udp_status_counts_only_observed_ingress_in_json_and_text() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::Status).await;
+}
+
+#[tokio::test]
+async fn udp_listener_rotates_on_the_packet_that_reaches_the_failure_margin() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::Rotate).await;
 }
 
 #[tokio::test]
@@ -1274,12 +1292,12 @@ async fn udp_listener_replies_only_from_the_configured_port_until_cut() {
 }
 
 #[tokio::test]
-async fn udp_listener_stops_on_owner_loss() {
+async fn udp_listener_recovery_fences_old_generation_and_resumes_framed() {
     exercise_listener("127.0.0.1:0", EndOfGrant::Loss).await;
 }
 
 #[tokio::test]
-async fn udp_listener_stops_on_lapsed_standing() {
+async fn udp_listener_shard_misdirection_and_revocation_leave_other_account_live() {
     exercise_listener("127.0.0.1:0", EndOfGrant::Lapse).await;
 }
 
@@ -1445,12 +1463,221 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     let fresh = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
     assert!(listener.routes.lookup(&fresh).is_some());
     match end {
+        EndOfGrant::Status => {
+            let db = dir.path().join("relay.db");
+            let status: serde_json::Value =
+                serde_json::from_str(&crate::status(&db, true).await.unwrap()).unwrap();
+            assert_eq!(
+                status["udp"],
+                serde_json::json!({
+                    "endpoint":addr,
+                    "validation":"per_leg",
+                    "fallback":"websocket",
+                    "last_data_from":{"joining":1,"serving":0}
+                })
+            );
+            assert_eq!(
+                status["websocket_legs"],
+                serde_json::json!({"joining":1,"serving":1})
+            );
+            let text = crate::status(&db, false).await.unwrap();
+            assert!(text.contains(&format!(
+                "UDP at {addr}, last data received over UDP from 1 joining, 0 serving"
+            )));
+            relay.packets.cut_account(caller.account);
+        }
+        EndOfGrant::ReplaceListener => {
+            use axum::extract::ws::Message;
+            use shaman_relay_protocol::v3::Frame;
+            let socket = UdpSocket::bind(bind).await.unwrap();
+            let next = socket.local_addr().unwrap();
+            let replacement = udp::Listener::new(socket);
+            let _installed = replacement.install(
+                &relay,
+                next.ip().to_string(),
+                next.port().try_into().unwrap(),
+            );
+            // The old listener still exists, but can no longer answer or send.
+            silent(&mut listener, &fresh).await;
+            assert!(peer.websocket(b"survivor", &relay).unwrap());
+            assert_eq!(
+                call.owner(recovery)
+                    .take(Duration::MAX)
+                    .unwrap()
+                    .unwrap()
+                    .as_ref(),
+                b"survivor"
+            );
+            let (tx, mut rx) = mpsc::channel(1);
+            let sink = futures_util::sink::unfold(tx, |tx, frame| async move {
+                tx.send(frame).await.unwrap();
+                Ok(tx)
+            });
+            let pump = pump::joined(
+                (Box::pin(sink), futures_util::stream::pending()),
+                call,
+                recovery,
+                &relay,
+                pump::Timings {
+                    udp_maintenance: Duration::from_millis(5),
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(pump);
+            tokio::select! {
+                _ = &mut pump => panic!("listener replacement closed the association"),
+                frame = timeout(Duration::from_secs(2), rx.recv()) => {
+                    let Some(Message::Text(text)) = frame.unwrap() else {
+                        panic!("expected withdrawal")
+                    };
+                    assert!(matches!(R::decode(&text), Ok(R::Withdraw { format: 1 })));
+                    assert!(listener.routes.lookup(&fresh).is_none());
+                }
+            }
+        }
+        EndOfGrant::Rotate => {
+            // No control timer runs here. One bad tag already arrived
+            // before validation. A known route reaches the cipher.
+            let pending = endpoint.queue_udp(b"old key", now).unwrap();
+            let stale = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
+            let mut damaged = fresh.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            timeout(Duration::from_secs(5), async {
+                for _ in 1..2047 {
+                    client.send_to(&damaged, addr).await.unwrap();
+                    listener.receive(&relay).await.unwrap();
+                }
+                assert!(listener.routes.lookup(&fresh).is_some());
+                client.send_to(&damaged, addr).await.unwrap();
+                listener.receive(&relay).await.unwrap();
+            })
+            .await
+            .unwrap();
+            assert!(listener.routes.lookup(&fresh).is_none());
+            let reply = call.next().await.unwrap();
+            assert!(matches!(&reply, R::Credentials { grant } if grant.serial.get() == 2));
+            endpoint.relay(&reply).unwrap();
+            assert_eq!(endpoint.data_path(now), None);
+            let mut next = endpoint
+                .begin_size_check(addr, 1, now, <[u8]>::to_vec)
+                .unwrap();
+            assert!(listener.routes.lookup(&next).is_some());
+            timeout(Duration::from_secs(2), async {
+                for _ in 0..2 {
+                    client.send_to(&next, addr).await.unwrap();
+                    listener.receive(&relay).await.unwrap();
+                    let (n, source) = client.recv_from(&mut buf).await.unwrap();
+                    endpoint.receive_echo(source, 1, &buf[..n], now, |proof| next = proof.to_vec());
+                }
+                assert_eq!(endpoint.data_path(now), Some(addr));
+                let pending = endpoint.queue_udp(b"new key", now).unwrap();
+                let current = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
+                for packet in [stale, current] {
+                    client.send_to(&packet, addr).await.unwrap();
+                    listener.receive(&relay).await.unwrap();
+                }
+                assert_eq!(
+                    peer.take(Duration::MAX).unwrap().unwrap().as_ref(),
+                    b"new key"
+                );
+                assert!(peer.take(Duration::MAX).unwrap().is_none());
+            })
+            .await
+            .unwrap();
+        }
         EndOfGrant::Cut => relay.packets.cut_account(caller.account),
-        EndOfGrant::Loss => call.lost().unwrap(),
+        EndOfGrant::Loss => {
+            let old = call.owner(recovery);
+            let pending = endpoint.queue_udp(b"stale", now).unwrap();
+            let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
+            call.lost().unwrap();
+            let mut recovered = caller
+                .request(&relay, S::PacketRecover { recovery })
+                .await
+                .unwrap();
+            let Some(R::PacketRecovered { recovery: new }) = recovered.next().await else {
+                panic!("expected recovery")
+            };
+            assert!(
+                new.association == recovery.association
+                    && new.generation.get() == recovery.generation.get() + 1
+            );
+            assert!(old.forward(b"stale").is_err());
+            client.send_to(&wire, addr).await.unwrap();
+            listener.receive(&relay).await.unwrap();
+            assert!(peer.take(Duration::MAX).unwrap().is_none());
+            let owner = recovered.owner(new);
+            assert!(peer.websocket(b"fresh", &relay).unwrap());
+            assert_eq!(
+                owner.take(Duration::MAX).unwrap().unwrap().as_ref(),
+                b"fresh"
+            );
+            assert_eq!(relay.packets.status().last_udp, [0, 0]);
+            assert_eq!(running.workload_metrics().unwrap().active_joins, 1);
+        }
         EndOfGrant::Lapse => {
+            let other = Device::login(&relay, 3, "two").await;
+            let target = Device::login(&relay, 4, "two").await;
+            let mut waiting = target.wait(&relay).await;
+            let (sibling, remote, claim) = connect(&relay, &other, &target, &mut waiting).await;
+            let receiver = remote.owner(Recovery {
+                leg: Leg::Serving,
+                ..claim
+            });
+            assert_ne!(other.account, caller.account);
+            // Misdirect a real echo to the second account's live route.
+            // That shard must check its own keys before answering.
+            let mut misdirected = fresh.clone();
+            {
+                let mut locked = relay.packets.0.lock().unwrap();
+                let control = &mut locked
+                    .accounts
+                    .get_mut(&other.account)
+                    .unwrap()
+                    .associations
+                    .get_mut(&claim.association.0)
+                    .unwrap()
+                    .caller
+                    .control;
+                control.stage_udp(true).unwrap();
+                control.server(&offer).unwrap();
+                control.relay(&control.selection(&formats)).unwrap();
+                let R::Credentials { grant } = listener
+                    .routes
+                    .issue(
+                        control,
+                        other.account,
+                        "udp.example",
+                        addr.port().try_into().unwrap(),
+                        now,
+                    )
+                    .unwrap()
+                else {
+                    unreachable!()
+                };
+                misdirected[1..12].copy_from_slice(&grant.route.0);
+            }
+            assert_eq!(
+                listener.routes.lookup(&misdirected).unwrap().account,
+                other.account
+            );
+            silent(&mut listener, &misdirected).await;
             crate::admission::refuse(&relay, &relay.checks.begin("fixture", "one"))
                 .await
-                .unwrap()
+                .unwrap();
+            assert_eq!(running.workload_metrics().unwrap().active_joins, 1);
+            assert!(peer.take(Duration::MAX).is_err());
+            assert!(listener.routes.lookup(&misdirected).is_some());
+            assert!(
+                sibling
+                    .owner(claim)
+                    .websocket(b"other account", &relay)
+                    .unwrap()
+            );
+            assert_eq!(
+                receiver.take(Duration::MAX).unwrap().unwrap().as_ref(),
+                b"other account"
+            );
         }
     }
     assert!(listener.routes.lookup(&fresh).is_none());

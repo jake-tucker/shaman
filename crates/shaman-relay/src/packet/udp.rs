@@ -26,17 +26,32 @@ impl Gateway {
         account: i64,
         now: u64,
     ) -> Result<(), Refusal> {
+        // Reserve space before spending a serial. Under backpressure a
+        // packet-triggered rotation can retry on the next packet or tick.
+        let slot = owner
+            .replies
+            .try_reserve()
+            .map_err(|_| Refusal::Unavailable)?;
         match self
             .routes
             .issue(&mut owner.control, account, &self.host, self.port, now)
         {
-            Ok(frame) => owner
-                .replies
-                .try_send(frame)
-                .map_err(|_| Refusal::Unavailable),
-            Err(_) => owner.send(R::Withdraw {
-                format: shaman_relay_protocol::v3::UDP_FORMAT,
-            }),
+            Ok(frame) => {
+                slot.send(frame);
+                Ok(())
+            }
+            Err(_) => {
+                drop(slot);
+                owner.send(R::Withdraw {
+                    format: shaman_relay_protocol::v3::UDP_FORMAT,
+                })
+            }
+        }
+    }
+
+    pub(super) fn rotate_if_due(&self, owner: &mut Endpoint, account: i64, now: u64) {
+        if owner.control.udp_rekey_due(now).is_some() {
+            let _ = self.issue(owner, account, now);
         }
     }
 
@@ -143,13 +158,21 @@ impl Listener {
             if owner.control.data_path(now) == Some(source)
                 && let Some(inner) = owner.control.open_validated_udp(source, packet, now)
             {
-                let _ = pair.forward(target.leg, Carrier::Udp, &inner, Some((&gateway, now)));
+                let _ = pair.forward(
+                    target.leg,
+                    Carrier::Udp,
+                    &inner,
+                    Some((&gateway, target.account, now)),
+                );
             }
         } else {
             owner.control.relay_echo(source, packet, now, |reply| {
                 let _ = self.socket.try_send_to(reply, source);
             });
         }
+        // Includes failed authentication and echo replies. Check while
+        // standing and the exact owner are still fenced on this shard.
+        gateway.rotate_if_due(pair.owner(target.leg), target.account, now);
         Ok(())
     }
 }
