@@ -1,0 +1,217 @@
+//! Optional per-owner carrier. Only the socket driver owns the control,
+//! grant and port. QUIC continues to see the original bounded queues.
+use super::*;
+use shaman_relay_protocol::v3::Credentials;
+use std::{
+    net::SocketAddr,
+    task::{Context, Poll},
+    time::SystemTime,
+};
+
+/// One policy-bound port for a single network generation. Implementations
+/// must synchronously recheck permission on both send and receive.
+pub trait PacketPort: Send + Sync {
+    fn bind_route(&mut self, route: [u8; 11]) -> bool;
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>>;
+    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool;
+}
+
+pub(super) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(super) struct Change {
+    port: Option<Box<dyn PacketPort>>,
+    ready: oneshot::Sender<bool>,
+}
+
+pub(super) type Changes = mpsc::Receiver<Change>;
+
+#[derive(Clone)]
+pub struct PacketCarrier {
+    secure: bool,
+    tx: mpsc::Sender<Change>,
+}
+
+pub(super) fn channel(address: &str) -> (PacketCarrier, Changes) {
+    let (tx, rx) = mpsc::channel(1);
+    (
+        PacketCarrier {
+            secure: address.starts_with("https://"),
+            tx,
+        },
+        rx,
+    )
+}
+
+impl PacketCarrier {
+    /// Replace or withdraw the port. Completion means a full-sized check
+    /// succeeded (or withdrawal was acknowledged), never end-to-end validation.
+    pub async fn replace(&self, port: Option<Box<dyn PacketPort>>) -> bool {
+        if port.is_some() && !self.secure {
+            return false;
+        }
+        let (ready, rx) = oneshot::channel();
+        if self.tx.try_send(Change { port, ready }).is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Path {
+    port: Option<Box<dyn PacketPort>>,
+    relay: Option<SocketAddr>,
+    ready: Option<oneshot::Sender<bool>>,
+    unanswered: u8,
+    checked: Option<Instant>,
+}
+
+impl Path {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn acknowledge(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(true);
+        }
+    }
+
+    pub(super) fn retire(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
+        self.clear();
+        if let Some(format) = control.selected() {
+            queue_control(control, queue, S::Withdraw { format })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        change: Change,
+        control: &mut Control,
+        queue: &mpsc::Sender<S>,
+    ) -> Result<()> {
+        self.retire(control, queue)?;
+        control.stage_udp(change.port.is_some())?;
+        self.ready = Some(change.ready);
+        if change.port.is_none() {
+            // The ordered pong confirms the shard retired the old keys.
+            return queue_control(control, queue, S::Ping { id: 1 });
+        }
+        self.port = change.port;
+        queue_control(
+            control,
+            queue,
+            S::Offer {
+                formats: control.formats(),
+            },
+        )
+    }
+
+    pub(super) fn grant(
+        &mut self,
+        grant: Credentials,
+        control: &mut Control,
+        queue: &mpsc::Sender<S>,
+    ) -> Result<()> {
+        // Staging accepts literal relay addresses only. Do not resolve a
+        // hostname outside the socket owner's route and proxy policy.
+        let Some(ip) = grant.host.parse().ok().filter(|_| {
+            self.port
+                .as_mut()
+                .is_some_and(|p| p.bind_route(grant.route.0))
+        }) else {
+            self.clear();
+            return queue_control(
+                control,
+                queue,
+                S::Withdraw {
+                    format: grant.format,
+                },
+            );
+        };
+        self.relay = Some(SocketAddr::new(ip, grant.port.get()));
+        self.unanswered = 0;
+        self.checked = None;
+        self.check(control, queue)
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.relay.is_some() && self.port.is_some()
+    }
+
+    pub(super) fn check(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
+        // Retry during setup while all work still uses WebSocket. Once
+        // carrying data, a missed round trip must not strand the stream.
+        if self.unanswered >= 3 || (self.checked.is_some() && self.unanswered != 0) {
+            return self.retire(control, queue);
+        }
+        if let (Some(addr), Some(port)) = (self.relay, &self.port) {
+            // Port replacement always withdraws the grant first.
+            self.unanswered += 1;
+            let now = now();
+            if self
+                .checked
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                && control.data_path(now) == Some(addr)
+            {
+                control.begin_echo(addr, 1, now, |wire| port.send(addr, wire));
+            } else {
+                control.begin_size_check(addr, 1, now, |wire| port.send(addr, wire));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        std::future::poll_fn(|cx| self.port.as_mut().unwrap().poll_recv(cx)).await
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        control: &mut Control,
+        (source, wire): (SocketAddr, Vec<u8>),
+    ) -> Option<Bytes> {
+        if source != self.relay? {
+            return None;
+        }
+        let now = now();
+        let port = self.port.as_ref()?;
+        if wire.first() == Some(&0x10) {
+            if control.data_path(now)? != source {
+                return None;
+            }
+            return control.open_udp(&wire, now).map(Bytes::from);
+        }
+        control.receive_echo(source, 1, &wire, now, |proof| {
+            port.send(source, proof);
+        })?;
+        if control.data_path(now) == Some(source) {
+            if wire.len() == MAX_PACKET_LEN + 32 {
+                self.checked = Some(Instant::now());
+            }
+            self.unanswered = 0;
+            self.acknowledge();
+        }
+        None
+    }
+
+    pub(super) fn send(&self, control: &mut Control, bytes: &[u8]) -> bool {
+        let (Some(to), Some(port)) = (self.relay, &self.port) else {
+            return false;
+        };
+        let now = now();
+        if control.data_path(now) != Some(to) {
+            return false;
+        }
+        control
+            .queue_udp(bytes, now)
+            .and_then(|pending| control.send_udp(pending, now, |wire| port.send(to, wire)))
+            .unwrap_or(false)
+    }
+}

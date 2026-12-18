@@ -1177,12 +1177,11 @@ async fn surviving_socket_finishes_its_current_write_and_carries_the_replacement
             Ok((writes, None))
         },
     );
-    let budget = Duration::from_secs(2);
     let mut pump = std::pin::pin!(pump::joined(
         (Box::pin(sink), futures_util::stream::pending()),
         serving,
         peer,
-        budget,
+        &relay,
         pump::Timings::default()
     ));
     assert!(old.forward(&[1]).unwrap());
@@ -1310,12 +1309,18 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
         .request(&relay, S::PacketAccept { join })
         .await
         .unwrap();
-    joined(&mut serving).await;
+    let serving_recovery = joined(&mut serving).await;
+    let peer = serving.owner(serving_recovery);
     let recovery = joined(&mut call).await;
     endpoint.relay(&R::PacketJoined { recovery }).unwrap();
     let socket = UdpSocket::bind(bind).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let mut listener = udp::Listener::new(socket);
+    let _gateway = listener.install(
+        &relay,
+        addr.ip().to_string(),
+        addr.port().try_into().unwrap(),
+    );
     let client = UdpSocket::bind(bind).await.unwrap();
     let now = relay
         .clock
@@ -1382,9 +1387,10 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     }
     // The damaged copies must neither elicit a challenge nor spend the
     // authentic request's sequence.
-    let mut buf = [0; 128];
+    let mut buf = [0; 1232];
     let mut outgoing = request.clone();
-    for step in 0..2 {
+    let wrong = UdpSocket::bind(bind).await.unwrap();
+    for step in 0..4 {
         client.send_to(&outgoing, addr).await.unwrap();
         timeout(Duration::from_secs(2), listener.receive(&relay))
             .await
@@ -1398,8 +1404,43 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
         assert!(n <= outgoing.len());
         let result =
             endpoint.receive_echo(from, 1, &buf[..n], now, |proof| outgoing = proof.to_vec());
-        assert_eq!(result, (step == 1).then(|| client.local_addr().unwrap()));
+        assert_eq!(
+            result,
+            (step % 2 == 1).then(|| client.local_addr().unwrap())
+        );
+        if step == 1 {
+            let pending = endpoint.queue_udp(&[7; 1200], now).unwrap();
+            let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
+            client.send_to(&wire, addr).await.unwrap();
+            listener.receive(&relay).await.unwrap();
+            assert!(peer.take(Duration::MAX).unwrap().is_none());
+            outgoing = endpoint
+                .begin_size_check(addr, 1, now, <[u8]>::to_vec)
+                .unwrap();
+        }
     }
+    // Wrong tuple cannot spend the packet. Exact queue capacity applies
+    // to both ingress carriers and neither framing nor echo reaches QUIC.
+    assert_eq!(relay.packets.status().last_udp, [0, 0]);
+    for i in 0..33 {
+        let pending = endpoint.queue_udp(&[i; 1200], now).unwrap();
+        let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
+        if i == 0 {
+            wrong.send_to(&wire, addr).await.unwrap();
+            listener.receive(&relay).await.unwrap();
+            assert!(peer.take(Duration::MAX).unwrap().is_none());
+        }
+        client.send_to(&wire, addr).await.unwrap();
+        listener.receive(&relay).await.unwrap();
+    }
+    assert_eq!(relay.packets.status().last_udp, [1, 0]);
+    for i in 0..32 {
+        assert_eq!(
+            peer.take(Duration::MAX).unwrap().unwrap().as_ref(),
+            &[i; 1200]
+        );
+    }
+    assert!(peer.take(Duration::MAX).unwrap().is_none());
     silent(&mut listener, &request).await;
     let fresh = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
     assert!(listener.routes.lookup(&fresh).is_some());

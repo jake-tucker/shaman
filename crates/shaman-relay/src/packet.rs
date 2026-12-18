@@ -129,6 +129,7 @@ pub(crate) struct Shards(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
+    udp: Weak<udp::Gateway>,
     next: u64,
     recoveries: u64,
     accounts: HashMap<i64, Shard>,
@@ -842,6 +843,8 @@ pub(crate) struct Status {
     pub pending: usize,
     pub recovering: [usize; 2],
     pub recoveries: u64,
+    pub udp_endpoint: Option<std::net::SocketAddr>,
+    pub last_udp: [usize; 2],
 }
 
 impl Shards {
@@ -849,12 +852,15 @@ impl Shards {
         let state = self.0.lock().unwrap();
         let mut status = Status {
             recoveries: state.recoveries,
+            udp_endpoint: state.udp.upgrade().and_then(|gateway| gateway.local_addr()),
             ..Default::default()
         };
         for shard in state.accounts.values() {
             status.pending += shard.pending.len();
             status.associations += shard.associations.len();
             for association in shard.associations.values() {
+                status.last_udp[0] += usize::from(association.entry.joining.last_udp());
+                status.last_udp[1] += usize::from(association.entry.serving.last_udp());
                 status.recovering[0] += usize::from(association.caller.lost.is_some());
                 status.recovering[1] += usize::from(association.server.lost.is_some());
             }

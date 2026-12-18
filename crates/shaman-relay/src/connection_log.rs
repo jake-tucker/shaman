@@ -313,6 +313,10 @@ impl Party {
         self.forwarded(self.queued.swap(0, Ordering::Relaxed));
     }
 
+    pub(crate) fn last_udp(&self) -> bool {
+        self.carrier == Carrier::Udp
+    }
+
     pub(crate) fn carrier(&mut self, carrier: Carrier) {
         if self.carrier != carrier {
             self.carrier = carrier;
@@ -342,6 +346,7 @@ impl Party {
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Carrier {
+    Udp,
     Websocket,
     Disconnected,
 }

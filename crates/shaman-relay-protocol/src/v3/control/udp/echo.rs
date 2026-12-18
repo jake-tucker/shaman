@@ -9,7 +9,12 @@ const PROOF: u8 = 0x13;
 pub(super) const OBSERVATION: u8 = 0x14;
 pub(super) const SIZE: usize = 40;
 
+const LARGE: u8 = 4;
+pub(super) const LARGE_REQUEST: u8 = REQUEST + LARGE;
+pub(super) const LARGE_OBSERVATION: u8 = OBSERVATION + LARGE;
+
 struct Attempt {
+    offset: u8,
     remote: SocketAddr,
     network: u64,
     started: u64,
@@ -29,6 +34,9 @@ impl Attempt {
 pub(super) struct State {
     attempt: Option<Attempt>,
     validated: Option<SocketAddr>,
+    sized: Option<(SocketAddr, u64)>,
+    network: Option<u64>,
+    observed: Option<SocketAddr>,
     second: u64,
     count: u8,
 }
@@ -65,6 +73,39 @@ impl Control {
         now: u64,
         write: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
+        self.begin_check(relay, network, now, 0, write)
+    }
+
+    /// A separate, full-sized challenge proves the reverse direction even
+    /// when the forward direction alone admits a 1,232-byte datagram.
+    pub fn begin_size_check<T>(
+        &mut self,
+        relay: SocketAddr,
+        network: u64,
+        now: u64,
+        write: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
+        self.begin_check(relay, network, now, LARGE, write)
+    }
+
+    pub fn data_path(&mut self, now: u64) -> Option<SocketAddr> {
+        let state = &mut self.active()?.live(now)?.echo;
+        let (addr, checked) = state.sized?;
+        if !now.checked_sub(checked).is_some_and(|age| age < 5) {
+            state.sized = None;
+            return None;
+        }
+        Some(addr)
+    }
+
+    fn begin_check<T>(
+        &mut self,
+        relay: SocketAddr,
+        network: u64,
+        now: u64,
+        offset: u8,
+        write: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
         if self.side != Side::Server || !usable(relay) {
             return None;
         }
@@ -73,17 +114,25 @@ impl Control {
             return None;
         }
         traffic.echo.allow(now)?;
+        if traffic.echo.network != Some(network)
+            || traffic.echo.sized.is_some_and(|(addr, _)| addr != relay)
+        {
+            traffic.echo.sized = None;
+            traffic.echo.observed = None;
+            traffic.echo.network = Some(network);
+        }
         let id = random_bytes().ok()?;
         traffic.echo.attempt = Some(Attempt {
+            offset,
             remote: relay,
             network,
             started: now,
             id,
             challenge: None,
         });
-        let mut body = [0; SIZE];
+        let mut body = vec![0; if offset == 0 { SIZE } else { MAX_PACKET_LEN }];
         body[..16].copy_from_slice(&id);
-        self.send_frame(REQUEST, &body, now, write)
+        self.send_frame(REQUEST + offset, &body, now, write)
     }
 
     /// Only a challenge causes a write. Only a completed exchange yields
@@ -103,24 +152,27 @@ impl Control {
         if !attempt.current(relay, network, now) {
             return None;
         }
-        match (*wire.first()?, attempt.challenge) {
+        let offset = attempt.offset;
+        let kind = wire.first()?.checked_sub(offset)?;
+        match (kind, attempt.challenge) {
             (CHALLENGE, None) | (OBSERVATION, Some(_)) => (),
             _ => return None,
         }
         let data = self.open_frame(wire, now)?;
         let state = &mut self.active()?.live(now)?.echo;
         let attempt = state.attempt.as_mut()?;
-        if data[..16] != attempt.id {
+        if data[..16] != attempt.id || data[SIZE..].iter().any(|&b| b != 0) {
             return None;
         }
-        if wire[0] == CHALLENGE {
-            if data[32..] != [0; 8] {
+        if kind == CHALLENGE {
+            if data[32..SIZE] != [0; 8] {
                 return None;
             }
             attempt.challenge = Some(data[16..32].try_into().ok()?);
-            self.send_frame(PROOF, &data, now, write)?;
+            self.send_frame(PROOF + offset, &data, now, write)?;
             return None;
         }
+        let data = &data[..SIZE];
         let port = u16::from_be_bytes(data[17..19].try_into().ok()?);
         let ip = match data[16] {
             4 if data[23..] == [0; 17] => IpAddr::from(<[u8; 4]>::try_from(&data[19..23]).ok()?),
@@ -129,7 +181,17 @@ impl Control {
         };
         let observed = SocketAddr::new(ip.to_canonical(), port);
         state.attempt = None;
-        usable(observed).then_some(observed)
+        if !usable(observed) {
+            return None;
+        }
+        if state.observed != Some(observed) {
+            state.sized = None;
+            state.observed = Some(observed);
+        }
+        if offset == LARGE {
+            state.sized = Some((relay, now));
+        }
+        Some(observed)
     }
 
     /// Called under current shard ownership. Reply synchronously only to
@@ -141,22 +203,32 @@ impl Control {
         now: u64,
         write: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
-        if self.side != Side::Relay || !usable(source) || !matches!(*wire.first()?, REQUEST | PROOF)
-        {
+        let offset = if *wire.first()? >= LARGE_REQUEST {
+            LARGE
+        } else {
+            0
+        };
+        let kind = wire[0].checked_sub(offset)?;
+        if self.side != Side::Relay || !usable(source) || !matches!(kind, REQUEST | PROOF) {
             return None;
         }
         let data = self.open_frame(wire, now)?;
         let state = &mut self.active()?.live(now)?.echo;
         state.allow(now)?;
         let id = data[..16].try_into().ok()?;
-        let mut body = [0; SIZE];
+        let mut body = vec![0; data.len()];
+        if data[SIZE..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let data = &data[..SIZE];
         body[..16].copy_from_slice(&data[..16]);
-        if wire[0] == REQUEST {
+        if kind == REQUEST {
             if data[16..] != [0; 24] {
                 return None;
             }
             let challenge = random_bytes().ok()?;
             state.attempt = Some(Attempt {
+                offset,
                 remote: source,
                 network: 0,
                 started: now,
@@ -164,10 +236,11 @@ impl Control {
                 challenge: Some(challenge),
             });
             body[16..32].copy_from_slice(&challenge);
-            return self.send_frame(CHALLENGE, &body, now, write);
+            return self.send_frame(CHALLENGE + offset, &body, now, write);
         }
         let attempt = state.attempt.as_ref()?;
-        if !attempt.current(source, 0, now)
+        if attempt.offset != offset
+            || !attempt.current(source, 0, now)
             || attempt.id != id
             || data[16..32] != attempt.challenge?
             || data[32..] != [0; 8]
@@ -175,7 +248,13 @@ impl Control {
             return None;
         }
         state.attempt = None;
+        if state.validated != Some(source) {
+            state.sized = None;
+        }
         state.validated = Some(source);
+        if offset == LARGE {
+            state.sized = Some((source, now));
+        }
         body[17..19].copy_from_slice(&source.port().to_be_bytes());
         match source.ip().to_canonical() {
             IpAddr::V4(ip) => {
@@ -187,7 +266,7 @@ impl Control {
                 body[19..35].copy_from_slice(&ip.octets());
             }
         }
-        self.send_frame(OBSERVATION, &body, now, write)
+        self.send_frame(OBSERVATION + offset, &body, now, write)
     }
 
     /// A relay data packet may enter the carrier's size and forwarding
