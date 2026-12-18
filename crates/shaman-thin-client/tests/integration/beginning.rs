@@ -829,3 +829,67 @@ async fn the_landing_shows_the_agent_its_server_says_a_new_session_would_get() {
     desk.shutdown().await;
     phone.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_creation_whose_reply_is_lost_repeats_automatically_with_the_exact_request() {
+    let desk = ServingServer::start("thin-begin-lost-reply-auto").await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let phone = paired_through(&desk, &gate).await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let working = workspace(&holder, WORKING);
+    remember(&phone, &desk, &working, WORKING).await;
+    phone.landing_until(ready).await;
+
+    // Mute replies so `POST /v1/sessions` reaches and commits on the real
+    // Serving Server while its reply is lost on the wire.
+    gate.mute_now();
+    let reading = phone.begin("Build the release");
+    let reference = reading.session.reference();
+    let created_id = session_id(&reference);
+
+    // Wait until the real Serving Server commits the session from attempt 1.
+    tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        loop {
+            if desk.holds(created_id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first create_session committed on the Serving Server while muted");
+
+    // Break the muted HTTP/2 connection and restore the gate so `deliver_again`
+    // sees the lost reply (`PairingOutcomeUnknown`) and automatically repeats
+    // the exact same `CreateSessionRequest` without user intervention.
+    gate.shut_now();
+    gate.unmute_now();
+    gate.open_now();
+
+    let frame = reading.frame_until(working_frame).await;
+    assert_eq!(frame.bar.expect("working bar").words, "Working");
+    assert_eq!(
+        frame.composer.expect("composer").note,
+        None,
+        "exact-request automatic retry succeeded cleanly with no conflict note"
+    );
+
+    let snapshot = desk.read(created_id).await;
+    assert_eq!(
+        snapshot
+            .prompts
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Build the release"],
+        "exact-request automatic retry never duplicates the prompt"
+    );
+    assert_eq!(
+        desk.session_count().await,
+        2,
+        "only the remembered session and the single newly created session exist (no duplicates)"
+    );
+
+    desk.shutdown().await;
+    phone.shutdown();
+}

@@ -634,6 +634,20 @@ impl ServingServer {
             .expect("read the Session")
     }
 
+    /// Whether the Server currently holds `session`.
+    pub async fn holds(&self, session: SessionId) -> bool {
+        self.client.read_session(session).await.is_ok()
+    }
+
+    /// How many Sessions the Server currently lists.
+    pub async fn session_count(&self) -> usize {
+        self.client
+            .list_sessions(None)
+            .await
+            .expect("list Sessions")
+            .len()
+    }
+
     /// The Peers this Server is paired with.
     pub async fn peers(&self) -> Vec<Peer> {
         self.client.list_peers().await.expect("list the Peers")

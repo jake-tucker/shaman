@@ -44,12 +44,11 @@ use super::{
     STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays, ToldOffer, TransportSupport,
     WslTransport, author_header,
     client::{
-        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, ConnectionHealthResult,
-        DeliveryDecision, DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient,
-        PinnedTls, PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
+        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
+        DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
+        PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
         dial_enrollment_staged, first_answer, first_answer_staged_for_health,
-        first_answer_staged_with_policy, next_observation, staged_winner_identity,
-        verify_connection_health,
+        first_answer_staged_with_policy, next_observation,
     },
     compression::{self, Gunzipped},
     discovery::{DiscoveryInstance, DiscoverySecret},
@@ -298,6 +297,10 @@ pub enum ConnectionRecoveryOutcome {
     /// A surviving validated path on the same connection remains usable; no
     /// connection replacement, publisher fencing, or resubscription occurred.
     SameConnectionSurvived,
+    /// The Remote exists and is active, but holds no live health-validated
+    /// standing connection on a currently permitted way; callers must perform
+    /// ordinary connection replacement rather than assuming survival.
+    NoSurvivingConnection,
     /// An ordinary connection replacement proved a fresh connection (fresh
     /// pinned PQ mTLS 1.3 + compatible authenticated `GET /health` on that
     /// exact connection), fenced old publishers locally (including the pairing
@@ -1187,6 +1190,7 @@ impl Redeemer {
                         let _ = redeemer_for_success
                             .note_direct_endpoint_success(&remote_for_success, endpoint_key);
                     });
+                    let on_upgraded = self.connection_upgraded_hook(followed);
                     strong_client.retry_direct_on_changed_offer_with_lan(
                         crate::ChangedOfferRetryRequest {
                             dial_input,
@@ -1195,6 +1199,7 @@ impl Redeemer {
                             resolver: Arc::clone(&self.host_resolver),
                             limits: self.direct_dial_limits,
                             on_success: Some(on_success),
+                            on_upgraded: Some(on_upgraded),
                         },
                     )
                 } else {
@@ -1321,24 +1326,135 @@ impl Redeemer {
         next
     }
 
-    /// Records that a surviving validated path on the same connection remains
-    /// usable for `name`. Never replaces the connection, fences publishers, or
-    /// forces subscriptions to reopen (Spec #1168, ADR-0121, #1187).
-    pub fn note_surviving_connection(&self, _name: &str) -> ConnectionRecoveryOutcome {
-        ConnectionRecoveryOutcome::SameConnectionSurvived
+    /// Checks whether the committed Remote `name` currently holds a live,
+    /// health-validated standing connection on a permitted way.
+    ///
+    /// Returns [`ConnectionRecoveryOutcome::SameConnectionSurvived`] ONLY when
+    /// a live validated connection exists (never replacing it, fencing
+    /// publishers, or forcing subscriptions to reopen). Returns
+    /// [`ConnectionRecoveryOutcome::NoSurvivingConnection`] when no live
+    /// validated standing connection exists, and returns an error if the Remote
+    /// is missing, withdrawing, or revoked (Spec #1168, ADR-0121, #1187).
+    pub fn note_surviving_connection(
+        &self,
+        name: &str,
+    ) -> std::result::Result<ConnectionRecoveryOutcome, PairingFailure> {
+        let remote = self.stored_remote(name)?;
+        if self.is_withdrawing(&remote) {
+            return Err(Self::removed_here());
+        }
+        if remote.remote.status == RemoteStatus::Revoked {
+            return Err(PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Remote refused this Server's key",
+            ));
+        }
+        let cached = self
+            .remote_clients
+            .lock()
+            .expect("Remote client lock is not poisoned")
+            .get(name)
+            .and_then(Weak::upgrade)
+            .filter(|client| client.pins(remote.server_pin, remote.generation));
+        let Some(client) = cached else {
+            return Ok(ConnectionRecoveryOutcome::NoSurvivingConnection);
+        };
+        let input = self.staged_dial_input_for(&remote);
+        if client.has_live_validated_connection(&input) {
+            Ok(ConnectionRecoveryOutcome::SameConnectionSurvived)
+        } else {
+            Ok(ConnectionRecoveryOutcome::NoSurvivingConnection)
+        }
+    }
+
+    /// Builds the shared background upgrade hook invoked when
+    /// `retry_direct_staged` or `retry_direct_on_changed_offer_with_lan`
+    /// installs a freshly proven connection, routing it through the shared
+    /// recovery path (fencing any managed pairing feed before reopening,
+    /// applying live grants, and bumping `connection_changes`).
+    fn connection_upgraded_hook(&self, remote: &StoredRemote) -> crate::ConnectionUpgradedHook {
+        let redeemer = self.clone();
+        let key = PairingKey::of(remote);
+        Arc::new(move |client, _way, direct_key, health| {
+            redeemer.complete_background_connection_upgrade(key, client, direct_key, health);
+        })
+    }
+
+    fn complete_background_connection_upgrade(
+        &self,
+        key: PairingKey,
+        client: &Arc<PairingHttpClient>,
+        direct_key: Option<DirectEndpointKey>,
+        health: Option<Arc<PairingHealth>>,
+    ) {
+        let current_remote = {
+            let clients = self
+                .remote_clients
+                .lock()
+                .expect("Remote client lock is not poisoned");
+            let remotes = self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned");
+            let Some(stored) = remotes.iter().find(|stored| {
+                !stored.uncommitted
+                    && stored.server_pin == key.0
+                    && stored.generation == key.1
+                    && stored.remote.status != RemoteStatus::Revoked
+            }) else {
+                return;
+            };
+            if self.is_withdrawing(stored) {
+                return;
+            }
+            let client_current = clients
+                .get(&stored.remote.name)
+                .and_then(Weak::upgrade)
+                .is_some_and(|current| Arc::ptr_eq(&current, client));
+            if !client_current {
+                return;
+            }
+            stored.clone()
+        };
+
+        if let Some(dk) = direct_key {
+            let _ = self.note_direct_endpoint_success(&current_remote, dk);
+        }
+
+        if client.has_managed_pairing_feed() {
+            // Fence old managed pairing feed locally BEFORE reopening on the
+            // newly proven connection.
+            self.bump_update_stream_generation(key);
+            client.fence_pairing_feed();
+            if let Some(health) = health.as_deref() {
+                let told_after_fence = self.grant_told_epoch(&current_remote);
+                let grant = health.grant.grant_spoken_at(health.protocol_version);
+                self.take_up_grant(&current_remote, grant, told_after_fence);
+            }
+            self.keep_up_with(&current_remote, client);
+        } else if let Some(health) = health.as_deref() {
+            let told_before = self.grant_told_epoch(&current_remote);
+            let grant = health.grant.grant_spoken_at(health.protocol_version);
+            self.take_up_grant(&current_remote, grant, told_before);
+        }
+
+        // Notify every attached subscription to fence its old publisher locally
+        // and reopen on the freshly proven upgraded connection.
+        let _ = self.bump_connection_epoch(key);
     }
 
     /// Performs ordinary connection replacement for Remote `name`:
-    /// 1. Dials a fresh connection over currently permitted ways.
-    /// 2. Requires fresh pinned PQ mTLS 1.3 proof and compatible authenticated
-    ///    `GET /health` on that exact connection (accepting paused peers).
-    /// 3. Re-checks identity, network, pairing, client, and way fences before
+    /// 1. Dials permitted ways, requiring fresh pinned PQ mTLS 1.3 proof and
+    ///    compatible authenticated `GET /health` on the exact winning
+    ///    connection (accepting paused peers) and continuing to remaining
+    ///    permitted ways if one candidate fails `/health` transiently.
+    /// 2. Re-checks identity, network, pairing, client, and way fences before
     ///    promotion (releasing stale candidates cleanly).
-    /// 4. Fences old publishers locally FIRST (including the pairing feed),
+    /// 3. Fences old publishers locally FIRST (including the pairing feed),
     ///    without blocking on any vanished producer.
-    /// 5. Installs the proven replacement connection and retires old standing
+    /// 4. Installs the proven replacement connection and retires old standing
     ///    connections without aborting already in-flight requests on them.
-    /// 6. Reopens the single authoritative pairing feed and notifies attached
+    /// 5. Reopens the single authoritative pairing feed and notifies attached
     ///    subscriptions to reopen on the replacement connection.
     pub async fn replace_connection(
         &self,
@@ -1359,7 +1475,7 @@ impl Redeemer {
         let input = self.staged_dial_input_for(&remote);
         let permits =
             client.direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
-        let mut winner = match crate::dial_staged_input_with_permits(
+        let outcome = crate::client::dial_and_verify_staged(
             input,
             client.tls.clone(),
             client.dialer.clone(),
@@ -1367,45 +1483,43 @@ impl Redeemer {
             self.direct_dial_limits,
             crate::Wanted(client.interest.subscribe()),
             Some(permits),
+            Some(self.protocol),
+            &client.observations,
         )
-        .await
-        {
-            Ok(winner) => winner,
-            Err(failed) => return Err(remote_unreached_failure(&failed.failures)),
+        .await;
+        if let Some(rejection) = outcome.health_rejection {
+            return match rejection {
+                crate::client::CarrierHealthRejection::Revoked {
+                    way,
+                    server,
+                    observation,
+                } => Err(self.handle_authenticated_revocation(&remote, &server, way, observation)),
+                crate::client::CarrierHealthRejection::Incompatible {
+                    way,
+                    behind,
+                    observation,
+                } => {
+                    let status = match behind {
+                        Behind::Peer => RemoteStatus::Ahead,
+                        Behind::Server => RemoteStatus::Behind,
+                    };
+                    self.answered(&remote, &client, way, None, status, observation);
+                    Err(behind.refusal())
+                }
+            };
+        }
+        let Some(winner) = outcome.winner else {
+            return Err(remote_unreached_failure(&outcome.failures));
         };
-
-        let (way, _direct_key) = staged_winner_identity(&winner);
-        let server = winner.carrier.server.clone();
+        let Some(health_arc) = winner.carrier.verified_health.clone() else {
+            winner.carrier.give_up();
+            return Err(PairingFailure::new(
+                SessionErrorCode::PairingConnectionFailed,
+                "Replacement connection failed compatible health verification",
+            ));
+        };
+        let health = Box::new((*health_arc).clone());
         let observation = client.next_observation();
-        let health = match verify_connection_health(
-            &winner.carrier,
-            self.protocol,
-            self.timings.handshake_timeout,
-        )
-        .await
-        {
-            ConnectionHealthResult::Compatible(health) => health,
-            ConnectionHealthResult::Revoked => {
-                winner.carrier.give_up();
-                return Err(self.handle_health_revocation(&remote, &server, way, observation));
-            }
-            ConnectionHealthResult::Incompatible(behind) => {
-                winner.carrier.give_up();
-                let status = match behind {
-                    Behind::Peer => RemoteStatus::Ahead,
-                    Behind::Server => RemoteStatus::Behind,
-                };
-                self.answered(&remote, &client, way, None, status, observation);
-                return Err(behind.refusal());
-            }
-            ConnectionHealthResult::Failed => {
-                winner.carrier.give_up();
-                return Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "Replacement connection failed compatible health verification",
-                ));
-            }
-        };
 
         // Re-verify every fence before promotion so a stale or superseded
         // replacement can never clobber a newer network/identity/pairing/way.
@@ -1446,8 +1560,6 @@ impl Redeemer {
             }
             stored.clone()
         };
-
-        winner.carrier.verified_health = Some(Arc::new((*health).clone()));
 
         // Fence old publishers locally BEFORE installing and resubscribing:
         // advance update stream generation and cancel/abort any old pairing
@@ -1499,7 +1611,7 @@ impl Redeemer {
         remote: &mut StoredRemote,
         client: Arc<PairingHttpClient>,
     ) -> Followed {
-        self.follow_staged_pairing_updates_cancellable(remote, client, None)
+        self.follow_staged_pairing_updates_cancellable(remote, client, None, None)
             .await
     }
 
@@ -1507,8 +1619,12 @@ impl Redeemer {
         &self,
         remote: &mut StoredRemote,
         client: Arc<PairingHttpClient>,
+        feed_generation: Option<u64>,
         mut cancel: Option<watch::Receiver<()>>,
     ) -> Followed {
+        if feed_generation.is_some_and(|feed_gen| !client.is_pairing_feed_current(feed_gen)) {
+            return Followed::LetGo;
+        }
         let protocol = self.protocol;
         let held = Arc::downgrade(&client);
         let mut interest = client.interest.subscribe();
@@ -1516,7 +1632,15 @@ impl Redeemer {
             return Followed::LetGo;
         };
 
-        let first = tokio::time::timeout(self.timings.handshake_timeout, async {
+        let cancelled = async move {
+            match cancel.as_mut() {
+                Some(rx) => while rx.changed().await.is_ok() {},
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancelled);
+
+        let open_stream = tokio::time::timeout(self.timings.handshake_timeout, async {
             let asking = || {
                 let mut request = Request::get(PAIRING_UPDATES_PATH)
                     .body(RequestBody::default())
@@ -1557,8 +1681,17 @@ impl Redeemer {
                 PairingUpdateStreamError::Invalid(_) => Followed::Refused,
             })?;
             Ok((updates, first_update, spoken))
-        })
-        .await;
+        });
+
+        let first = tokio::select! {
+            biased;
+            () = &mut cancelled => return Followed::LetGo,
+            res = open_stream => res,
+        };
+
+        if feed_generation.is_some_and(|feed_gen| !client.is_pairing_feed_current(feed_gen)) {
+            return Followed::LetGo;
+        }
 
         let (mut updates, initial, spoken) = match first {
             Ok(Ok(first)) => first,
@@ -1577,13 +1710,6 @@ impl Redeemer {
 
         drop(client);
         let mut pairings = self.pairing_changes();
-        let cancelled = async move {
-            match cancel.as_mut() {
-                Some(rx) => while rx.changed().await.is_ok() {},
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(cancelled);
         loop {
             tokio::select! {
                 biased;
@@ -1969,6 +2095,7 @@ impl Redeemer {
             let _ = redeemer_for_success
                 .note_direct_endpoint_success(&remote_for_success, endpoint_key);
         });
+        let on_upgraded = self.connection_upgraded_hook(&remote);
         client.retry_direct_on_changed_offer_with_lan(crate::ChangedOfferRetryRequest {
             dial_input,
             relayed: relays,
@@ -1976,6 +2103,7 @@ impl Redeemer {
             resolver: Arc::clone(&self.host_resolver),
             limits: self.direct_dial_limits,
             on_success: Some(on_success),
+            on_upgraded: Some(on_upgraded),
         })
     }
 
@@ -2216,39 +2344,66 @@ impl Redeemer {
                                     winner.carrier.give_up();
                                     return LanSuspendedProbeOutcome::Superseded;
                                 }
+                                let key = PairingKey::of(&pass_remote);
+                                let mut proven_carrier = winner.carrier;
+                                proven_carrier.verified_health = Some(Arc::new(health.clone()));
+                                // Fence any active managed pairing feed locally
+                                // BEFORE installing the proven ephemeral LAN
+                                // carrier and reopening subscriptions.
+                                if client.has_managed_pairing_feed() {
+                                    self.bump_update_stream_generation(key);
+                                    client.fence_pairing_feed();
+                                }
                                 // Install ephemerally in memory ONLY; NEVER persist
                                 // ephemeral LAN candidates to `remotes.json`.
-                                client.install_standing_lan(lan_key, winner.carrier.clone());
+                                client.install_standing_lan(lan_key, proven_carrier.clone());
+                                client.retire_all_standing_except(None, false, true);
                                 self.recovered_lan_clients
                                     .lock()
                                     .expect("recovered LAN clients lock is not poisoned")
-                                    .insert(PairingKey::of(&pass_remote), Arc::clone(&client));
+                                    .insert(key, Arc::clone(&client));
+                                let told_after_fence = self.grant_told_epoch(&pass_remote);
+                                let live_grant =
+                                    health.grant.grant_spoken_at(health.protocol_version);
                                 match mode {
                                     LanProbeMode::Suspended => {
                                         // Saved direct ways remain suspended until an
                                         // authenticated `PairingUpdate` confirms
-                                        // reopening; open `GET /v1/pairing/updates`
-                                        // over the proved LAN carrier immediately.
+                                        // reopening; apply live grant and open
+                                        // `GET /v1/pairing/updates` over the proved
+                                        // LAN carrier immediately.
+                                        self.take_up_grant(
+                                            &pass_remote,
+                                            live_grant,
+                                            told_after_fence,
+                                        );
                                         self.keep_up_with(&pass_remote, &client);
                                     }
                                     LanProbeMode::Unreachable => {
                                         // Mark Available (without persisting the
-                                        // ephemeral LAN way) and open
-                                        // `GET /v1/pairing/updates` over it.
-                                        let _ = self.answered(
+                                        // ephemeral LAN way), apply live grant,
+                                        // and open `GET /v1/pairing/updates` over it.
+                                        if self.record_remote_connection(
                                             &pass_remote,
-                                            &client,
+                                            RemoteStatus::Available,
                                             Way::Direct(lan_key.tcp_socket_addr()),
                                             None,
-                                            RemoteStatus::Available,
                                             observation,
-                                        );
+                                        ) {
+                                            self.take_up_grant(
+                                                &pass_remote,
+                                                live_grant,
+                                                told_after_fence,
+                                            );
+                                            self.keep_up_with(&pass_remote, &client);
+                                        }
                                     }
                                 }
+                                let _ = self.bump_connection_epoch(key);
                                 LanSuspendedProbeOutcome::Proved {
                                     candidate: lan_key,
                                     health: Box::new(health),
-                                    carrier: Box::new(winner.carrier),
+                                    carrier: Box::new(proven_carrier),
                                 }
                             }
                             _ => {
@@ -2873,6 +3028,7 @@ impl Redeemer {
                             &resolver,
                             dial_limits,
                             DeliveryPolicy::Repeatable,
+                            None,
                             asking,
                             judge,
                         ),
@@ -3150,7 +3306,7 @@ impl Redeemer {
                     Ok(_) | Err(_) => WayAttempt::TryNext,
                 }
             },
-            |_| false,
+            |_| None,
         );
         matches!(
             tokio::time::timeout(self.timings.withdrawal_timeout, withdrawal).await,
@@ -3633,62 +3789,69 @@ impl Redeemer {
     /// change for as long as anything asks the Remote through `client`.
     fn keep_up_with(&self, remote: &StoredRemote, client: &Arc<PairingHttpClient>) {
         client.answers.fetch_add(1, Ordering::SeqCst);
-        if !client.begin_following() {
+        let Some((feed_generation, cancel_rx)) = client.try_claim_pairing_feed() else {
             return;
-        }
-        let (cancel_tx, cancel_rx) = watch::channel(());
-        let handle = tokio::spawn(
-            self.clone()
-                .keep_up(remote.clone(), client.clone(), cancel_rx),
-        );
-        let mut slot = client
-            .pairing_feed
-            .lock()
-            .expect("pairing feed slot lock is not poisoned");
-        drop(slot.cancel.replace(cancel_tx));
-        if let Some(old_task) = slot.task.replace(handle.abort_handle()) {
-            old_task.abort();
-        }
+        };
+        let handle = tokio::spawn(self.clone().keep_up(
+            remote.clone(),
+            client.clone(),
+            feed_generation,
+            cancel_rx,
+        ));
+        client.attach_pairing_feed_task(feed_generation, handle.abort_handle());
     }
 
     async fn keep_up(
         self,
         mut remote: StoredRemote,
         client: Arc<PairingHttpClient>,
+        feed_generation: u64,
         cancel: watch::Receiver<()>,
     ) {
         let held = Arc::downgrade(&client);
         let mut asking = Some(client);
         while let Some(client) = asking.take() {
+            if !client.is_pairing_feed_current(feed_generation) {
+                return;
+            }
             let answers = client.answers.load(Ordering::SeqCst);
             if !self.refresh_followed(&mut remote, &held) {
                 return;
             }
-            match self
+            let outcome = self
                 .follow_staged_pairing_updates_cancellable(
                     &mut remote,
                     client,
+                    Some(feed_generation),
                     Some(cancel.clone()),
                 )
-                .await
-            {
-                Followed::LetGo => return,
-                Followed::Refused => {
-                    if let Some(client) = held.upgrade() {
-                        client.following.send_replace(Following::Refused);
-                    }
-                    return;
-                }
-                Followed::Lost => {}
-            }
+                .await;
             let Some(client) = held.upgrade() else {
                 return;
             };
-            client.following.send_replace(Following::Unfollowed);
-            // Followed again at once where the Remote has answered meanwhile,
-            // unless what noted that answer follows it already.
-            if client.answers.load(Ordering::SeqCst) != answers && client.begin_following() {
-                asking = Some(client);
+            // If this feed task was fenced or superseded while running, exit
+            // without touching `client.following` or the replacement slot.
+            if !client.is_pairing_feed_current(feed_generation) {
+                return;
+            }
+            match outcome {
+                Followed::LetGo => return,
+                Followed::Refused => {
+                    client.finish_pairing_feed(feed_generation, Following::Refused);
+                    return;
+                }
+                Followed::Lost => {
+                    // Re-follow immediately under the same feed authority if
+                    // the Remote answered meanwhile; otherwise release the slot
+                    // atomically so the next answer can start a fresh feed.
+                    if client.answers.load(Ordering::SeqCst) != answers
+                        && client.finish_pairing_feed(feed_generation, Following::Followed)
+                    {
+                        asking = Some(client);
+                    } else {
+                        client.finish_pairing_feed(feed_generation, Following::Unfollowed);
+                    }
+                }
             }
         }
     }
@@ -4041,6 +4204,7 @@ impl Redeemer {
             Health {
                 health: Box<RemoteHealth>,
                 grant: Option<PeerGrant>,
+                verified: Option<Box<PairingHealth>>,
             },
             Revoked,
         }
@@ -4058,14 +4222,15 @@ impl Redeemer {
                             // Judged against this side's floor, as the Remote
                             // judged this side against its own in answering.
                             Some(health) => {
-                                let (status, grant) =
+                                let (status, grant, verified) =
                                     if protocol.speaks_with(health.protocol_version) {
                                         (
                                             RemoteStatus::Available,
                                             health.grant.grant_spoken_at(health.protocol_version),
+                                            Some(Box::new(health.clone())),
                                         )
                                     } else {
-                                        (RemoteStatus::Behind, None)
+                                        (RemoteStatus::Behind, None, None)
                                     };
                                 WayAttempt::Answered(ProbeAnswer::Health {
                                     health: Box::new(RemoteHealth {
@@ -4076,6 +4241,7 @@ impl Redeemer {
                                         wrong_pin: false,
                                     }),
                                     grant,
+                                    verified,
                                 })
                             }
                             None => WayAttempt::Rejected(PairingFailure::new(
@@ -4099,6 +4265,7 @@ impl Redeemer {
                                     wrong_pin: false,
                                 }),
                                 grant: None,
+                                verified: None,
                             }),
                             None => WayAttempt::TryNext,
                         }
@@ -4109,11 +4276,9 @@ impl Redeemer {
                     Ok(_) | Err(_) => WayAttempt::TryNext,
                 }
             },
-            |answer| {
-                matches!(
-                    answer,
-                    ProbeAnswer::Health { health, .. } if health.status == RemoteStatus::Available
-                )
+            |answer| match answer {
+                ProbeAnswer::Health { verified, .. } => verified.as_deref().cloned(),
+                ProbeAnswer::Revoked => None,
             },
         )
         .await
@@ -4172,7 +4337,7 @@ impl Redeemer {
                     wrong_pin: false,
                 })
             }
-            ProbeAnswer::Health { health, grant } => {
+            ProbeAnswer::Health { health, grant, .. } => {
                 let health = *health;
                 if self.answered(
                     remote,
@@ -4341,38 +4506,7 @@ impl Redeemer {
             value: response,
         } = answered;
         if response.status() == StatusCode::UNAUTHORIZED {
-            if self.is_withdrawing(remote) {
-                return Err(Self::removed_here());
-            }
-            if self.record_authenticated_revocation(remote, &server, Some(way), observation) {
-                self.refused_by(remote);
-                return Err(PairingFailure::new(
-                    SessionErrorCode::PairingAuthenticationFailed,
-                    "Remote refused this Server's key",
-                ));
-            }
-            // Obsolete or superseded 401: never surface a stale revocation
-            // (`PairingAuthenticationFailed`) to callers unless the current
-            // non-withdrawing Pairing is ALREADY revoked (two concurrent
-            // genuine 401s on the same pairing where the newer one landed first).
-            if self.is_withdrawing(remote) {
-                return Err(Self::removed_here());
-            }
-            if self.current_pairing_status(remote) == Some(RemoteStatus::Revoked) {
-                // Another concurrent 401 on this same Pairing won the
-                // observation race and may still be finishing revocation
-                // persistence before running hooks; ensure hooks have fired
-                // before returning `PairingAuthenticationFailed`.
-                self.refused_by(remote);
-                return Err(PairingFailure::new(
-                    SessionErrorCode::PairingAuthenticationFailed,
-                    "Remote refused this Server's key",
-                ));
-            }
-            return Err(PairingFailure::new(
-                SessionErrorCode::PairingConnectionFailed,
-                "Remote authentication response was superseded",
-            ));
+            return Err(self.handle_authenticated_revocation(remote, &server, way, observation));
         }
         // Nothing a Remote too old to be spoken with answers is passed on,
         // and the Pairing stands, for its update to heal. One that knows the
@@ -4644,7 +4778,7 @@ impl Redeemer {
     pub async fn ask_over<T, F, Fut>(
         &self,
         remote: &StoredRemote,
-        client: &PairingHttpClient,
+        client: &Arc<PairingHttpClient>,
         asking: impl FnMut() -> Request<RequestBody>,
         judging: F,
     ) -> std::result::Result<(Way, T), PairingFailure>
@@ -4660,7 +4794,7 @@ impl Redeemer {
     async fn ask_remote_staged<T, F, Fut>(
         &self,
         remote: &StoredRemote,
-        client: &PairingHttpClient,
+        client: &Arc<PairingHttpClient>,
         asking: impl FnMut() -> Request<RequestBody>,
         judging: F,
     ) -> std::result::Result<Answered<T>, PairingFailure>
@@ -4678,7 +4812,7 @@ impl Redeemer {
         .await
     }
 
-    fn handle_health_revocation(
+    fn handle_authenticated_revocation(
         &self,
         remote: &StoredRemote,
         server: &AuthenticatedServerConnection,
@@ -4695,6 +4829,10 @@ impl Redeemer {
                 "Remote refused this Server's key",
             );
         }
+        // Obsolete or superseded 401: never surface a stale revocation
+        // (`PairingAuthenticationFailed`) to callers unless the current
+        // non-withdrawing Pairing is ALREADY revoked (two concurrent genuine
+        // 401s on the same pairing where the newer one landed first).
         if self.is_withdrawing(remote) {
             return Self::removed_here();
         }
@@ -4714,7 +4852,7 @@ impl Redeemer {
     async fn ask_remote_staged_with_policy<T, F, Fut>(
         &self,
         remote: &StoredRemote,
-        client: &PairingHttpClient,
+        client: &Arc<PairingHttpClient>,
         policy: DeliveryPolicy,
         asking: impl FnMut() -> Request<RequestBody>,
         judging: F,
@@ -4724,12 +4862,14 @@ impl Redeemer {
         Fut: Future<Output = WayAttempt<T>>,
     {
         let input = self.staged_dial_input_for(remote);
+        let on_upgraded = self.connection_upgraded_hook(remote);
         match first_answer_staged_with_policy(
             client,
             &input,
             &self.host_resolver,
             self.direct_dial_limits,
             policy,
+            Some(&on_upgraded),
             asking,
             judging,
         )
@@ -4741,7 +4881,7 @@ impl Redeemer {
                 way,
                 server,
                 observation,
-            }) => Err(self.handle_health_revocation(remote, &server, way, observation)),
+            }) => Err(self.handle_authenticated_revocation(remote, &server, way, observation)),
             Err(NoAnswer::Incompatible {
                 way,
                 behind,

@@ -221,6 +221,11 @@ impl PublisherPermit {
         self.fence.is_current(self.epoch)
     }
 
+    /// Locally invalidates this permit and all earlier permits on its fence.
+    pub(crate) fn fence(&self) {
+        self.fence.fence();
+    }
+
     /// Publishes `value` to `tx` only if this permit is still current at the
     /// exact moment of committing to the channel.
     /// Returns `Ok(true)` if published, `Ok(false)` if fenced/stale, or

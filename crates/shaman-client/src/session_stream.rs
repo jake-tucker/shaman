@@ -409,18 +409,17 @@ async fn run_attached(
             next_response,
             session_id,
             &events,
-            &fence,
             &permit,
             &mut connection_replaced,
             silence_timeout,
-            &mut ever_hydrated,
-            &mut refreshing,
         )
         .await;
         match outcome {
             StreamOutcome::ReceiverClosed => return,
             StreamOutcome::Replaced { hydrated } => {
                 if hydrated {
+                    ever_hydrated = true;
+                    refreshing = false;
                     parking.allowed();
                 }
                 backoff.reset();
@@ -428,9 +427,11 @@ async fn run_attached(
             }
             StreamOutcome::Stalled { hydrated } => {
                 if hydrated {
+                    ever_hydrated = true;
+                    refreshing = false;
                     parking.allowed();
                 }
-                if (ever_hydrated || hydrated) && !refreshing {
+                if ever_hydrated && !refreshing {
                     if events.send(Ok(SessionEvent::Refreshing)).await.is_err() {
                         return;
                     }
@@ -441,12 +442,16 @@ async fn run_attached(
             }
             StreamOutcome::Disconnected { hydrated } => {
                 if hydrated {
+                    ever_hydrated = true;
+                    refreshing = false;
                     parking.allowed();
                     backoff.reset();
                 }
             }
             StreamOutcome::Failed { error, hydrated } if error.is_recoverable() => {
                 if hydrated {
+                    ever_hydrated = true;
+                    refreshing = false;
                     parking.allowed();
                     backoff.reset();
                 }
@@ -474,17 +479,13 @@ async fn run_attached(
 /// Passes on what one opening of the Session's stream carries while enforcing
 /// local single-publisher fencing on ordinary connection replacement and
 /// per-stream silence detection across keepalives.
-#[allow(clippy::too_many_arguments)]
 async fn consume_attached(
     response: TransportResponse,
     session_id: SessionId,
     events: &mpsc::Sender<Result<SessionEvent, SessionStreamError>>,
-    fence: &PublisherFence,
     permit: &PublisherPermit,
     connection_replaced: &mut ConnectionChanges,
     silence_timeout: Duration,
-    ever_hydrated: &mut bool,
-    refreshing: &mut bool,
 ) -> StreamOutcome {
     let (mut stream, mut activity) = response
         .into_body()
@@ -499,11 +500,11 @@ async fn consume_attached(
         tokio::select! {
             biased;
             _ = connection_replaced.changed() => {
-                fence.fence();
+                permit.fence();
                 return StreamOutcome::Replaced { hydrated: saw_snapshot };
             }
             () = &mut silence_sleep => {
-                fence.fence();
+                permit.fence();
                 return StreamOutcome::Stalled { hydrated: saw_snapshot };
             }
             ticked = activity.ticked(), if activity_open => {
@@ -545,14 +546,8 @@ async fn consume_attached(
                         };
                     }
                 };
-                let is_snapshot = matches!(event, SessionEvent::Snapshot(_));
                 match permit.publish(events, Ok(event)).await {
-                    Ok(true) => {
-                        if is_snapshot {
-                            *ever_hydrated = true;
-                            *refreshing = false;
-                        }
-                    }
+                    Ok(true) => {}
                     Ok(false) => {
                         return StreamOutcome::Replaced {
                             hydrated: saw_snapshot,

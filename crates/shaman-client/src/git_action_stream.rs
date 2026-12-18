@@ -98,7 +98,6 @@ async fn run(
                     response,
                     &events,
                     &mut heard,
-                    &fence,
                     &permit,
                     &mut connection_replaced,
                 )
@@ -168,7 +167,6 @@ async fn consume(
     response: TransportResponse,
     events: &mpsc::Sender<Result<GitActionEvent, String>>,
     heard: &mut u64,
-    fence: &PublisherFence,
     permit: &PublisherPermit,
     connection_replaced: &mut ConnectionChanges,
 ) -> ConsumeOutcome {
@@ -177,7 +175,7 @@ async fn consume(
         let next = tokio::select! {
             biased;
             _ = connection_replaced.changed() => {
-                fence.fence();
+                permit.fence();
                 return ConsumeOutcome::Replaced;
             }
             next = stream.next() => next,

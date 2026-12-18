@@ -27,10 +27,13 @@ use hyper::{
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use shaman_identity::{CanonicalIdentity, Fingerprint, IdentityKind};
 use shaman_pairing::{
-    Carried, ConnectionRecoveryOutcome, DirectAddressPolicy, DirectListenerOffer, GivenIdentity,
-    IdentityMaterial, Keepalive, MULTIPLEXED, PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH,
-    PairingHealth, PairingProtocol, PairingUpdate, Redeemer, RedeemerTimings, RelayJoin, RelayWays,
-    StoredDirectWays, StoredRemote, TransportSupport, Wanted, encode_pairing_update_line,
+    Carried, ConnectionRecoveryOutcome, DirectAddressPolicy, DirectDialLimits, DirectIpEndpoint,
+    DirectIpOffer, DirectListenerOffer, DirectProxies, EnrollmentPhase, EnrollmentRequest,
+    Following, GivenIdentity, GivenRelays, IdentityMaterial, IpProvenance, Keepalive, MULTIPLEXED,
+    OsHostResolver, PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH, PairingHealth, PairingProtocol,
+    PairingUpdate, Redeemer, RedeemerTimings, RelayJoin, RelayWays, StagedDirectWay, StagedWay,
+    StoredDirectWays, StoredRemote, TransportSupport, UnsupportedWslTransport, Wanted, WayDialer,
+    dial_enrollment_staged, encode_pairing_update_line,
     invite_v2::InviteToken,
     pq::{ClientEligibility, pq_server_config},
 };
@@ -587,7 +590,7 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
         fast_timings(policy),
     )
     .unwrap();
-    seed_remote(
+    let stored = seed_remote(
         &redeemer,
         StoredRemote {
             remote: Remote {
@@ -609,10 +612,27 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
         },
     );
 
+    let _held_client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
     let mut conn_epochs = redeemer
         .subscribe_connection_changes("laptop")
         .expect("epoch channel");
     assert_eq!(*conn_epochs.borrow(), 0);
+
+    // Before any connection exists, `note_surviving_connection` MUST NOT claim
+    // survival, and unknown remotes must fail cleanly.
+    assert_eq!(
+        unwrap_err(
+            redeemer.note_surviving_connection("missing"),
+            "unknown remote must error"
+        )
+        .code,
+        SessionErrorCode::RemoteNotFound
+    );
+    assert_eq!(
+        unwrap_ok(redeemer.note_surviving_connection("laptop")),
+        ConnectionRecoveryOutcome::NoSurvivingConnection,
+        "never-connected remote has no surviving validated connection"
+    );
 
     // Push initial update on conn 1, establish conn 1 via a quick request so
     // the live pairing feed opens on conn 1, then start a slow in-flight request.
@@ -667,7 +687,7 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
     // Surviving validated path on the same connection MUST NOT replace, bump
     // epoch, or fence the live pairing feed!
     assert_eq!(
-        redeemer.note_surviving_connection("laptop"),
+        unwrap_ok(redeemer.note_surviving_connection("laptop")),
         ConnectionRecoveryOutcome::SameConnectionSurvived
     );
     assert_eq!(*conn_epochs.borrow(), 0);
@@ -1241,6 +1261,917 @@ async fn lost_replies_for_prompts_approvals_and_commit_never_replay_automaticall
     let dropped_flag = Arc::new(AtomicBool::new(true));
     assert!(dropped_flag.load(Ordering::Acquire));
 
+    direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// Real `dial_enrollment_staged` (`EnrollmentPhase::Commit`) lost reply over
+/// real HTTP/2: Direct receives the Commit and drops the connection before
+/// replying; a healthy Relay is also offered, yet Commit MUST NEVER replay
+/// across ways and MUST report `PairingOutcomeUnknown`.
+#[tokio::test]
+async fn real_enrollment_commit_lost_reply_never_replays_across_ways() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let relay_addr = "https://relay.example.com".to_owned();
+    let token = InviteToken::generate().unwrap();
+
+    let direct_commit_hits = Arc::new(AtomicUsize::new(0));
+    let relay_commit_hits = Arc::new(AtomicUsize::new(0));
+
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let direct_addr = listener.local_addr().unwrap();
+
+    let direct_task = {
+        let acceptor = acceptor.clone();
+        let direct_commit_hits = Arc::clone(&direct_commit_hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let direct_commit_hits = Arc::clone(&direct_commit_hits);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let drop_conn = Arc::new(Notify::new());
+                    let drop_conn_srv = Arc::clone(&drop_conn);
+                    let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| {
+                                let direct_commit_hits = Arc::clone(&direct_commit_hits);
+                                let drop_conn = Arc::clone(&drop_conn_srv);
+                                async move {
+                                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                                    let parsed: EnrollmentRequest =
+                                        serde_json::from_slice(&body).unwrap();
+                                    assert_eq!(parsed.phase, EnrollmentPhase::Commit);
+                                    direct_commit_hits.fetch_add(1, Ordering::AcqRel);
+                                    // Lose the reply after receiving Commit!
+                                    drop_conn.notify_one();
+                                    std::future::pending::<()>().await;
+                                    #[allow(unreachable_code)]
+                                    Ok::<_, Infallible>(Response::new(full_box("")))
+                                }
+                            }),
+                        );
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = drop_conn.notified() => {}
+                    }
+                });
+            }
+        })
+    };
+
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let relay_task = {
+        let acceptor = acceptor.clone();
+        let relay_commit_hits = Arc::clone(&relay_commit_hits);
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let relay_commit_hits = Arc::clone(&relay_commit_hits);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |_req: Request<Incoming>| {
+                                let relay_commit_hits = Arc::clone(&relay_commit_hits);
+                                async move {
+                                    relay_commit_hits.fetch_add(1, Ordering::AcqRel);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(
+                                                PAIRING_PROTOCOL_HEADER,
+                                                PairingProtocol::CURRENT.version.to_string(),
+                                            )
+                                            .body(full_box("{}"))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    };
+
+    let relays = GivenRelays::default();
+    let _ = relays.set(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+    let dialer = WayDialer {
+        proxies: DirectProxies::given("", ""),
+        relays,
+        wsl: Arc::new(UnsupportedWslTransport),
+        server: server_pin,
+        handshake_timeout: Duration::from_secs(2),
+        direct_head_start: Duration::from_millis(20),
+        direct_retry_interval: Duration::from_secs(60),
+        keepalive: Keepalive {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+        },
+        direct_address_policy: policy,
+    };
+
+    let ways = vec![
+        StagedWay::Direct(StagedDirectWay::Ip(
+            DirectIpEndpoint::new(direct_addr, None, IpProvenance::Automatic, policy).unwrap(),
+        )),
+        StagedWay::Relay(relay_addr),
+    ];
+
+    let request = EnrollmentRequest {
+        protocol_version: PairingProtocol::CURRENT.version,
+        hostname: Some("phone".to_owned()),
+        offer: None,
+        phase: EnrollmentPhase::Commit,
+    };
+
+    let err = unwrap_err(
+        dial_enrollment_staged(
+            &ways,
+            server_pin,
+            &token,
+            &client_id,
+            dialer,
+            Arc::new(OsHostResolver::default()),
+            DirectDialLimits::default(),
+            PairingProtocol::CURRENT,
+            &request,
+        )
+        .await,
+        "lost Commit reply must fail with PairingOutcomeUnknown",
+    );
+    assert_eq!(err.code, SessionErrorCode::PairingOutcomeUnknown);
+    assert_eq!(
+        direct_commit_hits.load(Ordering::Acquire),
+        1,
+        "Commit hit Direct exactly once"
+    );
+    assert_eq!(
+        relay_commit_hits.load(Ordering::Acquire),
+        0,
+        "Commit MUST NEVER replay over Relay after lost reply"
+    );
+
+    direct_task.abort();
+    relay_task.abort();
+}
+
+/// If one candidate completes PQ mTLS 1.3 TLS yet fails `GET /health` with a
+/// transient error (500 or malformed JSON), ordinary requests AND
+/// `replace_connection` MUST exclude that candidate and succeed over remaining
+/// permitted ways (e.g. a healthy Relay).
+#[tokio::test]
+async fn health_failure_on_one_candidate_tries_remaining_permitted_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let relay_addr = "https://relay.example.com".to_owned();
+
+    let broken_direct_health_hits = Arc::new(AtomicUsize::new(0));
+    let (broken_direct_addr, broken_direct_task) = spawn_direct_h2_server(&server_id, {
+        let hits = Arc::clone(&broken_direct_health_hits);
+        move |_req| {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::AcqRel);
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.version.to_string(),
+                    )
+                    .body(full_box("direct health broken"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let relay_ordinary_hits = Arc::new(AtomicUsize::new(0));
+    let relay_task = {
+        let relay_ordinary_hits = Arc::clone(&relay_ordinary_hits);
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let relay_ordinary_hits = Arc::clone(&relay_ordinary_hits);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| {
+                                let relay_ordinary_hits = Arc::clone(&relay_ordinary_hits);
+                                async move {
+                                    let version = PairingProtocol::CURRENT.version.to_string();
+                                    if req.uri().path() == "/health" {
+                                        return Ok::<_, Infallible>(health_response(
+                                            StatusCode::OK,
+                                            PairingProtocol::CURRENT.version,
+                                            PairingProtocol::CURRENT.floor,
+                                            &[PeerCapability::SessionsRead],
+                                        ));
+                                    }
+                                    relay_ordinary_hits.fetch_add(1, Ordering::AcqRel);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(PAIRING_PROTOCOL_HEADER, &version)
+                                            .body(full_box("from-healthy-relay"))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    };
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+    seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![
+                    Way::Direct(broken_direct_addr),
+                    Way::Relay(relay_addr.clone()),
+                ],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    // 1. Ordinary `ask_remote`: Direct wins TLS, fails `/health` (500), and
+    //    falls through automatically to the healthy permitted Relay!
+    let Carried::Answered(resp) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/ordinary")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    assert_eq!(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"from-healthy-relay"
+    );
+    assert!(
+        broken_direct_health_hits.load(Ordering::Acquire) >= 1,
+        "broken direct candidate was probed and excluded"
+    );
+    assert_eq!(relay_ordinary_hits.load(Ordering::Acquire), 1);
+
+    // `note_surviving_connection` sees the live validated Relay connection!
+    assert_eq!(
+        unwrap_ok(redeemer.note_surviving_connection("laptop")),
+        ConnectionRecoveryOutcome::SameConnectionSurvived
+    );
+
+    // 2. `replace_connection`: Direct again fails `/health` (500), yet
+    //    replacement succeeds cleanly over the healthy permitted Relay!
+    let replaced = unwrap_ok(redeemer.replace_connection("laptop", None).await);
+    assert!(matches!(
+        replaced,
+        ConnectionRecoveryOutcome::Replaced {
+            epoch: 1,
+            way: Way::Relay(_),
+            ..
+        }
+    ));
+
+    broken_direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// Pairing-feed single-authority concurrency regression test:
+/// - A fenced old feed task exiting concurrently with `fence_pairing_feed()` +
+///   replacement startup MUST NOT clobber `client.following`, MUST NOT re-loop,
+///   and MUST NOT call `begin_update_stream` to fence out the replacement feed.
+/// - A feed stuck in initial open exits promptly on cancellation.
+#[tokio::test]
+async fn fenced_old_pairing_feed_exiting_concurrently_cannot_clobber_or_fence_replacement_feed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+
+    // Server 1 holds `/v1/pairing/updates` open BEFORE sending even the first
+    // NDJSON line (testing cancellation during initial open!).
+    let conn1_open_started = Arc::new(Notify::new());
+    let (addr1, task1) = spawn_direct_h2_server(&server_id, {
+        let conn1_open_started = Arc::clone(&conn1_open_started);
+        move |req| {
+            let conn1_open_started = Arc::clone(&conn1_open_started);
+            async move {
+                if req.uri().path() == "/health" {
+                    return health_response(
+                        StatusCode::OK,
+                        PairingProtocol::CURRENT.version,
+                        PairingProtocol::CURRENT.floor,
+                        &[PeerCapability::SessionsRead],
+                    );
+                }
+                if req.uri().path() == PAIRING_UPDATES_PATH {
+                    conn1_open_started.notify_one();
+                    // Hang forever during initial open before first line!
+                    std::future::pending::<()>().await;
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.version.to_string(),
+                    )
+                    .body(full_box("ok"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    // Server 2 serves live updates cleanly.
+    let (conn2_tx, conn2_rx) = mpsc::unbounded_channel::<PairingUpdate>();
+    let conn2_rx = Arc::new(tokio::sync::Mutex::new(Some(conn2_rx)));
+    let conn2_opened = Arc::new(Notify::new());
+    let (addr2, task2) = spawn_direct_h2_server(&server_id, {
+        let conn2_rx = Arc::clone(&conn2_rx);
+        let conn2_opened = Arc::clone(&conn2_opened);
+        move |req| {
+            let conn2_rx = Arc::clone(&conn2_rx);
+            let conn2_opened = Arc::clone(&conn2_opened);
+            async move {
+                let version = PairingProtocol::CURRENT.version.to_string();
+                if req.uri().path() == "/health" {
+                    return health_response(
+                        StatusCode::OK,
+                        PairingProtocol::CURRENT.version,
+                        PairingProtocol::CURRENT.floor,
+                        &[PeerCapability::SessionsRead],
+                    );
+                }
+                if req.uri().path() == PAIRING_UPDATES_PATH {
+                    conn2_opened.notify_one();
+                    let rx = conn2_rx.lock().await.take().expect("one replacement feed");
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        let upd = rx.recv().await?;
+                        let line = encode_pairing_update_line(&upd).unwrap().bytes;
+                        Some((Ok::<_, Infallible>(Frame::data(line)), rx))
+                    });
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                        .header(header::CONTENT_TYPE, "application/x-ndjson")
+                        .body(StreamBody::new(stream).boxed())
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(PAIRING_PROTOCOL_HEADER, &version)
+                    .body(full_box("ok2"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    let stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(addr1)],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    // 1. Unit-level atomic slot check: stale generation exiting concurrently
+    //    cannot clobber `following` or fence out the replacement generation.
+    let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    let (old_gen, _old_rx) = client.try_claim_pairing_feed().expect("claim old feed");
+    assert_eq!(*client.following.borrow(), Following::Followed);
+    client.fence_pairing_feed();
+    let (new_gen, _new_rx) = client
+        .try_claim_pairing_feed()
+        .expect("claim replacement feed");
+    assert_ne!(old_gen, new_gen);
+    assert!(
+        !client.finish_pairing_feed(old_gen, Following::Unfollowed),
+        "fenced old task must not clobber following to Unfollowed"
+    );
+    assert!(
+        !client.finish_pairing_feed(old_gen, Following::Refused),
+        "fenced old task must not clobber following to Refused"
+    );
+    assert_eq!(*client.following.borrow(), Following::Followed);
+    assert!(client.is_pairing_feed_current(new_gen));
+    client.fence_pairing_feed();
+
+    // 2. End-to-end real HTTP/2: start managed feed stuck in initial open on
+    //    conn 1, replace onto conn 2, and confirm replacement feed runs
+    //    unimpeded and applies live updates.
+    let Carried::Answered(resp) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/kick").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    let _ = resp.into_body().collect().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), conn1_open_started.notified())
+        .await
+        .expect("old managed feed entered stalled initial open on conn 1");
+
+    unwrap_ok(redeemer.change_remotes(|remotes| {
+        remotes[0].remote.ways = vec![Way::Direct(addr2)];
+        remotes[0].direct_ways = StoredDirectWays::default();
+        Ok(())
+    }));
+
+    let outcome = unwrap_ok(redeemer.replace_connection("laptop", None).await);
+    assert!(matches!(
+        outcome,
+        ConnectionRecoveryOutcome::Replaced { epoch: 1, .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(2), conn2_opened.notified())
+        .await
+        .expect("replacement feed opened on conn 2 despite old feed stuck in initial open");
+
+    let mut told = redeemer.told_changes();
+    conn2_tx
+        .send(PairingUpdate {
+            direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
+            relays: vec![],
+            offer: None,
+            grant: grant(&[], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), told.changed())
+        .await
+        .expect("replacement feed applied live update cleanly")
+        .unwrap();
+    assert_eq!(
+        unwrap_ok(redeemer.stored_remote("laptop"))
+            .remote
+            .capabilities,
+        Some(vec![])
+    );
+
+    drop(conn2_tx);
+    task1.abort();
+    task2.abort();
+    redeemer.shutdown().await;
+}
+
+/// Production direct upgrade (`retry_direct_on_changed_offer_with_lan`) routes
+/// through the shared recovery path: fences the old managed Relay pairing feed,
+/// reopens the single pairing feed on Direct, bumps `connection_changes` for
+/// attached subscriptions, and preserves in-flight Relay requests while new
+/// requests ride Direct.
+#[tokio::test]
+async fn production_direct_upgrade_fences_managed_feed_and_notifies_connection_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let relay_addr = "https://relay.example.com".to_owned();
+
+    // Direct server that becomes reachable after the changed offer arrives.
+    let direct_feed_opened = Arc::new(Notify::new());
+    let direct_requests = Arc::new(AtomicUsize::new(0));
+    let (direct_updates_tx, direct_updates_rx) = mpsc::unbounded_channel::<PairingUpdate>();
+    let direct_updates_rx = Arc::new(tokio::sync::Mutex::new(Some(direct_updates_rx)));
+    let (direct_addr, direct_task) = spawn_direct_h2_server(&server_id, {
+        let direct_feed_opened = Arc::clone(&direct_feed_opened);
+        let direct_requests = Arc::clone(&direct_requests);
+        let direct_updates_rx = Arc::clone(&direct_updates_rx);
+        move |req| {
+            let direct_feed_opened = Arc::clone(&direct_feed_opened);
+            let direct_requests = Arc::clone(&direct_requests);
+            let direct_updates_rx = Arc::clone(&direct_updates_rx);
+            async move {
+                let version = PairingProtocol::CURRENT.version.to_string();
+                let path = req.uri().path();
+                if path == "/health" {
+                    return health_response(
+                        StatusCode::OK,
+                        PairingProtocol::CURRENT.version,
+                        PairingProtocol::CURRENT.floor,
+                        &[
+                            PeerCapability::SessionsRead,
+                            PeerCapability::SessionsOperate,
+                        ],
+                    );
+                }
+                if path == PAIRING_UPDATES_PATH {
+                    direct_feed_opened.notify_one();
+                    let rx = direct_updates_rx
+                        .lock()
+                        .await
+                        .take()
+                        .expect("single direct pairing feed");
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        let upd = rx.recv().await?;
+                        let line = encode_pairing_update_line(&upd).unwrap().bytes;
+                        Some((Ok::<_, Infallible>(Frame::data(line)), rx))
+                    });
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                        .header(header::CONTENT_TYPE, "application/x-ndjson")
+                        .body(StreamBody::new(stream).boxed())
+                        .unwrap();
+                }
+                direct_requests.fetch_add(1, Ordering::AcqRel);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(PAIRING_PROTOCOL_HEADER, &version)
+                    .body(full_box("via-upgraded-direct"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    // Relay server holding a live managed pairing feed AND a slow in-flight request.
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let (relay_updates_tx, relay_updates_rx) = mpsc::unbounded_channel::<PairingUpdate>();
+    let relay_updates_rx = Arc::new(tokio::sync::Mutex::new(Some(relay_updates_rx)));
+    let relay_feed_opened = Arc::new(Notify::new());
+    let slow_started = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let relay_task = {
+        let relay_updates_rx = Arc::clone(&relay_updates_rx);
+        let relay_feed_opened = Arc::clone(&relay_feed_opened);
+        let slow_started = Arc::clone(&slow_started);
+        let release_slow = Arc::clone(&release_slow);
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let relay_updates_rx = Arc::clone(&relay_updates_rx);
+                let relay_feed_opened = Arc::clone(&relay_feed_opened);
+                let slow_started = Arc::clone(&slow_started);
+                let release_slow = Arc::clone(&release_slow);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| {
+                                let relay_updates_rx = Arc::clone(&relay_updates_rx);
+                                let relay_feed_opened = Arc::clone(&relay_feed_opened);
+                                let slow_started = Arc::clone(&slow_started);
+                                let release_slow = Arc::clone(&release_slow);
+                                async move {
+                                    let version = PairingProtocol::CURRENT.version.to_string();
+                                    let path = req.uri().path();
+                                    if path == "/health" {
+                                        return Ok::<_, Infallible>(health_response(
+                                            StatusCode::OK,
+                                            PairingProtocol::CURRENT.version,
+                                            PairingProtocol::CURRENT.floor,
+                                            &[PeerCapability::SessionsRead],
+                                        ));
+                                    }
+                                    if path == PAIRING_UPDATES_PATH {
+                                        relay_feed_opened.notify_one();
+                                        let rx = relay_updates_rx
+                                            .lock()
+                                            .await
+                                            .take()
+                                            .expect("single relay pairing feed");
+                                        let stream =
+                                            futures_util::stream::unfold(rx, |mut rx| async move {
+                                                let upd = rx.recv().await?;
+                                                let line =
+                                                    encode_pairing_update_line(&upd).unwrap().bytes;
+                                                Some((Ok::<_, Infallible>(Frame::data(line)), rx))
+                                            });
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(PAIRING_PROTOCOL_HEADER, &version)
+                                                .header(
+                                                    header::CONTENT_TYPE,
+                                                    "application/x-ndjson",
+                                                )
+                                                .body(StreamBody::new(stream).boxed())
+                                                .unwrap(),
+                                        );
+                                    }
+                                    if path.ends_with("/slow") {
+                                        slow_started.notify_one();
+                                        release_slow.notified().await;
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(PAIRING_PROTOCOL_HEADER, &version)
+                                                .body(full_box("slow-on-relay"))
+                                                .unwrap(),
+                                        );
+                                    }
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(PAIRING_PROTOCOL_HEADER, &version)
+                                            .body(full_box("init-on-relay"))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    };
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+    let stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Relay(relay_addr.clone())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    let _held_client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    let mut conn_epochs = redeemer
+        .subscribe_connection_changes("laptop")
+        .expect("epoch channel");
+    assert_eq!(*conn_epochs.borrow(), 0);
+
+    // Establish Relay + managed `keep_up` pairing feed.
+    relay_updates_tx
+        .send(PairingUpdate {
+            direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
+            relays: vec![relay_addr.clone()],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        })
+        .unwrap();
+    let Carried::Answered(init) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/init").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    let _ = init.into_body().collect().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), relay_feed_opened.notified())
+        .await
+        .expect("managed relay feed opened");
+
+    // Start in-flight slow request on Relay.
+    let slow_redeemer = redeemer.clone();
+    let slow_task = tokio::spawn(async move {
+        let Carried::Answered(resp) = slow_redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/slow").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("slow failed: {}", e.message))
+        else {
+            panic!("unexpected TooLarge");
+        };
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .expect("slow request started on Relay");
+
+    // Deliver changed offer with live Direct address over the Relay feed!
+    relay_updates_tx
+        .send(PairingUpdate {
+            direct: DirectListenerOffer::Open {
+                addresses: vec![DirectIpOffer::from_socket_addr(direct_addr, policy).unwrap()],
+                hostnames: vec![],
+            },
+            relays: vec![relay_addr],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        })
+        .unwrap();
+
+    // Production direct upgrade MUST:
+    // 1. Bump `connection_changes` epoch so attached subscriptions reopen on Direct.
+    tokio::time::timeout(Duration::from_secs(2), conn_epochs.changed())
+        .await
+        .expect("production direct upgrade bumped connection epoch")
+        .unwrap();
+    assert_eq!(*conn_epochs.borrow(), 1);
+
+    // 2. Fence the old managed Relay feed and reopen the single pairing feed on Direct.
+    tokio::time::timeout(Duration::from_secs(2), direct_feed_opened.notified())
+        .await
+        .expect("replacement pairing feed reopened on Direct");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !relay_updates_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old managed Relay feed fenced and closed cleanly");
+
+    // 3. Apply live grant from Direct's `/health`.
+    assert_eq!(
+        unwrap_ok(redeemer.stored_remote("laptop"))
+            .remote
+            .capabilities,
+        Some(vec![
+            PeerCapability::SessionsRead,
+            PeerCapability::SessionsOperate
+        ])
+    );
+
+    // 4. Send new requests over Direct while the in-flight slow request finishes on Relay!
+    let Carried::Answered(fast) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/fast").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    assert_eq!(
+        fast.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"via-upgraded-direct"
+    );
+    assert_eq!(direct_requests.load(Ordering::Acquire), 1);
+
+    release_slow.notify_one();
+    let slow_body = tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("in-flight slow request finished on Relay")
+        .unwrap();
+    assert_eq!(slow_body.as_ref(), b"slow-on-relay");
+
+    drop(direct_updates_tx);
+    drop(relay_updates_tx);
     direct_task.abort();
     relay_task.abort();
     redeemer.shutdown().await;

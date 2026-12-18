@@ -1247,8 +1247,20 @@ async fn connection_replacement_restores_subscriptions_and_grant_narrowing_parks
         .expect("epoch channel");
     assert_eq!(*epochs.borrow(), 0);
     assert_eq!(
-        paired.client.redeemer.note_surviving_connection(REMOTE),
+        paired
+            .client
+            .redeemer
+            .note_surviving_connection(REMOTE)
+            .unwrap_or_else(|e| panic!("note_surviving_connection failed: {}", e.message)),
         shaman_pairing::ConnectionRecoveryOutcome::SameConnectionSurvived
+    );
+    assert!(
+        paired
+            .client
+            .redeemer
+            .note_surviving_connection("missing-remote")
+            .is_err(),
+        "unknown remote must not report SameConnectionSurvived"
     );
     assert_eq!(*epochs.borrow(), 0);
     assert!(
@@ -1362,15 +1374,101 @@ async fn connection_replacement_restores_subscriptions_and_grant_narrowing_parks
     paired.shutdown().await;
 }
 
-/// Real HTTP/2 end-to-end test verifying exact-request duplicate protection for
-/// session creation: repeating the exact `CreateSessionRequest` (same
-/// `session_id` + `initial_prompt.id`) after a lost reply / connection drop
-/// succeeds with the same session and creates zero duplicate sessions.
+/// Real HTTP/2 end-to-end test exercising real lost replies on the wire against
+/// a real Serving Server:
+/// 1. Session creation (`POST /v1/sessions`): Server commits the session while
+///    the proxy drops the reply before it reaches the client -> client sees a
+///    real `PairingOutcomeUnknown`, then automatic exact-request retry repeats
+///    the identical `CreateSessionRequest` (`session_id` + `initial_prompt.id`)
+///    and recovers with the exact same session and zero duplicate sessions.
+/// 2. Prompt admission (`POST /v1/sessions/{id}/prompts`): Server commits the
+///    prompt while the proxy drops the reply -> client gets
+///    `PairingOutcomeUnknown` and NEVER repeats automatically (exactly 1 prompt
+///    admitted).
 #[tokio::test]
 async fn exact_request_session_creation_repeats_without_duplicating_state_over_real_http2() {
-    let paired = PairedDirectly::start("thin-pairing-exact-create").await;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+    };
+
+    let workstation = TestServer::start("thin-pairing-exact-create").await;
+    workstation.serve().await;
+    let target = workstation.serving_address();
+
+    // Real TCP proxy that forwards client->server freely and can mute + drop
+    // the active connection's server->client reply right after the real Serving
+    // Server commits a mutation.
+    let mute_replies = Arc::new(AtomicBool::new(false));
+    let drop_active = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_task = {
+        let mute_replies = Arc::clone(&mute_replies);
+        let drop_active = Arc::clone(&drop_active);
+        tokio::spawn(async move {
+            while let Ok((client_stream, _)) = listener.accept().await {
+                let Ok(server_stream) = TcpStream::connect(target).await else {
+                    continue;
+                };
+                let mute_replies = Arc::clone(&mute_replies);
+                let drop_active = Arc::clone(&drop_active);
+                tokio::spawn(async move {
+                    let (mut cr, mut cw) = client_stream.into_split();
+                    let (mut sr, mut sw) = server_stream.into_split();
+                    let c2s = async {
+                        let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                    };
+                    let s2c = async {
+                        let mut buf = [0u8; 8192];
+                        while let Ok(n) = sr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if mute_replies.load(Ordering::Acquire) {
+                                // Drop reply bytes while muted!
+                                continue;
+                            }
+                            if cw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = c2s => {}
+                        _ = s2c => {}
+                        _ = drop_active.notified() => {}
+                    }
+                });
+            }
+        })
+    };
+
+    let client = NoServer::new();
+    let invite = workstation.invite(vec![Way::Direct(proxy_addr)]).await;
+    client.redeem(invite).await;
+    let transport = client.transport();
+    let commands = commands_over(transport.clone(), QUICK);
     let workspace = tempfile::tempdir().expect("create workspace");
-    let commands = commands_over(paired.transport.clone(), QUICK);
+
+    // Hold the PairingHttpClient alive across requests (as an active thin
+    // client's subscriptions do) and warm the standing PQ mTLS HTTP/2
+    // connection so mutations ride it directly while replies are muted.
+    let stored = client
+        .redeemer
+        .stored_remote(REMOTE)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let _held_client = client
+        .redeemer
+        .staged_pairing_client(&stored)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let _ = commands
+        .list_sessions(None)
+        .await
+        .expect("establish standing HTTP/2 connection");
 
     let session_id = SessionId::new();
     let prompt_id = PromptId::new();
@@ -1392,34 +1490,122 @@ async fn exact_request_session_creation_repeats_without_duplicating_state_over_r
         approval_posture: None,
     };
 
-    // First creation establishes the session on the real Serving Server.
-    let first = commands
-        .create_session(exact_request.clone())
-        .await
-        .expect("first create_session succeeds");
-    assert_eq!(first.session.id, session_id);
+    // 1. Mute replies on the wire; watcher drops the socket the instant the
+    //    real Serving Server commits `session_id`, causing a real lost reply!
+    mute_replies.store(true, Ordering::Release);
+    let watcher = {
+        let srv_client = workstation.client.session_commands();
+        let mute_replies = Arc::clone(&mute_replies);
+        let drop_active = Arc::clone(&drop_active);
+        tokio::spawn(async move {
+            timeout(PROGRESS_DEADLINE, async {
+                loop {
+                    if let Ok(list) = srv_client.list_sessions(None).await
+                        && list.iter().any(|item| item.id() == session_id)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("server committed session before reply was dropped");
+            mute_replies.store(false, Ordering::Release);
+            drop_active.notify_waiters();
+        })
+    };
 
-    // Simulate connection replacement after a lost reply and repeat the EXACT
-    // same request: must return the same session with zero duplicate state!
-    let _ = paired
-        .client
-        .redeemer
-        .replace_connection(REMOTE, None)
-        .await
-        .unwrap_or_else(|e| panic!("replace_connection failed: {}", e.message));
-
-    let repeated = commands
-        .create_session(exact_request)
-        .await
-        .expect("exact-request repeat succeeds idempotently");
-    assert_eq!(repeated.session.id, session_id);
+    // Automatic exact-request retry loop (matching `acts::deliver_again`):
+    // repeats ONLY on `PairingOutcomeUnknown` with the identical request.
+    let mut attempts = 0usize;
+    let mut saw_unknown = false;
+    let recovered = loop {
+        attempts += 1;
+        match commands.create_session(exact_request.clone()).await {
+            Ok(snapshot) => break snapshot,
+            Err(err) if refusal_code(&err) == SessionErrorCode::PairingOutcomeUnknown => {
+                saw_unknown = true;
+                assert!(attempts < 4, "exact-request retry did not recover in time");
+            }
+            Err(err) => panic!("unexpected create_session failure: {err:#}"),
+        }
+    };
+    watcher.await.expect("watcher finished");
+    assert!(
+        saw_unknown,
+        "first attempt must observe a real lost-reply PairingOutcomeUnknown"
+    );
+    assert_eq!(attempts, 2, "recovered on the exact-request retry");
+    assert_eq!(recovered.session.id, session_id);
 
     let listing = commands.list_sessions(None).await.expect("list sessions");
     assert_eq!(
         listing.len(),
         1,
-        "exact-request repeat must never create duplicate sessions"
+        "exact-request automatic retry must never create duplicate sessions"
     );
 
-    paired.shutdown().await;
+    // 2. Real lost reply on `admit_prompt`: server commits the prompt while
+    //    the proxy drops the reply -> client receives `PairingOutcomeUnknown`
+    //    and MUST NOT auto-repeat!
+    let extra_prompt_id = PromptId::new();
+    mute_replies.store(true, Ordering::Release);
+    let prompt_watcher = {
+        let srv_client = workstation.client.session_commands();
+        let mute_replies = Arc::clone(&mute_replies);
+        let drop_active = Arc::clone(&drop_active);
+        tokio::spawn(async move {
+            timeout(PROGRESS_DEADLINE, async {
+                loop {
+                    if let Ok(snap) = srv_client.read_session(session_id).await
+                        && snap.prompts.iter().any(|p| p.id == extra_prompt_id)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("server committed prompt before reply was dropped");
+            mute_replies.store(false, Ordering::Release);
+            drop_active.notify_waiters();
+        })
+    };
+    let prompt_err = commands
+        .admit_prompt(
+            session_id,
+            AdmitPromptRequest {
+                prompt: InitialPrompt {
+                    id: extra_prompt_id,
+                    text: "lost prompt reply".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                delivery: PromptDelivery::Queue,
+            },
+        )
+        .await
+        .expect_err("lost prompt reply must fail as uncertain without auto-retry");
+    prompt_watcher.await.expect("prompt watcher finished");
+    assert_eq!(
+        refusal_code(&prompt_err),
+        SessionErrorCode::PairingOutcomeUnknown
+    );
+    let snap = workstation
+        .client
+        .read_session(session_id)
+        .await
+        .expect("read session");
+    assert_eq!(
+        snap.prompts
+            .iter()
+            .filter(|p| p.id == extra_prompt_id)
+            .count(),
+        1,
+        "prompt committed once and was never replayed"
+    );
+
+    proxy_task.abort();
+    client.shutdown().await;
+    workstation.shutdown().await;
 }

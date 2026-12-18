@@ -93,7 +93,7 @@ async fn run(
         match opened {
             Ok(response) => {
                 let permit = fence.advance();
-                match consume(response, &events, &fence, &permit, &mut connection_replaced).await {
+                match consume(response, &events, &permit, &mut connection_replaced).await {
                     StreamOutcome::Ended => return,
                     StreamOutcome::Replaced { hydrated } => {
                         if hydrated {
@@ -183,7 +183,6 @@ enum StreamOutcome {
 async fn consume(
     response: TransportResponse,
     events: &mpsc::Sender<SubagentTreeEvent>,
-    fence: &PublisherFence,
     permit: &PublisherPermit,
     connection_replaced: &mut ConnectionChanges,
 ) -> StreamOutcome {
@@ -193,7 +192,7 @@ async fn consume(
         let next = tokio::select! {
             biased;
             _ = connection_replaced.changed() => {
-                fence.fence();
+                permit.fence();
                 return StreamOutcome::Replaced {
                     hydrated: revision.is_some(),
                 };
@@ -665,7 +664,7 @@ mod tests {
         let permit = fence.advance();
         let mut replaced = ConnectionChanges::never();
 
-        let outcome = consume(response, &events, &fence, &permit, &mut replaced).await;
+        let outcome = consume(response, &events, &permit, &mut replaced).await;
 
         assert!(
             matches!(outcome, StreamOutcome::Disconnected { hydrated: true }),
@@ -714,7 +713,7 @@ mod tests {
         let permit = fence.advance();
         let mut replaced = ConnectionChanges::never();
 
-        let outcome = consume(response, &events, &fence, &permit, &mut replaced).await;
+        let outcome = consume(response, &events, &permit, &mut replaced).await;
 
         assert!(
             matches!(outcome, StreamOutcome::Disconnected { hydrated: true }),
