@@ -84,8 +84,11 @@ impl<'a> OpeningSocket<'a> {
             .standing_by_fingerprint(&identity, relay.fresh_since())
             .await
             .map_err(|_| Refusal::Unavailable)?
-            .filter(|(id, _)| *id == self.hint && standing.stands(*id))
             .ok_or(Refusal::LoginNeeded)?;
+        if account != self.hint {
+            return Err(Refusal::Unavailable);
+        }
+        check_standing(relay, &standing, account)?;
         let held = relay
             .holdings
             .hold(&standing, vec![identity.as_bytes().to_vec()], account);
@@ -140,6 +143,7 @@ pub(crate) struct Socket {
     account: i64,
     id: u64,
     replies: mpsc::Receiver<R>,
+    recovery_grace: Duration,
 }
 
 impl Socket {
@@ -268,6 +272,23 @@ impl Endpoint {
     }
 }
 
+fn check_standing(relay: &Relay, standing: &Verdicts, account: i64) -> Result<(), Refusal> {
+    if *relay.stopping.borrow() || standing.undecided(account) {
+        return Err(Refusal::Unavailable);
+    }
+    if standing.has_lapsed(account) {
+        return Err(Refusal::LoginNeeded);
+    }
+    Ok(())
+}
+
+enum Request {
+    Wait,
+    Join(Fingerprint),
+    Accept(Token<32>),
+    Recover(Recovery),
+}
+
 impl Proven<'_> {
     pub(crate) async fn request(mut self, message: S) -> Result<Socket, Refusal> {
         if self.control.server(&message)? != Disposition::Apply {
@@ -275,16 +296,17 @@ impl Proven<'_> {
         }
         let relay = self.relay;
         let standing = relay.standing.lock().await;
-        if self.held.is_cut() || !standing.stands(self.account) || *relay.stopping.borrow() {
+        check_standing(relay, &standing, self.account)?;
+        if self.held.is_cut() {
             return Err(Refusal::LoginNeeded);
         }
-        self.check_target(&message).await?;
-        self.register(&standing, message)
+        let request = self.check_target(&standing, message).await?;
+        self.register(&standing, request)
     }
 
-    async fn check_target(&self, message: &S) -> Result<(), Refusal> {
+    async fn check_target(&self, standing: &Verdicts, message: S) -> Result<Request, Refusal> {
         let relay = self.relay;
-        let pair = match *message {
+        let (request, pair) = match message {
             S::PacketWait if self.role == Role::Serving => {
                 if relay
                     .store
@@ -295,19 +317,23 @@ impl Proven<'_> {
                 {
                     return Err(Refusal::LoginNeeded);
                 }
-                None
+                return Ok(Request::Wait);
             }
-            S::PacketJoin { server } => Some(Pair {
-                caller: self.identity,
-                server,
-            }),
+            S::PacketJoin { server } => (
+                Request::Join(server),
+                Pair {
+                    caller: self.identity,
+                    server,
+                },
+            ),
             S::PacketAccept { join } if self.role == Role::Serving => {
                 let state = relay.packets.0.lock().unwrap();
                 let shard = state
                     .accounts
                     .get(&self.account)
                     .ok_or(Refusal::NotWaiting)?;
-                Some(
+                (
+                    Request::Accept(join),
                     shard
                         .pending
                         .get(&join.0)
@@ -336,22 +362,17 @@ impl Proven<'_> {
                 if self.identity != expected {
                     return Err(Refusal::NotWaiting);
                 }
-                Some(pair)
+                (Request::Recover(recovery), pair)
             }
             _ => return Err(Refusal::Unexpected),
         };
-        if let Some(pair) = pair
-            && relay
-                .store
-                .parties_by_fingerprint(
-                    &pair.caller,
-                    &pair.server,
-                    self.account,
-                    relay.fresh_since(),
-                )
-                .await
-                .map_err(|_| Refusal::Unavailable)?
-                .is_none()
+        let fresh_since = relay.fresh_since();
+        if relay
+            .store
+            .parties_by_fingerprint(&pair.caller, &pair.server, self.account, fresh_since)
+            .await
+            .map_err(|_| Refusal::Unavailable)?
+            .is_none()
         {
             // Removal can already be durable before the operator's cut
             // reaches us. Retire the pair now, including any lost owner.
@@ -359,12 +380,35 @@ impl Proven<'_> {
                 shard.pending.retain(|_, p| p.pair != pair);
                 shard.associations.retain(|_, a| a.pair != pair);
             });
+            if let Request::Join(server) = request {
+                // Only diagnose a refused join here. A later lookup must
+                // never turn a failed transaction into an admission.
+                let caller = relay
+                    .store
+                    .account_of_fingerprint(&self.identity, fresh_since)
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?;
+                if caller != Some(self.account) {
+                    return Err(Refusal::LoginNeeded);
+                }
+                let target = relay
+                    .store
+                    .account_of_fingerprint(&server, fresh_since)
+                    .await
+                    .map_err(|_| Refusal::Unavailable)?
+                    .filter(|id| !standing.has_lapsed(*id))
+                    .ok_or(Refusal::UnknownServer)?;
+                if standing.undecided(target) || target == self.account {
+                    return Err(Refusal::Unavailable);
+                }
+                return Err(Refusal::DifferentAccounts);
+            }
             return Err(Refusal::NotWaiting);
         }
-        Ok(())
+        Ok(request)
     }
 
-    fn register(self, standing: &Verdicts, message: S) -> Result<Socket, Refusal> {
+    fn register(self, standing: &Verdicts, request: Request) -> Result<Socket, Refusal> {
         let relay = self.relay;
         let (tx, replies) = mpsc::channel(JOINS_ASKED_PER_SERVER + 1);
         let state = Arc::downgrade(&relay.packets.0);
@@ -382,18 +426,18 @@ impl Proven<'_> {
             lost: None,
         };
         let account = self.account;
-        locked.edit(account, |shard| match message {
-            S::PacketWait => shard.wait(endpoint),
-            S::PacketJoin { server } => shard.ask(relay, standing, account, endpoint, server),
-            S::PacketAccept { join } => shard.accept(relay, join, endpoint),
-            S::PacketRecover { recovery } => shard.recover(recovery, endpoint),
-            _ => unreachable!(),
+        locked.edit(account, |shard| match request {
+            Request::Wait => shard.wait(endpoint),
+            Request::Join(server) => shard.ask(relay, standing, account, endpoint, server),
+            Request::Accept(join) => shard.accept(relay, join, endpoint),
+            Request::Recover(recovery) => shard.recover(recovery, endpoint),
         })?;
         Ok(Socket {
             state,
             account,
             id,
             replies,
+            recovery_grace: relay.packet_recovery_grace,
         })
     }
 }
@@ -422,29 +466,44 @@ struct Association {
     _active: ActiveJoinGuard,
 }
 
-/// A dropped reservation cancels its timer. A timer racing cancellation
-/// can remove only the exact socket it was armed for.
+/// Dropping a reservation cancels its timer. A timer already awake
+/// rechecks the pending socket or the current owners' deadlines.
 struct Expiry {
     deadline: Instant,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Expiry {
-    fn new(state: Weak<Mutex<State>>, account: i64, id: u64, timeout: Duration) -> Self {
+    fn pending(state: Weak<Mutex<State>>, account: i64, id: u64, timeout: Duration) -> Self {
+        Self::schedule(state, account, timeout, move |shard| {
+            shard.pending.retain(|_, p| {
+                if p.caller.id != id {
+                    return true;
+                }
+                p.workload.joins_timed_out.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+        })
+    }
+
+    fn lost(state: Weak<Mutex<State>>, account: i64, grace: Duration) -> Self {
+        Self::schedule(state, account, grace, |shard| {
+            let now = Instant::now();
+            shard.associations.retain(|_, a| !a.expired(now));
+        })
+    }
+
+    fn schedule(
+        state: Weak<Mutex<State>>,
+        account: i64,
+        timeout: Duration,
+        expire: impl FnOnce(&mut Shard) + Send + 'static,
+    ) -> Self {
         let deadline = Instant::now() + timeout;
         let task = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             if let Some(state) = state.upgrade() {
-                state.lock().unwrap().edit(account, |shard| {
-                    shard.pending.retain(|_, p| {
-                        if p.caller.id != id {
-                            return true;
-                        }
-                        p.workload.joins_timed_out.fetch_add(1, Ordering::Relaxed);
-                        false
-                    });
-                    shard.associations.retain(|_, a| !a.expired(Instant::now()));
-                });
+                state.lock().unwrap().edit(account, expire);
             }
         });
         Self { deadline, task }
@@ -508,7 +567,7 @@ impl Shard {
         if self.pending.contains_key(&join.0) {
             return Err(Refusal::Unavailable);
         }
-        let expiry = Expiry::new(
+        let expiry = Expiry::pending(
             Arc::downgrade(&relay.packets.0),
             account,
             caller.id,
@@ -591,12 +650,7 @@ impl Socket {
             .flat_map(|a| [&mut a.caller, &mut a.server])
             .find(|e| e.id == self.id)
             .ok_or(Refusal::NotWaiting)?;
-        let expiry = Expiry::new(
-            self.state.clone(),
-            self.account,
-            self.id,
-            Duration::from_secs(15),
-        );
+        let expiry = Expiry::lost(self.state.clone(), self.account, self.recovery_grace);
         owner.control.lost(expiry.deadline.into_std())?;
         owner.lost = Some(expiry);
         self.state = Weak::new();

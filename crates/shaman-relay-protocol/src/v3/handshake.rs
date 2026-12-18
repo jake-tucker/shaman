@@ -147,15 +147,23 @@ impl Challenge {
         ))
     }
 
-    /// Run on the relay's bounded verification worker.
-    pub fn verify(self, proof: &ServerMessage) -> Result<Verified, Refusal> {
+    /// Reject malformed frames before reserving a verification worker.
+    /// This checks only the frame and the signing algorithm's size bounds.
+    pub fn check_proof<'a>(&self, proof: &'a ServerMessage) -> Result<&'a [u8], Refusal> {
         let ServerMessage::Proof { signature } = proof else {
             return Err(Refusal::Unexpected);
         };
         let identity = &self.verified.identity;
         v2::check_signature_bounds(identity, &signature.0).map_err(|_| Refusal::WrongProof)?;
-        identity
-            .verify(&self.transcript, &signature.0)
+        Ok(&signature.0)
+    }
+
+    /// Run on the relay's bounded verification worker.
+    pub fn verify(self, proof: &ServerMessage) -> Result<Verified, Refusal> {
+        let signature = self.check_proof(proof)?;
+        self.verified
+            .identity
+            .verify(&self.transcript, signature)
             .map_err(|_| Refusal::WrongProof)?;
         Ok(self.verified)
     }

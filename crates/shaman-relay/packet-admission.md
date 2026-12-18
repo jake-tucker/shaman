@@ -2,16 +2,19 @@
 
 [Issue #1194](https://github.com/jake-tucker/shaman/issues/1194) stages the
 relay side of the [control contract](../shaman-relay-protocol/unstable-3.md).
-The relay compiles this path only for unit tests until #1200. Its listener
-still speaks `unstable-2`.
+The relay builds the packet interfaces internally. Its listener continues
+to speak only `unstable-2` until #1200.
 
 ## Socket ownership
 
 Keep the listener's existing connection permit and greeting deadlines.
 Pass the full routing header and the account selected by the directory to
-`Relay::packet_challenge`. The proof uses the relay's bounded verifier.
+`Relay::packet_challenge`. Check the proof frame and signature size
+before submitting cryptographic verification to the bounded worker pool.
 The store has to confirm that the proven identity belongs to that exact
-account. A stale directory entry costs a retry. This interface is for
+account. A stale directory entry, undecided admission or shutdown returns
+`Unavailable`. Reserve `LoginNeeded` for a lost login. A join distinguishes
+`UnknownServer`, `DifferentAccounts` and `NotWaiting`. This interface is for
 already logged-in packet sockets. Login and byte requests stay separate.
 
 A serving machine requests a wait. The phone adapter must always use
@@ -35,8 +38,10 @@ anonymous completion record belongs to #1198.
 
 Losing a wait cancels its outstanding requests. Explicitly stopping serving
 also retires existing associations. Use `Socket::lost` only for unexpected
-loss of an established leg. The shard retains its place for at most 15
-seconds and checks the deadline again under lock on replacement. A login
+loss of an established leg. The shard reserves the place for 15 seconds by
+default. `RelayConfig::with_packet_recovery_grace` sets that interval
+independently of the pending join timeout. Replacement checks the deadline
+again under lock. A login
 cut removes affected state immediately, including queued replies. No
 pairing or direct route belongs to this registry.
 
@@ -57,27 +62,3 @@ a scripted provider, a discarded log and virtual time for expiry. The
 operator integration test checks that a permitted direct route survives
 relay account removal on the live protocol. These checks do not exercise
 packet forwarding, physical handoffs or deployment across processes.
-
-### Local results on macOS
-
-With the installed Xcode SDK selected, formatting and Clippy passed.
-All 13 packet tests and all 293 tests in the broader relay selection
-passed. The workspace run had 12,234 passes, 14 failures and 35 skips.
-
-Rerunning the failures against the same build and an isolated source
-snapshot of `5365e1a3d` reproduced ten failures on both builds. They cover
-serving route counts, listener saturation, peer activity, two relay
-offering cases, four session delegation cases and relay log redaction.
-The log redaction failure concerns the existing endpoint dial warning.
-No raw logs are included.
-
-Four thin-client cases varied across runs. In a five-iteration comparison
-of worktree choice and direct HTTP/3 recovery, the change passed 8/10 and
-the baseline 10/10. With the two compatibility cases included, the change
-passed 20/20 and the baseline 18/20. Recovery and withheld capabilities
-also failed on the baseline. The worktree abort and unknown tree change
-timeout were seen only on the changed build. Their cause remains open.
-
-```sh
-cargo nextest run --locked --test integration --stress-count 5 --no-fail-fast -E 'test(the_worktree_choice_names_the_main_worktree) | test(direct_http3_no_survivor_cut_fences_old_stream_and_recovers_session_snapshot) | test(a_tree_change_a_newer_server_sent) | test(a_newer_server_withholding_what_the_phone_may_do)'
-```

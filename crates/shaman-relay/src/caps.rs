@@ -653,13 +653,13 @@ impl ProofVerifier {
         Ok(result)
     }
 
-    #[cfg(test)]
     pub(crate) async fn verify_v3(
         &self,
         challenge: shaman_relay_protocol::v3::Challenge,
         proof: shaman_relay_protocol::v3::ServerMessage,
         deadline: Duration,
     ) -> Result<shaman_relay_protocol::v3::Verified, shaman_relay_protocol::Refusal> {
+        challenge.check_proof(&proof)?;
         let outcome = self
             .run_bounded(deadline, move || challenge.verify(&proof))
             .await
