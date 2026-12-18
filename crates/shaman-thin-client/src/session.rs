@@ -527,13 +527,15 @@ impl OpenSession {
         let Some(visual_id) = VisualId::parse(&visual_id) else {
             return Err(visuals::missing_visual());
         };
-        self.fetch_visual(move |commands, session_id| async move {
-            commands
-                .fetch_visual_export(session_id, &visual_id)
-                .await
-                .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
-        })
-        .await
+        let payload = self
+            .fetch_visual(move |commands, session_id| async move {
+                commands
+                    .fetch_visual_export(session_id, &visual_id)
+                    .await
+                    .map(|(mime_type, bytes)| VisualPayload { mime_type, bytes })
+            })
+            .await?;
+        visuals::validate_standalone_export(payload)
     }
 
     /// Fetches the complete, bounded immutable HTML document and all bound

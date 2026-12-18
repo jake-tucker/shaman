@@ -12,19 +12,22 @@ public struct VisualViewerPresentation: Identifiable, Equatable {
   public let stillStore: VisualStillStore
   public let sessionKey: String?
   public let bundleFetcher: VisualLiveStore.BundleFetcher?
+  public let exportFetcher: VisualExportFetcher?
 
   public init(
     originID: String,
     preview: VisualPreview,
     stillStore: VisualStillStore,
     sessionKey: String? = nil,
-    bundleFetcher: VisualLiveStore.BundleFetcher? = nil
+    bundleFetcher: VisualLiveStore.BundleFetcher? = nil,
+    exportFetcher: VisualExportFetcher? = nil
   ) {
     self.originID = originID
     self.preview = preview
     self.stillStore = stillStore
     self.sessionKey = sessionKey
     self.bundleFetcher = bundleFetcher
+    self.exportFetcher = exportFetcher
   }
 
   public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -55,7 +58,8 @@ public final class VisualViewerCoordinator {
     preview: VisualPreview,
     stillStore: VisualStillStore,
     sessionKey: String? = nil,
-    bundleFetcher: VisualLiveStore.BundleFetcher? = nil
+    bundleFetcher: VisualLiveStore.BundleFetcher? = nil,
+    exportFetcher: VisualExportFetcher? = nil
   ) {
     pendingOriginID = originID
     presented = VisualViewerPresentation(
@@ -63,7 +67,8 @@ public final class VisualViewerCoordinator {
       preview: preview,
       stillStore: stillStore,
       sessionKey: sessionKey,
-      bundleFetcher: bundleFetcher)
+      bundleFetcher: bundleFetcher,
+      exportFetcher: exportFetcher)
   }
 
   public func dismiss() {
@@ -106,7 +111,10 @@ public struct VisualViewerScreen: View {
 
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @Environment(\.visualLiveStore) private var visualLiveStore
+  @Environment(\.visualActions) private var visualActions
+  @Environment(\.visualStatusStands) private var visualStatusStands
   @State private var viewport: MermaidViewport
+  @State private var actionSession = VisualActionSession()
   @State private var liveDrag: CGSize = .zero
   @State private var livePinch: CGFloat = 1.0
 
@@ -145,9 +153,24 @@ public struct VisualViewerScreen: View {
     let entry = presentation.stillStore.entry(for: preview.visualId)
     let liveKey = instanceKey
     let interactiveActive = isPresentingInteractive(liveKey: liveKey)
+    let canCaptureLive: Bool =
+      if let liveStore = visualLiveStore, let liveKey {
+        VisualActionSession.canOfferLiveSnapshot(
+          liveStore: liveStore,
+          liveKey: liveKey,
+          expanded: true,
+          actions: visualActions)
+      } else {
+        false
+      }
 
     NavigationStack {
       VStack(spacing: 0) {
+        if actionSession.isBusy || actionSession.statusMessage != nil {
+          viewerStatusBanner(words: words)
+          Divider()
+        }
+
         if verticalSizeClass == .compact && hasDescriptionPanel(entry: entry, interactiveActive: interactiveActive) {
           HStack(spacing: 0) {
             viewerStage(entry: entry, words: words, liveKey: liveKey)
@@ -194,6 +217,20 @@ public struct VisualViewerScreen: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("visual.viewer.title")
         }
+        if presentation.exportFetcher != nil || canCaptureLive {
+          ToolbarItem(placement: .topBarTrailing) {
+            viewerActionsMenu(words: words, liveKey: liveKey, canCaptureLive: canCaptureLive)
+          }
+        }
+      }
+      .sheet(item: Bindable(actionSession).preparedShare) { prepared in
+        VisualShareSheet(prepared: prepared) { outcome in
+          actionSession.handleShareOutcome(
+            outcome,
+            format: prepared.payload.format,
+            words: words,
+            statusStands: visualStatusStands)
+        }
       }
       .onAppear {
         if let liveStore = visualLiveStore,
@@ -217,12 +254,125 @@ public struct VisualViewerScreen: View {
         }
       }
       .onDisappear {
+        actionSession.cancel()
         if let liveStore = visualLiveStore, let liveKey {
           liveStore.markCollapsed(liveKey)
         }
       }
     }
     .accessibilityIdentifier("visual.viewer")
+  }
+
+  private func viewerActionsMenu(
+    words: VisualWords,
+    liveKey: VisualInstanceKey?,
+    canCaptureLive: Bool
+  ) -> some View {
+    Menu {
+      if let exportFetcher = presentation.exportFetcher {
+        Button {
+          actionSession.shareHTML(
+            preview: presentation.preview,
+            exportFetcher: exportFetcher,
+            actions: visualActions,
+            words: words,
+            statusStands: visualStatusStands)
+        } label: {
+          Label(words.shareHtml, systemImage: "square.and.arrow.up")
+        }
+        .accessibilityHint(words.shareHtmlHint)
+        .accessibilityIdentifier("visual.viewer.shareHTML")
+      }
+
+      if let liveStore = visualLiveStore, let liveKey, canCaptureLive {
+        if presentation.exportFetcher != nil {
+          Divider()
+        }
+        Button {
+          actionSession.copyLiveImage(
+            preview: presentation.preview,
+            liveStore: liveStore,
+            liveKey: liveKey,
+            expanded: true,
+            actions: visualActions,
+            words: words,
+            statusStands: visualStatusStands)
+        } label: {
+          Label(words.copyImage, systemImage: "doc.on.doc")
+        }
+        .accessibilityHint(words.copyImageHint)
+        .accessibilityIdentifier("visual.viewer.copyImage")
+
+        Button {
+          actionSession.shareLivePNG(
+            preview: presentation.preview,
+            liveStore: liveStore,
+            liveKey: liveKey,
+            expanded: true,
+            actions: visualActions,
+            words: words,
+            statusStands: visualStatusStands)
+        } label: {
+          Label(words.sharePng, systemImage: "photo")
+        }
+        .accessibilityHint(words.sharePngHint)
+        .accessibilityIdentifier("visual.viewer.sharePNG")
+      }
+    } label: {
+      Image(systemName: "ellipsis.circle")
+    }
+    .disabled(actionSession.isBusy)
+    .accessibilityLabel(words.moreActions)
+    .accessibilityIdentifier("visual.viewer.actions")
+  }
+
+  @ViewBuilder
+  private func viewerStatusBanner(words: VisualWords) -> some View {
+    if let busy = actionSession.busyMessage {
+      HStack(spacing: 8) {
+        ProgressView()
+          .controlSize(.small)
+        Text(verbatim: busy)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color(.secondarySystemBackground))
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("visual.viewer.status")
+    } else if let message = actionSession.statusMessage {
+      HStack(alignment: .center, spacing: 10) {
+        Text(verbatim: message)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("visual.viewer.status")
+        Spacer(minLength: 4)
+        if actionSession.statusKind == .captureFailed, let exportFetcher = presentation.exportFetcher {
+          Button {
+            actionSession.shareHTML(
+              preview: presentation.preview,
+              exportFetcher: exportFetcher,
+              actions: visualActions,
+              words: words,
+              statusStands: visualStatusStands)
+          } label: {
+            Label(words.shareHtml, systemImage: "square.and.arrow.up")
+              .font(.caption.weight(.medium))
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .accessibilityHint(words.shareHtmlHint)
+          .accessibilityIdentifier("visual.viewer.captureFallbackHTML")
+        }
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color(.secondarySystemBackground))
+    }
   }
 
   private func hasDescriptionPanel(entry: VisualStillStore.Entry, interactiveActive: Bool) -> Bool {

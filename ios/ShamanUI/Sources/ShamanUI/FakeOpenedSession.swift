@@ -900,6 +900,30 @@
       }
     }
 
+    func visualExport(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+      try checkVisualAccess(visualID)
+      let errors = visualErrorWords()
+      switch visualID {
+      case FakeConversation.placedVisualID:
+        return FakeConversation.fakeVisualStandaloneHTML(
+          visualID: visualID,
+          title: FakeConversation.placedVisualPreview.title,
+          accent: .systemBlue)
+      case FakeConversation.retryVisualID:
+        return FakeConversation.fakeVisualStandaloneHTML(
+          visualID: visualID,
+          title: FakeConversation.retryVisualPreview.title,
+          accent: .systemTeal)
+      case FakeConversation.workVisualID:
+        return FakeConversation.fakeVisualStandaloneHTML(
+          visualID: visualID,
+          title: FakeConversation.workVisualPreview.title,
+          accent: .systemIndigo)
+      default:
+        throw .NotFound(message: errors.notFound)
+      }
+    }
+
     private func checkVisualAccess(_ visualID: String) throws(VisualFetchError) {
       let errors = visualErrorWords()
       if unreachable {

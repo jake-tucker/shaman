@@ -348,11 +348,15 @@ public struct VisualPreviewCard: View {
   public var model: String?
   public var sessionKey: String?
   public var bundleFetcher: VisualLiveStore.BundleFetcher?
+  public var exportFetcher: VisualExportFetcher?
 
   @Environment(\.visualViewer) private var environmentViewer
   @Environment(\.visualLiveStore) private var visualLiveStore
+  @Environment(\.visualActions) private var visualActions
+  @Environment(\.visualStatusStands) private var visualStatusStands
   @Environment(\.verticalSizeClass) private var verticalSizeClass
   @State private var fallbackViewer = VisualViewerCoordinator()
+  @State private var actionSession = VisualActionSession()
   @State private var expandAnchor = VisualAnchorBox()
   @State private var inlineToken = UUID()
   @AccessibilityFocusState private var expandFocused: Bool
@@ -363,7 +367,8 @@ public struct VisualPreviewCard: View {
     stillStore: VisualStillStore,
     model: String? = nil,
     sessionKey: String? = nil,
-    bundleFetcher: VisualLiveStore.BundleFetcher? = nil
+    bundleFetcher: VisualLiveStore.BundleFetcher? = nil,
+    exportFetcher: VisualExportFetcher? = nil
   ) {
     self.preview = preview
     self.originID = originID
@@ -371,6 +376,7 @@ public struct VisualPreviewCard: View {
     self.model = model
     self.sessionKey = sessionKey
     self.bundleFetcher = bundleFetcher
+    self.exportFetcher = exportFetcher
   }
 
   private var activeViewer: VisualViewerCoordinator {
@@ -414,12 +420,16 @@ public struct VisualPreviewCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           titleText
           Spacer(minLength: 4)
-          expandControl(words: words, interactive: showingLiveStage)
+          headerControls(words: words, interactive: showingLiveStage, liveKey: liveKey)
         }
         VStack(alignment: .leading, spacing: 6) {
           titleText
-          expandControl(words: words, interactive: showingLiveStage)
+          headerControls(words: words, interactive: showingLiveStage, liveKey: liveKey)
         }
+      }
+
+      if actionSession.isBusy || actionSession.statusMessage != nil {
+        actionStatusBanner(words: words)
       }
 
       stage(entry: entry, words: words, liveKey: liveKey)
@@ -469,6 +479,18 @@ public struct VisualPreviewCard: View {
       if let liveStore = visualLiveStore, let liveKey {
         liveStore.markInlineHidden(liveKey, token: inlineToken)
       }
+      if actionSession.preparedShare == nil {
+        actionSession.cancel()
+      }
+    }
+    .sheet(item: Bindable(actionSession).preparedShare) { prepared in
+      VisualShareSheet(prepared: prepared) { outcome in
+        actionSession.handleShareOutcome(
+          outcome,
+          format: prepared.payload.format,
+          words: words,
+          statusStands: visualStatusStands)
+      }
     }
     .onChange(of: activeViewer.focusRequest) { _, request in
       guard let request, request.targetID == originID else { return }
@@ -492,6 +514,8 @@ public struct VisualPreviewCard: View {
           fallbackViewer.dismiss()
         }
         .environment(\.visualLiveStore, visualLiveStore)
+        .environment(\.visualActions, visualActions)
+        .environment(\.visualStatusStands, visualStatusStands)
       }
     )
   }
@@ -501,6 +525,140 @@ public struct VisualPreviewCard: View {
       .font(.subheadline.weight(.semibold))
       .fixedSize(horizontal: false, vertical: true)
       .accessibilityIdentifier("visual.title")
+  }
+
+  private func canOfferLiveSnapshot(liveKey: VisualInstanceKey?) -> Bool {
+    guard let liveStore = visualLiveStore, let liveKey, !isExpandedHere else { return false }
+    return VisualActionSession.canOfferLiveSnapshot(
+      liveStore: liveStore,
+      liveKey: liveKey,
+      expanded: false,
+      actions: visualActions)
+  }
+
+  private func headerControls(words: VisualWords, interactive: Bool, liveKey: VisualInstanceKey?) -> some View {
+    let canCaptureLive = canOfferLiveSnapshot(liveKey: liveKey)
+    return HStack(alignment: .center, spacing: 8) {
+      expandControl(words: words, interactive: interactive)
+      if exportFetcher != nil || canCaptureLive {
+        actionsMenu(words: words, liveKey: liveKey, canCaptureLive: canCaptureLive)
+      }
+    }
+  }
+
+  private func actionsMenu(
+    words: VisualWords,
+    liveKey: VisualInstanceKey?,
+    canCaptureLive: Bool
+  ) -> some View {
+    Menu {
+      if let exportFetcher {
+        Button {
+          actionSession.shareHTML(
+            preview: preview,
+            exportFetcher: exportFetcher,
+            actions: visualActions,
+            words: words,
+            statusStands: visualStatusStands)
+        } label: {
+          Label(words.shareHtml, systemImage: "square.and.arrow.up")
+        }
+        .accessibilityHint(words.shareHtmlHint)
+        .accessibilityIdentifier("visual.shareHTML")
+      }
+
+      if let liveStore = visualLiveStore, let liveKey, canCaptureLive {
+        if exportFetcher != nil {
+          Divider()
+        }
+        Button {
+          actionSession.copyLiveImage(
+            preview: preview,
+            liveStore: liveStore,
+            liveKey: liveKey,
+            expanded: false,
+            actions: visualActions,
+            words: words,
+            statusStands: visualStatusStands)
+        } label: {
+          Label(words.copyImage, systemImage: "doc.on.doc")
+        }
+        .accessibilityHint(words.copyImageHint)
+        .accessibilityIdentifier("visual.copyImage")
+
+        Button {
+          actionSession.shareLivePNG(
+            preview: preview,
+            liveStore: liveStore,
+            liveKey: liveKey,
+            expanded: false,
+            actions: visualActions,
+            words: words,
+            statusStands: visualStatusStands)
+        } label: {
+          Label(words.sharePng, systemImage: "photo")
+        }
+        .accessibilityHint(words.sharePngHint)
+        .accessibilityIdentifier("visual.sharePNG")
+      }
+    } label: {
+      Image(systemName: "ellipsis.circle")
+        .font(.subheadline)
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
+        .contentShape(Rectangle())
+    }
+    .disabled(actionSession.isBusy)
+    .accessibilityLabel("\(words.moreActions), \(preview.title)")
+    .accessibilityIdentifier("visual.actions")
+  }
+
+  @ViewBuilder
+  private func actionStatusBanner(words: VisualWords) -> some View {
+    if let busy = actionSession.busyMessage {
+      HStack(spacing: 8) {
+        ProgressView()
+          .controlSize(.small)
+        Text(verbatim: busy)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("visual.status")
+    } else if let message = actionSession.statusMessage {
+      VStack(alignment: .leading, spacing: 6) {
+        Text(verbatim: message)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("visual.status")
+        if actionSession.statusKind == .captureFailed, let exportFetcher {
+          Button {
+            actionSession.shareHTML(
+              preview: preview,
+              exportFetcher: exportFetcher,
+              actions: visualActions,
+              words: words,
+              statusStands: visualStatusStands)
+          } label: {
+            Label(words.shareHtml, systemImage: "square.and.arrow.up")
+              .font(.caption.weight(.medium))
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.small)
+          .accessibilityHint(words.shareHtmlHint)
+          .accessibilityIdentifier("visual.captureFallbackHTML")
+        }
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
+    }
   }
 
   private func expandControl(words: VisualWords, interactive: Bool) -> some View {
@@ -809,7 +967,8 @@ public struct VisualPreviewCard: View {
       preview: preview,
       stillStore: stillStore,
       sessionKey: sessionKey,
-      bundleFetcher: bundleFetcher)
+      bundleFetcher: bundleFetcher,
+      exportFetcher: exportFetcher)
   }
 }
 

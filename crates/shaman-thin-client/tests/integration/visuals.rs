@@ -595,21 +595,37 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
     let server =
         ServingServer::start_with_visual_runner("thin-visuals-export", ControlledRunner::small())
             .await;
+    let gate = Gate::open(server.serving_address()).await;
     let phone = Phone::new();
-    pair_at(&phone, &server, server.serving_address(), "desk").await;
+    pair_at(&phone, &server, gate.address(), "desk").await;
 
     let holder = tempfile::tempdir().expect("workspace holder");
     let ws = holder.path().join(SCRIPTED);
     std::fs::create_dir_all(&ws).expect("create workspace");
 
-    let _session_id = server.begin(&ws, "Build portable chart").await;
+    // Stage a file-backed visual with a local asset, then delete the source
+    // directory before export to prove the pairing export is immutable and
+    // never reads local filesystem paths or leaks them into the output.
+    let source_dir = ws.join("ephemeral-visual-src");
+    std::fs::create_dir_all(&source_dir).expect("create source dir");
+    let badge_path = source_dir.join("badge.png");
+    std::fs::write(&badge_path, TINY_PNG).expect("write local badge");
+    let entry_path = source_dir.join("index.html");
+    std::fs::write(
+        &entry_path,
+        "<!doctype html><main><p>Portable chart</p><img src=\"badge.png\" alt=\"badge\"></main>",
+    )
+    .expect("write local visual entry");
+
+    let session_id = server.begin(&ws, "Build portable chart").await;
+    let session_b_id = server.begin(&ws, "Unrelated session").await;
     let script = server.script().await;
     let mut broker = server.broker().await;
     let pv = preview_id_of(
         &broker
             .call(
                 PREVIEW_VISUAL_TOOL,
-                json!({ "html": "<!doctype html><main><p>Portable chart</p></main>" }),
+                json!({ "file_path": entry_path.to_string_lossy() }),
             )
             .await,
     );
@@ -632,8 +648,26 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
         &published.markdown_reference,
     );
 
-    let listing = phone.listing_until(|l| l.active.len() == 1).await;
-    let open = phone.open(&listing.active[0].session);
+    // Delete original creator files after publication.
+    std::fs::remove_dir_all(&source_dir).expect("delete creator visual source dir");
+
+    let listing = phone.listing_until(|l| l.active.len() == 2).await;
+    let session_ref_a = listing
+        .active
+        .iter()
+        .find(|row| row.session.ends_with(&session_id.to_string()))
+        .expect("session A listed")
+        .session
+        .clone();
+    let session_ref_b = listing
+        .active
+        .iter()
+        .find(|row| row.session.ends_with(&session_b_id.to_string()))
+        .expect("session B listed")
+        .session
+        .clone();
+    let open = phone.open(&session_ref_a);
+    let open_b = phone.open(&session_ref_b);
     let _ = open.conversation_until(|items| !items.is_empty()).await;
 
     let payload = open
@@ -644,15 +678,57 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
     assert_eq!(payload.mime_type, "text/html; charset=utf-8");
     let html = String::from_utf8(payload.bytes).expect("UTF-8 HTML");
     assert!(html.contains("sandbox=\"allow-scripts\""));
+    assert!(html.contains("Content-Security-Policy"));
     assert!(html.contains("Portable chart"));
+    assert!(
+        html.contains("data:image/png;base64,"),
+        "captured local asset should be inlined for offline opening"
+    );
+    assert!(
+        !html.contains(&session_id.to_string()),
+        "standalone export must not leak Shaman session IDs"
+    );
+    assert!(
+        !html.contains(&server.fingerprint()),
+        "standalone export must not leak server pairing credentials or fingerprints"
+    );
+    assert!(
+        !html.contains("ephemeral-visual-src"),
+        "standalone export must not leak creator machine filesystem paths"
+    );
 
-    // Unknown/foreign visual ID -> NotFound.
+    // Unknown and cross-session visual IDs -> NotFound.
     let missing = open
         .session
         .visual_export("vis_00000000000000000000000000000000".to_owned())
         .await
         .expect_err("unknown visual export returns NotFound");
     assert!(matches!(missing, VisualFetchError::NotFound { .. }));
+    let cross_session = open_b
+        .session
+        .visual_export(published.visual_id.as_str().to_owned())
+        .await
+        .expect_err("cross-session visual export returns NotFound");
+    assert!(matches!(cross_session, VisualFetchError::NotFound { .. }));
+
+    // Disconnection -> Unreachable; reopening the gate lets retry succeed.
+    gate.shut_now();
+    let disconnected = open
+        .session
+        .visual_export(published.visual_id.as_str().to_owned())
+        .await
+        .expect_err("disconnected visual export returns Unreachable");
+    assert!(
+        matches!(disconnected, VisualFetchError::Unreachable { .. }),
+        "{disconnected:?}"
+    );
+    gate.open_now();
+    let recovered = open
+        .session
+        .visual_export(published.visual_id.as_str().to_owned())
+        .await
+        .expect("visual export recovers once connection returns");
+    assert!(String::from_utf8_lossy(&recovered.bytes).contains("Portable chart"));
 
     // Revoking SessionsRead denies visual_export cleanly.
     server.hold(&[]).await;
@@ -666,7 +742,30 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
         "{forbidden:?}"
     );
 
+    // Older serving Server (below floor) -> Behind naming "update Shaman there"
+    // without saying "version" or "floor".
+    let older = PairingProtocol {
+        version: PROTOCOL_FLOOR - 1,
+        floor: PROTOCOL_FLOOR - 1,
+    };
+    let server = server.restarted_speaking(older).await;
+    let _ = phone.core.try_again(server.fingerprint()).await;
+    let server_behind = open
+        .session
+        .visual_export(published.visual_id.as_str().to_owned())
+        .await
+        .expect_err("older Server refused for visual_export");
+    assert!(
+        matches!(
+            &server_behind,
+            VisualFetchError::Behind { message }
+                if message.contains("update Shaman there") && plain(message)
+        ),
+        "{server_behind:?}"
+    );
+
     open.session.close();
+    open_b.session.close();
     phone.shutdown();
     server.shutdown().await;
 }

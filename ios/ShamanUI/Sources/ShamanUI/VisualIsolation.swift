@@ -673,6 +673,24 @@ private final class VisualSchemeHandler: NSObject, WKURLSchemeHandler {
   func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
 }
 
+/// Errors thrown when capturing a live PNG snapshot of an `IsolatedVisualHost`.
+public enum VisualSnapshotError: Error, Equatable, Sendable {
+  case notReady
+  case notVisible
+  case captureFailed
+  case invalidPNG
+}
+
+/// Validates PNG payloads produced by live viewport capture.
+public enum VisualSnapshotValidation {
+  private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+  public static func isValidPNG(_ data: Data) -> Bool {
+    guard data.count >= 24 else { return false }
+    return data.prefix(8).elementsEqual(pngSignature)
+  }
+}
+
 /// Isolated native `WKWebView` host wrapping one live interactive visual instance.
 ///
 /// The underlying `WKWebView` is owned here and can be reparented seamlessly between an inline card container and the
@@ -693,6 +711,7 @@ public final class IsolatedVisualHost: NSObject {
   public private(set) var state: State = .loading
   public private(set) var webView: WKWebView?
   public private(set) var currentAppearance: VisualAppearance
+  public var onCaptureReadinessChange: (@MainActor () -> Void)?
 
   private let resolver: VisualResourceResolver
   private let ruleCompiler: ContentRuleCompiler
@@ -700,6 +719,7 @@ public final class IsolatedVisualHost: NSObject {
   private var mountGeneration: UInt64 = 0
   private var scrollInteractive = false
   private var tornDown = false
+  private var lastReportedCaptureReady = false
   private weak var currentContainer: VisualWebViewContainerView?
 
   public init(
@@ -787,12 +807,60 @@ public final class IsolatedVisualHost: NSObject {
     applyScrollInteractivity(to: webView)
   }
 
+  /// Whether the live `WKWebView` is ready, visibly mounted inside a window with non-zero bounds, and safe to snapshot.
+  public var isCaptureReady: Bool {
+    guard !tornDown, state == .ready, let webView else { return false }
+    guard webView.window != nil, webView.superview != nil else { return false }
+    guard !webView.isHidden, webView.alpha > 0.01 else { return false }
+    guard webView.bounds.width >= 1, webView.bounds.height >= 1 else { return false }
+    var ancestor = webView.superview
+    while let view = ancestor {
+      if view.isHidden || view.alpha <= 0.01 {
+        return false
+      }
+      ancestor = view.superview
+    }
+    return true
+  }
+
+  /// Captures a PNG snapshot of the current live interactive `WKWebView` viewport without reloading or replaying page
+  /// scripts, and never substitutes a stored still.
+  public func captureLivePNG() async throws -> Data {
+    guard !tornDown, state == .ready else {
+      throw VisualSnapshotError.notReady
+    }
+    guard isCaptureReady, let webView else {
+      throw VisualSnapshotError.notVisible
+    }
+    let configuration = WKSnapshotConfiguration()
+    configuration.rect = .null
+    configuration.afterScreenUpdates = true
+    let image: UIImage
+    do {
+      image = try await webView.takeSnapshot(configuration: configuration)
+    } catch {
+      throw VisualSnapshotError.captureFailed
+    }
+    guard !tornDown, state == .ready, webView === self.webView else {
+      throw VisualSnapshotError.notReady
+    }
+    guard let pngData = image.pngData(),
+      VisualSnapshotValidation.isValidPNG(pngData),
+      image.size.width > 0,
+      image.size.height > 0
+    else {
+      throw VisualSnapshotError.invalidPNG
+    }
+    return pngData
+  }
+
   /// Reparents the live `WKWebView` into `container` without reloading or disturbing DOM/JS state.
   func attach(to container: VisualWebViewContainerView) {
     guard !tornDown else { return }
     currentContainer = container
     guard let webView else { return }
     install(webView, in: container)
+    notifyCaptureReadinessIfNeeded()
   }
 
   /// Detaches the `WKWebView` only if it is still owned by `container` so SwiftUI teardown during expand/collapse
@@ -801,8 +869,19 @@ public final class IsolatedVisualHost: NSObject {
     if currentContainer === container {
       currentContainer = nil
     }
-    guard let webView, webView.superview === container else { return }
+    guard let webView, webView.superview === container else {
+      notifyCaptureReadinessIfNeeded()
+      return
+    }
     webView.removeFromSuperview()
+    notifyCaptureReadinessIfNeeded()
+  }
+
+  func notifyCaptureReadinessIfNeeded() {
+    let ready = isCaptureReady
+    guard ready != lastReportedCaptureReady else { return }
+    lastReportedCaptureReady = ready
+    onCaptureReadinessChange?()
   }
 
   #if DEBUG
@@ -837,6 +916,7 @@ public final class IsolatedVisualHost: NSObject {
       webView.removeFromSuperview()
     }
     webView = nil
+    notifyCaptureReadinessIfNeeded()
   }
 
   private func startFreshMount(traitCollection: UITraitCollection) {
@@ -947,6 +1027,7 @@ public final class IsolatedVisualHost: NSObject {
     guard state != next else { return }
     state = next
     onStateChange(next)
+    notifyCaptureReadinessIfNeeded()
   }
 }
 
@@ -1112,6 +1193,12 @@ final class VisualWebViewContainerView: UIView {
     if window != nil {
       host?.applyAppearance(traitCollection: traitCollection)
     }
+    host?.notifyCaptureReadinessIfNeeded()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    host?.notifyCaptureReadinessIfNeeded()
   }
 }
 

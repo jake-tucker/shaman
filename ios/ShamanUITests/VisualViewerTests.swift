@@ -266,4 +266,139 @@ final class VisualViewerTests: XCTestCase {
     element("visual.viewer.close", in: app).tap()
     XCTAssertTrue(workExpand.waitForExistence(timeout: 5))
   }
+
+  @MainActor
+  func testInlineAndExpandedShareStandaloneHTMLAndCancelShareSheet() {
+    let app = launchVisualSession()
+
+    // 1. Inline visual card actions menu -> Share standalone HTML -> verify safe filename -> cancel cleanly.
+    let inlineActions = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "visual.actions", "Gateway latency overview")
+    ).firstMatch
+    app.scrolled(to: inlineActions)
+    XCTAssertTrue(inlineActions.exists, "inline visual card should offer accessible Visual actions menu")
+    inlineActions.tap()
+
+    let inlineShareHTML = app.buttons["Share standalone HTML"].firstMatch
+    XCTAssertTrue(inlineShareHTML.waitForExistence(timeout: 5))
+    inlineShareHTML.tap()
+    dismissVisualShareSheet(in: app, expectedFilename: "gateway-latency-overview.html")
+
+    // 2. Expanded visual viewer -> Share standalone HTML -> verify safe filename -> cancel cleanly.
+    let placedExpand = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "visual.expand", "Gateway latency overview")
+    ).firstMatch
+    app.scrolled(to: placedExpand).tap()
+    XCTAssertTrue(element("visual.viewer.title", in: app).waitForExistence(timeout: 5))
+
+    let viewerActions = element("visual.viewer.actions", in: app)
+    XCTAssertTrue(viewerActions.waitForExistence(timeout: 5))
+    viewerActions.tap()
+
+    let viewerShareHTML = app.buttons["Share standalone HTML"].firstMatch
+    XCTAssertTrue(viewerShareHTML.waitForExistence(timeout: 5))
+    viewerShareHTML.tap()
+    dismissVisualShareSheet(in: app, expectedFilename: "gateway-latency-overview.html")
+
+    element("visual.viewer.close", in: app).tap()
+    XCTAssertTrue(placedExpand.waitForExistence(timeout: 5))
+  }
+
+  @MainActor
+  func testTurnWorkVisualSharesStandaloneHTML() {
+    let app = launchVisualSession()
+
+    let turnCard = elements("session.turn", in: app).firstMatch
+    app.scrolled(to: turnCard).tap()
+
+    let workActions = app.buttons.matching(identifier: "visual.actions").firstMatch
+    app.scrolled(to: workActions)
+    XCTAssertTrue(workActions.exists, "Turn work visual card should expose Visual actions menu")
+    workActions.tap()
+
+    let shareHTML = app.buttons["Share standalone HTML"].firstMatch
+    XCTAssertTrue(shareHTML.waitForExistence(timeout: 5))
+    shareHTML.tap()
+    dismissVisualShareSheet(in: app, expectedFilename: "intermediate-trace-snapshot.html")
+  }
+
+  @MainActor
+  func testLiveSnapshotActionsGatedOnLiveInteractiveStateAndCaptureCurrentViewport() {
+    let app = launchVisualSession()
+
+    // Wait for the live interactive visual to finish mounting inline.
+    let incrementButton = app.webViews.buttons["Increment counter"].firstMatch
+    app.scrolled(to: incrementButton)
+    XCTAssertTrue(incrementButton.waitForExistence(timeout: 8))
+    incrementButton.tap()
+    XCTAssertTrue(app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5))
+
+    // Open expanded viewer (same live WKWebView instance with Count: 1) and verify live PNG actions are offered.
+    let placedExpand = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "visual.expand", "Gateway latency overview")
+    ).firstMatch
+    app.scrolled(to: placedExpand).tap()
+    XCTAssertTrue(app.webViews.staticTexts["Count: 1"].firstMatch.waitForExistence(timeout: 5))
+
+    let viewerActions = element("visual.viewer.actions", in: app)
+    XCTAssertTrue(viewerActions.waitForExistence(timeout: 5))
+    viewerActions.tap()
+
+    let copyImage = app.buttons["Copy image"].firstMatch
+    let sharePNG = app.buttons["Share PNG"].firstMatch
+    XCTAssertTrue(copyImage.waitForExistence(timeout: 5), "live expanded visual should offer Copy image")
+    XCTAssertTrue(sharePNG.exists, "live expanded visual should offer Share PNG")
+    copyImage.tap()
+
+    let copiedStatus = element("visual.viewer.status", in: app)
+    XCTAssertTrue(copiedStatus.waitForExistence(timeout: 5))
+    XCTAssertTrue(copiedStatus.label.contains("Copied image"))
+
+    // Share live PNG -> verify .png filename on native share sheet -> cancel cleanly.
+    viewerActions.tap()
+    XCTAssertTrue(sharePNG.waitForExistence(timeout: 5))
+    sharePNG.tap()
+    dismissVisualShareSheet(in: app, expectedFilename: "gateway-latency-overview.png")
+
+    // Switch to still inside viewer: live image actions MUST be omitted while Share standalone HTML remains.
+    element("visual.viewer.showStill", in: app).tap()
+    XCTAssertTrue(element("visual.viewer.canvas", in: app).waitForExistence(timeout: 5))
+
+    viewerActions.tap()
+    XCTAssertTrue(app.buttons["Share standalone HTML"].firstMatch.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Copy image"].firstMatch.exists, "still view must omit Copy image")
+    XCTAssertFalse(app.buttons["Share PNG"].firstMatch.exists, "still view must omit Share PNG")
+  }
+
+  @MainActor
+  private func waitUntilGone(_ element: XCUIElement, timeout: TimeInterval = 10) -> Bool {
+    if !element.exists { return true }
+    let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+    return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
+  }
+
+  @MainActor
+  private func dismissVisualShareSheet(
+    in app: XCUIApplication, expectedFilename: String, file: StaticString = #filePath, line: UInt = #line
+  ) {
+    let activityView = app.otherElements["ActivityListView"]
+    XCTAssertTrue(
+      activityView.waitForExistence(timeout: 10), "native share sheet should appear", file: file, line: line)
+    let filenameShown = activityView.descendants(matching: .any).waitForOne(
+      NSPredicate(format: "label CONTAINS[c] %@ OR value CONTAINS[c] %@", expectedFilename, expectedFilename))
+    XCTAssertTrue(
+      filenameShown,
+      "native share sheet should display filename \(expectedFilename); hierarchy: \(activityView.debugDescription)",
+      file: file, line: line)
+    let closeButton = app.navigationBars.buttons["Close"].firstMatch
+    let cancelButton = app.buttons["Close"].firstMatch
+    if closeButton.waitForExistence(timeout: 3) {
+      closeButton.tap()
+    } else if cancelButton.exists {
+      cancelButton.tap()
+    } else {
+      activityView.swipeDown()
+    }
+    XCTAssertTrue(waitUntilGone(activityView), "native share sheet should dismiss", file: file, line: line)
+  }
 }

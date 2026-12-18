@@ -123,7 +123,8 @@ pub use visuals::{
     VisualAsset, VisualCapturedAsset, VisualDisplay, VisualDisplayOption, VisualDisplaySetting,
     VisualDocumentBundle, VisualErrorWords, VisualFetchError, VisualPayload, VisualPreview,
     VisualSummary, VisualWords, parse_visual_uri, prepare_visual_preview, visual_display_setting,
-    visual_error_words, visual_viewport_description, visual_words, visual_zoom_percent,
+    visual_error_words, visual_export_filename, visual_snapshot_filename,
+    visual_viewport_description, visual_words, visual_zoom_percent,
 };
 pub use window::ThinClientWindow;
 pub use work::{
