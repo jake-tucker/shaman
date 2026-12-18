@@ -2,11 +2,20 @@ use super::*;
 use crate::{TlsFiles, tls};
 use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
 use shaman_pairing::relay::{PacketDialer, PacketLeg, v2::PqDialer};
-use shaman_relay_protocol::{ENDPOINT_PATH, MAX_MESSAGE_LEN};
+use shaman_relay_protocol::{
+    ENDPOINT_PATH, MAX_MESSAGE_LEN, SERVER_FINGERPRINT_HEADER,
+    v3::{CloseReason, Frame},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::timeout,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
 };
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -58,27 +67,7 @@ async fn exercise() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let listener = tls::TlsListener::new(listener, config, LIMIT, 4).unwrap();
-    let hint = server.account;
-    let app = Router::new().route(
-        ENDPOINT_PATH,
-        get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
-            let named = crate::connection::named_fingerprint(&headers);
-            ws.write_buffer_size(0)
-                .max_write_buffer_size(2 * MAX_MESSAGE_LEN)
-                .max_frame_size(MAX_MESSAGE_LEN)
-                .max_message_size(MAX_MESSAGE_LEN)
-                .on_upgrade(move |socket| {
-                    pump::converse(
-                        socket,
-                        relay,
-                        hint,
-                        Role::Serving,
-                        named,
-                        Default::default(),
-                    )
-                })
-        }),
-    );
+    let (app, _) = staged(relay, server.account, pump::Timings::default().idle);
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = PqDialer::new()
@@ -219,4 +208,347 @@ async fn byte_traffic(dialer: &PqDialer, caller: &Device, server: &Device, leg: 
         _=load=>unreachable!(),
     }
     assert!(sent > 0);
+}
+
+fn staged(relay: Arc<Relay>, hint: i64, idle: Duration) -> (Router, mpsc::Receiver<()>) {
+    // Synchronize assertions with the pump dropping its lease. TCP teardown
+    // alone doesn't tell the test when the shard has released capacity.
+    let (ended, done) = mpsc::channel(16);
+    let app = Router::new().route(
+        ENDPOINT_PATH,
+        get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
+            let named = crate::connection::named_fingerprint(&headers);
+            ws.write_buffer_size(0)
+                .max_write_buffer_size(2 * MAX_MESSAGE_LEN)
+                .max_frame_size(MAX_MESSAGE_LEN)
+                .max_message_size(MAX_MESSAGE_LEN)
+                .on_upgrade(move |socket| async move {
+                    pump::converse(
+                        socket,
+                        relay,
+                        hint,
+                        Role::Serving,
+                        named,
+                        pump::Timings {
+                            idle,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    let _ = ended.try_send(());
+                })
+        }),
+    );
+    (app, done)
+}
+
+type Wire = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    running: RunningRelay,
+    address: String,
+    caller: Device,
+    server: Device,
+    dialer: PqDialer,
+    listener: tokio::task::JoinHandle<()>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+impl Fixture {
+    async fn new(idle: Duration) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+        let running = start_with(&dir, 1, 1, provider, |mut config| {
+            config.public_address = address.clone();
+            config
+        })
+        .await;
+        let relay = running.relay.upgrade().unwrap();
+        let caller = Device::login(&relay, 1, "one").await;
+        let server = Device::login(&relay, 2, "one").await;
+        let (app, ended) = staged(relay, server.account, idle);
+        let listener = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            _dir: dir,
+            running,
+            address,
+            caller,
+            server,
+            dialer: PqDialer::new(),
+            listener,
+            ended,
+        }
+    }
+
+    async fn open(&self, device: &Device, request: S) -> Wire {
+        let url = format!(
+            "{}{ENDPOINT_PATH}",
+            self.address.replace("http://", "ws://")
+        );
+        let mut upgrade = url.into_client_request().unwrap();
+        upgrade.headers_mut().insert(
+            SERVER_FINGERPRINT_HEADER,
+            device.signer.fingerprint().to_hex().parse().unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+        let (opening, hello) = Opening::start(&device.signer, &self.address, true);
+        send(&mut ws, hello).await;
+        let context = if matches!(request, S::PacketAccept { .. }) {
+            SignContext::inbound()
+        } else {
+            SignContext::local()
+        };
+        let (pending, proof) = opening
+            .answer(&read(&mut ws).await, &context)
+            .await
+            .unwrap();
+        send(&mut ws, proof).await;
+        let mut control = pending.finish(&read(&mut ws).await).unwrap();
+        assert_eq!(control.server(&request), Ok(Disposition::Apply));
+        send(&mut ws, request).await;
+        ws
+    }
+
+    async fn wait(&self) -> Wire {
+        let mut wait = self.open(&self.server, S::PacketWait).await;
+        assert!(matches!(read(&mut wait).await, R::PacketWaiting));
+        wait
+    }
+    async fn accept(&self, wait: &mut Wire) -> Wire {
+        let join = take(wait).await;
+        let mut peer = self.open(&self.server, S::PacketAccept { join }).await;
+        assert!(matches!(read(&mut peer).await, R::PacketJoined { .. }));
+        peer
+    }
+
+    // A real endpoint on one side, an independently proven wire observer
+    // on the other. Keep the wait alive for the lifetime of each test.
+    async fn join(&self, wait: &mut Wire, age: Duration) -> (PacketLeg, Wire) {
+        let packets = PacketDialer::new(&self.dialer, &self.address, LIMIT).with_max_age(age);
+        let (leg, peer) = tokio::join!(
+            packets.join(&self.caller.signer, self.server.signer.fingerprint()),
+            self.accept(wait)
+        );
+        (leg.unwrap(), peer)
+    }
+}
+
+async fn send(ws: &mut Wire, message: S) {
+    ws.send(Message::Text(message.encode().unwrap().into()))
+        .await
+        .unwrap();
+}
+
+async fn read(ws: &mut Wire) -> R {
+    let Some(Ok(Message::Text(text))) = ws.next().await else {
+        panic!("expected control")
+    };
+    R::decode(&text).unwrap()
+}
+
+#[tokio::test]
+async fn cut_after_packet_waiting_ends_without_a_second_answer() {
+    timeout(LIMIT, async {
+        let f = Fixture::new(LIMIT).await;
+        let mut wait = f.wait().await;
+        f.running
+            .relay
+            .upgrade()
+            .unwrap()
+            .packets
+            .cut_account(f.server.account);
+        assert!(matches!(wait.next().await, Some(Ok(Message::Close(_)))));
+    })
+    .await
+    .unwrap();
+}
+
+async fn take(wait: &mut Wire) -> Token<32> {
+    let R::PacketReach { join } = read(wait).await else {
+        panic!("expected reach")
+    };
+    join
+}
+
+#[tokio::test]
+async fn data_before_acceptance_cancels_only_the_offending_socket() {
+    timeout(LIMIT, async {
+        let mut f = Fixture::new(LIMIT).await;
+        let mut wait = f.wait().await;
+        let mut pending = f.open(&f.caller, f.server.join()).await;
+        let join = take(&mut wait).await;
+        pending.send(Message::binary(vec![1])).await.unwrap();
+        f.ended.recv().await.unwrap();
+        let mut refused = f.open(&f.server, S::PacketAccept { join }).await;
+        assert!(matches!(
+            read(&mut refused).await,
+            R::Refused {
+                refusal: Refusal::NotWaiting,
+                ..
+            }
+        ));
+        f.ended.recv().await.unwrap();
+        wait.send(Message::binary(vec![2])).await.unwrap();
+        f.ended.recv().await.unwrap();
+        let mut call = f.open(&f.caller, f.server.join()).await;
+        assert!(matches!(
+            read(&mut call).await,
+            R::Refused {
+                refusal: Refusal::NotWaiting,
+                ..
+            }
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_frames_end_both_legs_without_forwarding_or_recovery() {
+    timeout(LIMIT, async {
+        let mut f = Fixture::new(LIMIT).await;
+        let mut wait = f.wait().await;
+        #[derive(Debug)]
+        enum Violation {
+            Empty,
+            Oversize,
+            State,
+            Capacity,
+            Unmasked,
+            Utf8,
+        }
+        use Violation::*;
+        for violation in [Empty, Oversize, State, Capacity, Unmasked, Utf8] {
+            let mut caller = f.open(&f.caller, f.server.join()).await;
+            let mut peer = f.accept(&mut wait).await;
+            assert!(matches!(read(&mut caller).await, R::PacketJoined { .. }));
+            match violation {
+                Empty => caller.send(Message::binary(Vec::new())).await.unwrap(),
+                Oversize => caller.send(Message::binary(vec![0; 1201])).await.unwrap(),
+                State => send(&mut caller, S::PacketWait).await,
+                Capacity => caller
+                    .send(Message::binary(vec![0; MAX_MESSAGE_LEN + 1]))
+                    .await
+                    .unwrap(),
+                // A client must mask its payload. The second fixture is a
+                // masked text frame containing a single invalid UTF-8 byte.
+                Unmasked => caller.get_mut().write_all(&[0x82, 1, 1]).await.unwrap(),
+                Utf8 => caller
+                    .get_mut()
+                    .write_all(&[0x81, 0x81, 0, 0, 0, 0, 0xff])
+                    .await
+                    .unwrap(),
+            }
+            f.ended.recv().await.unwrap();
+            assert_eq!(
+                f.running.workload_metrics().unwrap().active_joins,
+                0,
+                "{violation:?}"
+            );
+            assert!(matches!(read(&mut peer).await, R::PacketClosed { .. }));
+            f.ended.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn answer_keepalive(peer: &mut Wire) {
+    let R::Ping { id } = read(peer).await else {
+        panic!("expected keepalive")
+    };
+    send(peer, S::Pong { id }).await;
+}
+
+#[tokio::test]
+async fn a_slow_consumer_keeps_answering_and_release_preempts_a_full_transmit_queue() {
+    timeout(LIMIT, async {
+        let f = Fixture::new(Duration::from_millis(100)).await;
+        let mut wait = f.wait().await;
+        let (mut leg, mut peer) = f.join(&mut wait, LIMIT).await;
+        // Let the endpoint's receive queue fill without consuming anything.
+        for _ in 0..64 {
+            peer.send(Message::binary(vec![7; 1200])).await.unwrap();
+        }
+        send(&mut peer, S::Ping { id: 42 }).await;
+        assert!(matches!(read(&mut peer).await, R::Pong { id: 42 }));
+        // Both legs must answer the previous idle ping to see the next.
+        for _ in 0..3 {
+            answer_keepalive(&mut peer).await;
+        }
+        for _ in 0..32 {
+            assert_eq!(leg.recv().await.unwrap().as_ref(), &[7; 1200]);
+        }
+        assert!(leg.recv().now_or_never().is_none());
+        // No await between saturation and release on this current-thread
+        // runtime. The very next frame at the peer must be the close.
+        for _ in 0..32 {
+            assert!(leg.try_send(&[8; 1200]));
+        }
+        assert!(!leg.try_send(&[9]));
+        leg.release().await.unwrap();
+        assert!(matches!(
+            read(&mut peer).await,
+            R::PacketClosed {
+                reason: CloseReason::Released
+            }
+        ));
+        assert_eq!(f.running.workload_metrics().unwrap().active_joins, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn endpoint_drops_expired_datagrams_in_both_directions_but_keeps_control() {
+    timeout(LIMIT, async {
+        let f = Fixture::new(Duration::from_millis(100)).await;
+        let mut wait = f.wait().await;
+        let (mut leg, mut peer) = f.join(&mut wait, Duration::ZERO).await;
+        assert!(leg.try_send(&[1]));
+        peer.send(Message::binary(vec![2])).await.unwrap();
+        answer_keepalive(&mut peer).await;
+        assert!(leg.recv().now_or_never().is_none());
+        leg.release().await.unwrap();
+        assert!(matches!(read(&mut peer).await, R::PacketClosed { .. }));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn abrupt_endpoint_loss_reserves_the_leg_for_fresh_proof() {
+    timeout(LIMIT, async {
+        let mut f = Fixture::new(LIMIT).await;
+        let mut wait = f.wait().await;
+        let (leg, mut peer) = f.join(&mut wait, LIMIT).await;
+        let recovery = leg.recovery();
+        drop(leg);
+        f.ended.recv().await.unwrap();
+        assert_eq!(f.running.workload_metrics().unwrap().active_joins, 1);
+        let mut fresh = f.open(&f.caller, S::PacketRecover { recovery }).await;
+        let R::PacketRecovered { recovery: new } = read(&mut fresh).await else {
+            panic!("expected recovery")
+        };
+        assert!(new.association == recovery.association && new.credential != recovery.credential);
+        assert_eq!(new.generation.get(), 2);
+        fresh.send(Message::binary(vec![3])).await.unwrap();
+        assert!(
+            matches!(peer.next().await, Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == [3])
+        );
+        send(&mut fresh, S::PacketRelease).await;
+        assert!(matches!(read(&mut peer).await, R::PacketClosed { .. }));
+        assert_eq!(f.running.workload_metrics().unwrap().active_joins, 0);
+    })
+    .await
+    .unwrap();
 }

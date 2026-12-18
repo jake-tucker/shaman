@@ -205,6 +205,7 @@ async fn await_join(
     socket: &mut Socket,
     relay: &Relay,
 ) -> Result<Recovery, Refusal> {
+    let mut waiting = false;
     loop {
         let reply = tokio::select! {
             biased;
@@ -224,12 +225,18 @@ async fn await_join(
             Some(R::PacketWaiting) => {
                 write(ws, R::PacketWaiting, relay.send_timeout).await?;
                 socket.acknowledged()?;
+                waiting = true;
             }
             Some(reply @ (R::PacketJoined { recovery } | R::PacketRecovered { recovery })) => {
                 write(ws, reply, relay.send_timeout).await?;
                 return Ok(recovery);
             }
             Some(reply) => write(ws, reply, relay.send_timeout).await?,
+            None if waiting => {
+                // PacketWaiting already answered this request.
+                let _ = timeout(relay.send_timeout, ws.send(Message::Close(None))).await;
+                return Err(Refusal::Unavailable);
+            }
             None => {
                 let reply = R::PacketRefused {
                     reason: PacketRefusal::Unavailable,
@@ -245,6 +252,24 @@ enum End {
     Lost,
     Invalid,
     Released,
+}
+
+impl End {
+    fn websocket(error: axum::Error) -> Self {
+        use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+
+        // Tungstenite calls EOF without a close handshake a protocol
+        // error even when the transport simply disappeared. Only genuine
+        // disconnects retain capacity. Fail closed on unknown errors.
+        match error.into_inner().downcast_ref::<Error>() {
+            Some(
+                Error::Io(_)
+                | Error::ConnectionClosed
+                | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+            ) => Self::Lost,
+            _ => Self::Invalid,
+        }
+    }
 }
 
 impl Owner {
@@ -273,27 +298,28 @@ impl Owner {
     fn release(&self) -> Result<(), End> {
         let state = self.state.upgrade().ok_or(End::Invalid)?;
         let mut locked = state.lock().unwrap();
-        let shard = locked.accounts.get_mut(&self.account).ok_or(End::Invalid)?;
-        let pair = shard.associations.get_mut(&self.key).ok_or(End::Invalid)?;
-        let owner = pair.owner(self.leg);
-        if owner.id != self.id
-            || !matches!(
-                owner.control.server(&S::PacketRelease),
-                Ok(Disposition::Apply)
-            )
-        {
-            return Err(End::Invalid);
-        }
-        let pair = shard.associations.remove(&self.key).unwrap();
-        for mut endpoint in [pair.caller, pair.server] {
-            let reply = R::PacketClosed {
-                reason: CloseReason::Released,
-            };
-            if endpoint.control.relay(&reply).is_ok() {
-                let _ = endpoint.outbound.closed.send(CloseReason::Released);
+        locked.edit(self.account, |shard| {
+            let pair = shard.associations.get_mut(&self.key).ok_or(End::Invalid)?;
+            let owner = pair.owner(self.leg);
+            if owner.id != self.id
+                || !matches!(
+                    owner.control.server(&S::PacketRelease),
+                    Ok(Disposition::Apply)
+                )
+            {
+                return Err(End::Invalid);
             }
-        }
-        Err(End::Released)
+            let pair = shard.associations.remove(&self.key).unwrap();
+            for mut endpoint in [pair.caller, pair.server] {
+                let reply = R::PacketClosed {
+                    reason: CloseReason::Released,
+                };
+                if endpoint.control.relay(&reply).is_ok() {
+                    let _ = endpoint.outbound.closed.send(CloseReason::Released);
+                }
+            }
+            Err(End::Released)
+        })
     }
 
     async fn packet(&self, ready: &Notify, age: Duration) -> Result<Message, Refusal> {
@@ -316,7 +342,11 @@ async fn joined(
     let owner = socket.owner(recovery);
     let (mut sink, mut source) = ws.split();
     let receive = async {
-        while let Some(Ok(frame)) = source.next().await {
+        while let Some(result) = source.next().await {
+            let frame = match result {
+                Ok(frame) => frame,
+                Err(error) => return End::websocket(error),
+            };
             match frame {
                 Message::Text(text) => {
                     let Ok(message) = S::decode(&text) else {
@@ -362,8 +392,10 @@ async fn joined(
                 return End::Invalid;
             };
             sending = true;
-            if !matches!(timeout(budget, sink.send(frame)).await, Ok(Ok(()))) {
-                return End::Lost;
+            match timeout(budget, sink.send(frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return End::websocket(error),
+                Err(_) => return End::Lost,
             }
             sending = false;
             tokio::task::yield_now().await;
