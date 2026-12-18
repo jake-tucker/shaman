@@ -2248,8 +2248,7 @@ impl ServingController {
                         listening,
                         ListenerState::Open { address } if address == *addr
                     );
-                    let udp_port = (provenance == shaman_pairing::IpProvenance::Automatic
-                        || is_listener_self)
+                    let udp_port = (active_automatic.contains(addr) || is_listener_self)
                         .then_some(advertised_udp)
                         .flatten()
                         .filter(|open_udp| open_udp.covers_address(addr.ip()))
@@ -2303,29 +2302,11 @@ impl ServingController {
             hostname: machine_hostname(),
             ways: staged_ways,
         };
-        let invite = if advertised_udp.is_some() {
-            shaman_pairing::invite_v2::encode_staged_invite_v2_with_policy(
-                &staged_invite,
-                self.direct_address_policy,
-            )
-        } else {
-            shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
-                &staged_invite,
-                self.direct_address_policy,
-            )
-        }
-        .map_err(|err| match err {
-            shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
-            | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
-            | shaman_pairing::invite_v2::InviteEncodeError::DuplicateWay
-            | shaman_pairing::invite_v2::InviteEncodeError::EmptyWays
-            | shaman_pairing::invite_v2::InviteEncodeError::InvalidWay(_) => {
-                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
-            }
-            other => {
-                internal_pairing_failure(anyhow::anyhow!("could not encode v2 invite: {other}"))
-            }
-        })?;
+        let invite = encode_invite_for_udp_policy(
+            &staged_invite,
+            advertised_udp.is_some(),
+            self.direct_address_policy,
+        )?;
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let serial = {
             let mut invites = self
@@ -2386,29 +2367,11 @@ impl ServingController {
             hostname: machine_hostname(),
             ways: offer.ways.clone(),
         };
-        let invite = if self.advertised_udp_listener().is_some() {
-            shaman_pairing::invite_v2::encode_staged_invite_v2_with_policy(
-                &staged_invite,
-                self.direct_address_policy,
-            )
-        } else {
-            shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
-                &staged_invite,
-                self.direct_address_policy,
-            )
-        }
-        .map_err(|err| match err {
-            shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
-            | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
-            | shaman_pairing::invite_v2::InviteEncodeError::DuplicateWay
-            | shaman_pairing::invite_v2::InviteEncodeError::EmptyWays
-            | shaman_pairing::invite_v2::InviteEncodeError::InvalidWay(_) => {
-                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
-            }
-            other => {
-                internal_pairing_failure(anyhow::anyhow!("could not encode v2 invite: {other}"))
-            }
-        })?;
+        let invite = encode_invite_for_udp_policy(
+            &staged_invite,
+            self.advertised_udp_listener().is_some(),
+            self.direct_address_policy,
+        )?;
         let ways = shaman_pairing::invite_v2::project_staged_ways(&offer.ways);
         let expires_at = tokio::time::Instant::now() + self.invite_ttl;
         let serial = {
@@ -4158,27 +4121,35 @@ fn bind_udp_for_tcp(
     (std::net::UdpSocket, OpenUdpListener),
     (Option<std::num::NonZeroU16>, String),
 > {
+    let open_bound = |socket: std::net::UdpSocket,
+                      dual_stack: bool,
+                      explicit: bool,
+                      os_assigned_fallback: bool,
+                      requested_port: Option<std::num::NonZeroU16>| {
+        let address = socket.local_addr().map_err(|err| {
+            (
+                requested_port,
+                format!("read bound Serving UDP address: {err}"),
+            )
+        })?;
+        Ok((
+            socket,
+            OpenUdpListener {
+                address,
+                dual_stack,
+                explicit,
+                os_assigned_fallback,
+            },
+        ))
+    };
+
     let bind_ip = open_tcp.address.ip();
     match setting {
         ServingUdpPort::Fixed(fixed_port) => {
             let requested = SocketAddr::new(bind_ip, fixed_port.get());
             match bind_one_udp(requested, open_tcp.dual_stack) {
                 Ok((socket, dual_stack)) => {
-                    let address = socket.local_addr().map_err(|err| {
-                        (
-                            Some(fixed_port),
-                            format!("read bound Serving UDP address: {err}"),
-                        )
-                    })?;
-                    Ok((
-                        socket,
-                        OpenUdpListener {
-                            address,
-                            dual_stack,
-                            explicit: true,
-                            os_assigned_fallback: false,
-                        },
-                    ))
+                    open_bound(socket, dual_stack, true, false, Some(fixed_port))
                 }
                 Err(error) => Err((
                     Some(fixed_port),
@@ -4189,36 +4160,12 @@ fn bind_udp_for_tcp(
         ServingUdpPort::Auto => {
             let same_port = SocketAddr::new(bind_ip, open_tcp.address.port());
             match bind_one_udp(same_port, open_tcp.dual_stack) {
-                Ok((socket, dual_stack)) => {
-                    let address = socket
-                        .local_addr()
-                        .map_err(|err| (None, format!("read bound Serving UDP address: {err}")))?;
-                    Ok((
-                        socket,
-                        OpenUdpListener {
-                            address,
-                            dual_stack,
-                            explicit: false,
-                            os_assigned_fallback: false,
-                        },
-                    ))
-                }
+                Ok((socket, dual_stack)) => open_bound(socket, dual_stack, false, false, None),
                 Err(same_port_err) => {
                     let os_assigned = SocketAddr::new(bind_ip, 0);
                     match bind_one_udp(os_assigned, open_tcp.dual_stack) {
                         Ok((socket, dual_stack)) => {
-                            let address = socket.local_addr().map_err(|err| {
-                                (None, format!("read bound Serving UDP address: {err}"))
-                            })?;
-                            Ok((
-                                socket,
-                                OpenUdpListener {
-                                    address,
-                                    dual_stack,
-                                    explicit: false,
-                                    os_assigned_fallback: true,
-                                },
-                            ))
+                            open_bound(socket, dual_stack, false, true, None)
                         }
                         Err(fallback_err) => Err((
                             None,
@@ -4233,6 +4180,28 @@ fn bind_udp_for_tcp(
             }
         }
     }
+}
+
+pub(super) fn encode_invite_for_udp_policy(
+    staged_invite: &shaman_pairing::invite_v2::StagedInviteV2,
+    allow_dual_port: bool,
+    policy: DirectAddressPolicy,
+) -> std::result::Result<crate::protocol::InviteText, PairingFailure> {
+    let encoded = if allow_dual_port {
+        shaman_pairing::invite_v2::encode_staged_invite_v2_with_policy(staged_invite, policy)
+    } else {
+        shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(staged_invite, policy)
+    };
+    encoded.map_err(|err| match err {
+        shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
+        | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
+        | shaman_pairing::invite_v2::InviteEncodeError::DuplicateWay
+        | shaman_pairing::invite_v2::InviteEncodeError::EmptyWays
+        | shaman_pairing::invite_v2::InviteEncodeError::InvalidWay(_) => {
+            PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
+        }
+        other => internal_pairing_failure(anyhow::anyhow!("could not encode v2 invite: {other}")),
+    })
 }
 
 fn strip_explicit_udp_from_hostnames(hostnames: &mut [shaman_pairing::HostnameSpec]) {
@@ -4435,6 +4404,7 @@ async fn serve(
 ) {
     let mut acceptor = PairingAcceptor {
         arrivals: arrivals.fuse(),
+        pending_arrival: None,
         tls,
         signer,
         interactive: controller.interactive.clone(),
@@ -5214,6 +5184,10 @@ type HandshakeEnded = (Handshake, ArrivedFrom, Option<Arc<ConnectionRevocation>>
 /// handshake timeout, so one that never does holds up no other.
 struct PairingAcceptor {
     arrivals: stream::Fuse<Arrivals>,
+    /// One already-dequeued arrival waiting for a free shared handshake
+    /// admission slot; stays `None` while idle so TCP never holds a shared slot
+    /// away from QUIC when no TCP/WSL/Relay arrival is present.
+    pending_arrival: Option<Arrival>,
     tls: ServingTls,
     signer: shaman_identity::IdentitySigner,
     interactive: Arc<StdMutex<Option<DesktopInteractiveCoordinator>>>,
@@ -5545,6 +5519,136 @@ impl PairingAcceptor {
         );
     }
 
+    fn spawn_arrival_handshake(
+        &mut self,
+        arrival: Arrival,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let arrival_kind = match &arrival.from {
+            ArrivedFrom::Direct(_) => ArrivalKind::Direct,
+            ArrivedFrom::Wsl { .. } => ArrivalKind::Wsl,
+            ArrivedFrom::Relay(_) => ArrivalKind::Relay,
+        };
+        let Ok(slot) = self
+            .admission
+            .admit_reserved_slot(permit, arrival_kind, None)
+        else {
+            return;
+        };
+        let tls = self.tls.clone();
+        let handshake_timeout = self.handshake_timeout;
+        let signer = self.signer.clone();
+        let interactive = self.interactive.clone();
+        self.handshakes.spawn(async move {
+            let now = tokio::time::Instant::now();
+            let default_by = now + handshake_timeout;
+            let by = arrival.deadline.map_or(default_by, |dl| dl.min(default_by));
+            let initial_remaining = by.saturating_duration_since(now);
+            if initial_remaining.is_zero() {
+                slot.finish_failed(HandshakeFailureKind::TimedOut);
+                return Some((
+                    Ok(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "serving handshake budget exhausted before handshake started",
+                    ))),
+                    arrival.from,
+                    arrival.closes_with,
+                ));
+            }
+            let sign_ctx = SignContext::inbound().with_budget(initial_remaining);
+            let handshake = match &arrival.from {
+                ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => {
+                    let accept =
+                        pq_tls_accept_with_context(&tls.listener, arrival.stream, sign_ctx);
+                    match &arrival.closes_with {
+                        Some(closing) => tokio::select! {
+                            handshake = tokio::time::timeout_at(by, accept) => handshake,
+                            () = closing.revoked() => Ok(Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionAborted,
+                                "the Serving listener stopped",
+                            ))),
+                        },
+                        None => tokio::time::timeout_at(by, accept).await,
+                    }
+                }
+                ArrivedFrom::Relay(way) => {
+                    // Peek TLS ClientHello ALPN to isolate `shaman-interactive/1`
+                    // from ordinary `h2` Serving traffic before any PQ signing.
+                    let lazy = tokio_rustls::LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        arrival.stream,
+                    );
+                    let start = match tokio::time::timeout_at(by, lazy).await {
+                        Ok(Ok(start)) => start,
+                        Ok(Err(err)) => {
+                            slot.finish_failed(HandshakeFailureKind::TransportFailed);
+                            return Some((Ok(Err(err)), arrival.from, arrival.closes_with));
+                        }
+                        Err(elapsed) => {
+                            slot.finish_failed(HandshakeFailureKind::TimedOut);
+                            return Some((Err(elapsed), arrival.from, arrival.closes_with));
+                        }
+                    };
+                    let wants_interactive =
+                        start.client_hello().alpn().is_some_and(|mut protocols| {
+                            protocols.any(|protocol| protocol == INTERACTIVE_ALPN)
+                        });
+                    let remaining = by.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        slot.finish_failed(HandshakeFailureKind::TimedOut);
+                        return Some((
+                            Ok(Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "serving handshake budget exhausted",
+                            ))),
+                            arrival.from,
+                            arrival.closes_with,
+                        ));
+                    }
+                    if wants_interactive {
+                        let coordinator = interactive
+                            .lock()
+                            .expect("interactive coordinator lock is not poisoned")
+                            .clone();
+                        if let (Some(coordinator), Ok(relay_addr)) =
+                            (coordinator, CanonicalRelayAddress::parse(&**way))
+                            && let Ok((channel, tls_stream)) = coordinator
+                                .complete_lazy_handshake(&signer, &relay_addr, start, remaining)
+                                .await
+                        {
+                            let _established = slot.into_established();
+                            // Release the bounded serving handshake slot immediately
+                            // once TLS establishes; the 2-minute interactive exchange
+                            // runs on its own task.
+                            tokio::spawn(async move {
+                                let _ = coordinator
+                                    .handle_verified_channel(relay_addr, channel, tls_stream)
+                                    .await;
+                            });
+                        } else {
+                            slot.finish_failed(HandshakeFailureKind::TransportFailed);
+                        }
+                        return None;
+                    }
+                    let finish = pq_tls_finish_handshake_with_context(
+                        start,
+                        tls.carried_config.clone(),
+                        SignContext::inbound().with_budget(remaining),
+                    );
+                    tokio::time::timeout_at(by, finish).await
+                }
+            };
+            match &handshake {
+                Ok(Ok(_)) => {
+                    let _established = slot.into_established();
+                }
+                Err(_) => slot.finish_failed(HandshakeFailureKind::TimedOut),
+                Ok(Err(_)) => slot.finish_failed(HandshakeFailureKind::TransportFailed),
+            }
+            Some((handshake, arrival.from, arrival.closes_with))
+        });
+    }
+
     /// The next connection to finish its TLS handshake, taking more as they
     /// arrive meanwhile while there is room, where it came from, and what
     /// closes it beside its Peer's revocation and Serving stopping.
@@ -5555,12 +5659,11 @@ impl PairingAcceptor {
         ArrivedFrom,
         Option<Arc<ConnectionRevocation>>,
     ) {
-        let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         loop {
-            if reserved_permit.is_none() {
-                // Only reserve a shared admission slot before taking an arrival
-                // so queued TCP connections wait cleanly when all 64 shared
-                // TCP/WSL/Relay/QUIC slots are occupied.
+            if self.pending_arrival.is_some() {
+                // One arrival is already dequeued and waiting for a shared
+                // admission slot; pause pulling further arrivals for
+                // backpressure while continuing to finish in-flight handshakes.
                 tokio::select! {
                     biased;
                     Some(finished) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
@@ -5573,11 +5676,10 @@ impl PairingAcceptor {
                             }
                             Ok(None) | Err(_) => {}
                         }
-                        continue;
                     }
                     permit = self.admission.reserve_slot() => {
                         let Some(permit) = permit else {
-                            // Admission shut down; drain any remaining handshakes.
+                            self.pending_arrival = None;
                             while let Some(finished) = self.handshakes.join_next().await {
                                 if let Ok(Some((Ok(Ok(stream)), from, closes_with))) = finished {
                                     return (stream, from, closes_with);
@@ -5586,148 +5688,23 @@ impl PairingAcceptor {
                             std::future::pending::<()>().await;
                             unreachable!();
                         };
-                        reserved_permit = Some(permit);
+                        if let Some(arrival) = self.pending_arrival.take() {
+                            self.spawn_arrival_handshake(arrival, permit);
+                        }
                     }
                 }
+                continue;
             }
+
+            // Idle (no queued arrival): hold ZERO shared admission slots so
+            // all 64 slots remain available to QUIC and other arrivals.
             tokio::select! {
                 Some(arrival) = self.arrivals.next() => {
-                    let permit = reserved_permit
-                        .take()
-                        .expect("reserved admission permit held before taking arrival");
-                    let arrival_kind = match &arrival.from {
-                        ArrivedFrom::Direct(_) => ArrivalKind::Direct,
-                        ArrivedFrom::Wsl { .. } => ArrivalKind::Wsl,
-                        ArrivedFrom::Relay(_) => ArrivalKind::Relay,
-                    };
-                    let Ok(slot) = self.admission.admit_reserved_slot(permit, arrival_kind, None) else {
-                        continue;
-                    };
-                    let tls = self.tls.clone();
-                    let handshake_timeout = self.handshake_timeout;
-                    let signer = self.signer.clone();
-                    let interactive = self.interactive.clone();
-                    self.handshakes.spawn(async move {
-                        let now = tokio::time::Instant::now();
-                        let default_by = now + handshake_timeout;
-                        let by = arrival.deadline.map_or(default_by, |dl| dl.min(default_by));
-                        let initial_remaining = by.saturating_duration_since(now);
-                        if initial_remaining.is_zero() {
-                            slot.finish_failed(HandshakeFailureKind::TimedOut);
-                            return Some((
-                                Ok(Err(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "serving handshake budget exhausted before handshake started",
-                                ))),
-                                arrival.from,
-                                arrival.closes_with,
-                            ));
-                        }
-                        let sign_ctx = SignContext::inbound().with_budget(initial_remaining);
-                        let handshake = match &arrival.from {
-                            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => {
-                                let accept = pq_tls_accept_with_context(
-                                    &tls.listener,
-                                    arrival.stream,
-                                    sign_ctx,
-                                );
-                                match &arrival.closes_with {
-                                    Some(closing) => tokio::select! {
-                                        handshake = tokio::time::timeout_at(by, accept) => handshake,
-                                        () = closing.revoked() => Ok(Err(std::io::Error::new(
-                                            std::io::ErrorKind::ConnectionAborted,
-                                            "the Serving listener stopped",
-                                        ))),
-                                    },
-                                    None => tokio::time::timeout_at(by, accept).await,
-                                }
-                            }
-                            ArrivedFrom::Relay(way) => {
-                                // Peek TLS ClientHello ALPN to isolate `shaman-interactive/1`
-                                // from ordinary `h2` Serving traffic before any PQ signing.
-                                let lazy = tokio_rustls::LazyConfigAcceptor::new(
-                                    rustls::server::Acceptor::default(),
-                                    arrival.stream,
-                                );
-                                let start = match tokio::time::timeout_at(by, lazy).await {
-                                    Ok(Ok(start)) => start,
-                                    Ok(Err(err)) => {
-                                        slot.finish_failed(HandshakeFailureKind::TransportFailed);
-                                        return Some((Ok(Err(err)), arrival.from, arrival.closes_with));
-                                    }
-                                    Err(elapsed) => {
-                                        slot.finish_failed(HandshakeFailureKind::TimedOut);
-                                        return Some((Err(elapsed), arrival.from, arrival.closes_with));
-                                    }
-                                };
-                                let wants_interactive = start
-                                    .client_hello()
-                                    .alpn()
-                                    .is_some_and(|mut protocols| {
-                                        protocols.any(|protocol| protocol == INTERACTIVE_ALPN)
-                                    });
-                                let remaining =
-                                    by.saturating_duration_since(tokio::time::Instant::now());
-                                if remaining.is_zero() {
-                                    slot.finish_failed(HandshakeFailureKind::TimedOut);
-                                    return Some((
-                                        Ok(Err(std::io::Error::new(
-                                            std::io::ErrorKind::TimedOut,
-                                            "serving handshake budget exhausted",
-                                        ))),
-                                        arrival.from,
-                                        arrival.closes_with,
-                                    ));
-                                }
-                                if wants_interactive {
-                                    let coordinator = interactive
-                                        .lock()
-                                        .expect("interactive coordinator lock is not poisoned")
-                                        .clone();
-                                    if let (Some(coordinator), Ok(relay_addr)) =
-                                        (coordinator, CanonicalRelayAddress::parse(&**way))
-                                        && let Ok((channel, tls_stream)) = coordinator
-                                            .complete_lazy_handshake(
-                                                &signer,
-                                                &relay_addr,
-                                                start,
-                                                remaining,
-                                            )
-                                            .await
-                                    {
-                                        let _established = slot.into_established();
-                                        // Release the bounded serving handshake slot immediately
-                                        // once TLS establishes; the 2-minute interactive exchange
-                                        // runs on its own task.
-                                        tokio::spawn(async move {
-                                            let _ = coordinator
-                                                .handle_verified_channel(
-                                                    relay_addr, channel, tls_stream,
-                                                )
-                                                .await;
-                                        });
-                                    } else {
-                                        slot.finish_failed(HandshakeFailureKind::TransportFailed);
-                                    }
-                                    return None;
-                                }
-                                let finish = pq_tls_finish_handshake_with_context(
-                                    start,
-                                    tls.carried_config.clone(),
-                                    SignContext::inbound().with_budget(remaining),
-                                );
-                                tokio::time::timeout_at(by, finish).await
-                            }
-                        };
-                        match &handshake {
-                            Ok(Ok(_)) => {
-                                let _established = slot.into_established();
-                            }
-                            Err(_) => slot.finish_failed(HandshakeFailureKind::TimedOut),
-                            Ok(Err(_)) => slot.finish_failed(HandshakeFailureKind::TransportFailed),
-                        }
-                        Some((handshake, arrival.from, arrival.closes_with))
-                    });
+                    if let Some(permit) = self.admission.try_reserve_slot() {
+                        self.spawn_arrival_handshake(arrival, permit);
+                    } else {
+                        self.pending_arrival = Some(arrival);
+                    }
                 }
                 Some(finished) = self.handshakes.join_next() => match finished {
                     Ok(Some((Ok(Ok(stream)), from, closes_with))) => {

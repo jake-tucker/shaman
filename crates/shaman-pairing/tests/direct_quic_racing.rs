@@ -11,7 +11,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -38,7 +38,7 @@ use shaman_pairing::{
         pq_tls_accept_with_context,
     },
 };
-use shaman_protocol::{PeerCapability, PeerGrant, PostureCeiling, StatedGrant};
+use shaman_protocol::{PeerCapability, PeerGrant, PostureCeiling, StatedGrant, Way};
 use tokio::{
     net::TcpListener,
     sync::{Notify, watch},
@@ -319,6 +319,10 @@ impl ScriptedQuicDialer {
         *self.default_behavior.lock().unwrap() = behavior;
     }
 
+    fn set_for_addr(&self, addr: SocketAddr, behavior: QuicBehavior) {
+        self.behavior_by_addr.lock().unwrap().insert(addr, behavior);
+    }
+
     fn calls(&self) -> usize {
         self.calls.load(Ordering::Acquire)
     }
@@ -359,6 +363,10 @@ impl ScriptedQuicHarness {
 
     fn set_default(&self, behavior: QuicBehavior) {
         self.inner.set_default(behavior);
+    }
+
+    fn set_for_addr(&self, addr: SocketAddr, behavior: QuicBehavior) {
+        self.inner.set_for_addr(addr, behavior);
     }
 
     fn calls(&self) -> usize {
@@ -1602,4 +1610,378 @@ async fn route_cuts_cancel_active_quic_and_in_flight_late_upgrade() {
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         Pin::new(&0u8),
     );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Standing HTTP/3 carriers close on give_up_all_standing and failed checks
+// ---------------------------------------------------------------------------
+
+struct HangingQuicCarrier {
+    closed: AtomicBool,
+    give_up_called: Arc<AtomicBool>,
+}
+
+impl HangingQuicCarrier {
+    fn new() -> (Arc<Self>, Arc<AtomicBool>) {
+        let give_up = Arc::new(AtomicBool::new(false));
+        (
+            Arc::new(Self {
+                closed: AtomicBool::new(false),
+                give_up_called: Arc::clone(&give_up),
+            }),
+            give_up,
+        )
+    }
+}
+
+impl CustomCarrier for HangingQuicCarrier {
+    fn send(
+        &self,
+        _request: Request<RequestBody>,
+    ) -> BoxFuture<'static, Result<Response<BoxAnswerBody>, CustomUnanswered>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn give_up(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.give_up_called.store(true, Ordering::Release);
+    }
+
+    fn kind(&self) -> CarrierKind {
+        CarrierKind::Http3DirectQuic
+    }
+}
+
+#[tokio::test]
+async fn give_up_all_standing_and_failed_liveness_checks_close_standing_http3_carriers() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::default(),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let client = Arc::new(PairingHttpClient::asking_over(tls, dialer));
+
+    let make_custom = |inner: Arc<dyn CustomCarrier>| {
+        shaman_pairing::Carrier::from_custom(
+            inner,
+            AuthenticatedServerConnection::from_verified_identity(
+                server_id.identity().clone(),
+                &server_id.fingerprint(),
+            )
+            .unwrap(),
+        )
+    };
+
+    // 1. Standing direct-IP HTTP/3 carrier closes immediately on `give_up_all_standing()`.
+    let direct_addr: SocketAddr = "127.0.0.1:7443".parse().unwrap();
+    let direct_way = Way::Direct(direct_addr);
+    let (ip_mock, ip_give_up, _) = MockQuicCarrier::new("standing-ip");
+    let ip_carrier = make_custom(ip_mock);
+    client
+        .over(&direct_way)
+        .install_standing_replacing(ip_carrier.clone());
+    assert!(!ip_carrier.is_closed());
+    client.give_up_all_standing();
+    assert!(
+        ip_give_up.load(Ordering::Acquire),
+        "give_up_all_standing must invoke give_up() on standing direct-IP HTTP/3 carrier"
+    );
+    assert!(ip_carrier.is_closed());
+    assert!(client.over(&direct_way).standing().is_none());
+
+    // 2. Failed liveness check on SharedConnection closes custom HTTP/3 carrier.
+    let (hang_ip, hang_ip_give_up) = HangingQuicCarrier::new();
+    let hang_ip_carrier = make_custom(hang_ip);
+    client
+        .over(&direct_way)
+        .install_standing_replacing(hang_ip_carrier.clone());
+    let _ = client
+        .over(&direct_way)
+        .check(
+            Request::get("/health")
+                .body(RequestBody::default())
+                .unwrap(),
+            Duration::from_millis(15),
+        )
+        .await;
+    assert!(
+        hang_ip_give_up.load(Ordering::Acquire),
+        "SharedConnection::check timeout must close custom HTTP/3 carrier"
+    );
+    assert!(hang_ip_carrier.is_closed());
+    assert!(client.over(&direct_way).standing().is_none());
+
+    // 3. Failed liveness check on standing hostname HTTP/3 carrier closes it.
+    let (hang_host, hang_host_give_up) = HangingQuicCarrier::new();
+    let hang_host_carrier = make_custom(hang_host);
+    let host_key = shaman_pairing::HostnameKey {
+        canonical_ascii: "peer.example".to_owned(),
+        ports: DirectPorts::from_dual(7443, 7443).unwrap(),
+    };
+    *client.standing_direct_hostname.lock().unwrap() =
+        Some((host_key, direct_addr, hang_host_carrier.clone()));
+    let _ = client
+        .check_standing_hostname(
+            Request::get("/health")
+                .body(RequestBody::default())
+                .unwrap(),
+            Duration::from_millis(15),
+        )
+        .await;
+    assert!(
+        hang_host_give_up.load(Ordering::Acquire),
+        "check_standing_hostname timeout must close custom HTTP/3 carrier"
+    );
+    assert!(hang_host_carrier.is_closed());
+    assert!(client.standing_hostname_direct_with_key().is_none());
+
+    // 4. Failed liveness check on standing LAN HTTP/3 carrier closes it.
+    let (hang_lan, hang_lan_give_up) = HangingQuicCarrier::new();
+    let hang_lan_carrier = make_custom(hang_lan);
+    let lan_key = shaman_pairing::DiscoveryCandidateKey::new(
+        1,
+        direct_addr.ip(),
+        DirectPorts::from_dual(7443, 7443).unwrap(),
+    );
+    client.install_standing_lan(lan_key, hang_lan_carrier.clone());
+    let _ = client
+        .check_standing_lan(
+            Request::get("/health")
+                .body(RequestBody::default())
+                .unwrap(),
+            Duration::from_millis(15),
+        )
+        .await;
+    assert!(
+        hang_lan_give_up.load(Ordering::Acquire),
+        "check_standing_lan timeout must close custom HTTP/3 carrier"
+    );
+    assert!(hang_lan_carrier.is_closed());
+    assert!(client.standing_lan_direct().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Cross-IP late QUIC upgrade: no false suppression on unproven IP, and
+//     retiring superseded TCP carrier on cross-IP / hostname cutover
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cross_ip_late_quic_upgrade_does_not_suppress_unproven_ip_on_failure_and_retires_tcp_on_success()
+ {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    // IP A (127.0.0.1): real working TCP server (no UDP advertised).
+    let tcp_server_a = TestH2Server::start(server_id.clone(), Duration::from_millis(25)).await;
+    // IP B (127.0.0.2): distinct IP whose TCP is never proven working; QUIC is advertised on UDP.
+    let ip_b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 44444);
+    let ip_b_udp = SocketAddr::new(ip_b_addr.ip(), 44445);
+
+    // Part A: Cross-IP late QUIC upgrade on IP B fails with UdpReachability after TCP wins on IP A
+    // -> IP B MUST NOT receive any UDP suppression failure because TCP was only proven on IP A!
+    {
+        let suppression = Arc::new(UdpSuppressionTable::new(Duration::from_secs(300), 1));
+        let quic = ScriptedQuicHarness::new(
+            server_id.clone(),
+            QuicBehavior::FailAfter {
+                delay: Duration::from_millis(60),
+                error: QuicDialError::udp_reachability("UDP didn't answer on IP B"),
+            },
+        );
+        let direct_quic = DirectQuicConfig::shared(
+            Arc::new(StdMutex::new(Some(quic.clone()))),
+            Arc::clone(&suppression),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let dialer = base_dialer(
+            server_id.fingerprint(),
+            direct_quic,
+            DirectProxies::given("", ""),
+            GivenRelays::default(),
+            Arc::new(UnsupportedWslTransport),
+            Duration::from_secs(5),
+        );
+        let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+        let mut client = PairingHttpClient::asking_over(tls, dialer);
+        client.health_protocol = Some(PairingProtocol::CURRENT);
+        let client = Arc::new(client);
+
+        let ip_a_tcp_only = StagedDirectWay::Ip(
+            DirectIpEndpoint::new(
+                tcp_server_a.addr,
+                None,
+                IpProvenance::Automatic,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        );
+        let ip_b_dual = dual_ip_way(ip_b_addr, ip_b_udp.port());
+        // Put IP B first so IP B's QUIC starts at t=0, and IP A's TCP starts after 5ms stagger and wins!
+        let input = StagedDialInput {
+            unproven_direct: vec![ip_b_dual, ip_a_tcp_only],
+            ..Default::default()
+        };
+        let limits = DirectDialLimits {
+            address_attempt_stagger: Duration::from_millis(5),
+            quic_tcp_head_start: Duration::from_millis(200),
+            direct_attempt_timeout: Duration::from_secs(2),
+            late_upgrade_timeout: Duration::from_millis(200),
+            allow_late_upgrade: true,
+            ..DirectDialLimits::default()
+        };
+        let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+        let mut asked = Default::default();
+        let (_way, _key, carrier, _) = client
+            .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+            .await
+            .unwrap()
+            .expect("TCP on IP A wins while IP B QUIC is still in flight");
+        assert_eq!(carrier.kind(), CarrierKind::Http2Tcp);
+
+        // Wait for IP B's detached late QUIC upgrade to fail with UdpReachability.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let key_b = UdpSuppressionKey {
+            network_generation: 0,
+            server_pin: server_id.fingerprint(),
+            udp_address: ip_b_udp,
+        };
+        assert_eq!(
+            suppression.consecutive_failures(key_b),
+            0,
+            "cross-IP late QUIC failure on IP B must NOT record suppression when TCP only worked on IP A"
+        );
+        assert!(!suppression.is_suppressed(key_b));
+    }
+
+    // Part B: Cross-IP late QUIC upgrade on IP B SUCCEEDS after TCP won on IP A
+    // -> in-flight TCP request on IP A finishes with zero duplication AND subsequent
+    //    `carrier_staged` immediately uses the upgraded HTTP/3 carrier on IP B!
+    {
+        let quic_gate = Arc::new(Notify::new());
+        let quic = ScriptedQuicHarness::new(
+            server_id.clone(),
+            QuicBehavior::BlockUntilCancelledOrTimeout,
+        );
+        quic.set_for_addr(
+            ip_b_udp,
+            QuicBehavior::WaitForGate {
+                gate: Arc::clone(&quic_gate),
+                tag: "quic-ip-b",
+            },
+        );
+        let dialer = base_dialer(
+            server_id.fingerprint(),
+            DirectQuicConfig::with_dialer(quic.clone()),
+            DirectProxies::given("", ""),
+            GivenRelays::default(),
+            Arc::new(UnsupportedWslTransport),
+            Duration::from_secs(5),
+        );
+        let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+        let mut client = PairingHttpClient::asking_over(tls, dialer);
+        client.health_protocol = Some(PairingProtocol::CURRENT);
+        let client = Arc::new(client);
+
+        let ip_a_tcp_only = StagedDirectWay::Ip(
+            DirectIpEndpoint::new(
+                tcp_server_a.addr,
+                None,
+                IpProvenance::Automatic,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        );
+        let ip_b_dual = dual_ip_way(ip_b_addr, ip_b_udp.port());
+        let input = StagedDialInput {
+            unproven_direct: vec![ip_b_dual, ip_a_tcp_only],
+            ..Default::default()
+        };
+        let limits = DirectDialLimits {
+            address_attempt_stagger: Duration::from_millis(5),
+            quic_tcp_head_start: Duration::from_millis(200),
+            direct_attempt_timeout: Duration::from_secs(2),
+            late_upgrade_timeout: Duration::from_secs(2),
+            allow_late_upgrade: true,
+            ..DirectDialLimits::default()
+        };
+        let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+        let mut asked = Default::default();
+        let (way1, _key1, carrier1, _) = client
+            .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+            .await
+            .unwrap()
+            .expect("TCP on IP A wins first");
+        assert_eq!(way1, Way::Direct(tcp_server_a.addr));
+        assert_eq!(carrier1.kind(), CarrierKind::Http2Tcp);
+
+        let before_reqs = tcp_server_a.requests_received.load(Ordering::Acquire);
+        let in_flight = tokio::spawn(async move {
+            let resp = carrier1
+                .send(
+                    Request::post("/v1/in-flight")
+                        .body(RequestBody::from("once"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("in-flight TCP on IP A must finish cleanly"));
+            resp.into_body().collect().await.unwrap().to_bytes()
+        });
+
+        // Unblock IP B's late QUIC upgrade while IP A's TCP request is in flight!
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        quic_gate.notify_one();
+
+        let body1 = in_flight.await.unwrap();
+        assert_eq!(&body1[..], b"tcp-ok");
+        assert_eq!(
+            tcp_server_a.requests_received.load(Ordering::Acquire),
+            before_reqs + 1,
+            "in-flight TCP request must complete exactly once on IP A"
+        );
+
+        // Wait for IP B's late QUIC upgrade to promote and retire IP A's standing TCP!
+        let mut promoted = None;
+        for _ in 0..40 {
+            let mut asked2 = Default::default();
+            if let Ok(Some((way2, _, c2, _))) = client
+                .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+                .await
+                && c2.kind() == CarrierKind::Http3DirectQuic
+            {
+                promoted = Some((way2, c2));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (way2, carrier2) =
+            promoted.expect("carrier_staged must cut over from IP A TCP to IP B HTTP/3");
+        assert_eq!(way2, Way::Direct(ip_b_addr));
+        assert!(
+            client
+                .over(&Way::Direct(tcp_server_a.addr))
+                .standing()
+                .is_none(),
+            "superseded TCP standing carrier on IP A must be retired on cross-IP QUIC upgrade"
+        );
+        let resp2 = carrier2
+            .send(
+                Request::get("/v1/after-cross-ip-upgrade")
+                    .body(RequestBody::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("new request must ride upgraded IP B HTTP/3 carrier"));
+        let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body2[..], b"quic-ip-b");
+    }
 }

@@ -713,6 +713,21 @@ impl ServingHandshakeAdmission {
         self.slots.close();
     }
 
+    /// Non-blocking check for one free shared serving handshake slot without
+    /// recording a capacity shed. Callers pass the returned permit into
+    /// [`Self::admit_reserved_slot`] immediately when an arrival is ready, or
+    /// fall back to [`Self::reserve_slot`] when all slots are currently busy.
+    pub fn try_reserve_slot(&self) -> Option<OwnedSemaphorePermit> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let permit = self.slots.clone().try_acquire_owned().ok()?;
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        Some(permit)
+    }
+
     /// Waits until one shared serving handshake slot is available without
     /// pulling an arrival from its queue, returning `None` once shutdown is
     /// signalled. Callers pass the returned permit into

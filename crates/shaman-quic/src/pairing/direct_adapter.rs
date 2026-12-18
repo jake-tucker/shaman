@@ -169,9 +169,9 @@ impl Default for DirectH3Dialer {
 impl DirectH3Dialer {
     /// Creates a real direct HTTP/3 dialer using `config`.
     ///
-    /// Forces `request_gzip = false` unless the caller intentionally overrides
-    /// it via [`Self::with_raw_config`], matching HTTP/2 `Carrier::send` where
-    /// higher-level pairing callers decide whether to request & decode gzip.
+    /// Sets `request_gzip = false` so this carrier matches HTTP/2
+    /// `Carrier::send`, where higher-level pairing callers decide whether to
+    /// request and decode gzip.
     pub fn new(config: H3PairingClientConfig) -> Self {
         Self {
             config: config.with_request_gzip(false),

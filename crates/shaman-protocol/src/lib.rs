@@ -2779,9 +2779,6 @@ pub struct ProviderSettings {
     pub acp: BTreeMap<ProviderId, AcpProviderSettings>,
 }
 
-/// Whether the Server is Serving, and how its opt-in second listener is
-/// exposed while it is. Keeping the bind address typed means malformed
-/// addresses are rejected by Settings loading before anything reaches the
 /// How the serving UDP listener chooses its local port (ADR-0124, #1189).
 ///
 /// By default (`Auto`), Shaman tries UDP on the bound TCP listener's actual
@@ -2811,6 +2808,9 @@ impl ServingUdpPort {
     }
 }
 
+/// Whether the Server is Serving, and how its opt-in second listener is
+/// exposed while it is. Keeping the bind address typed means malformed
+/// addresses are rejected by Settings loading before anything reaches the
 /// network boundary.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

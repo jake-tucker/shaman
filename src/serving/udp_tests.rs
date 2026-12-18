@@ -16,7 +16,9 @@ use std::{
 };
 
 use futures_util::future::BoxFuture;
-use shaman_pairing::{DirectListenerOffer, DirectPorts, HostnameSpec, StagedWay, parse_invite};
+use shaman_pairing::{
+    DirectListenerOffer, DirectPorts, HostnameSpec, StagedDirectWay, StagedWay, parse_invite,
+};
 use shaman_protocol::{
     IssueInviteRequest, ListenerState, PeerCapability, PeerGrant, PostureCeiling, ServingSettings,
     ServingUdpPort,
@@ -521,5 +523,124 @@ async fn covered_interfaces_rebind_explicit_external_ports_and_rc_opt_in_gate() 
     assert_eq!(serving.udp_listener_state(), UdpListenerState::Off);
     assert_eq!(hook.shutdowns.load(Ordering::Acquire), 2);
     assert!(hook.cuts.lock().unwrap()[1].is_revoked());
+    serving.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_tcp_acceptor_holds_zero_shared_admission_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let serving = ServingController::for_tests(
+        dir.path(),
+        IdentityKey::new(dir.path()),
+        "http://127.0.0.1:9",
+    );
+
+    serving
+        .adopt(ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            udp_port: ServingUdpPort::Auto,
+            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ..ServingSettings::default()
+        })
+        .await
+        .unwrap();
+
+    // Let the spawned PairingAcceptor task park inside `handshaken()` while idle.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let admission = serving.handshake_admission.clone();
+    let max_slots = admission.config().max_handshakes;
+    assert_eq!(
+        admission.available_slots(),
+        max_slots,
+        "idle TCP acceptor must hold zero shared admission slots"
+    );
+
+    // QUIC must be able to acquire ALL `max_slots` (all 64) simultaneously!
+    let mut quic_slots = Vec::with_capacity(max_slots);
+    for _ in 0..max_slots {
+        let slot = admission
+            .try_acquire_slot(shaman_pairing::pq::admission::ArrivalKind::Quic, None)
+            .expect("all shared admission slots must be available to QUIC while TCP is idle");
+        quic_slots.push(slot);
+    }
+    assert_eq!(admission.available_slots(), 0);
+    drop(quic_slots);
+    assert_eq!(admission.available_slots(), max_slots);
+    serving.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_way_direct_invite_never_infers_local_udp_for_explicit_external_ips() {
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = FixedScanner::with_ips(&["198.51.100.10"]);
+    let serving = ServingController::for_tests(
+        dir.path(),
+        IdentityKey::new(dir.path()),
+        "http://127.0.0.1:9",
+    )
+    .with_direct_address_scanner(scanner)
+    .with_direct_address_refresh_interval(Duration::from_secs(60));
+
+    serving
+        .adopt(ServingSettings {
+            enabled: true,
+            listener: true,
+            port: 0,
+            udp_port: ServingUdpPort::Auto,
+            bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ..ServingSettings::default()
+        })
+        .await
+        .unwrap();
+    let tcp_port = serving.address().unwrap().port();
+    let udp_port = serving.udp_listener_state().open().unwrap().address.port();
+
+    // Opt-in RC dual-port advertisement ON with wildcard IPv4 UDP bound.
+    serving.set_advertise_direct_quic(true);
+
+    let auto_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), tcp_port);
+    let explicit_external_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)), 443);
+
+    let issued = serving
+        .issue_invite(
+            IssueInviteRequest::offering(vec![
+                shaman_protocol::Way::Direct(auto_addr),
+                shaman_protocol::Way::Direct(explicit_external_addr),
+            ])
+            .granting(PeerGrant::new(
+                [PeerCapability::SessionsRead],
+                PostureCeiling::Ask,
+            )),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("issue_invite failed: {}", e.message));
+
+    let parsed = parse_invite(&issued.invite)
+        .unwrap_or_else(|e| panic!("parse_invite failed: {}", e.message));
+    let mut saw_auto = false;
+    let mut saw_external = false;
+    for way in &parsed.staged_ways {
+        if let StagedWay::Direct(StagedDirectWay::Ip(ip)) = way {
+            if ip.ip == auto_addr.ip() {
+                saw_auto = true;
+                assert_eq!(
+                    ip.ports,
+                    DirectPorts::from_dual(tcp_port, udp_port).unwrap(),
+                    "observed automatic local IP must carry local UDP port"
+                );
+            } else if ip.ip == explicit_external_addr.ip() {
+                saw_external = true;
+                assert_eq!(
+                    ip.ports,
+                    DirectPorts::from_tcp(443).unwrap(),
+                    "explicit external Way::Direct IP must NEVER infer local UDP port"
+                );
+            }
+        }
+    }
+    assert!(saw_auto && saw_external);
     serving.shutdown().await;
 }

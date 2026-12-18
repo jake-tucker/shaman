@@ -42,11 +42,7 @@ use shaman_pairing::{
     DirectAddressPolicy, DirectPorts, HostnamePortMode, HostnameSpec, MAX_DIRECT_ADDRESSES,
     MAX_DIRECT_HOSTNAMES, MAX_RELAYS, MAX_WSL_WAYS, StagedOffer, StagedOfferError,
     StagedOfferInput,
-    invite_v2::{
-        InviteEncodeError, InviteToken, StagedInviteV2, WayLimitOverflow,
-        encode_live_invite_v2_with_policy, encode_staged_invite_v2_with_policy,
-        parse_staged_invite_v2,
-    },
+    invite_v2::{InviteToken, StagedInviteV2, WayLimitOverflow, parse_staged_invite_v2},
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -57,7 +53,7 @@ use super::{
     DirectAddressMonitor, DirectAddressSnapshot, DirectScanFailure, GivenRelays, IdentityKey,
     InviteLedger, IssuedToken, MAX_PEER_NAME_CHARS, PEERS_FILE, PairingFailure, PeerRecords,
     ServingConnectionInfo, ServingController, ServingState, ServingStretch, StoredPeer, TokenState,
-    Way, WslListenerState, failure_response, internal_pairing_failure, machine_hostname, new_token,
+    Way, WslListenerState, failure_response, machine_hostname, new_token,
 };
 use crate::{
     pairing::{
@@ -1137,19 +1133,11 @@ impl PairBack {
         let advertised_udp = (*self.offering.advertise_direct_quic.borrow())
             .then(|| self.offering.udp_listening.borrow().open())
             .flatten();
-        let invite = if advertised_udp.is_some() {
-            encode_staged_invite_v2_with_policy(&staged_invite, self.offering.direct_address_policy)
-        } else {
-            encode_live_invite_v2_with_policy(&staged_invite, self.offering.direct_address_policy)
-        }
-        .map_err(|err| match err {
-            InviteEncodeError::TooManyWays(_) | InviteEncodeError::TooLarge { .. } => {
-                PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
-            }
-            other => internal_pairing_failure(anyhow::anyhow!(
-                "could not encode staged v2 Invite: {other}"
-            )),
-        })?;
+        let invite = super::encode_invite_for_udp_policy(
+            &staged_invite,
+            advertised_udp.is_some(),
+            self.offering.direct_address_policy,
+        )?;
         self.record_bound_token(redeemer, pin, id, &token)?;
         Ok((token, invite))
     }

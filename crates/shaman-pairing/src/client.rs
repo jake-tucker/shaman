@@ -1579,9 +1579,10 @@ impl PairingHttpClient {
 
     /// Installs a freshly proven Direct, Hostname, WSL, or ephemeral LAN
     /// upgrade winner so all new traffic, reopened subscriptions, and the
-    /// reopened pairing feed immediately prefer it ahead of any Relay, while
-    /// leaving independent permitted Relay connections standing for draining
-    /// work and fallback.
+    /// reopened pairing feed immediately prefer it ahead of any superseded
+    /// direct carrier or Relay, while letting in-flight requests finish where
+    /// they started and leaving independent permitted Relay connections
+    /// standing for draining work and fallback.
     pub fn install_upgraded_direct_winner(
         &self,
         winner: StagedDialWinner,
@@ -1589,6 +1590,7 @@ impl PairingHttpClient {
         if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             self.install_standing_lan(lan_key, winner.carrier.clone());
+            self.retire_standing_direct_except(None, false, true);
             return (way, None, winner.carrier);
         }
         match winner.way {
@@ -1596,6 +1598,7 @@ impl PairingHttpClient {
                 let way = Way::Direct(ip.tcp_socket_addr());
                 self.over(&way)
                     .install_standing_replacing(winner.carrier.clone());
+                self.retire_standing_direct_except(Some(&way), false, false);
                 (way, Some(ip.direct_key()), winner.carrier)
             }
             StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
@@ -1610,6 +1613,7 @@ impl PairingHttpClient {
                         .lock()
                         .expect("standing hostname direct lock is not poisoned") =
                         Some((key, resolved_addr, winner.carrier.clone()));
+                    self.retire_standing_direct_except(None, true, false);
                 } else {
                     winner.carrier.give_up();
                 }
@@ -1619,6 +1623,7 @@ impl PairingHttpClient {
                 let way = Way::Wsl { port };
                 self.over(&way)
                     .install_standing_replacing(winner.carrier.clone());
+                self.retire_standing_direct_except(None, false, false);
                 (way, None, winner.carrier)
             }
             StagedWay::Relay(relay) => {
@@ -1627,6 +1632,42 @@ impl PairingHttpClient {
                     .install_standing_replacing(winner.carrier.clone());
                 (way, None, winner.carrier)
             }
+        }
+    }
+
+    /// Retires superseded direct standing connections (direct IPs, hostname,
+    /// and LAN) other than the kept target without interrupting in-flight
+    /// requests and while leaving independent Relay connections standing.
+    fn retire_standing_direct_except(
+        &self,
+        keep_way: Option<&Way>,
+        keep_hostname: bool,
+        keep_lan: bool,
+    ) {
+        if !keep_hostname {
+            let _ = self
+                .standing_direct_hostname
+                .lock()
+                .expect("standing hostname direct lock is not poisoned")
+                .take();
+        }
+        if !keep_lan {
+            let _ = self
+                .standing_direct_lan
+                .lock()
+                .expect("standing LAN direct lock is not poisoned")
+                .take();
+        }
+        let connections: Vec<Arc<SharedConnection>> = self
+            .over_ways
+            .lock()
+            .expect("Pairing client lock is not poisoned")
+            .iter()
+            .filter(|(way, _)| matches!(way, Way::Direct(_)) && keep_way != Some(*way))
+            .map(|(_, conn)| Arc::clone(conn))
+            .collect();
+        for conn in connections {
+            conn.retire_standing();
         }
     }
 
@@ -2703,6 +2744,7 @@ impl PairingHttpClient {
         let weak_client = Arc::downgrade(self);
         let suppression = Arc::clone(&self.dialer.direct_quic.suppression);
         let suppression_key = pending.suppression_key;
+        let count_failure_against_working_tcp = pending.count_failure_against_working_tcp;
         let health_budget = pending.timeout;
         let mut client_interest = self.interest.subscribe();
         let (combined_cancel_tx, combined_cancel_rx) = watch::channel(());
@@ -2725,7 +2767,9 @@ impl PairingHttpClient {
             let mut winner = match outcome {
                 Ok(winner) => winner,
                 Err(err) => {
-                    if err.kind.counts_as_udp_reachability_failure() {
+                    if err.kind.counts_as_udp_reachability_failure()
+                        && count_failure_against_working_tcp
+                    {
                         suppression
                             .record_udp_reachability_failure_with_working_tcp(suppression_key);
                     }
@@ -3048,7 +3092,7 @@ impl PairingHttpClient {
             return CheckedConnection::NoneStanding;
         };
         let checked_places = Arc::clone(&carrier.places);
-        let liveness = carrier.liveness.clone();
+        let to_give_up = carrier.clone();
         if matches!(
             tokio::time::timeout(deadline, carrier.send(request)).await,
             Ok(Ok(_))
@@ -3067,9 +3111,7 @@ impl PairingHttpClient {
                 *slot = None;
             }
         }
-        if let Some(liveness) = liveness {
-            liveness.give_up();
-        }
+        to_give_up.give_up();
         CheckedConnection::GivenUp
     }
 
@@ -3098,7 +3140,7 @@ impl PairingHttpClient {
             return CheckedConnection::NoneStanding;
         };
         let checked_places = Arc::clone(&carrier.places);
-        let liveness = carrier.liveness.clone();
+        let to_give_up = carrier.clone();
         if matches!(
             tokio::time::timeout(deadline, carrier.send(request)).await,
             Ok(Ok(_))
@@ -3117,9 +3159,7 @@ impl PairingHttpClient {
                 *slot = None;
             }
         }
-        if let Some(liveness) = liveness {
-            liveness.give_up();
-        }
+        to_give_up.give_up();
         CheckedConnection::GivenUp
     }
 
@@ -4019,10 +4059,8 @@ impl SharedConnection {
             if let Some(making) = made.making {
                 making.abort();
             }
-            if let Some(Ok(carrier)) = made.connection.peek()
-                && let Some(liveness) = &carrier.liveness
-            {
-                liveness.give_up();
+            if let Some(Ok(carrier)) = made.connection.peek() {
+                carrier.give_up();
             }
         }
     }
@@ -4137,7 +4175,7 @@ impl SharedConnection {
         };
         match connection.peek().cloned() {
             Some(Ok(carrier)) if !carrier.is_closed() => {
-                let liveness = carrier.liveness.clone();
+                let to_give_up = carrier.clone();
                 if matches!(
                     tokio::time::timeout(deadline, carrier.send(request)).await,
                     Ok(Ok(_))
@@ -4145,9 +4183,7 @@ impl SharedConnection {
                     return CheckedConnection::Answered;
                 }
                 let_go();
-                if let Some(liveness) = liveness {
-                    liveness.give_up();
-                }
+                to_give_up.give_up();
                 CheckedConnection::GivenUp
             }
             Some(_) => CheckedConnection::NoneStanding,

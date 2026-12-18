@@ -801,11 +801,17 @@ async fn real_http3_wins_at_0ms_and_blocked_udp_falls_back_to_real_tcp_at_100ms_
             "QUIC actually attempted UDP before TCP fallback"
         );
 
-        // Shared ServingHandshakeAdmission released every slot across both TCP and QUIC!
+        // Shared ServingHandshakeAdmission released every slot across both TCP and QUIC,
+        // and idle TCP acceptor holds ZERO slots (all 64 remain free for QUIC)!
         let admission_snap = seam.handshake_admission().metrics_snapshot();
         assert_eq!(
             admission_snap.active_handshakes, 0,
             "shared 64-slot admission must return to 0 active handshakes"
+        );
+        assert_eq!(
+            seam.handshake_admission().available_slots(),
+            admission_snap.max_handshakes,
+            "idle TCP acceptor must hold zero of the 64 shared admission slots"
         );
 
         server_h.shutdown().await;
@@ -1424,6 +1430,45 @@ async fn real_proxy_restriction_failure_isolation_and_route_cuts() {
             assert!(
                 h3_carrier2.is_closed(),
                 "removing peer must cut active direct HTTP/3 connection immediately"
+            );
+        }
+
+        // (d) Client-side route cut (`give_up_all_standing`) closes a standing real HTTP/3 carrier!
+        {
+            let peer2 = IdentityMaterial::fresh();
+            let _peer2_id = server_h.enroll_peer(&peer2).await;
+            let new_tcp = server_h.server.serving_address().unwrap();
+            let new_udp = seam.udp_listener_state().open().unwrap().address;
+            let client = make_pairing_client(
+                server_pin,
+                &peer2,
+                DirectQuicConfig::with_dialer(Arc::new(DirectH3Dialer::default())),
+                DirectProxies::given("", ""),
+            );
+            let input = StagedDialInput {
+                unproven_direct: vec![dual_direct_way(new_tcp, new_udp.port())],
+                ..Default::default()
+            };
+            let mut asked = Default::default();
+            let (_w, _k, h3_carrier, _) = client
+                .carrier_staged(
+                    &input,
+                    &resolver,
+                    DirectDialLimits::default(),
+                    &mut asked,
+                    true,
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("establish standing direct-IP HTTP/3 connection");
+            assert_eq!(h3_carrier.kind(), CarrierKind::Http3DirectQuic);
+            assert!(!h3_carrier.is_closed());
+
+            client.give_up_all_standing();
+            assert!(
+                h3_carrier.is_closed(),
+                "client.give_up_all_standing() must close standing direct-IP HTTP/3 carrier immediately"
             );
         }
 
