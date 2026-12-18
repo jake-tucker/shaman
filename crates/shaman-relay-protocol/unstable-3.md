@@ -115,10 +115,12 @@ Neither a join nor a control reply establishes end-to-end validation.
   reservations and credentials. No recovery grace after explicit cuts,
   revocation, shutdown or restart.
 
-## Optional UDP format 1 (staged, #1203)
+## Optional UDP format 1 (#1203)
 
-Ordinary deployments still advertise no formats. For internal checks, call
-`Control::stage_udp` on each participating joined socket before the offer.
+Phase 3 and TCP-only relays select no format. A Phase 4 relay needs both
+[UDP settings](../../docs/relay/configuration.md) and HTTPS. Each participating
+joined socket uses `Control::stage_udp` before negotiation. See the
+[interoperability checks](../../docs/validation/phase-4-udp-traversal.md).
 The relay calls `UdpRoutes::issue` under the account shard lock after
 rechecking standing. This performs the relay's credentials transition.
 Write its result once, over the proven HTTPS control. The endpoint applies
@@ -150,7 +152,7 @@ collisions. The hint identifies only a candidate account, association, leg
 and generation. Check the live owner, route and tag on that shard. Retire
 the mapping with the grant. A restarted listener starts empty.
 
-### Return-path checks (staged, #1204)
+### Return-path checks (#1204)
 
 Use the same configured socket, grant, directional keys, monotonically
 spent sequence and replay window as data. The authenticated first byte
@@ -174,7 +176,7 @@ matching the challenge, ID and exact source tuple replaces the validated
 return path. Seal that tuple only to its owner. A failed rebind leaves
 the old path unchanged. Retirement discards both paths. Keep observations
 in memory for this attempt alone. Require a separate size check before
-moving data. The staged listener budgets 4,096 arrivals per second and
+moving data. The listener budgets 4,096 arrivals per second and
 each grant permits eight authenticated echo inputs per second at the relay.
 
 On the shared endpoint socket, split each coalesced receive by stride,
@@ -183,7 +185,7 @@ reserve 0x20 for peer probes and drop unknown types. A relay-only binding
 admits neither direct QUIC nor probes. Use a concrete permitted local
 address and interface and recheck route and proxy policy on each use.
 
-### Full-sized checks and forwarding (staged, #1205)
+### Full-sized checks and forwarding (#1205)
 
 Use 0x15, 0x16, 0x17 and 0x18 respectively for the same request,
 challenge, proof and observation with the body padded with zeros to
@@ -197,7 +199,7 @@ Neither counts these packets or any envelope bytes as QUIC input.
 
 Expire size evidence at five seconds. A short exchange cannot renew it.
 Discard it on a changed validated tuple, network, owner or grant. Keep
-using WebSocket during initial checks. The staged endpoint retries up to
+using WebSocket during initial checks. The endpoint retries up to
 three times, then withdraws. On a working leg it checks reachability
 every 500 ms, repeating the full check every two seconds. Withdraw on
 a missed round trip. Explicit withdrawal uses an ordered ping and pong
