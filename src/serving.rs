@@ -968,9 +968,23 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                     }
                 };
                 let follow_path = async {
-                    while primary.changed().await.is_ok() {
-                        let path = path_kind(*primary.borrow_and_update());
-                        observing.lock().unwrap()._activity.moved_to(path);
+                    loop {
+                        let owner = *primary.borrow_and_update();
+                        let mut udp = paths.relay_udp(owner);
+                        loop {
+                            let local = udp.as_mut().map(|rx| *rx.borrow_and_update());
+                            observing
+                                .lock()
+                                .unwrap()
+                                ._activity
+                                .moved_to(path_kind(owner), local);
+                            tokio::select! {
+                                changed = primary.changed() => if changed.is_err() {return;} else {break;},
+                                changed = async {udp.as_mut().unwrap().changed().await}, if udp.is_some() => {
+                                    if changed.is_err() {udp=None;}
+                                }
+                            }
+                        }
                     }
                 };
                 tokio::select! {
@@ -5174,6 +5188,7 @@ fn local_forward_headers(token: &str) -> HeaderMap {
 /// behind, as anything it asks would be, where it is older than this Server
 /// still speaks with, so its probe finds what its requests would.
 async fn serving_health(
+    paths: Option<axum::Extension<shaman_quic::ServerMultipathHandle>>,
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     headers: HeaderMap,
@@ -5187,11 +5202,28 @@ async fn serving_health(
     if let Err(refusal) = state.controller.peer_speaks(&peer.fingerprint, &headers) {
         return failure_response(refusal);
     }
+    let mut transport_support = state.controller.transport_support.borrow().clone();
+    if state.protocol.version >= shaman_pairing::probes::VERSION
+        && shaman_pairing::stated_version(&headers)
+            .is_some_and(|v| v >= shaman_pairing::probes::VERSION)
+        && connection.enrollment_token.is_none()
+        && !connection.arrived_via_wsl
+        && state.controller.address().is_some()
+        && state.controller.advertised_udp_listener().is_some()
+        && peer_access::lacking(&peer.grant, peer_access::DIRECT_PROBES, false).is_none()
+        && paths.is_some_and(|paths| paths.can_respond())
+    {
+        transport_support = shaman_pairing::TransportSupport::from_features(
+            transport_support
+                .iter()
+                .chain([shaman_pairing::TransportFeature::DirectProbes]),
+        );
+    }
     Json(PairingHealth {
         protocol_version: state.protocol.version,
         host: Some(state.controller.host_info()),
         grant: peer.grant.into(),
-        transport_support: state.controller.transport_support.borrow().clone(),
+        transport_support,
     })
     .into_response()
 }

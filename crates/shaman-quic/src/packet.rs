@@ -2,6 +2,7 @@
 //! endpoint. Only noq demultiplexes destination CIDs (including rotations),
 //! authenticates packets and sends PATH_STATUS on the original connection.
 //! Synthetic tuples are local to this socket and never reach the network.
+mod automatic;
 pub mod shared;
 pub mod traversal;
 use crate::{
@@ -63,6 +64,7 @@ impl Wake for Signal {
 
 struct Entry {
     leg: Option<PacketLeg>,
+    observation: Arc<automatic::Observation>,
     association: Token<32>,
     lost: Option<tokio::sync::oneshot::Sender<PacketLeg>>,
     owner: RouteOwner,
@@ -221,11 +223,13 @@ impl PacketRoutes {
             .as_ref()
             .ok_or_else(|| io::Error::other("fixed socket"))?;
         socket.set_nonblocking(true)?;
+        let shared = automatic::SocketOwner::new(socket.try_clone()?, self.0.serving)?;
         let direct = TokioRuntime.wrap_udp_socket(socket)?;
         let mut listener = listener.lock().unwrap();
         if listener.socket.is_some() {
             return Err(io::Error::other("listener already attached"));
         }
+        listener.shared = Some(shared);
         listener.socket = Some(direct);
         let reader = listener.reader.take();
         drop(listener);
@@ -238,6 +242,7 @@ impl PacketRoutes {
     pub fn detach_listener(&self) {
         if let Some(listener) = &self.0.listener {
             let mut listener = listener.lock().unwrap();
+            listener.shared = None;
             listener.socket = None;
             listener.senders.clear();
         }
@@ -267,7 +272,7 @@ impl PacketRoutes {
             direct_first: false,
         };
         let mut endpoint_config = EndpointConfig::default();
-        if routes.0.shared.is_some() {
+        if routes.0.shared.is_some() || routes.0.listener.is_some() {
             endpoint_config.grease_quic_bit(false);
         }
         let endpoint = Endpoint::new_with_abstract_socket(
@@ -379,10 +384,15 @@ impl PacketRoutes {
         }
         let (lost, loss) = tokio::sync::oneshot::channel();
         let relay = leg.relay_address().to_owned();
+        let observation = Arc::new(automatic::Observation::default());
+        if self.0.shared.is_none() && relay.starts_with("https://") {
+            self.activate(&leg, observation.clone());
+        }
         table.entries.insert(
             remote,
             Entry {
                 leg: Some(leg),
+                observation,
                 association,
                 lost: Some(lost),
                 owner,
@@ -522,16 +532,16 @@ impl PacketRoutes {
         // The client knows when the app sleeps and owns the idle timer.
         // The server still monitors ACK progress for outstanding data.
         driver.initiate_idle_ping = false;
-        if self.0.shared.is_some() {
-            handle.probes = Some(Arc::new(traversal::Responder::new(self)));
-        }
+        let shared = self.binding().is_some();
+        handle.probes = Some(Arc::new(traversal::Responder::new(self)));
         let id = Arc::new(());
         self.claim(remote, id.clone(), Scheduler::Server(handle.clone()))?;
         let routes = self.clone();
         let scheduler = handle.clone();
         let claim_id = id.clone();
         registry.set_classifier(move |addr| {
-            if !virtual_remote(addr)
+            if shared
+                && !virtual_remote(addr)
                 && let Some(slot) = &scheduler.probes
             {
                 return slot.classify(addr);
@@ -792,6 +802,7 @@ impl UdpSender for Sender {
 // generation. No QUIC connection can retain the port once it is detached.
 #[derive(Debug, Default)]
 struct Listener {
+    shared: Option<automatic::SocketOwner>,
     socket: Option<Box<dyn AsyncUdpSocket>>,
     reader: Option<Waker>,
     next: u64,
@@ -822,7 +833,15 @@ impl AsyncUdpSocket for Detached {
         let mut listener = self.0.lock().unwrap();
         listener.reader = Some(cx.waker().clone());
         match &mut listener.socket {
-            Some(socket) => socket.poll_recv(cx, bufs, meta),
+            Some(socket) => {
+                let count = std::task::ready!(socket.poll_recv(cx, bufs, meta))?;
+                if let Some(shared) = &listener.shared {
+                    for (buf, m) in bufs.iter_mut().zip(&mut meta[..count]) {
+                        shared.port.binding.receive(buf, m);
+                    }
+                }
+                Poll::Ready(Ok(count))
+            }
             None => Poll::Pending,
         }
     }
@@ -845,15 +864,24 @@ impl UdpSender for ListenerSender {
     ) -> Poll<io::Result<()>> {
         let mut listener = self.0.lock().unwrap();
         let Listener {
-            socket, senders, ..
+            socket,
+            senders,
+            shared,
+            ..
         } = &mut *listener;
         let Some(socket) = socket else {
             return Poll::Ready(Ok(()));
         };
-        senders
-            .entry(self.1)
-            .or_insert_with(|| socket.create_sender())
-            .as_mut()
-            .poll_send(tx, cx)
+        let mut send = || {
+            senders
+                .entry(self.1)
+                .or_insert_with(|| socket.create_sender())
+                .as_mut()
+                .poll_send(tx, cx)
+        };
+        match shared {
+            Some(shared) => shared.port.binding.transmit(tx, send),
+            None => send(),
+        }
     }
 }

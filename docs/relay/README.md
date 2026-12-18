@@ -5,8 +5,9 @@ allow outbound HTTPS. Each side opens a WebSocket. The relay forwards encrypted 
 or whole QUIC datagrams for HTTP/3. The pairing authenticates both endpoints and protects their
 traffic end to end. The relay admits users by GitHub login and joins only machines on the same account.
 
-The relay offers no UDP format and issues no UDP credentials. A phone following live work can keep
-a validated WebSocket backup for a direct HTTP/3 connection. TCP loss on either WebSocket leg can
+TCP alone carries both join types. [Optional UDP](#optional-udp) lets either leg of a packet
+join carry datagrams independently and helps enrolled machines find a direct path. A phone
+following live work can keep a validated relay backup for a direct HTTP/3 connection. TCP loss on either WebSocket leg can
 delay every stream. See [how to upgrade](#upgrading-from-unstable-2-to-unstable-3).
 
 This guide is for whoever runs one: yourself, for your own machines, or a company, for its people. You run your
@@ -21,6 +22,7 @@ commented example.
 - [Installing the app on an organization](#installing-the-app-on-an-organization)
 - [Writing the admission rules](#writing-the-admission-rules)
 - [Configuring the Relay](#configuring-the-relay)
+- [Optional UDP](#optional-udp)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
 - [Serving HTTPS itself](#serving-https-itself)
 - [The network](#the-network)
@@ -221,6 +223,80 @@ The Relay says on standard error when it is ready, and where it listens:
 
 It stops on Ctrl-C, and on Unix on `SIGTERM`, ending every connection it carries and writing the connection log's
 last lines before it exits. Servers reconnect on their own once it is back.
+
+## Optional UDP
+
+Keep the HTTPS endpoint and both WebSockets open in every deployment. They carry control,
+HTTP/2 byte joins and any packet leg without working UDP. The two machines can upgrade in
+either order on `unstable-3`. An older machine offering no formats keeps using WebSocket.
+
+| Deployment | Relay settings in addition to HTTPS or the protected proxy backend | Incoming traffic |
+| --- | --- | --- |
+| TCP only | Omit both UDP settings | TCP 443 to the TLS terminator |
+| Mixed, IPv4 example | `listen_udp = "0.0.0.0:9000"` and `public_udp_address = "192.0.2.1:9443"` | Also forward UDP 9443 to relay UDP 9000 |
+| Mixed, IPv6 example | `listen_udp = "[::]:9000"` and `public_udp_address = "[2001:db8::1]:9000"` | Also permit UDP 9000 to the relay |
+
+Replace the example IP with the externally reachable address. Use the same settings behind
+a [WebSocket proxy](#behind-a-reverse-proxy). Route UDP separately, preserving source
+addresses and the return mapping. An HTTP/3 proxy listener cannot share that UDP socket.
+With the sample configuration the IPv4 flags are
+
+```sh
+shaman-relay --config shaman-relay.toml run --listen-udp 0.0.0.0:9000 --public-udp-address 192.0.2.1:9443
+```
+
+For the [container example](#running-it-in-a-container), add the two IPv4 settings inside
+the mounted file and add `--publish 9443:9000/udp` before the image name, or
+`- "9443:9000/udp"` under Compose `ports`. Keep the TCP backend private. Check the host
+firewall, cloud rules, container network and return route separately. Permit 1,232 bytes of
+UDP payload in each direction. A smaller path falls back independently on that leg.
+On a dual-stack host check HTTPS over both A and AAAA. One UDP address is advertised.
+Test from each family separately. A machine without a route to that address keeps WebSocket.
+Do not assume an IPv6 wildcard also receives IPv4 or that TCP forwarding includes UDP.
+
+### Routing and deployment checks
+
+Keep one authoritative process per account. On every WebSocket, including recovery,
+preserve the full `Shaman-Server-Fingerprint` and route both machines by their account
+mapping. Hashing each fingerprint independently can split the pair. The relay compares
+the header with Hello and verifies proof and current logins. Use a separate advertised
+UDP endpoint per shard, or a datagram router with the live opaque 11-byte hint following
+the format byte mapped to its issuing shard. The built-in table is process-local. A
+shared front end would need that ephemeral mapping from the issuer. A hint grants no
+access. Drop unknown hints, keep them out of logs and storage, and test misrouting
+with synthetic accounts.
+
+1. Use two consenting, enrolled machines on different networks with current logins on
+   one admitted account. Enable serving and relay access. Verify the public certificate
+   chain and hostname and require TLS 1.3 with X25519MLKEM768 at every terminator.
+   Check that a classical-only handshake fails. Check the proxy preserves the upgrade and
+   full fingerprint. A missing or changed fingerprint must fail admission.
+2. Start TCP only. Temporarily block direct paths between the test machines. Open live
+   work and verify an authenticated read and a subsequent update through relay HTTP/3.
+   Check [local status](#local-status) on the owning shard. Expect a packet association,
+   two WebSockets and disabled UDP. A byte join alone does not exercise this check.
+3. Restart with the two UDP settings and reconnect. Compare the actual bound address and
+   advertised port with the forwarding rule. Generate work in both directions. Check
+   `udp.last_data_from` on an isolated shard and each device's local carrier where shown.
+   Block only the joining machine's relay UDP, then repeat with only the serving machine
+   blocked and with both blocked. Keep HTTPS up. Expect new updates on the same subscription
+   and WebSocket traffic on each blocked leg. Repeat with one older machine. After restoring
+   reachability use a fresh join to check UDP again.
+4. Allow direct traffic and keep the serving listener open. With both reflections available
+   and active viewing, check for a validated direct handoff where NAT permits. Close the
+   listener and check fallback. Check restricted status during standby and recovery, then
+   end the join and verify one anonymous summary. Compare counts and outcomes only. Keep
+   addresses, pins, account details, candidates, credentials and traffic captures private.
+
+### Retiring a UDP format
+
+For an immediate fleet fallback remove both UDP settings and restart affected relays.
+Allow for reconnection. Blocking a port alone leaves credentials issued. For a rolling
+replacement ship readers first, enable the replacement alongside the old format, then
+stop offering the retired format on either side. A live withdrawal invalidates that
+leg's keys. With no common format it uses WebSocket. Confirm mixed pairs, recovery with
+fresh credentials and rejection of old packets before removing the old reader. Keep
+`unstable-3`, the HTTPS address, account database, identities and logins unchanged.
 
 ## Behind a reverse proxy
 
@@ -523,8 +599,12 @@ requests, recovering legs and WebSocket legs are current counts. A recovering le
 but has no usable carrier. Recoveries, forwarded bytes by sender,
 completed joins by outcome and refusals accumulate since startup.
 Log slots cover reservations and queued lines. JSON also includes capacity limits, peak counts,
-proof verification and queue timings under `pressure`. Counters can change during a read.
-UDP validation and fallback are disabled while only WebSocket is available. The listener accepts both
+proof verification, UDP datagrams shed at the receive limit or while busy, and queue timings under `pressure`. Counters can change during a read.
+Under `udp`, `endpoint` is the actual bind and `advertised` is the configured public
+destination. `validation` distinguishes disabled, per-leg and degraded operation.
+After a listener failure check the bind and network, then restart to restore UDP.
+WebSocket remains available. `last_data_from` counts associations whose last data
+arrived by UDP on each leg. Echoes do not count. Quiet legs can retain an old observation. The listener accepts both
 byte and packet joins. The relay cannot tell whether a quiet association
 is a validated backup or whether an end-to-end path works.
 

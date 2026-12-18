@@ -1,0 +1,392 @@
+//! Connect a proven leg to the packet endpoint. Keep the WebSocket alive
+//! while the optional port negotiates, validates, or disappears.
+use super::*;
+use shaman_identity::Fingerprint;
+use shaman_pairing::{DirectProxies, relay::PacketPort};
+use shared::{
+    Kind, Port, RelayPort, SharedSockets,
+    probes::{Probes, Reflection},
+};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::Instant,
+};
+
+pub(super) struct SocketOwner {
+    pub(super) port: Port,
+    sockets: SharedSockets,
+}
+
+impl fmt::Debug for SocketOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("shared UDP socket")
+    }
+}
+
+impl SocketOwner {
+    pub(super) fn new(socket: UdpSocket, serving: bool) -> io::Result<Self> {
+        let sockets = SharedSockets::default();
+        let proxies = DirectProxies::from_environment();
+        let port = sockets.port(socket, None, true, move |kind, addr| {
+            (serving && kind == Kind::Quic) || proxies.for_address(addr).is_none()
+        })?;
+        Ok(Self { port, sockets })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Observation {
+    invalidated: AtomicBool,
+    udp: tokio::sync::watch::Sender<bool>,
+    reflection: Mutex<Option<Reflection>>,
+    ready: Notify,
+}
+
+enum Transport {
+    Shared(RelayPort),
+    // No direct listener, or a separate fixed endpoint. Never use this
+    // reflection for punching, as QUIC cannot use the same socket.
+    RelayOnly(tokio::net::UdpSocket),
+}
+
+struct Negotiated {
+    routes: Weak<Inner>,
+    observation: Arc<Observation>,
+    transport: Option<Transport>,
+}
+
+impl Drop for Negotiated {
+    fn drop(&mut self) {
+        self.observation.udp.send_replace(false);
+        self.observation.reflection.lock().unwrap().take();
+    }
+}
+
+impl PacketPort for Negotiated {
+    fn bind_route(&mut self, route: [u8; 11]) -> bool {
+        match &mut self.transport {
+            Some(Transport::Shared(port)) => port.bind_route(route),
+            Some(Transport::RelayOnly(_)) => true,
+            None => false,
+        }
+    }
+    fn bind_relay(&mut self, relay: SocketAddr, route: [u8; 11]) -> bool {
+        if self.observation.invalidated.load(Ordering::Acquire)
+            || virtual_remote(relay)
+            || relay.ip().is_multicast()
+            || relay.ip().is_unspecified()
+            || DirectProxies::from_environment()
+                .for_address(relay)
+                .is_some()
+        {
+            return false;
+        }
+        if self.transport.is_none() {
+            self.transport = self
+                .routes
+                .upgrade()
+                .and_then(|inner| PacketRoutes(inner).open_port(relay));
+        }
+        self.bind_route(route)
+    }
+    fn reflected(&self, observed: SocketAddr) {
+        if self.observation.invalidated.load(Ordering::Acquire) {
+            return;
+        }
+        self.observation
+            .udp
+            .send_if_modified(|used| !std::mem::replace(used, true));
+        if !matches!(self.transport, Some(Transport::Shared(_)))
+            || !shared::probes::eligible(observed)
+        {
+            return;
+        }
+        if let Some(inner) = self.routes.upgrade()
+            && let Some(listener) = &inner.listener
+            && let Some(shared) = &listener.lock().unwrap().shared
+            && let Some(reflection) = shared.port.reflected(observed, Instant::now().into_std())
+        {
+            *self.observation.reflection.lock().unwrap() = Some(reflection);
+            self.observation.ready.notify_one();
+        }
+    }
+    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        if self.observation.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        match &self.transport {
+            Some(Transport::Shared(port)) => port.send(to, wire),
+            Some(Transport::RelayOnly(socket)) => {
+                socket.try_send(wire).is_ok_and(|n| n == wire.len())
+            }
+            None => false,
+        }
+    }
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
+        if self.observation.invalidated.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        match &mut self.transport {
+            Some(Transport::Shared(port)) => port.poll_recv(cx),
+            Some(Transport::RelayOnly(socket)) => {
+                let mut buf = [0; MAX_PACKET_LEN + 33];
+                let mut data = tokio::io::ReadBuf::new(&mut buf);
+                let result = std::task::ready!(socket.poll_recv(cx, &mut data));
+                Poll::Ready(
+                    result
+                        .ok()
+                        .and_then(|_| Some((socket.peer_addr().ok()?, data.filled().to_vec()))),
+                )
+            }
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+type Prepared = (Probes, mpsc::Receiver<shared::Received>);
+
+fn dispatch(mut probes: Probes) -> Prepared {
+    let (tx, rx) = mpsc::channel(32);
+    probes.dispatch = Some(tx);
+    (probes, rx)
+}
+
+impl PacketRoutes {
+    pub(super) fn binding(&self) -> Option<Arc<shared::Binding>> {
+        self.0.shared.clone().or_else(|| {
+            let listener = self.0.listener.as_ref()?.lock().unwrap();
+            Some(listener.shared.as_ref()?.port.binding.clone())
+        })
+    }
+
+    fn open_port(&self, relay: SocketAddr) -> Option<Transport> {
+        let bind = || {
+            UdpSocket::bind(if relay.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            })
+            .ok()
+        };
+        if let Some(listener) = &self.0.listener {
+            if !self.0.serving && listener.lock().unwrap().shared.is_none() {
+                // Ask the OS which source address reaches this grant. The
+                // actual port stays unconnected for probes and QUIC.
+                let route = bind()?;
+                route.connect(relay).ok()?;
+                let local = route.local_addr().ok()?.ip();
+                self.attach_listener(UdpSocket::bind((local, 0)).ok()?)
+                    .ok()?;
+            }
+            if let Some(shared) = &listener.lock().unwrap().shared
+                && shared.port.supports(relay)
+            {
+                return Some(Transport::Shared(shared.port.relay_port().ok()?));
+            }
+        }
+        let socket = bind()?;
+        socket.connect(relay).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        Some(Transport::RelayOnly(
+            tokio::net::UdpSocket::from_std(socket).ok()?,
+        ))
+    }
+
+    pub(super) fn activate(&self, leg: &PacketLeg, observation: Arc<Observation>) {
+        let carrier = leg.carrier();
+        let port = Negotiated {
+            routes: Arc::downgrade(&self.0),
+            observation,
+            transport: None,
+        };
+        let _ = carrier.request(Some(Box::new(port)));
+    }
+
+    fn observation(&self, owner: RouteOwner) -> Option<Arc<Observation>> {
+        self.0
+            .table
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .find(|e| e.owner == owner && e.leg.as_ref().is_some_and(|leg| !leg.is_closed()))
+            .map(|e| e.observation.clone())
+    }
+
+    fn prepare(
+        &self,
+        owner: RouteOwner,
+        client: Fingerprint,
+        server: Fingerprint,
+    ) -> Option<Prepared> {
+        let observation = self.observation(owner)?;
+        let listener = self.0.listener.as_ref()?.lock().unwrap();
+        let shared = listener.shared.as_ref()?;
+        let weak = Arc::downgrade(&observation);
+        let mut probes = shared.sockets.probes(client, server, move || {
+            weak.upgrade()
+                .is_some_and(|o| !o.invalidated.load(Ordering::Acquire) && *o.udp.borrow())
+        });
+        let reflection = observation.reflection.lock().unwrap().take()?;
+        if !probes.stage(reflection, Instant::now().into_std()) {
+            return None;
+        }
+        Some(dispatch(probes))
+    }
+}
+
+impl ClientPaths {
+    /// Fence every old echo before publishing new device facts to the
+    /// traversal driver. A foreground return needs fresh validation too.
+    pub(crate) fn refresh_ports(&self, foreground: bool, network_changed: bool) {
+        if self.routes.0.shared.is_some() {
+            return;
+        }
+        let mut table = self.routes.0.table.lock().unwrap();
+        if network_changed {
+            self.routes.detach_listener();
+        }
+        for entry in table.entries.values_mut() {
+            if !entry
+                .claimed
+                .get()
+                .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
+            {
+                continue;
+            }
+            let Some(leg) = &entry.leg else {
+                continue;
+            };
+            entry.observation.invalidated.store(true, Ordering::Release);
+            entry.observation = Arc::default();
+            if foreground {
+                self.routes.activate(leg, entry.observation.clone());
+            } else {
+                let _ = leg.carrier().request(None);
+            }
+        }
+    }
+
+    pub(crate) fn automatic_probes(&self) -> bool {
+        self.routes.0.listener.is_some()
+    }
+
+    pub(crate) fn local_udp(&self) -> Option<bool> {
+        let table = self.routes.0.table.lock().unwrap();
+        let mut legs = table.entries.values().filter(|e| {
+            e.claimed
+                .get()
+                .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
+                && e.leg.as_ref().is_some_and(|leg| !leg.is_closed())
+        });
+        let first = *legs.next()?.observation.udp.borrow();
+        legs.all(|e| *e.observation.udp.borrow() == first)
+            .then_some(first)
+    }
+
+    pub(crate) async fn prepare_probes(
+        &self,
+        client: Fingerprint,
+        server: Fingerprint,
+    ) -> Option<Prepared> {
+        let owner = self.handle.observed.borrow().punch_from?;
+        let observation = self.routes.observation(owner)?;
+        loop {
+            if let Some(pair) = self.routes.prepare(owner, client, server) {
+                return Some(pair);
+            }
+            observation.ready.notified().await;
+        }
+    }
+}
+
+impl ServerMultipathHandle {
+    /// Passively observe only our own proven leg. Losing the leg ends the watch.
+    pub fn relay_udp(&self, owner: RouteOwner) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let routes = PacketRoutes(self.probes.as_ref()?.routes.upgrade()?);
+        Some(routes.observation(owner)?.udp.subscribe())
+    }
+
+    pub fn can_respond(&self) -> bool {
+        self.probes
+            .as_ref()
+            .and_then(|slot| slot.routes.upgrade())
+            .and_then(|inner| PacketRoutes(inner).observation(*self.primary().borrow()))
+            .is_some_and(|o| *o.udp.borrow() && o.reflection.lock().unwrap().is_some())
+    }
+
+    /// Install the responder only on an authenticated coordination request.
+    pub fn prepare_responder(&self, client: Fingerprint, server: Fingerprint) -> bool {
+        let Some(slot) = &self.probes else {
+            return false;
+        };
+        let Some(inner) = slot.routes.upgrade() else {
+            return false;
+        };
+        let Some((probes, input)) =
+            PacketRoutes(inner).prepare(*self.primary().borrow(), client, server)
+        else {
+            return false;
+        };
+        let owner = Arc::new(Mutex::new(probes));
+        if self.attach_probes(&owner).is_none() {
+            return false;
+        }
+        let paths = self.clone();
+        tokio::spawn(async move {
+            paths.respond(owner, input).await;
+        });
+        true
+    }
+}
+
+#[tokio::test]
+async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candidates() {
+    let now = Instant::now().into_std();
+    let open = || {
+        let (endpoint, routes) = PacketRoutes::websocket(None).unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        routes.attach_listener(socket).unwrap();
+        let probes = {
+            let listener = routes.0.listener.as_ref().unwrap().lock().unwrap();
+            let owner = listener.shared.as_ref().unwrap();
+            let mut probes = owner.sockets.probes(
+                Fingerprint::from_bytes([1; 32]),
+                Fingerprint::from_bytes([2; 32]),
+                || true,
+            );
+            assert!(probes.stage_test_loopback(&owner.port, now));
+            probes
+        };
+        (endpoint, routes, addr, dispatch(probes))
+    };
+    let (_client, calling, local, (mut client, mut replies)) = open();
+    let (_server, serving, remote, (mut server, mut requests)) = open();
+    server.bind_responder(&serving).unwrap();
+    let answer = server
+        .accept(client.begin(now).unwrap(), now, || true)
+        .unwrap();
+    assert!(client.finish(answer, now));
+    server.tick(now).unwrap();
+    client.tick(now).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                Some(packet)=requests.recv()=> {server.receive(&packet,now);}
+                Some(packet)=replies.recv()=> {
+                    if let Some((candidate,live))=client.candidate(&calling,&packet,now) {
+                        assert_eq!(candidate,remote);
+                        assert!(server.claim(local,now));
+                        assert!(live());
+                        calling.detach_listener();
+                        assert!(!live());
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}

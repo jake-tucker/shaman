@@ -40,6 +40,43 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// The exit status of a command that could not do as it was asked.
 const FAILED: i32 = 1;
 
+#[tokio::test]
+async fn explicit_udp_bind_is_required_before_opening_records_and_status_shows_both_ports() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("relay.db");
+    let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let bind = occupied.local_addr().unwrap();
+    let public = SocketAddr::from((
+        [192, 0, 2, 1],
+        if bind.port() == 9443 { 9444 } else { 9443 },
+    ));
+    let start = |udp| {
+        let mut config = RelayConfig::new("127.0.0.1:0".parse().unwrap(), &db, PUBLIC_ADDRESS);
+        if udp {
+            config = config.with_udp(bind, public);
+        }
+        shaman_relay::start(config, Arc::new(ScriptedProvider::new()))
+    };
+    let err = start(true).await.err().unwrap();
+    assert!(err.to_string().contains("UDP"));
+    assert!(!db.exists());
+    let status = || async {
+        serde_json::from_str::<serde_json::Value>(&shaman_relay::status(&db, true).await.unwrap())
+            .unwrap()
+    };
+    let tcp = start(false).await.unwrap();
+    assert_eq!(status().await["udp"]["validation"], "disabled");
+    tcp.shutdown().await.unwrap();
+    drop(occupied);
+    let mixed = start(true).await.unwrap();
+    let report = status().await;
+    assert_eq!(report["udp"]["endpoint"], bind.to_string());
+    assert_eq!(report["udp"]["advertised"], public.to_string());
+    assert_eq!(report["udp"]["fallback"], "websocket");
+    mixed.shutdown().await.unwrap();
+    std::net::UdpSocket::bind(bind).unwrap();
+}
+
 const PUBLIC_ADDRESS: &str = "https://relay.example.com";
 
 /// The Relay binary, as `arguments` say, with nothing it could reach beyond
@@ -361,6 +398,16 @@ async fn the_relay_refuses_to_start_on_a_configuration_it_cannot_use_saying_what
             format!("{named}{http}trusted_proxies = [\"10.0.0.0/33\"]\n"),
             vec![],
             vec!["`10.0.0.0/33`".to_owned(), "trusted_proxies".to_owned()],
+        ),
+        (
+            format!("{named}{http}"),
+            vec!["--listen-udp", "127.0.0.1:9000"],
+            vec!["--public-udp-address".to_owned()],
+        ),
+        (
+            format!("{named}{http}"),
+            vec!["--public-udp-address", "192.0.2.1:9443"],
+            vec!["--listen-udp".to_owned()],
         ),
         (
             format!("{named}{http}"),

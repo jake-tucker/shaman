@@ -12,6 +12,12 @@ use std::{
 /// must synchronously recheck permission on both send and receive.
 pub trait PacketPort: Send + Sync {
     fn bind_route(&mut self, route: [u8; 11]) -> bool;
+    /// A proven grant supplies the destination. Never infer one from HTTPS.
+    fn bind_relay(&mut self, _relay: SocketAddr, route: [u8; 11]) -> bool {
+        self.bind_route(route)
+    }
+    /// Only called after the authenticated round trip on this specific port.
+    fn reflected(&self, _observed: SocketAddr) {}
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>>;
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool;
 }
@@ -51,14 +57,21 @@ impl PacketCarrier {
     /// Replace or withdraw the port. Completion means a full-sized check
     /// succeeded (or withdrawal was acknowledged), never end-to-end validation.
     pub async fn replace(&self, port: Option<Box<dyn PacketPort>>) -> bool {
-        if port.is_some() && !self.secure {
+        let Some(rx) = self.request(port) else {
             return false;
+        };
+        rx.await.unwrap_or(false)
+    }
+
+    /// Queue in ownership order even when the caller has no reason to wait
+    /// for the grant. Dropping the receipt does not cancel the change.
+    pub fn request(&self, port: Option<Box<dyn PacketPort>>) -> Option<oneshot::Receiver<bool>> {
+        if port.is_some() && !self.secure {
+            return None;
         }
         let (ready, rx) = oneshot::channel();
-        if self.tx.try_send(Change { port, ready }).is_err() {
-            return false;
-        }
-        rx.await.unwrap_or(false)
+        self.tx.try_send(Change { port, ready }).ok()?;
+        Some(rx)
     }
 }
 
@@ -119,12 +132,12 @@ impl Path {
         control: &mut Control,
         queue: &mpsc::Sender<S>,
     ) -> Result<()> {
-        // Staging accepts literal relay addresses only. Do not resolve a
+        // Accept literal relay addresses only. Do not resolve a
         // hostname outside the socket owner's route and proxy policy.
-        let Some(ip) = grant.host.parse().ok().filter(|_| {
-            self.port
-                .as_mut()
-                .is_some_and(|p| p.bind_route(grant.route.0))
+        let Some(ip) = grant.host.parse().ok().filter(|ip| {
+            self.port.as_mut().is_some_and(|p| {
+                p.bind_relay(SocketAddr::new(*ip, grant.port.get()), grant.route.0)
+            })
         }) else {
             self.clear();
             return queue_control(
@@ -191,7 +204,7 @@ impl Path {
             }
             return control.open_udp(&wire, now).map(Bytes::from);
         }
-        control.receive_echo(source, 1, &wire, now, |proof| {
+        let observed = control.receive_echo(source, 1, &wire, now, |proof| {
             port.send(source, proof);
         })?;
         if control.data_path(now) == Some(source) {
@@ -199,6 +212,7 @@ impl Path {
                 self.checked = Some(Instant::now());
             }
             self.unanswered = 0;
+            port.reflected(observed);
             self.acknowledge();
         }
         None

@@ -117,6 +117,10 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// route cuts, peer revocation, listener closure, and network changes).
     fn give_up(&self);
 
+    /// A known local packet leg. Never infer the remote carrier.
+    fn local_relay_udp(&self) -> Option<bool> {
+        None
+    }
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {
         false
