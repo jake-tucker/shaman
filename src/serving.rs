@@ -6715,7 +6715,10 @@ mod tests {
         let address = serving.address().expect("the listener opens");
         let stretch = serving.serving().borrow().number;
         let mut carried = Vec::new();
-        for _ in 0..SERVING_HANDSHAKES_AT_ONCE {
+        // The acceptor also dequeues one pending arrival while all
+        // handshake slots are occupied. Fill it before dialling so the
+        // listener still owns the connection under test.
+        for _ in 0..=SERVING_HANDSHAKES_AT_ONCE {
             let (far, near) = tokio::io::duplex(64);
             serving.accept_carried(near, stretch, "https://relay.example.com");
             carried.push(far);
@@ -7121,7 +7124,7 @@ mod tests {
             .count();
         assert_eq!(enrolled, 1);
         for (capability, routes) in [
-            (PeerCapability::SessionsRead, 23),
+            (PeerCapability::SessionsRead, 28),
             (PeerCapability::FilesystemRead, 2),
             (PeerCapability::UsageRead, 2),
             (PeerCapability::ForgeRead, 23),
