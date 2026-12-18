@@ -22,8 +22,8 @@ use std::{
 
 use shaman_client_model::{
     connectivity::{
-        BrowsingDiscoveryState, CHECK_MAX_CONCURRENT_DIRECT_ATTEMPTS, PAUSED_ACCESS_REMEDY,
-        WRONG_PIN_ATTEMPT_MESSAGE,
+        BACKUP_COST, BrowsingDiscoveryState, CHECK_MAX_CONCURRENT_DIRECT_ATTEMPTS,
+        PAUSED_ACCESS_REMEDY, WRONG_PIN_ATTEMPT_MESSAGE,
     },
     identity_copy::describe_saved_identity,
     remote_access::{Barred, RemoteAccess},
@@ -122,8 +122,13 @@ impl ServerConnectionDetails {
         let has_overlapping_connections = obs.has_overlapping_connections();
         let validated_backup = obs.validated_backup.map(|path| {
             if path == shaman_protocol::ServingPathKind::RelayQuic {
-                format!("{} · WebSocket on this device. Keeping a backup uses data and battery, including on cellular. Low Data Mode turns it off.", path.label())
-            } else { path.label().to_owned() }
+                format!(
+                    "{} · WebSocket on this device. {BACKUP_COST} Low Data Mode turns it off.",
+                    path.label()
+                )
+            } else {
+                path.label().to_owned()
+            }
         });
         let attempts = obs.attempts.iter().map(|a| a.label.clone()).collect();
         let last_check_age = obs.last_check_age_ms.map(format_elapsed_age);

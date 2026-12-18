@@ -703,13 +703,18 @@ impl ServerMultipathDriver {
 
         let sample = match self.routes.get_mut(&primary_id) {
             Some(entry) => {
+                let idle_due = self.initiate_idle_ping
+                    && now.saturating_duration_since(entry.liveness.last_progress_at)
+                        >= self.config.timings.probe_interval
+                    && now.saturating_duration_since(entry.liveness.last_probe_sent_at)
+                        >= self.config.timings.probe_interval;
                 let s = entry.liveness.sample_primary(
                     &self.conn,
                     primary_id,
                     progress,
                     now,
                     &self.config.timings,
-                    self.initiate_idle_ping,
+                    idle_due,
                 );
                 if s.silence_elapsed.is_none() && entry.liveness.suspect_since.is_none() {
                     entry.dead = false;

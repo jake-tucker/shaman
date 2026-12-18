@@ -113,6 +113,8 @@ pub use pq_identity::{
 };
 use pq_migration::{PhoneLegacyMigration, PhoneMigrationOutcome};
 pub use recovery::{AppSceneState, RecoveryTimings, RemoteViewingMode};
+#[cfg(feature = "test-support")]
+pub use recovery::{DeviceVisibility, SceneTransition, follow_packet_viewing};
 use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
 use remotes::Remotes;

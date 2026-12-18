@@ -8,6 +8,12 @@ fn notify(demand: &PacketDemand) {
     demand.changes.send_modify(|n| *n = n.wrapping_add(1));
 }
 
+fn permitted(demand: &PacketDemand, addr: &str, promoted: bool) -> bool {
+    (promoted || (demand.foreground && demand.viewing))
+        && demand.relay.as_deref() == Some(addr)
+        && demand.ways.packet_login(addr)
+}
+
 async fn prepare(paths: &ClientPaths, demand: &PacketDemand, relay: String) -> Option<PacketPath> {
     let (_interest, wanted) = watch::channel(());
     let leg = demand
@@ -27,13 +33,12 @@ pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiv
     let mut network = demand.borrow().network;
     loop {
         let current = demand.borrow_and_update().clone();
-        let (promoted, _) = *observed.borrow_and_update();
+        let promoted = observed.borrow_and_update().relay_primary;
         let viewing = current.viewing && current.foreground;
-        if lease.as_ref().is_some_and(|(addr, _)| {
-            (!viewing && !promoted)
-                || Some(addr) != current.relay.as_ref()
-                || !current.ways.packet_login(addr)
-        }) {
+        if lease
+            .as_ref()
+            .is_some_and(|(addr, _)| !permitted(&current, addr, promoted))
+        {
             lease = None;
         }
         if network != current.network {
@@ -94,12 +99,27 @@ pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiv
                         path.replace(leg).ok()?;
                         let (id,_) = paths.open_replacement(&path, promoted).await.ok()?;
                         paths.handle.wait_validated_both_ends(id).await.ok()?;
-                        Some((addr,path))
+                        Some(path)
                     };
-                    tokio::select! {
-                        biased;
-                        changed = demand.changed() => if changed.is_err() { return; },
-                        recovered = recover => lease = recovered,
+                    // Reproof consumes a single-use credential. Keep polling the
+                    // same future while the route is still wanted, including
+                    // when the last viewer leaves a promoted primary.
+                    tokio::pin!(recover);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            changed = demand.changed() => {
+                                if changed.is_err() { return; }
+                                let latest = demand.borrow();
+                                if !latest.foreground || !permitted(&latest, &addr, promoted) {
+                                    break;
+                                }
+                            },
+                            recovered = &mut recover => {
+                                lease = recovered.map(|path| (addr, path));
+                                break;
+                            },
+                        }
                     }
                 }
             },

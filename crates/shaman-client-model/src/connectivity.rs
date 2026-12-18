@@ -774,7 +774,15 @@ pub struct PassiveRemoteDetails {
     pub redacted_history_copy: String,
 }
 
+/// Cost of maintaining a live standby, even for a settled session.
+pub const BACKUP_COST: &str = "Keeping a backup uses data and battery, including on cellular. The relay can see when it is active.";
+
 impl PassiveRemoteDetails {
+    pub fn validated_backup_label(&self) -> Option<String> {
+        self.validated_backup
+            .map(|path| format!("{} · {BACKUP_COST}", path.label()))
+    }
+
     /// Enriches passive remote details with live local observations from the
     /// pairing core (selected work path, overlapping connections, attempts,
     /// check age, UDP suppression, and bounded redacted history).
@@ -837,8 +845,8 @@ impl PassiveRemoteDetails {
                 .collect();
             lines.push(format!("  Active connections: {}", active.join("; ")));
         }
-        if let Some(backup) = self.validated_backup {
-            lines.push(format!("  Validated backup: {}", backup.label()));
+        if let Some(backup) = self.validated_backup_label() {
+            lines.push(format!("  Validated backup: {backup}"));
         }
         if !self.attempts.is_empty() {
             let attempts: Vec<&str> = self.attempts.iter().map(|a| a.label.as_str()).collect();
@@ -1290,7 +1298,7 @@ mod tests {
                     remote_carrier: None,
                 },
             ],
-            validated_backup: None,
+            validated_backup: Some(ServingPathKind::RelayQuic),
             attempts: vec![RemoteAttemptDetail {
                 label: "Trying direct HTTP/3".to_owned(),
             }],
@@ -1320,6 +1328,10 @@ mod tests {
             Some(ServingPathKind::DirectQuic)
         );
         assert_eq!(details.connections.len(), 2);
+        let status = details.cli_status_lines().join("\n");
+        assert!(status.contains("Validated backup: Relay · QUIC"));
+        assert!(status.contains("uses data and battery"));
+        assert!(status.contains("cellular"));
         assert_eq!(details.last_check_age.as_deref(), Some("Checked 15s ago"));
         let note = details.diagnostic_note.as_deref().expect("UDP note");
         assert!(note.contains(shaman_protocol::UDP_DID_NOT_ANSWER), "{note}");

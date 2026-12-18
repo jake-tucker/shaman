@@ -1280,9 +1280,9 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 theme.text.subdued,
             ));
         }
-        if let Some(backup) = passive.validated_backup {
+        if let Some(backup) = passive.validated_backup_label() {
             details.extend(wrapped_lines(
-                &format!("Validated backup: {}", backup.label()),
+                &format!("Validated backup: {backup}"),
                 content_width,
                 theme.text.subdued,
             ));

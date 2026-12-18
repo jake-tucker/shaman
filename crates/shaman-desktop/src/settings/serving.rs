@@ -713,9 +713,9 @@ fn remote_details_drawer(
         );
     }
 
-    if let Some(backup) = details.validated_backup {
+    if let Some(backup) = details.validated_backup_label() {
         drawer = drawer.child(
-            text(format!("Validated backup: {}", backup.label()))
+            text(format!("Validated backup: {backup}"))
                 .key(remote_part_key(&remote.name, "backup"))
                 .font(kit.ty.small)
                 .color(c.text_muted)
