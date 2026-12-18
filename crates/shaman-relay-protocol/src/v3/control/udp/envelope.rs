@@ -10,6 +10,8 @@ pub(super) fn header(wire: &[u8]) -> Option<([u8; 11], u32)> {
     match *wire.first()? {
         DATA if (OVERHEAD + 1..=OVERHEAD + MAX_PACKET_LEN).contains(&wire.len()) => (),
         echo::REQUEST..=echo::OBSERVATION if wire.len() == OVERHEAD + echo::SIZE => (),
+        echo::LARGE_REQUEST..=echo::LARGE_OBSERVATION
+            if wire.len() == OVERHEAD + MAX_PACKET_LEN => {}
         _ => return None,
     }
     let seq = u32::from_be_bytes(wire[12..HEADER].try_into().ok()?);

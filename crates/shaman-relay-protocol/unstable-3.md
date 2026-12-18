@@ -143,7 +143,7 @@ datagram. The 16-byte clear header is the entire AEAD associated data.
 
 Reserve 0x10â€“0x1f for this format, disjoint from QUIC with fixed bit set
 and from long headers. Keep fixed-bit greasing off on shared sockets.
-Types 0x11-0x14 carry return-path checks. Drop invalid input without trying another parser.
+Types 0x11–0x18 carry return-path and size checks. Drop invalid input without trying another parser.
 Draw 88 random bits from the OS on every issue. Reserve by atomic insert in
 one shared table for the listener across shards, failing after eight
 collisions. The hint identifies only a candidate account, association, leg
@@ -182,6 +182,36 @@ including a short last datagram. Dispatch fixed-bit-set datagrams to QUIC,
 reserve 0x20 for peer probes and drop unknown types. A relay-only binding
 admits neither direct QUIC nor probes. Use a concrete permitted local
 address and interface and recheck route and proxy policy on each use.
+
+### Full-sized checks and forwarding (staged, #1205)
+
+Use 0x15, 0x16, 0x17 and 0x18 respectively for the same request,
+challenge, proof and observation with the body padded with zeros to
+1,200 bytes. Require exactly 1,232 bytes at every step. The type is
+authenticated. A short challenge, proof or observation cannot complete
+a full-sized attempt. Share the single attempt slot, sequence space,
+rate budget and replay window with the short exchange. The relay learns
+that the full challenge arrived only from the matching proof at the
+same tuple. The endpoint waits for the matching full observation.
+Neither counts these packets or any envelope bytes as QUIC input.
+
+Expire size evidence at five seconds. A short exchange cannot renew it.
+Discard it on a changed validated tuple, network, owner or grant. Keep
+using WebSocket during initial checks. The staged endpoint retries up to
+three times, then withdraws. On a working leg it checks reachability
+every 250 ms, repeating the full check every two seconds. Withdraw on
+a missed round trip. Explicit withdrawal uses an ordered ping and pong
+to confirm retirement. Replacement requires a new offer and fresh keys.
+The staging adapter accepts only literal grant addresses permitted by
+the shared socket's policy.
+
+A relay reader submits only whole inner datagrams to the association.
+Check live ownership, standing, listener namespace and destination leg
+independently. Write UDP immediately under that fence or enqueue one
+bounded WebSocket frame. Count only inner bytes on successful writes.
+The local status distinguishes open WebSockets from the last data
+carrier observed on each leg. Neither describes end-to-end readiness.
+Changing a carrier leaves the QUIC route and connection untouched.
 
 ### Directional derivation
 
@@ -259,7 +289,7 @@ changed addresses and the end-to-end path. Never replay work.
 In the pairing adapter, pass the closed leg to `PacketDialer::recover`.
 It starts the connection owner's alternatives before dialing. The owner can
 cancel recovery when another way wins. The new upgrade verifies the same
-relay afresh. Its only carrier is WebSocket. The validation callback must
+relay afresh. It starts on WebSocket. The validation callback must
 check the new path with the existing QUIC connection before publishing it.
 Failed validation releases the candidate. The shard retains the original
 capacity and log reservation until the first outstanding deadline expires

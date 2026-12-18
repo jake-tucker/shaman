@@ -7,6 +7,37 @@ use shaman_relay_protocol::{ENDPOINT_PATH, MAX_MESSAGE_LEN};
 
 #[cfg(feature = "test-support")]
 impl crate::RunningRelay {
+    pub fn serve_udp_fixture(
+        &self,
+        listener: tokio::net::TcpListener,
+        tls: Arc<rustls::ServerConfig>,
+        app: Router,
+        socket: tokio::net::UdpSocket,
+    ) -> tokio::task::JoinHandle<()> {
+        let relay = self.relay.upgrade().unwrap();
+        let addr = socket.local_addr().unwrap();
+        assert!(addr.ip().is_loopback() && listener.local_addr().unwrap().ip().is_loopback());
+        let listener =
+            crate::tls::TlsListener::new(listener, tls, Duration::from_secs(5), 4).unwrap();
+        let mut udp = udp::Listener::new(socket);
+        let gateway = udp.install(
+            &relay,
+            addr.ip().to_string(),
+            addr.port().try_into().unwrap(),
+        );
+        tokio::spawn(async move {
+            let _gateway = gateway;
+            tokio::select! {
+                result = axum::serve(listener, app) => result.unwrap(),
+                () = async {
+                    loop {
+                        udp.receive(&relay).await.unwrap();
+                    }
+                } => {}
+            }
+        })
+    }
+
     pub async fn packet_fixture(
         &self,
         devices: &[&CanonicalIdentity],

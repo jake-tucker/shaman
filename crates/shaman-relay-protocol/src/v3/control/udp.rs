@@ -48,6 +48,18 @@ pub fn udp_envelope(packet: &[u8]) -> bool {
 }
 
 impl UdpRoutes {
+    /// A replaced listener must never transmit with the retired namespace.
+    pub fn issued_to(&self, control: &Control) -> bool {
+        let Joined(_, active) = &control.phase else {
+            return false;
+        };
+        active
+            .traffic
+            .as_ref()
+            .and_then(|t| t.lease.as_ref())
+            .is_some_and(|lease| Arc::ptr_eq(&lease.routes.0, &self.0))
+    }
+
     pub fn lookup(&self, datagram: &[u8]) -> Option<UdpTarget> {
         let (route, _) = header(datagram)?;
         self.0.lock().unwrap().get(&route).copied()

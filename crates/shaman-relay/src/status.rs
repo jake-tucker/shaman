@@ -42,9 +42,10 @@ pub(crate) fn snapshot(relay: &Relay, listen: SocketAddr) -> Value {
             "serving":byte_joins+packets.associations-packets.recovering[1],
         },
         "udp": {
-            "endpoint": null,
-            "validation": "disabled",
-            "fallback": "disabled",
+            "endpoint": packets.udp_endpoint,
+            "last_data_from":{"joining":packets.last_udp[0],"serving":packets.last_udp[1]},
+            "validation": if packets.udp_endpoint.is_some() {"per_leg"}else{"disabled"},
+            "fallback": if packets.udp_endpoint.is_some() {"websocket"}else{"disabled"},
         },
         "traffic":relay.connection_log.status(),
         "pressure":load,
@@ -115,6 +116,14 @@ pub async fn status(database: &Path, json: bool) -> Result<String> {
         return Ok(s.to_string());
     }
     let legs = &s["websocket_legs"];
+    let udp = &s["udp"];
+    let udp_status = match udp["endpoint"].as_str() {
+        None => "UDP endpoint, validation and fallback  disabled".to_string(),
+        Some(addr) => format!(
+            "UDP at {addr}, last data received over UDP from {} joining, {} serving",
+            udp["last_data_from"]["joining"], udp["last_data_from"]["serving"]
+        ),
+    };
     let traffic = &s["traffic"];
     let pressure = &s["pressure"];
     let proofs = &pressure["verification"];
@@ -136,7 +145,7 @@ pub async fn status(database: &Path, json: bool) -> Result<String> {
         Packet associations  {} ({} pending)\n\
         WebSocket legs  {} joining, {} serving\n\
         Recovering legs  {} joining, {} serving ({} recoveries)\n\
-        UDP endpoint, validation and fallback  disabled\n\
+        {udp_status}\n\
         Forwarded bytes  {} joining, {} serving\n\
         Completed joins  {outcomes}\n\
         Log slots available  {} of {} (failed {})\n\
