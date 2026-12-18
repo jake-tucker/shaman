@@ -158,3 +158,59 @@ async fn exercise() {
     let mut read = incoming.accept_uni().await.unwrap();
     assert_eq!(read.read_to_end(32).await.unwrap(), b"still connected");
 }
+
+#[tokio::test]
+async fn only_a_completed_reflection_can_stage_the_port_on_the_same_network() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let client = deterministic_signer(IdentityKind::SoftwareMlDsa87, [5; 32]);
+        let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [6; 32]);
+        let reflector = UdpSocket::bind(loopback_v4()).await.unwrap();
+        let addr = reflector.local_addr().unwrap();
+        let (mut control, mut relay) = joined(&client, &server, addr.port()).await;
+        let socket = std::net::UdpSocket::bind(loopback_v4()).unwrap();
+        let local = socket.local_addr().unwrap();
+        let mut sockets = SharedSockets::default();
+        let (_endpoint, _routes, mut port) = sockets
+            .open(socket, None, None, move |_, to| to == addr)
+            .unwrap();
+        let mut owner = sockets.probes(client.fingerprint(), server.fingerprint(), || true);
+        port.begin_echo(&mut control, addr, NOW).unwrap().unwrap();
+        let mut buf = [0; 128];
+        for step in 0..2 {
+            let (n, from) = reflector.recv_from(&mut buf).await.unwrap();
+            assert_eq!(from, local);
+            // Model the NAT's external mapping only inside the reflector.
+            let mapped = "192.0.2.4:44300".parse().unwrap();
+            let reply = relay
+                .relay_echo(mapped, &buf[..n], NOW, <[u8]>::to_vec)
+                .unwrap();
+            reflector.send_to(&reply, from).await.unwrap();
+            let packet = port.recv().await.unwrap();
+            let observed = port.receive_reflection(&mut control, &packet, NOW);
+            if step == 0 {
+                assert!(observed.is_none());
+            } else {
+                assert!(owner.stage(observed.unwrap(), std::time::Instant::now()));
+                assert!(
+                    port.receive_reflection(&mut control, &packet, NOW)
+                        .is_none()
+                );
+            }
+        }
+        sockets.invalidate();
+        let offer = shaman_pairing::probes::ProbeOffer {
+            attempt: [2; 16],
+            ready: true,
+            lifetime_ms: shaman_pairing::probes::LIFETIME_MS,
+            ipv4: Some("192.0.2.5:44301".parse().unwrap()),
+            ipv6: None,
+        };
+        assert!(
+            owner
+                .accept(offer, std::time::Instant::now(), || true)
+                .is_none()
+        );
+    })
+    .await
+    .unwrap();
+}

@@ -1876,10 +1876,13 @@ async fn http2_and_http3_paused_and_narrowed_grants_posture_ceilings_blocked_adm
         .expect("paused update arrived")
         .expect("valid paused update");
     assert_eq!(paused_update.grant.capabilities, Some(Vec::new()));
+    let probes = shaman_pairing::TransportFeature::DirectProbes;
+    assert!(!paused_update.transport_support.contains(probes));
 
     match h3.check_health().await.unwrap() {
         H3HealthCheckOutcome::Compatible(health) => {
             assert_eq!(health.grant.capabilities, Some(Vec::new()));
+            assert!(!health.transport_support.contains(probes));
         }
         other => panic!("paused peer must stay connected on /health, got {other:?}"),
     }
@@ -1887,6 +1890,16 @@ async fn http2_and_http3_paused_and_narrowed_grants_posture_ceilings_blocked_adm
         .send_decoded(Method::GET, "/health", Bytes::new(), false)
         .await;
     assert_eq!(h2_health_st, StatusCode::OK);
+
+    // Control is an enrolled route, unavailable until the packet owner
+    // installs it. Pausing must not turn this into a grant refusal.
+    let path = shaman_pairing::probes::PATH;
+    let (h2_status, _, _) = h2
+        .send_decoded(Method::POST, path, Bytes::new(), true)
+        .await;
+    let (h3_status, _, _) = h3_send_decoded(&h3, Method::POST, path, Bytes::new(), true).await;
+    assert_eq!(h2_status, StatusCode::NOT_FOUND);
+    assert_eq!(h3_status, StatusCode::NOT_FOUND);
 
     // API read is now refused with PeerCapabilityRequired(SessionsRead) on both.
     let (h2_paused_read, _, _) = h2

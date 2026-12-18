@@ -112,6 +112,9 @@ fn listener(wire: &mut WireSchema) {
     wire.listener(&format!("POST {PAIRING_WITHDRAWAL_PATH}"));
     wire.listener(&format!("GET {PAIRING_UPDATES_PATH}"))
         .lines::<PairingUpdate>();
+    wire.listener(&format!("POST {}", shaman_pairing::probes::PATH))
+        .body::<shaman_pairing::probes::ProbeOffer>()
+        .answer::<shaman_pairing::probes::ProbeAnswer>();
     wire.listener("POST /v1/pairing/offer")
         .body::<OfferWord>()
         .answer::<OfferAnswer>();

@@ -43,6 +43,8 @@ pub enum TransportFeature {
     /// Direct HTTP/3 over QUIC v1 on the Serving Server's opened direct UDP
     /// listener (Spec #1168 Phase 2, ADR-0121, #1190).
     DirectH3,
+    /// Simultaneous direct UDP probes over an enrolled pairing (ADR-0122).
+    DirectProbes,
     /// Synthetic transport feature available only in tests / test-support so
     /// tests can exercise non-empty transport support propagation, independent
     /// diff emission, and separation from grants.
@@ -66,7 +68,7 @@ impl schemars::JsonSchema for TransportFeature {
         // unknown future feature names are tolerated and skipped by readers.
         serde_json::json!({
             "type": "string",
-            "enum": ["direct_h3", "unknown"],
+            "enum": ["direct_h3", "direct_probes", "unknown"],
             "x-unknown-kinds": "tolerated"
         })
         .try_into()
@@ -1299,6 +1301,12 @@ mod tests {
 
     #[test]
     fn transport_support_is_default_empty_skips_unknown_entries_and_is_independent_of_grant() {
+        let traversal: TransportSupport =
+            serde_json::from_str(r#"["direct_probes","future"]"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&traversal).unwrap(),
+            r#"["direct_probes"]"#
+        );
         let empty: TransportSupport = serde_json::from_str("[]").unwrap();
         assert!(empty.is_empty());
 
@@ -1323,6 +1331,7 @@ mod tests {
             discovery_secret: None,
             transport_support: TransportSupport::from_features([
                 TransportFeature::SyntheticTestTransport,
+                TransportFeature::DirectProbes,
             ]),
         };
         let encoded = encode_pairing_update_line(&update).unwrap();
@@ -1333,6 +1342,15 @@ mod tests {
                 .transport_support
                 .contains(TransportFeature::SyntheticTestTransport)
         );
+
+        assert!(crate::probes::supported(
+            crate::probes::VERSION,
+            &decoded.transport_support
+        ));
+        assert!(!crate::probes::supported(
+            shaman_protocol::PROTOCOL_FLOOR,
+            &decoded.transport_support
+        ));
 
         // crate::PairingHealth carries independent transport_support with no
         // port, discovery secret, or traversal candidates.
@@ -1350,6 +1368,14 @@ mod tests {
         assert!(!health_obj.contains_key("udp_port"));
         assert!(!health_obj.contains_key("candidates"));
         assert!(health_obj.contains_key("transport_support"));
+        let mut older = health_val;
+        older.as_object_mut().unwrap().remove("transport_support");
+        assert!(
+            serde_json::from_value::<crate::PairingHealth>(older)
+                .unwrap()
+                .transport_support
+                .is_empty()
+        );
     }
 
     #[test]

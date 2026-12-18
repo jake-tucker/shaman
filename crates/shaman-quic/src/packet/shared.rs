@@ -1,5 +1,6 @@
 //! Staged shared sockets. The original socket remains the sole reader.
 //! Only QUIC datagrams survive compaction into noq's receive buffers.
+pub mod probes;
 use super::*;
 use shaman_relay_protocol::v3::{Control, udp_envelope};
 use std::{net::IpAddr, sync::atomic::AtomicU64};
@@ -42,21 +43,24 @@ fn split(buf: &mut [u8], meta: &mut udp::RecvMeta, mut keep: impl FnMut(Kind, &[
 
 #[derive(Default)]
 pub struct SharedSockets {
+    network: Arc<()>,
     ports: HashMap<(IpAddr, Option<u32>), Weak<Binding>>,
 }
 
 pub struct Received {
+    epoch: u64,
     pub kind: Kind,
     pub source: SocketAddr,
     pub bytes: Vec<u8>,
 }
 
 struct Access {
-    direct: bool,
+    direct: Option<Arc<()>>,
     inbox: mpsc::Sender<Received>,
 }
 
 pub(super) struct Binding {
+    epoch: u64,
     local: IpAddr,
     interface: Option<u32>,
     policy: Box<dyn Fn(Kind, SocketAddr) -> bool + Send + Sync>,
@@ -64,8 +68,8 @@ pub(super) struct Binding {
 }
 
 pub struct Port {
-    epoch: u64,
-    socket: UdpSocket,
+    network: Weak<()>,
+    socket: Arc<UdpSocket>,
     binding: Arc<Binding>,
     inbox: mpsc::Receiver<Received>,
 }
@@ -103,11 +107,12 @@ impl SharedSockets {
         socket.set_nonblocking(true)?;
         let (tx, inbox) = mpsc::channel(32);
         let binding = Arc::new(Binding {
+            epoch,
             local,
             interface,
             policy: Box::new(policy),
             access: Mutex::new(Some(Access {
-                direct: server.is_none(),
+                direct: server.is_none().then(Arc::default),
                 inbox: tx,
             })),
         });
@@ -124,8 +129,8 @@ impl SharedSockets {
             endpoint,
             routes,
             Port {
-                epoch,
-                socket,
+                network: Arc::downgrade(&self.network),
+                socket: Arc::new(socket),
                 binding,
                 inbox,
             },
@@ -134,6 +139,7 @@ impl SharedSockets {
 
     /// Fence the old network synchronously, including queued arrivals.
     pub fn invalidate(&mut self) {
+        self.network = Arc::default();
         for port in self.ports.drain().filter_map(|(_, p)| p.upgrade()) {
             port.access.lock().unwrap().take();
         }
@@ -148,7 +154,7 @@ impl Drop for SharedSockets {
 
 impl Binding {
     fn permitted(&self, access: &Access, kind: Kind, addr: SocketAddr) -> bool {
-        (access.direct || kind == Kind::Relay)
+        (access.direct.is_some() || kind == Kind::Relay)
             && !virtual_remote(addr)
             && self.local.is_ipv4() == addr.is_ipv4()
             && (self.policy)(kind, addr)
@@ -179,6 +185,7 @@ impl Binding {
             }
             if let Ok(slot) = access.inbox.try_reserve() {
                 slot.send(Received {
+                    epoch: self.epoch,
                     kind,
                     source,
                     bytes: packet.to_vec(),
@@ -211,7 +218,11 @@ impl Port {
     /// suppresses probes while leaving the joined relay transport usable.
     pub fn set_direct(&mut self, enabled: bool) {
         if let Some(a) = self.binding.access.lock().unwrap().as_mut() {
-            a.direct = enabled;
+            if enabled {
+                a.direct.get_or_insert_with(Arc::default);
+            } else {
+                a.direct = None;
+            }
         }
     }
 
@@ -232,7 +243,7 @@ impl Port {
         {
             return Some(Err(io::ErrorKind::PermissionDenied.into()));
         }
-        control.begin_echo(relay, self.epoch, now, |wire| {
+        control.begin_echo(relay, self.binding.epoch, now, |wire| {
             self.socket.send_to(wire, relay)
         })
     }
@@ -244,16 +255,23 @@ impl Port {
         now: u64,
     ) -> Option<SocketAddr> {
         let access = self.binding.access.lock().unwrap();
-        if packet.kind != Kind::Relay
+        if packet.epoch != self.binding.epoch
+            || packet.kind != Kind::Relay
             || !self
                 .binding
                 .permitted(access.as_ref()?, Kind::Relay, packet.source)
         {
             return None;
         }
-        control.receive_echo(packet.source, self.epoch, &packet.bytes, now, |proof| {
-            let _ = self.socket.send_to(proof, packet.source);
-        })
+        control.receive_echo(
+            packet.source,
+            self.binding.epoch,
+            &packet.bytes,
+            now,
+            |proof| {
+                let _ = self.socket.send_to(proof, packet.source);
+            },
+        )
     }
 
     pub fn send(&self, to: SocketAddr, bytes: &[u8]) -> io::Result<usize> {
@@ -372,11 +390,12 @@ mod tests {
     fn wrong_interface_and_malformed_prefixes_never_reach_another_parser() {
         let (tx, mut rx) = mpsc::channel(1);
         let binding = Binding {
+            epoch: 1,
             local: "192.0.2.1".parse().unwrap(),
             interface: Some(7),
             policy: Box::new(|kind, _| kind != Kind::Probe),
             access: Mutex::new(Some(Access {
-                direct: true,
+                direct: Some(Arc::default()),
                 inbox: tx,
             })),
         };
