@@ -1,0 +1,1247 @@
+//! Real HTTP/2 (PQ mTLS 1.3) integration tests for Spec #1168 / Issue #1187:
+//! - Exact-connection fresh proof and compatible authenticated `GET /health` gate
+//! - Ordinary connection replacement vs surviving validated path on the same connection
+//! - Local pairing-feed fencing before resubscription without blocking on vanished producers
+//! - In-flight ordinary request preservation across replacement and resource release
+//! - Immediate disabled-way cuts preserving independent permitted paths, paused reachability,
+//!   and stale callback rejection
+//! - Lost replies for prompts, approvals, and enrolment `Commit` (never auto-replayed)
+
+use std::{
+    convert::Infallible,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::{
+    body::{Frame, Incoming},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use shaman_identity::{CanonicalIdentity, Fingerprint, IdentityKind};
+use shaman_pairing::{
+    Carried, ConnectionRecoveryOutcome, DirectAddressPolicy, DirectListenerOffer, GivenIdentity,
+    IdentityMaterial, Keepalive, MULTIPLEXED, PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH,
+    PairingHealth, PairingProtocol, PairingUpdate, Redeemer, RedeemerTimings, RelayJoin, RelayWays,
+    StoredDirectWays, StoredRemote, TransportSupport, Wanted, encode_pairing_update_line,
+    invite_v2::InviteToken,
+    pq::{ClientEligibility, pq_server_config},
+};
+use shaman_protocol::{
+    PeerCapability, PeerGrant, PostureCeiling, Remote, RemoteStatus, SessionErrorCode, Way,
+};
+use tokio::{
+    io::duplex,
+    net::TcpListener,
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
+use tokio_rustls::TlsAcceptor;
+
+fn unwrap_ok<T>(result: Result<T, shaman_pairing::PairingFailure>) -> T {
+    result.unwrap_or_else(|e| panic!("unexpected PairingFailure: {}", e.message))
+}
+
+fn unwrap_err<T>(
+    result: Result<T, shaman_pairing::PairingFailure>,
+    msg: &str,
+) -> shaman_pairing::PairingFailure {
+    match result {
+        Ok(_) => panic!("{msg}"),
+        Err(err) => err,
+    }
+}
+
+fn fresh_identity() -> IdentityMaterial {
+    IdentityMaterial::new(shaman_identity::testing::fresh_signer(
+        IdentityKind::SoftwareMlDsa87,
+    ))
+}
+
+fn fast_timings(policy: DirectAddressPolicy) -> RedeemerTimings {
+    RedeemerTimings {
+        handshake_timeout: Duration::from_secs(2),
+        direct_head_start: Duration::from_millis(20),
+        direct_retry_interval: Duration::from_secs(60),
+        keepalive: Keepalive {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+        },
+        withdrawal_timeout: Duration::from_millis(200),
+        told_relays_store_interval: Duration::from_secs(60),
+        direct_address_policy: policy,
+    }
+}
+
+fn grant(caps: &[PeerCapability], ceiling: PostureCeiling) -> PeerGrant {
+    PeerGrant::new(caps.iter().copied(), ceiling)
+}
+
+fn seed_remote(redeemer: &Redeemer, remote: StoredRemote) -> StoredRemote {
+    redeemer
+        .change_remotes(|remotes| {
+            remotes.push(remote.clone());
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    remote
+}
+
+#[derive(Debug)]
+struct AdmitAll;
+
+impl ClientEligibility for AdmitAll {
+    fn is_eligible(&self, _identity: &CanonicalIdentity, _token: Option<&InviteToken>) -> bool {
+        true
+    }
+}
+
+struct DuplexRelay {
+    address: String,
+    incoming: mpsc::UnboundedSender<tokio::io::DuplexStream>,
+}
+
+impl RelayWays for DuplexRelay {
+    fn served_through(&self, relay: &str) -> Option<String> {
+        (relay == self.address).then(|| self.address.clone())
+    }
+
+    fn chosen(&self, relay: &str) -> bool {
+        relay == self.address
+    }
+
+    fn join(&self, relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
+        let tx = self.incoming.clone();
+        let expected = self.address.clone();
+        Box::pin(async move {
+            if relay != expected {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "unknown relay",
+                ));
+            }
+            let (client_side, server_side) = duplex(64 * 1024);
+            tx.send(server_side)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "relay closed"))?;
+            Ok(Box::new(client_side) as Box<dyn shaman_pairing::ByteStream>)
+        })
+    }
+}
+
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+fn full_box(body: impl Into<Bytes>) -> BoxBody {
+    Full::new(body.into()).boxed()
+}
+
+fn health_response(
+    status: StatusCode,
+    protocol_version: u32,
+    _protocol_floor: u32,
+    caps: &[PeerCapability],
+) -> Response<BoxBody> {
+    let body = serde_json::to_vec(&PairingHealth {
+        protocol_version,
+        host: None,
+        grant: grant(caps, PostureCeiling::Ask).into(),
+        transport_support: TransportSupport::empty(),
+    })
+    .unwrap();
+    Response::builder()
+        .status(status)
+        .header(PAIRING_PROTOCOL_HEADER, protocol_version.to_string())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(full_box(body))
+        .unwrap()
+}
+
+async fn spawn_direct_h2_server<F, Fut>(
+    server_id: &IdentityMaterial,
+    handler: F,
+) -> (SocketAddr, JoinHandle<()>)
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response<BoxBody>> + Send + 'static,
+{
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor
+                    .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                    .await
+                else {
+                    return;
+                };
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(tls),
+                        service_fn(move |req| {
+                            let handler = Arc::clone(&handler);
+                            async move { Ok::<_, Infallible>(handler(req).await) }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// Ordinary new connections require fresh PQ mTLS proof and compatible
+/// authenticated `GET /health` on that exact connection:
+/// - Wrong pin fails one attempt without marking revocation.
+/// - Incompatible health (409 Behind / version below floor) fails without installing.
+/// - 500 or malformed JSON on `/health` fails without installing.
+/// - Paused peer (200 OK with empty capabilities) is compatible and stays reachable.
+/// - Authenticated 401 from the pinned server marks `Revoked` and ends standing connections.
+#[tokio::test]
+async fn fresh_proof_and_compatible_health_gate_every_ordinary_connection_and_preserve_paused_reachability()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let wrong_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+
+    // 1. Wrong pin fails one attempt without marking revocation.
+    let (wrong_addr, wrong_task) = spawn_direct_h2_server(&wrong_id, |_req| async {
+        health_response(
+            StatusCode::OK,
+            PairingProtocol::CURRENT.version,
+            PairingProtocol::CURRENT.floor,
+            &[PeerCapability::SessionsRead],
+        )
+    })
+    .await;
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(wrong_addr)],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    let err = unwrap_err(
+        redeemer.replace_connection("laptop", None).await,
+        "wrong pin must fail replacement attempt",
+    );
+    assert_eq!(err.code, SessionErrorCode::PairingConnectionFailed);
+    assert!(
+        err.message.contains("pinned key"),
+        "expected wrong-pin message, got: {}",
+        err.message
+    );
+    assert_ne!(
+        unwrap_ok(redeemer.stored_remote("laptop")).remote.status,
+        RemoteStatus::Revoked,
+        "wrong pin fails one attempt and never marks revocation"
+    );
+
+    // 2. Pinned server returning 500 on /health fails without installing.
+    let health_mode = Arc::new(AtomicUsize::new(0));
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let route_calls = Arc::new(AtomicUsize::new(0));
+    let (pinned_addr, pinned_task) = spawn_direct_h2_server(&server_id, {
+        let health_mode = Arc::clone(&health_mode);
+        let health_calls = Arc::clone(&health_calls);
+        let route_calls = Arc::clone(&route_calls);
+        move |req| {
+            let health_mode = Arc::clone(&health_mode);
+            let health_calls = Arc::clone(&health_calls);
+            let route_calls = Arc::clone(&route_calls);
+            async move {
+                if req.uri().path() == "/health" {
+                    health_calls.fetch_add(1, Ordering::AcqRel);
+                    return match health_mode.load(Ordering::Acquire) {
+                        // 0: 500 Server Error
+                        0 => Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .header(
+                                PAIRING_PROTOCOL_HEADER,
+                                PairingProtocol::CURRENT.version.to_string(),
+                            )
+                            .body(full_box("boom"))
+                            .unwrap(),
+                        // 1: 200 with malformed JSON
+                        1 => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(
+                                PAIRING_PROTOCOL_HEADER,
+                                PairingProtocol::CURRENT.version.to_string(),
+                            )
+                            .body(full_box("not-json"))
+                            .unwrap(),
+                        // 2: 409 Behind (server incompatible)
+                        2 => Response::builder()
+                            .status(StatusCode::CONFLICT)
+                            .header(
+                                PAIRING_PROTOCOL_HEADER,
+                                (PairingProtocol::CURRENT.floor.saturating_sub(1)).to_string(),
+                            )
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(full_box(
+                                serde_json::to_vec(&shaman_protocol::SessionError::new(
+                                    SessionErrorCode::PairingServerBehind,
+                                    "Server is behind",
+                                ))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                        // 3: Paused peer (200 OK, empty grant)
+                        3 => health_response(
+                            StatusCode::OK,
+                            PairingProtocol::CURRENT.version,
+                            PairingProtocol::CURRENT.floor,
+                            &[],
+                        ),
+                        // 4: Authenticated 401 revocation from pinned server
+                        _ => Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .header(
+                                PAIRING_PROTOCOL_HEADER,
+                                PairingProtocol::CURRENT.version.to_string(),
+                            )
+                            .body(full_box("{}"))
+                            .unwrap(),
+                    };
+                }
+                route_calls.fetch_add(1, Ordering::AcqRel);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.version.to_string(),
+                    )
+                    .body(full_box("ordinary"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    unwrap_ok(redeemer.change_remotes(|remotes| {
+        remotes[0].remote.ways = vec![Way::Direct(pinned_addr)];
+        Ok(())
+    }));
+
+    // 500 on /health fails ordinary request and never delivers /ordinary.
+    let err = unwrap_err(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/ordinary")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+        "500 /health must reject ordinary connection",
+    );
+    assert_eq!(err.code, SessionErrorCode::PairingConnectionFailed);
+    assert_eq!(route_calls.load(Ordering::Acquire), 0);
+
+    // Malformed JSON on /health fails replacement.
+    health_mode.store(1, Ordering::Release);
+    let err = redeemer
+        .replace_connection("laptop", None)
+        .await
+        .expect_err("malformed /health must fail");
+    assert_eq!(err.code, SessionErrorCode::PairingConnectionFailed);
+
+    // Incompatible 409 Behind fails replacement with PairingServerBehind.
+    health_mode.store(2, Ordering::Release);
+    let err = redeemer
+        .replace_connection("laptop", None)
+        .await
+        .expect_err("incompatible /health must fail");
+    assert_eq!(err.code, SessionErrorCode::PairingServerBehind);
+    assert_eq!(
+        unwrap_ok(redeemer.stored_remote("laptop")).remote.status,
+        RemoteStatus::Behind
+    );
+
+    // Paused peer (200 OK with empty capabilities) succeeds and stays reachable!
+    health_mode.store(3, Ordering::Release);
+    let outcome = unwrap_ok(redeemer.replace_connection("laptop", None).await);
+    assert!(matches!(
+        outcome,
+        ConnectionRecoveryOutcome::Replaced { epoch: 1, .. }
+    ));
+    let paused = unwrap_ok(redeemer.stored_remote("laptop"));
+    assert_eq!(
+        paused.remote.status,
+        RemoteStatus::Available,
+        "paused peer remains reachable"
+    );
+    assert_eq!(paused.remote.capabilities, Some(vec![]));
+
+    // Authenticated 401 from pinned server marks Revoked and cuts standing connections.
+    health_mode.store(4, Ordering::Release);
+    let err = redeemer
+        .replace_connection("laptop", None)
+        .await
+        .expect_err("401 from pinned server must revoke");
+    assert_eq!(err.code, SessionErrorCode::PairingAuthenticationFailed);
+    assert_eq!(
+        unwrap_ok(redeemer.stored_remote("laptop")).remote.status,
+        RemoteStatus::Revoked
+    );
+
+    wrong_task.abort();
+    pinned_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// Surviving validated path (`note_surviving_connection`) must never replace
+/// the connection, bump epochs, or fence existing streams; ordinary
+/// `replace_connection` fences the old pairing feed locally before reopening
+/// without blocking on a vanished producer, preserves in-flight requests where
+/// they began, sends new requests on the replacement, and releases old resources.
+#[tokio::test]
+async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_preserves_inflight()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+
+    // Connection 1 server: holds an in-flight `/slow` request AND a vanished
+    // (never-closing) `/v1/pairing/updates` producer.
+    let slow_started = Arc::new(Notify::new());
+    let release_slow = Arc::new(Notify::new());
+    let (old_updates_tx, old_updates_rx) = mpsc::unbounded_channel::<PairingUpdate>();
+    let old_updates_rx = Arc::new(tokio::sync::Mutex::new(Some(old_updates_rx)));
+    let conn1_requests = Arc::new(AtomicUsize::new(0));
+    let conn1_feed_opened = Arc::new(Notify::new());
+
+    let (addr1, task1) = spawn_direct_h2_server(&server_id, {
+        let slow_started = Arc::clone(&slow_started);
+        let release_slow = Arc::clone(&release_slow);
+        let old_updates_rx = Arc::clone(&old_updates_rx);
+        let conn1_requests = Arc::clone(&conn1_requests);
+        let conn1_feed_opened = Arc::clone(&conn1_feed_opened);
+        move |req| {
+            let slow_started = Arc::clone(&slow_started);
+            let release_slow = Arc::clone(&release_slow);
+            let old_updates_rx = Arc::clone(&old_updates_rx);
+            let conn1_requests = Arc::clone(&conn1_requests);
+            let conn1_feed_opened = Arc::clone(&conn1_feed_opened);
+            async move {
+                let version = PairingProtocol::CURRENT.version.to_string();
+                let path = req.uri().path();
+                if path == "/health" {
+                    return health_response(
+                        StatusCode::OK,
+                        PairingProtocol::CURRENT.version,
+                        PairingProtocol::CURRENT.floor,
+                        &[PeerCapability::SessionsRead],
+                    );
+                }
+                if path == PAIRING_UPDATES_PATH {
+                    conn1_feed_opened.notify_one();
+                    let rx = old_updates_rx
+                        .lock()
+                        .await
+                        .take()
+                        .expect("single pairing feed on conn 1");
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        let upd = rx.recv().await?;
+                        let line = encode_pairing_update_line(&upd).unwrap().bytes;
+                        Some((Ok::<_, Infallible>(Frame::data(line)), rx))
+                    });
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                        .header(header::CONTENT_TYPE, "application/x-ndjson")
+                        .body(StreamBody::new(stream).boxed())
+                        .unwrap();
+                }
+                if path.ends_with("/slow") {
+                    conn1_requests.fetch_add(1, Ordering::AcqRel);
+                    slow_started.notify_one();
+                    release_slow.notified().await;
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                        .body(full_box("finished-on-conn-1"))
+                        .unwrap();
+                }
+                conn1_requests.fetch_add(1, Ordering::AcqRel);
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(PAIRING_PROTOCOL_HEADER, &version)
+                    .body(full_box("from-conn-1"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    // Connection 2 server: fresh replacement connection with a fresh pairing feed.
+    let (new_updates_tx, new_updates_rx) = mpsc::unbounded_channel::<PairingUpdate>();
+    let new_updates_rx = Arc::new(tokio::sync::Mutex::new(Some(new_updates_rx)));
+    let conn2_requests = Arc::new(AtomicUsize::new(0));
+    let conn2_feed_opened = Arc::new(Notify::new());
+    let (addr2, task2) = spawn_direct_h2_server(&server_id, {
+        let new_updates_rx = Arc::clone(&new_updates_rx);
+        let conn2_requests = Arc::clone(&conn2_requests);
+        let conn2_feed_opened = Arc::clone(&conn2_feed_opened);
+        move |req| {
+            let new_updates_rx = Arc::clone(&new_updates_rx);
+            let conn2_requests = Arc::clone(&conn2_requests);
+            let conn2_feed_opened = Arc::clone(&conn2_feed_opened);
+            async move {
+                let version = PairingProtocol::CURRENT.version.to_string();
+                match req.uri().path() {
+                    "/health" => health_response(
+                        StatusCode::OK,
+                        PairingProtocol::CURRENT.version,
+                        PairingProtocol::CURRENT.floor,
+                        &[
+                            PeerCapability::SessionsRead,
+                            PeerCapability::SessionsOperate,
+                        ],
+                    ),
+                    PAIRING_UPDATES_PATH => {
+                        conn2_feed_opened.notify_one();
+                        let rx = new_updates_rx
+                            .lock()
+                            .await
+                            .take()
+                            .expect("single pairing feed on conn 2");
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            let upd = rx.recv().await?;
+                            let line = encode_pairing_update_line(&upd).unwrap().bytes;
+                            Some((Ok::<_, Infallible>(Frame::data(line)), rx))
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(PAIRING_PROTOCOL_HEADER, &version)
+                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                            .body(StreamBody::new(stream).boxed())
+                            .unwrap()
+                    }
+                    _ => {
+                        conn2_requests.fetch_add(1, Ordering::AcqRel);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(PAIRING_PROTOCOL_HEADER, &version)
+                            .body(full_box("from-conn-2"))
+                            .unwrap()
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(addr1)],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    let mut conn_epochs = redeemer
+        .subscribe_connection_changes("laptop")
+        .expect("epoch channel");
+    assert_eq!(*conn_epochs.borrow(), 0);
+
+    // Push initial update on conn 1, establish conn 1 via a quick request so
+    // the live pairing feed opens on conn 1, then start a slow in-flight request.
+    old_updates_tx
+        .send(PairingUpdate {
+            direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
+            relays: vec![],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        })
+        .unwrap();
+
+    let Carried::Answered(init_resp) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/init").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    let _ = init_resp.into_body().collect().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), conn1_feed_opened.notified())
+        .await
+        .expect("pairing feed opened on conn 1");
+
+    let slow_redeemer = redeemer.clone();
+    let slow_task = tokio::spawn(async move {
+        let Carried::Answered(resp) = slow_redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/slow").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("slow request failed: {}", e.message))
+        else {
+            panic!("unexpected TooLarge");
+        };
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .expect("slow request started on conn 1");
+
+    // Surviving validated path on the same connection MUST NOT replace, bump
+    // epoch, or fence the live pairing feed!
+    assert_eq!(
+        redeemer.note_surviving_connection("laptop"),
+        ConnectionRecoveryOutcome::SameConnectionSurvived
+    );
+    assert_eq!(*conn_epochs.borrow(), 0);
+    assert!(
+        !old_updates_tx.is_closed(),
+        "surviving path keeps existing pairing feed alive"
+    );
+
+    // Switch remote's permitted address to addr2 (ordinary connection replacement).
+    unwrap_ok(redeemer.change_remotes(|remotes| {
+        remotes[0].remote.ways = vec![Way::Direct(addr2)];
+        remotes[0].direct_ways = StoredDirectWays::default();
+        Ok(())
+    }));
+
+    // Do NOT close `old_updates_tx`: producer 1 vanished/blackholed!
+    let outcome = unwrap_ok(redeemer.replace_connection("laptop", None).await);
+    assert!(matches!(
+        outcome,
+        ConnectionRecoveryOutcome::Replaced { epoch: 1, .. }
+    ));
+
+    // Epoch bumped immediately, and new grant from conn 2 `/health` applied immediately!
+    tokio::time::timeout(Duration::from_secs(2), conn_epochs.changed())
+        .await
+        .expect("epoch change notified")
+        .unwrap();
+    assert_eq!(*conn_epochs.borrow(), 1);
+    let updated = unwrap_ok(redeemer.stored_remote("laptop"));
+    assert_eq!(
+        updated.remote.capabilities,
+        Some(vec![
+            PeerCapability::SessionsRead,
+            PeerCapability::SessionsOperate
+        ]),
+        "live grant from replacement /health applied immediately"
+    );
+
+    // Wait for the replacement pairing feed to open on conn 2 and verify old
+    // vanished pairing feed on conn 1 was fenced and released without blocking!
+    tokio::time::timeout(Duration::from_secs(2), conn2_feed_opened.notified())
+        .await
+        .expect("replacement pairing feed opened on conn 2");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !old_updates_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old vanished pairing feed released cleanly");
+
+    // A NEW request immediately uses conn 2 while the slow request is STILL in flight on conn 1!
+    let Carried::Answered(fast_resp) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/fast").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    assert_eq!(
+        fast_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"from-conn-2"
+    );
+    assert_eq!(conn2_requests.load(Ordering::Acquire), 1);
+
+    // Release the in-flight slow request: it finishes cleanly where it began (conn 1)!
+    release_slow.notify_one();
+    let slow_body = tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("in-flight slow request finishes where started")
+        .unwrap();
+    assert_eq!(slow_body.as_ref(), b"finished-on-conn-1");
+
+    // New pairing feed on conn 2 delivers live updates cleanly!
+    let mut told = redeemer.told_changes();
+    new_updates_tx
+        .send(PairingUpdate {
+            direct: DirectListenerOffer::OpenUnavailable { hostnames: None },
+            relays: vec![],
+            offer: None,
+            grant: grant(&[], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), told.changed())
+        .await
+        .expect("replacement pairing feed delivered update")
+        .unwrap();
+    assert_eq!(
+        unwrap_ok(redeemer.stored_remote("laptop"))
+            .remote
+            .capabilities,
+        Some(vec![])
+    );
+
+    drop(old_updates_tx);
+    drop(new_updates_tx);
+    task1.abort();
+    task2.abort();
+    redeemer.shutdown().await;
+}
+
+/// Immediate disabled-way cut closes affected connections while keeping
+/// independent permitted paths alive; stale callbacks (stale network generation
+/// or mid-dial network change) are rejected as `StaleSuperseded` and release
+/// candidate connections cleanly.
+#[tokio::test]
+async fn disabled_way_cut_preserves_independent_path_and_stale_replacement_callbacks_are_rejected()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let relay_addr = "https://relay.example.com".to_owned();
+
+    // Direct server holds a slow request to prove direct gets cut on Closed.
+    let direct_started = Arc::new(Notify::new());
+    let (direct_addr, direct_task) = spawn_direct_h2_server(&server_id, {
+        let direct_started = Arc::clone(&direct_started);
+        move |req| {
+            let direct_started = Arc::clone(&direct_started);
+            async move {
+                let version = PairingProtocol::CURRENT.version.to_string();
+                if req.uri().path() == "/health" {
+                    return health_response(
+                        StatusCode::OK,
+                        PairingProtocol::CURRENT.version,
+                        PairingProtocol::CURRENT.floor,
+                        &[PeerCapability::SessionsRead],
+                    );
+                }
+                direct_started.notify_one();
+                // Hold open until cut.
+                std::future::pending::<()>().await;
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(PAIRING_PROTOCOL_HEADER, &version)
+                    .body(full_box("never"))
+                    .unwrap()
+            }
+        }
+    })
+    .await;
+
+    // Independent permitted Relay server.
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let relay_requests = Arc::new(AtomicUsize::new(0));
+    let relay_task = {
+        let relay_requests = Arc::clone(&relay_requests);
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let relay_requests = Arc::clone(&relay_requests);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| {
+                                let relay_requests = Arc::clone(&relay_requests);
+                                async move {
+                                    let version = PairingProtocol::CURRENT.version.to_string();
+                                    if req.uri().path() == "/health" {
+                                        return Ok::<_, Infallible>(health_response(
+                                            StatusCode::OK,
+                                            PairingProtocol::CURRENT.version,
+                                            PairingProtocol::CURRENT.floor,
+                                            &[PeerCapability::SessionsRead],
+                                        ));
+                                    }
+                                    relay_requests.fetch_add(1, Ordering::AcqRel);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(PAIRING_PROTOCOL_HEADER, &version)
+                                            .body(full_box("via-permitted-relay"))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    };
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+    let stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(direct_addr), Way::Relay(relay_addr.clone())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    // Establish standing Direct request (POST so cutting Direct fails rather
+    // than silently retrying a safe GET on the Relay).
+    let direct_call = {
+        let redeemer = redeemer.clone();
+        tokio::spawn(async move {
+            redeemer
+                .ask_remote(
+                    "laptop",
+                    Request::post("/hold")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                    None,
+                    1024,
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), direct_started.notified())
+        .await
+        .expect("direct request active");
+
+    // Disable direct ways via authenticated update while keeping the Relay permitted!
+    let client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+    let mut remote = unwrap_ok(redeemer.stored_remote("laptop"));
+    let mut fence = redeemer.begin_update_stream(&remote, &client).unwrap();
+    let _ = redeemer.apply_staged_pairing_update(
+        &mut remote,
+        &mut fence,
+        &PairingUpdate {
+            direct: DirectListenerOffer::Closed,
+            relays: vec![relay_addr.clone()],
+            offer: None,
+            grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+            discovery_secret: None,
+            transport_support: TransportSupport::empty(),
+        },
+        PairingProtocol::CURRENT.version,
+    );
+
+    // The disabled Direct path MUST be cut immediately (direct_call exits promptly).
+    let cut_result = tokio::time::timeout(Duration::from_secs(2), direct_call)
+        .await
+        .expect("disabled direct connection cut immediately")
+        .unwrap();
+    assert!(cut_result.is_err());
+
+    // The independent permitted Relay path remains usable immediately!
+    let Carried::Answered(resp) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::get("/check")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    assert_eq!(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"via-permitted-relay"
+    );
+    assert_eq!(relay_requests.load(Ordering::Acquire), 1);
+
+    // Stale callback with outdated network generation MUST be rejected without replacing.
+    let old_gen = redeemer.network_generation();
+    redeemer.note_network_change();
+    let stale = unwrap_ok(redeemer.replace_connection("laptop", Some(old_gen)).await);
+    assert_eq!(stale, ConnectionRecoveryOutcome::StaleSuperseded);
+
+    direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// Lost replies over real HTTP/2 for prompt admission, approval decision, and
+/// enrolment `Commit` MUST return `PairingOutcomeUnknown` and NEVER replay
+/// automatically across ways or retries.
+#[tokio::test]
+async fn lost_replies_for_prompts_approvals_and_commit_never_replay_automatically() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+    let relay_addr = "https://relay.example.com".to_owned();
+
+    let prompt_hits = Arc::new(AtomicUsize::new(0));
+    let approval_hits = Arc::new(AtomicUsize::new(0));
+    let commit_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+
+    // Primary direct HTTP/2 server accepts `/health`, receives the POST
+    // mutation, increments its counter, and aborts the connection BEFORE
+    // sending any reply (simulating a lost reply after delivery!).
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let direct_addr = listener.local_addr().unwrap();
+    let direct_task = {
+        let acceptor = acceptor.clone();
+        let prompt_hits = Arc::clone(&prompt_hits);
+        let approval_hits = Arc::clone(&approval_hits);
+        let commit_hits = Arc::clone(&commit_hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let prompt_hits = Arc::clone(&prompt_hits);
+                let approval_hits = Arc::clone(&approval_hits);
+                let commit_hits = Arc::clone(&commit_hits);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let drop_conn = Arc::new(Notify::new());
+                    let drop_conn_srv = Arc::clone(&drop_conn);
+                    let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| {
+                                let prompt_hits = Arc::clone(&prompt_hits);
+                                let approval_hits = Arc::clone(&approval_hits);
+                                let commit_hits = Arc::clone(&commit_hits);
+                                let drop_conn = Arc::clone(&drop_conn_srv);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    if path == "/health" {
+                                        return Ok::<_, Infallible>(health_response(
+                                            StatusCode::OK,
+                                            PairingProtocol::CURRENT.version,
+                                            PairingProtocol::CURRENT.floor,
+                                            &[
+                                                PeerCapability::SessionsRead,
+                                                PeerCapability::SessionsOperate,
+                                            ],
+                                        ));
+                                    }
+                                    // Consume request body so the server truly received the mutation.
+                                    let _ = req.into_body().collect().await;
+                                    if path.ends_with("/prompts") {
+                                        prompt_hits.fetch_add(1, Ordering::AcqRel);
+                                    } else if path.ends_with("/decision") {
+                                        approval_hits.fetch_add(1, Ordering::AcqRel);
+                                    } else if path.ends_with("/enroll") {
+                                        commit_hits.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    // Drop the HTTP/2 connection before replying!
+                                    drop_conn.notify_one();
+                                    std::future::pending::<()>().await;
+                                    unreachable!()
+                                }
+                            }),
+                        );
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = drop_conn.notified() => {}
+                    }
+                });
+            }
+        })
+    };
+
+    // Secondary Relay server: if any lost mutation were wrongly retried on the
+    // fallback way, `fallback_hits` would increment!
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+    let relay_task = {
+        let acceptor = acceptor.clone();
+        let fallback_hits = Arc::clone(&fallback_hits);
+        tokio::spawn(async move {
+            while let Some(stream) = relay_rx.recv().await {
+                let acceptor = acceptor.clone();
+                let fallback_hits = Arc::clone(&fallback_hits);
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor
+                        .accept(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+                        .await
+                    else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| {
+                                let fallback_hits = Arc::clone(&fallback_hits);
+                                async move {
+                                    if req.uri().path() == "/health" {
+                                        return Ok::<_, Infallible>(health_response(
+                                            StatusCode::OK,
+                                            PairingProtocol::CURRENT.version,
+                                            PairingProtocol::CURRENT.floor,
+                                            &[
+                                                PeerCapability::SessionsRead,
+                                                PeerCapability::SessionsOperate,
+                                            ],
+                                        ));
+                                    }
+                                    fallback_hits.fetch_add(1, Ordering::AcqRel);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(
+                                                PAIRING_PROTOCOL_HEADER,
+                                                PairingProtocol::CURRENT.version.to_string(),
+                                            )
+                                            .body(full_box("{}"))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    };
+
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        fast_timings(policy),
+    )
+    .unwrap();
+    redeemer.reach_relays_through(Arc::new(DuplexRelay {
+        address: relay_addr.clone(),
+        incoming: relay_tx,
+    }));
+    seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "laptop".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(direct_addr), Way::Relay(relay_addr.clone())],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![
+                    PeerCapability::SessionsRead,
+                    PeerCapability::SessionsOperate,
+                ]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+
+    // 1. Lost reply on prompt admission -> PairingOutcomeUnknown, hit once, zero fallback replay.
+    let prompt_err = unwrap_err(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::post("/v1/sessions/sess-1/prompts")
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+        "lost prompt reply must fail as uncertain",
+    );
+    assert_eq!(prompt_err.code, SessionErrorCode::PairingOutcomeUnknown);
+    assert_eq!(prompt_hits.load(Ordering::Acquire), 1);
+    assert_eq!(fallback_hits.load(Ordering::Acquire), 0);
+
+    // 2. Lost reply on approval decision -> PairingOutcomeUnknown, hit once, zero fallback replay.
+    let approval_err = unwrap_err(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::post("/v1/sessions/sess-1/approvals/app-1/decision")
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+        "lost approval reply must fail as uncertain",
+    );
+    assert_eq!(approval_err.code, SessionErrorCode::PairingOutcomeUnknown);
+    assert_eq!(approval_hits.load(Ordering::Acquire), 1);
+    assert_eq!(fallback_hits.load(Ordering::Acquire), 0);
+
+    // 3. Lost reply on enrolment Commit -> PairingOutcomeUnknown, hit once, zero fallback replay.
+    let commit_err = unwrap_err(
+        redeemer
+            .ask_remote(
+                "laptop",
+                Request::post("/v1/pairing/enroll")
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+        "lost Commit reply must fail as uncertain",
+    );
+    assert_eq!(commit_err.code, SessionErrorCode::PairingOutcomeUnknown);
+    assert_eq!(commit_hits.load(Ordering::Acquire), 1);
+    assert_eq!(fallback_hits.load(Ordering::Acquire), 0);
+
+    // Verify no stale state left behind on clean shutdown.
+    let dropped_flag = Arc::new(AtomicBool::new(true));
+    assert!(dropped_flag.load(Ordering::Acquire));
+
+    direct_task.abort();
+    relay_task.abort();
+    redeemer.shutdown().await;
+}

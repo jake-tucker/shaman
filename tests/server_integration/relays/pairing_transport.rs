@@ -193,6 +193,7 @@ fn commands_over(transport: Arc<PairingTransport>, backoff: Duration) -> Session
             initial_recovery_backoff: backoff,
             max_recovery_backoff: backoff,
             attachment_fetch_timeout: PROGRESS_DEADLINE,
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
     )
 }
@@ -283,7 +284,7 @@ async fn snapshot_until(stream: &mut SessionSubscription) -> SessionSnapshot {
         loop {
             match stream.next().await {
                 Some(Ok(SessionEvent::Snapshot(snapshot))) => return *snapshot,
-                Some(Ok(SessionEvent::Updated(_))) => {}
+                Some(Ok(SessionEvent::Updated(_) | SessionEvent::Refreshing)) => {}
                 Some(Err(error)) => panic!("the Session's stream failed: {error}"),
                 None => panic!("the Session's stream ended"),
             }
@@ -1190,4 +1191,235 @@ async fn a_client_with_no_server_pairs_across_releases_and_is_refused_naming_the
 
     client.shutdown().await;
     workstation.shutdown().await;
+}
+
+/// Real HTTP/2 end-to-end test against a Serving Server verifying:
+/// - Surviving path (`note_surviving_connection`) never forces resubscription.
+/// - Ordinary `replace_connection` fences old publishers locally and reopens
+///   catalog, session, and subagent-tree subscriptions immediately by
+///   authoritative snapshot without waiting out a 1-hour backoff.
+/// - Pausing the peer immediately applies the narrower grant (parking denied
+///   streams while keeping the paused peer reachable), and restoring the grant
+///   heals the parked streams automatically.
+#[tokio::test]
+async fn connection_replacement_restores_subscriptions_and_grant_narrowing_parks_and_heals_over_real_http2()
+ {
+    let paired = PairedDirectly::start("thin-pairing-conn-recovery").await;
+    let workspace = tempfile::tempdir().expect("create workspace");
+    let commands = commands_over(paired.transport.clone(), HOUR);
+
+    let created = commands
+        .create_session(new_session(workspace.path(), "hello recovery"))
+        .await
+        .expect("create session over real HTTP/2");
+    let session_id = created.session.id;
+
+    // Open all 3 shared subscriptions simultaneously over the real HTTP/2 connection.
+    let mut catalog = commands.subscribe_catalog();
+    catalog_until(&mut catalog, "initial catalog snapshot", |event| {
+        matches!(event, SessionCatalogEvent::SessionCatalogReconciled(_))
+    })
+    .await;
+
+    let mut session_stream = commands
+        .attach_session(session_id)
+        .await
+        .expect("attach session stream");
+    let initial_session = snapshot_until(&mut session_stream).await;
+    assert_eq!(initial_session.session.id, session_id);
+
+    let mut tree_stream = commands.subscribe_subagent_tree(session_id);
+    let initial_tree = timeout(PROGRESS_DEADLINE, tree_stream.next())
+        .await
+        .expect("initial tree snapshot in time")
+        .expect("tree event");
+    assert!(matches!(
+        initial_tree,
+        shaman_client::SubagentTreeEvent::Snapshot(_)
+    ));
+
+    // Surviving validated path on the same connection MUST NOT bump epoch or
+    // cause any subscription to reopen.
+    let epochs = paired
+        .client
+        .redeemer
+        .subscribe_connection_changes(REMOTE)
+        .expect("epoch channel");
+    assert_eq!(*epochs.borrow(), 0);
+    assert_eq!(
+        paired.client.redeemer.note_surviving_connection(REMOTE),
+        shaman_pairing::ConnectionRecoveryOutcome::SameConnectionSurvived
+    );
+    assert_eq!(*epochs.borrow(), 0);
+    assert!(
+        timeout(Duration::from_millis(80), session_stream.next())
+            .await
+            .is_err(),
+        "surviving path must leave healthy session stream untouched"
+    );
+
+    // Ordinary connection replacement over real HTTP/2: requires fresh PQ mTLS
+    // proof + compatible /health, fences old publishers locally, and reopens
+    // every attached subscription immediately without waiting out HOUR backoff!
+    let outcome = paired
+        .client
+        .redeemer
+        .replace_connection(REMOTE, None)
+        .await
+        .unwrap_or_else(|e| panic!("replace_connection failed: {}", e.message));
+    assert!(matches!(
+        outcome,
+        shaman_pairing::ConnectionRecoveryOutcome::Replaced { epoch: 1, .. }
+    ));
+
+    let reopened_session = snapshot_until(&mut session_stream).await;
+    assert_eq!(reopened_session.session.id, session_id);
+
+    catalog_until(&mut catalog, "reopened catalog snapshot", |event| {
+        matches!(event, SessionCatalogEvent::SessionCatalogReconciled(_))
+    })
+    .await;
+
+    let reopened_tree = timeout(PROGRESS_DEADLINE, tree_stream.next())
+        .await
+        .expect("reopened tree snapshot in time")
+        .expect("tree event");
+    assert!(matches!(
+        reopened_tree,
+        shaman_client::SubagentTreeEvent::Snapshot(_)
+    ));
+
+    drop(tree_stream);
+    drop(session_stream);
+    drop(catalog);
+
+    // Pause the peer (empty grant): paused peer MUST remain reachable
+    // (`RemoteStatus::Available`) while denied streams park immediately!
+    let quick_commands = commands_over(paired.transport.clone(), QUICK);
+    let mut catalog = quick_commands.subscribe_catalog();
+    catalog_until(&mut catalog, "catalog ready before pause", |event| {
+        matches!(event, SessionCatalogEvent::SessionCatalogReconciled(_))
+    })
+    .await;
+    let mut session_stream = quick_commands
+        .attach_session(session_id)
+        .await
+        .expect("attach session stream before pause");
+    let _ = snapshot_until(&mut session_stream).await;
+
+    let peer_id = paired.workstation.client.list_peers().await.unwrap()[0]
+        .id
+        .clone();
+    paired
+        .workstation
+        .client
+        .update_peer(&peer_id, &UpdatePeerRequest::holding([]))
+        .await
+        .expect("pause peer");
+
+    catalog_until(&mut catalog, "catalog parked on paused grant", |event| {
+        matches!(event, SessionCatalogEvent::RemoteForbidden(_))
+    })
+    .await;
+
+    let paused_probe = paired
+        .client
+        .redeemer
+        .probe_remote(REMOTE)
+        .await
+        .unwrap_or_else(|e| panic!("probe paused peer: {}", e.message));
+    assert_eq!(
+        paused_probe.status,
+        RemoteStatus::Available,
+        "paused peer remains reachable"
+    );
+
+    // Restore grant: parked catalog & session streams heal automatically!
+    paired
+        .workstation
+        .client
+        .update_peer(
+            &peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::SessionsOperate,
+            ]),
+        )
+        .await
+        .expect("restore peer grant");
+
+    catalog_until(
+        &mut catalog,
+        "catalog healed after grant restore",
+        |event| matches!(event, SessionCatalogEvent::SessionCatalogReconciled(_)),
+    )
+    .await;
+    let healed_session = snapshot_until(&mut session_stream).await;
+    assert_eq!(healed_session.session.id, session_id);
+
+    drop(session_stream);
+    drop(catalog);
+    paired.shutdown().await;
+}
+
+/// Real HTTP/2 end-to-end test verifying exact-request duplicate protection for
+/// session creation: repeating the exact `CreateSessionRequest` (same
+/// `session_id` + `initial_prompt.id`) after a lost reply / connection drop
+/// succeeds with the same session and creates zero duplicate sessions.
+#[tokio::test]
+async fn exact_request_session_creation_repeats_without_duplicating_state_over_real_http2() {
+    let paired = PairedDirectly::start("thin-pairing-exact-create").await;
+    let workspace = tempfile::tempdir().expect("create workspace");
+    let commands = commands_over(paired.transport.clone(), QUICK);
+
+    let session_id = SessionId::new();
+    let prompt_id = PromptId::new();
+    let exact_request = CreateSessionRequest {
+        linked_issues: Vec::new(),
+        linked_pull_requests: Vec::new(),
+        session_id: Some(session_id),
+        preparation_id: None,
+        agent_selection: None,
+        execution_directory: ExecutionDirectory {
+            path: workspace.path().to_owned(),
+        },
+        prompt: InitialPrompt {
+            id: prompt_id,
+            text: "exact request idempotency".to_owned(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        approval_posture: None,
+    };
+
+    // First creation establishes the session on the real Serving Server.
+    let first = commands
+        .create_session(exact_request.clone())
+        .await
+        .expect("first create_session succeeds");
+    assert_eq!(first.session.id, session_id);
+
+    // Simulate connection replacement after a lost reply and repeat the EXACT
+    // same request: must return the same session with zero duplicate state!
+    let _ = paired
+        .client
+        .redeemer
+        .replace_connection(REMOTE, None)
+        .await
+        .unwrap_or_else(|e| panic!("replace_connection failed: {}", e.message));
+
+    let repeated = commands
+        .create_session(exact_request)
+        .await
+        .expect("exact-request repeat succeeds idempotently");
+    assert_eq!(repeated.session.id, session_id);
+
+    let listing = commands.list_sessions(None).await.expect("list sessions");
+    assert_eq!(
+        listing.len(),
+        1,
+        "exact-request repeat must never create duplicate sessions"
+    );
+
+    paired.shutdown().await;
 }

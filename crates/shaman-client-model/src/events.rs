@@ -41,6 +41,10 @@ pub struct RecoveryStatus {
 pub enum SessionEvent {
     Snapshot(Box<SessionSnapshot>),
     Updated(SessionUpdate),
+    /// This Session's stream fell silent past its silence timeout (including
+    /// server keepalives) and is being refreshed from a fresh snapshot without
+    /// touching sibling streams or the underlying connection.
+    Refreshing,
 }
 
 impl SessionEvent {

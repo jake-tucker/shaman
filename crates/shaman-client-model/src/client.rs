@@ -1990,6 +1990,7 @@ impl ClientModel {
                 .changes
                 .iter()
                 .any(|change| matches!(change, SessionChange::ApprovalPostureChanged { .. })),
+            SessionEvent::Refreshing => false,
         };
         let taken = self.open.take_event(&self.outlook, event)?;
         if posture_landed && let Some(reference) = self.open.reference() {

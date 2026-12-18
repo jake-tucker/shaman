@@ -40,13 +40,23 @@ pub struct SessionCommands {
     timings: SessionCommandTimings,
 }
 
+/// Default silence timeout for a single open Session stream before refreshing
+/// it from an authoritative snapshot (ADR-0123, Spec #1168, #1187).
+///
+/// The Server sends `: keep-alive` SSE comments every 10 s, so a quiet agent
+/// on a healthy stream resets this deadline every 10 s and is left alone.
+pub const DEFAULT_SESSION_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long the commands and readers wait: a reader's backoff between
-/// reconnections, and the deadline a whole Attachment request is held to.
+/// reconnections, the deadline a whole Attachment request is held to, and how
+/// long a single open Session stream may remain completely silent (including
+/// keepalives) before refreshing from a fresh snapshot.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionCommandTimings {
     pub initial_recovery_backoff: Duration,
     pub max_recovery_backoff: Duration,
     pub attachment_fetch_timeout: Duration,
+    pub session_silence_timeout: Duration,
 }
 
 impl SessionCommands {
@@ -99,6 +109,7 @@ impl SessionCommands {
             session_id,
             self.timings.initial_recovery_backoff,
             self.timings.max_recovery_backoff,
+            self.timings.session_silence_timeout,
         )
         .await
     }
@@ -1620,6 +1631,7 @@ mod tests {
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
             attachment_fetch_timeout: Duration::from_secs(5),
+            session_silence_timeout: DEFAULT_SESSION_SILENCE_TIMEOUT,
         }
     }
 

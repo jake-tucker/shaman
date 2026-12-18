@@ -26,7 +26,7 @@ use crate::{
     protocol::{
         MAX_ATTACHMENT_BYTES, PeerCapability, SessionError, SessionErrorCode, UPLOAD_BODY_LIMIT,
     },
-    transport::{self, Transport, TransportResponse, TryNow},
+    transport::{self, ConnectionChanges, Transport, TransportResponse, TryNow},
 };
 
 /// Reaches the work of the Remote a redeemer knows by one name, over its
@@ -84,6 +84,16 @@ impl Transport for PairingTransport {
     /// Given whenever its holder says to try now.
     fn try_now(&self) -> TryNow {
         TryNow::watching(self.try_now.subscribe())
+    }
+
+    /// Fires whenever the Redeemer installs a proven replacement connection
+    /// for this Remote, so every attached subscription fences its old
+    /// publisher locally and reopens on the new connection.
+    fn connection_replaced(&self) -> ConnectionChanges {
+        match self.redeemer.subscribe_connection_changes(&self.remote) {
+            Some(epochs) => ConnectionChanges::watching(epochs),
+            None => ConnectionChanges::never(),
+        }
     }
 
     /// As the Remote says over its Pairing, which is kept in view for it.

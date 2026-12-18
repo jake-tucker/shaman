@@ -122,6 +122,7 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
             attachment_fetch_timeout: Duration::from_secs(5),
+            session_silence_timeout: crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
     );
     let session = SessionId::new();

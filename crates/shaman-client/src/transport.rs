@@ -9,7 +9,15 @@
 //! credentials, the prefix and the connection, so no reader learns what an
 //! Outlook is.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
@@ -47,6 +55,13 @@ pub trait Transport: Send + Sync {
     /// allows, which asking it finds out. Nothing it refused is asked of it
     /// meanwhile (ADR-0106).
     async fn allowed_again(&self, wanted: Option<PeerCapability>);
+
+    /// Signal that the underlying ordinary connection was replaced and
+    /// attached subscriptions must fence their old publisher locally before
+    /// reopening on the replacement connection.
+    fn connection_replaced(&self) -> ConnectionChanges {
+        ConnectionChanges::never()
+    }
 
     /// The transport a stream attached to one Session runs over: one bound
     /// to the Server this transport reaches as it stands, where it can tell
@@ -118,6 +133,114 @@ impl TryNow {
             () = self.heard() => true,
             () = tokio::time::sleep(retry_in) => false,
         }
+    }
+}
+
+/// Signal that a transport's underlying ordinary connection was replaced,
+/// carrying a monotonic epoch so attached subscriptions fence their old
+/// publisher locally before reopening on the replacement connection.
+pub struct ConnectionChanges {
+    epochs: Option<watch::Receiver<u64>>,
+}
+
+impl ConnectionChanges {
+    /// A signal that never fires (e.g. for transports without ordinary
+    /// connection replacement).
+    pub fn never() -> Self {
+        Self { epochs: None }
+    }
+
+    /// Watches `epochs` for ordinary connection replacement bumps.
+    pub fn watching(epochs: watch::Receiver<u64>) -> Self {
+        Self {
+            epochs: Some(epochs),
+        }
+    }
+
+    /// Marks the latest epoch as seen and returns it.
+    pub fn mark_current(&mut self) -> u64 {
+        self.epochs.as_mut().map_or(0, |rx| *rx.borrow_and_update())
+    }
+
+    /// Waits for the next connection replacement epoch; pends forever once no
+    /// source remains.
+    pub async fn changed(&mut self) -> u64 {
+        if let Some(rx) = self.epochs.as_mut()
+            && rx.changed().await.is_ok()
+        {
+            return *rx.borrow_and_update();
+        }
+        self.epochs = None;
+        std::future::pending().await
+    }
+}
+
+/// Monotonic local single-publisher fence for one subscription.
+///
+/// Advancing or fencing invalidates every older [`PublisherPermit`] locally
+/// before any replacement stream opens, so late callbacks or buffered events
+/// from a superseded producer can never publish into the channel.
+#[derive(Clone, Default)]
+pub(crate) struct PublisherFence {
+    epoch: Arc<AtomicU64>,
+}
+
+pub(crate) struct PublisherPermit {
+    fence: PublisherFence,
+    epoch: u64,
+}
+
+impl PublisherFence {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Locally invalidates all prior permits and issues a fresh active permit.
+    pub(crate) fn advance(&self) -> PublisherPermit {
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        PublisherPermit {
+            fence: self.clone(),
+            epoch,
+        }
+    }
+
+    /// Locally invalidates all prior permits without issuing a new one.
+    pub(crate) fn fence(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn is_current(&self, epoch: u64) -> bool {
+        self.epoch.load(Ordering::Acquire) == epoch
+    }
+}
+
+impl PublisherPermit {
+    pub(crate) fn is_current(&self) -> bool {
+        self.fence.is_current(self.epoch)
+    }
+
+    /// Publishes `value` to `tx` only if this permit is still current at the
+    /// exact moment of committing to the channel.
+    /// Returns `Ok(true)` if published, `Ok(false)` if fenced/stale, or
+    /// `Err(())` if the receiver has closed.
+    pub(crate) async fn publish<T>(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<T>,
+        value: T,
+    ) -> Result<bool, ()> {
+        if !self.is_current() {
+            return Ok(false);
+        }
+        let Ok(slot) = tx.reserve().await else {
+            return Err(());
+        };
+        if !self.is_current() {
+            return Ok(false);
+        }
+        slot.send(value);
+        Ok(true)
     }
 }
 

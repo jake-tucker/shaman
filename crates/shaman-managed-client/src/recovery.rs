@@ -172,6 +172,7 @@ fn client_of(
         initial_recovery_backoff: config.initial_recovery_backoff,
         max_recovery_backoff: config.max_recovery_backoff,
         attachment_fetch_timeout: config.attachment_fetch_timeout,
+        session_silence_timeout: config.session_silence_timeout,
         config_dir: config.runtime.config_dir().map(ToOwned::to_owned),
         upkeep,
     }

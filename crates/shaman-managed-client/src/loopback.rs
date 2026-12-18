@@ -234,6 +234,7 @@ mod tests {
             initial_recovery_backoff: backoff,
             max_recovery_backoff: backoff,
             attachment_fetch_timeout: std::time::Duration::from_secs(5),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         }
     }
 
@@ -407,6 +408,7 @@ mod tests {
                 initial_recovery_backoff: hour,
                 max_recovery_backoff: hour,
                 attachment_fetch_timeout: hour,
+                session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
             },
         );
         let mut subscription = commands

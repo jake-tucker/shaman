@@ -17,7 +17,9 @@ use crate::protocol::{
 use crate::{
     RecoveryBackoff, SubagentTreeEvent,
     remote_connection::{self, Parking, RemoteConnectionFailure},
-    transport::{self, Transport, TransportResponse},
+    transport::{
+        self, ConnectionChanges, PublisherFence, PublisherPermit, Transport, TransportResponse,
+    },
 };
 
 /// A reconnecting subscription to the tree one Session belongs to, on the
@@ -67,6 +69,8 @@ async fn run(
     mut backoff: RecoveryBackoff,
 ) {
     let mut try_now = transport.try_now();
+    let mut connection_replaced = transport.connection_replaced();
+    let fence = PublisherFence::new();
     // Whether any connection has delivered the tree. Once one has, the tree
     // missing on a later connection was deleted while this one was away;
     // missing from the first, it was never there to subscribe to.
@@ -76,17 +80,38 @@ async fn run(
         if events.is_closed() {
             return;
         }
-        match open(transport.as_ref(), session_id).await {
-            Ok(response) => match consume(response, &events).await {
-                StreamOutcome::Ended => return,
-                StreamOutcome::Disconnected { hydrated } => {
-                    if hydrated {
-                        parking.allowed();
-                        heard = true;
+        let _ = connection_replaced.mark_current();
+        let opened = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                backoff.reset();
+                continue;
+            }
+            opened = open(transport.as_ref(), session_id) => opened,
+        };
+        match opened {
+            Ok(response) => {
+                let permit = fence.advance();
+                match consume(response, &events, &fence, &permit, &mut connection_replaced).await {
+                    StreamOutcome::Ended => return,
+                    StreamOutcome::Replaced { hydrated } => {
+                        if hydrated {
+                            parking.allowed();
+                            heard = true;
+                        }
                         backoff.reset();
+                        continue;
+                    }
+                    StreamOutcome::Disconnected { hydrated } => {
+                        if hydrated {
+                            parking.allowed();
+                            heard = true;
+                            backoff.reset();
+                        }
                     }
                 }
-            },
+            }
             // What the reader holds of the tree stands, and is read afresh
             // once the Remote lets it be.
             Err(RemoteConnectionFailure::Forbidden(refusal)) => {
@@ -111,9 +136,17 @@ async fn run(
             Err(RemoteConnectionFailure::Replaced) => return,
             Err(RemoteConnectionFailure::Transient(_)) => {}
         }
-        // Told to try now, the Server is likely a new one, so it is tried on
-        // a fresh schedule.
-        if try_now.or_after(backoff.next()).await {
+        // Told to try now or notified of a replacement connection, try on a
+        // fresh schedule immediately.
+        let woke = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                true
+            }
+            woke = try_now.or_after(backoff.next()) => woke,
+        };
+        if woke {
             backoff.reset();
         }
     }
@@ -138,6 +171,10 @@ enum StreamOutcome {
     /// be trusted; a fresh connection's snapshot sets it right. `hydrated`
     /// says whether a snapshot arrived first.
     Disconnected { hydrated: bool },
+    /// The underlying ordinary connection was replaced; the old publisher has
+    /// already been fenced locally and the stream dropped so reopening starts
+    /// immediately on the replacement connection.
+    Replaced { hydrated: bool },
     /// The subscription is over: its reader went away, or the tree was
     /// deleted and the reader has been told.
     Ended,
@@ -146,10 +183,28 @@ enum StreamOutcome {
 async fn consume(
     response: TransportResponse,
     events: &mpsc::Sender<SubagentTreeEvent>,
+    fence: &PublisherFence,
+    permit: &PublisherPermit,
+    connection_replaced: &mut ConnectionChanges,
 ) -> StreamOutcome {
     let mut stream = response.into_body().into_data_stream().eventsource();
     let mut revision = None;
-    while let Some(next) = stream.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                return StreamOutcome::Replaced {
+                    hydrated: revision.is_some(),
+                };
+            }
+            next = stream.next() => next,
+        };
+        let Some(next) = next else {
+            return StreamOutcome::Disconnected {
+                hydrated: revision.is_some(),
+            };
+        };
         let hydrated = revision.is_some();
         let event = match next {
             Ok(event) => event,
@@ -168,12 +223,16 @@ async fn consume(
             }
         };
         let deleted = event == SubagentTreeEvent::Deleted;
-        if events.send(event).await.is_err() || deleted {
-            return StreamOutcome::Ended;
+        match permit.publish(events, event).await {
+            Ok(true) if deleted => return StreamOutcome::Ended,
+            Ok(true) => {}
+            Ok(false) => {
+                return StreamOutcome::Replaced {
+                    hydrated: revision.is_some(),
+                };
+            }
+            Err(()) => return StreamOutcome::Ended,
         }
-    }
-    StreamOutcome::Disconnected {
-        hydrated: revision.is_some(),
     }
 }
 
@@ -602,8 +661,11 @@ mod tests {
             ),
         ]);
         let (events, mut received) = mpsc::channel(8);
+        let fence = PublisherFence::new();
+        let permit = fence.advance();
+        let mut replaced = ConnectionChanges::never();
 
-        let outcome = consume(response, &events).await;
+        let outcome = consume(response, &events, &fence, &permit, &mut replaced).await;
 
         assert!(
             matches!(outcome, StreamOutcome::Disconnected { hydrated: true }),
@@ -648,8 +710,11 @@ mod tests {
             ),
         ]);
         let (events, mut received) = mpsc::channel(8);
+        let fence = PublisherFence::new();
+        let permit = fence.advance();
+        let mut replaced = ConnectionChanges::never();
 
-        let outcome = consume(response, &events).await;
+        let outcome = consume(response, &events, &fence, &permit, &mut replaced).await;
 
         assert!(
             matches!(outcome, StreamOutcome::Disconnected { hydrated: true }),
@@ -709,5 +774,57 @@ mod tests {
             Some(SubagentTreeEvent::Snapshot(opened)),
             "the tree is read again at once rather than an hour on"
         );
+    }
+
+    #[tokio::test]
+    async fn connection_replacement_fences_vanished_tree_producer_and_accepts_lower_revision() {
+        let before = snapshot(8);
+        let after = snapshot(1);
+
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let old_event = format!(
+            "event: {SUBAGENT_TREE_SNAPSHOT_EVENT}\nid: 8\ndata: {}\n\n",
+            serde_json::to_string(&before).unwrap()
+        );
+        old_tx.send(bytes::Bytes::from(old_event)).unwrap();
+        let old_stream = futures_util::stream::unfold(old_rx, |mut rx| async move {
+            let chunk = rx.recv().await?;
+            Some((
+                Ok::<_, crate::transport::BodyError>(http_body::Frame::data(chunk)),
+                rx,
+            ))
+        });
+        let old_response =
+            http::Response::new(http_body_util::StreamBody::new(old_stream).boxed_unsync());
+
+        let hour = Duration::from_secs(3600);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(old_response),
+            Ok(open_stream_of(&[(
+                SUBAGENT_TREE_SNAPSHOT_EVENT,
+                Some(1),
+                serde_json::to_string(&after).unwrap(),
+            )])),
+        ]));
+        let mut subscription =
+            SubagentTreeSubscription::open(transport.clone(), SessionId::new(), hour, hour);
+
+        assert_eq!(
+            next_event(&mut subscription).await,
+            Some(SubagentTreeEvent::Snapshot(before)),
+        );
+
+        transport.say_connection_replaced();
+
+        assert_eq!(
+            next_event(&mut subscription).await,
+            Some(SubagentTreeEvent::Snapshot(after)),
+            "reopened tree snapshot accepts lower revision without blocking on vanished producer"
+        );
+        assert!(
+            old_tx.is_closed(),
+            "fenced old tree body must be dropped immediately"
+        );
+        assert_eq!(transport.asked(), 2);
     }
 }

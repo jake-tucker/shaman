@@ -1147,6 +1147,7 @@ fn opened(
             delivering,
             running_under,
             parked: None,
+            refreshing: false,
             pacing,
         };
         runtime.spawn(reader.read())
@@ -2094,6 +2095,9 @@ struct Reader {
     /// Why its Remote refused to have it read, while its reading waits to be
     /// allowed it.
     parked: Option<String>,
+    /// Whether this single Session stream fell silent past its silence timeout
+    /// and is awaiting a fresh authoritative snapshot.
+    refreshing: bool,
     pacing: Pacing,
 }
 
@@ -2224,6 +2228,7 @@ impl Reader {
                         .await
                 }
                 Ended::Forbidden(refusal) => {
+                    self.refreshing = false;
                     let allowed_by = self.commands.clone();
                     let allowed =
                         parking.wait(allowed_by.allowed_again(refusal.required), &mut backoff);
@@ -2497,7 +2502,12 @@ impl Reader {
     fn take(&mut self, event: Result<SessionEvent, SessionStreamError>) -> Option<Ended> {
         match event {
             Ok(SessionEvent::Snapshot(snapshot)) => {
+                self.refreshing = false;
                 self.snapshot = Some(*snapshot);
+                None
+            }
+            Ok(SessionEvent::Refreshing) => {
+                self.refreshing = true;
                 None
             }
             Ok(SessionEvent::Updated(update)) => {
@@ -2720,7 +2730,10 @@ impl Reader {
         if self.unreachable.borrow().is_some() {
             return Some(Cut::Unreachable);
         }
-        (*self.behind.borrow()).map(Cut::Behind)
+        if let Some(behind) = *self.behind.borrow() {
+            return Some(Cut::Behind(behind));
+        }
+        self.refreshing.then_some(Cut::Refreshing)
     }
 
     fn show_frame(&self) {
@@ -2884,6 +2897,7 @@ mod tests {
                     initial_recovery_backoff: backoff,
                     max_recovery_backoff: backoff,
                     attachment_fetch_timeout: SHOWN_WITHIN,
+                    session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
                 },
             ),
             try_now,
@@ -2898,6 +2912,7 @@ mod tests {
             delivering: watch::channel(DeliveryOffer::default()).0,
             running_under: watch::channel(None).0,
             parked: None,
+            refreshing: false,
             pacing: Pacing {
                 initial_backoff: backoff,
                 max_backoff: backoff,

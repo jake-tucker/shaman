@@ -963,6 +963,7 @@ async fn wait_for_session_snapshot(
             {
                 SessionEvent::Snapshot(snapshot) => snapshot.revision.0,
                 SessionEvent::Updated(update) => update.revision.0,
+                SessionEvent::Refreshing => observed_revision,
             };
         }
     })

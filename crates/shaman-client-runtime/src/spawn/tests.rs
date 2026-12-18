@@ -58,6 +58,7 @@ async fn a_session_withheld_is_subscribed_to_once_it_is_allowed() {
             initial_recovery_backoff: backoff,
             max_recovery_backoff: backoff,
             attachment_fetch_timeout: backoff,
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
     );
     let (arrivals, mut arrived) = tokio::sync::mpsc::unbounded_channel();
@@ -190,6 +191,7 @@ async fn a_preparation_refused_for_what_is_not_allowed_is_forbidden_and_says_so(
             initial_recovery_backoff: std::time::Duration::from_millis(1),
             max_recovery_backoff: std::time::Duration::from_millis(1),
             attachment_fetch_timeout: std::time::Duration::from_secs(5),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
     );
     let (sender, mut arrived) = tokio::sync::mpsc::unbounded_channel();
@@ -561,6 +563,7 @@ async fn a_refused_promotion_says_why() {
                 initial_recovery_backoff: std::time::Duration::from_millis(1),
                 max_recovery_backoff: std::time::Duration::from_millis(1),
                 attachment_fetch_timeout: std::time::Duration::from_secs(5),
+                session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
             },
         );
         let session_id = SessionId::new();
@@ -618,6 +621,7 @@ async fn a_queued_prompt_a_remote_does_not_let_go_of_says_why() {
                 initial_recovery_backoff: std::time::Duration::from_millis(1),
                 max_recovery_backoff: std::time::Duration::from_millis(1),
                 attachment_fetch_timeout: std::time::Duration::from_secs(5),
+                session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
             },
         );
         let (SubmissionResult::OperationFailed { error, .. }

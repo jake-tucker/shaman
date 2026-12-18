@@ -653,6 +653,7 @@ impl Remote {
                     initial_recovery_backoff: Duration::from_millis(5),
                     max_recovery_backoff: Duration::from_millis(5),
                     attachment_fetch_timeout: Duration::from_secs(5),
+                    session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
                 },
             ),
             asked,
@@ -855,6 +856,7 @@ async fn a_session_whose_tree_could_not_be_read_joins_it_once_another_reads_it()
             initial_recovery_backoff: Duration::from_millis(5),
             max_recovery_backoff: Duration::from_millis(5),
             attachment_fetch_timeout: Duration::from_secs(5),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
     );
     let remote = Remote::new(tree(top, vec![child.clone()]));

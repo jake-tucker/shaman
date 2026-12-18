@@ -609,13 +609,18 @@ pub(crate) fn frame_of(
     };
     // Delegations queued behind a Subagent's work are said on its bar.
     let delegations = queued_words(snapshot.map_or(0, |snapshot| snapshot.queued_delegations));
+    let refreshing = cut == Some(Cut::Refreshing);
     let bar = bar.map(|bar| Bar {
         words: match &delegations {
             None => bar.words,
             Some(queued) => format!("{} · {queued}", bar.words),
         },
+        // While refreshing a single stalled stream, freeze elapsed time so
+        // stale timers do not keep ticking and disable Stop until a fresh
+        // snapshot arrives (ADR-0123, Spec #1168, #1187).
+        since: bar.since.filter(|_| !refreshing),
         // Nor are its Watches stopped where it may not be worked with.
-        stop: bar.stop.filter(|_| operates),
+        stop: bar.stop.filter(|_| operates && !refreshing),
         ..bar
     });
     SessionFrame {
@@ -629,15 +634,25 @@ pub(crate) fn frame_of(
         bar,
         composer,
         // One not read says why where its conversation would be, and a
-        // Subagent's takes no Prompt, so it says only that it is stale.
+        // Subagent's takes no Prompt, so it says only that it is stale or
+        // refreshing.
         withheld: if subagent {
-            listed.access.why_stale().filter(|_| snapshot.is_some())
+            if refreshing {
+                Some(cut_line(Cut::Refreshing, listed))
+            } else {
+                listed.access.why_stale().filter(|_| snapshot.is_some())
+            }
         } else if operates {
             None
         } else {
             withheld_line(listed, snapshot, cut)
         },
-        queued: queued(snapshot, local, steers && above.is_none(), operates),
+        queued: queued(
+            snapshot,
+            local,
+            steers && above.is_none(),
+            operates && !refreshing,
+        ),
         intervention,
         tree: tree.button.clone(),
         watch_controls: snapshot
@@ -958,6 +973,9 @@ pub(crate) enum Cut {
     /// Its Origin and the phone no longer work together, until the side
     /// behind is updated.
     Behind(Behind),
+    /// This single Session stream fell silent past its silence timeout
+    /// (including keepalives) and is refreshing from a fresh snapshot.
+    Refreshing,
 }
 
 /// Said above the composer while `cut` keeps the Session apart, naming its
@@ -969,6 +987,7 @@ fn cut_line(cut: Cut, listed: &Listed) -> String {
             format!("{named} is unreachable. Nothing sent goes anywhere until it answers.")
         }
         Cut::Behind(behind) => behind.composer_line(named),
+        Cut::Refreshing => "Refreshing session".to_owned(),
     }
 }
 

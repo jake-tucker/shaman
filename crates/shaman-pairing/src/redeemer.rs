@@ -44,10 +44,12 @@ use super::{
     STREAMS_AT_ONCE, StagedDirectWay, StagedWay, StoredDirectWays, ToldOffer, TransportSupport,
     WslTransport, author_header,
     client::{
-        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, DeliveryDecision,
-        DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient, PinnedTls,
-        PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
-        dial_enrollment_staged, first_answer, first_answer_staged_with_policy, next_observation,
+        Answer, AnswerBody, Answered, AttemptFailures, CheckedConnection, ConnectionHealthResult,
+        DeliveryDecision, DeliveryPolicy, DirectProxies, Following, NoAnswer, PairingHttpClient,
+        PinnedTls, PrimaryUnreached, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer,
+        dial_enrollment_staged, first_answer, first_answer_staged_for_health,
+        first_answer_staged_with_policy, next_observation, staged_winner_identity,
+        verify_connection_health,
     },
     compression::{self, Gunzipped},
     discovery::{DiscoveryInstance, DiscoverySecret},
@@ -289,6 +291,29 @@ impl RemoteProbe {
     }
 }
 
+/// Outcome of handling a path or network change for a paired Remote
+/// (Spec #1168 Phase 2, ADR-0121, #1187).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectionRecoveryOutcome {
+    /// A surviving validated path on the same connection remains usable; no
+    /// connection replacement, publisher fencing, or resubscription occurred.
+    SameConnectionSurvived,
+    /// An ordinary connection replacement proved a fresh connection (fresh
+    /// pinned PQ mTLS 1.3 + compatible authenticated `GET /health` on that
+    /// exact connection), fenced old publishers locally (including the pairing
+    /// feed), retired old standing connections while keeping in-flight requests
+    /// where started, and notified attached subscriptions to reopen.
+    Replaced {
+        epoch: u64,
+        way: Way,
+        health: Box<PairingHealth>,
+    },
+    /// The replacement attempt was fenced as superseded (identity epoch,
+    /// network generation, pairing/client change, revocation, or disabled way)
+    /// and its candidate connection was released cleanly.
+    StaleSuperseded,
+}
+
 /// What checking the connections a Remote is asked over found: how many
 /// answered and are kept, how many stood silent and were given up, and how
 /// many were still being made and were abandoned, each failing whatever
@@ -376,6 +401,11 @@ pub struct Redeemer {
     /// streams: once a newer stream opens for a pairing, delayed lines from an
     /// earlier stream cannot overwrite ways, suspension, grant, or discovery.
     update_stream_generations: Arc<StdMutex<HashMap<PairingKey, u64>>>,
+    /// Per-pairing monotonic ordinary connection-replacement epoch watched by
+    /// attached subscriptions (`PairingTransport`) so every subscription fences
+    /// its old publisher locally before resubscribing on the replacement
+    /// connection (Spec #1168, #1187).
+    connection_changes: Arc<StdMutex<HashMap<PairingKey, watch::Sender<u64>>>>,
     /// Latest independent [`TransportSupport`] advertised per pairing over
     /// authenticated `PairingUpdate` snapshots (memory-only, separate from
     /// grants, cleared on removal/replacement/identity reset).
@@ -384,6 +414,9 @@ pub struct Redeemer {
     /// The pinned-key TLS each Remote is asked through, by the Remote's
     /// name, kept from one client to the next rather than built for each.
     remote_tls: Arc<StdMutex<HashMap<String, KeptTls>>>,
+    /// Pairings for which `hooks.refused` has already fired so concurrent or
+    /// repeated authenticated 401s on the same pairing never double-notify.
+    revoked_notified: Arc<StdMutex<HashSet<PairingKey>>>,
     /// The Pairings this Server is removing: asked to withdraw, their records
     /// yet to go. What such a Remote refuses meanwhile is its having done as
     /// asked, and never its removing this Server.
@@ -483,9 +516,11 @@ impl Redeemer {
             identity_epoch: Arc::default(),
             network_generation: Arc::default(),
             update_stream_generations: Arc::default(),
+            connection_changes: Arc::default(),
             latest_transport_support: Arc::default(),
             remote_clients: Arc::default(),
             remote_tls: Arc::default(),
+            revoked_notified: Arc::default(),
             withdrawing: Arc::default(),
             awaiting: Arc::default(),
             awaited_at_once: AWAITED_AT_ONCE,
@@ -1046,6 +1081,24 @@ impl Redeemer {
                 _ => None,
             })
             .collect();
+        let active_direct_ips: HashSet<std::net::SocketAddr> = stored
+            .remote
+            .ways
+            .iter()
+            .filter_map(|way| match way {
+                Way::Direct(addr) => Some(*addr),
+                _ => None,
+            })
+            .collect();
+        let active_relays: HashSet<String> = stored
+            .remote
+            .ways
+            .iter()
+            .filter_map(|way| match way {
+                Way::Relay(relay) => Some(relay.clone()),
+                _ => None,
+            })
+            .collect();
         let direct_candidates_changed = after_direct_candidates != before_direct_candidates;
         let direct_suspended = stored.direct_ways.is_suspended();
         *followed = stored.clone();
@@ -1101,22 +1154,28 @@ impl Redeemer {
             self.schedule_told_store();
         }
 
-        // Handle active direct retry lifecycle:
-        // - On `Closed` (`direct_suspended`), immediately cancel any in-flight
-        //   retry, clear any queued `pending_offer`, and drop any ephemeral
-        //   standing hostname/LAN connection so suspended manual ways are never
-        //   dialled.
-        // - Otherwise prune withdrawn standing hostname connections and, when
-        //   active direct candidates changed (IPs or hostnames) during active
-        //   Relay use, coalesce one bounded active direct retry racing recent
-        //   successes and fresh LAN matches ahead of unproven ways.
+        // Handle active direct retry lifecycle and immediate disabled-way cuts:
+        // - Immediately cut any disabled direct IP, hostname, LAN, or relay
+        //   connection while preserving independent permitted paths (Spec #1168,
+        //   ADR-0121, #1187).
+        // - On `Closed` (`direct_suspended`), also cancel any in-flight retry
+        //   and clear any queued `pending_offer` so suspended manual ways are
+        //   never dialled.
+        // - Otherwise, when active direct candidates changed (IPs or hostnames)
+        //   during active Relay use, coalesce one bounded active direct retry
+        //   racing recent successes and fresh LAN matches ahead of unproven ways.
         let direct_retry_triggered = if let Some(strong_client) = fence.client.upgrade() {
             if direct_suspended {
-                strong_client.cancel_direct_retry(true);
+                strong_client.cut_disabled_ways(
+                    true,
+                    &active_direct_ips,
+                    &active_hostname_keys,
+                    &active_relays,
+                );
                 false
             } else {
                 let triggered = if direct_candidates_changed {
-                    let active_relays: Vec<Way> = dialling_ways
+                    let active_relays_vec: Vec<Way> = dialling_ways
                         .iter()
                         .filter(|way| matches!(way, Way::Relay(_)))
                         .cloned()
@@ -1131,7 +1190,7 @@ impl Redeemer {
                     strong_client.retry_direct_on_changed_offer_with_lan(
                         crate::ChangedOfferRetryRequest {
                             dial_input,
-                            relayed: active_relays,
+                            relayed: active_relays_vec,
                             protocol: self.protocol,
                             resolver: Arc::clone(&self.host_resolver),
                             limits: self.direct_dial_limits,
@@ -1141,9 +1200,16 @@ impl Redeemer {
                 } else {
                     false
                 };
-                // Prune withdrawn standing hostnames AFTER `retry_direct_on_changed_offer_with_lan`
-                // has atomically superseded or cancelled any in-flight retry pass (#507).
-                strong_client.prune_standing_hostname(&active_hostname_keys);
+                // Cut disabled direct IPs, withdrawn hostnames, and withdrawn
+                // relays AFTER `retry_direct_on_changed_offer_with_lan` has
+                // atomically superseded or cancelled any in-flight retry pass
+                // (#507, #1187), preserving independent permitted paths.
+                strong_client.cut_disabled_ways(
+                    false,
+                    &active_direct_ips,
+                    &active_hostname_keys,
+                    &active_relays,
+                );
                 triggered
             }
         } else {
@@ -1206,6 +1272,223 @@ impl Redeemer {
         changed
     }
 
+    /// Synchronously advances the `PairingUpdate` stream generation fence for
+    /// `remote` so any delayed line from an earlier pairing feed is rejected
+    /// locally before a replacement feed opens (Spec #1168, #1187).
+    pub fn fence_update_stream(&self, remote: &StoredRemote) -> u64 {
+        self.bump_update_stream_generation(PairingKey::of(remote))
+    }
+
+    fn bump_update_stream_generation(&self, key: PairingKey) -> u64 {
+        let mut gens = self
+            .update_stream_generations
+            .lock()
+            .expect("update stream generation lock is not poisoned");
+        let entry = gens.entry(key).or_default();
+        *entry = entry.wrapping_add(1);
+        if *entry == 0 {
+            *entry = 1;
+        }
+        *entry
+    }
+
+    /// Subscribes to ordinary connection-replacement epochs for the committed
+    /// Remote currently named `name`. Every replacement increments the watched
+    /// epoch after fencing old publishers locally and installing the freshly
+    /// proven replacement connection.
+    pub fn subscribe_connection_changes(&self, name: &str) -> Option<watch::Receiver<u64>> {
+        let remote = self.stored_remote(name).ok()?;
+        let key = PairingKey::of(&remote);
+        let mut changes = self
+            .connection_changes
+            .lock()
+            .expect("connection changes lock is not poisoned");
+        let sender = changes.entry(key).or_insert_with(|| watch::Sender::new(0));
+        Some(sender.subscribe())
+    }
+
+    fn bump_connection_epoch(&self, key: PairingKey) -> u64 {
+        let mut changes = self
+            .connection_changes
+            .lock()
+            .expect("connection changes lock is not poisoned");
+        let sender = changes.entry(key).or_insert_with(|| watch::Sender::new(0));
+        let mut next = 0;
+        sender.send_modify(|epoch| {
+            *epoch = epoch.wrapping_add(1);
+            next = *epoch;
+        });
+        next
+    }
+
+    /// Records that a surviving validated path on the same connection remains
+    /// usable for `name`. Never replaces the connection, fences publishers, or
+    /// forces subscriptions to reopen (Spec #1168, ADR-0121, #1187).
+    pub fn note_surviving_connection(&self, _name: &str) -> ConnectionRecoveryOutcome {
+        ConnectionRecoveryOutcome::SameConnectionSurvived
+    }
+
+    /// Performs ordinary connection replacement for Remote `name`:
+    /// 1. Dials a fresh connection over currently permitted ways.
+    /// 2. Requires fresh pinned PQ mTLS 1.3 proof and compatible authenticated
+    ///    `GET /health` on that exact connection (accepting paused peers).
+    /// 3. Re-checks identity, network, pairing, client, and way fences before
+    ///    promotion (releasing stale candidates cleanly).
+    /// 4. Fences old publishers locally FIRST (including the pairing feed),
+    ///    without blocking on any vanished producer.
+    /// 5. Installs the proven replacement connection and retires old standing
+    ///    connections without aborting already in-flight requests on them.
+    /// 6. Reopens the single authoritative pairing feed and notifies attached
+    ///    subscriptions to reopen on the replacement connection.
+    pub async fn replace_connection(
+        &self,
+        name: &str,
+        expected_network_generation: Option<u64>,
+    ) -> std::result::Result<ConnectionRecoveryOutcome, PairingFailure> {
+        let identity_epoch = self.identity_epoch.load(Ordering::Acquire);
+        let net_gen = self.network_generation.load(Ordering::Acquire);
+        if expected_network_generation.is_some_and(|expected| expected != net_gen) {
+            return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
+        }
+        let remote = self.stored_remote(name)?;
+        let key = PairingKey::of(&remote);
+        if self.is_withdrawing(&remote) {
+            return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
+        }
+        let client = self.pairing_client(&remote).await?;
+        let input = self.staged_dial_input_for(&remote);
+        let permits =
+            client.direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
+        let mut winner = match crate::dial_staged_input_with_permits(
+            input,
+            client.tls.clone(),
+            client.dialer.clone(),
+            Arc::clone(&self.host_resolver),
+            self.direct_dial_limits,
+            crate::Wanted(client.interest.subscribe()),
+            Some(permits),
+        )
+        .await
+        {
+            Ok(winner) => winner,
+            Err(failed) => return Err(remote_unreached_failure(&failed.failures)),
+        };
+
+        let (way, _direct_key) = staged_winner_identity(&winner);
+        let server = winner.carrier.server.clone();
+        let observation = client.next_observation();
+        let health = match verify_connection_health(
+            &winner.carrier,
+            self.protocol,
+            self.timings.handshake_timeout,
+        )
+        .await
+        {
+            ConnectionHealthResult::Compatible(health) => health,
+            ConnectionHealthResult::Revoked => {
+                winner.carrier.give_up();
+                return Err(self.handle_health_revocation(&remote, &server, way, observation));
+            }
+            ConnectionHealthResult::Incompatible(behind) => {
+                winner.carrier.give_up();
+                let status = match behind {
+                    Behind::Peer => RemoteStatus::Ahead,
+                    Behind::Server => RemoteStatus::Behind,
+                };
+                self.answered(&remote, &client, way, None, status, observation);
+                return Err(behind.refusal());
+            }
+            ConnectionHealthResult::Failed => {
+                winner.carrier.give_up();
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Replacement connection failed compatible health verification",
+                ));
+            }
+        };
+
+        // Re-verify every fence before promotion so a stale or superseded
+        // replacement can never clobber a newer network/identity/pairing/way.
+        let current_remote = {
+            if self.identity_epoch.load(Ordering::Acquire) != identity_epoch
+                || self.network_generation.load(Ordering::Acquire) != net_gen
+                || self.is_withdrawing(&remote)
+            {
+                winner.carrier.give_up();
+                return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
+            }
+            let clients = self
+                .remote_clients
+                .lock()
+                .expect("Remote client lock is not poisoned");
+            let remotes = self
+                .remotes
+                .read()
+                .expect("Remote record lock is not poisoned");
+            let Some(stored) = remotes.iter().find(|stored| {
+                !stored.uncommitted
+                    && stored.server_pin == key.0
+                    && stored.generation == key.1
+                    && stored.remote.status != RemoteStatus::Revoked
+            }) else {
+                winner.carrier.give_up();
+                return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
+            };
+            let client_current = clients
+                .get(&stored.remote.name)
+                .and_then(Weak::upgrade)
+                .is_some_and(|current| Arc::ptr_eq(&current, &client));
+            if !client_current
+                || !stored_allows_winner(stored, &winner, self.timings.direct_address_policy)
+            {
+                winner.carrier.give_up();
+                return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
+            }
+            stored.clone()
+        };
+
+        winner.carrier.verified_health = Some(Arc::new((*health).clone()));
+
+        // Fence old publishers locally BEFORE installing and resubscribing:
+        // advance update stream generation and cancel/abort any old pairing
+        // feed task without waiting on a vanished producer.
+        self.bump_update_stream_generation(key);
+        client.fence_pairing_feed();
+
+        // Install the proven replacement carrier for new traffic while retiring
+        // old standing connections so in-flight ordinary requests finish where
+        // they started.
+        let (installed_way, installed_direct_key, _) = client.install_replaced_winner(winner);
+
+        // Apply the freshly proven replacement `/health` grant immediately now
+        // that the old pairing feed is fenced and before the replacement feed
+        // opens, so an update delivered on the old feed mid-dial cannot shadow
+        // the replacement connection's live grant.
+        let told_after_fence = self.grant_told_epoch(&current_remote);
+        let grant = health.grant.grant_spoken_at(health.protocol_version);
+        if self.record_remote_connection(
+            &current_remote,
+            RemoteStatus::Available,
+            installed_way.clone(),
+            installed_direct_key,
+            observation,
+        ) {
+            self.take_up_grant(&current_remote, grant, told_after_fence);
+        }
+
+        // Start the single replacement pairing feed over the new connection.
+        self.keep_up_with(&current_remote, &client);
+
+        // Notify every attached subscription to fence its old publisher locally
+        // and resubscribe on the replacement connection.
+        let epoch = self.bump_connection_epoch(key);
+        Ok(ConnectionRecoveryOutcome::Replaced {
+            epoch,
+            way: installed_way,
+            health,
+        })
+    }
+
     /// Consumes the authenticated NDJSON `GET /v1/pairing/updates` stream over
     /// `client`, validating every snapshot within the 64 KiB line bound,
     /// enforcing all seven fence axes, reconciling direct/relay/grant/
@@ -1215,6 +1498,16 @@ impl Redeemer {
         &self,
         remote: &mut StoredRemote,
         client: Arc<PairingHttpClient>,
+    ) -> Followed {
+        self.follow_staged_pairing_updates_cancellable(remote, client, None)
+            .await
+    }
+
+    async fn follow_staged_pairing_updates_cancellable(
+        &self,
+        remote: &mut StoredRemote,
+        client: Arc<PairingHttpClient>,
+        mut cancel: Option<watch::Receiver<()>>,
     ) -> Followed {
         let protocol = self.protocol;
         let held = Arc::downgrade(&client);
@@ -1284,9 +1577,17 @@ impl Redeemer {
 
         drop(client);
         let mut pairings = self.pairing_changes();
+        let cancelled = async move {
+            match cancel.as_mut() {
+                Some(rx) => while rx.changed().await.is_ok() {},
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancelled);
         loop {
             tokio::select! {
                 biased;
+                () = &mut cancelled => return Followed::LetGo,
                 () = async { while interest.changed().await.is_ok() {} } => return Followed::LetGo,
                 changed = pairings.changed() => {
                     if changed.is_err() || !self.still_followed(remote, &held) {
@@ -2114,7 +2415,14 @@ impl Redeemer {
         if self.is_withdrawing(remote) {
             return;
         }
-        self.hooked(|hooks| hooks.refused(self, remote.server_pin));
+        let first = self
+            .revoked_notified
+            .lock()
+            .expect("revoked notified lock is not poisoned")
+            .insert(PairingKey::of(remote));
+        if first {
+            self.hooked(|hooks| hooks.refused(self, remote.server_pin));
+        }
     }
 
     /// Allocates the next monotonic observation sequence number for fencing
@@ -2496,6 +2804,7 @@ impl Redeemer {
             .map_err(internal_pairing_failure)?;
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
+            health_protocol: Some(self.protocol),
             observations: Arc::clone(&self.observations),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
@@ -2828,12 +3137,21 @@ impl Redeemer {
             request.headers_mut().extend(protocol.stated());
             request
         };
-        let withdrawal = self.ask_remote_staged(remote, &client, asking, |answer| async move {
-            match answer {
-                Ok(response) if response.status().is_success() => WayAttempt::Answered(()),
-                Ok(_) | Err(_) => WayAttempt::TryNext,
-            }
-        });
+        let input = self.staged_dial_input_for(remote);
+        let withdrawal = first_answer_staged_for_health(
+            &client,
+            &input,
+            &self.host_resolver,
+            self.direct_dial_limits,
+            asking,
+            |answer| async move {
+                match answer {
+                    Ok(response) if response.status().is_success() => WayAttempt::Answered(()),
+                    Ok(_) | Err(_) => WayAttempt::TryNext,
+                }
+            },
+            |_| false,
+        );
         matches!(
             tokio::time::timeout(self.timings.withdrawal_timeout, withdrawal).await,
             Ok(Ok(_))
@@ -2943,10 +3261,14 @@ impl Redeemer {
     /// again, so a pinned client must not outlive the record it was built
     /// from.
     fn forget_client(&self, name: &str) {
-        self.remote_clients
+        let removed = self
+            .remote_clients
             .lock()
             .expect("Remote client lock is not poisoned")
             .remove(name);
+        if let Some(client) = removed.and_then(|weak| weak.upgrade()) {
+            client.give_up_all_standing();
+        }
         self.remote_tls
             .lock()
             .expect("Remote TLS lock is not poisoned")
@@ -2966,6 +3288,14 @@ impl Redeemer {
         self.update_stream_generations
             .lock()
             .expect("update stream generation lock is not poisoned")
+            .remove(&key);
+        self.connection_changes
+            .lock()
+            .expect("connection changes lock is not poisoned")
+            .remove(&key);
+        self.revoked_notified
+            .lock()
+            .expect("revoked notified lock is not poisoned")
             .remove(&key);
         self.latest_transport_support
             .lock()
@@ -3249,16 +3579,28 @@ impl Redeemer {
         let revoked =
             self.record_remote_state(remote, RemoteStatus::Revoked, way, None, observation);
         if revoked {
+            let key = PairingKey::of(remote);
+            self.bump_update_stream_generation(key);
+            if let Some(client) = self
+                .remote_clients
+                .lock()
+                .expect("Remote client lock is not poisoned")
+                .values()
+                .filter_map(Weak::upgrade)
+                .find(|client| client.pins(key.0, key.1))
+            {
+                client.give_up_all_standing();
+            }
             self.discovery
                 .lock()
                 .expect("Remote discovery store lock is not poisoned")
-                .revoke_pairing_best_effort(PairingKey::of(remote));
+                .revoke_pairing_best_effort(key);
             self.lan_discovery_cache
                 .on_remote_membership_change(remote.server_pin, remote.generation);
             self.recovered_lan_clients
                 .lock()
                 .expect("recovered LAN clients lock is not poisoned")
-                .remove(&PairingKey::of(remote));
+                .remove(&key);
             self.note_discovery_eligibility_change();
         }
         revoked
@@ -3294,10 +3636,27 @@ impl Redeemer {
         if !client.begin_following() {
             return;
         }
-        tokio::spawn(self.clone().keep_up(remote.clone(), client.clone()));
+        let (cancel_tx, cancel_rx) = watch::channel(());
+        let handle = tokio::spawn(
+            self.clone()
+                .keep_up(remote.clone(), client.clone(), cancel_rx),
+        );
+        let mut slot = client
+            .pairing_feed
+            .lock()
+            .expect("pairing feed slot lock is not poisoned");
+        drop(slot.cancel.replace(cancel_tx));
+        if let Some(old_task) = slot.task.replace(handle.abort_handle()) {
+            old_task.abort();
+        }
     }
 
-    async fn keep_up(self, mut remote: StoredRemote, client: Arc<PairingHttpClient>) {
+    async fn keep_up(
+        self,
+        mut remote: StoredRemote,
+        client: Arc<PairingHttpClient>,
+        cancel: watch::Receiver<()>,
+    ) {
         let held = Arc::downgrade(&client);
         let mut asking = Some(client);
         while let Some(client) = asking.take() {
@@ -3306,7 +3665,11 @@ impl Redeemer {
                 return;
             }
             match self
-                .follow_staged_pairing_updates(&mut remote, client)
+                .follow_staged_pairing_updates_cancellable(
+                    &mut remote,
+                    client,
+                    Some(cancel.clone()),
+                )
                 .await
             {
                 Followed::LetGo => return,
@@ -3682,12 +4045,11 @@ impl Redeemer {
             Revoked,
         }
         let input = self.staged_dial_input_for(remote);
-        let answered = first_answer_staged_with_policy(
+        let answered = first_answer_staged_for_health(
             &client,
             &input,
             &self.host_resolver,
             self.direct_dial_limits,
-            DeliveryPolicy::Repeatable,
             asking,
             |answer| async {
                 match answer {
@@ -3747,10 +4109,23 @@ impl Redeemer {
                     Ok(_) | Err(_) => WayAttempt::TryNext,
                 }
             },
+            |answer| {
+                matches!(
+                    answer,
+                    ProbeAnswer::Health { health, .. } if health.status == RemoteStatus::Available
+                )
+            },
         )
         .await
         .map_err(|no_answer| match no_answer {
             NoAnswer::Refused(failure) => ProbeConnectionError::Failure(failure),
+            NoAnswer::Revoked { .. } => ProbeConnectionError::Failure(PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Remote refused this Server's key",
+            )),
+            NoAnswer::Incompatible { behind, .. } => {
+                ProbeConnectionError::Failure(behind.refusal())
+            }
             NoAnswer::Uncertain => ProbeConnectionError::Failure(undelivered_or_lost(false)),
             NoAnswer::Unreached(failures) => ProbeConnectionError::Unreached(failures),
         })?;
@@ -3856,6 +4231,7 @@ impl Redeemer {
             .map_err(internal_pairing_failure)?;
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
+            health_protocol: Some(self.protocol),
             observations: Arc::clone(&self.observations),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
@@ -4302,6 +4678,39 @@ impl Redeemer {
         .await
     }
 
+    fn handle_health_revocation(
+        &self,
+        remote: &StoredRemote,
+        server: &AuthenticatedServerConnection,
+        way: Way,
+        observation: u64,
+    ) -> PairingFailure {
+        if self.is_withdrawing(remote) {
+            return Self::removed_here();
+        }
+        if self.record_authenticated_revocation(remote, server, Some(way), observation) {
+            self.refused_by(remote);
+            return PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Remote refused this Server's key",
+            );
+        }
+        if self.is_withdrawing(remote) {
+            return Self::removed_here();
+        }
+        if self.current_pairing_status(remote) == Some(RemoteStatus::Revoked) {
+            self.refused_by(remote);
+            return PairingFailure::new(
+                SessionErrorCode::PairingAuthenticationFailed,
+                "Remote refused this Server's key",
+            );
+        }
+        PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "Remote authentication response was superseded",
+        )
+    }
+
     async fn ask_remote_staged_with_policy<T, F, Fut>(
         &self,
         remote: &StoredRemote,
@@ -4328,9 +4737,84 @@ impl Redeemer {
         {
             Ok(answered) => Ok(answered),
             Err(NoAnswer::Refused(failure)) => Err(failure),
-            Err(NoAnswer::Uncertain) => Err(undelivered_or_lost(false)),
-            Err(NoAnswer::Unreached(failures)) => Err(remote_unreached_failure(&failures)),
+            Err(NoAnswer::Revoked {
+                way,
+                server,
+                observation,
+            }) => Err(self.handle_health_revocation(remote, &server, way, observation)),
+            Err(NoAnswer::Incompatible {
+                way,
+                behind,
+                observation,
+                ..
+            }) => {
+                let status = match behind {
+                    Behind::Peer => RemoteStatus::Ahead,
+                    Behind::Server => RemoteStatus::Behind,
+                };
+                self.record_remote_connection(remote, status, way, None, observation);
+                Err(behind.refusal())
+            }
+            Err(NoAnswer::Uncertain) => {
+                if self.is_withdrawing(remote) {
+                    Err(Self::removed_here())
+                } else if self.current_pairing_status(remote) == Some(RemoteStatus::Revoked) {
+                    Err(PairingFailure::new(
+                        SessionErrorCode::PairingAuthenticationFailed,
+                        "Remote refused this Server's key",
+                    ))
+                } else {
+                    Err(undelivered_or_lost(false))
+                }
+            }
+            Err(NoAnswer::Unreached(failures)) => {
+                if self.is_withdrawing(remote) {
+                    Err(Self::removed_here())
+                } else if self.current_pairing_status(remote) == Some(RemoteStatus::Revoked) {
+                    Err(PairingFailure::new(
+                        SessionErrorCode::PairingAuthenticationFailed,
+                        "Remote refused this Server's key",
+                    ))
+                } else {
+                    Err(remote_unreached_failure(&failures))
+                }
+            }
         }
+    }
+}
+
+fn stored_allows_winner(
+    stored: &StoredRemote,
+    winner: &crate::StagedDialWinner,
+    policy: DirectAddressPolicy,
+) -> bool {
+    if winner.lan_candidate.is_some() {
+        return !stored.direct_ways_suspended();
+    }
+    match &winner.way {
+        StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+            !stored.direct_ways_suspended()
+                && stored
+                    .staged_dialling_order(policy)
+                    .iter()
+                    .any(|way| matches!(way, StagedWay::Direct(StagedDirectWay::Ip(w)) if w.key() == ip.key()))
+        }
+        StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+            !stored.direct_ways_suspended()
+                && stored.staged_dialling_order(policy).iter().any(|way| {
+                    matches!(way, StagedWay::Direct(StagedDirectWay::Hostname(w)) if w.key() == host.key())
+                })
+        }
+        StagedWay::Wsl { port } => stored
+            .remote
+            .ways
+            .iter()
+            .any(|way| matches!(way, Way::Wsl { port: p } if p == port)),
+        StagedWay::Relay(relay) => stored
+            .remote
+            .ways
+            .iter()
+            .any(|way| matches!(way, Way::Relay(r) if r == relay)),
     }
 }
 
@@ -5887,6 +6371,19 @@ mod tests {
                     PAIRING_PROTOCOL_HEADER,
                     PairingProtocol::CURRENT.header_value(),
                 );
+                if path == "/health" {
+                    let body = serde_json::json!({
+                        "protocol_version": PairingProtocol::CURRENT.version,
+                    });
+                    return answer
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap()
+                        .map(|body| {
+                            body.map_err(|never| -> BoxError { match never {} })
+                                .boxed_unsync()
+                        });
+                }
                 let _ = seen.send(request.headers().clone());
                 if !path.starts_with(PEER_API_PREFIX) {
                     let answer = answer
@@ -7180,6 +7677,15 @@ mod tests {
                             PAIRING_PROTOCOL_HEADER,
                             PairingProtocol::CURRENT.header_value(),
                         );
+                        if request.uri().path() == "/health" {
+                            let body = serde_json::json!({
+                                "protocol_version": PairingProtocol::CURRENT.version,
+                            });
+                            return base
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap();
+                        }
                         if !request.uri().path().starts_with(PEER_API_PREFIX) {
                             return base
                                 .status(StatusCode::NOT_FOUND)
@@ -7800,6 +8306,15 @@ mod tests {
                         PAIRING_PROTOCOL_HEADER,
                         PairingProtocol::CURRENT.header_value(),
                     );
+                    if request.uri().path() == "/health" {
+                        let body = serde_json::json!({
+                            "protocol_version": PairingProtocol::CURRENT.version,
+                        });
+                        return base
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.to_string())))
+                            .unwrap();
+                    }
                     if !request.uri().path().starts_with(PEER_API_PREFIX) {
                         return base
                             .status(StatusCode::NOT_FOUND)

@@ -16,7 +16,10 @@ use crate::protocol::{
 use crate::{
     RecoveryBackoff, SessionEvent,
     remote_connection::{self, Parking, RemoteConnectionFailure},
-    transport::{self, BodyError, Transport, TransportResponse, TryNow},
+    transport::{
+        self, BodyError, ConnectionChanges, PublisherFence, PublisherPermit, Transport,
+        TransportResponse, TryNow,
+    },
 };
 
 #[derive(Debug, Eq, PartialEq)]
@@ -184,16 +187,20 @@ impl SessionSubscription {
     }
 
     /// The Session's stream as `transport` opens it, opened again whenever
-    /// it drops, and sooner where the transport says to try now. It ends
-    /// once the transport says it never will be again, as a loopback
-    /// transport bound to a local Server since replaced does.
+    /// it drops, when the underlying ordinary connection is replaced, when a
+    /// single stream falls silent past `silence_timeout` (including keepalives),
+    /// and sooner where the transport says to try now. It ends once the
+    /// transport says it never will be again, as a loopback transport bound to
+    /// a local Server since replaced does.
     pub(crate) async fn open_attached(
         transport: Arc<dyn Transport>,
         session_id: SessionId,
         initial_backoff: Duration,
         max_backoff: Duration,
+        silence_timeout: Duration,
     ) -> Result<Self> {
         let try_now = transport.try_now();
+        let connection_replaced = transport.connection_replaced();
         let response = open_response(transport.as_ref(), session_id)
             .await
             .map_err(|error| error.unwrap_or_else(SessionStreamError::replaced))
@@ -202,10 +209,12 @@ impl SessionSubscription {
         let task = tokio::spawn(run_attached(
             transport,
             try_now,
+            connection_replaced,
             session_id,
             response,
             events_tx,
             RecoveryBackoff::new(initial_backoff, max_backoff),
+            silence_timeout,
         ));
         Ok(Self {
             events: events_rx,
@@ -294,6 +303,18 @@ enum StreamOutcome {
     Disconnected {
         hydrated: bool,
     },
+    /// The underlying ordinary connection was replaced; the old publisher has
+    /// already been fenced locally and the stream dropped so reopening starts
+    /// immediately on the replacement connection.
+    Replaced {
+        hydrated: bool,
+    },
+    /// This single Session stream went silent past `silence_timeout` (including
+    /// keepalives); the old publisher has been fenced locally and dropped so
+    /// this stream refreshes from a fresh snapshot without touching siblings.
+    Stalled {
+        hydrated: bool,
+    },
     ReceiverClosed,
     Failed {
         error: SessionStreamError,
@@ -311,20 +332,40 @@ async fn consume_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_attached(
     transport: Arc<dyn Transport>,
     mut try_now: TryNow,
+    mut connection_replaced: ConnectionChanges,
     session_id: SessionId,
     initial_response: TransportResponse,
     events: mpsc::Sender<Result<SessionEvent, SessionStreamError>>,
     mut backoff: RecoveryBackoff,
+    silence_timeout: Duration,
 ) {
+    let fence = PublisherFence::new();
     let mut response = Some(initial_response);
     let mut parking = Parking::default();
+    let mut ever_hydrated = false;
+    let mut refreshing = false;
     loop {
+        if events.is_closed() {
+            return;
+        }
         let next_response = match response.take() {
             Some(response) => Ok(response),
-            None => open_response(transport.as_ref(), session_id).await,
+            None => {
+                let _ = connection_replaced.mark_current();
+                tokio::select! {
+                    biased;
+                    _ = connection_replaced.changed() => {
+                        fence.fence();
+                        backoff.reset();
+                        continue;
+                    }
+                    opened = open_response(transport.as_ref(), session_id) => opened,
+                }
+            }
         };
         let next_response = match next_response {
             Ok(response) => response,
@@ -337,6 +378,7 @@ async fn run_attached(
                 kind: SessionStreamErrorKind::Forbidden(refusal),
                 ..
             })) => {
+                refreshing = false;
                 parking
                     .wait(transport.allowed_again(refusal.required), &mut backoff)
                     .await;
@@ -347,24 +389,179 @@ async fn run_attached(
                 return;
             }
             Err(Some(_)) => {
-                try_now.or_after(backoff.next()).await;
+                tokio::select! {
+                    biased;
+                    _ = connection_replaced.changed() => {
+                        fence.fence();
+                        backoff.reset();
+                    }
+                    woke = try_now.or_after(backoff.next()) => {
+                        if woke {
+                            backoff.reset();
+                        }
+                    }
+                }
                 continue;
             }
         };
-        let hydrated = match consume(next_response, session_id, &events).await {
-            StreamOutcome::Disconnected { hydrated } => hydrated,
+        let permit = fence.advance();
+        let outcome = consume_attached(
+            next_response,
+            session_id,
+            &events,
+            &fence,
+            &permit,
+            &mut connection_replaced,
+            silence_timeout,
+            &mut ever_hydrated,
+            &mut refreshing,
+        )
+        .await;
+        match outcome {
             StreamOutcome::ReceiverClosed => return,
-            StreamOutcome::Failed { error, hydrated } if error.is_recoverable() => hydrated,
+            StreamOutcome::Replaced { hydrated } => {
+                if hydrated {
+                    parking.allowed();
+                }
+                backoff.reset();
+                continue;
+            }
+            StreamOutcome::Stalled { hydrated } => {
+                if hydrated {
+                    parking.allowed();
+                }
+                if (ever_hydrated || hydrated) && !refreshing {
+                    if events.send(Ok(SessionEvent::Refreshing)).await.is_err() {
+                        return;
+                    }
+                    refreshing = true;
+                }
+                backoff.reset();
+                continue;
+            }
+            StreamOutcome::Disconnected { hydrated } => {
+                if hydrated {
+                    parking.allowed();
+                    backoff.reset();
+                }
+            }
+            StreamOutcome::Failed { error, hydrated } if error.is_recoverable() => {
+                if hydrated {
+                    parking.allowed();
+                    backoff.reset();
+                }
+            }
             StreamOutcome::Failed { error, .. } => {
                 let _ = events.send(Err(error)).await;
                 return;
             }
-        };
-        if hydrated {
-            parking.allowed();
-            backoff.reset();
         }
-        try_now.or_after(backoff.next()).await;
+        tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                backoff.reset();
+            }
+            woke = try_now.or_after(backoff.next()) => {
+                if woke {
+                    backoff.reset();
+                }
+            }
+        }
+    }
+}
+
+/// Passes on what one opening of the Session's stream carries while enforcing
+/// local single-publisher fencing on ordinary connection replacement and
+/// per-stream silence detection across keepalives.
+#[allow(clippy::too_many_arguments)]
+async fn consume_attached(
+    response: TransportResponse,
+    session_id: SessionId,
+    events: &mpsc::Sender<Result<SessionEvent, SessionStreamError>>,
+    fence: &PublisherFence,
+    permit: &PublisherPermit,
+    connection_replaced: &mut ConnectionChanges,
+    silence_timeout: Duration,
+    ever_hydrated: &mut bool,
+    refreshing: &mut bool,
+) -> StreamOutcome {
+    let (mut stream, mut activity) = response
+        .into_body()
+        .into_data_stream()
+        .eventsource_with_activity();
+    let mut saw_snapshot = false;
+    let mut last_revision = None;
+    let mut activity_open = true;
+    let silence_sleep = tokio::time::sleep(silence_timeout);
+    tokio::pin!(silence_sleep);
+    loop {
+        tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                return StreamOutcome::Replaced { hydrated: saw_snapshot };
+            }
+            () = &mut silence_sleep => {
+                fence.fence();
+                return StreamOutcome::Stalled { hydrated: saw_snapshot };
+            }
+            ticked = activity.ticked(), if activity_open => {
+                if ticked {
+                    silence_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + silence_timeout);
+                } else {
+                    activity_open = false;
+                }
+            }
+            next = stream.next() => {
+                let Some(next) = next else {
+                    return StreamOutcome::Disconnected {
+                        hydrated: saw_snapshot,
+                    };
+                };
+                silence_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + silence_timeout);
+                activity.mark_seen();
+                let event = match next {
+                    Ok(event) => {
+                        match decode_event(event, session_id, &mut saw_snapshot, &mut last_revision) {
+                            Ok(Some(event)) => event,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                return StreamOutcome::Failed {
+                                    error: SessionStreamError::protocol(error),
+                                    hydrated: saw_snapshot,
+                                };
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return StreamOutcome::Failed {
+                            error: SessionStreamError::event_source(error),
+                            hydrated: saw_snapshot,
+                        };
+                    }
+                };
+                let is_snapshot = matches!(event, SessionEvent::Snapshot(_));
+                match permit.publish(events, Ok(event)).await {
+                    Ok(true) => {
+                        if is_snapshot {
+                            *ever_hydrated = true;
+                            *refreshing = false;
+                        }
+                    }
+                    Ok(false) => {
+                        return StreamOutcome::Replaced {
+                            hydrated: saw_snapshot,
+                        };
+                    }
+                    Err(()) => return StreamOutcome::ReceiverClosed,
+                }
+            }
+        }
     }
 }
 
@@ -639,10 +836,15 @@ mod tests {
             Ok(snapshot_stream(session_id, 4)),
         ]));
         let hour = Duration::from_secs(3600);
-        let mut subscription =
-            SessionSubscription::open_attached(transport.clone(), session_id, hour, hour)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            hour,
+            hour,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
         assert!(matches!(
             next_event(&mut subscription).await,
             Some(Ok(SessionEvent::Snapshot(_)))
@@ -671,10 +873,15 @@ mod tests {
             )),
         ]));
         let backoff = Duration::from_millis(1);
-        let mut subscription =
-            SessionSubscription::open_attached(transport, session_id, backoff, backoff)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport,
+            session_id,
+            backoff,
+            backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
 
         assert!(matches!(
             next_event(&mut subscription).await,
@@ -709,10 +916,15 @@ mod tests {
             ),
         ]))]));
         let backoff = Duration::from_millis(1);
-        let mut subscription =
-            SessionSubscription::open_attached(transport.clone(), session_id, backoff, backoff)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            backoff,
+            backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
 
         assert!(matches!(
             next_event(&mut subscription).await,
@@ -749,10 +961,15 @@ mod tests {
             withheld(),
         ]));
         let backoff = Duration::from_millis(1);
-        let mut subscription =
-            SessionSubscription::open_attached(transport.clone(), session_id, backoff, backoff)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            backoff,
+            backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
         assert!(matches!(
             subscription.next().await,
             Some(Ok(SessionEvent::Snapshot(_)))
@@ -776,6 +993,7 @@ mod tests {
             session_id,
             backoff,
             backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
         )
         .await
         .err()
@@ -805,10 +1023,15 @@ mod tests {
             )),
         ]));
         let backoff = Duration::from_millis(1);
-        let mut subscription =
-            SessionSubscription::open_attached(transport.clone(), session_id, backoff, backoff)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            backoff,
+            backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
 
         assert!(matches!(
             next_event(&mut subscription).await,
@@ -857,10 +1080,15 @@ mod tests {
             ])),
         ]));
         let backoff = Duration::from_millis(1);
-        let mut subscription =
-            SessionSubscription::open_attached(transport, session_id, backoff, backoff)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport,
+            session_id,
+            backoff,
+            backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
 
         assert!(matches!(
             next_event(&mut subscription).await,
@@ -895,10 +1123,15 @@ mod tests {
             )),
         ]));
         let backoff = Duration::from_millis(1);
-        let mut subscription =
-            SessionSubscription::open_attached(transport.clone(), session_id, backoff, backoff)
-                .await
-                .expect("the stream opens");
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            backoff,
+            backoff,
+            crate::DEFAULT_SESSION_SILENCE_TIMEOUT,
+        )
+        .await
+        .expect("the stream opens");
 
         assert!(matches!(
             next_event(&mut subscription).await,
@@ -912,5 +1145,191 @@ mod tests {
         assert_eq!(error.remote_status(), None);
         assert_eq!(next_event(&mut subscription).await, None);
         assert_eq!(transport.asked(), 2);
+    }
+
+    fn channel_stream(rx: tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>) -> TransportResponse {
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            let chunk = rx.recv().await?;
+            Some((Ok::<_, BodyError>(http_body::Frame::data(chunk)), rx))
+        });
+        http::Response::new(http_body_util::StreamBody::new(stream).boxed_unsync())
+    }
+
+    #[tokio::test]
+    async fn stalled_session_stream_refreshes_after_silence_timeout_and_releases_vanished_producer()
+    {
+        let session_id = SessionId::new();
+        let (stalled_tx, stalled_rx) = tokio::sync::mpsc::unbounded_channel();
+        let first_snapshot = format!(
+            "event: {SESSION_SNAPSHOT_EVENT}\nid: 7\ndata: {}\n\n",
+            serde_json::to_string(&snapshot(session_id, 7)).unwrap()
+        );
+        stalled_tx.send(bytes::Bytes::from(first_snapshot)).unwrap();
+
+        let (fresh_tx, fresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Server restarted with a lower revision (revision 2 < 7).
+        let restarted_snapshot = format!(
+            "event: {SESSION_SNAPSHOT_EVENT}\nid: 2\ndata: {}\n\n",
+            serde_json::to_string(&snapshot(session_id, 2)).unwrap()
+        );
+        fresh_tx
+            .send(bytes::Bytes::from(restarted_snapshot))
+            .unwrap();
+
+        let hour = Duration::from_secs(3600);
+        let silence_timeout = Duration::from_millis(60);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(channel_stream(stalled_rx)),
+            Ok(channel_stream(fresh_rx)),
+        ]));
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            hour,
+            hour,
+            silence_timeout,
+        )
+        .await
+        .expect("the stream opens");
+
+        let Some(Ok(SessionEvent::Snapshot(first))) = next_event(&mut subscription).await else {
+            panic!("initial snapshot expected");
+        };
+        assert_eq!(first.revision, SessionRevision(7));
+
+        // Do NOT close `stalled_tx`: producer vanished/blackholed. After the
+        // silence timeout, the subscription must emit `Refreshing`, drop the
+        // vanished stream body (releasing resources), and immediately reopen
+        // for a fresh snapshot accepting the lower revision.
+        assert_eq!(
+            next_event(&mut subscription).await,
+            Some(Ok(SessionEvent::Refreshing)),
+            "stalled single session emits Refreshing after silence timeout"
+        );
+        assert!(
+            stalled_tx.is_closed(),
+            "vanished producer body must be dropped immediately without blocking"
+        );
+
+        let Some(Ok(SessionEvent::Snapshot(recovered))) = next_event(&mut subscription).await
+        else {
+            panic!("recovered snapshot expected");
+        };
+        assert_eq!(
+            recovered.revision,
+            SessionRevision(2),
+            "reopened authoritative snapshot accepts lower revision after restart"
+        );
+        assert_eq!(transport.asked(), 2);
+        drop(fresh_tx);
+    }
+
+    #[tokio::test]
+    async fn quiet_agent_receiving_keepalives_is_left_alone_past_silence_timeout() {
+        let session_id = SessionId::new();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let first_snapshot = format!(
+            "event: {SESSION_SNAPSHOT_EVENT}\nid: 3\ndata: {}\n\n",
+            serde_json::to_string(&snapshot(session_id, 3)).unwrap()
+        );
+        tx.send(bytes::Bytes::from(first_snapshot)).unwrap();
+
+        let silence_timeout = Duration::from_millis(90);
+        let keepalive_interval = Duration::from_millis(25);
+        let transport = Arc::new(ScriptedTransport::new(vec![Ok(channel_stream(rx))]));
+        let mut subscription = SessionSubscription::open_attached(
+            transport.clone(),
+            session_id,
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            silence_timeout,
+        )
+        .await
+        .expect("the stream opens");
+
+        assert!(matches!(
+            next_event(&mut subscription).await,
+            Some(Ok(SessionEvent::Snapshot(_)))
+        ));
+
+        // Send only `: keep-alive\n\n` comments for > 4x `silence_timeout`.
+        let keepalive_sender = tx.clone();
+        let keepalive_task = tokio::spawn(async move {
+            for _ in 0..15 {
+                tokio::time::sleep(keepalive_interval).await;
+                if keepalive_sender
+                    .send(bytes::Bytes::from_static(b": keep-alive\n\n"))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let during_keepalives =
+            tokio::time::timeout(Duration::from_millis(320), subscription.next()).await;
+        assert!(
+            during_keepalives.is_err(),
+            "quiet agent on healthy keepalive stream must be left alone, got: {during_keepalives:?}"
+        );
+        assert_eq!(
+            transport.asked(),
+            1,
+            "healthy stream with keepalives must never reopen"
+        );
+        assert!(!tx.is_closed(), "healthy stream body must remain open");
+        keepalive_task.abort();
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn connection_replacement_fences_vanished_session_producer_without_waiting_and_accepts_lower_revision()
+     {
+        let session_id = SessionId::new();
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let first_snapshot = format!(
+            "event: {SESSION_SNAPSHOT_EVENT}\nid: 10\ndata: {}\n\n",
+            serde_json::to_string(&snapshot(session_id, 10)).unwrap()
+        );
+        old_tx.send(bytes::Bytes::from(first_snapshot)).unwrap();
+
+        let (new_tx, new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reopened_snapshot = format!(
+            "event: {SESSION_SNAPSHOT_EVENT}\nid: 4\ndata: {}\n\n",
+            serde_json::to_string(&snapshot(session_id, 4)).unwrap()
+        );
+        new_tx.send(bytes::Bytes::from(reopened_snapshot)).unwrap();
+
+        let hour = Duration::from_secs(3600);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(channel_stream(old_rx)),
+            Ok(channel_stream(new_rx)),
+        ]));
+        let mut subscription =
+            SessionSubscription::open_attached(transport.clone(), session_id, hour, hour, hour)
+                .await
+                .expect("the stream opens");
+
+        let Some(Ok(SessionEvent::Snapshot(first))) = next_event(&mut subscription).await else {
+            panic!("initial snapshot");
+        };
+        assert_eq!(first.revision, SessionRevision(10));
+
+        // Signal ordinary connection replacement while `old_tx` is still held open
+        // (vanished producer). Must NOT emit `Refreshing`, must NOT block on
+        // `old_tx`, must drop `old_rx`, and must reopen immediately without
+        // waiting out the 1-hour backoff.
+        transport.say_connection_replaced();
+
+        let Some(Ok(SessionEvent::Snapshot(second))) = next_event(&mut subscription).await else {
+            panic!("reopened snapshot expected directly without Refreshing");
+        };
+        assert_eq!(second.revision, SessionRevision(4));
+        assert!(
+            old_tx.is_closed(),
+            "fenced old producer body must be dropped immediately"
+        );
+        assert_eq!(transport.asked(), 2);
+        drop(new_tx);
     }
 }

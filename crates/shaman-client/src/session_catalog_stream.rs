@@ -31,7 +31,10 @@ use shaman_client_model::events::ManagedEvent;
 use crate::{
     RecoveryBackoff, RecoveryStatus,
     remote_connection::{self, Parking, RemoteConnectionFailure},
-    transport::{self, Transport, TransportResponse, TryNow},
+    transport::{
+        self, ConnectionChanges, PublisherFence, PublisherPermit, Transport, TransportResponse,
+        TryNow,
+    },
 };
 
 /// What a Session catalog reader tells its reader: how its Server's catalog
@@ -240,6 +243,7 @@ impl RemoteRecovery {
         &mut self,
         events: &mpsc::Sender<SessionCatalogEvent>,
         try_now: &mut TryNow,
+        connection_replaced: &mut ConnectionChanges,
         unreachable: Option<UnreachableReason>,
     ) -> bool {
         let retry_in = self.backoff.next();
@@ -256,9 +260,14 @@ impl RemoteRecovery {
         {
             return false;
         }
-        // Told to try now, the Server is likely a new one, so it is tried on
-        // a fresh schedule.
-        if try_now.or_after(retry_in).await {
+        // Told to try now or notified of a replacement connection, try on a
+        // fresh schedule immediately.
+        let woke = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => true,
+            woke = try_now.or_after(retry_in) => woke,
+        };
+        if woke {
             self.reset_schedule();
         }
         true
@@ -285,6 +294,8 @@ async fn run_attached(
     backoff: RecoveryBackoff,
 ) {
     let mut try_now = transport.try_now();
+    let mut connection_replaced = transport.connection_replaced();
+    let fence = PublisherFence::new();
     // Nothing hydrated the reader's catalog before this stream opened. Its
     // first snapshot is treated as a reconciliation all the same, so a reader
     // refreshes any listing it took while the stream was opening.
@@ -295,7 +306,17 @@ async fn run_attached(
         if events.is_closed() {
             return;
         }
-        let response = match open_over(transport.as_ref()).await {
+        let _ = connection_replaced.mark_current();
+        let opened = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                recovery.reset_schedule();
+                continue;
+            }
+            opened = open_over(transport.as_ref()) => opened,
+        };
+        let response = match opened {
             Ok(response) => response,
             Err(RemoteConnectionFailure::Replaced) => return,
             Err(RemoteConnectionFailure::Terminal { status, message }) => {
@@ -326,7 +347,12 @@ async fn run_attached(
             }
             Err(RemoteConnectionFailure::Transient(unreachable)) => {
                 if !recovery
-                    .wait_after_failure(&events, &mut try_now, unreachable)
+                    .wait_after_failure(
+                        &events,
+                        &mut try_now,
+                        &mut connection_replaced,
+                        unreachable,
+                    )
                     .await
                 {
                     return;
@@ -335,7 +361,7 @@ async fn run_attached(
             }
             Err(RemoteConnectionFailure::Rejected(_) | RemoteConnectionFailure::Missing(_)) => {
                 if !recovery
-                    .wait_after_failure(&events, &mut try_now, None)
+                    .wait_after_failure(&events, &mut try_now, &mut connection_replaced, None)
                     .await
                 {
                     return;
@@ -343,48 +369,70 @@ async fn run_attached(
                 continue;
             }
         };
+        let permit = fence.advance();
         let (hydrated, hydration) = oneshot::channel();
-        let consumption = consume_session_catalog(
-            response,
-            &events,
-            &mut known_session_ids,
-            hydrated,
-            true,
-            None,
-        );
-        tokio::pin!(consumption);
-        tokio::pin!(hydration);
-        let outcome = tokio::select! {
-            biased;
-            outcome = &mut consumption => {
-                if (&mut hydration).await.is_ok() {
+        let replaced_outcome = {
+            let consumption = consume_session_catalog_inner(
+                response,
+                &events,
+                &mut known_session_ids,
+                hydrated,
+                true,
+                None,
+                Some(&permit),
+            );
+            tokio::pin!(consumption);
+            tokio::pin!(hydration);
+            tokio::select! {
+                biased;
+                _ = connection_replaced.changed() => {
+                    fence.fence();
+                    None
+                }
+                outcome = &mut consumption => {
+                    if (&mut hydration).await.is_ok() {
+                        parking.allowed();
+                        if recovery.hydrated()
+                            && events.send(SessionCatalogEvent::RemoteRecovered).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some(outcome)
+                }
+                hydrated = &mut hydration => {
+                    if hydrated.is_err() {
+                        return;
+                    }
                     parking.allowed();
                     if recovery.hydrated()
                         && events.send(SessionCatalogEvent::RemoteRecovered).await.is_err()
                     {
                         return;
                     }
+                    tokio::select! {
+                        biased;
+                        _ = connection_replaced.changed() => {
+                            fence.fence();
+                            None
+                        }
+                        outcome = consumption => Some(outcome),
+                    }
                 }
-                outcome
             }
-            hydrated = &mut hydration => {
-                if hydrated.is_err() {
-                    return;
-                }
-                parking.allowed();
-                if recovery.hydrated()
-                    && events.send(SessionCatalogEvent::RemoteRecovered).await.is_err()
-                {
-                    return;
-                }
-                consumption.await
-            }
+        };
+        let Some(outcome) = replaced_outcome else {
+            // Connection replaced: old publisher fenced and body dropped
+            // immediately without waiting on a vanished producer; reopen on
+            // the replacement connection right away.
+            recovery.reset_schedule();
+            continue;
         };
         match outcome {
             Ok(SessionCatalogOutcome::ReceiverClosed) => return,
             Ok(SessionCatalogOutcome::Disconnected) | Err(_) => {
                 if !recovery
-                    .wait_after_failure(&events, &mut try_now, None)
+                    .wait_after_failure(&events, &mut try_now, &mut connection_replaced, None)
                     .await
                 {
                     return;
@@ -417,9 +465,44 @@ pub async fn consume_session_catalog<E: From<SessionCatalogEvent>>(
     known_session_ids: &mut Option<HashSet<SessionId>>,
     hydrated: oneshot::Sender<Vec<CheckoutSummary>>,
     forward_models: bool,
-    mut announced: Option<oneshot::Receiver<()>>,
+    announced: Option<oneshot::Receiver<()>>,
 ) -> Result<SessionCatalogOutcome> {
-    let send = |event: SessionCatalogEvent| events.send(E::from(event));
+    consume_session_catalog_inner(
+        response,
+        events,
+        known_session_ids,
+        hydrated,
+        forward_models,
+        announced,
+        None,
+    )
+    .await
+}
+
+async fn publish_catalog_event<E: From<SessionCatalogEvent>>(
+    events: &mpsc::Sender<E>,
+    permit: Option<&PublisherPermit>,
+    event: SessionCatalogEvent,
+) -> std::result::Result<bool, ()> {
+    match permit {
+        Some(permit) => permit.publish(events, E::from(event)).await,
+        None => events
+            .send(E::from(event))
+            .await
+            .map(|()| true)
+            .map_err(|_| ()),
+    }
+}
+
+async fn consume_session_catalog_inner<E: From<SessionCatalogEvent>>(
+    response: TransportResponse,
+    events: &mpsc::Sender<E>,
+    known_session_ids: &mut Option<HashSet<SessionId>>,
+    hydrated: oneshot::Sender<Vec<CheckoutSummary>>,
+    forward_models: bool,
+    mut announced: Option<oneshot::Receiver<()>>,
+    permit: Option<&PublisherPermit>,
+) -> Result<SessionCatalogOutcome> {
     let mut stream = response.into_body().into_data_stream().eventsource();
     let mut revision = None;
     let mut hydrated = Some(hydrated);
@@ -440,21 +523,30 @@ pub async fn consume_session_catalog<E: From<SessionCatalogEvent>>(
                 let deleted = reconcile_snapshot(known_session_ids, snapshot);
                 revision = Some(snapshot_revision);
                 for session_id in deleted {
-                    if send(SessionCatalogEvent::SessionDeleted(SessionDeleted {
-                        session_id,
-                    }))
+                    match publish_catalog_event(
+                        events,
+                        permit,
+                        SessionCatalogEvent::SessionDeleted(SessionDeleted { session_id }),
+                    )
                     .await
-                    .is_err()
                     {
-                        return Ok(SessionCatalogOutcome::ReceiverClosed);
+                        Ok(true) => {}
+                        Ok(false) => return Ok(SessionCatalogOutcome::Disconnected),
+                        Err(()) => return Ok(SessionCatalogOutcome::ReceiverClosed),
                     }
                 }
-                if let Some(snapshot) = reconnect_snapshot
-                    && send(SessionCatalogEvent::SessionCatalogReconciled(snapshot))
-                        .await
-                        .is_err()
-                {
-                    return Ok(SessionCatalogOutcome::ReceiverClosed);
+                if let Some(snapshot) = reconnect_snapshot {
+                    match publish_catalog_event(
+                        events,
+                        permit,
+                        SessionCatalogEvent::SessionCatalogReconciled(snapshot),
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(SessionCatalogOutcome::Disconnected),
+                        Err(()) => return Ok(SessionCatalogOutcome::ReceiverClosed),
+                    }
                 }
                 if let Some(hydrated) = hydrated.take() {
                     let _ = hydrated.send(initial_checkout_states);
@@ -468,33 +560,51 @@ pub async fn consume_session_catalog<E: From<SessionCatalogEvent>>(
             Pushed::Update(update) => {
                 let announced = apply_update(known_session_ids, update.change)?;
                 revision = Some(update.revision);
-                if send(announced).await.is_err() {
-                    return Ok(SessionCatalogOutcome::ReceiverClosed);
+                match publish_catalog_event(events, permit, announced).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(SessionCatalogOutcome::Disconnected),
+                    Err(()) => return Ok(SessionCatalogOutcome::ReceiverClosed),
                 }
             }
             Pushed::Models(catalog) => {
-                if forward_models
-                    && send(SessionCatalogEvent::ModelCatalog(catalog))
-                        .await
-                        .is_err()
-                {
-                    return Ok(SessionCatalogOutcome::ReceiverClosed);
+                if forward_models {
+                    match publish_catalog_event(
+                        events,
+                        permit,
+                        SessionCatalogEvent::ModelCatalog(catalog),
+                    )
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(SessionCatalogOutcome::Disconnected),
+                        Err(()) => return Ok(SessionCatalogOutcome::ReceiverClosed),
+                    }
                 }
             }
             Pushed::Skill(catalog) => {
-                if send(SessionCatalogEvent::SkillCatalogUpdated(catalog))
-                    .await
-                    .is_err()
+                match publish_catalog_event(
+                    events,
+                    permit,
+                    SessionCatalogEvent::SkillCatalogUpdated(catalog),
+                )
+                .await
                 {
-                    return Ok(SessionCatalogOutcome::ReceiverClosed);
+                    Ok(true) => {}
+                    Ok(false) => return Ok(SessionCatalogOutcome::Disconnected),
+                    Err(()) => return Ok(SessionCatalogOutcome::ReceiverClosed),
                 }
             }
             Pushed::Workspaces(listing) => {
-                if send(SessionCatalogEvent::WorkspaceListing(listing))
-                    .await
-                    .is_err()
+                match publish_catalog_event(
+                    events,
+                    permit,
+                    SessionCatalogEvent::WorkspaceListing(listing),
+                )
+                .await
                 {
-                    return Ok(SessionCatalogOutcome::ReceiverClosed);
+                    Ok(true) => {}
+                    Ok(false) => return Ok(SessionCatalogOutcome::Disconnected),
+                    Err(()) => return Ok(SessionCatalogOutcome::ReceiverClosed),
                 }
             }
         }
@@ -1346,5 +1456,69 @@ mod tests {
         );
         assert_eq!(next().await, None, "the reading has ended");
         assert_eq!(transport.asked(), 1, "nothing tries a removed Remote again");
+    }
+
+    #[tokio::test]
+    async fn connection_replacement_fences_vanished_catalog_producer_and_reconciles_lower_revision()
+    {
+        let kept = SessionId::new();
+        let deleted = SessionId::new();
+        let before = catalog_snapshot(9, vec![kept, deleted]);
+        let after = catalog_snapshot(2, vec![kept]);
+
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let old_event = format!(
+            "event: {SESSION_CATALOG_SNAPSHOT_EVENT}\nid: 9\ndata: {}\n\n",
+            serde_json::to_string(&before).unwrap()
+        );
+        old_tx.send(bytes::Bytes::from(old_event)).unwrap();
+        let old_stream = futures_util::stream::unfold(old_rx, |mut rx| async move {
+            let chunk = rx.recv().await?;
+            Some((
+                Ok::<_, crate::transport::BodyError>(http_body::Frame::data(chunk)),
+                rx,
+            ))
+        });
+        let old_response =
+            http::Response::new(http_body_util::StreamBody::new(old_stream).boxed_unsync());
+
+        let hour = Duration::from_secs(3600);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(old_response),
+            catalog_stream(&after, &[]),
+        ]));
+        let mut subscription =
+            SessionCatalogSubscription::open_attached(transport.clone(), hour, hour);
+        let deadline = Duration::from_secs(10);
+        let mut next = async || {
+            tokio::time::timeout(deadline, subscription.next())
+                .await
+                .expect("catalog answers in time")
+        };
+
+        assert_eq!(
+            next().await,
+            Some(SessionCatalogEvent::SessionCatalogReconciled(before)),
+        );
+
+        // Replace connection while old producer stays open (vanished producer).
+        transport.say_connection_replaced();
+
+        assert_eq!(
+            next().await,
+            Some(SessionCatalogEvent::SessionDeleted(SessionDeleted {
+                session_id: deleted,
+            })),
+        );
+        assert_eq!(
+            next().await,
+            Some(SessionCatalogEvent::SessionCatalogReconciled(after)),
+            "lower revision accepted after restart without waiting out backoff"
+        );
+        assert!(
+            old_tx.is_closed(),
+            "fenced old catalog body must be dropped immediately"
+        );
+        assert_eq!(transport.asked(), 2);
     }
 }

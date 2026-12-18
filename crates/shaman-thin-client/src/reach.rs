@@ -341,6 +341,10 @@ impl Transport for Reaching {
         self.transport.try_now()
     }
 
+    fn connection_replaced(&self) -> shaman_client::ConnectionChanges {
+        self.transport.connection_replaced()
+    }
+
     async fn allowed_again(&self, wanted: Option<PeerCapability>) {
         self.transport.allowed_again(wanted).await;
     }

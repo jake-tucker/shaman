@@ -127,6 +127,7 @@ pub struct ManagedClientConfig {
     initial_recovery_backoff: Duration,
     max_recovery_backoff: Duration,
     attachment_fetch_timeout: Duration,
+    session_silence_timeout: Duration,
     /// How long a server this client launches waits for the channel's
     /// election lock, where a test holds one in its election.
     election_handoff: Option<Duration>,
@@ -155,6 +156,7 @@ impl ManagedClientConfig {
             initial_recovery_backoff: INITIAL_RECOVERY_BACKOFF,
             max_recovery_backoff: MAX_RECOVERY_BACKOFF,
             attachment_fetch_timeout: ATTACHMENT_FETCH_TIMEOUT,
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
             election_handoff: None,
             clears_server_environment: false,
             replace_instance_id: None,
@@ -313,6 +315,15 @@ impl ManagedClientConfig {
         self
     }
 
+    /// Bounds how long a single open Session stream may remain completely
+    /// silent (including server keepalives) before refreshing from a fresh
+    /// snapshot; injectable so tests can trigger single-stream stall refresh
+    /// in milliseconds.
+    pub fn with_session_silence_timeout(mut self, timeout: Duration) -> Self {
+        self.session_silence_timeout = timeout;
+        self
+    }
+
     /// Bounds how long a server this client launches waits for the
     /// channel's election lock to come free before conceding the channel to
     /// whoever holds it; injectable so a test can hold a launched server in
@@ -414,6 +425,7 @@ pub struct ManagedClient {
     initial_recovery_backoff: Duration,
     max_recovery_backoff: Duration,
     attachment_fetch_timeout: Duration,
+    session_silence_timeout: Duration,
     config_dir: Option<PathBuf>,
     upkeep: Upkeep,
 }
@@ -580,6 +592,7 @@ impl ManagedClient {
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
             attachment_fetch_timeout: ATTACHMENT_FETCH_TIMEOUT,
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
             config_dir: None,
             upkeep: Upkeep::Found {
                 _descriptor: descriptor_tx,
@@ -1366,6 +1379,7 @@ impl ManagedClient {
                 initial_recovery_backoff: self.initial_recovery_backoff,
                 max_recovery_backoff: self.max_recovery_backoff,
                 attachment_fetch_timeout: self.attachment_fetch_timeout,
+                session_silence_timeout: self.session_silence_timeout,
             },
         )
     }

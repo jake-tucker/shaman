@@ -13,7 +13,7 @@ use crate::{
         ExecutionDirectory, ModelAvailability, PeerCapability, Session, SessionError, SessionId,
         SessionRevision, SessionSnapshot, SessionStatus, Workspace,
     },
-    transport::{self, Transport, TransportResponse, TryNow},
+    transport::{self, ConnectionChanges, Transport, TransportResponse, TryNow},
 };
 
 mod walk;
@@ -58,6 +58,7 @@ pub struct ScriptedTransport {
     answers: Mutex<VecDeque<Result<TransportResponse, SessionError>>>,
     asked: Mutex<Vec<String>>,
     try_now: watch::Sender<()>,
+    connection_replaced: watch::Sender<u64>,
     allowed: watch::Sender<()>,
     waited_for: Mutex<Vec<Option<PeerCapability>>>,
 }
@@ -68,6 +69,7 @@ impl ScriptedTransport {
             answers: Mutex::new(answers.into()),
             asked: Mutex::new(Vec::new()),
             try_now: watch::Sender::new(()),
+            connection_replaced: watch::Sender::new(0),
             allowed: watch::Sender::new(()),
             waited_for: Mutex::new(Vec::new()),
         }
@@ -86,6 +88,12 @@ impl ScriptedTransport {
     /// Says to every reader of it to try now.
     pub fn say_try_now(&self) {
         self.try_now.send_replace(());
+    }
+
+    /// Signals an ordinary connection replacement epoch bump to every reader.
+    pub fn say_connection_replaced(&self) {
+        self.connection_replaced
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     /// How many requests it has been sent.
@@ -110,6 +118,10 @@ impl Transport for ScriptedTransport {
 
     fn try_now(&self) -> TryNow {
         TryNow::watching(self.try_now.subscribe())
+    }
+
+    fn connection_replaced(&self) -> ConnectionChanges {
+        ConnectionChanges::watching(self.connection_replaced.subscribe())
     }
 
     async fn allowed_again(&self, wanted: Option<PeerCapability>) {

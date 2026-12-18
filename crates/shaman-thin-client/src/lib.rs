@@ -185,6 +185,7 @@ impl Default for CoreTimings {
                 initial_recovery_backoff: Duration::from_millis(50),
                 max_recovery_backoff: Duration::from_secs(5),
                 attachment_fetch_timeout: Duration::from_secs(30),
+                session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
             },
             act_bound: Duration::from_secs(30),
             settle_after: listing::SETTLE_AFTER,

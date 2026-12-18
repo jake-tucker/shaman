@@ -12,7 +12,9 @@ use crate::{
     RecoveryBackoff,
     protocol::{GIT_ACTION_EVENT, GitActionEvent, GitActionId, git_stacked_action_events_path},
     remote_connection::{self, RemoteConnectionFailure},
-    transport::{self, Transport, TransportResponse},
+    transport::{
+        self, ConnectionChanges, PublisherFence, PublisherPermit, Transport, TransportResponse,
+    },
 };
 
 /// What one hears of an action it can no longer follow.
@@ -58,6 +60,12 @@ impl Drop for GitActionSubscription {
     }
 }
 
+enum ConsumeOutcome {
+    Ended,
+    Disconnected,
+    Replaced,
+}
+
 async fn run(
     transport: Arc<dyn Transport>,
     action_id: GitActionId,
@@ -65,19 +73,47 @@ async fn run(
     mut backoff: RecoveryBackoff,
 ) {
     let mut try_now = transport.try_now();
+    let mut connection_replaced = transport.connection_replaced();
+    let fence = PublisherFence::new();
     let mut heard = 0;
     loop {
         if events.is_closed() {
             return;
         }
-        match open(transport.as_ref(), action_id, heard).await {
+        let _ = connection_replaced.mark_current();
+        let opened = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                backoff.reset();
+                continue;
+            }
+            opened = open(transport.as_ref(), action_id, heard) => opened,
+        };
+        match opened {
             Ok(response) => {
                 let before = heard;
-                if consume(response, &events, &mut heard).await {
-                    return;
-                }
-                if heard > before {
-                    backoff.reset();
+                let permit = fence.advance();
+                match consume(
+                    response,
+                    &events,
+                    &mut heard,
+                    &fence,
+                    &permit,
+                    &mut connection_replaced,
+                )
+                .await
+                {
+                    ConsumeOutcome::Ended => return,
+                    ConsumeOutcome::Replaced => {
+                        backoff.reset();
+                        continue;
+                    }
+                    ConsumeOutcome::Disconnected => {
+                        if heard > before {
+                            backoff.reset();
+                        }
+                    }
                 }
             }
             Err(RemoteConnectionFailure::Transient(_)) => {}
@@ -98,7 +134,15 @@ async fn run(
                 return;
             }
         }
-        if try_now.or_after(backoff.next()).await {
+        let woke = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                true
+            }
+            woke = try_now.or_after(backoff.next()) => woke,
+        };
+        if woke {
             backoff.reset();
         }
     }
@@ -118,16 +162,29 @@ async fn open(
     remote_connection::classify(transport.send(transport::get(&path)).await).await
 }
 
-/// Reads one connection until it is lost, `heard` the last event heard of any.
-/// Answers whether there is nothing more to follow: the action ended, or its
-/// reader went away.
+/// Reads one connection until it is lost or fenced by ordinary connection
+/// replacement, `heard` the last event heard of any.
 async fn consume(
     response: TransportResponse,
     events: &mpsc::Sender<Result<GitActionEvent, String>>,
     heard: &mut u64,
-) -> bool {
+    fence: &PublisherFence,
+    permit: &PublisherPermit,
+    connection_replaced: &mut ConnectionChanges,
+) -> ConsumeOutcome {
     let mut stream = response.into_body().into_data_stream().eventsource();
-    while let Some(Ok(next)) = stream.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = connection_replaced.changed() => {
+                fence.fence();
+                return ConsumeOutcome::Replaced;
+            }
+            next = stream.next() => next,
+        };
+        let Some(Ok(next)) = next else {
+            return ConsumeOutcome::Disconnected;
+        };
         // One under a name a newer Server gave something else is passed over
         // (ADR-0078).
         if next.event != GIT_ACTION_EVENT {
@@ -137,20 +194,26 @@ async fn consume(
             Ok(event) => event,
             Err(error) => {
                 tracing::warn!(%error, "a git action's event is unreadable");
-                let _ = events.send(Err(UNREADABLE.to_owned())).await;
-                return true;
+                let _ = permit.publish(events, Err(UNREADABLE.to_owned())).await;
+                return ConsumeOutcome::Ended;
             }
         };
         if event.seq <= *heard {
             continue;
         }
-        *heard = event.seq;
         let ends = event.event.ends();
-        if events.send(Ok(event)).await.is_err() || ends {
-            return true;
+        let next_seq = event.seq;
+        match permit.publish(events, Ok(event)).await {
+            Ok(true) => {
+                *heard = next_seq;
+                if ends {
+                    return ConsumeOutcome::Ended;
+                }
+            }
+            Ok(false) => return ConsumeOutcome::Replaced,
+            Err(()) => return ConsumeOutcome::Ended,
         }
     }
-    false
 }
 
 #[cfg(test)]
@@ -282,5 +345,78 @@ mod tests {
                 Err("this server keeps no such git action".to_owned())
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn connection_replacement_fences_vanished_producer_and_resumes_by_cursor_without_duplicates()
+     {
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>();
+        let encode = |ev: &GitActionEvent| {
+            format!(
+                "event: {GIT_ACTION_EVENT}\nid: {}\ndata: {}\n\n",
+                ev.seq,
+                serde_json::to_string(ev).unwrap()
+            )
+        };
+        old_tx.send(bytes::Bytes::from(encode(&phase(1)))).unwrap();
+        old_tx.send(bytes::Bytes::from(encode(&phase(2)))).unwrap();
+        let old_stream = futures_util::stream::unfold(old_rx, |mut rx| async move {
+            let chunk = rx.recv().await?;
+            Some((
+                Ok::<_, crate::transport::BodyError>(http_body::Frame::data(chunk)),
+                rx,
+            ))
+        });
+        let old_response =
+            http::Response::new(http_body_util::StreamBody::new(old_stream).boxed_unsync());
+
+        let hour = Duration::from_secs(3600);
+        // Second response replays seq 2 alongside 3 & 4 to prove cursor dedup.
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(old_response),
+            Ok(told(&[phase(2), phase(3), finished(4)])),
+        ]));
+        let mut subscription =
+            GitActionSubscription::open(transport.clone(), GitActionId::default(), hour, hour);
+
+        assert_eq!(
+            tokio::time::timeout(DEADLINE, subscription.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .seq,
+            1
+        );
+        assert_eq!(
+            tokio::time::timeout(DEADLINE, subscription.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .seq,
+            2
+        );
+
+        // Connection replaced while `old_tx` stays open (vanished producer).
+        transport.say_connection_replaced();
+
+        let mut remaining = Vec::new();
+        while let Some(next) = tokio::time::timeout(DEADLINE, subscription.next())
+            .await
+            .unwrap()
+        {
+            remaining.push(next.unwrap().seq);
+        }
+        assert_eq!(
+            remaining,
+            vec![3, 4],
+            "reopened stream resumes past cursor 2 strictly in order with zero duplicates"
+        );
+        assert!(
+            old_tx.is_closed(),
+            "fenced old git action body must be dropped immediately"
+        );
+        assert_eq!(transport.asked(), 2);
     }
 }

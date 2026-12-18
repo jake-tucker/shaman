@@ -519,6 +519,11 @@ impl OpenSession {
                     });
                 }
             }
+            SessionEvent::Refreshing => {
+                // Keep the last rendered Session intact until the fresh
+                // snapshot arrives; nothing new in the transcript landed yet.
+                return Ok(SessionEventTaken::default());
+            }
         }
         taken.landed = true;
         Ok(taken)
@@ -540,6 +545,7 @@ impl OpenSession {
                 SessionChange::TurnStatusChanged { status, .. } => status.is_terminal(),
                 _ => false,
             }),
+            SessionEvent::Refreshing => false,
         };
         viewed.then(|| reference.clone())
     }

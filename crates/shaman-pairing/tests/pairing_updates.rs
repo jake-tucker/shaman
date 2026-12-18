@@ -1165,10 +1165,22 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
     assert_eq!(probe.status, RemoteStatus::Unavailable);
     assert_ne!(probe.status, RemoteStatus::Revoked);
 
+    // Withdrawing the Relay immediately cuts the disabled Relay path so the
+    // old updates stream running on it terminates cleanly rather than lingering.
+    let _ = tokio::time::timeout(Duration::from_secs(2), follow_task)
+        .await
+        .expect("follow task exited after Relay was withdrawn");
+
     // When a fresh eligible way appears again via an authenticated update, the
     // preserved pairing becomes reachable again!
-    updates_tx
-        .send(PairingUpdate {
+    let mut reopen_remote = unwrap_ok(redeemer.stored_remote("laptop"));
+    let mut reopen_fence = redeemer
+        .begin_update_stream(&reopen_remote, &client)
+        .unwrap();
+    let _ = redeemer.apply_staged_pairing_update(
+        &mut reopen_remote,
+        &mut reopen_fence,
+        &PairingUpdate {
             direct: DirectListenerOffer::Open {
                 addresses: vec![ip_offer(&live_direct_addr.to_string(), policy)],
                 hostnames: vec![],
@@ -1178,8 +1190,9 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
-        })
-        .unwrap();
+        },
+        PairingProtocol::CURRENT.version,
+    );
     tokio::time::timeout(Duration::from_secs(2), told_changes.changed())
         .await
         .expect("reopened way update applied")
@@ -1231,7 +1244,6 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
 
     drop(updates_tx);
     drop(client);
-    let _ = tokio::time::timeout(Duration::from_secs(2), follow_task).await;
     direct_task.abort();
     relay_task.abort();
     redeemer.shutdown().await;
@@ -2400,10 +2412,41 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                         .serve_connection(
                             TokioIo::new(tls),
-                            service_fn(move |_req: Request<Incoming>| {
+                            service_fn(move |req: Request<Incoming>| {
                                 let updates_rx = Arc::clone(&updates_rx);
                                 async move {
                                     let version = PairingProtocol::CURRENT.version.to_string();
+                                    if req.uri().path() == "/health" {
+                                        let body = serde_json::to_vec(&serde_json::json!({
+                                            "status": "ok",
+                                            "protocol_version": PairingProtocol::CURRENT.version,
+                                            "protocol_floor": PairingProtocol::CURRENT.floor,
+                                            "capabilities": ["sessions_read"],
+                                            "posture_ceiling": "ask",
+                                        }))
+                                        .unwrap();
+                                        let stream = futures_util::stream::once(async move {
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from(body)))
+                                        });
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(PAIRING_PROTOCOL_HEADER, &version)
+                                                .header(header::CONTENT_TYPE, "application/json")
+                                                .body(StreamBody::new(Box::pin(stream)
+                                                    as std::pin::Pin<
+                                                        Box<
+                                                            dyn futures_util::Stream<
+                                                                    Item = Result<
+                                                                        Frame<Bytes>,
+                                                                        Infallible,
+                                                                    >,
+                                                                > + Send,
+                                                        >,
+                                                    >))
+                                                .unwrap(),
+                                        );
+                                    }
                                     let rx = updates_rx.lock().await.take().expect("one stream");
                                     let stream =
                                         futures_util::stream::unfold(rx, |mut rx| async move {
@@ -2417,7 +2460,17 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
                                             .status(StatusCode::OK)
                                             .header(PAIRING_PROTOCOL_HEADER, &version)
                                             .header(header::CONTENT_TYPE, "application/x-ndjson")
-                                            .body(StreamBody::new(stream))
+                                            .body(StreamBody::new(Box::pin(stream)
+                                                as std::pin::Pin<
+                                                    Box<
+                                                        dyn futures_util::Stream<
+                                                                Item = Result<
+                                                                    Frame<Bytes>,
+                                                                    Infallible,
+                                                                >,
+                                                            > + Send,
+                                                    >,
+                                                >))
                                             .unwrap(),
                                     )
                                 }

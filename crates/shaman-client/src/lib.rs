@@ -42,8 +42,8 @@ pub use session_catalog_stream::{
     SessionCatalogEvent, SessionCatalogOutcome, SessionCatalogSubscription, consume_session_catalog,
 };
 pub use session_commands::{
-    NotReached, PayloadTooLarge, SessionCommandTimings, SessionCommands, decode_api_error,
-    decode_api_response, decode_empty_api_response,
+    DEFAULT_SESSION_SILENCE_TIMEOUT, NotReached, PayloadTooLarge, SessionCommandTimings,
+    SessionCommands, decode_api_error, decode_api_response, decode_empty_api_response,
 };
 pub use session_stream::{SESSION_EVENT_CAPACITY, SessionStreamError, SessionSubscription};
 pub use subagent_tree_stream::SubagentTreeSubscription;
@@ -51,4 +51,6 @@ pub use subagent_tree_stream::SubagentTreeSubscription;
 // and of a Subagent tree — is the model's input, defined beneath every reader so the model takes it without naming a
 // transport (ADR-0084).
 pub use shaman_client_model::events::{RecoveryStatus, SessionEvent, SubagentTreeEvent};
-pub use transport::{BodyError, ResponseBody, Transport, TransportResponse, TryNow, full_body};
+pub use transport::{
+    BodyError, ConnectionChanges, ResponseBody, Transport, TransportResponse, TryNow, full_body,
+};

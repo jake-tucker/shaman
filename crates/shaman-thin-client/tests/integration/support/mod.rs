@@ -87,6 +87,7 @@ pub fn timings() -> CoreTimings {
             initial_recovery_backoff: Duration::from_millis(5),
             max_recovery_backoff: Duration::from_millis(50),
             attachment_fetch_timeout: PROGRESS_DEADLINE,
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
         act_bound: PROGRESS_DEADLINE,
         connectivity_check_deadline: PROGRESS_DEADLINE,

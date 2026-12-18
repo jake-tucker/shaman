@@ -97,6 +97,68 @@ fn a_working_session_has_a_bar_saying_so_since_it_began_with_stop_and_a_composer
     );
 }
 
+#[test]
+fn refreshing_single_session_shows_refreshing_session_freezes_elapsed_hides_intervention_and_disables_actions()
+ {
+    let mut snapshot = approving(ApprovalId::new());
+    snapshot
+        .prompts
+        .push(prompt("queued follow-up", PromptDelivery::Queue, 1));
+
+    let refreshing = frame_of(
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
+        Some(&listed(Some("Desk"))),
+        Some(&snapshot),
+        None,
+        &Local::default(),
+        Some(Cut::Refreshing),
+        &InTree::default(),
+    );
+    let composer = refreshing.composer.expect("composer stays visible");
+    assert_eq!(composer.unreachable.as_deref(), Some("Refreshing session"));
+    assert!(!composer.can_send, "Send is disabled while refreshing");
+    let bar = refreshing.bar.expect("bar stays visible");
+    assert_eq!(bar.since, None, "elapsed time is frozen while refreshing");
+    assert_eq!(bar.stop, None, "Stop is disabled while refreshing");
+    assert_eq!(
+        refreshing.intervention, None,
+        "interventions are hidden while stream state is stale"
+    );
+    assert_eq!(
+        refreshing.watch_controls, None,
+        "watch actions are hidden while refreshing"
+    );
+    assert_eq!(refreshing.queued.len(), 1);
+    assert_eq!(refreshing.queued[0].steer_now, None);
+    assert_eq!(refreshing.queued[0].cancel, None);
+
+    // Silent restoration once the fresh snapshot clears Cut::Refreshing:
+    let restored = frame_of(
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
+        Some(&listed(Some("Desk"))),
+        Some(&snapshot),
+        None,
+        &Local::default(),
+        None,
+        &InTree::default(),
+    );
+    let restored_composer = restored.composer.expect("composer");
+    assert_eq!(restored_composer.unreachable, None);
+    assert!(restored_composer.can_send);
+    let restored_bar = restored.bar.expect("bar");
+    assert!(restored_bar.since.is_some());
+    assert_eq!(restored_bar.stop.as_deref(), Some("Stop"));
+    assert!(restored.intervention.is_some());
+    assert!(restored.watch_controls.is_some());
+    assert_eq!(restored.queued[0].cancel.as_deref(), Some("Cancel"));
+}
+
 /// `snapshot`, its Agent on the ACP Provider "gemini".
 fn on_gemini(mut snapshot: SessionSnapshot) -> SessionSnapshot {
     snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {

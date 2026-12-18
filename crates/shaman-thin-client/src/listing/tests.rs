@@ -550,6 +550,7 @@ pub(crate) fn listings(runtime: &tokio::runtime::Runtime) -> (Listings, tempfile
         initial_recovery_backoff: Duration::from_millis(1),
         max_recovery_backoff: Duration::from_millis(1),
         attachment_fetch_timeout: Duration::from_secs(1),
+        session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
     };
     let relays = crate::relays::Relays::for_tests(directory.path(), runtime.handle());
     let listings = Listings::new(
@@ -605,6 +606,7 @@ fn a_session_left_alone_settles_onto_the_shelf_as_it_comes_to_be() {
         initial_recovery_backoff: Duration::from_millis(1),
         max_recovery_backoff: Duration::from_millis(1),
         attachment_fetch_timeout: Duration::from_secs(1),
+        session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
     };
     let relays = crate::relays::Relays::for_tests(directory.path(), runtime.handle());
     let listings = Listings::new(
@@ -663,6 +665,7 @@ fn asking(
             initial_recovery_backoff: backoff,
             max_recovery_backoff: backoff,
             attachment_fetch_timeout: Duration::from_secs(1),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
     );
     let wanted = Arc::new(Notify::new());
@@ -1690,6 +1693,7 @@ async fn what_a_new_session_would_get_is_asked_each_time_it_is_wanted_and_again_
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(5),
             attachment_fetch_timeout: Duration::from_secs(5),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
         move || {
             let asked = counting.fetch_add(1, Ordering::AcqRel);
@@ -1743,6 +1747,7 @@ async fn what_the_landing_shows_is_not_asked_again_once_refused_until_it_is_want
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
             attachment_fetch_timeout: Duration::from_secs(5),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
         move || {
             let asked = counting.fetch_add(1, Ordering::AcqRel);
@@ -2113,6 +2118,7 @@ fn a_remotes_paths_are_named_by_its_spelling_only_once_it_has_said_how_it_spells
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
             attachment_fetch_timeout: Duration::from_secs(1),
+            session_silence_timeout: shaman_client::DEFAULT_SESSION_SILENCE_TIMEOUT,
         },
         Duration::from_millis(100),
         Duration::from_secs(3),

@@ -55,9 +55,36 @@ impl<E: fmt::Display + fmt::Debug + std::error::Error + 'static> std::error::Err
     }
 }
 
+/// Tracks raw non-empty byte chunks received on an SSE byte stream before
+/// comment lines (such as 10 s `: keep-alive` heartbeats) are stripped.
+#[derive(Clone, Debug)]
+pub struct StreamActivity {
+    ticks: tokio::sync::watch::Receiver<u64>,
+}
+
+impl StreamActivity {
+    /// Waits until the next non-empty byte chunk arrives on the stream.
+    /// Returns `true` when new bytes were observed, or `false` once the stream
+    /// has been dropped.
+    pub async fn ticked(&mut self) -> bool {
+        self.ticks.changed().await.is_ok()
+    }
+
+    /// Marks the latest observed byte chunk as seen so a subsequent
+    /// [`Self::ticked`] waits for future bytes.
+    pub fn mark_seen(&mut self) {
+        let _ = self.ticks.borrow_and_update();
+    }
+}
+
 /// Extension trait adapting any chunked byte stream into an [`EventStream`].
 pub trait Eventsource: Sized {
     fn eventsource(self) -> EventStream<Self>;
+
+    /// Adapts this byte stream into an [`EventStream`] paired with a
+    /// [`StreamActivity`] handle that ticks on every non-empty raw byte chunk
+    /// before SSE comments are discarded.
+    fn eventsource_with_activity(self) -> (EventStream<Self>, StreamActivity);
 }
 
 impl<S, B, E> Eventsource for S
@@ -67,6 +94,10 @@ where
 {
     fn eventsource(self) -> EventStream<Self> {
         EventStream::new(self)
+    }
+
+    fn eventsource_with_activity(self) -> (EventStream<Self>, StreamActivity) {
+        EventStream::with_activity(self)
     }
 }
 
@@ -133,6 +164,7 @@ pub struct EventStream<S> {
     bom_checked: bool,
     terminated: bool,
     builder: EventBuilder,
+    activity: Option<tokio::sync::watch::Sender<u64>>,
     #[cfg(test)]
     scanned_bytes: usize,
 }
@@ -148,9 +180,17 @@ impl<S> EventStream<S> {
             bom_checked: false,
             terminated: false,
             builder: EventBuilder::default(),
+            activity: None,
             #[cfg(test)]
             scanned_bytes: 0,
         }
+    }
+
+    pub fn with_activity(stream: S) -> (Self, StreamActivity) {
+        let (tx, rx) = tokio::sync::watch::channel(0_u64);
+        let mut events = Self::new(stream);
+        events.activity = Some(tx);
+        (events, StreamActivity { ticks: rx })
     }
 
     fn clear_buffer(&mut self) {
@@ -304,6 +344,9 @@ where
                     let bytes = chunk.as_ref();
                     if bytes.is_empty() {
                         continue;
+                    }
+                    if let Some(activity) = &this.activity {
+                        activity.send_modify(|ticks| *ticks = ticks.wrapping_add(1));
                     }
                     this.buf.extend_from_slice(bytes);
                     if let Some(item) = this.take_buffered() {
@@ -493,5 +536,41 @@ mod tests {
             s.next().await,
             Some(Err(EventStreamError::Utf8(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn keepalive_comments_tick_activity_while_empty_chunks_do_not() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<&'static [u8], &str>>();
+        let (mut s, mut activity) =
+            stream::poll_fn(move |cx| rx.poll_recv(cx)).eventsource_with_activity();
+
+        // Empty chunks must not tick activity.
+        tx.send(Ok(b"")).unwrap();
+        let next_fut = s.next();
+        tokio::pin!(next_fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut next_fut)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), activity.ticked())
+                .await
+                .is_err(),
+            "empty chunks must not count as stream liveness"
+        );
+
+        // A `: keep-alive` SSE comment yields no Event, yet MUST tick activity.
+        tx.send(Ok(b": keep-alive\n\n")).unwrap();
+        tokio::select! {
+            biased;
+            ticked = activity.ticked() => assert!(ticked, "keep-alive comment ticked activity"),
+            _ = &mut next_fut => panic!("keep-alive comment must not yield an SSE event"),
+        }
+
+        // Real data ticks activity and yields the decoded event.
+        tx.send(Ok(b"data: alive\n\n")).unwrap();
+        let event = next_fut.await.expect("event").expect("ok");
+        assert_eq!(event.data, "alive");
     }
 }

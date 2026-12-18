@@ -74,10 +74,10 @@ pub use client::SOCKET_USER_TIMEOUT;
 #[cfg(any(test, feature = "test-support"))]
 pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
-    AttemptFailure, AttemptFailures, Carrier, ChangedOfferRetryRequest, DeliveryDecision,
-    DeliveryPolicy, DirectRetrySuccessHook, PairingHttpClient, PinnedTls, PrimaryUnreached,
-    SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer,
-    enrollment_outcome_unknown,
+    AttemptFailure, AttemptFailures, Carrier, ChangedOfferRetryRequest, ConnectionHealthResult,
+    DeliveryDecision, DeliveryPolicy, DirectRetrySuccessHook, PairingHttpClient, PinnedTls,
+    PrimaryUnreached, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt,
+    WayDialer, enrollment_outcome_unknown, verify_connection_health,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
@@ -114,10 +114,10 @@ pub use reconnect::{
     RelayRecoveryBackoff, RemoteReconnectCoordinator,
 };
 pub use redeemer::{
-    AWAITED_AT_ONCE, Carried, ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch,
-    LanSuspendedProbeOutcome, PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE,
-    Redeemer, RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer,
-    StoredRemote, WayStanding,
+    AWAITED_AT_ONCE, Carried, ConnectionRecoveryOutcome, ConnectionsChecked, Followed,
+    LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome, PairingUpdateApplyOutcome,
+    PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks, RedeemerTimings, Redemption,
+    RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{
