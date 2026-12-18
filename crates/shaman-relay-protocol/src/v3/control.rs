@@ -373,6 +373,25 @@ mod tests {
         c
     }
 
+    #[test]
+    fn exhausted_generation_cannot_wrap_and_publish_an_old_owner() {
+        let mut old = fixture(Side::Relay, "https://relay.example");
+        let mut fresh = fixture(Side::Relay, "https://relay.example");
+        let Joined(mut claim, _) = old.phase else {
+            unreachable!()
+        };
+        claim.generation = NonZeroU64::MAX;
+        let now = Instant::now();
+        old.phase = Lost(claim, now + std::time::Duration::from_millis(1));
+        fresh.phase = Recovering(claim);
+        assert!(matches!(
+            old.replace(&mut fresh, now),
+            Err(Refusal::Unavailable)
+        ));
+        assert!(!old.permits_binary(1));
+        assert!(!fresh.permits_binary(1));
+    }
+
     fn negotiate(c: &mut Control, offer: &[u8], formats: &[u8], selected: Option<u8>) {
         c.server(&S::Offer {
             formats: Formats::try_from(offer.to_vec()).unwrap(),

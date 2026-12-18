@@ -486,7 +486,8 @@ impl<'a> Proven<'a> {
             return Err(Refusal::NotWaiting);
         }
         let id = locked.next;
-        locked.next += 1;
+        // A delayed socket drop must never identify a newer owner.
+        locked.next = id.checked_add(1).ok_or(Refusal::Unavailable)?;
         let (outbound, signals) = pump::queue();
         let endpoint = Endpoint {
             outbound,
@@ -506,7 +507,7 @@ impl<'a> Proven<'a> {
             Request::Recover(recovery) => shard.recover(recovery, endpoint),
         })?;
         if recovering {
-            locked.recoveries += 1;
+            locked.recoveries = locked.recoveries.saturating_add(1);
         }
         Ok(Socket {
             signals,
