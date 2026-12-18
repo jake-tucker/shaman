@@ -3969,6 +3969,18 @@ impl Carrier {
         self.kind
     }
 
+    /// Attach a proven standby to this specific connection. Dropping the
+    /// lease removes the route while leaving other permitted paths alone.
+    pub async fn validate_packet(
+        &self,
+        leg: crate::relay::PacketLeg,
+    ) -> Option<Box<dyn Send + Sync>> {
+        match &self.sender {
+            CarrierSender::Custom(custom) => custom.validate_packet(leg).await,
+            CarrierSender::Http2(_) => None,
+        }
+    }
+
     /// Whether the underlying HTTP/2 or custom transport connection has closed.
     pub fn is_closed(&self) -> bool {
         match &self.sender {

@@ -3729,3 +3729,6 @@ async fn http2_and_http3_attribution_parity_forged_headers_and_sidekick_gating()
     client_ep.wait_idle().await;
     harness.shutdown().await;
 }
+
+#[path = "common/packet_application.rs"]
+mod packet_application;

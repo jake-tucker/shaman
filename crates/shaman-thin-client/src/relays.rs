@@ -604,6 +604,15 @@ struct Joining {
 }
 
 impl RelayWays for Joining {
+    fn join_packet(
+        &self,
+        relay: String,
+        server: shaman_identity::Fingerprint,
+        wanted: Wanted,
+    ) -> shaman_pairing::PacketJoin {
+        self.client.joiner().join_packet(relay, server, wanted)
+    }
+
     /// A phone Serves through none.
     fn served_through(&self, _relay: &str) -> Option<String> {
         None

@@ -6803,6 +6803,8 @@ dependencies = [
  "shaman-identity",
  "shaman-pairing",
  "shaman-protocol",
+ "shaman-relay",
+ "shaman-relay-protocol",
  "shaman-tls",
  "tempfile",
  "tokio",

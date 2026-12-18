@@ -1,0 +1,558 @@
+//! Staged packet join adapter. A leg is a network path, never a second QUIC
+//! endpoint. Only noq demultiplexes destination CIDs (including rotations),
+//! authenticates packets and sends PATH_STATUS on the original connection.
+//! Synthetic tuples are local to this socket and never reach the network.
+use crate::{
+    ClientMultipathCoordinator, ClientMultipathHandle, MultipathConfig, MultipathError, PolicyCut,
+    RouteDescriptor, RouteOwner, RoutePolicy, ServerMultipathCoordinator, ServerMultipathHandle,
+    ServerRouteRegistry,
+};
+use futures_util::task::AtomicWaker;
+use noq::{AsyncUdpSocket, Endpoint, EndpointConfig, Runtime, TokioRuntime, UdpSender, udp};
+use shaman_pairing::relay::PacketLeg;
+use shaman_relay_protocol::v3::{Leg, MAX_PACKET_LEN, Token};
+use std::{
+    collections::HashMap,
+    fmt,
+    io::{self, IoSliceMut},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    num::NonZeroUsize,
+    pin::{Pin, pin},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
+
+/// Reserve 0/8 on this adapter only, including mapped addresses. Never
+/// reuse a tuple, even after a cut or failed validation. A delayed transmit
+/// to a former virtual address must never fall through to UDP.
+fn virtual_remote(remote: SocketAddr) -> bool {
+    matches!(remote.ip().to_canonical(),std::net::IpAddr::V4(ip) if ip.octets()[0]==0)
+}
+
+#[derive(Default)]
+struct Ready {
+    queue: Mutex<std::collections::VecDeque<SocketAddr>>,
+    endpoint: AtomicWaker,
+}
+
+// PacketLeg already has an age-bounded receive queue. Queue at most
+// one readiness notification per leg, and poll only the ready ones.
+struct Signal {
+    remote: SocketAddr,
+    ready: Weak<Ready>,
+    queued: AtomicBool,
+}
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref()
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(r) = self.ready.upgrade()
+            && !self.queued.swap(true, Ordering::AcqRel)
+        {
+            r.queue.lock().unwrap().push_back(self.remote);
+            r.endpoint.wake();
+        }
+    }
+}
+
+struct Entry {
+    leg: PacketLeg,
+    owner: RouteOwner,
+    signal: Arc<Signal>,
+    claimed: Claim,
+}
+
+type Claim = Arc<OnceLock<(Arc<()>, Scheduler)>>;
+
+#[derive(Clone)]
+enum Scheduler {
+    Client(ClientMultipathHandle),
+    Server(ServerMultipathHandle),
+}
+
+#[derive(Default)]
+struct Table {
+    next: u64,
+    entries: HashMap<SocketAddr, Entry>,
+}
+
+struct Inner {
+    table: Mutex<Table>,
+    ready: Arc<Ready>,
+    config: MultipathConfig,
+    serving: bool,
+    runtime: tokio::runtime::Handle,
+    v6: bool,
+}
+
+#[derive(Clone)]
+pub struct PacketRoutes(Arc<Inner>);
+
+impl fmt::Debug for PacketRoutes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PacketRoutes")
+    }
+}
+
+/// Dropping this lease fences both directions synchronously, before telling
+/// the owning scheduler. The packet pump owns the only datagram queues.
+pub struct PacketPath {
+    routes: PacketRoutes,
+    route: RouteDescriptor,
+    association: Token<32>,
+    claimed: Claim,
+}
+
+impl PacketPath {
+    pub fn route(&self) -> RouteDescriptor {
+        self.route
+    }
+    /// Accept only a proven successor of this exact leg. A replacement
+    /// receives a fresh tuple and must run path validation again.
+    pub fn replace(&mut self, leg: PacketLeg) -> io::Result<()> {
+        let proof = leg.recovery();
+        if self.association != proof.association
+            || self
+                .route
+                .owner
+                .relay_generation()
+                .and_then(|g| g.checked_add(1))
+                != Some(proof.generation.get())
+        {
+            return Err(io::Error::other("stale packet generation"));
+        }
+        *self = self.routes.insert(leg, Some(self))?;
+        Ok(())
+    }
+
+    /// Only available after the server has authenticated the connection or path.
+    pub fn server(&self) -> Option<ServerMultipathHandle> {
+        let table = self.routes.0.table.lock().unwrap();
+        match table.entries.get(&self.route.tuple.remote())?.claimed.get() {
+            Some((_, Scheduler::Server(handle))) => Some(handle.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for PacketPath {
+    fn drop(&mut self) {
+        self.routes.remove(self.route.tuple.remote());
+    }
+}
+
+impl PacketRoutes {
+    /// Both endpoints use noq’s default non-empty CIDs. Multipath negotiation
+    /// rejects peers that try to open additional paths with empty CIDs.
+    pub fn bind(
+        socket: UdpSocket,
+        server: Option<noq::ServerConfig>,
+        config: MultipathConfig,
+    ) -> io::Result<(Endpoint, Self)> {
+        config.validate().map_err(io::Error::other)?;
+        let routes = Self(Arc::new(Inner {
+            table: Mutex::default(),
+            ready: Arc::default(),
+            config,
+            runtime: tokio::runtime::Handle::current(),
+            serving: server.is_some(),
+            v6: socket.local_addr()?.is_ipv6(),
+        }));
+        socket.set_nonblocking(true)?;
+        let socket = Socket {
+            direct: TokioRuntime.wrap_udp_socket(socket)?,
+            routes: routes.clone(),
+            direct_first: false,
+        };
+        let endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            server,
+            Box::new(socket),
+            Arc::new(TokioRuntime),
+        )?;
+        Ok((endpoint, routes))
+    }
+
+    // A discovered LAN address keeps its own OS-confined socket. Its
+    // back-up WebSocket belongs to that socket's QUIC endpoint too.
+    pub(crate) fn confined_client(&self, socket: UdpSocket) -> io::Result<(Endpoint, Self)> {
+        Self::bind(socket, None, self.0.config.clone())
+    }
+
+    pub(crate) fn transport(&self) -> noq::TransportConfig {
+        let mut tc = if self.0.serving {
+            self.0.config.build_server_transport()
+        } else {
+            self.0.config.build_client_transport()
+        };
+        tc.initial_mtu(MAX_PACKET_LEN as u16)
+            .min_mtu(MAX_PACKET_LEN as u16)
+            .mtu_discovery_config(None)
+            .enable_segmentation_offload(false);
+        tc
+    }
+
+    /// The opaque, full-width association token is only used for equality.
+    /// Give each admitted leg a local serial instead of truncating a token
+    /// into a public scheduler ID. No former lease can remove its successor.
+    pub fn install(&self, leg: PacketLeg) -> io::Result<PacketPath> {
+        if leg.recovery().generation.get() != 1 {
+            return Err(io::Error::other("missing original packet route"));
+        }
+        self.insert(leg, None)
+    }
+
+    fn insert(&self, leg: PacketLeg, previous: Option<&PacketPath>) -> io::Result<PacketPath> {
+        let proof = leg.recovery();
+        if self.0.serving != (proof.leg == Leg::Serving) {
+            return Err(io::Error::other("wrong packet leg role"));
+        }
+        let mut table = self.0.table.lock().unwrap();
+        if table.entries.len() >= 256
+            || table
+                .entries
+                .values()
+                .any(|e| e.leg.recovery().association == proof.association)
+        {
+            return Err(io::Error::other("packet route unavailable"));
+        }
+        table.next += 1;
+        let id = table.next;
+        let ip = Ipv4Addr::from(
+            u32::try_from(id / 65535 + 1)
+                .ok()
+                .filter(|i| *i < 1 << 24)
+                .ok_or_else(|| io::Error::other("packet route space exhausted"))?,
+        );
+        let mut remote = SocketAddr::new(ip.into(), (id % 65535 + 1) as u16);
+        if self.0.v6 {
+            remote.set_ip(ip.to_ipv6_mapped().into());
+        }
+        let claimed = previous.map(|p| p.claimed.clone()).unwrap_or_default();
+        let owner = RouteOwner::Relay {
+            association_id: previous
+                .and_then(|p| p.route.owner.relay_association_id())
+                .unwrap_or(id),
+            generation: proof.generation.get(),
+        };
+        let signal = Arc::new(Signal {
+            remote,
+            ready: Arc::downgrade(&self.0.ready),
+            queued: false.into(),
+        });
+        table.entries.insert(
+            remote,
+            Entry {
+                leg,
+                owner,
+                signal: signal.clone(),
+                claimed: claimed.clone(),
+            },
+        );
+        signal.wake();
+        Ok(PacketPath {
+            routes: self.clone(),
+            association: proof.association,
+            claimed,
+            route: RouteDescriptor::from_remote(owner, remote),
+        })
+    }
+
+    fn remove(&self, remote: SocketAddr) {
+        let Some(entry) = self.0.table.lock().unwrap().entries.remove(&remote) else {
+            return;
+        };
+        entry.signal.queued.store(true, Ordering::Release);
+        self.0.ready.queue.lock().unwrap().retain(|a| *a != remote);
+        self.0.runtime.spawn(async move {
+            let _ = entry.leg.release().await;
+        });
+        if let Some((_, scheduler)) = entry.claimed.get() {
+            let scheduler = scheduler.clone();
+            let association_id = entry.owner.relay_association_id().unwrap();
+            let cut = match entry.owner.relay_generation().unwrap().checked_add(1) {
+                Some(min_generation) => PolicyCut::SupersedeRelayGeneration {
+                    association_id,
+                    min_generation,
+                },
+                None => PolicyCut::RevokeRelayAssociation { association_id },
+            };
+            self.0.runtime.spawn(async move {
+                match scheduler {
+                    Scheduler::Client(h) => h.apply_policy_cut(cut).await,
+                    Scheduler::Server(h) => h.apply_policy_cut(cut).await,
+                }
+                .ok();
+            });
+        }
+    }
+
+    pub(crate) fn owner(&self, remote: SocketAddr) -> Option<RouteOwner> {
+        if !virtual_remote(remote) {
+            return Some(RouteOwner::Direct);
+        }
+        self.0
+            .table
+            .lock()
+            .unwrap()
+            .entries
+            .get(&remote)
+            .map(|e| e.owner)
+    }
+
+    // Called after the full handshake or a locally authenticated QUIC path
+    // event. A relay-supplied token or a CID by itself never claims a peer.
+    fn claim(&self, remote: SocketAddr, id: Arc<()>, scheduler: Scheduler) -> Option<RouteOwner> {
+        if !virtual_remote(remote) {
+            return Some(RouteOwner::Direct);
+        }
+        let table = self.0.table.lock().unwrap();
+        let entry = table.entries.get(&remote)?;
+        let (current, _) = entry.claimed.get_or_init(|| (id.clone(), scheduler));
+        Arc::ptr_eq(current, &id).then_some(entry.owner)
+    }
+
+    // A terminal cut must release every owned association even if QUIC's
+    // one CONNECTION_CLOSE datagram is lost on a failed path. A driver holds
+    // its connection until closed, so do not wait for every handle to drop.
+    fn drive(
+        &self,
+        conn: &noq::Connection,
+        id: Arc<()>,
+        driver: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let conn = conn.clone();
+        let routes = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = driver => {},
+                _ = conn.closed() => {},
+            }
+            let owned: Vec<_> = routes
+                .0
+                .table
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .filter_map(|(remote, entry)| {
+                    let (current, _) = entry.claimed.get()?;
+                    Arc::ptr_eq(current, &id).then_some(*remote)
+                })
+                .collect();
+            for addr in owned {
+                routes.remove(addr);
+            }
+        });
+    }
+
+    pub(crate) fn server(
+        &self,
+        conn: &noq::Connection,
+        remote: SocketAddr,
+    ) -> Option<(RouteOwner, ServerMultipathHandle)> {
+        let owner = self.owner(remote)?;
+        let registry = ServerRouteRegistry::default();
+        let (handle, driver) = ServerMultipathCoordinator::attach(
+            conn.clone(),
+            owner,
+            registry.clone(),
+            RoutePolicy::default(),
+            self.0.config.clone(),
+        )
+        .ok()?;
+        let id = Arc::new(());
+        self.claim(remote, id.clone(), Scheduler::Server(handle.clone()))?;
+        let routes = self.clone();
+        let scheduler = handle.clone();
+        let claim_id = id.clone();
+        registry.set_classifier(move |addr| {
+            routes.claim(addr, claim_id.clone(), Scheduler::Server(scheduler.clone()))
+        });
+        self.drive(conn, id, driver.run());
+        Some((owner, handle))
+    }
+
+    pub(crate) fn client(
+        &self,
+        conn: &noq::Connection,
+        remote: SocketAddr,
+    ) -> Result<ClientPaths, MultipathError> {
+        let owner = self
+            .owner(remote)
+            .ok_or(MultipathError::CoordinatorStopped)?;
+        let (handle, driver, _) = ClientMultipathCoordinator::attach(
+            conn.clone(),
+            RouteDescriptor::from_remote(owner, remote),
+            RoutePolicy::default(),
+            self.0.config.clone(),
+        )?;
+        let id = Arc::new(());
+        self.claim(remote, id.clone(), Scheduler::Client(handle.clone()))
+            .ok_or(MultipathError::PolicyDenied(owner))?;
+        self.drive(conn, id.clone(), driver.run());
+        Ok(ClientPaths {
+            routes: self.clone(),
+            id,
+            handle,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct ClientPaths {
+    routes: PacketRoutes,
+    id: Arc<()>,
+    pub handle: ClientMultipathHandle,
+}
+impl ClientPaths {
+    pub async fn install(&self, leg: PacketLeg) -> io::Result<PacketPath> {
+        let path = self.routes.install(leg)?;
+        self.validate(&path).await.map_err(io::Error::other)?;
+        Ok(path)
+    }
+
+    pub async fn validate(
+        &self,
+        path: &PacketPath,
+    ) -> Result<(crate::RouteId, noq::PathId), MultipathError> {
+        if !Arc::ptr_eq(&self.routes.0, &path.routes.0)
+            || self
+                .routes
+                .claim(
+                    path.route.tuple.remote(),
+                    self.id.clone(),
+                    Scheduler::Client(self.handle.clone()),
+                )
+                .is_none()
+        {
+            return Err(MultipathError::PolicyDenied(path.route.owner));
+        }
+        self.handle.open_and_validate_standby(path.route).await
+    }
+}
+
+#[derive(Debug)]
+struct Socket {
+    direct: Box<dyn AsyncUdpSocket>,
+    routes: PacketRoutes,
+    direct_first: bool,
+}
+
+impl Socket {
+    fn packet(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+        meta: &mut udp::RecvMeta,
+    ) -> Poll<io::Result<usize>> {
+        let ready = &self.routes.0.ready;
+        ready.endpoint.register(cx.waker());
+        loop {
+            let Some(addr) = ready.queue.lock().unwrap().pop_front() else {
+                return Poll::Pending;
+            };
+            let mut table = self.routes.0.table.lock().unwrap();
+            let Some(entry) = table.entries.get_mut(&addr) else {
+                continue;
+            };
+            entry.signal.queued.store(false, Ordering::Release);
+            let waker = Waker::from(entry.signal.clone());
+            let result = pin!(entry.leg.recv()).poll(&mut Context::from_waker(&waker));
+            match result {
+                Poll::Pending => continue,
+                Poll::Ready(None) => {
+                    drop(table);
+                    self.routes.remove(addr);
+                }
+                Poll::Ready(Some(data)) => {
+                    entry.signal.wake_by_ref();
+                    let len = data.len();
+                    if len > buf.len() {
+                        continue;
+                    }
+                    buf[..len].copy_from_slice(&data);
+                    *meta = udp::RecvMeta::default();
+                    meta.addr = addr;
+                    meta.len = len;
+                    meta.stride = len;
+                    return Poll::Ready(Ok(1));
+                }
+            }
+        }
+    }
+}
+
+impl AsyncUdpSocket for Socket {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(Sender {
+            direct: self.direct.create_sender(),
+            routes: self.routes.clone(),
+        })
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.direct.local_addr()
+    }
+    fn max_receive_segments(&self) -> NonZeroUsize {
+        self.direct.max_receive_segments()
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if !self.direct_first
+            && let Poll::Ready(result) = self.packet(cx, &mut bufs[0], &mut meta[0])
+        {
+            self.direct_first = true;
+            return Poll::Ready(result);
+        }
+        if let Poll::Ready(result) = self.direct.poll_recv(cx, bufs, meta) {
+            self.direct_first = false;
+            let count = result?;
+            for m in &mut meta[..count] {
+                if virtual_remote(m.addr) {
+                    m.len = 0;
+                }
+            }
+            return Poll::Ready(Ok(count));
+        }
+        self.direct_first = false;
+        self.packet(cx, &mut bufs[0], &mut meta[0])
+    }
+}
+
+#[derive(Debug)]
+struct Sender {
+    direct: Pin<Box<dyn UdpSender>>,
+    routes: PacketRoutes,
+}
+
+impl UdpSender for Sender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        tx: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !virtual_remote(tx.destination) {
+            return self.direct.as_mut().poll_send(tx, cx);
+        }
+        if let Some(entry) = self
+            .routes
+            .0
+            .table
+            .lock()
+            .unwrap()
+            .entries
+            .get(&tx.destination)
+        {
+            entry.leg.try_send(tx.contents);
+        }
+        Poll::Ready(Ok(()))
+    }
+}

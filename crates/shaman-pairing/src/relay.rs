@@ -603,6 +603,23 @@ impl<H: RelayHooks> RelayJoiner<H> {
 /// The Relays as a redeemer reaches Relay ways through them, for a holder
 /// that Serves through none.
 impl<H: RelayHooks> RelayWays for RelayJoiner<H> {
+    fn join_packet(&self, relay: String, server: Fingerprint, wanted: Wanted) -> crate::PacketJoin {
+        let joining = self.clone();
+        Box::pin(async move {
+            let entry = joining.login_at(&relay, None)?;
+            let material = joining.identity.material().await.ok()?;
+            if !wanted.still() {
+                return None;
+            }
+            let leg = PacketDialer::new(&joining.dialer, &relay, joining.timings.answer_timeout)
+                .join(&material.signer, server)
+                .await
+                .ok()?;
+            joining.login_at(&relay, Some(&entry))?;
+            wanted.still().then_some(leg)
+        })
+    }
+
     fn served_through(&self, _relay: &str) -> Option<String> {
         None
     }

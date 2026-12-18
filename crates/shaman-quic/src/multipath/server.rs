@@ -42,8 +42,15 @@ pub struct ServerRouteRegistry {
     inner: Arc<RwLock<RegistryInner>>,
 }
 
-#[derive(Debug)]
+type Classifier = Arc<dyn Fn(SocketAddr) -> Option<RouteOwner> + Send + Sync>;
+
+impl std::fmt::Debug for RegistryInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegistryInner")
+    }
+}
 struct RegistryInner {
+    classifier: Option<Classifier>,
     by_remote: HashMap<SocketAddr, RouteOwner>,
     default_owner: Option<RouteOwner>,
 }
@@ -60,6 +67,7 @@ impl ServerRouteRegistry {
         Self {
             inner: Arc::new(RwLock::new(RegistryInner {
                 by_remote: HashMap::new(),
+                classifier: None,
                 default_owner,
             })),
         }
@@ -84,12 +92,22 @@ impl ServerRouteRegistry {
             .remove(&remote);
     }
 
+    pub(crate) fn set_classifier(
+        &self,
+        f: impl Fn(SocketAddr) -> Option<RouteOwner> + Send + Sync + 'static,
+    ) {
+        self.inner.write().unwrap().classifier = Some(Arc::new(f));
+    }
+
     /// Classifies an incoming [`FourTuple`] into its [`RouteOwner`].
     pub fn classify(&self, tuple: FourTuple) -> Option<RouteOwner> {
         let guard = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(classifier) = &guard.classifier {
+            return classifier(tuple.remote());
+        }
         guard
             .by_remote
             .get(&tuple.remote())

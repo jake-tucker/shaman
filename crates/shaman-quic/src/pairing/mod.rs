@@ -27,9 +27,15 @@ pub use server::{
 
 pub(crate) fn resolve_transport_config(
     limits: &H3Limits,
+    routes: Option<&crate::packet::PacketRoutes>,
     custom: Option<Arc<noq::TransportConfig>>,
 ) -> Result<Arc<noq::TransportConfig>, H3ConfigError> {
     limits.validate()?;
+    if let Some(routes) = routes {
+        let mut tc = routes.transport();
+        limits.apply_to_transport_config(&mut tc)?;
+        return Ok(Arc::new(tc));
+    }
     match custom {
         Some(custom) => Ok(custom),
         None => {

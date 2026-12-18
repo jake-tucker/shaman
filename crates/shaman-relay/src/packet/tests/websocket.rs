@@ -1,6 +1,6 @@
 use super::*;
 use crate::{TlsFiles, tls};
-use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
+
 use shaman_pairing::relay::{PacketDialer, PacketLeg, v2::PqDialer};
 use shaman_relay_protocol::{
     ENDPOINT_PATH, MAX_MESSAGE_LEN, SERVER_FINGERPRINT_HEADER,
@@ -210,38 +210,7 @@ async fn byte_traffic(dialer: &PqDialer, caller: &Device, server: &Device, leg: 
     assert!(sent > 0);
 }
 
-fn staged(relay: Arc<Relay>, hint: i64, idle: Duration) -> (Router, mpsc::Receiver<()>) {
-    // Synchronize assertions with the pump dropping its lease. TCP teardown
-    // alone doesn't tell the test when the shard has released capacity.
-    let (ended, done) = mpsc::channel(16);
-    let app = Router::new().route(
-        ENDPOINT_PATH,
-        get(move |headers: HeaderMap, ws: WebSocketUpgrade| async move {
-            let named = crate::connection::named_fingerprint(&headers);
-            ws.write_buffer_size(0)
-                .max_write_buffer_size(2 * MAX_MESSAGE_LEN)
-                .max_frame_size(MAX_MESSAGE_LEN)
-                .max_message_size(MAX_MESSAGE_LEN)
-                .on_upgrade(move |socket| async move {
-                    pump::converse(
-                        socket,
-                        relay,
-                        hint,
-                        Role::Serving,
-                        named,
-                        pump::Timings {
-                            idle,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                    let _ = ended.try_send(());
-                })
-        }),
-    );
-    (app, done)
-}
-
+use crate::packet::fixture::staged;
 type Wire = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 struct Fixture {
