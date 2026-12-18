@@ -216,7 +216,7 @@ async fn run_isolated_pair(
     );
 
     if let Some((fixture, left, right)) = packet_join {
-        drop((left, right, fixture.saved));
+        drop((left, right, fixture.saved, fixture.ended));
         fixture.listener.abort();
         let _ = fixture.listener.await;
         fixture.relay.shutdown().await.unwrap();

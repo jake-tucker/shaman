@@ -884,7 +884,7 @@ pub trait DirectQuicListenerGuard: Send + Sync {
 /// live connection revocation lifecycle (Spec #1168 Phase 2, ADR-0121, #1190).
 struct DirectH3ServerHook;
 
-struct DirectH3Binder {
+pub struct DirectH3Binder {
     seam: ServingTransportSeam,
     listener_cut: ServingConnectionCut,
 }
@@ -5687,6 +5687,17 @@ impl ServingTransportSeam {
     /// wiring.
     pub fn redeemer(&self) -> Redeemer {
         self.controller.redeemer.clone()
+    }
+
+    /// Bind a shared HTTP/3 endpoint with an independent direct-listener cut.
+    /// The returned action retires direct paths while permitted relay paths stay live.
+    pub fn multipath_h3_binder(&self) -> (DirectH3Binder, impl FnOnce() + use<>) {
+        let direct = Arc::new(ConnectionRevocation::default());
+        let binder = DirectH3Binder {
+            seam: self.clone(),
+            listener_cut: ServingConnectionCut::single(direct.clone()),
+        };
+        (binder, move || direct.revoke())
     }
 
     /// Binds one authenticated peer connection's verified facts to the shared

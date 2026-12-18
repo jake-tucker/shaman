@@ -61,6 +61,7 @@ impl Wake for Signal {
 
 struct Entry {
     leg: PacketLeg,
+    lost: bool,
     owner: RouteOwner,
     signal: Arc<Signal>,
     claimed: Claim,
@@ -212,11 +213,23 @@ impl PacketRoutes {
             return Err(io::Error::other("wrong packet leg role"));
         }
         let mut table = self.0.table.lock().unwrap();
-        if table.entries.len() >= 256
-            || table
-                .entries
-                .values()
-                .any(|e| e.leg.recovery().association == proof.association)
+        // Replacement exchanges one slot, even at capacity. Require the
+        // exact lease to still exist: a concurrent cut must win over recovery.
+        let old = previous.map(|p| p.route.tuple.remote());
+        if let Some(path) = previous {
+            let current = table.entries.get(&path.route.tuple.remote());
+            if !current.is_some_and(|e| {
+                e.owner == path.route.owner
+                    && Arc::ptr_eq(&e.claimed, &path.claimed)
+                    && !e.leg.terminated()
+            }) {
+                return Err(io::Error::other("retired packet route"));
+            }
+        }
+        if (old.is_none() && table.entries.len() >= 256)
+            || table.entries.iter().any(|(addr, e)| {
+                Some(*addr) != old && e.leg.recovery().association == proof.association
+            })
         {
             return Err(io::Error::other("packet route unavailable"));
         }
@@ -244,10 +257,17 @@ impl PacketRoutes {
             ready: Arc::downgrade(&self.0.ready),
             queued: false.into(),
         });
+        // Detach under the same lock as insertion. Neither the old lease's
+        // Drop nor a late wake can cut its successor. The schedulers advance
+        // generation on validation, before abandoning the previous QUIC path.
+        if let Some(addr) = old {
+            self.detach(&mut table, addr);
+        }
         table.entries.insert(
             remote,
             Entry {
                 leg,
+                lost: false,
                 owner,
                 signal: signal.clone(),
                 claimed: claimed.clone(),
@@ -262,12 +282,20 @@ impl PacketRoutes {
         })
     }
 
-    fn remove(&self, remote: SocketAddr) {
-        let Some(entry) = self.0.table.lock().unwrap().entries.remove(&remote) else {
-            return;
-        };
+    fn detach(&self, table: &mut Table, remote: SocketAddr) -> Option<Entry> {
+        let entry = table.entries.remove(&remote)?;
         entry.signal.queued.store(true, Ordering::Release);
         self.0.ready.queue.lock().unwrap().retain(|a| *a != remote);
+        Some(entry)
+    }
+
+    fn remove(&self, remote: SocketAddr) {
+        if let Some(entry) = self.detach(&mut self.0.table.lock().unwrap(), remote) {
+            self.retire(entry);
+        }
+    }
+
+    fn retire(&self, entry: Entry) {
         self.0.runtime.spawn(async move {
             let _ = entry.leg.release().await;
         });
@@ -301,6 +329,7 @@ impl PacketRoutes {
             .unwrap()
             .entries
             .get(&remote)
+            .filter(|e| !e.lost)
             .map(|e| e.owner)
     }
 
@@ -311,7 +340,7 @@ impl PacketRoutes {
             return Some(RouteOwner::Direct);
         }
         let table = self.0.table.lock().unwrap();
-        let entry = table.entries.get(&remote)?;
+        let entry = table.entries.get(&remote).filter(|e| !e.lost)?;
         let (current, _) = entry.claimed.get_or_init(|| (id.clone(), scheduler));
         Arc::ptr_eq(current, &id).then_some(entry.owner)
     }
@@ -332,11 +361,10 @@ impl PacketRoutes {
                 () = driver => {},
                 _ = conn.closed() => {},
             }
-            let owned: Vec<_> = routes
-                .0
-                .table
-                .lock()
-                .unwrap()
+            // Collect and detach under one lock. A replacement racing the
+            // connection's shutdown must either be included or be rejected.
+            let mut table = routes.0.table.lock().unwrap();
+            let owned: Vec<_> = table
                 .entries
                 .iter()
                 .filter_map(|(remote, entry)| {
@@ -345,7 +373,9 @@ impl PacketRoutes {
                 })
                 .collect();
             for addr in owned {
-                routes.remove(addr);
+                if let Some(entry) = routes.detach(&mut table, addr) {
+                    routes.retire(entry);
+                }
             }
         });
     }
@@ -416,10 +446,7 @@ impl ClientPaths {
         Ok(path)
     }
 
-    pub async fn validate(
-        &self,
-        path: &PacketPath,
-    ) -> Result<(crate::RouteId, noq::PathId), MultipathError> {
+    fn claim(&self, path: &PacketPath) -> Result<(), MultipathError> {
         if !Arc::ptr_eq(&self.routes.0, &path.routes.0)
             || self
                 .routes
@@ -432,7 +459,28 @@ impl ClientPaths {
         {
             return Err(MultipathError::PolicyDenied(path.route.owner));
         }
+        Ok(())
+    }
+
+    pub async fn validate(
+        &self,
+        path: &PacketPath,
+    ) -> Result<(crate::RouteId, noq::PathId), MultipathError> {
+        self.claim(path)?;
         self.handle.open_and_validate_standby(path.route).await
+    }
+
+    /// Claim the lease for this connection before consuming any reserved
+    /// path ID and peer CID. Promotion still requires both endpoints to validate.
+    pub async fn open_replacement(
+        &self,
+        path: &PacketPath,
+        promote_on_ready: bool,
+    ) -> Result<(crate::RouteId, noq::PathId), MultipathError> {
+        self.claim(path)?;
+        self.handle
+            .open_replacement(path.route, promote_on_ready)
+            .await
     }
 }
 
@@ -465,9 +513,16 @@ impl Socket {
             let result = pin!(entry.leg.recv()).poll(&mut Context::from_waker(&waker));
             match result {
                 Poll::Pending => continue,
-                Poll::Ready(None) => {
+                Poll::Ready(None) if entry.leg.terminated() => {
                     drop(table);
                     self.routes.remove(addr);
+                }
+                Poll::Ready(None) => {
+                    // EOF is transport loss, not a policy cut. Keep only the
+                    // lease available for re-proof or explicit retirement.
+                    // Silence detection still runs, including no-credit loss.
+                    entry.lost = true;
+                    entry.signal.queued.store(true, Ordering::Release);
                 }
                 Poll::Ready(Some(data)) => {
                     entry.signal.wake_by_ref();
@@ -550,6 +605,7 @@ impl UdpSender for Sender {
             .unwrap()
             .entries
             .get(&tx.destination)
+            .filter(|e| !e.lost)
         {
             entry.leg.try_send(tx.contents);
         }

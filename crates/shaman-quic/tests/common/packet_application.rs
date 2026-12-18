@@ -20,6 +20,7 @@ async fn packet_application() {
         address,
         relay,
         listener,
+        ..
     } = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &address, TEST_TIMEOUT);
@@ -42,13 +43,13 @@ async fn packet_application() {
         mp.clone(),
     )
     .unwrap();
+    let (binder, cut_listener) = harness.seam.multipath_h3_binder();
+    let admission = harness.seam.handshake_admission();
     let handle = H3PairingServer::start(
         server,
         tls,
-        harness.admission.clone(),
-        Arc::new(RealServingBinder {
-            seam: harness.seam.clone(),
-        }),
+        admission.clone(),
+        Arc::new(binder),
         H3PairingServerConfig::default().with_packet_routes(serving.clone()),
     )
     .unwrap();
@@ -72,6 +73,26 @@ async fn packet_application() {
         let incoming = serving.install(right).unwrap();
         (incoming, left)
     };
+    // Saturate the same budget as direct arrivals. The packet Initial must
+    // be shed as a relay arrival before any TLS or application work starts.
+    let (incoming, leg) = join().await;
+    let outgoing = calling.install(leg).unwrap();
+    let mut busy = target.clone();
+    busy.addr = outgoing.route().tuple.remote();
+    let before = admission.metrics_snapshot();
+    let slots: Vec<_> = (0..before.max_handshakes)
+        .map(|_| {
+            admission
+                .try_acquire_slot(shaman_pairing::pq::admission::ArrivalKind::Direct, None)
+                .unwrap()
+        })
+        .collect();
+    assert!(H3PairingClient::connect_authenticated(&busy).await.is_err());
+    let shed = admission.metrics_snapshot();
+    assert!(shed.relay.shed_capacity > before.relay.shed_capacity);
+    assert_eq!(shed.quic.shed_capacity, before.quic.shed_capacity);
+    assert_eq!(handle.snapshot().total_accepted, 0);
+    drop((slots, incoming, outgoing));
     let (incoming, wrong_role) = join().await;
     assert!(serving.install(wrong_role).is_err());
     drop(incoming);
@@ -127,6 +148,10 @@ async fn packet_application() {
         H3CommitOutcome::Committed { .. }
     ));
     assert_eq!(handle.snapshot().total_accepted, 2);
+    assert_eq!(
+        admission.metrics_snapshot().relay.established,
+        before.relay.established + 2
+    );
     drop((a, b));
     let (a, leg) = join().await;
     let b = calling.install(leg).unwrap();
@@ -251,20 +276,29 @@ async fn packet_application() {
     })
     .await
     .unwrap();
-    for cut in [
-        paths
-            .handle
-            .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
-            .await
-            .unwrap(),
-        server
-            .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
-            .await
-            .unwrap(),
-    ] {
-        assert_eq!(cut.active_primary, Some(path));
-        assert!(cut.fresh_recovery.is_none());
+    // Exercise the actual serving binder, including its continuing peer cut
+    // after the direct listener has gone away.
+    let mut changes = server.subscribe_events();
+    cut_listener();
+    loop {
+        if let shaman_quic::MultipathEvent::PolicyCutApplied {
+            cut: shaman_quic::PolicyCut::DisableDirect,
+            surviving_paths,
+            ..
+        } = changes.recv().await.unwrap()
+        {
+            assert_eq!(surviving_paths, vec![path]);
+            break;
+        }
     }
+    assert_eq!(server.snapshot().await.unwrap().active_primary, Some(path));
+    let cut = paths
+        .handle
+        .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
+        .await
+        .unwrap();
+    assert_eq!(cut.active_primary, Some(path));
+    assert!(cut.fresh_recovery.is_none());
     let title_path = format!("/v1/pairing/proxy/v1/sessions/{}/title", session.session.id);
     // Leave the event body unread while other streams use the backup.
     for i in 0..8 {
