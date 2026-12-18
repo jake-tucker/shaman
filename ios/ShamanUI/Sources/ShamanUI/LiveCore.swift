@@ -370,6 +370,10 @@ final class LiveOpenedSession: OpenedSession {
     try await visual { try await session.visualDocumentBundle(visualId: visualID) }
   }
 
+  func visualExport(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+    try await visual { try await session.visualExport(visualId: visualID) }
+  }
+
   private func visual<T>(_ fetch: () async throws -> T) async throws(VisualFetchError) -> T {
     do {
       return try await fetch()

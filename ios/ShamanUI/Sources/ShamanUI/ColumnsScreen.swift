@@ -21,6 +21,8 @@ struct ColumnsScreen: View {
   @Environment(\.codeScanner) private var scanner
   @Environment(\.mermaidActions) private var mermaidActions
   @Environment(\.mermaidStatusStands) private var mermaidStatusStands
+  @Environment(\.visualActions) private var visualActions
+  @Environment(\.visualStatusStands) private var visualStatusStands
 
   /// The columns over `core`, confirming `invite` where one is given, returned to what the scene kept, `kept`, which
   /// `keep` is handed again on each change; but with the Session `opening` names open, or the new-session screen where
@@ -71,6 +73,7 @@ struct ColumnsScreen: View {
         handed: {
           [
             notices, arming, scanner, mermaidActions, mermaidStatusStands,
+            visualActions, visualStatusStands,
             mermaidViewer = stack.mermaidViewer, visualViewer = stack.visualViewer,
             visualLiveStore = stack.visualLiveStore
           ] screen in
@@ -81,6 +84,8 @@ struct ColumnsScreen: View {
               .environment(\.codeScanner, scanner)
               .environment(\.mermaidActions, mermaidActions)
               .environment(\.mermaidStatusStands, mermaidStatusStands)
+              .environment(\.visualActions, visualActions)
+              .environment(\.visualStatusStands, visualStatusStands)
               .environment(\.mermaidViewer, mermaidViewer)
               .environment(\.visualViewer, visualViewer)
               .environment(\.visualLiveStore, visualLiveStore))
@@ -107,6 +112,8 @@ struct ColumnsScreen: View {
         stack.visualViewer.dismiss()
       }
       .environment(\.visualLiveStore, stack.visualLiveStore)
+      .environment(\.visualActions, visualActions)
+      .environment(\.visualStatusStands, visualStatusStands)
     }
     .task { await model.follow(restoring: restoring) }
     .task {

@@ -245,6 +245,50 @@
         ])
     }
 
+    /// Generates an immutable offline standalone HTML export wrapping the authored visual inside a sandboxed iframe
+    /// with inlined captured assets and zero Shaman credentials or transient interaction state.
+    static func fakeVisualStandaloneHTML(visualID: String, title: String, accent: UIColor) -> VisualPayload {
+      let bundle = fakeVisualDocumentBundle(visualID: visualID, title: title, accent: accent)
+      let rawHTML = String(decoding: bundle.html, as: UTF8.self)
+      let badgeDataURI: String
+      if let badge = bundle.assets.first {
+        badgeDataURI = "data:\(badge.mimeType);base64,\(badge.bytes.base64EncodedString())"
+      } else {
+        badgeDataURI = ""
+      }
+      let inlinedInner = rawHTML.replacingOccurrences(of: "assets/badge.png", with: badgeDataURI)
+      let escapedSrcdoc =
+        inlinedInner
+        .replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "\"", with: "&quot;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+      let escapedTitle =
+        title
+        .replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+      let standalone = """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-src data: blob:; child-src data: blob:;">
+          <title>\(escapedTitle)</title>
+          <style>
+            html, body { margin: 0; padding: 0; height: 100%; background: #ffffff; }
+            iframe { border: 0; width: 100%; height: 100%; display: block; }
+          </style>
+        </head>
+        <body>
+          <iframe sandbox="allow-scripts" title="\(escapedTitle)" srcdoc="\(escapedSrcdoc)"></iframe>
+        </body>
+        </html>
+        """
+      return VisualPayload(mimeType: "text/html; charset=utf-8", bytes: Data(standalone.utf8))
+    }
+
     static let mermaidAnswerMarkdown = """
       Here is how requests flow through the gateway:
 

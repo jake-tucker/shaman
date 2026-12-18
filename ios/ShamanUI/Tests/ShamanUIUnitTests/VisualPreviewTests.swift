@@ -662,4 +662,8 @@ private final class ScriptedOpenedSession: OpenedSession {
   func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle {
     throw .NotFound(message: visualErrorWords().notFound)
   }
+
+  func visualExport(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+    throw .NotFound(message: visualErrorWords().notFound)
+  }
 }

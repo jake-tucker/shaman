@@ -354,6 +354,10 @@ public protocol OpenedSession: AnyObject, Sendable {
   /// Fetches the immutable HTML document and captured bound assets for published visual `visualID` through this
   /// Session's authorized Pairing channel within the size cap. Never reads a remote file path locally.
   func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle
+
+  /// Fetches a self-contained offline standalone HTML export for published visual `visualID` through this Session's
+  /// authorized Pairing channel. Never reads a remote file path locally or includes Shaman credentials.
+  func visualExport(_ visualID: String) async throws(VisualFetchError) -> VisualPayload
 }
 
 extension VisualFetchError {

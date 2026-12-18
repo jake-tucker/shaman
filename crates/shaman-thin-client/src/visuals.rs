@@ -14,7 +14,7 @@ use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{
     MAX_PUBLISHED_VISUAL_BYTES, PeerCapability, PublishVisualResult, PublishedVisualSummary,
     SessionError, SessionErrorCode, TOO_OLD_FOR_THIS, VisualAssetBinding, VisualId,
-    VisualMeasurements,
+    VisualMeasurements, suggested_visual_export_filename,
 };
 
 use crate::{behind::Behind, frame::GONE_REMOTE};
@@ -133,6 +133,12 @@ pub struct VisualPreview {
     pub expand_label: String,
     /// Optional note shown when the captured still was clipped vertically.
     pub truncated_note: Option<String>,
+    /// Safe cross-platform `.html` filename derived from `title` for sharing a
+    /// standalone offline visual export.
+    pub html_filename: String,
+    /// Safe cross-platform `.png` filename derived from `title` for sharing a
+    /// live interactive viewport snapshot.
+    pub png_filename: String,
 }
 
 /// Reader-facing words for published visual previews, interactive isolated
@@ -163,6 +169,21 @@ pub struct VisualWords {
     pub scroll_conversation_hint: String,
     pub interactive_unavailable: String,
     pub interactive_terminated: String,
+    pub more_actions: String,
+    pub share_html: String,
+    pub share_html_hint: String,
+    pub preparing_html: String,
+    pub shared_html: String,
+    pub share_html_failed: String,
+    pub copy_image: String,
+    pub copy_image_hint: String,
+    pub share_png: String,
+    pub share_png_hint: String,
+    pub capturing_image: String,
+    pub copied_image: String,
+    pub shared_png: String,
+    pub capture_image_failed: String,
+    pub share_failed: String,
     pub zoom_in: String,
     pub zoom_out: String,
     pub fit: String,
@@ -236,6 +257,20 @@ impl VisualPreview {
     }
 }
 
+/// Derives a safe cross-platform `.html` filename from a visual's title.
+#[uniffi::export]
+pub fn visual_export_filename(title: &str) -> String {
+    suggested_visual_export_filename(title)
+}
+
+/// Derives a safe cross-platform `.png` filename from a visual's title.
+#[uniffi::export]
+pub fn visual_snapshot_filename(title: &str) -> String {
+    let html_name = suggested_visual_export_filename(title);
+    let stem = html_name.strip_suffix(".html").unwrap_or("visual");
+    format!("{stem}.png")
+}
+
 /// Builds a [`VisualPreview`] with core-authored accessible labels and
 /// truncation note. Exported so fake conversations produce the same labels as
 /// real ones.
@@ -265,6 +300,8 @@ pub fn prepare_visual_preview(
     };
     let expand_label = format!("Expand, {title}");
     let truncated_note = truncated.then(|| "Preview cropped to fit capture limit.".to_owned());
+    let html_filename = visual_export_filename(&title);
+    let png_filename = visual_snapshot_filename(&title);
     VisualPreview {
         visual_id,
         title,
@@ -277,6 +314,8 @@ pub fn prepare_visual_preview(
         accessible_label,
         expand_label,
         truncated_note,
+        html_filename,
+        png_filename,
     }
 }
 
@@ -317,6 +356,23 @@ pub fn visual_words() -> VisualWords {
                 .to_owned(),
         interactive_terminated:
             "Interactive view stopped unexpectedly. Showing the still preview instead.".to_owned(),
+        more_actions: "Visual actions".to_owned(),
+        share_html: "Share standalone HTML".to_owned(),
+        share_html_hint: "Fetches and shares a self-contained HTML file that opens offline"
+            .to_owned(),
+        preparing_html: "Preparing standalone HTML…".to_owned(),
+        shared_html: "Shared standalone HTML".to_owned(),
+        share_html_failed: "Could not prepare standalone HTML to share.".to_owned(),
+        copy_image: "Copy image".to_owned(),
+        copy_image_hint: "Copies a PNG snapshot of the current live view".to_owned(),
+        share_png: "Share PNG".to_owned(),
+        share_png_hint: "Shares a PNG snapshot of the current live view".to_owned(),
+        capturing_image: "Capturing live view…".to_owned(),
+        copied_image: "Copied image".to_owned(),
+        shared_png: "Shared PNG".to_owned(),
+        capture_image_failed: "Could not capture the live view. Share standalone HTML instead."
+            .to_owned(),
+        share_failed: "Could not share this visual.".to_owned(),
         zoom_in: "Zoom in".to_owned(),
         zoom_out: "Zoom out".to_owned(),
         fit: "Fit".to_owned(),
@@ -498,6 +554,20 @@ impl From<PublishedVisualSummary> for VisualSummary {
 const MISSING_VISUAL: &str = "This visual is no longer available on its server.";
 const UNREACHABLE_VISUAL: &str = "Could not reach the server to load this visual.";
 const UNSAFE_VISUAL_BUNDLE: &str = "This visual contains an unsafe asset reference.";
+const INVALID_VISUAL_EXPORT: &str = "This visual export could not be read as HTML.";
+
+/// Validates that a fetched standalone HTML export is non-empty UTF-8 before
+/// handing it to the native share sheet.
+pub(crate) fn validate_standalone_export(
+    payload: VisualPayload,
+) -> Result<VisualPayload, VisualFetchError> {
+    if payload.bytes.is_empty() || std::str::from_utf8(&payload.bytes).is_err() {
+        return Err(VisualFetchError::Failed {
+            message: INVALID_VISUAL_EXPORT.to_owned(),
+        });
+    }
+    Ok(payload)
+}
 
 /// Normalizes a relative asset key (for example `assets/abc.png` or
 /// `/libs/katex/katex.min.css`) and rejects path traversal (`..`), dot
@@ -899,5 +969,99 @@ mod tests {
         .expect_err("unsafe key rejected");
         assert!(!called, "unsafe asset key must fail before fetching");
         assert!(matches!(unsafe_err, VisualFetchError::Failed { .. }));
+    }
+
+    #[test]
+    fn visual_export_and_snapshot_filenames_sanitize_titles_and_reserved_names() {
+        assert_eq!(
+            visual_export_filename("Gateway Latency & Errors / Q4"),
+            "gateway-latency-errors-q4.html"
+        );
+        assert_eq!(
+            visual_snapshot_filename("Gateway Latency & Errors / Q4"),
+            "gateway-latency-errors-q4.png"
+        );
+        assert_eq!(
+            visual_export_filename("../../../etc/passwd"),
+            "etc-passwd.html"
+        );
+        assert_eq!(
+            visual_snapshot_filename("../../../etc/passwd"),
+            "etc-passwd.png"
+        );
+        for reserved in ["CON", "prn", "AUX", "nul", "COM1", "LPT9"] {
+            assert_eq!(visual_export_filename(reserved), "visual.html");
+            assert_eq!(visual_snapshot_filename(reserved), "visual.png");
+        }
+        assert_eq!(visual_export_filename("!!!"), "visual.html");
+        assert_eq!(visual_snapshot_filename("!!!"), "visual.png");
+        assert_eq!(visual_export_filename("\t\n "), "visual.html");
+        assert_eq!(visual_snapshot_filename("\t\n "), "visual.png");
+
+        let long_title = "a".repeat(120);
+        let long_html = visual_export_filename(&long_title);
+        let long_png = visual_snapshot_filename(&long_title);
+        assert!(long_html.ends_with(".html") && long_html.len() <= 64 + 5);
+        assert!(long_png.ends_with(".png") && long_png.len() <= 64 + 4);
+
+        let preview = prepare_visual_preview(
+            "vis_demo1".to_owned(),
+            "Latency by Region".to_owned(),
+            "P50 and P95".to_owned(),
+            800,
+            800,
+            500,
+            500,
+            false,
+        );
+        assert_eq!(preview.html_filename, "latency-by-region.html");
+        assert_eq!(preview.png_filename, "latency-by-region.png");
+    }
+
+    #[test]
+    fn validate_standalone_export_rejects_empty_or_non_utf8_and_share_words_stay_plain() {
+        assert!(
+            validate_standalone_export(VisualPayload {
+                mime_type: "text/html; charset=utf-8".to_owned(),
+                bytes: b"<!doctype html><p>ok</p>".to_vec(),
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_standalone_export(VisualPayload {
+                mime_type: "text/html; charset=utf-8".to_owned(),
+                bytes: Vec::new(),
+            }),
+            Err(VisualFetchError::Failed { .. })
+        ));
+        assert!(matches!(
+            validate_standalone_export(VisualPayload {
+                mime_type: "text/html; charset=utf-8".to_owned(),
+                bytes: vec![0xff, 0xfe, 0xfd],
+            }),
+            Err(VisualFetchError::Failed { .. })
+        ));
+
+        let words = visual_words();
+        for text in [
+            &words.more_actions,
+            &words.share_html,
+            &words.share_html_hint,
+            &words.preparing_html,
+            &words.shared_html,
+            &words.share_html_failed,
+            &words.copy_image,
+            &words.copy_image_hint,
+            &words.share_png,
+            &words.share_png_hint,
+            &words.capturing_image,
+            &words.copied_image,
+            &words.shared_png,
+            &words.capture_image_failed,
+            &words.share_failed,
+        ] {
+            assert!(!text.is_empty());
+            assert!(plain(text), "must stay plain without version/floor: {text}");
+        }
     }
 }

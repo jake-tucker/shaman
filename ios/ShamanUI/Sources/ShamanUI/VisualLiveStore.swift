@@ -51,6 +51,8 @@ public final class VisualLiveStore {
   private var userActivated: Set<VisualInstanceKey> = []
   /// Per-card transient inline touch-scroll lock: user explicitly opted into panning/scrolling inside an inline visual.
   private var inlineScrollActive: Set<VisualInstanceKey> = []
+  /// Observable counter bumped whenever any mounted host's live-snapshot capture readiness changes.
+  private var captureReadinessGeneration: UInt64 = 0
 
   /// Live isolated hosts keyed by placement.
   @ObservationIgnored private var hosts: [VisualInstanceKey: IsolatedVisualHost] = [:]
@@ -246,6 +248,31 @@ public final class VisualLiveStore {
     inlineScrollActive.contains(key)
   }
 
+  /// Whether a native live viewport PNG snapshot can reliably be captured for `key` in this presentation.
+  ///
+  /// Returns `true` only when the visual is live, `.ready`, owned by this presentation (`expanded` vs inline), and
+  /// visibly mounted in a window with non-zero bounds. Never returns `true` for stills, loading, failed, `.static`,
+  /// unactivated `.onDemand`, or offscreen visuals.
+  public func canCaptureLiveSnapshot(for key: VisualInstanceKey, expanded: Bool) -> Bool {
+    _ = captureReadinessGeneration
+    guard showsInteractive(for: key), stage(for: key) == .ready else { return false }
+    if expanded {
+      guard expandedKey == key else { return false }
+    } else {
+      guard expandedKey != key, !(inlineTokens[key]?.isEmpty ?? true) else { return false }
+    }
+    return hosts[key]?.isCaptureReady == true
+  }
+
+  /// Captures a PNG snapshot of the current live `WKWebView` viewport for `key` without reloading or substituting a
+  /// stored still. Returns `nil` when capture is unavailable or fails.
+  public func captureLivePNG(for key: VisualInstanceKey, expanded: Bool) async -> Data? {
+    guard canCaptureLiveSnapshot(for: key, expanded: expanded), let host = hosts[key] else {
+      return nil
+    }
+    return try? await host.captureLivePNG()
+  }
+
   #if DEBUG
     /// Number of currently live `IsolatedVisualHost` instances in this window (exposed for debug unit & hosted tests).
     public var liveHostCount: Int {
@@ -268,6 +295,7 @@ public final class VisualLiveStore {
   /// Called when an inline card appears on screen.
   public func markInlineVisible(_ key: VisualInstanceKey, token: UUID? = nil) {
     inlineTokens[key, default: []].insert(token ?? Self.defaultInlineToken)
+    captureReadinessGeneration &+= 1
     offscreenLRU.removeAll { $0 == key }
     if shouldMount(key) {
       ensureMounted(key)
@@ -289,6 +317,7 @@ public final class VisualLiveStore {
     } else {
       inlineTokens.removeValue(forKey: key)
     }
+    captureReadinessGeneration &+= 1
     if !isVisible(key) {
       inlineScrollActive.remove(key)
       if hosts[key] != nil {
@@ -510,6 +539,10 @@ public final class VisualLiveStore {
         self.hosts.removeValue(forKey: key)?.tearDown()
         self.offscreenLRU.removeAll { $0 == key }
       }
+      self.captureReadinessGeneration &+= 1
+    }
+    host.onCaptureReadinessChange = { [weak self] in
+      self?.captureReadinessGeneration &+= 1
     }
     hosts[key] = host
   }

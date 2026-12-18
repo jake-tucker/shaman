@@ -30,6 +30,8 @@ struct SessionScreen: View {
   @Environment(\.visualLiveStore) private var environmentVisualLiveStore
   @Environment(\.mermaidActions) private var mermaidActions
   @Environment(\.mermaidStatusStands) private var mermaidStatusStands
+  @Environment(\.visualActions) private var visualActions
+  @Environment(\.visualStatusStands) private var visualStatusStands
 
   private var activeMermaidViewer: MermaidViewerCoordinator {
     environmentMermaidViewer ?? stack?.mermaidViewer ?? model.mermaidViewer
@@ -48,7 +50,9 @@ struct SessionScreen: View {
       model: model, turnInAside: { stack?.turnInAside(of: model) }, push: { pushed in stack?.lead(to: pushed) },
       mermaidViewer: activeMermaidViewer, visualViewer: activeVisualViewer, visualLiveStore: activeVisualLiveStore,
       mermaidActions: mermaidActions,
-      mermaidStatusStands: mermaidStatusStands
+      mermaidStatusStands: mermaidStatusStands,
+      visualActions: visualActions,
+      visualStatusStands: visualStatusStands
     )
     .composerFoot(
       model.frame.flatMap { $0.bar == nil && $0.composer == nil && $0.withheld == nil ? nil : $0 }, pose: stack?.pose
@@ -207,6 +211,8 @@ struct SessionScreen: View {
         model.visualViewer.dismiss()
       }
       .environment(\.visualLiveStore, activeVisualLiveStore)
+      .environment(\.visualActions, visualActions)
+      .environment(\.visualStatusStands, visualStatusStands)
     }
     .task { await model.follow() }
     .onChange(of: model.frame?.serverReachable) { was, now in
@@ -253,6 +259,8 @@ private struct ConversationView: View {
   let visualLiveStore: VisualLiveStore
   let mermaidActions: MermaidActionHandlers
   let mermaidStatusStands: Duration
+  let visualActions: VisualActionHandlers
+  let visualStatusStands: Duration
 
   var body: some View {
     let rows =
@@ -266,6 +274,8 @@ private struct ConversationView: View {
     let visualLiveStore = visualLiveStore
     let mermaidActions = mermaidActions
     let mermaidStatusStands = mermaidStatusStands
+    let visualActions = visualActions
+    let visualStatusStands = visualStatusStands
     GeometryReader { column in
       ConversationList(rows: rows, sent: model.sent, margins: column.readingMargins) { row in
         switch row {
@@ -276,6 +286,8 @@ private struct ConversationView: View {
             .environment(\.visualLiveStore, visualLiveStore)
             .environment(\.mermaidActions, mermaidActions)
             .environment(\.mermaidStatusStands, mermaidStatusStands)
+            .environment(\.visualActions, visualActions)
+            .environment(\.visualStatusStands, visualStatusStands)
         case .queued(let queued):
           QueuedBubble(queued: queued, model: model)
         }
@@ -631,7 +643,8 @@ private struct ItemView: View {
         stillStore: model.visualStills,
         model: agentModel,
         sessionKey: model.session,
-        bundleFetcher: model.visualBundleFetcher)
+        bundleFetcher: model.visualBundleFetcher,
+        exportFetcher: model.visualExportFetcher)
     }
   }
 }
@@ -1162,6 +1175,8 @@ final class SessionModel {
   let visualStills: VisualStillStore
   /// Authorized Pairing fetcher for immutable interactive visual document + captured asset bundles in this Session.
   let visualBundleFetcher: VisualLiveStore.BundleFetcher
+  /// Authorized Pairing fetcher for immutable offline standalone HTML exports of published visuals in this Session.
+  let visualExportFetcher: VisualExportFetcher
   /// Fallback visual viewer coordinator used when `SessionScreen` is hosted standalone without `ColumnsScreen`.
   let visualViewer = VisualViewerCoordinator()
   /// Fallback live visual store used only when `SessionScreen` is hosted standalone without `ColumnsScreen`.
@@ -1239,6 +1254,9 @@ final class SessionModel {
     }
     self.visualBundleFetcher = { (visualID: String) async throws(VisualFetchError) in
       try await opened.visualDocumentBundle(visualID)
+    }
+    self.visualExportFetcher = { (visualID: String) async throws(VisualFetchError) in
+      try await opened.visualExport(visualID)
     }
     let draft = core.draft(for: session)
     text = draft.text
@@ -1605,7 +1623,8 @@ final class SessionModel {
         preview: preview,
         stillStore: visualStills,
         sessionKey: session,
-        bundleFetcher: visualBundleFetcher)
+        bundleFetcher: visualBundleFetcher,
+        exportFetcher: visualExportFetcher)
       return
     }
     guard
@@ -1622,7 +1641,8 @@ final class SessionModel {
       preview: preview,
       stillStore: visualStills,
       sessionKey: session,
-      bundleFetcher: visualBundleFetcher)
+      bundleFetcher: visualBundleFetcher,
+      exportFetcher: visualExportFetcher)
   }
 
   /// Ends the Session in the core, as its screen is popped.

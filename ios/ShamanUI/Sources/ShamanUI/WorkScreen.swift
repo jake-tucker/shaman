@@ -85,7 +85,8 @@ struct TurnWorkScreen: View {
             originID: item.id,
             stillStore: session.visualStills,
             sessionKey: session.session,
-            bundleFetcher: session.visualBundleFetcher
+            bundleFetcher: session.visualBundleFetcher,
+            exportFetcher: session.visualExportFetcher
           )
           .accessibilityIdentifier("work.visual")
         }

@@ -1271,6 +1271,10 @@ private final class CountedSession: OpenedSession {
   func visualDocumentBundle(_ visualID: String) async throws(VisualFetchError) -> VisualDocumentBundle {
     try await opened.visualDocumentBundle(visualID)
   }
+
+  func visualExport(_ visualID: String) async throws(VisualFetchError) -> VisualPayload {
+    try await opened.visualExport(visualID)
+  }
 }
 
 @Suite @MainActor struct AsideTests {
