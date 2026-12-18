@@ -615,7 +615,12 @@ impl PqDialer {
             .header(header::SEC_WEBSOCKET_KEY, &key)
             .send()
             .await
-            .map_err(|error| DialFailure::Unreachable(unreachable_reason(&error)))?;
+            .map_err(|error| {
+                // The raw request error includes the private relay URL.
+                let reason = unreachable_reason(&error);
+                tracing::warn!(%reason, "relay websocket dial failed");
+                DialFailure::Unreachable(reason)
+            })?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(DialFailure::Unreachable(format!(
                 "the relay's address answered HTTP {} rather than opening a connection",

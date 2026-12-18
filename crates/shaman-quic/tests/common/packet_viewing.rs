@@ -228,9 +228,9 @@ async fn phone(scenario: Scenario) {
     device.bind_window_scene(2, "scene".into());
     device.set_window_visible_session(1, Some(format!("{origin}/1")));
     device.set_window_visible_session(2, Some(format!("{origin}/2")));
-    let accept = async |wait: &mut _| {
+    let accept = async |wait: &mut shaman_pairing::relay::PacketWait| {
         let a = serving
-            .accept_demand(&packets, &signer, wait)
+            .accept_demand(&packets, &signer, wait.reach().await.unwrap())
             .await
             .unwrap();
         while backup() != Some(ServingPathKind::RelayQuic) {
