@@ -54,6 +54,11 @@ use crate::{
 mod carried;
 mod dial;
 mod intake;
+// Staged until #1200. Only the cross-crate fixture needs external access.
+#[allow(dead_code)]
+pub(crate) mod packet;
+#[cfg(feature = "test-support")]
+pub use packet::{PacketDialer, PacketLeg};
 pub mod v2;
 
 pub use carried::CarriedStream;

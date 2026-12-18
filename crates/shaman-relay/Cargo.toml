@@ -41,6 +41,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+h2 = "0.4"
+shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 shaman-tls = { path = "../shaman-tls", features = ["test-support"] }

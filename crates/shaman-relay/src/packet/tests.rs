@@ -1,3 +1,5 @@
+mod websocket;
+
 use super::*;
 use crate::{
     Admission, AdmissionRule, Identity, RelayConfig, RunningRelay, ScriptedProvider, start,
@@ -732,4 +734,73 @@ async fn caller_only_cannot_accept_or_recover_a_serving_leg_even_with_the_right_
         owner.next().await,
         Some(R::PacketRecovered { .. })
     ));
+}
+
+#[tokio::test]
+async fn slow_leg_drops_whole_packets_and_never_drains_after_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, accepted, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+    let left = call.owner(recovery);
+    let right = accepted.owner(Recovery {
+        leg: Leg::Serving,
+        ..recovery
+    });
+    assert!(wait.owner(recovery).forward(&[1]).is_err());
+    for len in [0, 1201] {
+        assert!(left.forward(&vec![0; len]).is_err());
+    }
+    for _ in 0..32 {
+        assert!(left.forward(&[7; 1200]).unwrap());
+    }
+    assert!(!left.forward(&[8]).unwrap());
+    assert!(right.forward(&[9]).unwrap());
+    assert_eq!(left.take(Duration::from_secs(1)).unwrap().unwrap().len(), 1);
+    assert_eq!(right.take(Duration::ZERO).unwrap(), None);
+    assert!(left.forward(&[3]).unwrap());
+    relay.packets.cut_account(caller.account);
+    assert!(right.take(Duration::from_secs(1)).is_err());
+    assert!(left.forward(&[1]).is_err());
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+}
+
+#[tokio::test]
+async fn losing_a_leg_discards_both_backlogs_and_fences_the_old_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, accepted, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+    let left = call.owner(recovery);
+    let right = accepted.owner(Recovery {
+        leg: Leg::Serving,
+        ..recovery
+    });
+    assert!(left.forward(&[1]).unwrap());
+    assert!(right.forward(&[2]).unwrap());
+    call.lost().unwrap();
+    assert!(!right.forward(&[3]).unwrap());
+    let mut replacement = caller
+        .request(&relay, S::PacketRecover { recovery })
+        .await
+        .unwrap();
+    let Some(R::PacketRecovered { recovery }) = replacement.next().await else {
+        panic!("expected replacement")
+    };
+    let fresh = replacement.owner(recovery);
+    assert!(left.forward(&[4]).is_err());
+    assert!(left.take(Duration::MAX).is_err());
+    assert!(right.take(Duration::MAX).unwrap().is_none());
+    assert!(fresh.take(Duration::MAX).unwrap().is_none());
+    assert!(fresh.forward(&[5]).unwrap());
+    assert_eq!(right.take(Duration::MAX).unwrap().unwrap().as_ref(), &[5]);
+    drop(accepted);
+    assert!(fresh.forward(&[6]).is_err());
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
 }
