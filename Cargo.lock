@@ -6826,6 +6826,7 @@ dependencies = [
  "futures-util",
  "icu_properties",
  "ipnet",
+ "libc",
  "libsqlite3-sys",
  "rcgen",
  "reqwest",
@@ -6845,6 +6846,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

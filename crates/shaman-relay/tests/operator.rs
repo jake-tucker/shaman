@@ -154,6 +154,7 @@ impl StoppedRelay {
                     PUBLIC_ADDRESS,
                 )
                 .with_clock(Clock::from_fn(move || *now.lock().unwrap()))
+                .with_connection_log_mode(shaman_relay::config::ConnectionLogMode::Identified)
                 .with_connection_log(self.connection_log.clone())
                 .with_admission(Admission::by([
                     self.provider.clone() as Arc<dyn AdmissionRule>

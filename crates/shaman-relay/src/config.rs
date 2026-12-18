@@ -61,10 +61,22 @@ pub struct Global {
     pub database: Option<PathBuf>,
 }
 
+/// Attribution on completed joins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionLogMode {
+    #[default]
+    Anonymous,
+    Identified,
+}
+
 /// How the Relay is run, as its command line says. Each is a key of the
 /// configuration file as well, which these override.
 #[derive(Args, Debug, Default)]
 pub struct RunArguments {
+    /// Include account and server details only in identified mode (default anonymous).
+    #[arg(long, value_enum)]
+    pub connection_log: Option<ConnectionLogMode>,
     /// The address to listen for plain HTTP at, behind a reverse proxy that
     /// serves HTTPS for the Relay — such as `127.0.0.1:8080`. The Relay
     /// listens one way: this, or --listen-https.
@@ -212,6 +224,7 @@ pub struct RunArguments {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
+    connection_log: Option<ConnectionLogMode>,
     database: Option<PathBuf>,
     public_address: Option<String>,
     listen_http: Option<std::net::SocketAddr>,
@@ -419,6 +432,7 @@ pub enum Listen {
 /// How a Relay runs, settled from its command line and configuration file.
 #[derive(Debug)]
 pub struct Settings {
+    pub connection_log: ConnectionLogMode,
     pub database: PathBuf,
     pub listen: Listen,
     pub public_address: String,
@@ -557,6 +571,10 @@ pub fn settle(
         flag.or_else(|| file.and_then(key))
     };
     Ok(Settings {
+        connection_log: arguments
+            .connection_log
+            .or_else(|| file.and_then(|file| file.connection_log))
+            .unwrap_or_default(),
         database,
         listen,
         public_address: public_address.value,
@@ -677,6 +695,7 @@ impl Settings {
             Listen::Https(address, files) => (*address, Some(files.clone())),
         };
         let mut config = RelayConfig::new(address, &self.database, &self.public_address)
+            .with_connection_log_mode(self.connection_log)
             .with_trusted_proxies(self.trusted_proxies.clone())
             .with_logins_per_account(self.logins_per_account)
             .with_joined_connections_per_account(self.joined_connections_per_account)
@@ -760,6 +779,7 @@ mod tests {
 
     fn every_key() -> Vec<&'static str> {
         keys!(
+            connection_log,
             database,
             public_address,
             listen_http,
@@ -800,6 +820,43 @@ mod tests {
 
     const MINIMAL: &str = "public_address = \"https://relay.example.com\"\n\
                            listen_http = \"127.0.0.1:8080\"\n";
+
+    #[test]
+    fn connection_log_attribution_requires_explicit_opt_in() {
+        use ConnectionLogMode::{Anonymous, Identified};
+        let identified = format!("{MINIMAL}connection_log = 'identified'");
+        assert_eq!(
+            settled(MINIMAL, RunArguments::default())
+                .unwrap()
+                .connection_log,
+            Anonymous
+        );
+        assert_eq!(
+            settled(&identified, RunArguments::default())
+                .unwrap()
+                .connection_log,
+            Identified
+        );
+        assert_eq!(
+            settled(
+                &identified,
+                RunArguments {
+                    connection_log: Some(Anonymous),
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .connection_log,
+            Anonymous
+        );
+        assert!(
+            settled(
+                &format!("{MINIMAL}connection_log = 'verbose'"),
+                RunArguments::default()
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn the_documented_example_is_a_configuration_the_relay_runs_on() {

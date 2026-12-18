@@ -39,9 +39,13 @@ listen_http = "127.0.0.1:8080"
 # tls_private_key_file = "/etc/shaman-relay/privkey.pem"
 
 # The reverse proxies whose X-Forwarded-For header the Relay believes about
-# the address a Server connects from, which the connection log names: each an
+# the address a server connects from, shown in identified mode: each an
 # address or a network. None unless given, so behind a reverse proxy, name it.
 trusted_proxies = ["127.0.0.1", "::1"]
+
+# Anonymous by default. Select "identified" to include account, fingerprints,
+# hostnames and WebSocket source addresses in completed join summaries.
+# connection_log = "anonymous"
 
 # The GitHub App this Relay logs its users in through, registered by its
 # operator with device login enabled: its client ID, which is not its app ID,

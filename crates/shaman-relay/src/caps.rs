@@ -331,7 +331,7 @@ pub(crate) enum VerificationBusy {
 /// Secret-free snapshot of relay-side post-upgrade identity proof verification,
 /// strictly separated from endpoint signing metrics (Spec #1130 "Capacity",
 /// Decision #1124, Issue #1145).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct VerificationMetricsSnapshot {
     pub max_concurrent: usize,
     pub max_waiting: usize,
@@ -355,7 +355,7 @@ pub struct VerificationMetricsSnapshot {
 
 /// Secret-free snapshot of relay-level capacity defaults, connection/join
 /// outcomes, and bounded post-upgrade proof verification (never logs secrets).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct RelayWorkloadMetricsSnapshot {
     /// Relay-side CPU proof verification metrics, separate from endpoint signing.
     pub verification: VerificationMetricsSnapshot,

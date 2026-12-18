@@ -6,10 +6,12 @@
 use crate::{
     JOINS_ASKED_PER_SERVER, WAITING_CONNECTIONS_PER_SERVER,
     admission::Verdicts,
-    caps::ActiveJoinGuard,
+    caps::{ActiveJoinGuard, Place},
     connection::{Accepted, Relay, Reserved},
+    connection_log::{Carrier, Entry, Kind, Outcome},
     joiner::PacketRequest,
     standing::Held,
+    store::Parties,
 };
 use shaman_relay_protocol::{
     Cap,
@@ -20,6 +22,7 @@ use shaman_relay_protocol::{
 };
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
@@ -38,12 +41,14 @@ pub(crate) enum Role {
 
 pub(crate) struct OpeningSocket<'a> {
     relay: &'a Relay,
+    address: IpAddr,
     hint: i64,
     challenge: Challenge,
 }
 
 pub(crate) struct Proven<'a> {
     relay: &'a Relay,
+    address: IpAddr,
     account: i64,
     role: Role,
     held: Held,
@@ -54,6 +59,7 @@ pub(crate) struct Proven<'a> {
 impl Relay {
     pub(crate) fn packet_challenge(
         &self,
+        address: IpAddr,
         hint: i64,
         header: Option<&str>,
         hello: &S,
@@ -62,6 +68,7 @@ impl Relay {
         Ok((
             OpeningSocket {
                 relay: self,
+                address,
                 hint,
                 challenge,
             },
@@ -96,6 +103,7 @@ impl<'a> OpeningSocket<'a> {
         Ok((
             Proven {
                 relay,
+                address: self.address,
                 account,
                 role,
                 held,
@@ -113,6 +121,7 @@ pub(crate) struct Shards(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     next: u64,
+    recoveries: u64,
     accounts: HashMap<i64, Shard>,
 }
 
@@ -129,6 +138,7 @@ struct Wait {
 }
 
 struct Endpoint {
+    address: IpAddr,
     id: u64,
     identity: Fingerprint,
     control: Control,
@@ -231,7 +241,8 @@ impl Shard {
         self.waits.retain(|wait| !removed(wait.endpoint.identity));
         let keep = |pair: Pair| !removed(pair.caller) && !removed(pair.server);
         self.pending.retain(|_, p| keep(p.pair));
-        self.associations.retain(|_, a| keep(a.pair));
+        self.associations
+            .retain(|_, a| a.retain(keep(a.pair), Outcome::Cut));
     }
 
     fn disconnect(&mut self, id: u64) {
@@ -239,7 +250,7 @@ impl Shard {
         self.pending
             .retain(|_, p| p.wait != id && p.caller.id != id);
         self.associations
-            .retain(|_, a| a.caller.id != id && a.server.id != id);
+            .retain(|_, a| a.retain(a.caller.id != id && a.server.id != id, Outcome::Closed));
     }
 
     fn wait(&mut self, mut endpoint: Endpoint) -> Result<(), Refusal> {
@@ -282,10 +293,10 @@ fn check_standing(relay: &Relay, standing: &Verdicts, account: i64) -> Result<()
     Ok(())
 }
 
-enum Request {
+enum Request<T> {
     Wait,
     Join(Fingerprint),
-    Accept(Token<32>),
+    Accept(Token<32>, T),
     Recover(Recovery),
 }
 
@@ -304,7 +315,11 @@ impl Proven<'_> {
         self.register(&standing, request)
     }
 
-    async fn check_target(&self, standing: &Verdicts, message: S) -> Result<Request, Refusal> {
+    async fn check_target(
+        &self,
+        standing: &Verdicts,
+        message: S,
+    ) -> Result<Request<Box<Parties>>, Refusal> {
         let relay = self.relay;
         let (request, pair) = match message {
             S::PacketWait if self.role == Role::Serving => {
@@ -333,7 +348,7 @@ impl Proven<'_> {
                     .get(&self.account)
                     .ok_or(Refusal::NotWaiting)?;
                 (
-                    Request::Accept(join),
+                    Request::Accept(join, ()),
                     shard
                         .pending
                         .get(&join.0)
@@ -367,18 +382,19 @@ impl Proven<'_> {
             _ => return Err(Refusal::Unexpected),
         };
         let fresh_since = relay.fresh_since();
-        if relay
+        let Some(parties) = relay
             .store
             .parties_by_fingerprint(&pair.caller, &pair.server, self.account, fresh_since)
             .await
             .map_err(|_| Refusal::Unavailable)?
-            .is_none()
-        {
+        else {
             // Removal can already be durable before the operator's cut
             // reaches us. Retire the pair now, including any lost owner.
             relay.packets.0.lock().unwrap().edit(self.account, |shard| {
                 shard.pending.retain(|_, p| p.pair != pair);
-                shard.associations.retain(|_, a| a.pair != pair);
+                shard
+                    .associations
+                    .retain(|_, a| a.retain(a.pair != pair, Outcome::Cut));
             });
             if let Request::Join(server) = request {
                 // Only diagnose a refused join here. A later lookup must
@@ -404,11 +420,20 @@ impl Proven<'_> {
                 return Err(Refusal::DifferentAccounts);
             }
             return Err(Refusal::NotWaiting);
-        }
-        Ok(request)
+        };
+        Ok(match request {
+            Request::Accept(join, ()) => Request::Accept(join, Box::new(parties)),
+            Request::Join(server) => Request::Join(server),
+            Request::Recover(claim) => Request::Recover(claim),
+            Request::Wait => unreachable!(),
+        })
     }
 
-    fn register(self, standing: &Verdicts, request: Request) -> Result<Socket, Refusal> {
+    fn register(
+        self,
+        standing: &Verdicts,
+        request: Request<Box<Parties>>,
+    ) -> Result<Socket, Refusal> {
         let relay = self.relay;
         let (tx, replies) = mpsc::channel(JOINS_ASKED_PER_SERVER + 1);
         let state = Arc::downgrade(&relay.packets.0);
@@ -419,6 +444,7 @@ impl Proven<'_> {
         let id = locked.next;
         locked.next += 1;
         let endpoint = Endpoint {
+            address: self.address,
             id,
             identity: self.identity,
             control: self.control,
@@ -426,12 +452,16 @@ impl Proven<'_> {
             lost: None,
         };
         let account = self.account;
+        let recovering = matches!(request, Request::Recover(_));
         locked.edit(account, |shard| match request {
             Request::Wait => shard.wait(endpoint),
             Request::Join(server) => shard.ask(relay, standing, account, endpoint, server),
-            Request::Accept(join) => shard.accept(relay, join, endpoint),
+            Request::Accept(join, parties) => shard.accept(relay, join, endpoint, *parties),
             Request::Recover(recovery) => shard.recover(recovery, endpoint),
         })?;
+        if recovering {
+            locked.recoveries += 1;
+        }
         Ok(Socket {
             state,
             account,
@@ -462,7 +492,8 @@ struct Association {
     pair: Pair,
     caller: Endpoint,
     server: Endpoint,
-    _reserved: Reserved,
+    _place: Place,
+    entry: Entry,
     _active: ActiveJoinGuard,
 }
 
@@ -489,7 +520,9 @@ impl Expiry {
     fn lost(state: Weak<Mutex<State>>, account: i64, grace: Duration) -> Self {
         Self::schedule(state, account, grace, |shard| {
             let now = Instant::now();
-            shard.associations.retain(|_, a| !a.expired(now));
+            shard
+                .associations
+                .retain(|_, a| a.retain(!a.expired(now), Outcome::RecoveryExpired));
         })
     }
 
@@ -597,6 +630,7 @@ impl Shard {
         relay: &Relay,
         join: Token<32>,
         mut server: Endpoint,
+        parties: Parties,
     ) -> Result<(), Refusal> {
         let mut pending = self.pending.remove(&join.0).ok_or(Refusal::NotWaiting)?;
         if Instant::now() >= pending.expiry.deadline {
@@ -616,13 +650,21 @@ impl Shard {
         }
         pending.caller.send(left)?;
         server.send(right)?;
+        let mut entry = relay.connection_log.begin(
+            pending.reserved.room,
+            parties,
+            pending.caller.address,
+            server.address,
+        );
+        entry.kind = Kind::Packet;
         self.associations.insert(
             key,
             Association {
                 pair: pending.pair,
                 caller: pending.caller,
                 server,
-                _reserved: pending.reserved,
+                _place: pending.reserved.place,
+                entry,
                 _active: relay.workload.begin_join(),
             },
         );
@@ -635,6 +677,27 @@ impl Shard {
 }
 
 impl Socket {
+    /// The packet pump reports only the size of a whole datagram written
+    /// to the opposite leg. Fence late completions by association and socket.
+    pub(crate) fn forwarded(&self, association: Token<32>, bytes: u64) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let locked = state.lock().unwrap();
+        let Some(join) = locked
+            .accounts
+            .get(&self.account)
+            .and_then(|shard| shard.associations.get(&association.0))
+        else {
+            return;
+        };
+        if self.id == join.caller.id {
+            join.entry.joining.forwarded(bytes);
+        } else if self.id == join.server.id {
+            join.entry.serving.forwarded(bytes);
+        }
+    }
+
     /// Only unexpected transport loss retains a place. Dropping the socket
     /// normally, including on release or failed handover, closes both legs.
     pub(crate) fn lost(mut self) -> Result<(), Refusal> {
@@ -644,15 +707,21 @@ impl Socket {
             .accounts
             .get_mut(&self.account)
             .ok_or(Refusal::NotWaiting)?;
-        let owner = shard
+        let (owner, party) = shard
             .associations
             .values_mut()
-            .flat_map(|a| [&mut a.caller, &mut a.server])
-            .find(|e| e.id == self.id)
+            .flat_map(|a| {
+                [
+                    (&mut a.caller, &mut a.entry.joining),
+                    (&mut a.server, &mut a.entry.serving),
+                ]
+            })
+            .find(|(e, _)| e.id == self.id)
             .ok_or(Refusal::NotWaiting)?;
         let expiry = Expiry::lost(self.state.clone(), self.account, self.recovery_grace);
         owner.control.lost(expiry.deadline.into_std())?;
         owner.lost = Some(expiry);
+        party.carrier(Carrier::Disconnected);
         self.state = Weak::new();
         Ok(())
     }
@@ -665,12 +734,21 @@ impl Shards {
         self.0.lock().unwrap().edit(account, |shard| {
             shard.waits.retain(|w| w.endpoint.identity != server);
             shard.pending.retain(|_, p| p.pair.server != server);
-            shard.associations.retain(|_, a| a.pair.server != server);
+            shard
+                .associations
+                .retain(|_, a| a.retain(a.pair.server != server, Outcome::Cut));
         });
     }
 }
 
 impl Association {
+    fn retain(&mut self, keep: bool, outcome: Outcome) -> bool {
+        if !keep {
+            self.entry.outcome = outcome;
+        }
+        keep
+    }
+
     fn owner(&mut self, leg: Leg) -> &mut Endpoint {
         match leg {
             Leg::Caller => &mut self.caller,
@@ -691,16 +769,50 @@ impl Shard {
         let association = self.associations.get_mut(&key).ok_or(Refusal::NotWaiting)?;
         let now = Instant::now();
         if association.expired(now) {
+            association.entry.outcome = Outcome::RecoveryExpired;
             self.associations.remove(&key);
             return Err(Refusal::NotWaiting);
         }
         let owner = association.owner(claim.leg);
         let reply = owner.control.replace(&mut fresh.control, now.into_std())?;
         if let Err(reason) = fresh.send(reply) {
+            association.entry.outcome = Outcome::Transport;
             self.associations.remove(&key);
             return Err(reason);
         }
         *owner = fresh;
+        match claim.leg {
+            Leg::Caller => &mut association.entry.joining,
+            Leg::Serving => &mut association.entry.serving,
+        }
+        .carrier(Carrier::Websocket);
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Status {
+    pub associations: usize,
+    pub pending: usize,
+    pub recovering: [usize; 2],
+    pub recoveries: u64,
+}
+
+impl Shards {
+    pub(crate) fn status(&self) -> Status {
+        let state = self.0.lock().unwrap();
+        let mut status = Status {
+            recoveries: state.recoveries,
+            ..Default::default()
+        };
+        for shard in state.accounts.values() {
+            status.pending += shard.pending.len();
+            status.associations += shard.associations.len();
+            for association in shard.associations.values() {
+                status.recovering[0] += usize::from(association.caller.lost.is_some());
+                status.recovering[1] += usize::from(association.server.lost.is_some());
+            }
+        }
+        status
     }
 }

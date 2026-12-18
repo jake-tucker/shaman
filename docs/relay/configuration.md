@@ -25,7 +25,7 @@ A relative path in the file is read from the file's own directory; a relative pa
 is read from the working directory. On Windows, write paths in the file between single quotes, which
 TOML takes literally: `database = 'C:\ProgramData\shaman-relay\shaman-relay.db'`.
 
-The operator's commands — `shaman-relay accounts …` and `shaman-relay logins …` — read the same file to find
+The operator's commands — `shaman-relay status`, `shaman-relay accounts …` and `shaman-relay logins …` — read the same file to find
 the database, so give them the same `--config` (or `SHAMAN_RELAY_CONFIG`) as `run`. They use nothing in it
 but `database`, though they refuse a file that cannot be read, is not TOML, or holds a key or value the
 Relay does not know.
@@ -40,6 +40,7 @@ Relay does not know.
 | `listen_https` | `--listen-https` | socket address | none: this or `listen_http` is required |
 | `tls_certificate_chain_file` | `--tls-certificate-chain-file` | path | none: required with `listen_https` |
 | `tls_private_key_file` | `--tls-private-key-file` | path | none: required with `listen_https` |
+| `connection_log` | `--connection-log` | `anonymous` or `identified` | `anonymous` |
 | `trusted_proxies` | `--trusted-proxy` | list of addresses or networks | none |
 | `github_client_id` | `--github-client-id` | string | none: the Relay logs nobody in |
 | `github_private_key_file` | `--github-private-key-file` | path | none |
@@ -113,10 +114,16 @@ A Relay serving HTTPS whose public address is an `http://` one on the loopback s
 there will reach it by plain HTTP, since that works only through something on that machine that carries
 plain HTTP on to the Relay's HTTPS.
 
+### `connection_log`
+
+Set `connection_log = "anonymous"` (the default) or `"identified"`. The run flag
+`--connection-log` overrides the file. See [the connection log](README.md#the-connection-log)
+for the change to attribution and retention.
+
 ### `trusted_proxies`
 
 The reverse proxies whose `X-Forwarded-For` header the Relay believes about the address a Server
-connects from, which [the connection log](README.md#the-connection-log) names. Each is an address, such
+connects from, which [the identified connection log](README.md#the-connection-log) names. Each is an address, such
 as `10.0.0.5` or `::1`, or a network in CIDR notation, such as `10.0.0.0/8` or `fd00::/8`. The header is
 believed only from a connection a named proxy made, read from the nearest hop outward: each named proxy
 is believed about the address it was reached from, and the first address that is no named proxy's is

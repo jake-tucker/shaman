@@ -1,6 +1,4 @@
-//! The connection log: one line for each connection the Relay joins, so its
-//! operator can answer who connected what to what — and never what was
-//! carried, which the Relay cannot read (ADR-0045).
+//! One anonymous completion summary per join unless attribution is explicitly enabled.
 //!
 //! Each line is one JSON object, written whole once its joined connection
 //! ends, however it ends: either side closing, either side not taking in
@@ -25,28 +23,10 @@
 //! its diagnostic log to take in how many lines it gave up; nothing the log
 //! reports holds up the Relay's own threads.
 //!
-//! A line reads:
-//!
-//! ```json
-//! {"event":"joined_connection","start":"2026-10-04T09:30:00.000Z","end":"2026-10-04T09:41:12.345Z","account":{"id":1,"provider":"github","subject":"583231","username":"octocat"},"joining":{"fingerprint":"9f86…","hostname":"laptop","address":"203.0.113.7","bytes_sent":1832},"serving":{"fingerprint":"60303…","hostname":"workstation","address":"198.51.100.2","bytes_sent":90211}}
-//! ```
-//!
-//! `account` is the Account the join was made under: the Relay's own id for
-//! it, and the identity that logs in as it — its provider, the provider's
-//! stable id for it, numeric at GitHub, and its username there. `joining` is
-//! the Server that asked to be joined and `serving` the one it was joined to,
-//! which Serves through the Relay. Each is named by its identity key's
-//! fingerprint, the hostname it reported as it logged in, and the network
-//! address of the connection the Relay carried the join on for it — believed
-//! from a reverse proxy only as [`crate::TrustedProxy`] says — with the bytes
-//! it sent that the Relay passed on to the other: those of each frame the
-//! Relay wrote out to the other's connection whole. A frame cut off part-way,
-//! as the join is given up, reaches the other Server as no frame at all, and
-//! is not counted. `start` is when the join was made and `end` when the Relay
-//! had let go of all it carried, in UTC to the millisecond. `event` names what the line records, so a reader can tell it
-//! from any other kind of line the log may come to hold.
 
+use crate::config::ConnectionLogMode;
 use std::{
+    collections::BTreeMap,
     io::Write,
     net::IpAddr,
     panic::AssertUnwindSafe,
@@ -75,7 +55,13 @@ const TIMESTAMP: &[BorrowedFormatItem<'_>] =
 pub(crate) type Writer = Arc<Mutex<dyn Write + Send>>;
 
 /// The connection log a Relay writes to.
+#[derive(Clone)]
 pub(crate) struct ConnectionLog {
+    mode: ConnectionLogMode,
+    // Only the closed set of outcomes can add keys. Never store joins here.
+    completed: Arc<Mutex<BTreeMap<Outcome, u64>>>,
+    joining_bytes: Arc<AtomicU64>,
+    serving_bytes: Arc<AtomicU64>,
     /// The lines handed to the log's writer, and the room held for those
     /// owed by joins still carried.
     lines: mpsc::Sender<String>,
@@ -107,6 +93,7 @@ impl ConnectionLog {
     /// ended that are yet to be written — its times read from `clock`.
     pub(crate) fn start(
         writer: Writer,
+        mode: ConnectionLogMode,
         capacity: usize,
         clock: Clock,
     ) -> anyhow::Result<(Self, Writing)> {
@@ -133,6 +120,10 @@ impl ConnectionLog {
             .context("start the connection log's writer")?;
         Ok((
             Self {
+                mode,
+                completed: Default::default(),
+                joining_bytes: Default::default(),
+                serving_bytes: Default::default(),
                 lines,
                 clock,
                 failed,
@@ -144,6 +135,17 @@ impl ConnectionLog {
                 dispatch,
             },
         ))
+    }
+
+    pub(crate) fn status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "completed": *self.completed.lock().unwrap_or_else(PoisonError::into_inner),
+            "joining_bytes": self.joining_bytes.load(Ordering::Relaxed),
+            "serving_bytes": self.serving_bytes.load(Ordering::Relaxed),
+            "log_capacity": self.lines.max_capacity(),
+            "log_available": self.lines.capacity(),
+            "log_failed": self.failed.load(Ordering::Acquire),
+        })
     }
 
     /// Room for the line of one more join, where the log has it: it has not
@@ -165,14 +167,17 @@ impl ConnectionLog {
         parties: Parties,
         joining: IpAddr,
         serving: IpAddr,
-    ) -> Entry<'_> {
+    ) -> Entry {
         Entry {
-            log: self,
+            log: self.clone(),
+            begun: tokio::time::Instant::now(),
+            kind: Kind::Byte,
+            outcome: Outcome::Interrupted,
             room: Some(room),
             start: self.clock.now(),
             account: parties.account,
-            joining: Party::new(parties.joining, joining),
-            serving: Party::new(parties.serving, serving),
+            joining: Party::new(parties.joining, joining, self.joining_bytes.clone()),
+            serving: Party::new(parties.serving, serving, self.serving_bytes.clone()),
         }
     }
 }
@@ -238,7 +243,8 @@ fn write_lines(
                     tracing::error!(
                         "the connection log could not be written, so this Relay joins no more \
                          connections until it is restarted, and the lines the log owes go here \
-                         instead: {error}"
+                         instead ({:?})",
+                        error.kind()
                     );
                 }
             }
@@ -255,8 +261,11 @@ fn write_lines(
 /// as this drops: when the Relay has let go of all the connection carried,
 /// however that comes about — the Relay stopping, and so dropping what
 /// carries it, among them.
-pub(crate) struct Entry<'log> {
-    log: &'log ConnectionLog,
+pub(crate) struct Entry {
+    log: ConnectionLog,
+    begun: tokio::time::Instant,
+    pub(crate) kind: Kind,
+    pub(crate) outcome: Outcome,
     room: Option<Room>,
     start: SystemTime,
     account: Account,
@@ -266,6 +275,9 @@ pub(crate) struct Entry<'log> {
 
 /// One of the two Servers of a joined connection, as its line names it.
 pub(crate) struct Party {
+    carrier: Carrier,
+    carrier_changes: u64,
+    total: Arc<AtomicU64>,
     login: Login,
     address: IpAddr,
     /// The bytes of each frame the Server sent that the Relay passed on to
@@ -277,8 +289,11 @@ pub(crate) struct Party {
 }
 
 impl Party {
-    fn new(login: Login, address: IpAddr) -> Self {
+    fn new(login: Login, address: IpAddr, total: Arc<AtomicU64>) -> Self {
         Self {
+            carrier: Carrier::Websocket,
+            carrier_changes: 0,
+            total,
             login,
             address,
             sent: AtomicU64::new(0),
@@ -295,34 +310,91 @@ impl Party {
     /// Whatever the Server sent that was queued on the other's connection
     /// has been written out of it whole.
     pub(crate) fn pass_on(&self) {
-        self.sent
-            .fetch_add(self.queued.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        self.forwarded(self.queued.swap(0, Ordering::Relaxed));
     }
 
-    fn line(&self) -> ServerLine<'_> {
+    pub(crate) fn carrier(&mut self, carrier: Carrier) {
+        if self.carrier != carrier {
+            self.carrier = carrier;
+            self.carrier_changes = self.carrier_changes.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn forwarded(&self, bytes: u64) {
+        self.sent.fetch_add(bytes, Ordering::Relaxed);
+        self.total.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn line(&self, identified: bool) -> ServerLine<'_> {
         ServerLine {
-            fingerprint: &self.login.fingerprint,
-            hostname: &self.login.hostname,
-            address: self.address,
+            identity: identified.then(|| IdentityLine {
+                fingerprint: bounded(&self.login.fingerprint),
+                hostname: bounded(&self.login.hostname),
+                address: self.address,
+            }),
+            carrier: self.carrier,
+            carrier_changes: self.carrier_changes,
             bytes_sent: self.sent.load(Ordering::Relaxed),
         }
     }
 }
 
-impl Drop for Entry<'_> {
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Carrier {
+    Websocket,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Byte,
+    Packet,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Closed,
+    Cut,
+    Interrupted,
+    Transport,
+    Protocol,
+    SendTimeout,
+    RecoveryExpired,
+}
+
+// Bound even provider-supplied strings and records imported from elsewhere.
+fn bounded(value: &str) -> &str {
+    &value[..value.floor_char_boundary(512)]
+}
+
+impl Drop for Entry {
     fn drop(&mut self) {
+        *self
+            .log
+            .completed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(self.outcome)
+            .or_default() += 1;
+        let identified = self.log.mode == ConnectionLogMode::Identified;
         let mut line = serde_json::to_string(&Line {
             event: "joined_connection",
             start: timestamp(self.start),
             end: timestamp(self.log.clock.now()),
-            account: AccountLine {
+            duration_ms: self.begun.elapsed().as_millis(),
+            kind: self.kind,
+            outcome: self.outcome,
+            account: identified.then(|| AccountLine {
                 id: self.account.id,
-                provider: &self.account.provider,
-                subject: &self.account.subject,
-                username: &self.account.username,
-            },
-            joining: self.joining.line(),
-            serving: self.serving.line(),
+                provider: bounded(&self.account.provider),
+                subject: bounded(&self.account.subject),
+                username: bounded(&self.account.username),
+            }),
+            joining: self.joining.line(identified),
+            serving: self.serving.line(identified),
         })
         .expect("a connection log line always encodes");
         line.push('\n');
@@ -339,7 +411,11 @@ struct Line<'entry> {
     event: &'static str,
     start: String,
     end: String,
-    account: AccountLine<'entry>,
+    duration_ms: u128,
+    kind: Kind,
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<AccountLine<'entry>>,
     joining: ServerLine<'entry>,
     serving: ServerLine<'entry>,
 }
@@ -354,10 +430,18 @@ struct AccountLine<'entry> {
 
 #[derive(Serialize)]
 struct ServerLine<'entry> {
+    #[serde(flatten)]
+    identity: Option<IdentityLine<'entry>>,
+    carrier: Carrier,
+    carrier_changes: u64,
+    bytes_sent: u64,
+}
+
+#[derive(Serialize)]
+struct IdentityLine<'entry> {
     fingerprint: &'entry str,
     hostname: &'entry str,
     address: IpAddr,
-    bytes_sent: u64,
 }
 
 fn timestamp(time: SystemTime) -> String {
