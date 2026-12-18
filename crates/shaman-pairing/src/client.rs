@@ -1615,6 +1615,12 @@ pub struct DirectRetry {
     pub tried: Option<tokio::time::Instant>,
     /// Whether they are being tried just now.
     pub trying: bool,
+    /// Monotonic generation bumped on cancellation (e.g. `Closed`, network
+    /// change, or a newer changed-offer retry) so an in-flight background
+    /// direct retry cannot install a stale or disabled carrier.
+    pub generation: u64,
+    /// Cancellation channel for the currently running background direct retry.
+    pub cancel_current: Option<watch::Sender<()>>,
 }
 
 /// Callback invoked when a changed-offer direct retry proves a direct endpoint
@@ -1622,12 +1628,20 @@ pub struct DirectRetry {
 /// surviving success history.
 pub type DirectRetrySuccessHook = Arc<dyn Fn(DirectEndpointKey) + Send + Sync>;
 
-/// Callback invoked whenever a background direct/WSL/LAN upgrade installs a
-/// freshly proven connection on this client, routing the upgrade through the
-/// shared recovery path (fencing any managed pairing feed, applying live
-/// grants, and bumping `connection_changes` for attached subscriptions).
+/// Callback invoked when a background direct/WSL/LAN upgrade produces a
+/// freshly proven winner, **before** it is installed on `client`.
+///
+/// The hook validates all Redeemer-level fences (identity epoch, network
+/// generation, LAN browse generation/freshness, pairing/client validity, and
+/// live allowed-way checks). If every fence still holds, it fences any managed
+/// pairing feed locally, installs the upgraded winner on `client`, records
+/// direct endpoint success, applies live grants, and notifies
+/// `connection_changes`, returning `Some(direct_key)`. If any fence is stale
+/// or the way is no longer permitted, it releases the carrier via
+/// `winner.carrier.give_up()` without installing it, without fencing the live
+/// feed, and without bumping `connection_changes`, returning `None`.
 pub type ConnectionUpgradedHook = Arc<
-    dyn Fn(&Arc<PairingHttpClient>, Way, Option<DirectEndpointKey>, Option<Arc<PairingHealth>>)
+    dyn Fn(&Arc<PairingHttpClient>, StagedDialWinner) -> Option<Option<DirectEndpointKey>>
         + Send
         + Sync,
 >;
@@ -2260,7 +2274,7 @@ impl PairingHttpClient {
         if !has_any_staged_way(&direct_only) {
             return;
         }
-        {
+        let (pass_gen, mut cancel_rx) = {
             let mut retry = self
                 .direct_retry
                 .lock()
@@ -2272,11 +2286,13 @@ impl PairingHttpClient {
             if retry.trying || lately {
                 return;
             }
-            *retry = DirectRetry {
-                tried: Some(now),
-                trying: true,
-            };
-        }
+            retry.generation = retry.generation.wrapping_add(1);
+            let (cancel_tx, cancel_rx) = watch::channel(());
+            retry.tried = Some(now);
+            retry.trying = true;
+            retry.cancel_current = Some(cancel_tx);
+            (retry.generation, cancel_rx)
+        };
         let weak_client = Arc::downgrade(self);
         let retry = Arc::clone(&self.direct_retry);
         let tls = self.tls.clone();
@@ -2285,35 +2301,59 @@ impl PairingHttpClient {
         let observations = Arc::clone(&self.observations);
         let resolver = Arc::clone(resolver);
         let permits = self.direct_attempt_permits(limits.max_concurrent_direct_attempts);
-        let interest = self.interest.subscribe();
+        let mut interest = self.interest.subscribe();
         tokio::spawn(async move {
-            let outcome = dial_and_verify_staged(
-                direct_only,
-                tls,
-                dialer,
-                resolver,
-                limits,
-                Wanted(interest),
-                Some(permits),
-                health_protocol,
-                &observations,
-            )
-            .await;
-            if let Some(winner) = outcome.winner {
-                if let Some(client) = weak_client.upgrade() {
-                    let health = winner.carrier.verified_health.clone();
-                    let (way, direct_key, _) = client.install_upgraded_direct_winner(winner);
-                    if let Some(cb) = on_upgraded {
-                        cb(&client, way, direct_key, health);
+            let (pass_wanted_tx, pass_wanted_rx) = watch::channel(());
+            let winner = tokio::select! {
+                biased;
+                () = async { while interest.changed().await.is_ok() {} } => {
+                    drop(pass_wanted_tx);
+                    None
+                }
+                () = async { while cancel_rx.changed().await.is_ok() {} } => {
+                    drop(pass_wanted_tx);
+                    None
+                }
+                outcome = dial_and_verify_staged(
+                    direct_only,
+                    tls,
+                    dialer,
+                    resolver,
+                    limits,
+                    Wanted(pass_wanted_rx),
+                    Some(permits),
+                    health_protocol,
+                    &observations,
+                ) => {
+                    drop(pass_wanted_tx);
+                    outcome.winner
+                }
+            };
+            let candidate = {
+                let mut guard = retry.lock().expect("direct retry lock is not poisoned");
+                let still_current = guard.generation == pass_gen;
+                if still_current {
+                    guard.cancel_current = None;
+                }
+                guard.trying = false;
+                if let Some(winner) = winner {
+                    if still_current && let Some(client) = weak_client.upgrade() {
+                        Some((client, winner))
+                    } else {
+                        winner.carrier.give_up();
+                        None
                     }
                 } else {
-                    winner.carrier.give_up();
+                    None
+                }
+            };
+            if let Some((client, winner)) = candidate {
+                if let Some(cb) = on_upgraded {
+                    let _ = cb(&client, winner);
+                } else {
+                    let _ = client.install_upgraded_direct_winner(winner);
                 }
             }
-            retry
-                .lock()
-                .expect("direct retry lock is not poisoned")
-                .trying = false;
         });
     }
 
@@ -2325,7 +2365,7 @@ impl PairingHttpClient {
     /// nothing already carried is moved. The tries hold no interest in the
     /// Serving Server of their own, so they end with the last of it.
     pub fn retry_direct(&self, direct: &[Way]) {
-        {
+        let (pass_gen, mut cancel_rx) = {
             let mut retry = self
                 .direct_retry
                 .lock()
@@ -2337,11 +2377,13 @@ impl PairingHttpClient {
             if direct.is_empty() || retry.trying || lately {
                 return;
             }
-            *retry = DirectRetry {
-                tried: Some(now),
-                trying: true,
-            };
-        }
+            retry.generation = retry.generation.wrapping_add(1);
+            let (cancel_tx, cancel_rx) = watch::channel(());
+            retry.tried = Some(now);
+            retry.trying = true;
+            retry.cancel_current = Some(cancel_tx);
+            (retry.generation, cancel_rx)
+        };
         let trying = direct.iter().map(|way| self.over(way)).collect::<Vec<_>>();
         let (retry, handshake_timeout) = (self.direct_retry.clone(), self.dialer.handshake_timeout);
         let mut interest = self.interest.subscribe();
@@ -2359,12 +2401,14 @@ impl PairingHttpClient {
             tokio::select! {
                 biased;
                 () = async { while interest.changed().await.is_ok() {} } => {}
+                () = async { while cancel_rx.changed().await.is_ok() {} } => {}
                 () = tries => {}
             }
-            retry
-                .lock()
-                .expect("direct retry lock is not poisoned")
-                .trying = false;
+            let mut guard = retry.lock().expect("direct retry lock is not poisoned");
+            if guard.generation == pass_gen {
+                guard.cancel_current = None;
+            }
+            guard.trying = false;
         });
     }
 
@@ -2585,11 +2629,25 @@ impl PairingHttpClient {
         }
     }
 
-    /// Immediately cancels any in-flight changed-offer direct retry pass and
-    /// clears any queued `pending_offer` (for example when the Serving listener
-    /// transitions to `Closed`, ensuring suspended manual ways are never
-    /// dialled). Optionally clears the ephemeral standing hostname connection.
+    /// Cancels any in-flight `retry_direct_staged` / `retry_direct` pass so it
+    /// cannot install a stale or superseded direct carrier.
+    fn cancel_background_direct_retry(&self) {
+        let mut retry = self
+            .direct_retry
+            .lock()
+            .expect("direct retry lock is not poisoned");
+        retry.generation = retry.generation.wrapping_add(1);
+        drop(retry.cancel_current.take());
+    }
+
+    /// Immediately cancels any in-flight direct retry pass (both changed-offer
+    /// and background `retry_direct_staged`) and clears any queued
+    /// `pending_offer` (for example when the Serving listener transitions to
+    /// `Closed` or a network change occurs, ensuring stale or suspended ways
+    /// are never installed). Optionally clears the ephemeral standing hostname
+    /// and LAN connections.
     pub fn cancel_direct_retry(&self, clear_standing_hostname: bool) {
+        self.cancel_background_direct_retry();
         {
             let mut retry = self
                 .changed_offer_retry
@@ -2739,6 +2797,9 @@ impl PairingHttpClient {
             self.cancel_direct_retry(false);
             return false;
         }
+        // Supersede any older background `retry_direct_staged` pass so a
+        // withdrawn direct way it was dialling cannot race with this offer.
+        self.cancel_background_direct_retry();
         let req = request;
         let (pass_gen, pass_cancel_rx) = {
             let mut retry = self
@@ -2831,58 +2892,61 @@ impl PairingHttpClient {
                     }
                 };
 
-                struct UpgradedCall {
-                    hook: ConnectionUpgradedHook,
-                    client: Arc<PairingHttpClient>,
-                    way: Way,
-                    direct_key: Option<DirectEndpointKey>,
-                    health: Option<Arc<PairingHealth>>,
-                }
-                let mut success_callback: Option<(DirectRetrySuccessHook, DirectEndpointKey)> =
-                    None;
-                let mut upgraded_callback: Option<UpgradedCall> = None;
-                let next_pass = {
-                    let mut retry = retry_state
+                let promotion_candidate = {
+                    let retry = retry_state
                         .lock()
                         .expect("changed-offer direct retry lock is not poisoned");
                     let still_current = retry.generation == current_gen;
                     if let Some(winner) = pass_result {
                         if still_current && let Some(client) = weak_client.upgrade() {
-                            let health = winner.carrier.verified_health.clone();
-                            let (way, endpoint_key, _) =
-                                client.install_upgraded_direct_winner(winner);
-                            if let (Some(cb), Some(key)) =
-                                (current_req.on_success.clone(), endpoint_key.clone())
-                            {
-                                success_callback = Some((cb, key));
-                            }
-                            if let Some(hook) = current_req.on_upgraded.clone() {
-                                upgraded_callback = Some(UpgradedCall {
-                                    hook,
-                                    client,
-                                    way,
-                                    direct_key: endpoint_key,
-                                    health,
-                                });
-                            }
-                            retry.trying = false;
-                            retry.pending_offer = None;
-                            retry.cancel_current = None;
-                            None
+                            Some((client, winner))
                         } else {
-                            // Superseded or cancelled (e.g. Closed) before
-                            // install: drop the carrier without installing it.
+                            // Superseded or cancelled (e.g. Closed or network
+                            // change) before promotion: release the carrier
+                            // without installing it.
                             winner.carrier.give_up();
-                            if let Some(pending) = retry.pending_offer.take() {
-                                let (cancel_tx, cancel_rx) = watch::channel(());
-                                retry.cancel_current = Some(cancel_tx);
-                                Some((pending, retry.generation, cancel_rx))
-                            } else {
-                                retry.trying = false;
-                                retry.cancel_current = None;
-                                None
-                            }
+                            None
                         }
+                    } else {
+                        None
+                    }
+                };
+
+                let promoted = if let Some((client, winner)) = promotion_candidate {
+                    if let Some(hook) = current_req.on_upgraded.as_ref() {
+                        match hook(&client, winner) {
+                            Some(endpoint_key) => {
+                                if let (Some(cb), Some(key)) =
+                                    (current_req.on_success.as_ref(), endpoint_key)
+                                {
+                                    cb(key);
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    } else {
+                        let (_way, endpoint_key, _) = client.install_upgraded_direct_winner(winner);
+                        if let (Some(cb), Some(key)) =
+                            (current_req.on_success.as_ref(), endpoint_key)
+                        {
+                            cb(key);
+                        }
+                        true
+                    }
+                } else {
+                    false
+                };
+
+                let next_pass = {
+                    let mut retry = retry_state
+                        .lock()
+                        .expect("changed-offer direct retry lock is not poisoned");
+                    if promoted && retry.generation == current_gen {
+                        retry.trying = false;
+                        retry.pending_offer = None;
+                        retry.cancel_current = None;
+                        None
                     } else if let Some(pending) = retry.pending_offer.take() {
                         let (cancel_tx, cancel_rx) = watch::channel(());
                         retry.cancel_current = Some(cancel_tx);
@@ -2893,13 +2957,6 @@ impl PairingHttpClient {
                         None
                     }
                 };
-
-                if let Some((cb, key)) = success_callback {
-                    cb(key);
-                }
-                if let Some(call) = upgraded_callback {
-                    (call.hook)(&call.client, call.way, call.direct_key, call.health);
-                }
 
                 match next_pass {
                     Some((pending, next_gen, next_cancel)) => {

@@ -469,6 +469,14 @@ pub struct Redeemer {
     hooks: Arc<RwLock<Option<Arc<dyn RedeemerHooks>>>>,
 }
 
+#[derive(Clone, Copy)]
+struct PromotionFence {
+    key: PairingKey,
+    identity_epoch: u64,
+    network_generation: u64,
+    browse_generation: u64,
+}
+
 impl Redeemer {
     /// The redeemer whose Remotes' records are under `data_dir`, speaking the
     /// Pairing protocol `protocol`, proving itself as `identity`.
@@ -644,24 +652,28 @@ impl Redeemer {
     }
 
     /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
-    /// wake), advancing the network generation fence, evicting all memory-only
-    /// LAN discovery candidates, clearing ephemeral standing LAN carriers for
-    /// future requests, and returning the new network generation.
+    /// wake), advancing the network generation fence, cancelling in-flight
+    /// background direct upgrade dials, evicting all memory-only LAN discovery
+    /// candidates, clearing ephemeral standing LAN carriers for future
+    /// requests, and returning the new network generation.
     pub fn note_network_change(&self) -> u64 {
         let next = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.lan_discovery_cache.on_network_change();
         self.clear_all_standing_lan_carriers();
+        self.cancel_all_direct_retries();
         next
     }
 
     /// Records a system wake event: advances the network generation fence,
-    /// evicts all memory-only LAN discovery candidates (even if IP addresses
-    /// stayed the same), clears ephemeral standing LAN carriers, and bumps the
-    /// browse generation to fence stale callbacks.
+    /// cancelling in-flight background direct upgrade dials, evicting all
+    /// memory-only LAN discovery candidates (even if IP addresses stayed the
+    /// same), clearing ephemeral standing LAN carriers, and bumping the browse
+    /// generation to fence stale callbacks.
     pub fn note_system_wake(&self) -> (u64, u64) {
         let net_gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (browse_gen, _) = self.lan_discovery_cache.on_wake();
         self.clear_all_standing_lan_carriers();
+        self.cancel_all_direct_retries();
         (net_gen, browse_gen)
     }
 
@@ -723,6 +735,19 @@ impl Redeemer {
             .collect();
         for client in clients {
             client.clear_standing_lan();
+        }
+    }
+
+    fn cancel_all_direct_retries(&self) {
+        let clients: Vec<StrongClient> = self
+            .remote_clients
+            .lock()
+            .expect("Remote client lock is not poisoned")
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for client in clients {
+            client.cancel_direct_retry(false);
         }
     }
 
@@ -1184,12 +1209,6 @@ impl Redeemer {
                         .cloned()
                         .collect();
                     let dial_input = self.staged_dial_input_for(followed);
-                    let redeemer_for_success = self.clone();
-                    let remote_for_success = followed.clone();
-                    let on_success = Arc::new(move |endpoint_key: DirectEndpointKey| {
-                        let _ = redeemer_for_success
-                            .note_direct_endpoint_success(&remote_for_success, endpoint_key);
-                    });
                     let on_upgraded = self.connection_upgraded_hook(followed);
                     strong_client.retry_direct_on_changed_offer_with_lan(
                         crate::ChangedOfferRetryRequest {
@@ -1198,7 +1217,7 @@ impl Redeemer {
                             protocol: self.protocol,
                             resolver: Arc::clone(&self.host_resolver),
                             limits: self.direct_dial_limits,
-                            on_success: Some(on_success),
+                            on_success: None,
                             on_upgraded: Some(on_upgraded),
                         },
                     )
@@ -1367,80 +1386,148 @@ impl Redeemer {
         }
     }
 
-    /// Builds the shared background upgrade hook invoked when
+    fn promotion_fence(&self, remote: &StoredRemote) -> PromotionFence {
+        PromotionFence {
+            key: PairingKey::of(remote),
+            identity_epoch: self.identity_epoch.load(Ordering::Acquire),
+            network_generation: self.network_generation.load(Ordering::Acquire),
+            browse_generation: self.lan_discovery_cache.browse_generation(),
+        }
+    }
+
+    /// Validates `fence`, `client`, and (when present) `allowed_way`/`lan_key`
+    /// while holding `remotes.read()` and invokes `promote` under that read
+    /// lock so a concurrent `apply_pairing_update` (`Closed` or way withdrawal)
+    /// cannot interleave `cut_disabled_ways` between validation and carrier
+    /// installation.
+    fn promote_if_fenced<T>(
+        &self,
+        fence: PromotionFence,
+        client: &Arc<PairingHttpClient>,
+        allowed_way: Option<&StagedWay>,
+        lan_key: Option<crate::DiscoveryCandidateKey>,
+        promote: impl FnOnce(StoredRemote) -> T,
+    ) -> Option<T> {
+        let clients = self
+            .remote_clients
+            .lock()
+            .expect("Remote client lock is not poisoned");
+        let remotes = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned");
+        let fences_hold = self.identity_epoch.load(Ordering::Acquire) == fence.identity_epoch
+            && self.network_generation.load(Ordering::Acquire) == fence.network_generation
+            && (lan_key.is_none()
+                || self.lan_discovery_cache.browse_generation() == fence.browse_generation);
+        let current_remote = if fences_hold {
+            remotes
+                .iter()
+                .find(|stored| {
+                    !stored.uncommitted
+                        && stored.server_pin == fence.key.0
+                        && stored.generation == fence.key.1
+                        && stored.remote.status != RemoteStatus::Revoked
+                })
+                .filter(|stored| !self.is_withdrawing(stored))
+                .filter(|stored| {
+                    clients
+                        .get(&stored.remote.name)
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|current| Arc::ptr_eq(&current, client))
+                })
+                .filter(|stored| {
+                    allowed_way.is_none_or(|way| {
+                        stored_allows_way(stored, way, lan_key, self.timings.direct_address_policy)
+                    })
+                })
+                .filter(|stored| {
+                    lan_key.is_none_or(|expected| {
+                        self.fresh_lan_candidates_for(stored)
+                            .iter()
+                            .any(|cand| cand.key() == expected)
+                    })
+                })
+                .cloned()
+        } else {
+            None
+        };
+        drop(clients);
+        let current_remote = current_remote?;
+        Some(promote(current_remote))
+    }
+
+    /// Builds the shared fenced promotion hook invoked when
     /// `retry_direct_staged` or `retry_direct_on_changed_offer_with_lan`
-    /// installs a freshly proven connection, routing it through the shared
-    /// recovery path (fencing any managed pairing feed before reopening,
-    /// applying live grants, and bumping `connection_changes`).
+    /// produces a freshly proven connection. Captures the starting fence
+    /// snapshot (`identity_epoch`, `network_generation`, `browse_generation`,
+    /// pairing identity) BEFORE dialling, and validates all fences (including
+    /// `stored_allows_way`) BEFORE installing the carrier.
     fn connection_upgraded_hook(&self, remote: &StoredRemote) -> crate::ConnectionUpgradedHook {
         let redeemer = self.clone();
-        let key = PairingKey::of(remote);
-        Arc::new(move |client, _way, direct_key, health| {
-            redeemer.complete_background_connection_upgrade(key, client, direct_key, health);
+        let fence = self.promotion_fence(remote);
+        Arc::new(move |client, winner| {
+            redeemer.complete_background_connection_upgrade(fence, client, winner)
         })
     }
 
     fn complete_background_connection_upgrade(
         &self,
-        key: PairingKey,
+        fence: PromotionFence,
         client: &Arc<PairingHttpClient>,
-        direct_key: Option<DirectEndpointKey>,
-        health: Option<Arc<PairingHealth>>,
-    ) {
-        let current_remote = {
-            let clients = self
-                .remote_clients
-                .lock()
-                .expect("Remote client lock is not poisoned");
-            let remotes = self
-                .remotes
-                .read()
-                .expect("Remote record lock is not poisoned");
-            let Some(stored) = remotes.iter().find(|stored| {
-                !stored.uncommitted
-                    && stored.server_pin == key.0
-                    && stored.generation == key.1
-                    && stored.remote.status != RemoteStatus::Revoked
-            }) else {
-                return;
-            };
-            if self.is_withdrawing(stored) {
-                return;
+        winner: crate::StagedDialWinner,
+    ) -> Option<Option<DirectEndpointKey>> {
+        let Some(health) = winner.carrier.verified_health.clone() else {
+            winner.carrier.give_up();
+            return None;
+        };
+        let winner_way = winner.way.clone();
+        let lan_key = winner.lan_candidate;
+        let mut pending_winner = Some(winner);
+
+        let promoted = self.promote_if_fenced(
+            fence,
+            client,
+            Some(&winner_way),
+            lan_key,
+            |current_remote| {
+                let winner = pending_winner
+                    .take()
+                    .expect("pending upgrade winner is present once");
+                let had_managed_feed = client.has_managed_pairing_feed();
+                if had_managed_feed {
+                    // Fence old managed pairing feed locally BEFORE installing
+                    // and reopening on the newly proven connection.
+                    self.bump_update_stream_generation(fence.key);
+                    client.fence_pairing_feed();
+                }
+                let (_way, direct_key, _) = client.install_upgraded_direct_winner(winner);
+                (current_remote, direct_key, had_managed_feed)
+            },
+        );
+        let Some((current_remote, direct_key, had_managed_feed)) = promoted else {
+            if let Some(stale) = pending_winner {
+                stale.carrier.give_up();
             }
-            let client_current = clients
-                .get(&stored.remote.name)
-                .and_then(Weak::upgrade)
-                .is_some_and(|current| Arc::ptr_eq(&current, client));
-            if !client_current {
-                return;
-            }
-            stored.clone()
+            return None;
         };
 
-        if let Some(dk) = direct_key {
+        if let Some(dk) = direct_key.clone() {
             let _ = self.note_direct_endpoint_success(&current_remote, dk);
         }
 
-        if client.has_managed_pairing_feed() {
-            // Fence old managed pairing feed locally BEFORE reopening on the
-            // newly proven connection.
-            self.bump_update_stream_generation(key);
-            client.fence_pairing_feed();
-            if let Some(health) = health.as_deref() {
-                let told_after_fence = self.grant_told_epoch(&current_remote);
-                let grant = health.grant.grant_spoken_at(health.protocol_version);
-                self.take_up_grant(&current_remote, grant, told_after_fence);
-            }
+        let told = self.grant_told_epoch(&current_remote);
+        let grant = health.grant.grant_spoken_at(health.protocol_version);
+        self.take_up_grant(&current_remote, grant, told);
+
+        if had_managed_feed {
             self.keep_up_with(&current_remote, client);
-        } else if let Some(health) = health.as_deref() {
-            let told_before = self.grant_told_epoch(&current_remote);
-            let grant = health.grant.grant_spoken_at(health.protocol_version);
-            self.take_up_grant(&current_remote, grant, told_before);
         }
 
         // Notify every attached subscription to fence its old publisher locally
         // and reopen on the freshly proven upgraded connection.
-        let _ = self.bump_connection_epoch(key);
+        let _ = self.bump_connection_epoch(fence.key);
+        Some(direct_key)
     }
 
     /// Performs ordinary connection replacement for Remote `name`:
@@ -1461,13 +1548,12 @@ impl Redeemer {
         name: &str,
         expected_network_generation: Option<u64>,
     ) -> std::result::Result<ConnectionRecoveryOutcome, PairingFailure> {
-        let identity_epoch = self.identity_epoch.load(Ordering::Acquire);
-        let net_gen = self.network_generation.load(Ordering::Acquire);
-        if expected_network_generation.is_some_and(|expected| expected != net_gen) {
+        let remote = self.stored_remote(name)?;
+        let fence = self.promotion_fence(&remote);
+        if expected_network_generation.is_some_and(|expected| expected != fence.network_generation)
+        {
             return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
         }
-        let remote = self.stored_remote(name)?;
-        let key = PairingKey::of(&remote);
         if self.is_withdrawing(&remote) {
             return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
         }
@@ -1520,57 +1606,40 @@ impl Redeemer {
         };
         let health = Box::new((*health_arc).clone());
         let observation = client.next_observation();
+        let winner_way = winner.way.clone();
+        let lan_key = winner.lan_candidate;
+        let mut pending_winner = Some(winner);
 
-        // Re-verify every fence before promotion so a stale or superseded
-        // replacement can never clobber a newer network/identity/pairing/way.
-        let current_remote = {
-            if self.identity_epoch.load(Ordering::Acquire) != identity_epoch
-                || self.network_generation.load(Ordering::Acquire) != net_gen
-                || self.is_withdrawing(&remote)
-            {
-                winner.carrier.give_up();
-                return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
+        let promoted = self.promote_if_fenced(
+            fence,
+            &client,
+            Some(&winner_way),
+            lan_key,
+            |current_remote| {
+                let winner = pending_winner
+                    .take()
+                    .expect("pending replacement winner is present once");
+                // Fence old publishers locally BEFORE installing and
+                // resubscribing: advance update stream generation and
+                // cancel/abort any old pairing feed task without waiting on a
+                // vanished producer.
+                self.bump_update_stream_generation(fence.key);
+                client.fence_pairing_feed();
+
+                // Install the proven replacement carrier for new traffic while
+                // retiring old standing connections so in-flight ordinary
+                // requests finish where they started.
+                let (installed_way, installed_direct_key, _) =
+                    client.install_replaced_winner(winner);
+                (current_remote, installed_way, installed_direct_key)
+            },
+        );
+        let Some((current_remote, installed_way, installed_direct_key)) = promoted else {
+            if let Some(stale) = pending_winner {
+                stale.carrier.give_up();
             }
-            let clients = self
-                .remote_clients
-                .lock()
-                .expect("Remote client lock is not poisoned");
-            let remotes = self
-                .remotes
-                .read()
-                .expect("Remote record lock is not poisoned");
-            let Some(stored) = remotes.iter().find(|stored| {
-                !stored.uncommitted
-                    && stored.server_pin == key.0
-                    && stored.generation == key.1
-                    && stored.remote.status != RemoteStatus::Revoked
-            }) else {
-                winner.carrier.give_up();
-                return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
-            };
-            let client_current = clients
-                .get(&stored.remote.name)
-                .and_then(Weak::upgrade)
-                .is_some_and(|current| Arc::ptr_eq(&current, &client));
-            if !client_current
-                || !stored_allows_winner(stored, &winner, self.timings.direct_address_policy)
-            {
-                winner.carrier.give_up();
-                return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
-            }
-            stored.clone()
+            return Ok(ConnectionRecoveryOutcome::StaleSuperseded);
         };
-
-        // Fence old publishers locally BEFORE installing and resubscribing:
-        // advance update stream generation and cancel/abort any old pairing
-        // feed task without waiting on a vanished producer.
-        self.bump_update_stream_generation(key);
-        client.fence_pairing_feed();
-
-        // Install the proven replacement carrier for new traffic while retiring
-        // old standing connections so in-flight ordinary requests finish where
-        // they started.
-        let (installed_way, installed_direct_key, _) = client.install_replaced_winner(winner);
 
         // Apply the freshly proven replacement `/health` grant immediately now
         // that the old pairing feed is fenced and before the replacement feed
@@ -1593,7 +1662,7 @@ impl Redeemer {
 
         // Notify every attached subscription to fence its old publisher locally
         // and resubscribe on the replacement connection.
-        let epoch = self.bump_connection_epoch(key);
+        let epoch = self.bump_connection_epoch(fence.key);
         Ok(ConnectionRecoveryOutcome::Replaced {
             epoch,
             way: installed_way,
@@ -2089,12 +2158,6 @@ impl Redeemer {
             .filter(|way| matches!(way, Way::Relay(_)))
             .cloned()
             .collect();
-        let redeemer_for_success = self.clone();
-        let remote_for_success = remote.clone();
-        let on_success = Arc::new(move |endpoint_key: DirectEndpointKey| {
-            let _ = redeemer_for_success
-                .note_direct_endpoint_success(&remote_for_success, endpoint_key);
-        });
         let on_upgraded = self.connection_upgraded_hook(&remote);
         client.retry_direct_on_changed_offer_with_lan(crate::ChangedOfferRetryRequest {
             dial_input,
@@ -2102,7 +2165,7 @@ impl Redeemer {
             protocol: self.protocol,
             resolver: Arc::clone(&self.host_resolver),
             limits: self.direct_dial_limits,
-            on_success: Some(on_success),
+            on_success: None,
             on_upgraded: Some(on_upgraded),
         })
     }
@@ -2267,8 +2330,7 @@ impl Redeemer {
         let mut current_candidates = lan_candidates;
 
         loop {
-            let probe_network_gen = self.network_generation();
-            let probe_browse_gen = self.lan_discovery_cache.browse_generation();
+            let probe_fence = self.promotion_fence(&current_remote);
             let observation = client.next_observation();
             let deadline = tokio::time::Instant::now() + client.dialer.handshake_timeout;
             let (wanted_tx, wanted_rx) = watch::channel(());
@@ -2324,45 +2386,46 @@ impl Redeemer {
                     {
                         match small_answer::<PairingHealth>(response).await {
                             Some(health) if self.protocol.speaks_with(health.protocol_version) => {
-                                // Fence against wake / network / policy change or
-                                // pairing removal while the probe was in flight.
-                                let still_valid = self.network_generation() == probe_network_gen
-                                    && self.lan_discovery_cache.browse_generation()
-                                        == probe_browse_gen
-                                    && !self.is_withdrawing(&pass_remote)
-                                    && self
-                                        .remotes
-                                        .read()
-                                        .expect("Remote record lock is not poisoned")
-                                        .iter()
-                                        .any(|stored| {
-                                            !stored.uncommitted
-                                                && same_pairing(stored, &pass_remote)
-                                                && stored.remote.status != RemoteStatus::Revoked
-                                        });
-                                if !still_valid {
-                                    winner.carrier.give_up();
-                                    return LanSuspendedProbeOutcome::Superseded;
-                                }
-                                let key = PairingKey::of(&pass_remote);
+                                // Fence against identity rotation, wake,
+                                // network/policy/interface change, client
+                                // replacement, or pairing removal while the
+                                // probe was in flight, holding `remotes.read()`
+                                // across feed fencing and carrier install.
                                 let mut proven_carrier = winner.carrier;
                                 proven_carrier.verified_health = Some(Arc::new(health.clone()));
-                                // Fence any active managed pairing feed locally
-                                // BEFORE installing the proven ephemeral LAN
-                                // carrier and reopening subscriptions.
-                                if client.has_managed_pairing_feed() {
-                                    self.bump_update_stream_generation(key);
-                                    client.fence_pairing_feed();
-                                }
-                                // Install ephemerally in memory ONLY; NEVER persist
-                                // ephemeral LAN candidates to `remotes.json`.
-                                client.install_standing_lan(lan_key, proven_carrier.clone());
-                                client.retire_all_standing_except(None, false, true);
+                                let promoted = self.promote_if_fenced(
+                                    probe_fence,
+                                    &client,
+                                    None,
+                                    Some(lan_key),
+                                    |valid_remote| {
+                                        // Fence any active managed pairing feed
+                                        // locally BEFORE installing the proven
+                                        // ephemeral LAN carrier and reopening
+                                        // subscriptions.
+                                        if client.has_managed_pairing_feed() {
+                                            self.bump_update_stream_generation(probe_fence.key);
+                                            client.fence_pairing_feed();
+                                        }
+                                        // Install ephemerally in memory ONLY;
+                                        // NEVER persist ephemeral LAN
+                                        // candidates to `remotes.json`.
+                                        client
+                                            .install_standing_lan(lan_key, proven_carrier.clone());
+                                        client.retire_all_standing_except(None, false, true);
+                                        valid_remote
+                                    },
+                                );
+                                let Some(promoted) = promoted else {
+                                    proven_carrier.give_up();
+                                    return LanSuspendedProbeOutcome::Superseded;
+                                };
+                                let key = probe_fence.key;
                                 self.recovered_lan_clients
                                     .lock()
                                     .expect("recovered LAN clients lock is not poisoned")
                                     .insert(key, Arc::clone(&client));
-                                let told_after_fence = self.grant_told_epoch(&pass_remote);
+                                let told_after_fence = self.grant_told_epoch(&promoted);
                                 let live_grant =
                                     health.grant.grant_spoken_at(health.protocol_version);
                                 match mode {
@@ -2372,30 +2435,26 @@ impl Redeemer {
                                         // reopening; apply live grant and open
                                         // `GET /v1/pairing/updates` over the proved
                                         // LAN carrier immediately.
-                                        self.take_up_grant(
-                                            &pass_remote,
-                                            live_grant,
-                                            told_after_fence,
-                                        );
-                                        self.keep_up_with(&pass_remote, &client);
+                                        self.take_up_grant(&promoted, live_grant, told_after_fence);
+                                        self.keep_up_with(&promoted, &client);
                                     }
                                     LanProbeMode::Unreachable => {
                                         // Mark Available (without persisting the
                                         // ephemeral LAN way), apply live grant,
                                         // and open `GET /v1/pairing/updates` over it.
                                         if self.record_remote_connection(
-                                            &pass_remote,
+                                            &promoted,
                                             RemoteStatus::Available,
                                             Way::Direct(lan_key.tcp_socket_addr()),
                                             None,
                                             observation,
                                         ) {
                                             self.take_up_grant(
-                                                &pass_remote,
+                                                &promoted,
                                                 live_grant,
                                                 told_after_fence,
                                             );
-                                            self.keep_up_with(&pass_remote, &client);
+                                            self.keep_up_with(&promoted, &client);
                                         }
                                     }
                                 }
@@ -4923,15 +4982,16 @@ impl Redeemer {
     }
 }
 
-fn stored_allows_winner(
+fn stored_allows_way(
     stored: &StoredRemote,
-    winner: &crate::StagedDialWinner,
+    way: &StagedWay,
+    lan_candidate: Option<crate::DiscoveryCandidateKey>,
     policy: DirectAddressPolicy,
 ) -> bool {
-    if winner.lan_candidate.is_some() {
+    if lan_candidate.is_some() {
         return !stored.direct_ways_suspended();
     }
-    match &winner.way {
+    match way {
         StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
             !stored.direct_ways_suspended()
                 && stored
@@ -11098,6 +11158,181 @@ mod tests {
             !persisted.contains(&working_addr.port().to_string()),
             "ephemeral LAN recovery endpoint must never persist to remotes.json: {persisted}"
         );
+
+        redeemer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connection_upgraded_hook_rejects_stale_or_disallowed_winner_before_install() {
+        let data = tempfile::tempdir().unwrap();
+        let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+        let timings = RedeemerTimings {
+            handshake_timeout: tokio::time::Duration::from_secs(2),
+            direct_address_policy: policy,
+            ..RedeemerTimings::default()
+        };
+        let redeemer = Redeemer::new(
+            data.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(IdentityMaterial::fresh())),
+            timings,
+        )
+        .unwrap()
+        .with_direct_proxies(crate::DirectProxies::given("", "*"));
+        let serving = IdentityMaterial::fresh();
+        let server_pin = serving.fingerprint();
+
+        let Way::Direct(direct_addr) = answering_at(&serving, |request| async move {
+            let base = http::Response::builder().header(
+                PAIRING_PROTOCOL_HEADER,
+                PairingProtocol::CURRENT.header_value(),
+            );
+            if request.uri().path() == "/health" {
+                return base
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(health_ok_json()))
+                    .unwrap();
+            }
+            base.status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await
+        else {
+            panic!("expected direct server");
+        };
+
+        let relay_way = Way::Relay("https://relay.example.com".to_owned());
+        let direct_ep =
+            crate::DirectIpEndpoint::new(direct_addr, None, IpProvenance::Automatic, policy)
+                .unwrap();
+        let direct_offer = DirectIpOffer::from_socket_addr(direct_addr, policy).unwrap();
+        let stored = StoredRemote {
+            remote: Remote {
+                name: "workstation".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(direct_addr), relay_way.clone()],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(crate::protocol::PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays {
+                tracked: true,
+                listener_state: crate::StoredListenerState::Open,
+                automatic_ips: vec![direct_offer],
+                ..StoredDirectWays::default()
+            },
+        };
+        redeemer.remotes.write().unwrap().push(stored.clone());
+
+        let client = redeemer.pairing_client(&stored).await.ok().unwrap();
+        // Register a live managed pairing feed slot so we can verify rejected
+        // winners never fence the active feed.
+        let (feed_gen, feed_cancel) = client.try_claim_pairing_feed().expect("claim managed feed");
+        let conn_epochs = redeemer
+            .subscribe_connection_changes("workstation")
+            .expect("epoch channel");
+        assert_eq!(*conn_epochs.borrow(), 0);
+
+        let dial_proven_winner = |client: &Arc<PairingHttpClient>| {
+            let input = crate::StagedDialInput::from_staged_ways_and_lan(
+                &[StagedWay::Direct(StagedDirectWay::Ip(direct_ep))],
+                Vec::new(),
+            );
+            let tls = client.tls.clone();
+            let dialer = client.dialer.clone();
+            let resolver = Arc::clone(&redeemer.host_resolver);
+            let limits = redeemer.direct_dial_limits;
+            let wanted = crate::Wanted(client.interest.subscribe());
+            let protocol = Some(redeemer.protocol);
+            let observations = Arc::clone(&client.observations);
+            async move {
+                crate::client::dial_and_verify_staged(
+                    input,
+                    tls,
+                    dialer,
+                    resolver,
+                    limits,
+                    wanted,
+                    None,
+                    protocol,
+                    &observations,
+                )
+                .await
+                .winner
+                .expect("proven direct winner")
+            }
+        };
+
+        // 1. Stale `network_generation`: winner dropped via `give_up()`, not installed, feed un-fenced.
+        let hook_net = redeemer.connection_upgraded_hook(&stored);
+        let winner_net = dial_proven_winner(&client).await;
+        redeemer.note_network_change();
+        assert!(
+            hook_net(&client, winner_net).is_none(),
+            "stale network_generation must reject winner before install"
+        );
+        assert!(client.over(&Way::Direct(direct_addr)).standing().is_none());
+        assert_eq!(*conn_epochs.borrow(), 0);
+        assert!(client.is_pairing_feed_current(feed_gen));
+        assert!(feed_cancel.has_changed().is_ok());
+
+        // 2. Stale `identity_epoch`: winner dropped via `give_up()`, not installed, feed un-fenced.
+        let hook_id = redeemer.connection_upgraded_hook(&stored);
+        let winner_id = dial_proven_winner(&client).await;
+        redeemer.identity_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            hook_id(&client, winner_id).is_none(),
+            "stale identity_epoch must reject winner before install"
+        );
+        assert!(client.over(&Way::Direct(direct_addr)).standing().is_none());
+        assert_eq!(*conn_epochs.borrow(), 0);
+        assert!(client.is_pairing_feed_current(feed_gen));
+
+        // 3. Way withdrawal (`stored_allows_way` fails): winner dropped via `give_up()`, not installed.
+        let hook_withdrawn = redeemer.connection_upgraded_hook(&stored);
+        let winner_withdrawn = dial_proven_winner(&client).await;
+        {
+            let mut remotes = redeemer.remotes.write().unwrap();
+            remotes[0].remote.ways = vec![relay_way.clone()];
+            remotes[0].direct_ways.automatic_ips.clear();
+        }
+        assert!(
+            hook_withdrawn(&client, winner_withdrawn).is_none(),
+            "withdrawn direct way must reject winner before install"
+        );
+        assert!(client.over(&Way::Direct(direct_addr)).standing().is_none());
+        assert_eq!(*conn_epochs.borrow(), 0);
+        assert!(client.is_pairing_feed_current(feed_gen));
+
+        // 4. `Closed` listener (`direct_ways_suspended`): winner dropped via `give_up()`, not installed.
+        {
+            let mut remotes = redeemer.remotes.write().unwrap();
+            remotes[0].remote.ways = vec![Way::Direct(direct_addr), relay_way];
+            remotes[0].direct_ways.automatic_ips = vec![direct_offer];
+            remotes[0].direct_ways.listener_state = crate::StoredListenerState::Open;
+        }
+        let hook_closed = redeemer.connection_upgraded_hook(&stored);
+        let winner_closed = dial_proven_winner(&client).await;
+        {
+            let mut remotes = redeemer.remotes.write().unwrap();
+            remotes[0].direct_ways.listener_state = crate::StoredListenerState::Closed;
+        }
+        assert!(
+            hook_closed(&client, winner_closed).is_none(),
+            "Closed listener must reject winner before install"
+        );
+        assert!(client.over(&Way::Direct(direct_addr)).standing().is_none());
+        assert_eq!(*conn_epochs.borrow(), 0);
+        assert!(client.is_pairing_feed_current(feed_gen));
 
         redeemer.shutdown().await;
     }
