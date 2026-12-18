@@ -88,6 +88,21 @@ enum HarnessCommand {
         #[arg(long)]
         capacity: bool,
     },
+    /// Exercise mixed UDP and framed legs, optionally across the phase 3 upgrade.
+    Phase4 {
+        #[arg(long)]
+        current_bin: PathBuf,
+        #[arg(long)]
+        relay_bin: PathBuf,
+        #[arg(long, requires = "previous_relay_bin")]
+        previous_bin: Option<PathBuf>,
+        #[arg(long, requires = "previous_bin")]
+        previous_relay_bin: Option<PathBuf>,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+        runs: u32,
+        #[arg(long)]
+        capacity: bool,
+    },
     /// Run bidirectional cross-release Pairing compatibility checks (and
     /// optional preceding-floor refusal & trust-preserving healing checks).
     Run {
@@ -593,7 +608,25 @@ async fn main() -> Result<()> {
             relay_bin,
             runs,
             capacity,
-        } => phase_3::run(&current_bin, &relay_bin, runs, capacity).await,
+        } => phase_3::run(&current_bin, &relay_bin, runs, capacity, false, None).await,
+        HarnessCommand::Phase4 {
+            current_bin,
+            relay_bin,
+            previous_bin,
+            previous_relay_bin,
+            runs,
+            capacity,
+        } => {
+            phase_3::run(
+                &current_bin,
+                &relay_bin,
+                runs,
+                capacity,
+                true,
+                previous_bin.as_deref().zip(previous_relay_bin.as_deref()),
+            )
+            .await
+        }
         HarnessCommand::FakeAcpProvider => run_fake_acp_provider(),
         HarnessCommand::BuildFloor {
             slot,

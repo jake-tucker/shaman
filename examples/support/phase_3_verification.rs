@@ -1,4 +1,4 @@
-//! Phase 3 release workload. Only temporary stores and loopback listeners.
+//! Phase 3 and 4 release workload. Only temporary stores and loopback listeners.
 //! Bootstrap the named-user cache with the scripted provider. The executable
 //! rechecks those same records with its ordinary admission rules on startup.
 #[path = "bench_metrics.rs"]
@@ -56,10 +56,17 @@ struct Shard {
 }
 
 impl Shard {
-    async fn start(bin: &Path, dir: &Path, address: &str, backend: SocketAddr) -> Result<Self> {
+    async fn start(
+        bin: &Path,
+        dir: &Path,
+        address: &str,
+        backend: SocketAddr,
+        udp: Option<SocketAddr>,
+    ) -> Result<Self> {
         let db = dir.join("relay.db");
         let log = dir.join("lines");
-        let child = Command::new(bin)
+        let mut command = Command::new(bin);
+        command
             .env_remove("SHAMAN_RELAY_CONFIG")
             .env("RUST_LOG", "error")
             .arg("--database")
@@ -74,7 +81,16 @@ impl Shard {
                 "synthetic",
                 "--admit-user",
                 USER,
-            ])
+            ]);
+        if let Some(addr) = udp {
+            command.args([
+                "--listen-udp",
+                &addr.to_string(),
+                "--public-udp-address",
+                &addr.to_string(),
+            ]);
+        }
+        let child = command
             .stdout(std::fs::File::create(&log)?)
             .kill_on_drop(true)
             .spawn()?;
@@ -304,7 +320,7 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
     });
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [5; 32]);
     bootstrap(dir.path(), &[&peer], backend, &public, ACCOUNT, Some(&api)).await?;
-    let mut shard = Shard::start(bin, dir.path(), &public, backend).await?;
+    let mut shard = Shard::start(bin, dir.path(), &public, backend, None).await?;
     assert_relay_machines_usable(&api, &public, "after restart").await?;
     let serve = |choice: &str| -> Result<()> {
         ensure!(
@@ -402,7 +418,7 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
     let packet = open().await?;
     let (connection, health) =
         H3PairingClient::connect_authenticated(&target(packet.route().tuple.remote())).await?;
-    ensure!(health.protocol_version == shaman_protocol::PROTOCOL_VERSION);
+    ensure!(health.protocol_version == super::read_build_info(current)?.protocol_version);
     let (status, byte_health, _) = dial_health_carried(
         &dialer,
         &public,
@@ -697,8 +713,38 @@ async fn listener_capacity(shard: &Shard, addr: SocketAddr) -> Result<()> {
     }
 }
 
-pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Result<()> {
+pub async fn run(
+    current: &Path,
+    bin: &Path,
+    runs: u32,
+    capacity: bool,
+    udp: bool,
+    previous: Option<(&Path, &Path)>,
+) -> Result<()> {
     use diesel::Connection;
+    if let Some((old, relay)) = previous {
+        ensure!(super::read_build_info(old)?.protocol_version == 153);
+        for (peer, server, label) in [
+            (old, current, "phase3 to phase4"),
+            (current, old, "phase4 to phase3"),
+        ] {
+            super::exercise_compatible_direction(
+                label,
+                peer,
+                server,
+                &super::read_build_info(server)?,
+                LIMIT,
+            )
+            .await?;
+            println!("{label} passed");
+        }
+        endpoint(old, bin)
+            .await
+            .context("phase 3 server behind phase 4 relay")?;
+        endpoint(current, relay)
+            .await
+            .context("phase 4 server behind phase 3 relay")?;
+    }
     endpoint(current, bin)
         .await
         .context("release endpoint login and listing")?;
@@ -727,11 +773,13 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         .await?;
     }
     let backend = SocketAddr::from((LOCAL.0, pick_free_tcp_port()?));
-    let mut shard = Shard::start(bin, dirs[0].path(), &address, backend).await?;
+    let destination = if udp {
+        Some(std::net::UdpSocket::bind(LOCAL)?.local_addr()?)
+    } else {
+        None
+    };
     let second = SocketAddr::from((LOCAL.0, pick_free_tcp_port()?));
-    let mut isolated = Shard::start(bin, dirs[1].path(), &address, second).await?;
-    let mut db = diesel::SqliteConnection::establish(shard.db.to_str().context("database path")?)?;
-    let before = data_version(&mut db)?;
+    let mut isolated = Shard::start(bin, dirs[1].path(), &address, second, None).await?;
     let (call, mut caller_cuts) = mpsc::channel(2);
     let (serve, mut serving_cuts) = mpsc::channel(2);
     let task = tokio::spawn(proxy(
@@ -742,6 +790,20 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         [call, serve],
     ));
     let packets = PacketDialer::new(&dialer, &address, LIMIT);
+    if let Some((_, old_relay)) = previous {
+        let mut old = Shard::start(old_relay, dirs[0].path(), &address, backend, None).await?;
+        timeout(LIMIT, mixed::old_relay(&packets, &caller, &server))
+            .await
+            .context("phase 3 format selection")??;
+        old.child.kill().await?;
+        // Discard the closed wait and both data tunnel handles.
+        caller_cuts.recv().await.context("old caller")?;
+        serving_cuts.recv().await.context("old wait")?;
+        serving_cuts.recv().await.context("old serving")?;
+    }
+    let mut shard = Shard::start(bin, dirs[0].path(), &address, backend, destination).await?;
+    let mut db = diesel::SqliteConnection::establish(shard.db.to_str().context("database path")?)?;
+    let before = data_version(&mut db)?;
     let _other = packets.wait(&other).await.map_err(proof)?;
     ensure!(matches!(
         packets.wait(&unknown).await,
@@ -760,12 +822,37 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         Err(Refusal::UnknownServer)
     ));
     let idle = shard.resources()?;
-    let (a, mut b) = tokio::try_join!(packets.join(&caller, server.fingerprint()), async {
+    let (mut a, mut b) = tokio::try_join!(packets.join(&caller, server.fingerprint()), async {
         packets.accept(&server, wait.reach().await?).await
     })
     .map_err(proof)?;
+    let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
+    let mut socket_owner = None;
+    if let Some(dest) = destination {
+        let opened = sockets.open(
+            std::net::UdpSocket::bind(LOCAL)?,
+            None,
+            None,
+            move |_, to| to == dest,
+        )?;
+        timeout(
+            LIMIT,
+            mixed::combinations(&mut a, &mut b, &opened.2, &shard),
+        )
+        .await??;
+        socket_owner = Some(opened);
+    }
     let mut a = recover_leg(a, &mut b, &mut caller_cuts, runs, "caller").await?;
     let b = recover_leg(b, &mut a, &mut serving_cuts, runs, "serving").await?;
+    // Save just the two current tunnels before opening the other 255 joins.
+    let cuts = if udp {
+        Some((
+            caller_cuts.recv().await.context("caller tunnel")?,
+            serving_cuts.recv().await.context("serving tunnel")?,
+        ))
+    } else {
+        None
+    };
     drop((caller_cuts, serving_cuts));
     let (mut bytes, _) = dialer.open(&address, &server, LIMIT).await.map_err(proof)?;
     bytes.say(&ServerMessage::Wait).await.map_err(proof)?;
@@ -828,6 +915,11 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         packets.join(&caller, server.fingerprint()).await,
         Err(Refusal::CapReached { limit: 256, .. })
     ));
+    if let Some((_, _, port)) = &socket_owner {
+        timeout(LIMIT, mixed::activate(&mut legs, port))
+            .await
+            .context("mixed carrier setup")??;
+    }
     let active = shard.status().await?;
     ensure!(
         data_version(&mut db)? == before,
@@ -843,7 +935,7 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         active["packet_associations"] == 255
             && active["byte_joins"] == 1
             && active["recoveries"] == 2 * u64::from(runs)
-            && active["udp"]["endpoint"].is_null()
+            && active["udp"]["endpoint"].is_null() != udp
     );
     ensure!(isolated.status().await?["packet_associations"] == 0);
     println!("open {}", distribution(opening));
@@ -851,25 +943,65 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         "idle {idle} active {} pressure {pressure}",
         shard.resources()?
     );
+    let recovering = cuts.map(|cuts| (legs.remove(0), cuts));
     let start = Instant::now();
-    timeout(LIMIT, async {
-        tokio::try_join!(
-            async {
-                try_join_all(legs.iter_mut().map(|(a, b)| async move {
-                    for seq in 0..runs {
+    let retries = std::sync::atomic::AtomicUsize::default();
+    let transfer = async {
+        try_join_all(legs.iter_mut().enumerate().map(|(index, (a, b))| {
+            let retries = &retries;
+            async move {
+                for seq in 0..runs {
+                    if udp {
+                        // Stagger senders below the ingress budget before retries.
+                        let ms = 100 * u64::from(seq) + index as u64 % 100;
+                        tokio::time::sleep_until((start + Duration::from_millis(ms)).into()).await;
+                        mixed::round_trip(a, b, index as u8, seq, retries).await?;
+                    } else {
                         exchange(a, b, seq).await?;
                     }
-                    Ok::<_, anyhow::Error>(())
-                }))
-                .await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        }))
+        .await
+    };
+    let duration = if udp {
+        Duration::from_millis(100 * u64::from(runs))
+    } else {
+        Duration::ZERO
+    };
+    let (_, _, _, healed) = timeout(LIMIT + duration, async {
+        tokio::try_join!(
+            transfer,
+            async {
+                if udp {
+                    tokio::time::sleep_until((start + Duration::from_millis(150)).into()).await;
+                    let early = shard.status().await?;
+                    println!("early ingress {}", early["udp"]["last_data_from"]);
+                    for side in ["joining", "serving"] {
+                        ensure!(
+                            early["udp"]["last_data_from"][side]
+                                .as_u64()
+                                .is_some_and(|n| n > 0)
+                        );
+                    }
+                }
                 Ok::<_, anyhow::Error>(())
             },
             async {
                 tx.write_all(b"byte").await?;
+                tx.flush().await?;
                 let mut buf = [0; 4];
                 recv.read_exact(&mut buf).await?;
                 ensure!(&buf == b"byte");
+                println!("byte_control_us {}", start.elapsed().as_micros());
                 Ok::<_, anyhow::Error>(())
+            },
+            async {
+                match recovering {
+                    Some((pair, cuts)) => mixed::recover(pair, cuts, runs).await.map(Some),
+                    None => Ok(None),
+                }
             }
         )
     })
@@ -880,7 +1012,26 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         start.elapsed().as_micros(),
         shard.resources()?
     );
-    drop((tx, recv));
+    if let Some(pair) = healed {
+        println!("retransmits {}", retries.into_inner());
+        legs.push(pair);
+        let status = shard.status().await?;
+        ensure!(status["recoveries"] == 2 * u64::from(runs) + 2);
+        println!(
+            "mixed ingress {} shed {}",
+            status["udp"]["last_data_from"], status["pressure"]["udp_datagrams_shed"]
+        );
+        // One missed maintenance echo retires a leg. Preserve the actual
+        // load observation, including complete retreat to framed delivery.
+        // After withdrawal the counters must clear. Require fresh validation
+        // of every combination on the recovered pair at full account capacity.
+        timeout(LIMIT, mixed::withdraw(&mut legs)).await??;
+        let (_, _, port) = socket_owner.as_ref().context("missing UDP socket")?;
+        let (left, right) = legs.last_mut().context("missing recovered pair")?;
+        timeout(LIMIT, mixed::combinations(left, right, port, &shard)).await??;
+        println!("fresh UDP after withdrawal passed");
+    }
+    drop((tx, recv, socket_owner));
     timeout(
         LIMIT,
         try_join_all(legs.into_iter().map(|(a, b)| async move {
@@ -910,3 +1061,6 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
     ensure!(store.logins().await?.len() == 2 && store.accounts().await?.len() == 1);
     Ok(())
 }
+
+#[path = "phase_4_verification.rs"]
+mod mixed;
