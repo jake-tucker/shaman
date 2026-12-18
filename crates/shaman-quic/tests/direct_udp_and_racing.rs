@@ -366,6 +366,7 @@ impl RealServerHarness {
                 interval: Duration::from_secs(15),
                 timeout: Duration::from_secs(30),
             },
+            keepalive_pause: None,
             direct_quic: DirectQuicConfig::default(),
         };
         let mut client = PairingHttpClient::asking_over(tls, dialer);
@@ -545,6 +546,7 @@ fn make_pairing_client(
             interval: Duration::from_secs(15),
             timeout: Duration::from_secs(30),
         },
+        keepalive_pause: None,
         direct_quic: quic,
     };
     let mut client = PairingHttpClient::asking_over(tls, dialer);

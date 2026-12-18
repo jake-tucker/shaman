@@ -2231,6 +2231,7 @@ impl Redeemer {
                 && let Some(rejection) = outcome.health_rejection.clone()
             {
                 drop(cancel_prepare_tx.take());
+                client.give_up_all_standing();
                 return match rejection {
                     crate::client::CarrierHealthRejection::Revoked {
                         way,

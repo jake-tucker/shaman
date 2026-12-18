@@ -572,6 +572,7 @@ fn base_dialer(
             timeout: Duration::from_secs(30),
         },
         direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+        keepalive_pause: None,
         direct_quic,
     }
 }

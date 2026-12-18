@@ -688,7 +688,7 @@ pub(crate) fn frame_of(
                 .collect()
         }),
         stepped_back: false,
-        server_reachable: !unreachable,
+        server_reachable: !stale,
         sessions_readable: listed.access.reads(),
     }
 }
