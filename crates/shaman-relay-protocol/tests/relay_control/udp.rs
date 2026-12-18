@@ -180,6 +180,45 @@ fn rekey_replaces_routes_and_expiry_cannot_be_undone_by_clock_rollback() {
 }
 
 #[test]
+fn alternating_rekeys_fence_queued_packets_without_stalling_the_other_leg() {
+    let [device, ..] = all_deterministic_signers([12; 32]);
+    let (mut rotating, mut survivor) = both_legs(&device);
+    let routes = UdpRoutes::default();
+    for (endpoint, relay, _) in [&mut rotating, &mut survivor] {
+        negotiate(endpoint, relay);
+        rotate(&routes, endpoint, relay);
+    }
+    for generation in 0..100u8 {
+        let (endpoint, relay, _) = &mut rotating;
+        let (peer, forward, _) = &mut survivor;
+        let stale = packet(endpoint, &[generation; 1200]);
+        let backlog: Vec<_> = (0..64u8)
+            .map(|seq| {
+                let marker = [generation, seq];
+                (
+                    endpoint.queue_udp(&marker, NOW).unwrap(),
+                    relay.queue_udp(&marker, NOW).unwrap(),
+                    peer.queue_udp(&marker, NOW).unwrap(),
+                )
+            })
+            .collect();
+        rotate(&routes, endpoint, relay);
+        assert!(routes.lookup(&stale).is_none());
+        assert!(relay.open_udp(&stale, NOW).is_none());
+        for (seq, (up, down, live)) in backlog.into_iter().enumerate() {
+            assert!(endpoint.send_udp(up, NOW, |_| panic!()).is_none());
+            assert!(relay.send_udp(down, NOW, |_| panic!()).is_none());
+            let wire = peer.send_udp(live, NOW, <[u8]>::to_vec).unwrap();
+            let marker = forward.open_udp(&wire, NOW).unwrap();
+            assert_eq!(marker, [generation, seq as u8]);
+            let delivered = packet(relay, &marker);
+            assert_eq!(endpoint.open_udp(&delivered, NOW).unwrap(), marker);
+        }
+        std::mem::swap(&mut rotating, &mut survivor);
+    }
+}
+
+#[test]
 fn failed_opens_retire_the_grant_at_the_budget() {
     let [a, ..] = all_deterministic_signers([10; 32]);
     let (mut endpoint, mut relay, _) = joined(&a);

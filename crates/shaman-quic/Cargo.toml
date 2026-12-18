@@ -52,6 +52,6 @@ shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
 shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
 tempfile = "3.21.0"
-tokio = { version = "1.47.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.47.1", features = ["macros", "net", "process", "io-util", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 uuid = { version = "1.18.1", features = ["v4"] }

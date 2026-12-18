@@ -429,3 +429,90 @@ async fn responder_paces_fresh_offers_without_imposing_the_callers_retry_interva
             .is_some()
     );
 }
+
+// Keep the sockets and production probe state machines real. Only the NAT's
+// delivery decisions and the clock are synthetic. The seed is the replay key,
+// never the source of cryptographic randomness.
+#[tokio::test]
+async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
+    let mut successes = 0;
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let mut a = Fixture::new(bind);
+        let mut b = Fixture::new(bind);
+        let mut now = Instant::now();
+        for seed in 0u64..5000 {
+            now += Duration::from_secs(301);
+            for side in [&mut a, &mut b] {
+                side.session.cancel();
+                assert!(
+                    side.session
+                        .stage(side.port.reflected(side.addr, now).unwrap(), now)
+                );
+            }
+            let offer = a.session.begin(now).unwrap();
+            let answer = b.session.accept(offer, now, || true).unwrap();
+            assert!(a.session.finish(answer, now));
+            let mut state = seed;
+            let mut draw = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state >> 32
+            };
+            // Both mappings start at the reflector. A restricted filter
+            // admits inbound traffic only after sending to that destination.
+            let hairpin_blocked = seed & 3 == 1;
+            let dependent_mapping = seed & 4 != 0;
+            let restricted = seed & 8 != 0;
+            let one_way_loss = seed & 16 != 0;
+            let mut replies = Vec::new();
+            for round in 0..3 {
+                let sent = now + PACE * round;
+                a.session.tick(sent).unwrap();
+                let mut challenge = b.recv().await;
+                if hairpin_blocked || (restricted && round == 0) || draw() % 5 == 0 {
+                    continue;
+                }
+                if dependent_mapping {
+                    challenge.source.set_port(a.addr.port() ^ 1);
+                }
+                assert!(b.session.receive(&challenge, sent).is_none(), "seed {seed}");
+                if dependent_mapping {
+                    continue;
+                }
+                let mut reply = a.recv().await;
+                if one_way_loss || draw() % 5 == 0 {
+                    continue;
+                }
+                let rebind = draw() % 4 == 0;
+                if rebind {
+                    reply.source.set_port(b.addr.port() ^ 1);
+                }
+                let delay = match draw() % 6 {
+                    0 => WINDOW - Duration::from_nanos(1),
+                    1 => WINDOW,
+                    2 => WINDOW + Duration::from_nanos(1),
+                    _ => sent - now + Duration::from_millis(draw() % 900),
+                };
+                replies.push((now + delay, reply, rebind));
+            }
+            replies.sort_by_key(|r| r.0);
+            let mut accepted = false;
+            for (at, reply, rebind) in replies {
+                let expect = !accepted && !rebind && at < now + WINDOW;
+                assert_eq!(
+                    a.session.receive(&reply, at),
+                    expect.then_some(b.addr),
+                    "seed {seed}"
+                );
+                assert!(
+                    a.session.receive(&reply, at).is_none(),
+                    "duplicate, seed {seed}"
+                );
+                accepted |= expect;
+            }
+            assert!(a.session.tick(now + WINDOW).is_none());
+            successes += usize::from(accepted);
+        }
+    }
+    assert!((1..10000).contains(&successes));
+    eprintln!("authenticated hints {successes}/10000");
+}

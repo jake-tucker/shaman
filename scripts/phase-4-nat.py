@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Isolated Linux packet lab. Run with unshare -Urn, Python 3.12, iproute2 and nftables.
+All interfaces, routes, sysctls and rules live in anonymous, process-owned namespaces.
+"""
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def run(command, data=None):
+    subprocess.run(command.split(), input=data, text=True, check=True)
+
+
+def check(ok, what):
+    if not ok:
+        raise RuntimeError(what)
+
+
+def namespace():
+    os.unshare(os.CLONE_NEWNET)
+    run("ip link set lo up")
+    return os.open("/proc/self/ns/net", os.O_RDONLY)
+
+
+def udp(address, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((address, port))
+    sock.settimeout(.3)
+    sock.setsockopt(socket.IPPROTO_IP, 10, 2)  # Linux IP_MTU_DISCOVER = IP_PMTUDISC_DO (DF)
+    return sock
+
+
+def host(router, index):
+    # Move one end into the private host namespace by file descriptor.
+    os.setns(router)
+    run(f"ip link add dev lan{index} type veth peer name edge")
+    ns = namespace()
+    os.setns(router)
+    subprocess.run(["ip", "link", "set", "edge", "netns", f"/proc/self/fd/{ns}"],
+                   pass_fds=(ns,), check=True)
+    run(f"ip addr add 10.0.{index}.1/24 dev lan{index}")
+    run(f"ip link set lan{index} up")
+    os.setns(ns)
+    os.close(ns)
+    ip = f"10.0.{index}.2"
+    run(f"ip addr add {ip}/24 dev edge")
+    run("ip link set edge up")
+    run(f"ip route add default via 10.0.{index}.1")
+    return udp(ip, 4000), socket.socket()
+
+
+def receive(sock):
+    try:
+        return sock.recvfrom(2048)
+    except TimeoutError:
+        return None, None
+
+
+def frame(length):
+    buf = bytearray()
+    while len(buf) < length:
+        part = os.read(0, length - len(buf))
+        if not part:
+            sys.exit()
+        buf.extend(part)
+    return buf
+
+
+def bridge(a, b, left, right):
+    """Carry opaque test datagrams through the actual mappings in both directions."""
+    peers = {a: (right, 0), b: (left, 1)}
+    print("ready", flush=True)
+    while True:
+        readable, _, _ = select.select([a, b, 0], [], [])
+        for src in readable:
+            if src == 0:
+                header = frame(3)
+                packet = frame(int.from_bytes(header[1:], "big"))
+                if header[0] == 0:
+                    a.sendto(packet, right)
+                else:
+                    b.sendto(packet, left)
+            else:
+                packet, observed = src.recvfrom(65535)
+                expected, index = peers[src]
+                # Only the two reflected tuples have loopback aliases.
+                if observed == expected:
+                    sys.stdout.buffer.write(bytes([index]) + len(packet).to_bytes(2, "big") + packet)
+                    sys.stdout.buffer.flush()
+
+
+def scenario(name, tunnel=False):
+    router = namespace()
+    a, control = host(router, 1)
+    b, _ = host(router, 2)
+    relay, listener = host(router, 3)
+    alternate = udp("10.0.3.2", 4001)
+    stranger = udp("10.0.3.2", 4002)
+    listener.bind(("10.0.3.2", 5000))
+    listener.listen()
+    os.setns(router)
+    os.close(router)
+    Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
+    public = "192.0.2.1"
+    other = public if name.startswith("hairpin") else "192.0.2.2"
+    restricted = "filter" in name
+    dependent = "mapping" in name
+    # The first destination uses the reflected port. Dependent mapping
+    # allocates another port for any other destination. The raw chain
+    # models the inbound pinhole independently of conntrack's reverse NAT.
+    rules = f"""
+table ip lab {{
+ chain ingress {{
+  type filter hook prerouting priority raw; policy accept;
+  iifname "lan2" ip daddr {public} udp dport 6001 {"drop" if name == "hairpin-off" else "accept"}
+  iifname "lan1" ip daddr {other} udp dport 6002 {"drop" if name in ("hairpin-off", "one-way") else "accept"}
+ }}
+ chain inbound {{
+  type nat hook prerouting priority dstnat; policy accept;
+  ip daddr {public} udp dport 6001 dnat to 10.0.1.2:4000
+  ip daddr {other} udp dport 6002 dnat to 10.0.2.2:4000
+ }}
+ chain outbound {{
+  type nat hook postrouting priority srcnat; policy accept;
+  ip saddr 10.0.1.2 udp dport 4000 ip daddr 10.0.3.2 snat to {public}:6001
+  ip saddr 10.0.1.2 udp sport 4000 snat to {public}:{7001 if dependent else 6001}
+  ip saddr 10.0.2.2 udp sport 4000 snat to {other}:6002
+ }}
+}}
+"""
+    if restricted:
+        # Only admit return traffic from a destination contacted by A.
+        rules = rules.replace("chain inbound", """
+ chain filter_in {
+  type filter hook forward priority filter; policy accept;
+  ip daddr 10.0.1.2 udp dport 4000 ct state new drop
+ }
+ chain inbound""")
+    if name == "expiry":
+        Path("/proc/sys/net/netfilter/nf_conntrack_udp_timeout").write_text("1")
+        rules = rules.replace(f"ip daddr {public} udp dport 6001 dnat to 10.0.1.2:4000", "")
+    run("nft -f -", rules)
+    control.settimeout(1)
+    listener.settimeout(1)
+    control.connect(listener.getsockname())
+    channel, _ = listener.accept()
+    channel.settimeout(1)
+    marker = bytes(1232)
+    for sock, expected in [(a, (public, 6001)), (b, (other, 6002))]:
+        sock.sendto(marker, relay.getsockname())
+        data, observed = receive(relay)
+        check((data, observed) == (marker, expected), "reflection")
+    if name == "expiry":
+        time.sleep(1.2)
+    relay.sendto(marker, (public, 6001))
+    check((receive(a)[0] == marker) == (name != "expiry"), "binding lifetime")
+    stranger.sendto(b"unsolicited", (public, 6001))
+    check((receive(a)[0] is None) == (restricted or name == "expiry"), "filter")
+    a.sendto(marker, alternate.getsockname())
+    check(receive(alternate)[1] == (public, 7001 if dependent else 6001), "mapping")
+    if name == "rebind":
+        # Use a new external port and retire the old port before the next probe.
+        run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:7002")
+        run("nft insert rule ip lab ingress udp dport 6001 drop")
+    if name == "mtu":
+        run("ip route add 10.0.2.2/32 dev lan2 mtu 1250")
+    if name == "netem":
+        run("tc qdisc add dev lan2 root netem delay 10ms loss 10% reorder 50%")
+    if tunnel:
+        if dependent:
+            # Allocate the destination-specific mapping first. Otherwise a
+            # reverse packet can create a conntrack entry using the old port
+            # before the first outbound probe, bypassing the SNAT rule.
+            a.sendto(b"map", (other, 6002))
+            check(receive(b) == (b"map", (public, 7001)), "peer mapping")
+        bridge(a, b, (public, 6001), (other, 6002))
+        return
+    count = 100 if name == "netem" else 1
+    start = time.monotonic()
+    for n in range(count):
+        a.sendto(bytes([n]) + marker[1:], (other, 6002))
+    arrivals = []
+    while len(arrivals) < count:
+        data, source = receive(b)
+        if data is None:
+            break
+        arrivals.append((data[0], source, time.monotonic() - start))
+    if name == "netem":
+        order = [n for n, _, _ in arrivals]
+        check(0 < len(order) < count and order != sorted(order), "loss and reorder")
+        check(any(delay >= .009 for _, _, delay in arrivals), "delay")
+    if name == "rebind":
+        check(arrivals and arrivals[0][1] == (public, 7002), "new tuple")
+    b.sendto(marker, (public, 6001))
+    back = receive(a)[0] == marker
+    if name == "hairpin-off":
+        check(not arrivals and not back, "hairpin disabled")
+    if name in ("mtu", "one-way"):
+        check(not arrivals and back, "asymmetric delivery")
+    usable = any(source == (public, 6001) for _, source, _ in arrivals) and back
+    check(usable == (name in ("independent", "filter", "hairpin-on", "expiry", "netem")), "same tuples")
+    # Verify progress on the TCP stream opened before the impairment.
+    control.sendall(b"control")
+    check(channel.recv(7, socket.MSG_WAITALL) == b"control", "request")
+    channel.sendall(b"output")
+    check(control.recv(6, socket.MSG_WAITALL) == b"output", "response")
+    print(name, "bidirectional" if usable else "fallback", "TCP OK")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--bridge":
+        scenario(sys.argv[2], tunnel=True)
+        sys.exit()
+    for case in ("independent", "filter", "mapping", "mapping-filter", "hairpin-on",
+                 "hairpin-off", "expiry", "rebind", "netem", "mtu", "one-way"):
+        scenario(case)
