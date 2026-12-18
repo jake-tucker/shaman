@@ -34,7 +34,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use shaman_relay_protocol::{self as relay_protocol, Refusal, RelayMessage, ServerMessage};
 use tokio::{
-    sync::{Notify, watch},
+    sync::{Notify, Semaphore, watch},
     task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
@@ -160,9 +160,16 @@ type Held = HeldRelay<ServingLayer>;
 /// The connection the Server keeps to a Relay it has logged in at.
 struct KeptConnection {
     task: JoinHandle<()>,
-    /// Has the connection tried again at once, rather than when its backoff
-    /// next allows.
-    retry_now: Arc<Notify>,
+    /// Each loop observes the same retry independently, even during a dial.
+    retry_now: watch::Sender<()>,
+}
+
+async fn retry_after(backoff: &mut JitteredBackoff, retry: &mut watch::Receiver<()>) {
+    tokio::select! {
+        biased;
+        Ok(()) = retry.changed() => backoff.reset(),
+        () = tokio::time::sleep(backoff.next()) => {},
+    }
 }
 
 /// The HTTP status a Client is answered with where something asked of a
@@ -552,7 +559,7 @@ impl RelayController {
         if let Some(held) = relays.iter().find(|held| held.address() == address)
             && let Some(connection) = held.beside.connection.as_ref()
         {
-            connection.retry_now.notify_one();
+            connection.retry_now.send_replace(());
         }
     }
 
@@ -568,9 +575,10 @@ impl RelayController {
             serve_through: held.beside.serve_through.subscribe(),
             serving: self.layer().serving.serving(),
         };
-        let retry_now = Arc::new(Notify::new());
+        let (retry_now, mut retry) = watch::channel(());
+        let packet_retry = retry.clone();
+        let restored = retry_now.clone();
         let controller = self.clone();
-        let retry = retry_now.clone();
         let packet_wish = wish.clone();
         let task = tokio::spawn(async move {
             let bytes = async {
@@ -580,6 +588,7 @@ impl RelayController {
                     ..
                 } = controller.layer().timings;
                 let mut backoff = JitteredBackoff::new(retry_initial, retry_max);
+                let mut restoring = false;
                 loop {
                     let waiting = wish.now();
                     let rewished = match controller.client.dial(&address).await {
@@ -591,22 +600,26 @@ impl RelayController {
                                     username: account.username,
                                 }),
                             );
+                            // A relay upgrade or a login restored elsewhere can
+                            // end an outage without a local login action.
+                            if restoring {
+                                restored.send_replace(());
+                                restoring = false;
+                            }
                             backoff.reset();
-                            // Drop any stale retry permit that arrived before this
-                            // connection succeeded so a later disconnect still backs off.
-                            let _ = futures_util::FutureExt::now_or_never(std::pin::pin!(
-                                retry.notified()
-                            ));
+                            retry.borrow_and_update();
                             controller
                                 .attend(&address, conversation, waiting, &mut wish)
                                 .await
                         }
                         Ok((conversation, None)) => {
+                            restoring = true;
                             conversation.close().await;
                             controller.client.observe(&address, Observed::LoginNeeded);
                             false
                         }
                         Err(failure) => {
+                            restoring = true;
                             controller
                                 .client
                                 .observe(&address, Observed::Unreachable(failure.unreachable()));
@@ -623,34 +636,28 @@ impl RelayController {
                     if rewished {
                         continue;
                     }
-                    let delay = backoff.next();
-                    let bypassed = tokio::select! {
-                        biased;
-                        () = retry.notified() => true,
-                        () = tokio::time::sleep(delay) => false,
-                    };
-                    if bypassed {
-                        backoff.reset();
-                    }
+                    retry_after(&mut backoff, &mut retry).await;
                 }
             };
             tokio::select! {
                 () = bytes => {},
-                () = controller.serve_packets(&address, packet_wish), if canonical_relay(&address) => {},
+                () = controller.serve_packets(&address, packet_wish, packet_retry), if canonical_relay(&address) => {},
             }
         });
         KeptConnection { task, retry_now }
     }
 
     // Independent waits. A byte socket reconnect must never retire a live path.
-    async fn serve_packets(&self, address: &str, mut wish: WaitingWish) {
+    async fn serve_packets(
+        &self,
+        address: &str,
+        mut wish: WaitingWish,
+        mut retry: watch::Receiver<()>,
+    ) {
         let layer = self.layer();
         let dialer = shaman_pairing::relay::v2::PqDialer::new();
-        let packets = shaman_pairing::relay::PacketDialer::new(
-            &dialer,
-            address,
-            layer.timings.answer_timeout,
-        );
+        let budget = layer.timings.answer_timeout;
+        let packets = shaman_pairing::relay::PacketDialer::new(&dialer, address, budget);
         loop {
             let waiting = wish.now();
             let Some(routes) = waiting.and_then(|_| layer.serving.packet_routes()) else {
@@ -658,7 +665,10 @@ impl RelayController {
                 continue;
             };
             let serve = async {
-                let mut paths = tokio::task::JoinSet::new();
+                // Withdrawing this relay or stopping serving drops both
+                // unfinished accepts and the paths they have established.
+                let mut paths = JoinSet::new();
+                let accepts = Arc::new(Semaphore::new(TAKE_UPS_AT_ONCE));
                 let mut backoff =
                     JitteredBackoff::new(layer.timings.retry_initial, layer.timings.retry_max);
                 loop {
@@ -666,14 +676,27 @@ impl RelayController {
                         && let Ok(mut wait) = packets.wait(&signer).await
                     {
                         backoff.reset();
-                        while let Ok(path) =
-                            routes.accept_demand(&packets, &signer, &mut wait).await
-                        {
+                        retry.borrow_and_update();
+                        while let Ok(join) = wait.reach().await {
                             while paths.try_join_next().is_some() {}
-                            paths.spawn(path.serve());
+                            let Ok(place) = accepts.clone().try_acquire_owned() else {
+                                continue;
+                            };
+                            let (dialer, address) = (dialer.clone(), address.to_owned());
+                            let (routes, signer) = (routes.clone(), signer.clone());
+                            paths.spawn(async move {
+                                let packets = shaman_pairing::relay::PacketDialer::new(
+                                    &dialer, &address, budget,
+                                );
+                                let result = routes.accept_demand(&packets, &signer, join).await;
+                                drop(place);
+                                if let Ok(path) = result {
+                                    path.serve().await;
+                                }
+                            });
                         }
                     }
-                    tokio::time::sleep(backoff.next()).await;
+                    retry_after(&mut backoff, &mut retry).await;
                 }
             };
             tokio::select! {
@@ -887,7 +910,7 @@ impl RelayHooks for ServingLayer {
     /// The Server connects to a Relay from the moment it logs in there.
     fn logged_in(&self, client: &RelayClient<Self>, held: &mut Held) {
         match &held.beside.connection {
-            Some(connection) => connection.retry_now.notify_one(),
+            Some(connection) => connection.retry_now.send_replace(()),
             None => {
                 let controller = RelayController {
                     client: client.clone(),

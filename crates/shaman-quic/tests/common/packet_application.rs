@@ -310,7 +310,7 @@ async fn packet_application() {
     carrier.set_packet_demand(demand.clone());
     assert!(!carrier.has_validated_backup());
     let a = serving
-        .accept_demand(&packets, &signer, &mut wait)
+        .accept_demand(&packets, &signer, wait.reach().await.unwrap())
         .await
         .unwrap();
     while !carrier.has_validated_backup() {
@@ -431,7 +431,7 @@ async fn packet_application() {
     tunnel.await.unwrap();
     carrier.set_packet_demand(demand.clone());
     let temporary = serving
-        .accept_demand(&packets, &signer, &mut wait)
+        .accept_demand(&packets, &signer, wait.reach().await.unwrap())
         .await
         .unwrap();
     while !carrier.has_validated_backup() {
@@ -452,7 +452,7 @@ async fn packet_application() {
     ));
     carrier.set_packet_demand(demand);
     let a = serving
-        .accept_demand(&packets, &signer, &mut wait)
+        .accept_demand(&packets, &signer, wait.reach().await.unwrap())
         .await
         .unwrap();
     while !carrier.has_validated_backup() {

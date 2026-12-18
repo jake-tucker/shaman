@@ -50,6 +50,8 @@ mod intake;
 mod offering;
 #[path = "relays/operator.rs"]
 mod operator;
+#[path = "relays/packet_wait.rs"]
+mod packet_wait;
 #[path = "relays/pair_back.rs"]
 mod pair_back;
 #[path = "relays/pair_back_faults.rs"]

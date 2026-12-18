@@ -297,21 +297,17 @@ impl PacketRoutes {
         tc
     }
 
-    /// Consume a request on the proven wait socket. No association is
-    /// allocated by a serving endpoint before the caller asks.
+    /// Accept one reach on a fresh socket. The caller keeps reading the
+    /// independent wait while this proof and admission are in flight.
     pub async fn accept_demand(
         &self,
         dialer: &shaman_pairing::relay::PacketDialer<'_>,
         signer: &shaman_identity::IdentitySigner,
-        wait: &mut shaman_pairing::relay::PacketWait,
+        join: Token<32>,
     ) -> io::Result<PacketPath> {
         if !self.0.serving {
             return Err(io::Error::other("not a serving endpoint"));
         }
-        let join = wait
-            .reach()
-            .await
-            .map_err(|_| io::Error::other("packet wait ended"))?;
         let leg = dialer
             .accept(signer, join)
             .await
