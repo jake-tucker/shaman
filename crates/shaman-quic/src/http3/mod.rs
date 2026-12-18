@@ -11,7 +11,7 @@ mod server;
 use h3::{error::Code, quic::StreamId};
 
 pub use body::{H3BodyError, H3RequestBody, H3ResponseBody};
-pub use client::{H3Client, H3ClientDriver, H3ClientError};
+pub use client::{H3Client, H3ClientDriver, H3ClientError, H3SendError};
 pub use limits::{
     DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
     DEFAULT_MAX_CONCURRENT_UNI_STREAMS, DEFAULT_MAX_FIELD_SECTION_SIZE,

@@ -10,6 +10,7 @@ pub mod h3_noq;
 pub mod http3;
 mod initial_retry;
 pub mod multipath;
+pub mod pairing;
 mod signing;
 mod tls;
 
@@ -26,7 +27,7 @@ pub use facts::{
 };
 pub use http3::{
     H3BodyError, H3Client, H3ClientDriver, H3ClientError, H3ConfigError, H3ErrorCode, H3Limits,
-    H3RequestBody, H3ResponseBody, H3ServerConnection, H3ServerError, H3ServerHandle,
+    H3RequestBody, H3ResponseBody, H3SendError, H3ServerConnection, H3ServerError, H3ServerHandle,
     H3StreamEvent, H3StreamId,
 };
 pub use initial_retry::{
@@ -42,6 +43,13 @@ pub use multipath::{
     PolicyCutOutcome, PromotionReason, RESERVED_REPLACEMENT_PATHS, RetireReason, RouteDescriptor,
     RouteId, RouteOwner, RoutePolicy, RoutePreference, ServerMultipathCoordinator,
     ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry, StaleRelayGeneration,
+};
+pub use pairing::{
+    H3BoundPeerService, H3CommitOutcome, H3EnrollmentError, H3HealthCheckOutcome,
+    H3PairingAnswerBody, H3PairingBinder, H3PairingClient, H3PairingClientConfig,
+    H3PairingClientError, H3PairingConnectError, H3PairingConnection, H3PairingServer,
+    H3PairingServerConfig, H3PairingServerHandle, H3PairingServerSnapshot, H3PrepareOutcome,
+    H3TwoPhaseEnrollment, H3Unanswered, H3UpdatesOpenOutcome, MapRequestBody,
 };
 pub use tls::{
     QuicCipherSuitePolicy, QuicHandshakeData, QuicOpeningFlightPadding, QuicPinnedClient,

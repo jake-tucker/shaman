@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use shaman_identity::CanonicalIdentity;
 use shaman_pairing::{invite_v2::InviteToken, pq::tls::ClientEligibility};
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct AllowAll;
 

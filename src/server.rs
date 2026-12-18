@@ -60,6 +60,10 @@ use crate::provider::{
 };
 use crate::route_table::Routes;
 use crate::runtime::{protect_current_user_file, publish_runtime_file};
+pub use crate::serving::{
+    BoundServingConnection, ServingConnectionCut, ServingPeerActivityGuard, ServingTransportSeam,
+    VerifiedPeerFacts,
+};
 use crate::serving::{ForgedAuthor, ServingController};
 use crate::sessions::{
     AgentSelectionMutationError, ApprovalPostureMutationError, CompactSessionError,
@@ -1535,6 +1539,12 @@ impl RunningServer {
     /// could not be bound.
     pub fn serving_address(&self) -> Option<std::net::SocketAddr> {
         self.serving.address()
+    }
+
+    /// Transport-agnostic seam mounting this Server's shared Pairing Axum/Tower
+    /// application, peer eligibility, identity signer, and revocation lifecycle.
+    pub fn serving_transport_seam(&self) -> ServingTransportSeam {
+        self.serving.transport_seam()
     }
 
     /// The open `Way::Wsl` this Server is listening on, if WSL serving is active.

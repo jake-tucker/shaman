@@ -80,6 +80,49 @@ impl From<h3::error::StreamError> for H3ClientError {
     }
 }
 
+/// Failure sending an HTTP/3 request together with whether the request may
+/// already have been delivered to the remote server.
+#[derive(Debug)]
+pub struct H3SendError {
+    /// Underlying HTTP/3 client error.
+    pub error: H3ClientError,
+    /// `false` only when the request was provably not processed by the server
+    /// (for example, the connection was already closed before opening a stream,
+    /// local validation failed, or the server explicitly rejected the stream
+    /// with `H3_REQUEST_REJECTED` per RFC 9114 §8.1). `true` once headers may
+    /// have reached the server and the outcome is uncertain.
+    pub delivered: bool,
+}
+
+impl fmt::Display for H3SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (delivered={})", self.error, self.delivered)
+    }
+}
+
+impl std::error::Error for H3SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+fn is_provably_rejected(err: &h3::error::StreamError) -> bool {
+    matches!(
+        err,
+        h3::error::StreamError::RemoteTerminate { code, .. }
+            if *code == Code::H3_REQUEST_REJECTED
+    )
+}
+
+fn is_unsent_before_open(err: &h3::error::StreamError) -> bool {
+    is_provably_rejected(err)
+        || matches!(
+            err,
+            h3::error::StreamError::HeaderTooBig { .. }
+                | h3::error::StreamError::StreamError { .. }
+        )
+}
+
 /// Independent client-side HTTP/3 control driver.
 ///
 /// Must be driven continuously on its own task (via [`H3ClientDriver::run`]) so peer
@@ -223,12 +266,38 @@ impl H3Client {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Send + 'static,
     {
+        self.send_request_tracked(request)
+            .await
+            .map_err(|err| err.error)
+    }
+
+    /// Like [`H3Client::send_request`], preserving whether the request may have
+    /// been delivered to the server so at-most-once mutations (such as pairing
+    /// enrolment `Commit`) never submit a duplicate on lost replies.
+    pub async fn send_request_tracked<B>(
+        &self,
+        request: Request<B>,
+    ) -> Result<Response<H3ResponseBody>, H3SendError>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Send + 'static,
+    {
         let (mut parts, body) = request.into_parts();
         strip_connection_specific_headers(&mut parts.headers);
         let head = Request::from_parts(parts, ());
 
+        let closed_before_send = self.quic.close_reason().is_some();
         let mut sender = self.send_request.clone();
-        let req_stream = sender.send_request(head).await?;
+        let req_stream = match sender.send_request(head).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let delivered = !(closed_before_send || is_unsent_before_open(&err));
+                return Err(H3SendError {
+                    error: H3ClientError::Stream(err),
+                    delivered,
+                });
+            }
+        };
         let stream_id = req_stream.id();
         let send_stopped = self.stop_registry.take(stream_id);
         let (send_half, mut recv_half) = req_stream.split();
@@ -248,7 +317,13 @@ impl H3Client {
                     }
                     send_guard.reset(code);
                 }
-                Err(err) => return Err(H3ClientError::Stream(err)),
+                Err(err) => {
+                    let delivered = !is_provably_rejected(&err);
+                    return Err(H3SendError {
+                        error: H3ClientError::Stream(err),
+                        delivered,
+                    });
+                }
             }
             None
         } else {
@@ -291,7 +366,11 @@ impl H3Client {
             Ok(resp) => resp,
             Err(err) => {
                 // `pending_guard` drops and resets any unfinished upload with H3_REQUEST_CANCELLED.
-                return Err(H3ClientError::Stream(err));
+                let delivered = !is_provably_rejected(&err);
+                return Err(H3SendError {
+                    error: H3ClientError::Stream(err),
+                    delivered,
+                });
             }
         };
 

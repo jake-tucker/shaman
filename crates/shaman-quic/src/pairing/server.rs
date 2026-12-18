@@ -1,0 +1,647 @@
+//! Staged HTTP/3 pairing server mounting any `tower_service::Service` (including
+//! Shaman's shared Axum pairing `Router`) over verified per-connection mutual
+//! TLS 1.3 peer facts, shared [`ServingHandshakeAdmission`], pre-validation
+//! address screening, and live connection revocation (#1185).
+
+use std::{
+    any::Any,
+    collections::HashMap,
+    future::Future,
+    net::SocketAddr,
+    pin::{Pin, pin},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use http::{Request, Response};
+use shaman_identity::SignCancelToken;
+use shaman_pairing::pq::admission::{ArrivalKind, ServingHandshakeAdmission};
+use tokio::{
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinSet,
+};
+use tower_service::Service;
+
+use crate::{
+    admission::{
+        QuicAcceptOptions, QuicAddressValidationPolicy, QuicIncomingScreen,
+        QuicServingHandshakeError, accept_quic_with_slot, screen_quic_incoming,
+    },
+    facts::CompletedQuicPeerFacts,
+    http3::{
+        H3ConfigError, H3ErrorCode, H3Limits, H3RequestBody, H3ServerConnection, H3ServerHandle,
+        H3StreamEvent,
+    },
+    tls::QuicTlsServerConfig,
+};
+
+/// Default maximum concurrent established HTTP/3 pairing connections per server.
+pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 256;
+
+/// Thin `tower_service::Service` adapter mapping [`H3RequestBody`] into an
+/// application's request body type (for example `axum::body::Body::new`) without
+/// coupling `shaman-quic` to any web framework crate.
+#[derive(Clone)]
+pub struct MapRequestBody<S, F> {
+    inner: S,
+    map_body: F,
+}
+
+impl<S, F> MapRequestBody<S, F> {
+    /// Wraps `inner` so every incoming [`H3RequestBody`] is converted with `map_body`.
+    pub fn new(inner: S, map_body: F) -> Self {
+        Self { inner, map_body }
+    }
+}
+
+impl<S, F, ReqBody> Service<Request<H3RequestBody>> for MapRequestBody<S, F>
+where
+    S: Service<Request<ReqBody>>,
+    F: Fn(H3RequestBody) -> ReqBody,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<H3RequestBody>) -> Self::Future {
+        let req = req.map(&self.map_body);
+        self.inner.call(req)
+    }
+}
+
+/// Application service, revocation cut signal, and RAII guard bound for one
+/// verified peer QUIC connection.
+pub struct H3BoundPeerService<S> {
+    /// Tower/Axum service layered with this connection's verified peer facts.
+    pub service: S,
+    /// Resolves immediately when this connection must be cut (peer removed,
+    /// Serving disabled, or Server shutdown).
+    pub cut: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// Opaque RAII guard dropped only after every in-flight stream on this
+    /// connection has exited (e.g. peer activity counter).
+    pub guard: Box<dyn Any + Send>,
+}
+
+impl<S> H3BoundPeerService<S> {
+    /// Creates a bound peer service with an explicit revocation signal and guard.
+    pub fn new(
+        service: S,
+        cut: Pin<Box<dyn Future<Output = ()> + Send>>,
+        guard: Box<dyn Any + Send>,
+    ) -> Self {
+        Self {
+            service,
+            cut,
+            guard,
+        }
+    }
+
+    /// Creates a bound peer service that never cuts independently of server shutdown.
+    pub fn without_cut(service: S) -> Self {
+        Self {
+            service,
+            cut: Box::pin(std::future::pending()),
+            guard: Box::new(()),
+        }
+    }
+}
+
+/// Per-connection binder mapping verified [`CompletedQuicPeerFacts`] to the
+/// shared pairing application service and revocation lifecycle.
+pub trait H3PairingBinder: Send + Sync + 'static {
+    type Service: Service<Request<H3RequestBody>, Response = Response<Self::ResBody>>
+        + Clone
+        + Send
+        + 'static;
+    type ResBody: http_body::Body<Data = Bytes> + Send + 'static;
+
+    /// Binds one freshly authenticated peer connection's immutable facts to the
+    /// pairing application service.
+    fn bind_peer(&self, facts: CompletedQuicPeerFacts) -> H3BoundPeerService<Self::Service>;
+}
+
+/// Configuration for an isolated [`H3PairingServer`].
+#[derive(Clone)]
+pub struct H3PairingServerConfig {
+    /// Admission arrival classification (`ArrivalKind::Quic` for direct UDP,
+    /// `ArrivalKind::Relay` for relayed QUIC).
+    pub arrival_kind: ArrivalKind,
+    /// Pre-admission address validation screening policy (RFC 9000 §8.1).
+    pub address_validation: QuicAddressValidationPolicy,
+    /// Bounded HTTP/3 and QUIC flow-control / stream limits.
+    pub limits: H3Limits,
+    /// Maximum concurrent established HTTP/3 connections served simultaneously.
+    pub max_active_connections: usize,
+    /// Optional explicit `noq::TransportConfig` (overrides default built from `limits`).
+    pub transport_config: Option<Arc<noq::TransportConfig>>,
+    /// Optional bounded stream lifecycle observer forwarded to every connection.
+    pub stream_observer: Option<mpsc::Sender<H3StreamEvent>>,
+}
+
+impl Default for H3PairingServerConfig {
+    fn default() -> Self {
+        Self {
+            arrival_kind: ArrivalKind::Quic,
+            address_validation: QuicAddressValidationPolicy::AllowUnvalidated,
+            limits: H3Limits::default(),
+            max_active_connections: DEFAULT_MAX_ACTIVE_CONNECTIONS,
+            transport_config: None,
+            stream_observer: None,
+        }
+    }
+}
+
+impl H3PairingServerConfig {
+    pub fn with_arrival_kind(mut self, kind: ArrivalKind) -> Self {
+        self.arrival_kind = kind;
+        self
+    }
+
+    pub fn with_address_validation(mut self, policy: QuicAddressValidationPolicy) -> Self {
+        self.address_validation = policy;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: H3Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_max_active_connections(mut self, max: usize) -> Self {
+        self.max_active_connections = max;
+        self
+    }
+
+    pub fn with_transport_config(mut self, transport: Arc<noq::TransportConfig>) -> Self {
+        self.transport_config = Some(transport);
+        self
+    }
+
+    pub fn with_stream_observer(mut self, observer: mpsc::Sender<H3StreamEvent>) -> Self {
+        self.stream_observer = Some(observer);
+        self
+    }
+}
+
+/// Point-in-time observability snapshot of an [`H3PairingServer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct H3PairingServerSnapshot {
+    pub active_handshakes: usize,
+    pub active_connections: usize,
+    pub total_accepted: u64,
+    pub total_retry_sent: u64,
+    pub total_unvalidated_ignored: u64,
+    pub total_shed: u64,
+    pub total_handshake_failed: u64,
+    pub total_revoked: u64,
+    pub total_completed: u64,
+    pub unclaimed_stop_watchers: usize,
+    pub total_stopped_watchers: usize,
+}
+
+#[derive(Default)]
+struct ServerCounters {
+    active_handshakes: AtomicUsize,
+    active_connections: AtomicUsize,
+    total_accepted: AtomicU64,
+    total_retry_sent: AtomicU64,
+    total_unvalidated_ignored: AtomicU64,
+    total_shed: AtomicU64,
+    total_handshake_failed: AtomicU64,
+    total_revoked: AtomicU64,
+    total_completed: AtomicU64,
+    next_conn_id: AtomicUsize,
+}
+
+type ActiveHandleMap = Arc<StdMutex<HashMap<usize, H3ServerHandle>>>;
+
+enum ServerCommand {
+    ShutdownGraceful(oneshot::Sender<()>),
+    ShutdownAbrupt(oneshot::Sender<()>),
+}
+
+/// Control handle for a running isolated [`H3PairingServer`].
+#[derive(Clone)]
+pub struct H3PairingServerHandle {
+    endpoint: noq::Endpoint,
+    counters: Arc<ServerCounters>,
+    active_handles: ActiveHandleMap,
+    command_tx: mpsc::Sender<ServerCommand>,
+}
+
+impl H3PairingServerHandle {
+    /// Returns the local UDP socket address bound by this HTTP/3 pairing server.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    /// Returns a reference to the underlying QUIC [`noq::Endpoint`].
+    pub fn endpoint(&self) -> &noq::Endpoint {
+        &self.endpoint
+    }
+
+    /// Returns a live snapshot of active handshakes, connections, counters, and
+    /// stream stop watchers for observability and leak verification.
+    pub fn snapshot(&self) -> H3PairingServerSnapshot {
+        let (unclaimed_stop_watchers, total_stopped_watchers) = {
+            let handles = self
+                .active_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            handles.values().fold((0usize, 0usize), |(u, s), handle| {
+                (
+                    u + handle.unclaimed_stop_watchers(),
+                    s + handle.quic_connection().stopped_watcher_count(),
+                )
+            })
+        };
+        H3PairingServerSnapshot {
+            active_handshakes: self.counters.active_handshakes.load(Ordering::Acquire),
+            active_connections: self.counters.active_connections.load(Ordering::Acquire),
+            total_accepted: self.counters.total_accepted.load(Ordering::Acquire),
+            total_retry_sent: self.counters.total_retry_sent.load(Ordering::Acquire),
+            total_unvalidated_ignored: self
+                .counters
+                .total_unvalidated_ignored
+                .load(Ordering::Acquire),
+            total_shed: self.counters.total_shed.load(Ordering::Acquire),
+            total_handshake_failed: self.counters.total_handshake_failed.load(Ordering::Acquire),
+            total_revoked: self.counters.total_revoked.load(Ordering::Acquire),
+            total_completed: self.counters.total_completed.load(Ordering::Acquire),
+            unclaimed_stop_watchers,
+            total_stopped_watchers,
+        }
+    }
+
+    /// Stops accepting new arrivals, cancels in-flight handshakes, sends HTTP/3
+    /// `GOAWAY` to active connections, drains within `limits.graceful_shutdown_timeout`,
+    /// closes any stragglers, and waits for all server tasks to exit cleanly.
+    pub async fn shutdown_graceful(&self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .command_tx
+            .send(ServerCommand::ShutdownGraceful(ack_tx))
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
+    }
+
+    /// Stops accepting new arrivals, cancels in-flight handshakes, immediately
+    /// closes all active QUIC connections, and waits for all server tasks to exit.
+    pub async fn shutdown_abrupt(&self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .command_tx
+            .send(ServerCommand::ShutdownAbrupt(ack_tx))
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
+    }
+}
+
+/// Entrypoint for running an isolated HTTP/3 pairing server over `noq` + `h3`.
+pub struct H3PairingServer;
+
+impl H3PairingServer {
+    /// Starts serving incoming QUIC pairing connections on `endpoint`, sharing
+    /// `admission`'s 64 serving slots and mounting `binder`'s pairing application
+    /// over verified per-connection mutual TLS 1.3 facts.
+    pub fn start<B>(
+        endpoint: noq::Endpoint,
+        tls_config: QuicTlsServerConfig,
+        admission: ServingHandshakeAdmission,
+        binder: Arc<B>,
+        config: H3PairingServerConfig,
+    ) -> Result<H3PairingServerHandle, H3ConfigError>
+    where
+        B: H3PairingBinder,
+        <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
+        <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
+        <B::ResBody as http_body::Body>::Error: Send + 'static,
+    {
+        config.limits.validate()?;
+        if config.max_active_connections == 0 {
+            return Err(H3ConfigError::ZeroBound {
+                field: "max_active_connections",
+            });
+        }
+        let transport_config = match config.transport_config.clone() {
+            Some(custom) => custom,
+            None => {
+                let mut tc = noq::TransportConfig::default();
+                config.limits.apply_to_transport_config(&mut tc)?;
+                Arc::new(tc)
+            }
+        };
+        let counters = Arc::new(ServerCounters::default());
+        let active_handles: ActiveHandleMap = Arc::new(StdMutex::new(HashMap::new()));
+        let (command_tx, command_rx) = mpsc::channel(4);
+        let handle = H3PairingServerHandle {
+            endpoint: endpoint.clone(),
+            counters: Arc::clone(&counters),
+            active_handles: Arc::clone(&active_handles),
+            command_tx,
+        };
+
+        tokio::spawn(run_server_supervisor(
+            endpoint,
+            tls_config,
+            admission,
+            binder,
+            config,
+            transport_config,
+            counters,
+            active_handles,
+            command_rx,
+        ));
+
+        Ok(handle)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_server_supervisor<B>(
+    endpoint: noq::Endpoint,
+    tls_config: QuicTlsServerConfig,
+    admission: ServingHandshakeAdmission,
+    binder: Arc<B>,
+    config: H3PairingServerConfig,
+    transport_config: Arc<noq::TransportConfig>,
+    counters: Arc<ServerCounters>,
+    active_handles: ActiveHandleMap,
+    mut command_rx: mpsc::Receiver<ServerCommand>,
+) where
+    B: H3PairingBinder,
+    <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
+    <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
+    <B::ResBody as http_body::Body>::Error: Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    let conn_permits = Arc::new(Semaphore::new(config.max_active_connections));
+    let server_cancel = SignCancelToken::new();
+
+    let shutdown_cmd = loop {
+        tokio::select! {
+            biased;
+            cmd = command_rx.recv() => {
+                break cmd;
+            }
+            Some(_joined) = tasks.join_next(), if !tasks.is_empty() => {}
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    break None;
+                };
+                // Screen address validation synchronously BEFORE acquiring any
+                // handshake slot, constructing TLS state, or spawning a task.
+                let incoming = match screen_quic_incoming(incoming, config.address_validation) {
+                    QuicIncomingScreen::Admit(incoming) => *incoming,
+                    QuicIncomingScreen::RetrySent => {
+                        counters.total_retry_sent.fetch_add(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    QuicIncomingScreen::UnvalidatedIgnored => {
+                        counters.total_unvalidated_ignored.fetch_add(1, Ordering::AcqRel);
+                        continue;
+                    }
+                };
+                // Acquire shared serving admission slot synchronously so excess
+                // arrivals are shed without spawning tasks.
+                let slot = match admission.try_acquire_slot(config.arrival_kind, None) {
+                    Ok(slot) => slot,
+                    Err(_shed) => {
+                        incoming.refuse();
+                        counters.total_shed.fetch_add(1, Ordering::AcqRel);
+                        continue;
+                    }
+                };
+                let admission = admission.clone();
+                let tls_config = tls_config.clone();
+                let binder = Arc::clone(&binder);
+                let transport_config = Arc::clone(&transport_config);
+                let counters = Arc::clone(&counters);
+                let active_handles = Arc::clone(&active_handles);
+                let conn_permits = Arc::clone(&conn_permits);
+                let server_cancel = server_cancel.clone();
+                let limits = config.limits;
+                let observer = config.stream_observer.clone();
+
+                tasks.spawn(async move {
+                    let hs_guard = AtomicCounterGuard::new(&counters.active_handshakes);
+                    let opts = QuicAcceptOptions::default()
+                        .with_transport_config(transport_config)
+                        .with_cancel(server_cancel);
+                    let established =
+                        accept_quic_with_slot(&admission, slot, &tls_config, incoming, opts).await;
+                    drop(hs_guard);
+
+                    let established = match established {
+                        Ok(established) => established,
+                        Err(QuicServingHandshakeError::RetrySent) => {
+                            counters.total_retry_sent.fetch_add(1, Ordering::AcqRel);
+                            return;
+                        }
+                        Err(QuicServingHandshakeError::UnvalidatedIgnored) => {
+                            counters
+                                .total_unvalidated_ignored
+                                .fetch_add(1, Ordering::AcqRel);
+                            return;
+                        }
+                        Err(QuicServingHandshakeError::Shed(_)) => {
+                            counters.total_shed.fetch_add(1, Ordering::AcqRel);
+                            return;
+                        }
+                        Err(_) => {
+                            counters
+                                .total_handshake_failed
+                                .fetch_add(1, Ordering::AcqRel);
+                            return;
+                        }
+                    };
+
+                    let Ok(_conn_permit) = conn_permits.try_acquire_owned() else {
+                        established.connection.close(
+                            noq::VarInt::from_u64(H3ErrorCode::H3_EXCESSIVE_LOAD.value())
+                                .unwrap_or(noq::VarInt::MAX),
+                            b"max active connections reached",
+                        );
+                        counters.total_shed.fetch_add(1, Ordering::AcqRel);
+                        return;
+                    };
+
+                    let _conn_guard = AtomicCounterGuard::new(&counters.active_connections);
+                    counters.total_accepted.fetch_add(1, Ordering::AcqRel);
+
+                    let bound = binder.bind_peer(established.authenticated);
+                    let (h3_server, h3_handle) = match H3ServerConnection::accept_with_observer(
+                        established.connection.clone(),
+                        limits,
+                        observer,
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(_) => {
+                            established.connection.close(
+                                noq::VarInt::from_u64(H3ErrorCode::H3_INTERNAL_ERROR.value())
+                                    .unwrap_or(noq::VarInt::MAX),
+                                b"h3 accept failed",
+                            );
+                            return;
+                        }
+                    };
+
+                    let conn_id = counters.next_conn_id.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut handles = active_handles
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        handles.insert(conn_id, h3_handle.clone());
+                    }
+                    let _handle_guard = ActiveHandleGuard {
+                        map: Arc::clone(&active_handles),
+                        conn_id,
+                    };
+
+                    let mut serve_fut = pin!(h3_server.serve(bound.service));
+                    let mut cut = bound.cut;
+                    let revoked = tokio::select! {
+                        biased;
+                        () = cut.as_mut() => {
+                            true
+                        }
+                        _res = serve_fut.as_mut() => {
+                            false
+                        }
+                    };
+
+                    if revoked {
+                        counters.total_revoked.fetch_add(1, Ordering::AcqRel);
+                        h3_handle.close(H3ErrorCode::H3_NO_ERROR, b"connection revoked");
+                        // Await `serve_fut` so `H3ServerConnection::serve` aborts
+                        // and joins every stream handler task before releasing
+                        // peer-activity and admission guards.
+                        let _ = serve_fut.await;
+                    } else {
+                        counters.total_completed.fetch_add(1, Ordering::AcqRel);
+                    }
+
+                    drop(bound.guard);
+                    drop(established._established);
+                });
+            }
+        }
+    };
+
+    endpoint.set_server_config(None);
+    server_cancel.cancel();
+
+    let (graceful, ack) = match shutdown_cmd {
+        Some(ServerCommand::ShutdownGraceful(ack)) => (true, Some(ack)),
+        Some(ServerCommand::ShutdownAbrupt(ack)) => (false, Some(ack)),
+        None => (false, None),
+    };
+
+    let live_handles: Vec<H3ServerHandle> = {
+        active_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    };
+
+    if graceful {
+        for handle in &live_handles {
+            let _ = handle.shutdown().await;
+        }
+        let drain_timeout = config.limits.graceful_shutdown_timeout;
+        let _ = tokio::time::timeout(drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+    }
+
+    // Close any remaining active connections and endpoint so every remaining task exits.
+    let remaining_handles: Vec<H3ServerHandle> = {
+        active_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    };
+    for handle in remaining_handles {
+        handle.close(H3ErrorCode::H3_NO_ERROR, b"server shutdown");
+    }
+    endpoint.close(
+        noq::VarInt::from_u64(H3ErrorCode::H3_NO_ERROR.value()).unwrap_or(noq::VarInt::MAX),
+        b"server shutdown",
+    );
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+
+    if let Some(ack) = ack {
+        let _ = ack.send(());
+    }
+}
+
+struct AtomicCounterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> AtomicCounterGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for AtomicCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ActiveHandleGuard {
+    map: ActiveHandleMap,
+    conn_id: usize,
+}
+
+impl Drop for ActiveHandleGuard {
+    fn drop(&mut self) {
+        let mut handles = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handles.remove(&self.conn_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_server_config_has_bounded_limits() {
+        let cfg = H3PairingServerConfig::default();
+        assert_eq!(cfg.limits.validate(), Ok(()));
+        assert_eq!(cfg.max_active_connections, DEFAULT_MAX_ACTIVE_CONNECTIONS);
+        assert_eq!(cfg.arrival_kind, ArrivalKind::Quic);
+        assert_eq!(
+            cfg.address_validation,
+            QuicAddressValidationPolicy::AllowUnvalidated
+        );
+    }
+}

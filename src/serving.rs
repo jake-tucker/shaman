@@ -255,6 +255,9 @@ pub(crate) struct ServingController {
     redeemer: Redeemer,
     revocations: Arc<RwLock<HashMap<String, Arc<ConnectionRevocation>>>>,
     awaiting_revocation: AwaitingRevocation,
+    /// Connections bound through the transport-agnostic serving seam, revoked
+    /// whenever Serving stops alongside `ActiveServing::connections`.
+    external_connections: Arc<RevocableConnections>,
     /// What the Serving listener proves it named an act's author with; see
     /// [`FORWARDED_AUTHOR_PROOF_HEADER`].
     forwarded_author_proof: Arc<str>,
@@ -1079,6 +1082,7 @@ impl IdentityPause {
             &controller.listening,
             &controller.direct_addresses,
             &controller.wsl_listening,
+            &controller.external_connections,
         )
         .await;
         let revoked = std::mem::take(
@@ -1328,6 +1332,7 @@ impl ServingController {
             redeemer,
             revocations: Arc::new(RwLock::new(revocations)),
             awaiting_revocation: Arc::default(),
+            external_connections: Arc::default(),
             forwarded_author_proof: URL_SAFE_NO_PAD.encode(new_token().as_bytes()).into(),
             offered_relays,
             configured_hostnames,
@@ -2761,6 +2766,7 @@ impl ServingController {
                 &self.listening,
                 &self.direct_addresses,
                 &self.wsl_listening,
+                &self.external_connections,
             )
             .await;
             return Ok(());
@@ -3002,6 +3008,7 @@ impl ServingController {
             &self.listening,
             &self.direct_addresses,
             &self.wsl_listening,
+            &self.external_connections,
         )
         .await;
         self.peers.store_seen_at_stop();
@@ -3113,14 +3120,65 @@ impl ServingController {
         self.identity.material().await
     }
 
-    /// The post-quantum mutual TLS 1.3 configuration the Serving side runs
-    /// over each connection it accepts, proving `identity`.
-    fn serving_tls(&self, identity: &IdentityMaterial) -> Result<ServingTls> {
-        let eligibility: Arc<dyn ClientEligibility> = Arc::new(ServingClientEligibility {
+    /// Returns the shared [`ClientEligibility`] gate used by every Serving
+    /// transport (HTTP/2 listeners, carried connections, and transport-agnostic
+    /// seams).
+    pub(crate) fn client_eligibility(&self) -> Arc<dyn ClientEligibility> {
+        Arc::new(ServingClientEligibility {
             peers: self.peers.records.clone(),
             invites: self.invites.clone(),
             revocations: self.revocations.clone(),
-        });
+        })
+    }
+
+    /// Builds the shared Pairing Axum/Tower [`Router`] served over every
+    /// authenticated Peer connection.
+    fn pairing_router(&self) -> Router {
+        let protocol = self.protocol;
+        let state = ServingState {
+            controller: self.clone(),
+            hostname: machine_hostname(),
+            protocol,
+        };
+        let (app, _) = listener_routes().into_parts();
+        app
+            // Every answer states the version this Server speaks, so a Peer
+            // judges it against its own floor whatever it asked.
+            .layer(axum::middleware::map_response(
+                move |mut response: Response| async move {
+                    response
+                        .headers_mut()
+                        .insert(PAIRING_PROTOCOL_HEADER, protocol.header_value());
+                    response
+                },
+            ))
+            .with_state(state)
+    }
+
+    /// Has `connection`, by the key whose fingerprint is `peer_id`, answer to
+    /// that key's revocation: at once, where the key is enrolled or has
+    /// withdrawn, or else from the key's next enrollment.
+    fn answer_to_peer(&self, peer_id: String, connection: &Arc<ConnectionRevocation>) {
+        answer_to_peer_maps(
+            &self.revocations,
+            &self.awaiting_revocation,
+            peer_id,
+            connection,
+        );
+    }
+
+    /// Returns a transport-agnostic seam exposing the exact shared Pairing
+    /// router, peer eligibility, identity signer, and revocation lifecycle.
+    pub(crate) fn transport_seam(&self) -> ServingTransportSeam {
+        ServingTransportSeam {
+            controller: self.clone(),
+        }
+    }
+
+    /// The post-quantum mutual TLS 1.3 configuration the Serving side runs
+    /// over each connection it accepts, proving `identity`.
+    fn serving_tls(&self, identity: &IdentityMaterial) -> Result<ServingTls> {
+        let eligibility = self.client_eligibility();
         let listener = pq_server_config(
             &identity.signer,
             eligibility.clone(),
@@ -3620,6 +3678,7 @@ async fn stop_active(
     listening: &watch::Sender<ListenerState>,
     direct_addresses: &DirectAddressMonitor,
     wsl_listening: &watch::Sender<WslListenerState>,
+    external_connections: &Arc<RevocableConnections>,
 ) {
     if let Some(mut running) = active.take() {
         stop_listening(&mut running.listener).await;
@@ -3629,6 +3688,7 @@ async fn stop_active(
         running.connections.revoke_all();
         tracing::info!("Serving stopped");
     }
+    external_connections.revoke_all();
     direct_addresses.listener_closed();
     tell(listening, ListenerState::Off);
     tell_wsl(wsl_listening, WslListenerState::Off);
@@ -3719,28 +3779,10 @@ async fn serve(
         wsl_peers: controller.wsl_peers.clone(),
         connections,
     };
-    let protocol = controller.protocol;
     let keepalive = controller.keepalive;
     let startup = controller.handshake_timeout;
     let peers = controller.peers.clone();
-    let state = ServingState {
-        controller,
-        hostname: machine_hostname(),
-        protocol,
-    };
-    let (app, _) = listener_routes().into_parts();
-    let app = app
-        // Every answer states the version this Server speaks, so a Peer
-        // judges it against its own floor whatever it asked.
-        .layer(axum::middleware::map_response(
-            move |mut response: Response| async move {
-                response
-                    .headers_mut()
-                    .insert(PAIRING_PROTOCOL_HEADER, protocol.header_value());
-                response
-            },
-        ))
-        .with_state(state);
+    let app = controller.pairing_router();
     loop {
         let (stream, connection) = acceptor.accept().await;
         tokio::spawn(serve_connection(
@@ -4524,6 +4566,196 @@ struct PairingAcceptor {
 /// revocation from the moment it is made.
 type AwaitingRevocation = Arc<StdMutex<HashMap<String, Vec<Weak<ConnectionRevocation>>>>>;
 
+fn answer_to_peer_maps(
+    revocations: &Arc<RwLock<HashMap<String, Arc<ConnectionRevocation>>>>,
+    awaiting_revocation: &AwaitingRevocation,
+    peer_id: String,
+    connection: &Arc<ConnectionRevocation>,
+) {
+    let revocations = revocations
+        .read()
+        .expect("Peer revocation lock is not poisoned");
+    if let Some(revocation) = revocations
+        .get(&peer_id)
+        .filter(|revocation| revocation.is_live())
+    {
+        revocation.revokes_with_it(connection);
+        return;
+    }
+    // Waiting is noted while the revocations are held, so no enrollment
+    // can make the next one between seeing there is none and noting it.
+    let mut awaiting = awaiting_revocation
+        .lock()
+        .expect("awaiting revocation lock is not poisoned");
+    awaiting.retain(|_, connections| {
+        connections.retain(|connection| connection.strong_count() > 0);
+        !connections.is_empty()
+    });
+    awaiting
+        .entry(peer_id)
+        .or_default()
+        .push(Arc::downgrade(connection));
+}
+
+/// Immutable per-connection peer identity and optional enrolment token
+/// extracted from a completed mutual TLS 1.3 handshake on any transport.
+#[derive(Clone)]
+pub struct VerifiedPeerFacts {
+    peer_identity: CanonicalIdentity,
+    enrollment_token: Option<InviteToken>,
+    arrived_via_wsl: bool,
+}
+
+impl VerifiedPeerFacts {
+    /// Creates verified per-connection facts from an authenticated peer
+    /// identity, optional enrolment token from the client leaf CommonName, and
+    /// host-only WSL transport flag (`false` for non-WSL transports).
+    pub fn new(
+        peer_identity: CanonicalIdentity,
+        enrollment_token: Option<InviteToken>,
+        arrived_via_wsl: bool,
+    ) -> Self {
+        Self {
+            peer_identity,
+            enrollment_token,
+            arrived_via_wsl,
+        }
+    }
+
+    /// The proven canonical identity of the connected peer.
+    pub fn peer_identity(&self) -> &CanonicalIdentity {
+        &self.peer_identity
+    }
+
+    /// The full 32-byte canonical identity fingerprint of the connected peer.
+    pub fn peer_fingerprint(&self) -> Fingerprint {
+        self.peer_identity.fingerprint()
+    }
+
+    /// The authoritative enrolment token carried by the client leaf, if any.
+    pub fn enrollment_token(&self) -> Option<&InviteToken> {
+        self.enrollment_token.as_ref()
+    }
+
+    /// Whether the connection arrived over the host-only WSL transport.
+    pub const fn arrived_via_wsl(&self) -> bool {
+        self.arrived_via_wsl
+    }
+}
+
+impl std::fmt::Debug for VerifiedPeerFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedPeerFacts")
+            .field("peer_fingerprint", &self.peer_identity.fingerprint())
+            .field("has_enrollment_token", &self.enrollment_token.is_some())
+            .field("arrived_via_wsl", &self.arrived_via_wsl)
+            .finish()
+    }
+}
+
+/// Revocation signal for a connection bound through [`ServingTransportSeam`].
+///
+/// Fires immediately when the peer is removed, Serving is turned off, or the
+/// Server shuts down.
+#[derive(Clone)]
+pub struct ServingConnectionCut(Arc<ConnectionRevocation>);
+
+impl ServingConnectionCut {
+    /// Returns `true` if this connection has already been revoked.
+    pub fn is_revoked(&self) -> bool {
+        !self.0.is_live()
+    }
+
+    /// Resolves once this connection is revoked.
+    pub async fn revoked(&self) {
+        self.0.revoked().await;
+    }
+}
+
+/// RAII guard tracking one active peer connection in peer activity state.
+pub struct ServingPeerActivityGuard {
+    _activity: peer_activity::PeerConnection,
+}
+
+/// One authenticated peer connection bound to Shaman's shared Pairing
+/// Axum/Tower application, revocation lifecycle, and peer activity tracking.
+pub struct BoundServingConnection {
+    /// The shared Pairing Axum router layered with `PAIRING_PROTOCOL_HEADER`
+    /// and this connection's verified `ConnectInfo<ServingConnectionInfo>`.
+    pub router: Router,
+    /// Revocation signal cutting this connection on peer removal, Serving
+    /// disablement, or Server shutdown.
+    pub cut: ServingConnectionCut,
+    activity: ServingPeerActivityGuard,
+}
+
+impl BoundServingConnection {
+    /// Splits this bound connection into its router, revocation signal, and
+    /// RAII peer-activity guard.
+    pub fn into_parts(self) -> (Router, ServingConnectionCut, ServingPeerActivityGuard) {
+        (self.router, self.cut, self.activity)
+    }
+}
+
+/// Transport-agnostic seam exposing Shaman's shared Pairing Axum/Tower
+/// application, peer eligibility, identity signer, and revocation lifecycle
+/// without coupling shipping Serving code to any specific transport.
+#[derive(Clone)]
+pub struct ServingTransportSeam {
+    controller: ServingController,
+}
+
+impl ServingTransportSeam {
+    /// Loads this Server's canonical post-quantum identity signer.
+    pub async fn identity_signer(&self) -> Result<shaman_identity::IdentitySigner> {
+        Ok(self.controller.identity().await?.signer)
+    }
+
+    /// Returns the shared [`ClientEligibility`] gate enforcing enrolled peers,
+    /// outstanding invite tokens, and revocation tombstones.
+    pub fn client_eligibility(&self) -> Arc<dyn ClientEligibility> {
+        self.controller.client_eligibility()
+    }
+
+    /// Returns the [`PairingProtocol`] spoken by this Serving Server.
+    pub fn protocol(&self) -> PairingProtocol {
+        self.controller.protocol
+    }
+
+    /// Binds one authenticated peer connection's verified facts to the shared
+    /// Pairing router, peer activity counter, and revocation lifecycle.
+    pub fn bind_connection(&self, facts: VerifiedPeerFacts) -> BoundServingConnection {
+        let pin = facts.peer_fingerprint();
+        let connection_revocation = self.controller.external_connections.register();
+        self.controller
+            .answer_to_peer(pin.to_hex(), &connection_revocation);
+        let activity = self.controller.peers.connected(pin);
+        let connection = ServingConnectionInfo {
+            peer_pin: Some(pin),
+            peer_identity: Some(facts.peer_identity),
+            enrollment_token: facts.enrollment_token,
+            arrived_via_wsl: facts.arrived_via_wsl,
+        };
+        let router = self
+            .controller
+            .pairing_router()
+            .layer(axum::Extension(ConnectInfo(connection)));
+        BoundServingConnection {
+            router,
+            cut: ServingConnectionCut(connection_revocation),
+            activity: ServingPeerActivityGuard {
+                _activity: activity,
+            },
+        }
+    }
+
+    /// Returns whether `pin` currently has at least one active bound Serving
+    /// connection recorded in peer activity tracking.
+    pub fn is_peer_connected(&self, pin: Fingerprint) -> bool {
+        self.controller.peers.is_connected(&pin.to_hex())
+    }
+}
+
 impl PairingAcceptor {
     /// Has `connection`, by the key whose fingerprint is `peer_id`, answer to
     /// that key's revocation: at once, where the key is enrolled or has
@@ -4532,31 +4764,12 @@ impl PairingAcceptor {
     /// is revoked rather than find the connection dropped, and answers to
     /// whatever revocation follows rather than to that tombstone.
     fn answer_to_peer(&self, peer_id: String, connection: &Arc<ConnectionRevocation>) {
-        let revocations = self
-            .revocations
-            .read()
-            .expect("Peer revocation lock is not poisoned");
-        if let Some(revocation) = revocations
-            .get(&peer_id)
-            .filter(|revocation| revocation.is_live())
-        {
-            revocation.revokes_with_it(connection);
-            return;
-        }
-        // Waiting is noted while the revocations are held, so no enrollment
-        // can make the next one between seeing there is none and noting it.
-        let mut awaiting = self
-            .awaiting_revocation
-            .lock()
-            .expect("awaiting revocation lock is not poisoned");
-        awaiting.retain(|_, connections| {
-            connections.retain(|connection| connection.strong_count() > 0);
-            !connections.is_empty()
-        });
-        awaiting
-            .entry(peer_id)
-            .or_default()
-            .push(Arc::downgrade(connection));
+        answer_to_peer_maps(
+            &self.revocations,
+            &self.awaiting_revocation,
+            peer_id,
+            connection,
+        );
     }
 
     /// The next connection to finish its TLS handshake, taking more as they

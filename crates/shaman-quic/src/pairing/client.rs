@@ -1,0 +1,1229 @@
+//! Staged HTTP/3 pairing client speaking Shaman's pairing protocol, request
+//! bodies, gzip decoding, health checks, two-phase enrolment (`Prepare` +
+//! `Commit` over distinct fresh connections with at-most-once Commit delivery),
+//! and `PairingUpdateStream` over `noq` + `h3` (#1185).
+
+use std::{
+    fmt,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header, uri::PathAndQuery};
+use http_body::Frame;
+use http_body_util::{BodyExt as _, Full, Limited};
+use shaman_identity::{Fingerprint, IdentitySigner, SignContext, SigningClock};
+use shaman_pairing::{
+    AttemptFailure, Behind, DeliveryDecision, DeliveryPolicy, EnrollmentPhase, EnrollmentRequest,
+    EnrollmentResponse, PAIRING_ANSWER_BUDGET, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH,
+    PairingFailure, PairingHealth, PairingProtocol, PairingUpdateStream, RequestBody,
+    SERVING_IDENTITY_NAME, STREAMS_AT_ONCE,
+    compression::{GZIP, Gunzipped, decoded},
+    enrollment_outcome_unknown,
+    invite_v2::InviteToken,
+    pq::enrolment::ENROLL_PATH,
+    remove_hop_by_hop_headers,
+};
+use shaman_protocol::{SessionError, SessionErrorCode};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+
+use crate::{
+    admission::{QuicClientConnectError, QuicConnectOptions, connect_quic_with_context},
+    facts::{CompletedQuicServerFacts, QuicConnectionAuthError},
+    http3::{
+        H3BodyError, H3Client, H3ClientError, H3ConfigError, H3ErrorCode, H3Limits, H3ResponseBody,
+        H3SendError, H3StreamEvent, H3StreamId,
+    },
+    tls::{QuicCipherSuitePolicy, QuicPinnedClient},
+};
+
+/// Configuration for [`H3PairingClient`] connections.
+#[derive(Clone)]
+pub struct H3PairingClientConfig {
+    /// Pairing protocol version and floor stated on every request and checked
+    /// against every server answer (ADR-0078).
+    pub protocol: PairingProtocol,
+    /// Allowed 256-bit TLS 1.3 cipher suite policy.
+    pub cipher_policy: QuicCipherSuitePolicy,
+    /// Bounded HTTP/3 and QUIC flow-control / stream limits.
+    pub limits: H3Limits,
+    /// Optional explicit `noq::TransportConfig` (overrides default built from `limits`).
+    pub transport_config: Option<Arc<noq::TransportConfig>>,
+    /// Optional bounded stream lifecycle observer.
+    pub stream_observer: Option<mpsc::Sender<H3StreamEvent>>,
+    /// Optional injectable signing clock for deterministic deadline tests.
+    pub clock: Option<Arc<dyn SigningClock>>,
+    /// Whether to request `Accept-Encoding: gzip` on pairing API requests by default.
+    pub request_gzip: bool,
+    /// Maximum body bytes read for small JSON pairing answers (`/health`, `/enroll`).
+    pub max_answer_bytes: usize,
+}
+
+impl Default for H3PairingClientConfig {
+    fn default() -> Self {
+        Self {
+            protocol: PairingProtocol::CURRENT,
+            cipher_policy: QuicCipherSuitePolicy::Standard,
+            limits: H3Limits::default(),
+            transport_config: None,
+            stream_observer: None,
+            clock: None,
+            request_gzip: true,
+            max_answer_bytes: PAIRING_ANSWER_BUDGET,
+        }
+    }
+}
+
+impl H3PairingClientConfig {
+    pub fn with_protocol(mut self, protocol: PairingProtocol) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    pub fn with_cipher_policy(mut self, policy: QuicCipherSuitePolicy) -> Self {
+        self.cipher_policy = policy;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: H3Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_transport_config(mut self, transport: Arc<noq::TransportConfig>) -> Self {
+        self.transport_config = Some(transport);
+        self
+    }
+
+    pub fn with_stream_observer(mut self, observer: mpsc::Sender<H3StreamEvent>) -> Self {
+        self.stream_observer = Some(observer);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn SigningClock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub fn with_request_gzip(mut self, enabled: bool) -> Self {
+        self.request_gzip = enabled;
+        self
+    }
+
+    pub fn with_max_answer_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_answer_bytes = max_bytes;
+        self
+    }
+}
+
+/// Failure establishing an authenticated HTTP/3 pairing connection.
+#[derive(Debug)]
+pub enum H3PairingConnectError {
+    /// Configuration validation failed before dialling.
+    Config(H3ConfigError),
+    /// Per-attempt connection or server identity failure (local to this attempt).
+    AttemptFailed {
+        kind: AttemptFailure,
+        detail: String,
+    },
+    /// Handshake exceeded the enclosing deadline.
+    TimedOut,
+    /// Handshake was cooperatively cancelled.
+    Cancelled,
+    /// HTTP/3 protocol setup or `/health` exchange failed at the transport layer.
+    Http3(H3ClientError),
+    /// The authenticated pinned server reported protocol incompatibility.
+    Incompatible(Behind),
+    /// The authenticated pinned server returned `401 Unauthorized` on `/health`.
+    /// Only this current authenticated revocation marks removal.
+    Revoked,
+    /// The server returned an unreadable or invalid `/health` response.
+    InvalidHealthResponse(String),
+}
+
+impl fmt::Display for H3PairingConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(err) => write!(f, "invalid HTTP/3 pairing client config: {err}"),
+            Self::AttemptFailed { kind, detail } => {
+                write!(f, "HTTP/3 pairing attempt failed ({kind}): {detail}")
+            }
+            Self::TimedOut => f.write_str("HTTP/3 pairing connect timed out"),
+            Self::Cancelled => f.write_str("HTTP/3 pairing connect cancelled"),
+            Self::Http3(err) => write!(f, "HTTP/3 pairing client error: {err}"),
+            Self::Incompatible(behind) => write!(f, "pairing protocol incompatible: {behind:?}"),
+            Self::Revoked => f.write_str("peer was revoked by the authenticated pinned server"),
+            Self::InvalidHealthResponse(msg) => {
+                write!(f, "invalid pairing health response: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for H3PairingConnectError {}
+
+/// Failure sending a request over an [`H3PairingConnection`], carrying whether
+/// the request may have reached the Serving Server.
+#[derive(Debug)]
+pub struct H3Unanswered {
+    /// `true` if request headers may have been transmitted to the server.
+    pub delivered: bool,
+    /// Underlying HTTP/3 client error.
+    pub error: H3ClientError,
+}
+
+impl H3Unanswered {
+    /// Evaluates retry vs outcome-uncertain policy for this unanswered request.
+    pub fn decision(&self, policy: DeliveryPolicy) -> DeliveryDecision {
+        policy.on_unanswered(self.delivered)
+    }
+}
+
+impl fmt::Display for H3Unanswered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "HTTP/3 pairing request unanswered (delivered={}): {}",
+            self.delivered, self.error
+        )
+    }
+}
+
+impl std::error::Error for H3Unanswered {}
+
+/// Error from high-level pairing RPC helpers on [`H3PairingConnection`].
+#[derive(Debug)]
+pub enum H3PairingClientError {
+    /// Transport/HTTP/3 request went unanswered.
+    Unanswered(H3Unanswered),
+    /// Response body read or budget failed.
+    Body(String),
+    /// Server returned an unexpected HTTP status or unreadable payload.
+    Protocol(String),
+}
+
+impl fmt::Display for H3PairingClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unanswered(err) => write!(f, "{err}"),
+            Self::Body(msg) => write!(f, "failed reading pairing response body: {msg}"),
+            Self::Protocol(msg) => write!(f, "invalid pairing response: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for H3PairingClientError {}
+
+/// Outcome of an authenticated `GET /health` check on an [`H3PairingConnection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum H3HealthCheckOutcome {
+    /// Compatible authenticated server answered with its health and live grant.
+    Compatible(Box<PairingHealth>),
+    /// Authenticated pinned server answered `401 Unauthorized` (peer removed).
+    Revoked,
+    /// Protocol version incompatibility naming which side to update.
+    Incompatible(Behind),
+}
+
+/// Outcome of opening `GET /v1/pairing/updates` over an [`H3PairingConnection`].
+pub enum H3UpdatesOpenOutcome {
+    /// Live NDJSON update stream ready to read through [`PairingUpdateStream`].
+    Stream(Box<PairingUpdateStream<H3PairingAnswerBody>>),
+    /// Authenticated pinned server answered `401 Unauthorized` (peer removed).
+    Revoked,
+    /// Protocol version incompatibility naming which side to update.
+    Incompatible(Behind),
+}
+
+/// Outcome of `EnrollmentPhase::Prepare` on its own fresh QUIC connection.
+pub enum H3PrepareOutcome {
+    /// Prepare succeeded without spending the token.
+    Prepared {
+        response: EnrollmentResponse,
+        connection_id: usize,
+        server_facts: CompletedQuicServerFacts,
+    },
+    /// Server rejected Prepare with a structured [`PairingFailure`].
+    Rejected {
+        status: StatusCode,
+        failure: PairingFailure,
+        connection_id: usize,
+        server_facts: CompletedQuicServerFacts,
+    },
+}
+
+impl fmt::Debug for H3PrepareOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prepared {
+                response,
+                connection_id,
+                server_facts,
+            } => f
+                .debug_struct("Prepared")
+                .field("response", response)
+                .field("connection_id", connection_id)
+                .field("server_facts", server_facts)
+                .finish(),
+            Self::Rejected {
+                status,
+                failure,
+                connection_id,
+                server_facts,
+            } => f
+                .debug_struct("Rejected")
+                .field("status", status)
+                .field("code", &failure.code)
+                .field("message", &failure.message)
+                .field("connection_id", connection_id)
+                .field("server_facts", server_facts)
+                .finish(),
+        }
+    }
+}
+
+/// Outcome of `EnrollmentPhase::Commit` on its own distinct fresh QUIC connection.
+pub enum H3CommitOutcome {
+    /// Commit succeeded atomically and spent the token.
+    Committed {
+        response: EnrollmentResponse,
+        connection_id: usize,
+        server_facts: CompletedQuicServerFacts,
+    },
+    /// Server rejected Commit with a structured [`PairingFailure`] (e.g. `InviteSpent`).
+    Rejected {
+        status: StatusCode,
+        failure: PairingFailure,
+        connection_id: usize,
+        server_facts: CompletedQuicServerFacts,
+    },
+    /// Commit may have reached the server and its reply was lost. Callers MUST
+    /// NOT retry Commit, MUST discard provisional changes, and MUST keep any
+    /// existing pairing intact.
+    OutcomeUnknown {
+        failure: PairingFailure,
+        connection_id: usize,
+        server_facts: CompletedQuicServerFacts,
+    },
+}
+
+impl fmt::Debug for H3CommitOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Committed {
+                response,
+                connection_id,
+                server_facts,
+            } => f
+                .debug_struct("Committed")
+                .field("response", response)
+                .field("connection_id", connection_id)
+                .field("server_facts", server_facts)
+                .finish(),
+            Self::Rejected {
+                status,
+                failure,
+                connection_id,
+                server_facts,
+            } => f
+                .debug_struct("Rejected")
+                .field("status", status)
+                .field("code", &failure.code)
+                .field("message", &failure.message)
+                .field("connection_id", connection_id)
+                .field("server_facts", server_facts)
+                .finish(),
+            Self::OutcomeUnknown {
+                failure,
+                connection_id,
+                server_facts,
+            } => f
+                .debug_struct("OutcomeUnknown")
+                .field("code", &failure.code)
+                .field("message", &failure.message)
+                .field("connection_id", connection_id)
+                .field("server_facts", server_facts)
+                .finish(),
+        }
+    }
+}
+
+/// Result of a full two-phase (`Prepare` + `Commit`) enrolment across two
+/// distinct fresh QUIC connections.
+#[derive(Debug)]
+pub struct H3TwoPhaseEnrollment {
+    pub prepare_connection_id: usize,
+    pub commit_connection_id: usize,
+    pub prepare: EnrollmentResponse,
+    pub commit: H3CommitOutcome,
+    pub server_facts: CompletedQuicServerFacts,
+}
+
+/// Failure during HTTP/3 two-phase enrolment before Commit reached the wire.
+#[derive(Debug)]
+pub enum H3EnrollmentError {
+    /// Invalid request (e.g. wrong phase passed to helper).
+    InvalidRequest(String),
+    /// Connection attempt failed before sending the enrolment request.
+    Connect(H3PairingConnectError),
+    /// Request failed without possible server processing (`delivered == false`)
+    /// or Prepare lost its reply (Prepare is repeatable and does not spend).
+    Undelivered(H3Unanswered),
+    /// Response body or JSON decoding failed.
+    InvalidResponse(String),
+}
+
+impl fmt::Display for H3EnrollmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(msg) => write!(f, "invalid enrolment request: {msg}"),
+            Self::Connect(err) => write!(f, "enrolment connect failed: {err}"),
+            Self::Undelivered(err) => write!(f, "enrolment request undelivered: {err}"),
+            Self::InvalidResponse(msg) => write!(f, "invalid enrolment response: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for H3EnrollmentError {}
+
+/// Streaming HTTP/3 pairing answer body holding a concurrent-stream semaphore
+/// place until the body finishes or is dropped/cancelled.
+pub struct H3PairingAnswerBody {
+    body: H3ResponseBody,
+    _place: Option<OwnedSemaphorePermit>,
+}
+
+impl H3PairingAnswerBody {
+    /// Returns the QUIC stream identifier carrying this response.
+    pub fn stream_id(&self) -> H3StreamId {
+        self.body.stream_id()
+    }
+
+    /// Immediately cancels receiving with `H3_REQUEST_CANCELLED` (`0x10c`) and
+    /// resets any unfinished upload.
+    pub fn cancel(&mut self) {
+        self.body.cancel();
+    }
+
+    /// Immediately stops receiving with an explicit HTTP/3 error code.
+    pub fn stop_sending(&mut self, code: H3ErrorCode) {
+        self.body.stop_sending(code);
+    }
+}
+
+impl fmt::Debug for H3PairingAnswerBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("H3PairingAnswerBody")
+            .field("stream_id", &self.body.stream_id())
+            .finish()
+    }
+}
+
+impl http_body::Body for H3PairingAnswerBody {
+    type Data = Bytes;
+    type Error = H3BodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+}
+
+struct DriverLifecycleGuard {
+    quic: noq::Connection,
+    driver_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for DriverLifecycleGuard {
+    fn drop(&mut self) {
+        self.quic.close(
+            noq::VarInt::from_u64(H3ErrorCode::H3_NO_ERROR.value()).unwrap_or(noq::VarInt::MAX),
+            b"pairing connection dropped",
+        );
+        self.driver_abort.abort();
+    }
+}
+
+/// Cloneable handle to one freshly authenticated HTTP/3 pairing connection.
+#[derive(Clone)]
+pub struct H3PairingConnection {
+    h3: H3Client,
+    server_facts: CompletedQuicServerFacts,
+    places: Arc<Semaphore>,
+    protocol: PairingProtocol,
+    request_gzip: bool,
+    max_answer_bytes: usize,
+    driver: Arc<DriverLifecycleGuard>,
+}
+
+impl fmt::Debug for H3PairingConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("H3PairingConnection")
+            .field("stable_id", &self.stable_id())
+            .field("server_facts", &self.server_facts)
+            .field("protocol", &self.protocol)
+            .finish()
+    }
+}
+
+impl H3PairingConnection {
+    /// Immutable verified server facts proven by this connection's fresh mTLS
+    /// 1.3 handshake.
+    pub fn server_facts(&self) -> &CompletedQuicServerFacts {
+        &self.server_facts
+    }
+
+    /// Unique local QUIC connection identifier (`noq::Connection::stable_id()`).
+    pub fn stable_id(&self) -> usize {
+        self.h3.quic_connection().stable_id()
+    }
+
+    /// Underlying QUIC [`noq::Connection`].
+    pub fn quic_connection(&self) -> &noq::Connection {
+        self.h3.quic_connection()
+    }
+
+    /// Returns the number of currently unclaimed bidirectional peer-stop watchers.
+    pub fn unclaimed_stop_watchers(&self) -> usize {
+        self.h3.unclaimed_stop_watchers()
+    }
+
+    /// Returns the number of currently available request stream places (out of [`STREAMS_AT_ONCE`]).
+    pub fn available_stream_places(&self) -> usize {
+        self.places.available_permits()
+    }
+
+    /// Sends a pairing request carrying Shaman's standard whole [`RequestBody`]
+    /// (`Full<Bytes>`), applying `https://shaman-serving.invalid` authority,
+    /// `PairingProtocol` headers, and optional `Accept-Encoding: gzip`.
+    pub async fn send_pairing_request(
+        &self,
+        request: Request<RequestBody>,
+    ) -> Result<Response<H3PairingAnswerBody>, H3Unanswered> {
+        self.send_streaming_request(request).await
+    }
+
+    /// Sends a pairing request carrying any streaming [`http_body::Body`].
+    pub async fn send_streaming_request<B>(
+        &self,
+        mut request: Request<B>,
+    ) -> Result<Response<H3PairingAnswerBody>, H3Unanswered>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Send + 'static,
+    {
+        let path_and_query = request
+            .uri()
+            .path_and_query()
+            .cloned()
+            .unwrap_or_else(|| PathAndQuery::from_static("/"));
+
+        // Mirror HTTP/2 `Carrier::send`: `PAIRING_UPDATES_PATH` uses the
+        // reserved 101st stream slot so it never competes with API calls.
+        let place = if path_and_query.path() == PAIRING_UPDATES_PATH {
+            None
+        } else {
+            let Ok(permit) = Arc::clone(&self.places).acquire_owned().await else {
+                return Err(H3Unanswered {
+                    delivered: false,
+                    error: H3ClientError::DriverClosed,
+                });
+            };
+            Some(permit)
+        };
+
+        *request.uri_mut() = Uri::builder()
+            .scheme("https")
+            .authority(SERVING_IDENTITY_NAME)
+            .path_and_query(path_and_query)
+            .build()
+            .expect("pairing path forms a valid https URI");
+
+        for (name, value) in self.protocol.stated() {
+            if let Some(name) = name {
+                request.headers_mut().entry(name).or_insert(value);
+            }
+        }
+        if self.request_gzip && !request.headers().contains_key(header::ACCEPT_ENCODING) {
+            request
+                .headers_mut()
+                .insert(header::ACCEPT_ENCODING, HeaderValue::from_static(GZIP));
+        }
+
+        match self.h3.send_request_tracked(request).await {
+            Ok(response) => Ok(response.map(|body| H3PairingAnswerBody {
+                body,
+                _place: place,
+            })),
+            Err(H3SendError { error, delivered }) => Err(H3Unanswered { delivered, error }),
+        }
+    }
+
+    /// Sends a pairing request and passes the response through Shaman's shared
+    /// [`shaman_pairing::compression::decoded`] decoder and hop-by-hop header
+    /// stripper, matching HTTP/2 `remote_answer` behaviour.
+    pub async fn send_decoded(
+        &self,
+        request: Request<RequestBody>,
+    ) -> Result<Response<Gunzipped<H3PairingAnswerBody>>, H3Unanswered> {
+        let response = self.send_pairing_request(request).await?;
+        let (mut parts, body) = decoded(response).into_parts();
+        remove_hop_by_hop_headers(&mut parts.headers);
+        Ok(Response::from_parts(parts, body))
+    }
+
+    /// Runs an authenticated `GET /health` compatibility check on this very
+    /// connection, distinguishing compatible health, protocol incompatibility,
+    /// and authenticated `401` revocation from the pinned server.
+    pub async fn check_health(&self) -> Result<H3HealthCheckOutcome, H3PairingClientError> {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .body(Full::new(Bytes::new()))
+            .expect("static GET /health request is valid");
+        let response = self
+            .send_pairing_request(req)
+            .await
+            .map_err(H3PairingClientError::Unanswered)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = read_bounded_body(response.into_body(), self.max_answer_bytes).await?;
+
+        if status == StatusCode::UNAUTHORIZED {
+            return Ok(H3HealthCheckOutcome::Revoked);
+        }
+        if let Some(behind) = classify_behind_response(status, &headers, &bytes, self.protocol) {
+            return Ok(H3HealthCheckOutcome::Incompatible(behind));
+        }
+        if status != StatusCode::OK {
+            return Err(H3PairingClientError::Protocol(format!(
+                "unexpected /health status {status}"
+            )));
+        }
+        let health: PairingHealth = serde_json::from_slice(&bytes)
+            .map_err(|err| H3PairingClientError::Protocol(format!("decode /health JSON: {err}")))?;
+        if !self.protocol.speaks_with(health.protocol_version) {
+            return Ok(H3HealthCheckOutcome::Incompatible(Behind::Server));
+        }
+        Ok(H3HealthCheckOutcome::Compatible(Box::new(health)))
+    }
+
+    /// Opens the live `GET /v1/pairing/updates` NDJSON feed over this connection,
+    /// returning a [`PairingUpdateStream`] backed directly by [`H3PairingAnswerBody`].
+    pub async fn open_updates(&self) -> Result<H3UpdatesOpenOutcome, H3PairingClientError> {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(PAIRING_UPDATES_PATH)
+            .body(Full::new(Bytes::new()))
+            .expect("static GET /v1/pairing/updates request is valid");
+        let response = self
+            .send_pairing_request(req)
+            .await
+            .map_err(H3PairingClientError::Unanswered)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+
+        if status == StatusCode::UNAUTHORIZED {
+            return Ok(H3UpdatesOpenOutcome::Revoked);
+        }
+        if status != StatusCode::OK {
+            let bytes = read_bounded_body(response.into_body(), self.max_answer_bytes).await?;
+            if let Some(behind) = classify_behind_response(status, &headers, &bytes, self.protocol)
+            {
+                return Ok(H3UpdatesOpenOutcome::Incompatible(behind));
+            }
+            return Err(H3PairingClientError::Protocol(format!(
+                "unexpected /v1/pairing/updates status {status}"
+            )));
+        }
+        if !self.protocol.speaks_with_stated(&headers) {
+            return Ok(H3UpdatesOpenOutcome::Incompatible(Behind::Server));
+        }
+        Ok(H3UpdatesOpenOutcome::Stream(Box::new(
+            PairingUpdateStream::new(response.into_body()),
+        )))
+    }
+
+    /// Sends `POST /v1/pairing/withdrawal` to withdraw this peer's own pairing.
+    pub async fn withdraw(&self) -> Result<StatusCode, H3PairingClientError> {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(PAIRING_WITHDRAWAL_PATH)
+            .body(Full::new(Bytes::new()))
+            .expect("static withdrawal request is valid");
+        let response = self
+            .send_pairing_request(req)
+            .await
+            .map_err(H3PairingClientError::Unanswered)?;
+        let status = response.status();
+        let _ = read_bounded_body(response.into_body(), self.max_answer_bytes).await?;
+        Ok(status)
+    }
+
+    /// Sends an HTTP/3 `GOAWAY` frame via the independent control driver.
+    pub async fn shutdown(&self) -> Result<(), H3ClientError> {
+        self.h3.shutdown().await
+    }
+
+    /// Immediately closes the underlying QUIC connection with `code` and stops
+    /// the background HTTP/3 control driver.
+    pub fn close(&self, code: H3ErrorCode, reason: &[u8]) {
+        self.places.close();
+        self.h3.close(code, reason);
+        self.driver.driver_abort.abort();
+    }
+}
+
+/// High-level staged HTTP/3 pairing client entrypoints over an isolated
+/// [`noq::Endpoint`].
+pub struct H3PairingClient;
+
+impl H3PairingClient {
+    /// Opens one fresh mutual TLS 1.3 QUIC + HTTP/3 connection pinned strictly
+    /// to `server_pin` (32 bytes), without sending `/health`.
+    pub async fn connect_raw(
+        endpoint: &noq::Endpoint,
+        server_pin: Fingerprint,
+        client_signer: &IdentitySigner,
+        addr: SocketAddr,
+        enrollment_token: Option<InviteToken>,
+        sign_context: SignContext,
+        config: H3PairingClientConfig,
+    ) -> Result<H3PairingConnection, H3PairingConnectError> {
+        config
+            .limits
+            .validate()
+            .map_err(H3PairingConnectError::Config)?;
+        let transport_config = match config.transport_config.clone() {
+            Some(custom) => custom,
+            None => {
+                let mut tc = noq::TransportConfig::default();
+                config
+                    .limits
+                    .apply_to_transport_config(&mut tc)
+                    .map_err(H3PairingConnectError::Config)?;
+                Arc::new(tc)
+            }
+        };
+
+        let pinned = QuicPinnedClient::new(
+            server_pin,
+            client_signer,
+            enrollment_token.as_ref(),
+            config.cipher_policy,
+        )
+        .map_err(|err| H3PairingConnectError::AttemptFailed {
+            kind: AttemptFailure::ConnectionFailed,
+            detail: err.to_string(),
+        })?;
+
+        let mut opts = QuicConnectOptions::default()
+            .with_sign_context(sign_context)
+            .with_transport_config(transport_config);
+        if let Some(clock) = config.clock {
+            opts = opts.with_clock(clock);
+        }
+
+        let established =
+            connect_quic_with_context(endpoint, &pinned, addr, SERVING_IDENTITY_NAME, opts)
+                .await
+                .map_err(map_quic_connect_error)?;
+
+        let (h3, driver) = H3Client::connect_with_observer(
+            established.connection.clone(),
+            config.limits,
+            config.stream_observer,
+        )
+        .await
+        .map_err(H3PairingConnectError::Http3)?;
+
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.run().await;
+        });
+
+        Ok(H3PairingConnection {
+            h3,
+            server_facts: established.authenticated,
+            places: Arc::new(Semaphore::new(STREAMS_AT_ONCE as usize)),
+            protocol: config.protocol,
+            request_gzip: config.request_gzip,
+            max_answer_bytes: config.max_answer_bytes,
+            driver: Arc::new(DriverLifecycleGuard {
+                quic: established.connection,
+                driver_abort: driver_task.abort_handle(),
+            }),
+        })
+    }
+
+    /// Opens an ordinary paired HTTP/3 connection requiring BOTH fresh mutual
+    /// TLS 1.3 authentication to `server_pin` AND a compatible authenticated
+    /// `GET /health` response on that very connection.
+    pub async fn connect_authenticated(
+        endpoint: &noq::Endpoint,
+        server_pin: Fingerprint,
+        client_signer: &IdentitySigner,
+        addr: SocketAddr,
+        sign_context: SignContext,
+        config: H3PairingClientConfig,
+    ) -> Result<(H3PairingConnection, PairingHealth), H3PairingConnectError> {
+        let conn = Self::connect_raw(
+            endpoint,
+            server_pin,
+            client_signer,
+            addr,
+            None,
+            sign_context,
+            config,
+        )
+        .await?;
+
+        match conn.check_health().await {
+            Ok(H3HealthCheckOutcome::Compatible(health)) => Ok((conn, *health)),
+            Ok(H3HealthCheckOutcome::Revoked) => {
+                conn.close(H3ErrorCode::H3_NO_ERROR, b"revoked");
+                Err(H3PairingConnectError::Revoked)
+            }
+            Ok(H3HealthCheckOutcome::Incompatible(behind)) => {
+                conn.close(H3ErrorCode::H3_NO_ERROR, b"incompatible");
+                Err(H3PairingConnectError::Incompatible(behind))
+            }
+            Err(H3PairingClientError::Unanswered(unanswered)) => {
+                conn.close(H3ErrorCode::H3_NO_ERROR, b"health unanswered");
+                Err(H3PairingConnectError::Http3(unanswered.error))
+            }
+            Err(H3PairingClientError::Body(msg) | H3PairingClientError::Protocol(msg)) => {
+                conn.close(H3ErrorCode::H3_NO_ERROR, b"invalid health");
+                Err(H3PairingConnectError::InvalidHealthResponse(msg))
+            }
+        }
+    }
+
+    /// Executes `EnrollmentPhase::Prepare` on its own fresh QUIC connection
+    /// carrying `token` solely in the client leaf CommonName, and closes that
+    /// connection before returning so `Commit` always runs on a distinct
+    /// connection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_enrolment(
+        endpoint: &noq::Endpoint,
+        server_pin: Fingerprint,
+        client_signer: &IdentitySigner,
+        addr: SocketAddr,
+        token: InviteToken,
+        request: &EnrollmentRequest,
+        sign_context: SignContext,
+        config: H3PairingClientConfig,
+    ) -> Result<H3PrepareOutcome, H3EnrollmentError> {
+        if !matches!(request.phase, EnrollmentPhase::Prepare) {
+            return Err(H3EnrollmentError::InvalidRequest(
+                "prepare_enrolment requires EnrollmentPhase::Prepare".into(),
+            ));
+        }
+        let max_bytes = config.max_answer_bytes;
+        let conn = Self::connect_raw(
+            endpoint,
+            server_pin,
+            client_signer,
+            addr,
+            Some(token),
+            sign_context,
+            config,
+        )
+        .await
+        .map_err(H3EnrollmentError::Connect)?;
+
+        let connection_id = conn.stable_id();
+        let server_facts = conn.server_facts().clone();
+        let http_req = build_enrollment_http_request(request)?;
+        let res = conn.send_pairing_request(http_req).await;
+        let outcome = match res {
+            Ok(response) => {
+                let status = response.status();
+                let body = read_bounded_body(response.into_body(), max_bytes)
+                    .await
+                    .map_err(|err| H3EnrollmentError::InvalidResponse(err.to_string()))?;
+                if status == StatusCode::OK {
+                    let parsed: EnrollmentResponse =
+                        serde_json::from_slice(&body).map_err(|err| {
+                            H3EnrollmentError::InvalidResponse(format!(
+                                "decode Prepare EnrollmentResponse: {err}"
+                            ))
+                        })?;
+                    Ok(H3PrepareOutcome::Prepared {
+                        response: parsed,
+                        connection_id,
+                        server_facts,
+                    })
+                } else {
+                    let failure = parse_error_failure(status, &body);
+                    Ok(H3PrepareOutcome::Rejected {
+                        status,
+                        failure,
+                        connection_id,
+                        server_facts,
+                    })
+                }
+            }
+            Err(unanswered) => Err(H3EnrollmentError::Undelivered(unanswered)),
+        };
+
+        conn.close(H3ErrorCode::H3_NO_ERROR, b"prepare complete");
+        outcome
+    }
+
+    /// Executes `EnrollmentPhase::Commit` on its own distinct fresh QUIC
+    /// connection under [`DeliveryPolicy::AtMostOnce`].
+    ///
+    /// If Commit may have reached the server and the reply is lost, returns
+    /// `Ok(H3CommitOutcome::OutcomeUnknown { .. })` without retrying so no
+    /// duplicate Commit is ever submitted.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_enrolment(
+        endpoint: &noq::Endpoint,
+        server_pin: Fingerprint,
+        client_signer: &IdentitySigner,
+        addr: SocketAddr,
+        token: InviteToken,
+        request: &EnrollmentRequest,
+        sign_context: SignContext,
+        config: H3PairingClientConfig,
+    ) -> Result<H3CommitOutcome, H3EnrollmentError> {
+        if !matches!(request.phase, EnrollmentPhase::Commit) {
+            return Err(H3EnrollmentError::InvalidRequest(
+                "commit_enrolment requires EnrollmentPhase::Commit".into(),
+            ));
+        }
+        let max_bytes = config.max_answer_bytes;
+        let conn = Self::connect_raw(
+            endpoint,
+            server_pin,
+            client_signer,
+            addr,
+            Some(token),
+            sign_context,
+            config,
+        )
+        .await
+        .map_err(H3EnrollmentError::Connect)?;
+
+        let connection_id = conn.stable_id();
+        let server_facts = conn.server_facts().clone();
+        let http_req = build_enrollment_http_request(request)?;
+        let policy = DeliveryPolicy::for_enrollment(EnrollmentPhase::Commit);
+        let res = conn.send_pairing_request(http_req).await;
+
+        let outcome = match res {
+            Ok(response) => {
+                let status = response.status();
+                match read_bounded_body(response.into_body(), max_bytes).await {
+                    Ok(body) => {
+                        if status == StatusCode::OK {
+                            let parsed: EnrollmentResponse = serde_json::from_slice(&body)
+                                .map_err(|err| {
+                                    H3EnrollmentError::InvalidResponse(format!(
+                                        "decode Commit EnrollmentResponse: {err}"
+                                    ))
+                                })?;
+                            Ok(H3CommitOutcome::Committed {
+                                response: parsed,
+                                connection_id,
+                                server_facts,
+                            })
+                        } else {
+                            let failure = parse_error_failure(status, &body);
+                            Ok(H3CommitOutcome::Rejected {
+                                status,
+                                failure,
+                                connection_id,
+                                server_facts,
+                            })
+                        }
+                    }
+                    Err(_) => {
+                        // Headers arrived or stream broke mid-reply after Commit
+                        // reached the server: outcome is unknown, never retry.
+                        Ok(H3CommitOutcome::OutcomeUnknown {
+                            failure: enrollment_outcome_unknown(),
+                            connection_id,
+                            server_facts,
+                        })
+                    }
+                }
+            }
+            Err(unanswered) => match unanswered.decision(policy) {
+                DeliveryDecision::OutcomeUncertain => Ok(H3CommitOutcome::OutcomeUnknown {
+                    failure: enrollment_outcome_unknown(),
+                    connection_id,
+                    server_facts,
+                }),
+                DeliveryDecision::FallbackAllowed => {
+                    Err(H3EnrollmentError::Undelivered(unanswered))
+                }
+            },
+        };
+
+        conn.close(H3ErrorCode::H3_NO_ERROR, b"commit complete");
+        outcome
+    }
+
+    /// Executes full two-phase (`Prepare` then `Commit`) enrolment across two
+    /// strictly distinct fresh QUIC connections.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enrol_two_phase(
+        endpoint: &noq::Endpoint,
+        server_pin: Fingerprint,
+        client_signer: &IdentitySigner,
+        addr: SocketAddr,
+        token: InviteToken,
+        hostname: Option<String>,
+        sign_context: SignContext,
+        config: H3PairingClientConfig,
+    ) -> Result<Result<H3TwoPhaseEnrollment, (StatusCode, PairingFailure)>, H3EnrollmentError> {
+        let prepare_req = EnrollmentRequest {
+            hostname: hostname.clone(),
+            protocol_version: config.protocol.version,
+            offer: None,
+            phase: EnrollmentPhase::Prepare,
+        };
+        let (prepare_resp, prepare_connection_id) = match Self::prepare_enrolment(
+            endpoint,
+            server_pin,
+            client_signer,
+            addr,
+            token.clone(),
+            &prepare_req,
+            sign_context.clone(),
+            config.clone(),
+        )
+        .await?
+        {
+            H3PrepareOutcome::Prepared {
+                response,
+                connection_id,
+                ..
+            } => (response, connection_id),
+            H3PrepareOutcome::Rejected {
+                status, failure, ..
+            } => return Ok(Err((status, failure))),
+        };
+
+        let commit_req = EnrollmentRequest {
+            hostname,
+            protocol_version: config.protocol.version,
+            offer: None,
+            phase: EnrollmentPhase::Commit,
+        };
+        let commit = Self::commit_enrolment(
+            endpoint,
+            server_pin,
+            client_signer,
+            addr,
+            token,
+            &commit_req,
+            sign_context,
+            config,
+        )
+        .await?;
+
+        let (commit_connection_id, server_facts) = match &commit {
+            H3CommitOutcome::Committed {
+                connection_id,
+                server_facts,
+                ..
+            }
+            | H3CommitOutcome::Rejected {
+                connection_id,
+                server_facts,
+                ..
+            }
+            | H3CommitOutcome::OutcomeUnknown {
+                connection_id,
+                server_facts,
+                ..
+            } => (*connection_id, server_facts.clone()),
+        };
+
+        Ok(Ok(H3TwoPhaseEnrollment {
+            prepare_connection_id,
+            commit_connection_id,
+            prepare: prepare_resp,
+            commit,
+            server_facts,
+        }))
+    }
+}
+
+fn build_enrollment_http_request(
+    request: &EnrollmentRequest,
+) -> Result<Request<RequestBody>, H3EnrollmentError> {
+    let payload = serde_json::to_vec(request)
+        .map_err(|err| H3EnrollmentError::InvalidRequest(err.to_string()))?;
+    Request::builder()
+        .method(Method::POST)
+        .uri(ENROLL_PATH)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(payload)))
+        .map_err(|err| H3EnrollmentError::InvalidRequest(err.to_string()))
+}
+
+async fn read_bounded_body(
+    body: H3PairingAnswerBody,
+    limit: usize,
+) -> Result<Bytes, H3PairingClientError> {
+    Limited::new(body, limit)
+        .collect()
+        .await
+        .map(|collected| collected.to_bytes())
+        .map_err(|err| H3PairingClientError::Body(err.to_string()))
+}
+
+fn classify_behind_response(
+    status: StatusCode,
+    headers: &http::HeaderMap,
+    body: &[u8],
+    protocol: PairingProtocol,
+) -> Option<Behind> {
+    if status == StatusCode::CONFLICT
+        && let Ok(error) = serde_json::from_slice::<SessionError>(body)
+    {
+        match error.code {
+            SessionErrorCode::PairingPeerBehind => return Some(Behind::Peer),
+            SessionErrorCode::PairingServerBehind => return Some(Behind::Server),
+            _ => {}
+        }
+    }
+    if status == StatusCode::OK && !protocol.speaks_with_stated(headers) {
+        return Some(Behind::Server);
+    }
+    None
+}
+
+fn parse_error_failure(status: StatusCode, body: &[u8]) -> PairingFailure {
+    if let Ok(err) = serde_json::from_slice::<SessionError>(body) {
+        return PairingFailure::new(err.code, err.message);
+    }
+    PairingFailure::new(
+        SessionErrorCode::PairingConnectionFailed,
+        format!("serving server returned HTTP {status}"),
+    )
+}
+
+fn map_quic_connect_error(err: QuicClientConnectError) -> H3PairingConnectError {
+    match err {
+        QuicClientConnectError::TimedOut => H3PairingConnectError::TimedOut,
+        QuicClientConnectError::Cancelled => H3PairingConnectError::Cancelled,
+        QuicClientConnectError::PeerAuth {
+            failure,
+            connection,
+        } => H3PairingConnectError::AttemptFailed {
+            kind: AttemptFailure::from(*failure),
+            detail: connection.to_string(),
+        },
+        QuicClientConnectError::AuthInvariant(auth) => {
+            let detail = auth.to_string();
+            let kind = match auth {
+                QuicConnectionAuthError::WrongServerPin { expected, actual } => {
+                    AttemptFailure::WrongPin { expected, actual }
+                }
+                _ => AttemptFailure::FailedProof,
+            };
+            H3PairingConnectError::AttemptFailed { kind, detail }
+        }
+        QuicClientConnectError::Config(err) => H3PairingConnectError::AttemptFailed {
+            kind: AttemptFailure::ConnectionFailed,
+            detail: err.to_string(),
+        },
+        QuicClientConnectError::Connect(err) => H3PairingConnectError::AttemptFailed {
+            kind: AttemptFailure::ConnectionFailed,
+            detail: err.to_string(),
+        },
+        QuicClientConnectError::Connection(err) => H3PairingConnectError::AttemptFailed {
+            kind: AttemptFailure::ConnectionFailed,
+            detail: err.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderMap;
+    use shaman_pairing::PAIRING_PROTOCOL_HEADER;
+
+    #[test]
+    fn unanswered_decision_honours_at_most_once_and_repeatable_policies() {
+        let delivered = H3Unanswered {
+            delivered: true,
+            error: H3ClientError::DriverClosed,
+        };
+        assert_eq!(
+            delivered.decision(DeliveryPolicy::for_enrollment(EnrollmentPhase::Commit)),
+            DeliveryDecision::OutcomeUncertain
+        );
+        assert_eq!(
+            delivered.decision(DeliveryPolicy::for_enrollment(EnrollmentPhase::Prepare)),
+            DeliveryDecision::FallbackAllowed
+        );
+
+        let unsent = H3Unanswered {
+            delivered: false,
+            error: H3ClientError::DriverClosed,
+        };
+        assert_eq!(
+            unsent.decision(DeliveryPolicy::for_enrollment(EnrollmentPhase::Commit)),
+            DeliveryDecision::FallbackAllowed
+        );
+    }
+
+    #[test]
+    fn behind_classification_distinguishes_peer_and_server() {
+        let proto = PairingProtocol {
+            version: 130,
+            floor: 120,
+        };
+        let peer_behind_body = serde_json::to_vec(&SessionError::new(
+            SessionErrorCode::PairingPeerBehind,
+            "peer behind",
+        ))
+        .unwrap();
+        assert_eq!(
+            classify_behind_response(
+                StatusCode::CONFLICT,
+                &HeaderMap::new(),
+                &peer_behind_body,
+                proto
+            ),
+            Some(Behind::Peer)
+        );
+
+        let server_behind_body = serde_json::to_vec(&SessionError::new(
+            SessionErrorCode::PairingServerBehind,
+            "server behind",
+        ))
+        .unwrap();
+        assert_eq!(
+            classify_behind_response(
+                StatusCode::CONFLICT,
+                &HeaderMap::new(),
+                &server_behind_body,
+                proto
+            ),
+            Some(Behind::Server)
+        );
+
+        let mut old_server_headers = HeaderMap::new();
+        old_server_headers.insert(PAIRING_PROTOCOL_HEADER, HeaderValue::from_static("119"));
+        assert_eq!(
+            classify_behind_response(StatusCode::OK, &old_server_headers, b"{}", proto),
+            Some(Behind::Server)
+        );
+    }
+}

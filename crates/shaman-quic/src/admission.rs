@@ -23,7 +23,7 @@ use shaman_pairing::pq::{
         AdmissionShed, ArrivalKind, EstablishedGuard, HandshakeFailureKind, HandshakeSlot,
         ServingHandshakeAdmission,
     },
-    tls::PqPinnedServerVerifier,
+    tls::{PeerAuthFailure, PqPinnedServerVerifier},
 };
 
 use crate::{
@@ -183,6 +183,10 @@ pub enum QuicClientConnectError {
     Config(QuicTlsConfigError),
     Connect(ConnectError),
     Connection(ConnectionError),
+    PeerAuth {
+        failure: Box<PeerAuthFailure>,
+        connection: ConnectionError,
+    },
     AuthInvariant(QuicConnectionAuthError),
 }
 
@@ -194,6 +198,13 @@ impl fmt::Display for QuicClientConnectError {
             Self::Config(err) => write!(f, "QUIC client TLS config failed: {err}"),
             Self::Connect(err) => write!(f, "QUIC client connect failed: {err}"),
             Self::Connection(err) => write!(f, "QUIC client handshake failed: {err}"),
+            Self::PeerAuth {
+                failure,
+                connection,
+            } => write!(
+                f,
+                "QUIC client server authentication failed ({failure:?}): {connection}"
+            ),
             Self::AuthInvariant(err) => {
                 write!(f, "QUIC client post-handshake check failed: {err}")
             }
@@ -505,6 +516,12 @@ pub async fn connect_quic_with_context(
                 || attempt_cancel.is_cancelled()
             {
                 return Err(QuicClientConnectError::Cancelled);
+            }
+            if let Some(failure) = verifier.last_failure() {
+                return Err(QuicClientConnectError::PeerAuth {
+                    failure: Box::new(failure),
+                    connection: conn_err,
+                });
             }
             return Err(QuicClientConnectError::Connection(conn_err));
         }

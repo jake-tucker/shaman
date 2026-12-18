@@ -76,9 +76,9 @@ pub use client::test_enrollment_stand_in::EnrollmentStandIn;
 pub use client::{
     AttemptFailure, AttemptFailures, Carrier, ChangedOfferRetryRequest, ConnectionHealthResult,
     ConnectionUpgradedHook, DeliveryDecision, DeliveryPolicy, DirectRetrySuccessHook, Following,
-    PairingHttpClient, PinnedTls, PrimaryUnreached, SOCKET_KEEPALIVE, SOCKET_KEEPALIVE_PROBES,
-    StrongClient, WayAttempt, WayDialer, dial_enrollment_staged, enrollment_outcome_unknown,
-    verify_connection_health,
+    PairingHttpClient, PinnedTls, PrimaryUnreached, RequestBody, SOCKET_KEEPALIVE,
+    SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer, dial_enrollment_staged,
+    enrollment_outcome_unknown, verify_connection_health,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
