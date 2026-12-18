@@ -852,7 +852,6 @@ struct SyntheticAppState {
     cancel_count: Arc<AtomicUsize>,
     stall_session_a: Arc<AtomicBool>,
     sse_a_exited: Arc<AtomicBool>,
-    sse_a_exit_notify: Arc<Notify>,
     stream_frame_interval: Duration,
 }
 
@@ -867,7 +866,6 @@ impl SyntheticAppState {
             cancel_count: Arc::new(AtomicUsize::new(0)),
             stall_session_a: Arc::new(AtomicBool::new(false)),
             sse_a_exited: Arc::new(AtomicBool::new(false)),
-            sse_a_exit_notify: Arc::new(Notify::new()),
             stream_frame_interval,
         }
     }
@@ -930,7 +928,6 @@ async fn handle_sse_a(State(state): State<SyntheticAppState>) -> impl IntoRespon
         );
         if tx.send(Ok(Bytes::from(snap))).await.is_err() {
             state.sse_a_exited.store(true, Ordering::SeqCst);
-            state.sse_a_exit_notify.notify_waiters();
             return;
         }
         let mut seq = 1u64;
@@ -956,7 +953,6 @@ async fn handle_sse_a(State(state): State<SyntheticAppState>) -> impl IntoRespon
             sleep(state.stream_frame_interval).await;
         }
         state.sse_a_exited.store(true, Ordering::SeqCst);
-        state.sse_a_exit_notify.notify_waiters();
     });
     let body = AxumBody::from_stream(stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
@@ -3770,9 +3766,12 @@ async fn run_seeded_10k_virtual_clock_simulation(
                     //    state machine (`SilentStale` -> `Reconnecting` -> `Unreachable` ->
                     //    `Connected` -> `RefreshingSession` isolated from sibling origin) +
                     //    REAL `JitteredBackoff` bounds!
-                    let mut model = ClientModel::new(Workspace::directory(
-                        std::path::PathBuf::from("/synthetic-workspace"),
-                    ));
+                    let synthetic_workspace_dir = if cfg!(windows) {
+                        std::path::PathBuf::from(r"C:\synthetic-workspace")
+                    } else {
+                        std::path::PathBuf::from("/synthetic-workspace")
+                    };
+                    let mut model = ClientModel::new(Workspace::directory(synthetic_workspace_dir));
                     let moment = Instant::now();
                     model
                         .apply(ClientEvent::Catalog {

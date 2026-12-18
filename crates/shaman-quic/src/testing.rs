@@ -71,6 +71,14 @@ pub struct EstablishedMultipathPair {
     pub exporter: [u8; 32],
 }
 
+fn configure_fixed_min_mtu_no_gso(transport: &mut TransportConfig) {
+    transport
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+}
+
 impl MultipathTestEndpoints {
     /// Binds client and server UDP endpoints on `127.0.0.1:0` configured with
     /// `mp_cfg`, `h3_limits`, and Shaman's 256-bit PQ mutual TLS 1.3 policy.
@@ -91,11 +99,7 @@ impl MultipathTestEndpoints {
         h3_limits
             .apply_to_transport_config(&mut client_transport)
             .map_err(|e| format!("client H3Limits: {e}"))?;
-        client_transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false);
+        configure_fixed_min_mtu_no_gso(&mut client_transport);
         let (client_cfg, _) =
             attempt.into_noq_client_config_with_transport(Some(Arc::new(client_transport)));
 
@@ -109,11 +113,7 @@ impl MultipathTestEndpoints {
         h3_limits
             .apply_to_transport_config(&mut server_transport)
             .map_err(|e| format!("server H3Limits: {e}"))?;
-        server_transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false);
+        configure_fixed_min_mtu_no_gso(&mut server_transport);
         let server_cfg: ServerConfig =
             server_tls.into_noq_server_config_with_transport(Some(Arc::new(server_transport)));
 
@@ -234,12 +234,8 @@ impl PreValidationSimFixture {
         server_signer: &IdentitySigner,
     ) -> Result<Self, String> {
         let mut transport = TransportConfig::default();
-        transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false)
-            .initial_rtt(Duration::from_millis(20));
+        configure_fixed_min_mtu_no_gso(&mut transport);
+        transport.initial_rtt(Duration::from_millis(20));
         let transport = Arc::new(transport);
 
         let client_pinned = QuicPinnedClient::new(
