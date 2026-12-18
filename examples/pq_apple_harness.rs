@@ -133,7 +133,7 @@ mod macos {
         sign_ms: Option<u64>,
         independent_verify_passed: bool,
         mtls_round_trip_passed: Option<bool>,
-        relay_unstable2_proof_passed: Option<bool>,
+        relay_unstable3_proof_passed: Option<bool>,
         keychain_round_trip_passed: Option<bool>,
         fingerprint_prefix: Option<String>,
         detail: String,
@@ -291,7 +291,7 @@ mod macos {
             sign_ms: Some(sign_ms),
             independent_verify_passed: true,
             mtls_round_trip_passed: None,
-            relay_unstable2_proof_passed: None,
+            relay_unstable3_proof_passed: None,
             keychain_round_trip_passed: None,
             fingerprint_prefix: None,
             detail: "created, enveloped, reopened, signed, and independently verified".to_owned(),
@@ -344,7 +344,7 @@ mod macos {
                 sign_ms: None,
                 independent_verify_passed: false,
                 mtls_round_trip_passed: None,
-                relay_unstable2_proof_passed: None,
+                relay_unstable3_proof_passed: None,
                 keychain_round_trip_passed: None,
                 fingerprint_prefix: None,
                 detail: detail.to_owned(),
@@ -364,7 +364,7 @@ mod macos {
                     sign_ms: None,
                     independent_verify_passed: false,
                     mtls_round_trip_passed: None,
-                    relay_unstable2_proof_passed: None,
+                    relay_unstable3_proof_passed: None,
                     keychain_round_trip_passed: None,
                     fingerprint_prefix: None,
                     detail: format!("confirmed unsupported by Secure Enclave: {err}"),
@@ -500,7 +500,7 @@ mod macos {
             sign_ms: Some(sign_ms),
             independent_verify_passed: true,
             mtls_round_trip_passed: mtls_passed,
-            relay_unstable2_proof_passed: relay_passed,
+            relay_unstable3_proof_passed: relay_passed,
             keychain_round_trip_passed: keychain_passed,
             fingerprint_prefix: Some(fp[..16].to_owned()),
             detail: if run_network_checks {
@@ -760,7 +760,7 @@ mod macos {
                     a.sign_ms,
                     a.independent_verify_passed,
                     a.mtls_round_trip_passed,
-                    a.relay_unstable2_proof_passed,
+                    a.relay_unstable3_proof_passed,
                     a.detail
                 );
             }
