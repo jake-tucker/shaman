@@ -1293,6 +1293,10 @@ mod tests {
     fn mint_ca_and_leaf(dir: &std::path::Path, host: &str) -> (CertificateDer<'static>, TlsFiles) {
         let ca_key = KeyPair::generate().unwrap();
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        // Windows treats equal issuer and subject names as self-signed.
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Fixture root");
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_issuer = Issuer::from_params(&ca_params, &ca_key);

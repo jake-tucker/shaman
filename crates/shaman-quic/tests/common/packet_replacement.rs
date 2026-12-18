@@ -126,8 +126,8 @@ async fn exercise(recover: bool) {
             fixture.ended.recv().await.unwrap();
         }
         let (left, right) = tokio::try_join!(
-            packets.recover(&peer, old_call),
-            packets.recover(&signer, old_serve)
+            packets.recover_credential(&peer, old_call),
+            packets.recover_credential(&signer, old_serve)
         )
         .unwrap();
         outgoing.replace(left).unwrap();

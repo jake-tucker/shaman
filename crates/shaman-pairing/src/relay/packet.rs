@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use shaman_identity::{IdentitySigner, SignContext};
 use shaman_relay_protocol::v3::{
-    Control, Disposition, Fingerprint, Frame, MAX_PACKET_LEN, Opening, OpeningError, Recovery,
+    Control, Disposition, Fingerprint, Frame, Leg, MAX_PACKET_LEN, Opening, OpeningError, Recovery,
     Refusal, RelayMessage as R, ServerMessage as S, Token,
 };
 use std::{
@@ -32,6 +32,7 @@ pub struct PacketDialer<'a> {
     address: &'a str,
     budget: Duration,
     age: Duration,
+    recovery_grace: Duration,
 }
 
 impl<'a> PacketDialer<'a> {
@@ -41,11 +42,17 @@ impl<'a> PacketDialer<'a> {
             address,
             budget,
             age: Duration::from_millis(250),
+            recovery_grace: Duration::from_secs(15),
         }
     }
 
     pub fn with_max_age(mut self, age: Duration) -> Self {
         self.age = age;
+        self
+    }
+
+    pub fn with_recovery_grace(mut self, grace: Duration) -> Self {
+        self.recovery_grace = grace;
         self
     }
 
@@ -56,11 +63,9 @@ impl<'a> PacketDialer<'a> {
         let context = match request {
             S::PacketAccept { .. }
             | S::PacketRecover {
-                recovery:
-                    Recovery {
-                        leg: shaman_relay_protocol::v3::Leg::Serving,
-                        ..
-                    },
+                recovery: Recovery {
+                    leg: Leg::Serving, ..
+                },
             } => SignContext::inbound(),
             _ => SignContext::local(),
         }
@@ -106,18 +111,76 @@ impl<'a> PacketDialer<'a> {
         self.leg(signer, S::PacketAccept { join }).await
     }
 
-    /// Re-prove a lost leg on a fresh WebSocket. Control verifies the association,
-    /// role, next generation and credential rotation before returning the leg.
-    pub async fn recover(&self, signer: &IdentitySigner, recovery: Recovery) -> Result<PacketLeg> {
+    /// Re-prove a lost leg on a fresh WebSocket using a raw recovery credential.
+    #[cfg(feature = "test-support")]
+    pub async fn recover_credential(
+        &self,
+        signer: &IdentitySigner,
+        recovery: Recovery,
+    ) -> Result<PacketLeg> {
         self.leg(signer, S::PacketRecover { recovery }).await
     }
 
+    /// Consume a disconnected leg. The connection owner starts its other
+    /// ways synchronously and can cancel this future if another wins.
+    /// A new HTTPS upgrade checks the relay address again. Only the QUIC
+    /// owner can validate the new end-to-end path, using probes on this
+    /// candidate, never by carrying over the old queues or path verdict.
+    pub async fn recover(
+        &self,
+        signer: &IdentitySigner,
+        mut lost: PacketLeg,
+        start_alternatives: impl FnOnce(),
+        validate: impl AsyncFnOnce(&mut PacketLeg) -> Result<()>,
+    ) -> Result<PacketLeg> {
+        if !lost.tx.is_closed() {
+            return Err(Refusal::Unexpected);
+        }
+        let (result, ended) = (&mut lost.task).await.map_err(|_| Refusal::Unexpected)?;
+        if result != Err(Refusal::Unavailable) {
+            return Err(Refusal::NotWaiting);
+        }
+        start_alternatives();
+        // Do not send even a spent credential to another relay or signer.
+        if self.address != lost.address || signer.fingerprint() != lost.identity {
+            return Err(Refusal::Unexpected);
+        }
+        let deadline = ended + lost.recovery_grace;
+        let recovery = lost.recovery;
+        drop(lost);
+        if Instant::now() >= deadline {
+            return Err(Refusal::NotWaiting);
+        }
+        let mut candidate =
+            tokio::time::timeout_at(deadline, self.leg(signer, S::PacketRecover { recovery }))
+                .await
+                .map_err(|_| Refusal::NotWaiting)??;
+        // Tokio can poll a ready operation even at equality. Path validation
+        // has its own budget after the ownership transfer.
+        if Instant::now() >= deadline {
+            return Err(Refusal::NotWaiting);
+        }
+        let transport = candidate.tx.clone();
+        tokio::select! {
+            biased;
+            _ = transport.closed() => return Err(Refusal::NotWaiting),
+            result = timeout(self.budget, validate(&mut candidate)) => {
+                result.map_err(|_| Refusal::Unavailable)??;
+            }
+        }
+        if transport.is_closed() {
+            return Err(Refusal::NotWaiting);
+        }
+        candidate.validating = false;
+        Ok(candidate)
+    }
     async fn leg(&self, signer: &IdentitySigner, request: S) -> Result<PacketLeg> {
         timeout(self.budget, async {
-            let (mut connection, R::PacketJoined { recovery } | R::PacketRecovered { recovery }) =
-                self.open(signer, request).await?
-            else {
-                return Err(Refusal::Unexpected);
+            let (mut connection, reply) = self.open(signer, request).await?;
+            let (recovery, validating) = match reply {
+                R::PacketJoined { recovery } => (recovery, false),
+                R::PacketRecovered { recovery } => (recovery, true),
+                _ => return Err(Refusal::Unexpected),
             };
             connection
                 .send(S::Offer {
@@ -138,9 +201,13 @@ impl<'a> PacketDialer<'a> {
                 age: self.age,
                 budget: self.budget,
             };
-            let task = tokio::spawn(driver.run(selected));
+            let task = tokio::spawn(async move { (driver.run(selected).await, Instant::now()) });
             let leg = PacketLeg {
                 terminated,
+                validating,
+                identity: signer.fingerprint(),
+                address: self.address.to_owned(),
+                recovery_grace: self.recovery_grace,
                 recovery,
                 tx,
                 rx,
@@ -222,16 +289,21 @@ impl PacketWait {
 /// consumer nor a full transmit queue can block a control reply.
 pub struct PacketLeg {
     terminated: Arc<AtomicBool>,
+    validating: bool,
+    address: String,
+    identity: Fingerprint,
+    recovery_grace: Duration,
     recovery: Recovery,
     tx: mpsc::Sender<Packet>,
     rx: mpsc::Receiver<Packet>,
     stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<Result<()>>,
+    task: JoinHandle<(Result<()>, Instant)>,
     age: Duration,
     budget: Duration,
 }
 
 impl PacketLeg {
+    #[cfg(feature = "test-support")]
     pub fn recovery(&self) -> Recovery {
         self.recovery
     }
@@ -285,12 +357,22 @@ impl PacketLeg {
             .await
             .map_err(|_| Refusal::Unavailable)?
             .map_err(|_| Refusal::Unavailable)?
+            .0
     }
 }
 
 impl Drop for PacketLeg {
     fn drop(&mut self) {
-        self.task.abort();
+        // Cancellation or a failed probe after replacement is an explicit
+        // release. The driver bounds its final write and waits for no reply.
+        if self.validating
+            && let Some(stop) = self.stop.take()
+        {
+            self.rx.close();
+            let _ = stop.send(());
+        } else {
+            self.task.abort();
+        }
     }
 }
 
@@ -324,7 +406,7 @@ impl Driver {
                         queue_control(&mut control, &replies, S::PacketRelease)?;
                         continue;
                     }
-                    frame = source.next() => frame.and_then(|f| f.ok()).ok_or(Refusal::Unavailable)?,
+                    frame = source.next() => frame.ok_or(Refusal::Unavailable)?.map_err(transport_error)?,
                 };
                 match frame {
                     Message::Text(text) => {
@@ -356,7 +438,9 @@ impl Driver {
                             slot.send((Instant::now(), Bytes::copy_from_slice(&bytes)));
                         }
                     }
-                    Message::Close(_) | Message::Frame(_) => return Err(Refusal::Unavailable),
+                    // A proxy can close the transport without a relay cut.
+                    Message::Close(_) => return Err(Refusal::Unavailable),
+                    Message::Frame(_) => return Err(Refusal::Unexpected),
                     _ => {}
                 }
                 tokio::task::yield_now().await;
@@ -381,7 +465,10 @@ impl Driver {
                 timeout(self.budget, sink.send(frame))
                     .await
                     .map_err(|_| Refusal::Unavailable)?
-                    .map_err(|_| Refusal::Unavailable)?;
+                    .map_err(transport_error)?;
+                if released && self.incoming.is_closed() {
+                    return Ok(());
+                }
                 tokio::task::yield_now().await;
             }
         };
@@ -393,9 +480,19 @@ impl Driver {
     }
 }
 
+fn transport_error(error: tokio_tungstenite::tungstenite::Error) -> Refusal {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match error {
+        Error::Io(_)
+        | Error::ConnectionClosed
+        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Refusal::Unavailable,
+        _ => Refusal::Unexpected,
+    }
+}
+
 fn queue_control(control: &mut Control, queue: &mpsc::Sender<S>, message: S) -> Result<()> {
     if control.server(&message)? != Disposition::Apply {
         return Err(Refusal::Unexpected);
     }
-    queue.try_send(message).map_err(|_| Refusal::Unavailable)
+    queue.try_send(message).map_err(|_| Refusal::Unexpected)
 }

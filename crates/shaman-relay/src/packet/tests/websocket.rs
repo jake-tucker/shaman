@@ -22,13 +22,24 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn packet_join_through_https_only_proxy() {
-    timeout(Duration::from_secs(15), exercise()).await.unwrap()
+    timeout(Duration::from_secs(15), exercise(false))
+        .await
+        .unwrap()
 }
 
-async fn exercise() {
+#[tokio::test]
+async fn failed_validation_releases_the_replacement_and_its_peer() {
+    timeout(LIMIT, exercise(true)).await.unwrap()
+}
+
+async fn exercise(reject_path: bool) {
     let dir = tempfile::tempdir().unwrap();
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    // Distinguish issuer and leaf so Windows does not treat the leaf as self-signed.
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Fixture root");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let root = params.self_signed(&key).unwrap();
     let issuer = rcgen::Issuer::from_params(&params, &key);
@@ -67,7 +78,7 @@ async fn exercise() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let listener = tls::TlsListener::new(listener, config, LIMIT, 4).unwrap();
-    let (app, _) = staged(relay, server.account, pump::Timings::default().idle);
+    let (app, mut ended) = staged(relay, server.account, pump::Timings::default().idle);
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = PqDialer::new()
@@ -76,9 +87,15 @@ async fn exercise() {
             reqwest::Proxy::https(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
         );
     let live = running.address();
+    let (cut, mut tunnel) = mpsc::channel(1);
     let tunnels = tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
-        for addr in [target, target, target, live, live, live, target, target] {
+        for (index, addr) in [
+            target, target, target, target, live, live, live, target, target,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (mut client, _) = proxy.accept().await.unwrap();
             let mut header = Vec::new();
             while !header.ends_with(b"\r\n\r\n") {
@@ -91,8 +108,15 @@ async fn exercise() {
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
                 .unwrap();
+            let (interrupt, lost) = tokio::sync::oneshot::channel();
+            if index == 1 {
+                cut.send(interrupt).await.unwrap();
+            }
             tasks.spawn(async move {
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                    Ok(()) = lost => {}
+                }
             });
         }
         tasks.join_all().await;
@@ -122,6 +146,69 @@ async fn exercise() {
     assert_eq!(right.recv().await.unwrap().as_ref(), &[1; 1200]);
     assert_eq!(right.recv().await.unwrap().as_ref(), &[2]);
     assert_eq!(left.recv().await.unwrap().as_ref(), &[3; 1200]);
+    let before = left.recovery();
+    tunnel.recv().await.unwrap().send(()).unwrap();
+    left.closed().await;
+    ended.recv().await.unwrap();
+    assert!(!left.try_send(&[9]));
+    // The alternative must start even before the fourth proof. Only a
+    // fresh round trip on this new tunnel may publish the replacement.
+    let (started, alternative) = tokio::sync::oneshot::channel();
+    let repair = packets.recover(
+        &caller.signer,
+        left,
+        || {
+            assert_eq!(
+                running.workload_metrics().unwrap().verification.succeeded,
+                3
+            );
+            started.send(()).unwrap();
+        },
+        async |candidate| {
+            assert!(candidate.try_send(&[5]));
+            assert_eq!(candidate.recv().await.unwrap().as_ref(), &[6]);
+            if reject_path {
+                Err(Refusal::Unexpected)
+            } else {
+                Ok(())
+            }
+        },
+    );
+    let probe = async {
+        alternative.await.unwrap();
+        assert_eq!(right.recv().await.unwrap().as_ref(), &[5]);
+        assert!(right.try_send(&[6]));
+    };
+    let (result, ()) = tokio::join!(repair, probe);
+    if reject_path {
+        assert_eq!(result.err(), Some(Refusal::Unexpected));
+        right.closed().await;
+        assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+        assert!(matches!(
+            packets
+                .recover(
+                    &server.signer,
+                    right,
+                    || panic!("explicit cut"),
+                    async |_| panic!("no path")
+                )
+                .await,
+            Err(Refusal::NotWaiting)
+        ));
+        tunnels.abort();
+        task.abort();
+        drop(wait);
+        running.shutdown().await.unwrap();
+        return;
+    }
+    let left = result.unwrap();
+    assert_eq!(
+        running.workload_metrics().unwrap().verification.succeeded,
+        4
+    );
+    assert_eq!(left.recovery().generation.get(), 2);
+    assert!(left.recovery().association == before.association);
+    assert!(left.recovery().credential != before.credential);
     byte_traffic(&dialer, &caller, &server, &left).await;
     left.release().await.unwrap();
     right.closed().await;
@@ -258,7 +345,7 @@ impl Fixture {
         }
     }
 
-    async fn open(&self, device: &Device, request: S) -> Wire {
+    async fn upgrade(&self, device: &Device) -> Wire {
         let url = format!(
             "{}{ENDPOINT_PATH}",
             self.address.replace("http://", "ws://")
@@ -268,7 +355,11 @@ impl Fixture {
             SERVER_FINGERPRINT_HEADER,
             device.signer.fingerprint().to_hex().parse().unwrap(),
         );
-        let (mut ws, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+        tokio_tungstenite::connect_async(upgrade).await.unwrap().0
+    }
+
+    async fn open(&self, device: &Device, request: S) -> Wire {
+        let mut ws = self.upgrade(device).await;
         let (opening, hello) = Opening::start(&device.signer, &self.address, true);
         send(&mut ws, hello).await;
         let context = if matches!(request, S::PacketAccept { .. }) {
@@ -504,6 +595,19 @@ async fn abrupt_endpoint_loss_reserves_the_leg_for_fresh_proof() {
         drop(leg);
         f.ended.recv().await.unwrap();
         assert_eq!(f.running.workload_metrics().unwrap().active_joins, 1);
+        // Lose the first replacement socket mid-proof. Neither a new
+        // challenge nor its late signature owns the retained association.
+        let mut interrupted = f.upgrade(&f.caller).await;
+        let (opening, hello) = Opening::start(&f.caller.signer, &f.address, true);
+        send(&mut interrupted, hello).await;
+        let challenge = read(&mut interrupted).await;
+        drop(interrupted);
+        f.ended.recv().await.unwrap();
+        let _late = opening
+            .answer(&challenge, &SignContext::local())
+            .await
+            .unwrap();
+        assert_eq!(f.running.workload_metrics().unwrap().active_joins, 1);
         let mut fresh = f.open(&f.caller, S::PacketRecover { recovery }).await;
         let R::PacketRecovered { recovery: new } = read(&mut fresh).await else {
             panic!("expected recovery")
@@ -520,4 +624,181 @@ async fn abrupt_endpoint_loss_reserves_the_leg_for_fresh_proof() {
     })
     .await
     .unwrap();
+}
+
+impl Fixture {
+    // A loopback HTTP proxy closes just the caller's WebSocket without
+    // sending a relay PacketClosed. Recovery goes straight to the relay.
+    async fn proxy_close(&mut self, grace: Duration) -> (PacketLeg, Wire) {
+        let mut wait = self.wait().await;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dialer = PqDialer::new().with_proxy(
+            reqwest::Proxy::http(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+        );
+        let packets = PacketDialer::new(&dialer, &self.address, LIMIT).with_recovery_grace(grace);
+        let (cut, closing) = tokio::sync::oneshot::channel();
+        let tunnel = async {
+            let (mut client, _) = proxy.accept().await.unwrap();
+            let mut upstream = TcpStream::connect(self.address.strip_prefix("http://").unwrap())
+                .await
+                .unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => panic!("proxy tunnel ended early"),
+                _ = closing => {}
+            }
+            // Unmasked FIN + Close with an empty payload.
+            client.write_all(&[0x88, 0]).await.unwrap();
+            client.flush().await.unwrap();
+            drop(upstream);
+            let _ = client.read_u8().await;
+        };
+        let join = async {
+            let leg = packets
+                .join(&self.caller.signer, self.server.signer.fingerprint())
+                .await
+                .unwrap();
+            cut.send(()).unwrap();
+            leg.closed().await;
+            leg
+        };
+        let (leg, peer, ()) = tokio::join!(join, self.accept(&mut wait), tunnel);
+        self.ended.recv().await.unwrap();
+        (leg, peer)
+    }
+}
+
+#[tokio::test]
+async fn bare_proxy_close_starts_alternatives_and_allows_recovery() {
+    timeout(LIMIT, async {
+        let mut f = Fixture::new(LIMIT).await;
+        let (leg, mut peer) = f.proxy_close(LIMIT).await;
+        let mut started = false;
+        let packets = PacketDialer::new(&f.dialer, &f.address, LIMIT);
+        let recovered = packets.recover(&f.caller.signer,leg, || started = true, async |candidate| {
+            assert!(candidate.try_send(&[7]));
+            assert!(matches!(peer.next().await, Some(Ok(Message::Binary(bytes))) if bytes.as_ref()==[7]));
+            Ok(())
+        }).await;
+        assert!(started);
+        recovered.unwrap().release().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_never_presents_the_credential_to_a_different_relay() {
+    timeout(LIMIT, async {
+        let mut f = Fixture::new(LIMIT).await;
+        let other = Fixture::new(LIMIT).await;
+        let (leg, _peer) = f.proxy_close(LIMIT).await;
+        let packets = PacketDialer::new(&other.dialer, &other.address, LIMIT);
+        let result = packets
+            .recover(
+                &f.caller.signer,
+                leg,
+                || {},
+                async |_| panic!("wrong relay"),
+            )
+            .await;
+        assert_eq!(result.err(), Some(Refusal::Unexpected));
+        assert_eq!(
+            other
+                .running
+                .workload_metrics()
+                .unwrap()
+                .verification
+                .succeeded,
+            0
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_recovery_during_validation_releases_both_legs() {
+    timeout(LIMIT, async {
+        let mut f = Fixture::new(LIMIT).await;
+        let (leg, mut peer) = f.proxy_close(LIMIT).await;
+        let packets = PacketDialer::new(&f.dialer, &f.address, LIMIT);
+        let (entered, validating) = tokio::sync::oneshot::channel();
+        {
+            let repair = packets.recover(
+                &f.caller.signer,
+                leg,
+                || {},
+                async |_| {
+                    entered.send(()).unwrap();
+                    std::future::pending().await
+                },
+            );
+            tokio::select! {
+                _ = repair => panic!("published before validation"),
+                result = validating => result.unwrap(),
+            }
+        }
+        assert!(matches!(
+            read(&mut peer).await,
+            R::PacketClosed {
+                reason: CloseReason::Released
+            }
+        ));
+        assert_eq!(f.running.workload_metrics().unwrap().active_joins, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_recovery_deadline_runs_from_loss_and_excludes_equality() {
+    for (grace, elapsed) in [
+        (15_000, 14_999),
+        (15_000, 15_000),
+        (15_000, 15_001),
+        (17, 17),
+    ] {
+        let mut f = Fixture::new(Duration::from_secs(60)).await;
+        // Keep time frozen across the network and worker calls. The new
+        // dialer has its default grace, so the old leg must carry its own.
+        let clock = freeze_time();
+        let (leg, _peer) = f.proxy_close(Duration::from_millis(grace)).await;
+        tokio::time::advance(Duration::from_millis(elapsed)).await;
+        let packets = PacketDialer::new(&f.dialer, &f.address, LIMIT);
+        let mut started = false;
+        let result = packets
+            .recover(&f.caller.signer, leg, || started = true, async |_| Ok(()))
+            .await;
+        assert!(started);
+        let proofs = f.running.workload_metrics().unwrap().verification.succeeded;
+        if elapsed < grace {
+            assert_eq!(proofs, 4);
+            result.unwrap().release().await.unwrap();
+        } else {
+            assert_eq!(proofs, 3);
+            assert_eq!(result.err(), Some(Refusal::NotWaiting));
+        }
+        clock.abort();
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn an_in_progress_recovery_dial_cannot_outlive_the_client_deadline() {
+    let mut f = Fixture::new(Duration::from_secs(60)).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dialer = PqDialer::new().with_proxy(
+        reqwest::Proxy::http(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+    );
+    let clock = freeze_time();
+    let (leg, _peer) = f.proxy_close(Duration::from_secs(15)).await;
+    tokio::time::advance(Duration::from_millis(14_999)).await;
+    let packets = PacketDialer::new(&dialer, &f.address, LIMIT);
+    let mut repair =
+        std::pin::pin!(packets.recover(&f.caller.signer, leg, || {}, async |_| panic!("no path")));
+    let (_stalled, _) = tokio::select! {
+        accepted = proxy.accept() => accepted.unwrap(),
+        _ = &mut repair => panic!("recovery should start before the deadline"),
+    };
+    clock.abort();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(repair.await.err(), Some(Refusal::NotWaiting));
 }
