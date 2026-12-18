@@ -263,6 +263,8 @@ shaman-managed-client = { path = "crates/shaman-managed-client", features = ["te
 # The pairing fixtures, such as `IdentityMaterial::fresh`, which the Serving side's tests build a redeemer from.
 shaman-identity = { path = "crates/shaman-identity", features = ["test-support"] }
 shaman-pairing = { path = "crates/shaman-pairing", features = ["test-support"] }
+# Narrow QUIC verification helpers for examples/integration harnesses (never in shipping builds).
+shaman-quic = { path = "crates/shaman-quic", features = ["test-support"] }
 # Test-only classical ring TLS provider for tests that verify fallback or bespoke server fixtures.
 shaman-tls = { path = "crates/shaman-tls", features = ["test-support"] }
 # The Pairing wire's schema, whose routes the Serving side's tests hold to what a Peer may ask.

@@ -604,6 +604,7 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
         "docs/validation/1175-ios-lan-discovery-checklist.md",
         "docs/validation/1177-phase-1-pairing-cutover.md",
         "docs/validation/phase-1-addressing-and-discovery.md",
+        "docs/validation/phase-2-direct-http3.md",
         "docs/validation/templates/phase-validation-report.md",
         "docs/validation/fixtures/synthetic-floor-147.json",
         "docs/validation/fixtures/synthetic-floor-151.json",
@@ -611,6 +612,8 @@ fn committed_validation_docs_baselines_template_and_fixtures_are_public_safe() {
         "docs/validation/baselines/pre-phase-1-relay-load-macos-arm64.json",
         "docs/validation/baselines/phase-1-aarch64-apple-darwin.json",
         "docs/validation/baselines/phase-1-relay-load-macos-arm64.json",
+        "docs/validation/baselines/phase-2-aarch64-apple-darwin.json",
+        "docs/validation/baselines/phase-2-relay-load-macos-arm64.json",
     ];
     for rel in files {
         let full = repo_root.join(rel);

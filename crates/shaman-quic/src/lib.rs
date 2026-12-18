@@ -11,6 +11,8 @@ mod initial_retry;
 pub mod multipath;
 pub mod pairing;
 mod signing;
+#[cfg(feature = "test-support")]
+pub mod testing;
 mod tls;
 
 pub use admission::{
@@ -43,7 +45,6 @@ pub use multipath::{
     RouteId, RouteOwner, RoutePolicy, RoutePreference, ServerMultipathCoordinator,
     ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry, StaleRelayGeneration,
 };
-pub use noq;
 pub use pairing::{
     DirectH3Carrier, DirectH3Dialer, H3BoundPeerService, H3CommitOutcome, H3EnrollmentError,
     H3HealthCheckOutcome, H3PairingAnswerBody, H3PairingBinder, H3PairingClient,

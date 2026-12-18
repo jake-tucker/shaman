@@ -18,7 +18,7 @@
       "--bin",
       "shaman"
     ],
-    "notes": "Phase 1 dynamic direct addressing and LAN discovery cutover (Spec #1168, #1177); pin exact merged commit SHA via pin-floor after merge to main."
+    "notes": "Phase 1 dynamic direct addressing and LAN discovery cutover (Spec #1168, #1177); pinned to the merged v0.5.17 commit."
   },
   "preceding_floor": {
     "protocol_floor": 147,

@@ -3,7 +3,7 @@
 //!
 //! Exercises the integrated Phase 2 direct HTTP/3 transport, recovery, and
 //! interoperability stack across real UDP/TCP sockets and a deterministic
-//! paused-clock simulation matrix:
+//! virtual-clock simulation matrix driving real production state machines:
 //!
 //! 1. **Ordinary real-socket scenarios (`--runs 100` consecutive passes each)**:
 //!    - `direct_h3_pairing_stream_controls_and_recovery`: Direct HTTP/3 pairing
@@ -15,9 +15,14 @@
 //!      `available_slots == 64`, `waiting == 0`, `active_connections == 0`,
 //!      `stopped_watchers == 0`).
 //!    - `blocked_udp_tcp_fallback_and_tcp_win`: Real blocked UDP blackhole ->
-//!      automatic TCP HTTP/2 fallback (`"UDP didn't answer"`, 2-failure
-//!      `UdpSuppressionTable` activation, strict non-counting of non-UDP
-//!      failures) plus TCP win in the dial race when UDP lags past head start.
+//!      genuine production TCP HTTP/2 fallback, production `UdpSuppressionTable`
+//!      2-failure activation, and production `ConnectivityObserver` recording
+//!      `"UDP didn't answer"` (`UdpDidNotAnswer` / `UdpSuppressed`), plus TCP
+//!      win in the dial race with zero request duplication.
+//!    - `return_to_direct_quic`: Starts on direct TCP while UDP is delayed,
+//!      makes direct UDP/HTTP/3 available, verifies production bounded late
+//!      upgrade proves compatible authenticated `GET /health` and switches
+//!      traffic onto `CarrierKind::Http3DirectQuic` (`< 1,000 ms` p95 budget).
 //!    - `direct_route_changes_multipath_same_stream`: Real `noq` multipath
 //!      address/interface change coordinated across both schedulers
 //!      (`ClientMultipathCoordinator` + `ServerMultipathCoordinator`), proving
@@ -27,11 +32,11 @@
 //!      stale route/path-generation callbacks ignored while a live direct HTTP/3
 //!      stream continues uninterrupted.
 //!    - `connection_loss_single_publisher_snapshot_recovery`: Total no-survivor
-//!      route cut -> immediate stale-action disabling, local single-publisher
-//!      fencing, monotonic connection epoch advance, fresh PQ mTLS 1.3 +
-//!      compatible authenticated `GET /health` over direct HTTP/3, and
-//!      authoritative snapshot recovery including lower post-restart revision
-//!      (`< 3,000 ms` p95 budget).
+//!      route cut -> observed EOF/producer exit on closed stream 1, immediate
+//!      stale-action disabling, local single-publisher fencing, monotonic
+//!      connection epoch advance, fresh PQ mTLS 1.3 + compatible authenticated
+//!      `GET /health` over direct HTTP/3, and authoritative snapshot recovery
+//!      including lower post-restart revision (`< 3,000 ms` p95 budget).
 //!    - `one_stream_stall_keepalive_refresh`: Single-stream silence past the
 //!      keepalive-aware stall threshold -> `"Refreshing session"` isolated to
 //!      the stalled stream, peer-visible `H3_REQUEST_CANCELLED` (`0x10c`),
@@ -43,11 +48,12 @@
 //!    - Covers **packet loss**, **packet reordering**, **asymmetric failure**,
 //!      **direct route changes**, **blocked UDP**, **TCP win**, **stale route
 //!      callbacks**, **connection loss**, and **one-stream stalls**.
-//!    - Explicitly verifies **connection, stream, publisher, and action
-//!      markers** on every single run and seed.
-//!
-//! Emits a public-safe JSON/Markdown summary with latency distributions,
-//! useful output/control/resource/CPU metrics, and marker invariants.
+//!    - Drives real production state machines (`noq-proto` `PreValidationBudget`,
+//!      `RoutePolicy`, `ServerRouteRegistry`, `UdpSuppressionTable`,
+//!      `ConnectivityHistory`, `LanDiscoveryCache`, `Liveness` + `KeepalivePause`,
+//!      `shaman_client_model::Client` recovery/refreshing phases, and
+//!      `JitteredBackoff`) and verifies connection, stream, publisher, and
+//!      action markers on every run and seed.
 
 #[path = "support/bench_metrics.rs"]
 mod bench_metrics;
@@ -58,6 +64,7 @@ use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::{NonZeroU16, NonZeroU32},
+    path::PathBuf,
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
@@ -85,41 +92,50 @@ use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Serialize;
+use shaman_client_model::{
+    client::ClientModel,
+    entrance::ClientEvent,
+    events::{ManagedEvent, RecoveryStatus},
+};
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityKind, IdentitySigner, SignContext,
     testing::deterministic_signer,
 };
 use shaman_pairing::{
-    CarrierKind, DirectAddressPolicy, DirectDialLimits, DirectIpEndpoint, DirectProxies,
+    Carrier, CarrierKind, DirectAddressPolicy, DirectDialLimits, DirectIpEndpoint, DirectProxies,
     DirectQuicConfig, DirectQuicDialer, DiscoveryInterface, GivenRelays, HostResolver,
-    IdentityMaterial, IpPrefix, IpProvenance, Keepalive, LanCandidateRejection, LanDiscoveryCache,
-    MULTIPLEXED, MatchedRemoteDiscovery, ObservedLanService, OsHostResolver,
-    PAIRING_PROTOCOL_HEADER, PairingHealth, PairingHttpClient, PairingProtocol, PinnedTls,
-    QuicDialFailureKind, RequestBody, SERVING_IDENTITY_NAME, StagedDialInput, StagedDirectWay,
+    IdentityMaterial, IpPrefix, IpProvenance, Keepalive, KeepalivePause, LanCandidateRejection,
+    LanDiscoveryCache, Liveness, MULTIPLEXED, MatchedRemoteDiscovery, ObservedLanService,
+    OsHostResolver, PAIRING_PROTOCOL_HEADER, PairingHealth, PairingHttpClient, PairingProtocol,
+    PinnedTls, Preface, QuicDialFailureKind, RequestBody, StagedDialInput, StagedDirectWay,
     TransportSupport, UdpSuppressionDecision, UdpSuppressionKey, UdpSuppressionTable, WayDialer,
     discovery::{DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
     invite_v2::InviteToken,
     pq::{
         ClientEligibility, ServingHandshakeAdmission, pq_server_config, pq_tls_accept_with_context,
     },
+    reconnect::JitteredBackoff,
     wsl::UnsupportedWslTransport,
 };
 use shaman_pairing_wire::baselines::scan_public_safe_text;
 use shaman_protocol::{
-    ACT_HEADER, ActId, ConnectivityHistory, ConnectivityTransitionKind, InterruptionPhase,
+    ACT_HEADER, ActId, ConnectivityHistory, ConnectivityTransitionKind, InterruptionPhase, Outlook,
     PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerCapability, PeerGrant, PostureCeiling,
-    RemoteDiagnosticReason, ServingPathKind, UDP_DID_NOT_ANSWER,
+    RemoteDiagnosticReason, ServingPathKind, UDP_DID_NOT_ANSWER, Workspace,
 };
 use shaman_quic::{
     ClientMultipathCoordinator, ClientMultipathHandle, CompletedQuicPeerFacts, DirectH3Dialer,
     H3BodyError, H3BoundPeerService, H3Client, H3ClientDriver, H3ErrorCode, H3Limits,
     H3PairingBinder, H3PairingClient, H3PairingClientConfig, H3PairingDialTarget, H3PairingServer,
     H3PairingServerConfig, H3PairingServerHandle, H3RequestBody, H3ResponseBody,
-    H3ServerConnection, H3StreamEvent, H3StreamId, MapRequestBody, MultipathConfig,
-    MultipathTimings, QuicCipherSuitePolicy, QuicPinnedClient, QuicTlsServerConfig,
-    RouteDescriptor, RouteOwner, RoutePolicy, ServerMultipathCoordinator, ServerMultipathHandle,
+    H3ServerConnection, H3ServerHandle, H3StreamEvent, H3StreamId, MapRequestBody, MultipathConfig,
+    MultipathTimings, PolicyCut, QuicCipherSuitePolicy, QuicTlsServerConfig, RouteDescriptor,
+    RouteOwner, RoutePolicy, ServerMultipathCoordinator, ServerMultipathHandle,
     ServerRouteRegistry,
-    noq::{Connection, Endpoint, ServerConfig},
+    testing::{
+        EstablishedMultipathPair, MultipathTestEndpoints, PreValidationSimFixture,
+        bind_udp_client_endpoint, tls_exporter_marker,
+    },
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -128,6 +144,7 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
+use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 
 const DEFAULT_RUNS: usize = 100;
@@ -173,8 +190,6 @@ struct Cli {
     #[arg(long)]
     markdown: bool,
 }
-
-use std::path::PathBuf;
 
 #[derive(Debug, Serialize)]
 struct LatencyStats {
@@ -267,6 +282,67 @@ struct VerificationReport {
     scenarios: Vec<ScenarioReport>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RecoveryCounts {
+    active_handshakes: usize,
+    available_slots: usize,
+    waiting: usize,
+    active_connections: usize,
+    stopped_watchers: usize,
+}
+
+struct DirectRunSample {
+    run_ms: f64,
+    first_frame_ms: f64,
+    control_ms: [f64; 3],
+    frames: usize,
+    bytes: usize,
+    sse_elapsed_secs: f64,
+    recovery: RecoveryCounts,
+}
+
+struct ScenarioOutcome<'a> {
+    scenario: &'a str,
+    scope: &'a str,
+    runs: usize,
+    failures: usize,
+    failing_seeds: Vec<u64>,
+    samples_ms: &'a [f64],
+    budget_ms: Option<f64>,
+    markers: MarkerSummary,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FaultProfile {
+    PacketLoss,
+    PacketReordering,
+    AsymmetricFailure,
+    DirectRouteChange,
+    BlockedUdp,
+    TcpWin,
+    StaleRouteCallbacks,
+    ConnectionLoss,
+    OneStreamStall,
+}
+
+impl FaultProfile {
+    const ALL: [Self; 9] = [
+        Self::PacketLoss,
+        Self::PacketReordering,
+        Self::AsymmetricFailure,
+        Self::DirectRouteChange,
+        Self::BlockedUdp,
+        Self::TcpWin,
+        Self::StaleRouteCallbacks,
+        Self::ConnectionLoss,
+        Self::OneStreamStall,
+    ];
+
+    fn for_seed(seed: u64) -> Self {
+        Self::ALL[((seed - 1) as usize) % Self::ALL.len()]
+    }
+}
+
 fn default_environment_category() -> String {
     let os = match std::env::consts::OS {
         "macos" => "macOS",
@@ -309,36 +385,6 @@ fn stats_from_samples(samples: &[f64]) -> LatencyStats {
         p99_ms: percentile_ms(samples, 99.0),
         worst_ms: round3(worst),
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RecoveryCounts {
-    active_handshakes: usize,
-    available_slots: usize,
-    waiting: usize,
-    active_connections: usize,
-    stopped_watchers: usize,
-}
-
-struct DirectRunSample {
-    run_ms: f64,
-    first_frame_ms: f64,
-    control_ms: [f64; 3],
-    frames: usize,
-    bytes: usize,
-    sse_elapsed_secs: f64,
-    recovery: RecoveryCounts,
-}
-
-struct ScenarioOutcome<'a> {
-    scenario: &'a str,
-    scope: &'a str,
-    runs: usize,
-    failures: usize,
-    failing_seeds: Vec<u64>,
-    samples_ms: &'a [f64],
-    budget_ms: Option<f64>,
-    markers: MarkerSummary,
 }
 
 fn summarize(input: ScenarioOutcome<'_>) -> ScenarioReport {
@@ -384,6 +430,7 @@ impl ClientEligibility for AdmitOne {
     }
 }
 
+#[derive(Debug)]
 struct SeededRng(u64);
 
 impl SeededRng {
@@ -428,13 +475,6 @@ where
     }
 }
 
-fn tls_exporter_marker(conn: &Connection) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    conn.export_keying_material(&mut out, b"EXPORTER-shaman-phase2-verify", b"")
-        .expect("TLS exporter must succeed on established QUIC connection");
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Marker tracker (connection, stream, publisher, action)
 // ---------------------------------------------------------------------------
@@ -475,6 +515,23 @@ impl SessionMarkerLedger {
         self.conn_epoch += 1;
         self.last_exporter = Some(exporter);
         Ok(self.conn_epoch)
+    }
+
+    fn record_carrier_verified(
+        &mut self,
+        actual: CarrierKind,
+        expected: CarrierKind,
+    ) -> Result<()> {
+        self.summary.connection_markers_checked += 1;
+        if actual != expected {
+            self.summary.marker_violations += 1;
+            bail!("connection carrier mismatch: expected {expected:?}, got {actual:?}");
+        }
+        Ok(())
+    }
+
+    fn record_connection_check(&mut self) {
+        self.summary.connection_markers_checked += 1;
     }
 
     fn fence_old_and_claim_publisher(&mut self) -> u64 {
@@ -529,6 +586,256 @@ impl SessionMarkerLedger {
         }
         Ok(())
     }
+
+    fn record_stream_terminated(&mut self, terminated: bool) -> Result<()> {
+        self.summary.stream_markers_checked += 1;
+        if !terminated {
+            self.summary.marker_violations += 1;
+            bail!("stream marker violated: closed stream did not terminate cleanly");
+        }
+        Ok(())
+    }
+
+    fn record_stream_verified(&mut self) {
+        self.summary.stream_markers_checked += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared verification helpers
+// ---------------------------------------------------------------------------
+
+async fn await_peer_0x10c(
+    stream_events: &mut mpsc::Receiver<H3StreamEvent>,
+    exit_flag: Option<&AtomicBool>,
+    budget: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        match timeout(Duration::from_millis(30), stream_events.recv()).await {
+            Ok(Some(H3StreamEvent::PeerStoppedSending { code, .. }))
+            | Ok(Some(H3StreamEvent::LocalResetSend { code, .. }))
+                if code == H3ErrorCode::H3_REQUEST_CANCELLED =>
+            {
+                return Ok(());
+            }
+            Ok(Some(_)) => {}
+            _ => {
+                if exit_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    break;
+                }
+            }
+        }
+    }
+    bail!("server did not observe peer-visible H3_REQUEST_CANCELLED (0x10c)")
+}
+
+fn verify_stale_lan_browse_generation(
+    server_pin: Fingerprint,
+    secret: &DiscoverySecret,
+    seed: u64,
+    proxies: &DirectProxies,
+) -> Result<()> {
+    let cache = LanDiscoveryCache::default();
+    let mut nonce_bytes = [0u8; 16];
+    nonce_bytes[..8].copy_from_slice(&seed.to_be_bytes());
+    let nonce = DiscoveryNonce::from_bytes(nonce_bytes);
+    let instance = DiscoveryInstance::for_announcement(secret, &server_pin, nonce);
+    let matched = vec![MatchedRemoteDiscovery {
+        remote_name: "synthetic-peer".to_owned(),
+        server_pin,
+        generation: 1,
+        nonce,
+        ephemeral_srv_target: instance.ephemeral_srv_target(),
+    }];
+    let stale_gen = cache.browse_generation();
+    let (new_gen, _) = cache.on_wake();
+    if new_gen <= stale_gen {
+        bail!("browse generation did not advance on wake");
+    }
+    let observed = ObservedLanService {
+        instance_name: instance.encode(),
+        tcp_port: 7777,
+        udp_port: NonZeroU16::new(7777),
+        addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
+        interface: DiscoveryInterface {
+            index: 1,
+            name: "eth0".to_owned(),
+            on_link_prefixes: vec![IpPrefix::v4(Ipv4Addr::new(192, 0, 2, 0), 24).unwrap()],
+        },
+        ttl: Duration::from_secs(60),
+        browse_generation: stale_gen,
+    };
+    let ingest = cache.ingest_matched(
+        &observed,
+        &matched,
+        DirectAddressPolicy::STANDARD,
+        proxies,
+        tokio::time::Instant::now(),
+    );
+    if ingest.rejected != Some(LanCandidateRejection::StaleBrowseGeneration) {
+        bail!("stale browse generation was not rejected: {ingest:?}");
+    }
+    Ok(())
+}
+
+type TransitionRecord = (
+    ConnectivityTransitionKind,
+    Option<ServingPathKind>,
+    RemoteDiagnosticReason,
+);
+type TransitionLog = Arc<StdMutex<Vec<TransitionRecord>>>;
+
+struct DualDialRig {
+    client: Arc<PairingHttpClient>,
+    input: StagedDialInput,
+    history: Arc<StdMutex<ConnectivityHistory>>,
+    transitions: TransitionLog,
+    transition_notify: Arc<Notify>,
+}
+
+impl DualDialRig {
+    async fn wait_for_transition(
+        &self,
+        deadline: Duration,
+        expected_kind: ConnectivityTransitionKind,
+        expected_reason: RemoteDiagnosticReason,
+    ) -> bool {
+        timeout(deadline, async {
+            loop {
+                let notified = self.transition_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let matched = self
+                    .transitions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|(kind, _, reason)| *kind == expected_kind && *reason == expected_reason);
+                if matched {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+fn build_dual_dial_client(
+    server_pin: Fingerprint,
+    client_identity: &IdentityMaterial,
+    tcp_addr: SocketAddr,
+    udp_port: u16,
+    handshake_timeout: Duration,
+    quic_cfg: DirectQuicConfig,
+    verify_health: bool,
+) -> Result<DualDialRig> {
+    let tls = PinnedTls::new(server_pin, client_identity, None).map_err(|e| anyhow!("{e}"))?;
+    let dialer = WayDialer {
+        proxies: DirectProxies::given("", ""),
+        relays: GivenRelays::default(),
+        wsl: Arc::new(UnsupportedWslTransport),
+        server: server_pin,
+        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+        handshake_timeout,
+        direct_head_start: Duration::from_millis(20),
+        direct_retry_interval: Duration::from_secs(60),
+        keepalive: Keepalive {
+            interval: Duration::from_secs(10),
+            timeout: Duration::from_secs(5),
+        },
+        keepalive_pause: None,
+        direct_quic: quic_cfg,
+    };
+    let history = Arc::new(StdMutex::new(ConnectivityHistory::default()));
+    let transitions = Arc::new(StdMutex::new(Vec::new()));
+    let transition_notify = Arc::new(Notify::new());
+    let hist_obs = Arc::clone(&history);
+    let trans_obs = Arc::clone(&transitions);
+    let notify_obs = Arc::clone(&transition_notify);
+    let clock_start = Instant::now();
+    let observer = Arc::new(
+        move |kind: ConnectivityTransitionKind,
+              path: Option<ServingPathKind>,
+              reason: RemoteDiagnosticReason| {
+            let now_ms = clock_start.elapsed().as_millis() as u64 + 1_000;
+            hist_obs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record("synthetic-peer", kind, path, reason, now_ms);
+            trans_obs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((kind, path, reason));
+            notify_obs.notify_waiters();
+        },
+    );
+
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = verify_health.then_some(PairingProtocol::CURRENT);
+    client.connectivity_observer = Some(observer);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![StagedDirectWay::Ip(
+            DirectIpEndpoint::new(
+                tcp_addr,
+                NonZeroU16::new(udp_port),
+                IpProvenance::Automatic,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .map_err(|e| anyhow!("{e}"))?,
+        )],
+        ..Default::default()
+    };
+
+    Ok(DualDialRig {
+        client: Arc::new(client),
+        input,
+        history,
+        transitions,
+        transition_notify,
+    })
+}
+
+async fn verify_carrier_health_and_tag(carrier: &Carrier, expected_tag: &[u8]) -> Result<()> {
+    let health_resp = carrier
+        .clone()
+        .send(Request::get("/health").body(RequestBody::new(Bytes::new()))?)
+        .await
+        .map_err(|_| anyhow!("carrier /health request failed"))?;
+    if health_resp.status() != StatusCode::OK {
+        bail!("carrier /health returned {}", health_resp.status());
+    }
+    let _ = health_resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| anyhow!("collect /health body: {e}"))?;
+
+    let tag_resp = carrier
+        .clone()
+        .send(Request::get("/v1/tag").body(RequestBody::new(Bytes::new()))?)
+        .await
+        .map_err(|_| anyhow!("carrier /v1/tag request failed"))?;
+    if tag_resp.status() != StatusCode::OK {
+        bail!("carrier /v1/tag returned {}", tag_resp.status());
+    }
+    let body = tag_resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| anyhow!("collect /v1/tag body: {e}"))?
+        .to_bytes();
+    if &body[..] != expected_tag {
+        bail!(
+            "unexpected /v1/tag body: expected {:?}, got {:?}",
+            std::str::from_utf8(expected_tag),
+            std::str::from_utf8(&body)
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -569,6 +876,7 @@ impl SyntheticAppState {
 fn build_synthetic_pairing_router(state: SyntheticAppState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
+        .route("/v1/tag", get(handle_h3_tag))
         .route("/v1/sessions/session-a/events", get(handle_sse_a))
         .route("/v1/sessions/session-b/events", get(handle_sse_b))
         .route("/v1/sessions/session-a/prompt", post(handle_prompt))
@@ -599,10 +907,20 @@ async fn handle_health() -> impl IntoResponse {
         .unwrap()
 }
 
+async fn handle_h3_tag() -> impl IntoResponse {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            PAIRING_PROTOCOL_HEADER,
+            PairingProtocol::CURRENT.header_value(),
+        )
+        .body(AxumBody::from("h3-ok"))
+        .unwrap()
+}
+
 async fn handle_sse_a(State(state): State<SyntheticAppState>) -> impl IntoResponse {
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     tokio::spawn(async move {
-        // Authoritative snapshot frame carrying server_epoch + snapshot revision.
         let snap_rev = state.snapshot_revision.load(Ordering::SeqCst);
         let snap = format!(
             "event: snapshot\ndata: {{\"epoch\":{},\"rev\":{},\"seq\":0,\"payload\":\"{}\"}}\n\n",
@@ -763,6 +1081,7 @@ struct LocalH3PairingApp {
     handle: H3PairingServerHandle,
     addr: SocketAddr,
     admission: ServingHandshakeAdmission,
+    server_signer: IdentitySigner,
     state: SyntheticAppState,
     stream_events: mpsc::Receiver<H3StreamEvent>,
 }
@@ -800,6 +1119,7 @@ impl LocalH3PairingApp {
             handle,
             addr,
             admission,
+            server_signer: server_signer.clone(),
             state,
             stream_events: ev_rx,
         })
@@ -809,24 +1129,35 @@ impl LocalH3PairingApp {
         self.handle.shutdown_abrupt().await;
         let recovered = wait_until(Duration::from_secs(2), || {
             let snap = self.handle.snapshot();
+            let waiting = self
+                .server_signer
+                .signing_metrics()
+                .map(|m| m.waiting_total())
+                .unwrap_or(0);
             snap.active_handshakes == 0
                 && snap.active_connections == 0
                 && snap.total_stopped_watchers == 0
                 && self.admission.available_slots() == SERVING_ADMISSION_SLOTS
                 && self.admission.metrics_snapshot().active_handshakes == 0
+                && waiting == 0
         })
         .await;
         let snap = self.handle.snapshot();
         let adm = self.admission.metrics_snapshot();
         let avail = self.admission.available_slots();
-        let waiting = 0usize; // ServingHandshakeAdmission never queues beyond active permits
+        let waiting = self
+            .server_signer
+            .signing_metrics()
+            .map(|m| m.waiting_total())
+            .unwrap_or(0);
         if !recovered {
             bail!(
-                "resource recovery failed: active_handshakes={} (adm={}) active_connections={} available_slots={} stopped_watchers={}",
+                "resource recovery failed: active_handshakes={} (adm={}) active_connections={} available_slots={} waiting={} stopped_watchers={}",
                 snap.active_handshakes,
                 adm.active_handshakes,
                 snap.active_connections,
                 avail,
+                waiting,
                 snap.total_stopped_watchers
             );
         }
@@ -841,7 +1172,7 @@ impl LocalH3PairingApp {
 }
 
 // ---------------------------------------------------------------------------
-// Real PQ HTTP/2 TCP server + controllable UDP bridge (for fallback & TCP win)
+// Real PQ HTTP/2 TCP server + controllable UDP bridge (for fallback & racing)
 // ---------------------------------------------------------------------------
 
 struct PqH2TcpServer {
@@ -955,8 +1286,6 @@ impl PqH2TcpServer {
     }
 }
 
-use tokio_rustls::TlsAcceptor;
-
 struct ControllableUdpBridge {
     client_addr: SocketAddr,
     forward_enabled: Arc<AtomicBool>,
@@ -1064,7 +1393,7 @@ enum SlotGate {
 struct FaultSlot {
     c2s: SlotGate,
     s2c: SlotGate,
-    rng_state: u64,
+    rng: SeededRng,
     reorder_c2s: Option<Vec<u8>>,
     reorder_s2c: Option<Vec<u8>>,
     c2s_forwarded: usize,
@@ -1078,7 +1407,7 @@ impl FaultSlot {
         Self {
             c2s: SlotGate::Open,
             s2c: SlotGate::Open,
-            rng_state: seed.max(1),
+            rng: SeededRng::new(seed),
             reorder_c2s: None,
             reorder_s2c: None,
             c2s_forwarded: 0,
@@ -1086,15 +1415,6 @@ impl FaultSlot {
             dropped: 0,
             reordered: 0,
         }
-    }
-
-    fn next_rand(&mut self) -> u64 {
-        let mut x = self.rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng_state = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 }
 
@@ -1169,7 +1489,10 @@ impl PacketFaultRouter {
                                 guard.dropped += 1;
                             }
                             SlotGate::Lossy { drop_pct } => {
-                                if drop_pct > 0 && (guard.next_rand() % 100) < drop_pct {
+                                // Guarantee at least one drop on the first packet under Lossy so
+                                // packet-loss trials never trivially pass with 0 dropped datagrams.
+                                let force_first_drop = guard.dropped == 0 && drop_pct > 0;
+                                if force_first_drop || guard.rng.chance_pct(drop_pct) {
                                     guard.dropped += 1;
                                 } else {
                                     if is_c2s {
@@ -1187,7 +1510,6 @@ impl PacketFaultRouter {
                                     &mut guard.reorder_s2c
                                 };
                                 if let Some(first) = held_slot.take() {
-                                    // Emit second before first (strict reordering).
                                     to_send.push(buf[..n].to_vec());
                                     to_send.push(first);
                                     guard.reordered += 1;
@@ -1322,11 +1644,8 @@ fn fast_multipath_config() -> MultipathConfig {
 }
 
 struct LiveMultipathRig {
-    _client_endpoint: Endpoint,
-    _server_endpoint: Endpoint,
+    pair: EstablishedMultipathPair,
     router: PacketFaultRouter,
-    client_conn: Connection,
-    exporter: [u8; 32],
     client_coord: ClientMultipathHandle,
     _server_coord: ServerMultipathHandle,
     _client_coord_task: JoinHandle<()>,
@@ -1334,7 +1653,7 @@ struct LiveMultipathRig {
     _h3_client_driver: JoinHandle<()>,
     _h3_server_driver: JoinHandle<()>,
     _h3_client: H3Client,
-    _h3_server_handle: shaman_quic::H3ServerHandle,
+    _h3_server_handle: H3ServerHandle,
     stream_id: H3StreamId,
     body: H3ResponseBody,
     buf: Vec<u8>,
@@ -1359,85 +1678,25 @@ impl LiveMultipathRig {
     ) -> Result<Self> {
         let mp_cfg = fast_multipath_config();
         let h3_limits = H3Limits::default();
-        let policy = QuicCipherSuitePolicy::Standard;
-
-        let pinned =
-            QuicPinnedClient::new(server_signer.fingerprint(), client_signer, None, policy)
+        let endpoints =
+            MultipathTestEndpoints::bind(server_signer, client_signer, &mp_cfg, h3_limits)
                 .map_err(|e| anyhow!("{e}"))?;
-        let attempt = pinned.for_attempt().map_err(|e| anyhow!("{e}"))?;
-        let mut client_transport = mp_cfg.build_client_transport();
-        h3_limits
-            .apply_to_transport_config(&mut client_transport)
-            .map_err(|e| anyhow!("{e}"))?;
-        client_transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false);
-        let (client_cfg, _) =
-            attempt.into_noq_client_config_with_transport(Some(Arc::new(client_transport)));
+        let client_addr = endpoints.client_addr().map_err(|e| anyhow!("{e}"))?;
+        let server_addr = endpoints.server_addr().map_err(|e| anyhow!("{e}"))?;
 
-        let server_tls = QuicTlsServerConfig::new(
-            server_signer,
-            Arc::new(AdmitOne(client_signer.fingerprint())),
-            policy,
-        )
-        .map_err(|e| anyhow!("{e}"))?;
-        let mut server_transport = mp_cfg.build_server_transport();
-        h3_limits
-            .apply_to_transport_config(&mut server_transport)
-            .map_err(|e| anyhow!("{e}"))?;
-        server_transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false);
-        let server_cfg: ServerConfig =
-            server_tls.into_noq_server_config_with_transport(Some(Arc::new(server_transport)));
-
-        let client_endpoint = Endpoint::client(loopback_v4())?;
-        client_endpoint.set_default_client_config(client_cfg);
-        let server_endpoint = Endpoint::server(server_cfg, loopback_v4())?;
-
-        let router = PacketFaultRouter::start(
-            slots,
-            client_endpoint.local_addr()?,
-            server_endpoint.local_addr()?,
-            seed,
-        )
-        .await?;
-
+        let router = PacketFaultRouter::start(slots, client_addr, server_addr, seed).await?;
         let server_registry = ServerRouteRegistry::new(Some(RouteOwner::Direct));
         for slot in 0..slots {
             server_registry.register_remote(router.addr(slot), RouteOwner::Direct);
         }
 
-        let dial = client_endpoint.connect(router.addr(0), SERVING_IDENTITY_NAME)?;
-        let accept = async {
-            let incoming = server_endpoint
-                .accept()
-                .await
-                .ok_or_else(|| anyhow!("server endpoint closed"))?;
-            incoming.accept()?.await.map_err(|e| anyhow!("{e}"))
-        };
-        let (client_res, server_res) = timeout(OP_TIMEOUT, async {
-            tokio::join!(async { dial.await.map_err(|e| anyhow!("{e}")) }, accept)
-        })
-        .await
-        .context("multipath handshake timeout")?;
-        let client_conn = client_res?;
-        let server_conn = server_res?;
-        client_conn.handshake_confirmed().await?;
-        if !client_conn.is_multipath_enabled() || !server_conn.is_multipath_enabled() {
-            bail!("multipath was not negotiated");
-        }
-        let exporter = tls_exporter_marker(&client_conn);
-        if exporter != tls_exporter_marker(&server_conn) {
-            bail!("TLS exporter mismatch across endpoints");
-        }
+        let pair = endpoints
+            .establish(router.addr(0), OP_TIMEOUT)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
 
         let (server_coord, server_driver) = ServerMultipathCoordinator::attach(
-            server_conn.clone(),
+            pair.server_conn.clone(),
             RouteOwner::Direct,
             server_registry,
             RoutePolicy::default(),
@@ -1447,7 +1706,7 @@ impl LiveMultipathRig {
         let server_coord_task = tokio::spawn(server_driver.run());
 
         let (client_coord, client_driver, _initial_route) = ClientMultipathCoordinator::attach(
-            client_conn.clone(),
+            pair.client_conn.clone(),
             RouteDescriptor::from_remote(RouteOwner::Direct, router.addr(0)),
             RoutePolicy::default(),
             mp_cfg,
@@ -1455,20 +1714,10 @@ impl LiveMultipathRig {
         .map_err(|e| anyhow!("{e}"))?;
         let client_coord_task = tokio::spawn(client_driver.run());
 
-        let ready = wait_until(Duration::from_secs(2), || {
-            client_conn
-                .multipath_capacity()
-                .is_some_and(|c| c.usable_replacement_paths == c.remaining_path_ids)
-        })
-        .await;
-        if !ready {
-            bail!("initial multipath CID capacity did not arrive in time");
-        }
-
         let service = SequencedStreamService::new(Duration::from_millis(5));
         let (client_res, server_res) = tokio::join!(
-            H3Client::connect(client_conn.clone(), h3_limits),
-            H3ServerConnection::accept(server_conn, h3_limits)
+            H3Client::connect(pair.client_conn.clone(), h3_limits),
+            H3ServerConnection::accept(pair.server_conn.clone(), h3_limits)
         );
         let (h3_client, h3_driver) = client_res.map_err(|e| anyhow!("{e}"))?;
         let (h3_server, h3_server_handle) = server_res.map_err(|e| anyhow!("{e}"))?;
@@ -1493,11 +1742,8 @@ impl LiveMultipathRig {
         let stream_id = body.stream_id();
 
         Ok(Self {
-            _client_endpoint: client_endpoint,
-            _server_endpoint: server_endpoint,
+            pair,
             router,
-            client_conn,
-            exporter,
             client_coord,
             _server_coord: server_coord,
             _client_coord_task: client_coord_task,
@@ -1511,6 +1757,10 @@ impl LiveMultipathRig {
             buf: Vec::new(),
             last_seq: 0,
         })
+    }
+
+    fn current_exporter(&self) -> Result<[u8; 32]> {
+        tls_exporter_marker(&self.pair.client_conn).map_err(|e| anyhow!("{e}"))
     }
 
     async fn read_next_seq(&mut self, limit: Duration) -> Result<usize> {
@@ -1585,7 +1835,7 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
         final_stopped_watchers: 0,
     };
 
-    let client_ep = Endpoint::client(loopback_v4()).expect("bind client UDP endpoint");
+    let client_ep = bind_udp_client_endpoint(loopback_v4()).expect("bind client UDP endpoint");
 
     for run_idx in 0..runs {
         let mut ledger = SessionMarkerLedger::default();
@@ -1613,7 +1863,8 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
                     .context("H3 connect_authenticated timeout")?
                     .map_err(|e| anyhow!("H3 connect_authenticated: {e}"))?;
 
-            let exporter = tls_exporter_marker(conn.quic_connection());
+            let exporter =
+                tls_exporter_marker(conn.quic_connection()).map_err(|e| anyhow!("{e}"))?;
             let _epoch = ledger.on_connection_established(exporter, false)?;
             let pub_epoch = ledger.fence_old_and_claim_publisher();
             ledger.enter_phase(InterruptionPhase::Connected)?;
@@ -1657,13 +1908,12 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
             let sse_elapsed = sse_start.elapsed().as_secs_f64().max(1e-6);
 
             // 2. Control actions over the SAME live HTTP/3 connection:
-            //    prompt (with ActId duplicate admission guard), approval, cancel.
-            let act_id = ActId::new();
-            let act_str = act_id.to_string();
+            //    prompt (with ActId duplicate guard), approval, cancel.
+            let act_str = ActId::new().to_string();
             if !ledger.admit_action(&act_str)? {
                 bail!("fresh ActId rejected while Connected");
             }
-            let p_start = Instant::now();
+            let prompt_start = Instant::now();
             let prompt_req = Request::post("/v1/sessions/session-a/prompt")
                 .header(ACT_HEADER, act_str.as_str())
                 .body(RequestBody::from(b"{\"text\":\"hello\"}".to_vec()))?;
@@ -1675,9 +1925,8 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
                 bail!("prompt status {}", prompt_resp.status());
             }
             let _ = prompt_resp.into_body().collect().await?;
-            let prompt_ms = p_start.elapsed().as_secs_f64() * 1000.0;
+            let prompt_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;
 
-            // Duplicate ActId check (must not double-increment prompt_count).
             if ledger.admit_action(&act_str)? {
                 bail!("duplicate ActId was admitted twice");
             }
@@ -1695,23 +1944,22 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
                 bail!("duplicate ActId was not deduplicated at server");
             }
 
-            let a_start = Instant::now();
-            let appr_req = Request::post("/v1/sessions/session-a/approvals/appr-1")
+            let approval_start = Instant::now();
+            let approval_req = Request::post("/v1/sessions/session-a/approvals/appr-1")
                 .body(RequestBody::from(b"{\"allow\":true}".to_vec()))?;
-            let appr_resp = timeout(OP_TIMEOUT, conn.send_pairing_request(appr_req))
+            let approval_resp = timeout(OP_TIMEOUT, conn.send_pairing_request(approval_req))
                 .await
                 .context("approval timeout")?
                 .map_err(|e| anyhow!("approval failed: {e}"))?;
-            if appr_resp.status() != StatusCode::OK {
-                bail!("approval status {}", appr_resp.status());
+            if approval_resp.status() != StatusCode::OK {
+                bail!("approval status {}", approval_resp.status());
             }
-            let _ = appr_resp.into_body().collect().await?;
-            let approval_ms = a_start.elapsed().as_secs_f64() * 1000.0;
+            let _ = approval_resp.into_body().collect().await?;
+            let approval_ms = approval_start.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. Cancel pending SSE stream and verify peer-visible H3_REQUEST_CANCELLED (0x10c)
-            //    plus sibling cancel control still succeeds on the same HTTP/3 connection!
+            // 3. Cancel pending SSE stream -> peer-visible 0x10c + sibling control succeeds.
             app.state.stall_session_a.store(true, Ordering::SeqCst);
-            let c_start = Instant::now();
+            let cancel_start = Instant::now();
             sse_body.cancel();
             drop(sse_body);
 
@@ -1725,30 +1973,14 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
                 bail!("cancel status {}", cancel_resp.status());
             }
             let _ = cancel_resp.into_body().collect().await?;
-            let cancel_ms = c_start.elapsed().as_secs_f64() * 1000.0;
+            let cancel_ms = cancel_start.elapsed().as_secs_f64() * 1000.0;
 
-            let mut saw_0x10c = false;
-            let cancel_deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < cancel_deadline {
-                match timeout(Duration::from_millis(50), app.stream_events.recv()).await {
-                    Ok(Some(H3StreamEvent::PeerStoppedSending { code, .. }))
-                    | Ok(Some(H3StreamEvent::LocalResetSend { code, .. }))
-                        if code == H3ErrorCode::H3_REQUEST_CANCELLED =>
-                    {
-                        saw_0x10c = true;
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    _ => {
-                        if app.state.sse_a_exited.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                }
-            }
-            if !saw_0x10c {
-                bail!("server did not observe peer-visible H3_REQUEST_CANCELLED (0x10c)");
-            }
+            await_peer_0x10c(
+                &mut app.stream_events,
+                Some(&app.state.sse_a_exited),
+                Duration::from_secs(2),
+            )
+            .await?;
             if !wait_until(Duration::from_secs(2), || {
                 app.state.sse_a_exited.load(Ordering::SeqCst)
             })
@@ -1765,9 +1997,8 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
 
             conn.close(H3ErrorCode::H3_NO_ERROR, b"run done");
             let rec = app.shutdown_and_verify_recovery().await?;
-            let run_ms = run_start.elapsed().as_secs_f64() * 1000.0;
             Ok(DirectRunSample {
-                run_ms,
+                run_ms: run_start.elapsed().as_secs_f64() * 1000.0,
                 first_frame_ms,
                 control_ms: [prompt_ms, approval_ms, cancel_ms],
                 frames: frames_this_run,
@@ -1826,8 +2057,8 @@ async fn run_direct_h3_pairing_stream_controls_and_recovery(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: Blocked UDP -> TCP fallback ("UDP didn't answer", 2-failure
-// suppression) + TCP win in dial race
+// Scenario 2: Blocked UDP -> genuine production TCP fallback, "UDP didn't
+// answer", 2-failure UdpSuppressionTable + TCP win in dial race
 // ---------------------------------------------------------------------------
 
 async fn run_blocked_udp_fallback_and_tcp_win(
@@ -1841,10 +2072,9 @@ async fn run_blocked_udp_fallback_and_tcp_win(
     let resolver: Arc<dyn HostResolver> = Arc::new(OsHostResolver::default());
 
     for run_idx in 0..runs {
-        let res: Result<(f64, MarkerSummary)> = async {
+        let mut ledger = SessionMarkerLedger::default();
+        let res: Result<f64> = async {
             let start = Instant::now();
-            let mut m = MarkerSummary::default();
-
             let tcp_srv = PqH2TcpServer::start(server_id, client_id.fingerprint()).await?;
             let h3_app = LocalH3PairingApp::start(
                 &server_id.signer,
@@ -1863,126 +2093,111 @@ async fn run_blocked_udp_fallback_and_tcp_win(
                 Arc::clone(&suppression),
                 Arc::clone(&net_gen),
             );
-            let dial_limits = DirectDialLimits {
-                direct_attempt_timeout: Duration::from_millis(90),
-                quic_tcp_head_start: Duration::from_millis(15),
-                late_upgrade_timeout: Duration::from_millis(40),
+            // `late_upgrade_timeout` MUST exceed `direct_attempt_timeout` so the in-flight
+            // blocked UDP attempt genuinely hits its UDP reachability timeout and production
+            // `spawn_bounded_late_upgrade` records both UdpSuppressionTable and UdpDidNotAnswer!
+            let blocked_limits = DirectDialLimits {
+                direct_attempt_timeout: Duration::from_millis(45),
+                quic_tcp_head_start: Duration::from_millis(10),
+                late_upgrade_timeout: Duration::from_millis(200),
+                allow_late_upgrade: true,
                 ..DirectDialLimits::default()
             };
-
             let key = UdpSuppressionKey {
                 network_generation: 1,
                 server_pin: server_id.fingerprint(),
                 udp_address: SocketAddr::new(tcp_srv.addr.ip(), bridge.client_addr.port()),
             };
-            let dual_way = StagedDirectWay::Ip(
-                DirectIpEndpoint::new(
-                    tcp_srv.addr,
-                    NonZeroU16::new(bridge.client_addr.port()),
-                    IpProvenance::Automatic,
-                    DirectAddressPolicy::ALLOWING_LOOPBACK,
-                )
-                .map_err(|e| anyhow!("{e}"))?,
-            );
-            let input = StagedDialInput {
-                unproven_direct: vec![dual_way],
-                ..Default::default()
-            };
 
-            // Part A: Two consecutive blocked-UDP dials -> TCP fallback + suppression activated.
-            let mut history = ConnectivityHistory::default();
+            // Part A: Two consecutive blocked-UDP dials -> production TCP fallback,
+            // genuine production 2-failure UdpSuppressionTable activation, and genuine
+            // production ConnectivityObserver recording `"UDP didn't answer"` + `UdpSuppressed`.
+            let mut saw_fallback_udp = false;
+            let mut saw_suppressed_udp = false;
             for attempt in 0..2u32 {
-                let tls = PinnedTls::new(server_id.fingerprint(), client_id, None)
-                    .map_err(|e| anyhow!("{e}"))?;
-                let dialer = WayDialer {
-                    proxies: DirectProxies::given("", ""),
-                    relays: GivenRelays::default(),
-                    wsl: Arc::new(UnsupportedWslTransport),
-                    server: server_id.fingerprint(),
-                    direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                    handshake_timeout: Duration::from_millis(80),
-                    direct_head_start: Duration::from_millis(20),
-                    direct_retry_interval: Duration::from_secs(60),
-                    keepalive: Keepalive {
-                        interval: Duration::from_secs(10),
-                        timeout: Duration::from_secs(5),
-                    },
-                    keepalive_pause: None,
-                    direct_quic: quic_cfg.clone(),
-                };
-                let mut client = PairingHttpClient::asking_over(tls, dialer);
-                client.health_protocol = Some(PairingProtocol::CURRENT);
-                let client = Arc::new(client);
+                let rig = build_dual_dial_client(
+                    server_id.fingerprint(),
+                    client_id,
+                    tcp_srv.addr,
+                    bridge.client_addr.port(),
+                    Duration::from_millis(45),
+                    quic_cfg.clone(),
+                    true,
+                )?;
                 let mut asked = Default::default();
                 let (_way, _k, carrier, _) = timeout(
                     OP_TIMEOUT,
-                    client.carrier_staged(&input, &resolver, dial_limits, &mut asked, false, None),
+                    rig.client.carrier_staged(
+                        &rig.input,
+                        &resolver,
+                        blocked_limits,
+                        &mut asked,
+                        false,
+                        None,
+                    ),
                 )
                 .await
                 .context("blocked-UDP dial timeout")?
                 .map_err(|e| anyhow!("blocked-UDP dial failed: {e:?}"))?
                 .ok_or_else(|| anyhow!("no carrier returned on blocked UDP"))?;
-                m.connection_markers_checked += 1;
-                if carrier.kind() != CarrierKind::Http2Tcp {
+                ledger.record_carrier_verified(carrier.kind(), CarrierKind::Http2Tcp)?;
+
+                // Wait for production `spawn_bounded_late_upgrade` to record both the genuine
+                // UDP failure in `UdpSuppressionTable` and the corresponding `ConnectivityObserver`
+                // transition (`Fallback` on attempt 1, `UdpSuppressed` on attempt 2).
+                let expected_count = attempt + 1;
+                let expected_kind = if attempt == 0 {
+                    ConnectivityTransitionKind::Fallback
+                } else {
+                    ConnectivityTransitionKind::UdpSuppressed
+                };
+                if !rig
+                    .wait_for_transition(
+                        Duration::from_millis(300),
+                        expected_kind,
+                        RemoteDiagnosticReason::UdpDidNotAnswer,
+                    )
+                    .await
+                {
                     bail!(
-                        "expected TCP fallback on blocked UDP attempt {attempt}, got {:?}",
-                        carrier.kind()
+                        "production late-upgrade path did not emit {expected_kind:?} + UdpDidNotAnswer on attempt #{expected_count}"
                     );
                 }
-                // Wait briefly for the suppressed UDP leg's timeout to record failure.
-                let expected_count = attempt + 1;
-                let recorded = wait_until(Duration::from_millis(300), || {
-                    suppression.consecutive_failures(key) >= expected_count
-                        || suppression.is_suppressed(key)
-                })
-                .await;
-                if !recorded {
-                    // Explicitly classify UDP failure with working TCP when background task was cancelled early by fast TCP win.
-                    suppression.record_udp_reachability_failure_with_working_tcp(key);
+                if suppression.consecutive_failures(key) < expected_count
+                    && !suppression.is_suppressed(key)
+                {
+                    bail!(
+                        "production late-upgrade path did not record UDP failure #{expected_count} in UdpSuppressionTable"
+                    );
                 }
-                history.record(
-                    "synthetic-peer",
-                    ConnectivityTransitionKind::Fallback,
-                    Some(ServingPathKind::DirectTcp),
-                    RemoteDiagnosticReason::UdpDidNotAnswer,
-                    1_000 + u64::from(attempt) * 100,
+                if attempt == 0 {
+                    saw_fallback_udp = true;
+                } else {
+                    saw_suppressed_udp = true;
+                }
+                let redacted_copy = rig
+                    .history
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .redacted_copy(Some("synthetic-peer"), 10_000);
+                if !redacted_copy.contains(UDP_DID_NOT_ANSWER) {
+                    bail!(
+                        "production ConnectivityHistory missing \"{UDP_DID_NOT_ANSWER}\": {redacted_copy}"
+                    );
+                }
+
+                verify_carrier_health_and_tag(&carrier, b"tcp-ok").await?;
+                ledger.record_stream_verified();
+            }
+
+            if !suppression.is_suppressed(key) || !saw_fallback_udp || !saw_suppressed_udp {
+                bail!(
+                    "expected genuine production suppression (suppressed={} fallback={} udp_suppressed={})",
+                    suppression.is_suppressed(key),
+                    saw_fallback_udp,
+                    saw_suppressed_udp
                 );
-                let health_resp = carrier
-                    .clone()
-                    .send(Request::get("/health").body(RequestBody::new(Bytes::new()))?)
-                    .await
-                    .map_err(|_| anyhow!("TCP fallback /health request failed"))?;
-                if health_resp.status() != StatusCode::OK {
-                    bail!("TCP fallback /health status {}", health_resp.status());
-                }
-                let _ = health_resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| anyhow!("collect TCP fallback /health body: {e}"))?;
-                let resp = carrier
-                    .send(Request::get("/v1/tag").body(RequestBody::new(Bytes::new()))?)
-                    .await
-                    .map_err(|_| anyhow!("TCP fallback request failed"))?;
-                let body = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| anyhow!("collect TCP fallback body: {e}"))?
-                    .to_bytes();
-                if &body[..] != b"tcp-ok" {
-                    bail!("unexpected TCP fallback body");
-                }
-                m.stream_markers_checked += 1;
             }
-            if !suppression.is_suppressed(key) {
-                bail!("2 consecutive UDP failures with working TCP did not activate suppression");
-            }
-            let copy = history.redacted_copy(Some("synthetic-peer"), 2_000);
-            if !copy.contains(UDP_DID_NOT_ANSWER) {
-                bail!("diagnostic copy missing \"{UDP_DID_NOT_ANSWER}\": {copy}");
-            }
-            // Verify non-UDP failure classifications NEVER count as UDP reachability failures.
             for non_udp in [
                 QuicDialFailureKind::Cancelled,
                 QuicDialFailureKind::Overload,
@@ -1993,82 +2208,68 @@ async fn run_blocked_udp_fallback_and_tcp_win(
                     bail!("{non_udp:?} must never count as UDP reachability failure");
                 }
             }
-            m.action_markers_checked += 1;
+            ledger.enter_phase(InterruptionPhase::Connected)?;
 
-            // Part B: Clear suppression (new network generation), delay UDP past head start ->
-            // TCP wins dial race immediately with zero duplicate request delivery!
+            // Part B: Network change clears suppression; delay UDP past head start ->
+            // TCP wins dial race immediately with zero duplicate request delivery.
             net_gen.store(2, Ordering::SeqCst);
             suppression.on_network_change(2);
             bridge.set_mode(true, 90);
             let before_tags = tcp_srv.tag_hits.load(Ordering::SeqCst);
-            let tls = PinnedTls::new(server_id.fingerprint(), client_id, None)
-                .map_err(|e| anyhow!("{e}"))?;
-            let dialer = WayDialer {
-                proxies: DirectProxies::given("", ""),
-                relays: GivenRelays::default(),
-                wsl: Arc::new(UnsupportedWslTransport),
-                server: server_id.fingerprint(),
-                direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                handshake_timeout: Duration::from_secs(2),
-                direct_head_start: Duration::from_millis(20),
-                direct_retry_interval: Duration::from_secs(60),
-                keepalive: Keepalive {
-                    interval: Duration::from_secs(10),
-                    timeout: Duration::from_secs(5),
-                },
-                keepalive_pause: None,
-                direct_quic: quic_cfg,
+            let race_limits = DirectDialLimits {
+                direct_attempt_timeout: Duration::from_secs(2),
+                quic_tcp_head_start: Duration::from_millis(15),
+                late_upgrade_timeout: Duration::from_millis(40),
+                allow_late_upgrade: false,
+                ..DirectDialLimits::default()
             };
-            let mut client = PairingHttpClient::asking_over(tls, dialer);
-            client.health_protocol = Some(PairingProtocol::CURRENT);
-            let client = Arc::new(client);
+            let race_rig = build_dual_dial_client(
+                server_id.fingerprint(),
+                client_id,
+                tcp_srv.addr,
+                bridge.client_addr.port(),
+                Duration::from_secs(2),
+                quic_cfg,
+                true,
+            )?;
             let mut asked = Default::default();
             let (_way, _k, carrier, _) = timeout(
                 OP_TIMEOUT,
-                client.carrier_staged(&input, &resolver, dial_limits, &mut asked, false, None),
+                race_rig.client.carrier_staged(
+                    &race_rig.input,
+                    &resolver,
+                    race_limits,
+                    &mut asked,
+                    false,
+                    None,
+                ),
             )
             .await
             .context("TCP-win dial race timeout")?
             .map_err(|e| anyhow!("TCP-win dial race failed: {e:?}"))?
             .ok_or_else(|| anyhow!("no carrier in TCP-win race"))?;
-            m.connection_markers_checked += 1;
-            if carrier.kind() != CarrierKind::Http2Tcp {
-                bail!(
-                    "expected TCP win when UDP delayed 90 ms, got {:?}",
-                    carrier.kind()
-                );
-            }
-            let resp = carrier
-                .send(Request::get("/v1/tag").body(RequestBody::new(Bytes::new()))?)
-                .await
-                .map_err(|_| anyhow!("TCP-win request failed"))?;
-            let _ = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| anyhow!("collect TCP-win body: {e}"))?;
+            ledger.record_carrier_verified(carrier.kind(), CarrierKind::Http2Tcp)?;
+            verify_carrier_health_and_tag(&carrier, b"tcp-ok").await?;
             if tcp_srv.tag_hits.load(Ordering::SeqCst) != before_tags + 1 {
                 bail!("TCP-win request was duplicated");
             }
-            if bridge.packets_seen() == 0 {
-                bail!("QUIC did not attempt UDP before TCP won the race");
+            if bridge.packets_seen() == 0 || tcp_srv.health_hits.load(Ordering::SeqCst) == 0 {
+                bail!("expected both UDP race attempt and TCP authenticated /health");
             }
-            if tcp_srv.health_hits.load(Ordering::SeqCst) == 0 {
-                bail!("TCP fallback never executed authenticated /health");
+            let pub_ep = ledger.fence_old_and_claim_publisher();
+            if !ledger.accept_publisher_frame(pub_ep) {
+                bail!("TCP-win publisher marker failed");
             }
-            m.publisher_markers_checked += 1;
 
             tcp_srv.stop();
             let _ = h3_app.shutdown_and_verify_recovery().await?;
-            Ok((start.elapsed().as_secs_f64() * 1000.0, m))
+            Ok(start.elapsed().as_secs_f64() * 1000.0)
         }
         .await;
 
+        markers.merge(&ledger.summary);
         match res {
-            Ok((ms, m)) => {
-                samples.push(ms);
-                markers.merge(&m);
-            }
+            Ok(ms) => samples.push(ms),
             Err(err) => {
                 eprintln!("[FAIL] blocked_udp_tcp_fallback_and_tcp_win run {run_idx}: {err:#}");
                 failures += 1;
@@ -2089,7 +2290,170 @@ async fn run_blocked_udp_fallback_and_tcp_win(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 3: Direct route changes (address/interface change, multipath path
+// Scenario 3: Return to available direct QUIC from TCP fallback (< 1 s p95)
+// ---------------------------------------------------------------------------
+
+async fn run_return_to_direct_quic(
+    runs: usize,
+    budget_ms: f64,
+    server_id: &IdentityMaterial,
+    client_id: &IdentityMaterial,
+) -> ScenarioReport {
+    let mut samples = Vec::with_capacity(runs);
+    let mut failures = 0usize;
+    let mut markers = MarkerSummary::default();
+    let resolver: Arc<dyn HostResolver> = Arc::new(OsHostResolver::default());
+
+    for run_idx in 0..runs {
+        let mut ledger = SessionMarkerLedger::default();
+        let res: Result<f64> = async {
+            let tcp_srv = PqH2TcpServer::start(server_id, client_id.fingerprint()).await?;
+            let h3_app = LocalH3PairingApp::start(
+                &server_id.signer,
+                client_id.fingerprint(),
+                run_idx as u64 + 1,
+                1,
+                Duration::from_millis(5),
+            )?;
+            // Delay UDP initially so TCP wins the opening dial immediately while the
+            // direct QUIC attempt remains in flight as a bounded late upgrade.
+            let bridge = ControllableUdpBridge::start(h3_app.addr, true, 55).await?;
+
+            let suppression = Arc::new(UdpSuppressionTable::default());
+            let net_gen = Arc::new(AtomicU64::new(1));
+            let quic_dialer: Arc<dyn DirectQuicDialer> = Arc::new(DirectH3Dialer::default());
+            let quic_cfg = DirectQuicConfig::shared(
+                Arc::new(StdMutex::new(Some(quic_dialer))),
+                Arc::clone(&suppression),
+                Arc::clone(&net_gen),
+            );
+            let rig = build_dual_dial_client(
+                server_id.fingerprint(),
+                client_id,
+                tcp_srv.addr,
+                bridge.client_addr.port(),
+                Duration::from_secs(2),
+                quic_cfg,
+                true,
+            )?;
+
+            let limits = DirectDialLimits {
+                direct_attempt_timeout: Duration::from_secs(2),
+                quic_tcp_head_start: Duration::from_millis(10),
+                late_upgrade_timeout: Duration::from_secs(2),
+                allow_late_upgrade: true,
+                ..DirectDialLimits::default()
+            };
+
+            let mut asked = Default::default();
+            let (way, _direct_key, initial_carrier, _) = timeout(
+                OP_TIMEOUT,
+                rig.client
+                    .carrier_staged(&rig.input, &resolver, limits, &mut asked, true, None),
+            )
+            .await
+            .context("return-to-direct initial dial timeout")?
+            .map_err(|e| anyhow!("return-to-direct initial dial failed: {e:?}"))?
+            .ok_or_else(|| anyhow!("no initial carrier"))?;
+
+            ledger.record_carrier_verified(initial_carrier.kind(), CarrierKind::Http2Tcp)?;
+            verify_carrier_health_and_tag(&initial_carrier, b"tcp-ok").await?;
+            let pub_tcp = ledger.fence_old_and_claim_publisher();
+            if !ledger.accept_publisher_frame(pub_tcp) {
+                bail!("initial TCP publisher rejected");
+            }
+
+            // Direct UDP becomes un-delayed / immediately available -> measure return-to-direct
+            // latency until the upgraded direct HTTP/3 carrier is installed via production
+            // `install_upgraded_direct_winner` and serves authenticated live output.
+            let available_at = Instant::now();
+            bridge.set_mode(true, 0);
+
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    let notified = rig.transition_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let upgraded = rig
+                        .client
+                        .over(&way)
+                        .standing()
+                        .is_some_and(|c| c.kind() == CarrierKind::Http3DirectQuic)
+                        && rig
+                            .transitions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .iter()
+                            .any(|(kind, path, _)| {
+                                *kind == ConnectivityTransitionKind::PathChanged
+                                    && *path == Some(ServingPathKind::DirectQuic)
+                            });
+                    if upgraded {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .context("bounded late upgrade to direct HTTP/3 did not complete")?;
+
+            let upgraded_carrier = rig
+                .client
+                .over(&way)
+                .standing()
+                .ok_or_else(|| anyhow!("upgraded standing carrier missing on way"))?;
+            ledger
+                .record_carrier_verified(upgraded_carrier.kind(), CarrierKind::Http3DirectQuic)?;
+            verify_carrier_health_and_tag(&upgraded_carrier, b"h3-ok").await?;
+            let return_ms = available_at.elapsed().as_secs_f64() * 1000.0;
+
+            let pub_h3 = ledger.fence_old_and_claim_publisher();
+            if ledger.accept_publisher_frame(pub_tcp) || !ledger.accept_publisher_frame(pub_h3) {
+                bail!("publisher epoch transition across direct QUIC upgrade failed");
+            }
+            ledger.record_stream_verified();
+            ledger.enter_phase(InterruptionPhase::Connected)?;
+
+            let saw_h3_transition = rig
+                .transitions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(_, path, _)| *path == Some(ServingPathKind::DirectQuic));
+            if !saw_h3_transition {
+                bail!("ConnectivityObserver did not record DirectQuic upgrade transition");
+            }
+
+            tcp_srv.stop();
+            let _ = h3_app.shutdown_and_verify_recovery().await?;
+            Ok(return_ms)
+        }
+        .await;
+
+        markers.merge(&ledger.summary);
+        match res {
+            Ok(ms) => samples.push(ms),
+            Err(err) => {
+                eprintln!("[FAIL] return_to_direct_quic run {run_idx}: {err:#}");
+                failures += 1;
+            }
+        }
+    }
+
+    summarize(ScenarioOutcome {
+        scenario: "return_to_direct_quic",
+        scope: "automated-real-sockets",
+        runs,
+        failures,
+        failing_seeds: Vec::new(),
+        samples_ms: &samples,
+        budget_ms: Some(budget_ms),
+        markers,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: Direct route changes (address/interface change, multipath path
 // switch, same-stream survival, < 500 ms p95)
 // ---------------------------------------------------------------------------
 
@@ -2109,18 +2473,16 @@ async fn run_direct_route_changes_multipath(
             let mut rig =
                 LiveMultipathRig::start(server_signer, client_signer, 2, run_idx as u64 + 1)
                     .await?;
-            let _ = ledger.on_connection_established(rig.exporter, false)?;
+            let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
             let pub_epoch = ledger.fence_old_and_claim_publisher();
             ledger.enter_phase(InterruptionPhase::Connected)?;
 
-            // Confirm sequenced streaming works on route 0.
-            let s1 = rig.read_next_seq(Duration::from_secs(2)).await?;
-            let s2 = rig.read_next_seq(Duration::from_secs(2)).await?;
-            if s1 != 1 || s2 != 2 || !ledger.accept_publisher_frame(pub_epoch) {
-                bail!("unexpected initial sequences {s1}, {s2}");
+            let seq_1 = rig.read_next_seq(Duration::from_secs(2)).await?;
+            let seq_2 = rig.read_next_seq(Duration::from_secs(2)).await?;
+            if seq_1 != 1 || seq_2 != 2 || !ledger.accept_publisher_frame(pub_epoch) {
+                bail!("unexpected initial sequences {seq_1}, {seq_2}");
             }
 
-            // Open & validate standby route on second 4-tuple (address/interface change).
             let (backup_route, _) = timeout(
                 OP_TIMEOUT,
                 rig.client_coord
@@ -2133,7 +2495,6 @@ async fn run_direct_route_changes_multipath(
             .context("standby validation timeout")?
             .map_err(|e| anyhow!("open_and_validate_standby: {e}"))?;
 
-            // Cut primary route 0 and measure handoff time to next useful sequenced frame!
             let cut_start = Instant::now();
             rig.router.set_gates(0, SlotGate::Drop, SlotGate::Drop);
             let _promoted_path = timeout(OP_TIMEOUT, rig.client_coord.promote_route(backup_route))
@@ -2141,17 +2502,14 @@ async fn run_direct_route_changes_multipath(
                 .context("promote_route timeout")?
                 .map_err(|e| anyhow!("promote_route: {e}"))?;
 
-            // Next sequenced frames must arrive with ZERO gaps, ZERO duplicates,
-            // SAME connection (identical TLS exporter), and SAME H3StreamId!
-            let before_after = rig.last_seq;
+            let before_switch = rig.last_seq;
             let next_seq = rig.read_next_seq(Duration::from_secs(3)).await?;
             let handoff_ms = cut_start.elapsed().as_secs_f64() * 1000.0;
             let next_seq_2 = rig.read_next_seq(Duration::from_secs(2)).await?;
-            if next_seq != before_after + 1 || next_seq_2 != before_after + 2 {
+            if next_seq != before_switch + 1 || next_seq_2 != before_switch + 2 {
                 bail!("sequence gap/duplicate across direct route switch");
             }
-            let exporter_after = tls_exporter_marker(&rig.client_conn);
-            let _ = ledger.on_connection_established(exporter_after, true)?;
+            let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
             ledger.check_stream_preserved(
                 rig.stream_id.into_inner(),
                 rig.body.stream_id().into_inner(),
@@ -2185,7 +2543,7 @@ async fn run_direct_route_changes_multipath(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 4: Stale route callbacks (superseded generation/candidate ignored
+// Scenario 5: Stale route callbacks (superseded generation/candidate ignored
 // without disturbing live direct HTTP/3 connection)
 // ---------------------------------------------------------------------------
 
@@ -2198,6 +2556,7 @@ async fn run_stale_route_callbacks_fencing(
     let mut failures = 0usize;
     let mut markers = MarkerSummary::default();
     let proxies = DirectProxies::given("", "");
+    let secret = DiscoverySecret::from_bytes([0x33; 32]);
 
     for run_idx in 0..runs {
         let mut ledger = SessionMarkerLedger::default();
@@ -2206,58 +2565,18 @@ async fn run_stale_route_callbacks_fencing(
             let mut rig =
                 LiveMultipathRig::start(server_signer, client_signer, 2, run_idx as u64 + 500)
                     .await?;
-            let _ = ledger.on_connection_established(rig.exporter, false)?;
+            let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
             let pub_epoch = ledger.fence_old_and_claim_publisher();
             ledger.enter_phase(InterruptionPhase::Connected)?;
 
             let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
-
-            // 1. Stale LAN browse generation callbacks must be rejected by LanDiscoveryCache.
-            let cache = LanDiscoveryCache::default();
-            let secret = DiscoverySecret::from_bytes([0x33; 32]);
-            let mut nonce_bytes = [0u8; 16];
-            nonce_bytes[..8].copy_from_slice(&(run_idx as u64 + 1).to_be_bytes());
-            let nonce = DiscoveryNonce::from_bytes(nonce_bytes);
-            let inst =
-                DiscoveryInstance::for_announcement(&secret, &server_signer.fingerprint(), nonce);
-            let matched = vec![MatchedRemoteDiscovery {
-                remote_name: "synthetic-peer".to_owned(),
-                server_pin: server_signer.fingerprint(),
-                generation: 1,
-                nonce,
-                ephemeral_srv_target: inst.ephemeral_srv_target(),
-            }];
-            let stale_gen = cache.browse_generation();
-            let (new_gen, _) = cache.on_wake();
-            if new_gen <= stale_gen {
-                bail!("browse generation did not advance on wake");
-            }
-            let obs = ObservedLanService {
-                instance_name: inst.encode(),
-                tcp_port: 7777,
-                udp_port: NonZeroU16::new(7777),
-                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
-                interface: DiscoveryInterface {
-                    index: 1,
-                    name: "eth0".to_owned(),
-                    on_link_prefixes: vec![IpPrefix::v4(Ipv4Addr::new(192, 0, 2, 0), 24).unwrap()],
-                },
-                ttl: Duration::from_secs(60),
-                browse_generation: stale_gen,
-            };
-            let ingest = cache.ingest_matched(
-                &obs,
-                &matched,
-                DirectAddressPolicy::STANDARD,
+            verify_stale_lan_browse_generation(
+                server_signer.fingerprint(),
+                &secret,
+                run_idx as u64 + 1,
                 &proxies,
-                tokio::time::Instant::now(),
-            );
-            if ingest.rejected != Some(LanCandidateRejection::StaleBrowseGeneration) {
-                bail!("stale browse generation was not rejected: {ingest:?}");
-            }
+            )?;
 
-            // 2. Stale multipath route cancellation on a non-primary standby leaves the live
-            //    direct HTTP/3 connection and active SSE stream completely undisturbed!
             rig.router.set_gates(1, SlotGate::Drop, SlotGate::Drop);
             let (stale_standby, _) = rig
                 .client_coord
@@ -2272,14 +2591,12 @@ async fn run_stale_route_callbacks_fencing(
                 .await
                 .map_err(|e| anyhow!("cancel_validation: {e}"))?;
 
-            // Live stream continues delivering contiguous frames on exact same connection & stream.
             let next_a = rig.read_next_seq(Duration::from_secs(2)).await?;
             let next_b = rig.read_next_seq(Duration::from_secs(2)).await?;
             if next_b != next_a + 1 || !ledger.accept_publisher_frame(pub_epoch) {
                 bail!("live stream disturbed by stale route callbacks");
             }
-            let _ =
-                ledger.on_connection_established(tls_exporter_marker(&rig.client_conn), true)?;
+            let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
             ledger.check_stream_preserved(
                 rig.stream_id.into_inner(),
                 rig.body.stream_id().into_inner(),
@@ -2311,8 +2628,9 @@ async fn run_stale_route_callbacks_fencing(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 5: Connection loss (no-survivor cut -> stale actions disabled,
-// single-publisher fencing, fresh direct HTTP/3 + snapshot recovery, < 3 s p95)
+// Scenario 6: Connection loss (no-survivor cut -> closed stream termination,
+// stale actions disabled, single-publisher fencing, fresh direct HTTP/3 +
+// snapshot recovery, < 3 s p95)
 // ---------------------------------------------------------------------------
 
 async fn run_connection_loss_snapshot_recovery(
@@ -2324,51 +2642,51 @@ async fn run_connection_loss_snapshot_recovery(
     let mut samples = Vec::with_capacity(runs);
     let mut failures = 0usize;
     let mut markers = MarkerSummary::default();
-    let client_ep = Endpoint::client(loopback_v4()).expect("bind client UDP endpoint");
+    let client_ep = bind_udp_client_endpoint(loopback_v4()).expect("bind client UDP endpoint");
 
     for run_idx in 0..runs {
         let mut ledger = SessionMarkerLedger::default();
         let res: Result<f64> = async {
-            // Epoch 1: live server at revision 50.
-            let app_1 = LocalH3PairingApp::start(
+            let app_epoch_1 = LocalH3PairingApp::start(
                 server_signer,
                 client_signer.fingerprint(),
                 1,
                 50,
                 Duration::from_millis(2),
             )?;
-            let target_1 = H3PairingDialTarget::new(
+            let target_epoch_1 = H3PairingDialTarget::new(
                 &client_ep,
                 server_signer.fingerprint(),
                 client_signer,
-                app_1.addr,
+                app_epoch_1.addr,
             )
             .with_config(H3PairingClientConfig::default().with_request_gzip(false));
-            let (conn_1, _) = timeout(
+            let (conn_epoch_1, _) = timeout(
                 OP_TIMEOUT,
-                H3PairingClient::connect_authenticated(&target_1),
+                H3PairingClient::connect_authenticated(&target_epoch_1),
             )
             .await
             .context("epoch-1 connect timeout")?
             .map_err(|e| anyhow!("{e}"))?;
-            let epoch_1 = ledger
-                .on_connection_established(tls_exporter_marker(conn_1.quic_connection()), false)?;
-            let pub_1 = ledger.fence_old_and_claim_publisher();
+            let epoch_1 = ledger.on_connection_established(
+                tls_exporter_marker(conn_epoch_1.quic_connection()).map_err(|e| anyhow!("{e}"))?,
+                false,
+            )?;
+            let publisher_1 = ledger.fence_old_and_claim_publisher();
             ledger.enter_phase(InterruptionPhase::Connected)?;
 
-            let resp_1 = conn_1
+            let resp_epoch_1 = conn_epoch_1
                 .send_pairing_request(
                     Request::get("/v1/sessions/session-a/events")
                         .body(RequestBody::new(Bytes::new()))?,
                 )
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let mut body_1 = resp_1.into_body();
-            let stream_1 = body_1.stream_id();
-            let _ = timeout(OP_TIMEOUT, body_1.frame()).await?;
+            let mut stream_body_1 = resp_epoch_1.into_body();
+            let _ = timeout(OP_TIMEOUT, stream_body_1.frame()).await?;
 
-            // Start fresh replacement server simulating restart with LOWER revision (rev 1 < 50).
-            let app_2 = LocalH3PairingApp::start(
+            // Replacement server simulates restart with LOWER revision (rev 1 < 50).
+            let app_epoch_2 = LocalH3PairingApp::start(
                 server_signer,
                 client_signer.fingerprint(),
                 2,
@@ -2376,56 +2694,69 @@ async fn run_connection_loss_snapshot_recovery(
                 Duration::from_millis(2),
             )?;
 
-            // Abrupt no-survivor cut on connection 1.
+            // Abrupt no-survivor cut on connection 1 and verify stream 1 actually terminates
+            // and server producer exits cleanly.
             let cut_start = Instant::now();
-            conn_1.close(H3ErrorCode::H3_NO_ERROR, b"total path loss");
-            drop(body_1);
-            let _ = app_1.shutdown_and_verify_recovery().await?;
+            conn_epoch_1.close(H3ErrorCode::H3_NO_ERROR, b"total path loss");
+            let stream_1_ended = loop {
+                match timeout(Duration::from_secs(2), stream_body_1.frame()).await {
+                    Ok(None) | Ok(Some(Err(_))) => break true,
+                    Ok(Some(Ok(_))) => continue,
+                    Err(_) => break false,
+                }
+            };
+            ledger.record_stream_terminated(stream_1_ended)?;
+            drop(stream_body_1);
+            let sse_1_exited = wait_until(Duration::from_secs(2), || {
+                app_epoch_1.state.sse_a_exited.load(Ordering::SeqCst)
+            })
+            .await;
+            if !sse_1_exited {
+                bail!("server epoch-1 SSE producer did not exit after connection cut");
+            }
+            let _ = app_epoch_1.shutdown_and_verify_recovery().await?;
 
-            // Immediately disable stale actions on interruption (SilentStale -> Reconnecting).
             ledger.enter_phase(InterruptionPhase::SilentStale)?;
-            let stale_act = ActId::new().to_string();
-            if ledger.admit_action(&stale_act)? {
+            if ledger.admit_action(&ActId::new().to_string())? {
                 bail!("stale action must be disabled immediately during interruption");
             }
 
-            // Fence old publisher locally BEFORE reopening on fresh HTTP/3 connection.
-            let pub_2 = ledger.fence_old_and_claim_publisher();
-            if ledger.accept_publisher_frame(pub_1) {
+            let publisher_2 = ledger.fence_old_and_claim_publisher();
+            if ledger.accept_publisher_frame(publisher_1) {
                 bail!("fenced publisher epoch 1 was still accepted after fencing");
             }
 
-            // Prove fresh direct HTTP/3 connection (fresh PQ mTLS + compatible GET /health).
-            let target_2 = H3PairingDialTarget::new(
+            let target_epoch_2 = H3PairingDialTarget::new(
                 &client_ep,
                 server_signer.fingerprint(),
                 client_signer,
-                app_2.addr,
+                app_epoch_2.addr,
             )
             .with_config(H3PairingClientConfig::default().with_request_gzip(false));
-            let (conn_2, _) = timeout(
+            let (conn_epoch_2, _) = timeout(
                 OP_TIMEOUT,
-                H3PairingClient::connect_authenticated(&target_2),
+                H3PairingClient::connect_authenticated(&target_epoch_2),
             )
             .await
             .context("epoch-2 reconnect timeout")?
             .map_err(|e| anyhow!("{e}"))?;
-            let epoch_2 = ledger
-                .on_connection_established(tls_exporter_marker(conn_2.quic_connection()), false)?;
+            let epoch_2 = ledger.on_connection_established(
+                tls_exporter_marker(conn_epoch_2.quic_connection()).map_err(|e| anyhow!("{e}"))?,
+                false,
+            )?;
             if epoch_2 <= epoch_1 {
                 bail!("connection epoch did not advance monotonically");
             }
 
-            // Reopen by authoritative snapshot (accepting lower revision 1 after restart).
-            let resp_2 = conn_2
+            let resp_epoch_2 = conn_epoch_2
                 .send_pairing_request(
                     Request::get("/v1/sessions/session-a/events")
                         .body(RequestBody::new(Bytes::new()))?,
                 )
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let mut body_2 = resp_2.into_body();
-            let first_snap = timeout(OP_TIMEOUT, body_2.frame())
+            let mut stream_body_2 = resp_epoch_2.into_body();
+            let first_snap = timeout(OP_TIMEOUT, stream_body_2.frame())
                 .await
                 .context("snapshot frame timeout")?
                 .ok_or_else(|| anyhow!("snapshot stream closed"))?
@@ -2441,21 +2772,20 @@ async fn run_connection_loss_snapshot_recovery(
             {
                 bail!("unexpected post-restart snapshot payload: {text}");
             }
-            if !ledger.accept_publisher_frame(pub_2) || ledger.accept_publisher_frame(pub_1) {
+            if !ledger.accept_publisher_frame(publisher_2)
+                || ledger.accept_publisher_frame(publisher_1)
+            {
                 bail!("single-publisher epoch invariant violated");
             }
             ledger.enter_phase(InterruptionPhase::Connected)?;
-            let post_act = ActId::new().to_string();
-            if !ledger.admit_action(&post_act)? {
+            if !ledger.admit_action(&ActId::new().to_string())? {
                 bail!("controls did not re-enable after snapshot recovery");
             }
-            ledger.summary.stream_markers_checked += 1;
-            let _ = stream_1;
 
-            body_2.cancel();
-            drop(body_2);
-            conn_2.close(H3ErrorCode::H3_NO_ERROR, b"recovery done");
-            let _ = app_2.shutdown_and_verify_recovery().await?;
+            stream_body_2.cancel();
+            drop(stream_body_2);
+            conn_epoch_2.close(H3ErrorCode::H3_NO_ERROR, b"recovery done");
+            let _ = app_epoch_2.shutdown_and_verify_recovery().await?;
             Ok(recovery_ms)
         }
         .await;
@@ -2485,7 +2815,7 @@ async fn run_connection_loss_snapshot_recovery(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 6: One-stream stalls (keepalive-aware single-stream "Refreshing
+// Scenario 7: One-stream stalls (keepalive-aware single-stream "Refreshing
 // session" snapshot refresh without disrupting sibling stream)
 // ---------------------------------------------------------------------------
 
@@ -2497,7 +2827,7 @@ async fn run_one_stream_stall_keepalive_refresh(
     let mut samples = Vec::with_capacity(runs);
     let mut failures = 0usize;
     let mut markers = MarkerSummary::default();
-    let client_ep = Endpoint::client(loopback_v4()).expect("bind client UDP endpoint");
+    let client_ep = bind_udp_client_endpoint(loopback_v4()).expect("bind client UDP endpoint");
     let stall_threshold = Duration::from_millis(25);
 
     for run_idx in 0..runs {
@@ -2522,15 +2852,15 @@ async fn run_one_stream_stall_keepalive_refresh(
                 .await
                 .context("connect timeout")?
                 .map_err(|e| anyhow!("{e}"))?;
-            let exporter = tls_exporter_marker(conn.quic_connection());
+            let exporter =
+                tls_exporter_marker(conn.quic_connection()).map_err(|e| anyhow!("{e}"))?;
             let _ = ledger_a.on_connection_established(exporter, false)?;
             let _ = ledger_b.on_connection_established(exporter, false)?;
-            let pub_a_1 = ledger_a.fence_old_and_claim_publisher();
-            let pub_b_1 = ledger_b.fence_old_and_claim_publisher();
+            let publisher_a_1 = ledger_a.fence_old_and_claim_publisher();
+            let publisher_b_1 = ledger_b.fence_old_and_claim_publisher();
             ledger_a.enter_phase(InterruptionPhase::Connected)?;
             ledger_b.enter_phase(InterruptionPhase::Connected)?;
 
-            // Open both stream A and sibling stream B on the SAME direct HTTP/3 connection.
             let resp_a = conn
                 .send_pairing_request(
                     Request::get("/v1/sessions/session-a/events")
@@ -2545,19 +2875,17 @@ async fn run_one_stream_stall_keepalive_refresh(
                 )
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let mut body_a = resp_a.into_body();
-            let mut body_b = resp_b.into_body();
-            let stream_a_1 = body_a.stream_id().into_inner();
-            let stream_b_1 = body_b.stream_id().into_inner();
+            let mut stream_a = resp_a.into_body();
+            let mut stream_b = resp_b.into_body();
+            let stream_a_1_id = stream_a.stream_id().into_inner();
+            let stream_b_id = stream_b.stream_id().into_inner();
 
-            let _ = timeout(OP_TIMEOUT, body_a.frame()).await?;
-            let _ = timeout(OP_TIMEOUT, body_b.frame()).await?;
+            let _ = timeout(OP_TIMEOUT, stream_a.frame()).await?;
+            let _ = timeout(OP_TIMEOUT, stream_b.frame()).await?;
 
-            // Stall stream A (silence + zero keepalives) while sibling stream B stays alive.
             app.state.stall_session_a.store(true, Ordering::SeqCst);
-            // Drain any already-buffered frames on stream A, then observe stall timeout.
             let stall_detected = loop {
-                match timeout(stall_threshold, body_a.frame()).await {
+                match timeout(stall_threshold, stream_a.frame()).await {
                     Ok(Some(Ok(_))) => continue,
                     Err(_) => break true,
                     Ok(other) => bail!("unexpected stream A end before stall: {other:?}"),
@@ -2568,8 +2896,6 @@ async fn run_one_stream_stall_keepalive_refresh(
             }
             let refresh_start = Instant::now();
 
-            // Stream A enters "Refreshing session" (stale actions disabled on A ONLY);
-            // sibling stream B stays Connected and keeps delivering frames on same stream ID!
             ledger_a.enter_phase(InterruptionPhase::RefreshingSession)?;
             if InterruptionPhase::RefreshingSession.banner_label() != Some("Refreshing session") {
                 bail!("missing exact Refreshing session banner label");
@@ -2580,56 +2906,39 @@ async fn run_one_stream_stall_keepalive_refresh(
             if !ledger_b.admit_action(&ActId::new().to_string())? {
                 bail!("sibling stream B actions must remain enabled while A refreshes");
             }
-            let sib_frame = timeout(OP_TIMEOUT, body_b.frame())
+            let sibling_frame = timeout(OP_TIMEOUT, stream_b.frame())
                 .await
                 .context("sibling stream B stalled during A refresh")?
                 .ok_or_else(|| anyhow!("sibling stream B closed"))?
                 .map_err(|e| anyhow!("{e}"))?;
-            if sib_frame.data_ref().is_none() || !ledger_b.accept_publisher_frame(pub_b_1) {
+            if sibling_frame.data_ref().is_none() || !ledger_b.accept_publisher_frame(publisher_b_1)
+            {
                 bail!("sibling stream B failed during stream A stall");
             }
-            ledger_b.check_stream_preserved(stream_b_1, body_b.stream_id().into_inner())?;
+            ledger_b.check_stream_preserved(stream_b_id, stream_b.stream_id().into_inner())?;
 
-            // Cancel stalled stream A -> peer observes 0x10c, producer exits, and reopen snapshot on SAME connection!
-            let pub_a_2 = ledger_a.fence_old_and_claim_publisher();
-            if ledger_a.accept_publisher_frame(pub_a_1) {
+            let publisher_a_2 = ledger_a.fence_old_and_claim_publisher();
+            if ledger_a.accept_publisher_frame(publisher_a_1) {
                 bail!("fenced stream A publisher still accepted");
             }
-            body_a.cancel();
-            drop(body_a);
+            stream_a.cancel();
+            drop(stream_a);
+            await_peer_0x10c(&mut app.stream_events, None, Duration::from_secs(2)).await?;
 
-            let mut saw_0x10c = false;
-            let dl = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < dl {
-                match timeout(Duration::from_millis(25), app.stream_events.recv()).await {
-                    Ok(Some(H3StreamEvent::PeerStoppedSending { code, .. }))
-                    | Ok(Some(H3StreamEvent::LocalResetSend { code, .. }))
-                        if code == H3ErrorCode::H3_REQUEST_CANCELLED =>
-                    {
-                        saw_0x10c = true;
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    _ => break,
-                }
-            }
-            if !saw_0x10c {
-                bail!("cancelled stalled stream A did not emit 0x10c");
-            }
-
-            // Resume producer & reopen stream A on exact SAME live HTTP/3 connection.
             app.state.stall_session_a.store(false, Ordering::SeqCst);
-            let resp_a_2 = conn
+            let resp_a_refreshed = conn
                 .send_pairing_request(
                     Request::get("/v1/sessions/session-a/events")
                         .body(RequestBody::new(Bytes::new()))?,
                 )
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let mut body_a_2 = resp_a_2.into_body();
-            let stream_a_2 = body_a_2.stream_id().into_inner();
-            ledger_a.check_stream_reopened(stream_a_1, stream_a_2)?;
-            let snap = timeout(OP_TIMEOUT, body_a_2.frame())
+            let mut stream_a_refreshed = resp_a_refreshed.into_body();
+            ledger_a.check_stream_reopened(
+                stream_a_1_id,
+                stream_a_refreshed.stream_id().into_inner(),
+            )?;
+            let snap = timeout(OP_TIMEOUT, stream_a_refreshed.frame())
                 .await
                 .context("stream A refresh snapshot timeout")?
                 .ok_or_else(|| anyhow!("refreshed stream A closed"))?
@@ -2639,22 +2948,23 @@ async fn run_one_stream_stall_keepalive_refresh(
                 snap.data_ref()
                     .ok_or_else(|| anyhow!("missing snapshot bytes"))?,
             )?;
-            if !text.contains("event: snapshot") || !ledger_a.accept_publisher_frame(pub_a_2) {
+            if !text.contains("event: snapshot") || !ledger_a.accept_publisher_frame(publisher_a_2)
+            {
                 bail!("stream A did not recover with authoritative snapshot");
             }
             ledger_a.enter_phase(InterruptionPhase::Connected)?;
 
-            // Verify connection exporter unchanged for BOTH streams and sibling B still alive!
-            let exporter_after = tls_exporter_marker(conn.quic_connection());
+            let exporter_after =
+                tls_exporter_marker(conn.quic_connection()).map_err(|e| anyhow!("{e}"))?;
             let _ = ledger_a.on_connection_established(exporter_after, true)?;
             let _ = ledger_b.on_connection_established(exporter_after, true)?;
-            let _ = timeout(OP_TIMEOUT, body_b.frame()).await?;
-            ledger_b.check_stream_preserved(stream_b_1, body_b.stream_id().into_inner())?;
+            let _ = timeout(OP_TIMEOUT, stream_b.frame()).await?;
+            ledger_b.check_stream_preserved(stream_b_id, stream_b.stream_id().into_inner())?;
 
-            body_a_2.cancel();
-            body_b.cancel();
-            drop(body_a_2);
-            drop(body_b);
+            stream_a_refreshed.cancel();
+            stream_b.cancel();
+            drop(stream_a_refreshed);
+            drop(stream_b);
             conn.close(H3ErrorCode::H3_NO_ERROR, b"stall test done");
             let _ = app.shutdown_and_verify_recovery().await?;
             Ok(refresh_ms)
@@ -2685,9 +2995,7 @@ async fn run_one_stream_stall_keepalive_refresh(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 7: Seeded real-socket fault matrix (100 seeds across all 9 faults:
-// packet loss, reordering, asymmetric failure, direct route changes, blocked
-// UDP, TCP win, stale route callbacks, connection loss, one-stream stalls)
+// Scenario 8: Seeded real-socket fault matrix (100 seeds across all 9 faults)
 // ---------------------------------------------------------------------------
 
 async fn run_seeded_real_socket_fault_matrix(
@@ -2700,58 +3008,61 @@ async fn run_seeded_real_socket_fault_matrix(
     let mut failing_seeds = Vec::new();
     let mut markers = MarkerSummary::default();
     let resolver: Arc<dyn HostResolver> = Arc::new(OsHostResolver::default());
-    let client_ep = Endpoint::client(loopback_v4()).expect("bind client UDP endpoint");
+    let client_ep = bind_udp_client_endpoint(loopback_v4()).expect("bind client UDP endpoint");
+    let proxies = DirectProxies::given("", "");
+    let discovery_secret = DiscoverySecret::from_bytes([0x44; 32]);
 
     for seed in 1..=(seeds as u64) {
         let mut rng = SeededRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let profile = (seed - 1) % 9;
+        let profile = FaultProfile::for_seed(seed);
         let mut ledger = SessionMarkerLedger::default();
 
         let trial: Result<f64> = async {
             let start = Instant::now();
             match profile {
-                // 0: Packet loss over live direct HTTP/3 multipath stream
-                0 => {
-                    let loss_pct = rng.range_u64(5, 18);
+                FaultProfile::PacketLoss => {
+                    let drop_pct = rng.range_u64(10, 22);
                     let mut rig =
                         LiveMultipathRig::start(&server_id.signer, &client_id.signer, 2, seed)
                             .await?;
-                    let _ = ledger.on_connection_established(rig.exporter, false)?;
-                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
+                    let pub_epoch = ledger.fence_old_and_claim_publisher();
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
                     rig.router.set_gates(
                         0,
-                        SlotGate::Lossy { drop_pct: loss_pct },
-                        SlotGate::Lossy { drop_pct: loss_pct },
+                        SlotGate::Lossy { drop_pct },
+                        SlotGate::Lossy { drop_pct },
                     );
                     for _ in 0..5 {
                         let _ = rig.read_next_seq(Duration::from_secs(4)).await?;
-                        if !ledger.accept_publisher_frame(pub_ep) {
+                        if !ledger.accept_publisher_frame(pub_epoch) {
                             bail!("publisher marker failed under packet loss");
                         }
                     }
-                    let _ = ledger
-                        .on_connection_established(tls_exporter_marker(&rig.client_conn), true)?;
+                    let (dropped, _) = rig.router.fault_counts(0);
+                    if dropped == 0 {
+                        bail!("packet-loss router did not drop any datagrams");
+                    }
+                    let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
                     ledger.check_stream_preserved(
                         rig.stream_id.into_inner(),
                         rig.body.stream_id().into_inner(),
                     )?;
                 }
-                // 1: Packet reordering over live direct HTTP/3 stream
-                1 => {
+                FaultProfile::PacketReordering => {
                     let mut rig =
                         LiveMultipathRig::start(&server_id.signer, &client_id.signer, 2, seed)
                             .await?;
-                    let _ = ledger.on_connection_established(rig.exporter, false)?;
-                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
+                    let pub_epoch = ledger.fence_old_and_claim_publisher();
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
                     rig.router
                         .set_gates(0, SlotGate::ReorderPair, SlotGate::ReorderPair);
                     for _ in 0..5 {
                         let _ = rig.read_next_seq(Duration::from_secs(4)).await?;
-                        if !ledger.accept_publisher_frame(pub_ep) {
+                        if !ledger.accept_publisher_frame(pub_epoch) {
                             bail!("publisher marker failed under reordering");
                         }
                     }
@@ -2759,30 +3070,26 @@ async fn run_seeded_real_socket_fault_matrix(
                     if reordered == 0 {
                         bail!("reordering router did not reorder any packets");
                     }
-                    let _ = ledger
-                        .on_connection_established(tls_exporter_marker(&rig.client_conn), true)?;
+                    let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
                     ledger.check_stream_preserved(
                         rig.stream_id.into_inner(),
                         rig.body.stream_id().into_inner(),
                     )?;
                 }
-                // 2: Asymmetric one-way failure (either c2s or s2c cut on primary) with surviving backup
-                2 => {
+                FaultProfile::AsymmetricFailure => {
                     let drop_c2s = rng.chance_pct(50);
                     let mut rig =
                         LiveMultipathRig::start(&server_id.signer, &client_id.signer, 2, seed)
                             .await?;
-                    let _ = ledger.on_connection_established(rig.exporter, false)?;
-                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
+                    let pub_epoch = ledger.fence_old_and_claim_publisher();
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
-                    let (backup, _) = timeout(
+                    let (backup_route, _) = timeout(
                         OP_TIMEOUT,
-                        rig.client_coord
-                            .open_and_validate_standby(RouteDescriptor::from_remote(
-                                RouteOwner::Direct,
-                                rig.router.addr(1),
-                            )),
+                        rig.client_coord.open_and_validate_standby(
+                            RouteDescriptor::from_remote(RouteOwner::Direct, rig.router.addr(1)),
+                        ),
                     )
                     .await
                     .context("asymmetric backup validate")?
@@ -2792,61 +3099,77 @@ async fn run_seeded_real_socket_fault_matrix(
                     } else {
                         rig.router.set_gates(0, SlotGate::Open, SlotGate::Drop);
                     }
-                    let _ = timeout(OP_TIMEOUT, rig.client_coord.promote_route(backup))
+                    let _ = timeout(OP_TIMEOUT, rig.client_coord.promote_route(backup_route))
                         .await
                         .context("asymmetric promote")?
                         .map_err(|e| anyhow!("{e}"))?;
                     for _ in 0..3 {
                         let _ = rig.read_next_seq(Duration::from_secs(3)).await?;
-                        if !ledger.accept_publisher_frame(pub_ep) {
+                        if !ledger.accept_publisher_frame(pub_epoch) {
                             bail!("publisher failed on asymmetric switch");
                         }
                     }
-                    let _ = ledger
-                        .on_connection_established(tls_exporter_marker(&rig.client_conn), true)?;
+                    let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
                     ledger.check_stream_preserved(
                         rig.stream_id.into_inner(),
                         rig.body.stream_id().into_inner(),
                     )?;
                 }
-                // 3: Direct route change (2-hop address change across 3 slots, same connection & stream)
-                3 => {
+                FaultProfile::DirectRouteChange => {
+                    // Full 2-hop address change across all 3 slots (`0 -> 1 -> 2`),
+                    // proving the exact same connection & stream survive BOTH hops!
                     let mut rig =
                         LiveMultipathRig::start(&server_id.signer, &client_id.signer, 3, seed)
                             .await?;
-                    let _ = ledger.on_connection_established(rig.exporter, false)?;
-                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
+                    let pub_epoch = ledger.fence_old_and_claim_publisher();
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
-                    let (backup, _) = timeout(
+
+                    // Hop 1: slot 0 -> slot 1
+                    let (hop1_route, _) = timeout(
                         OP_TIMEOUT,
-                        rig.client_coord
-                            .open_and_validate_standby(RouteDescriptor::from_remote(
-                                RouteOwner::Direct,
-                                rig.router.addr(1),
-                            )),
+                        rig.client_coord.open_and_validate_standby(
+                            RouteDescriptor::from_remote(RouteOwner::Direct, rig.router.addr(1)),
+                        ),
                     )
                     .await
-                    .context("route change standby")?
+                    .context("hop-1 standby")?
                     .map_err(|e| anyhow!("{e}"))?;
                     rig.router.set_gates(0, SlotGate::Drop, SlotGate::Drop);
-                    let _ = timeout(OP_TIMEOUT, rig.client_coord.promote_route(backup))
+                    let _ = timeout(OP_TIMEOUT, rig.client_coord.promote_route(hop1_route))
                         .await
-                        .context("route change promote")?
+                        .context("hop-1 promote")?
                         .map_err(|e| anyhow!("{e}"))?;
                     let _ = rig.read_next_seq(Duration::from_secs(3)).await?;
-                    if !ledger.accept_publisher_frame(pub_ep) {
-                        bail!("publisher failed on direct route change");
+
+                    // Hop 2: slot 1 -> slot 2
+                    let (hop2_route, _) = timeout(
+                        OP_TIMEOUT,
+                        rig.client_coord.open_and_validate_standby(
+                            RouteDescriptor::from_remote(RouteOwner::Direct, rig.router.addr(2)),
+                        ),
+                    )
+                    .await
+                    .context("hop-2 standby")?
+                    .map_err(|e| anyhow!("{e}"))?;
+                    rig.router.set_gates(1, SlotGate::Drop, SlotGate::Drop);
+                    let _ = timeout(OP_TIMEOUT, rig.client_coord.promote_route(hop2_route))
+                        .await
+                        .context("hop-2 promote")?
+                        .map_err(|e| anyhow!("{e}"))?;
+                    let _ = rig.read_next_seq(Duration::from_secs(3)).await?;
+
+                    if !ledger.accept_publisher_frame(pub_epoch) {
+                        bail!("publisher failed across 2-hop direct route change");
                     }
-                    let _ = ledger
-                        .on_connection_established(tls_exporter_marker(&rig.client_conn), true)?;
+                    let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
                     ledger.check_stream_preserved(
                         rig.stream_id.into_inner(),
                         rig.body.stream_id().into_inner(),
                     )?;
                 }
-                // 4: Blocked UDP -> TCP fallback + "UDP didn't answer" + suppression
-                4 => {
+                FaultProfile::BlockedUdp => {
                     let tcp_srv = PqH2TcpServer::start(server_id, client_id.fingerprint()).await?;
                     let h3_app = LocalH3PairingApp::start(
                         &server_id.signer,
@@ -2856,70 +3179,93 @@ async fn run_seeded_real_socket_fault_matrix(
                         Duration::from_millis(5),
                     )?;
                     let bridge = ControllableUdpBridge::start(h3_app.addr, false, 0).await?;
-                    let suppression =
-                        Arc::new(UdpSuppressionTable::new(Duration::from_secs(300), 2));
+                    let suppression = Arc::new(UdpSuppressionTable::new(Duration::from_secs(300), 2));
                     let qcfg = DirectQuicConfig::shared(
                         Arc::new(StdMutex::new(Some(Arc::new(DirectH3Dialer::default())))),
                         Arc::clone(&suppression),
                         Arc::new(AtomicU64::new(seed)),
                     );
+                    let key = UdpSuppressionKey {
+                        network_generation: seed,
+                        server_pin: server_id.fingerprint(),
+                        udp_address: SocketAddr::new(tcp_srv.addr.ip(), bridge.client_addr.port()),
+                    };
                     let dial_limits = DirectDialLimits {
-                        direct_attempt_timeout: Duration::from_millis(80),
-                        quic_tcp_head_start: Duration::from_millis(rng.range_u64(10, 25)),
-                        late_upgrade_timeout: Duration::from_millis(30),
+                        direct_attempt_timeout: Duration::from_millis(45),
+                        quic_tcp_head_start: Duration::from_millis(rng.range_u64(10, 20)),
+                        late_upgrade_timeout: Duration::from_millis(200),
+                        allow_late_upgrade: true,
                         ..DirectDialLimits::default()
                     };
-                    let tls = PinnedTls::new(server_id.fingerprint(), client_id, None)
-                        .map_err(|e| anyhow!("{e}"))?;
-                    let client = Arc::new(PairingHttpClient::asking_over(
-                        tls,
-                        WayDialer {
-                            proxies: DirectProxies::given("", ""),
-                            relays: GivenRelays::default(),
-                            wsl: Arc::new(UnsupportedWslTransport),
-                            server: server_id.fingerprint(),
-                            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                            handshake_timeout: Duration::from_millis(70),
-                            direct_head_start: Duration::from_millis(20),
-                            direct_retry_interval: Duration::from_secs(60),
-                            keepalive: Keepalive {
-                                interval: Duration::from_secs(10),
-                                timeout: Duration::from_secs(5),
-                            },
-                            keepalive_pause: None,
-                            direct_quic: qcfg,
-                        },
-                    ));
-                    let input = StagedDialInput {
-                        unproven_direct: vec![StagedDirectWay::Ip(
-                            DirectIpEndpoint::new(
-                                tcp_srv.addr,
-                                NonZeroU16::new(bridge.client_addr.port()),
-                                IpProvenance::Automatic,
-                                DirectAddressPolicy::ALLOWING_LOOPBACK,
+                    for attempt in 0..2u32 {
+                        let rig = build_dual_dial_client(
+                            server_id.fingerprint(),
+                            client_id,
+                            tcp_srv.addr,
+                            bridge.client_addr.port(),
+                            Duration::from_millis(45),
+                            qcfg.clone(),
+                            true,
+                        )?;
+                        let mut asked = Default::default();
+                        let (_, _, carrier, _) = rig
+                            .client
+                            .carrier_staged(
+                                &rig.input,
+                                &resolver,
+                                dial_limits,
+                                &mut asked,
+                                false,
+                                None,
                             )
-                            .map_err(|e| anyhow!("{e}"))?,
-                        )],
-                        ..Default::default()
-                    };
-                    let mut asked = Default::default();
-                    let (_, _, carrier, _) = client
-                        .carrier_staged(&input, &resolver, dial_limits, &mut asked, false, None)
-                        .await
-                        .map_err(|e| anyhow!("{e:?}"))?
-                        .ok_or_else(|| anyhow!("missing fallback carrier"))?;
-                    if carrier.kind() != CarrierKind::Http2Tcp {
-                        bail!("expected TCP fallback on blocked UDP seed {seed}");
+                            .await
+                            .map_err(|e| anyhow!("{e:?}"))?
+                            .ok_or_else(|| anyhow!("missing fallback carrier"))?;
+                        ledger.record_carrier_verified(carrier.kind(), CarrierKind::Http2Tcp)?;
+                        let expected_count = attempt + 1;
+                        let expected_kind = if attempt == 0 {
+                            ConnectivityTransitionKind::Fallback
+                        } else {
+                            ConnectivityTransitionKind::UdpSuppressed
+                        };
+                        if !rig
+                            .wait_for_transition(
+                                Duration::from_millis(300),
+                                expected_kind,
+                                RemoteDiagnosticReason::UdpDidNotAnswer,
+                            )
+                            .await
+                        {
+                            bail!("production late-upgrade did not emit {expected_kind:?} on blocked UDP #{expected_count}");
+                        }
+                        if suppression.consecutive_failures(key) < expected_count
+                            && !suppression.is_suppressed(key)
+                        {
+                            bail!("production suppression did not record blocked UDP #{expected_count}");
+                        }
+                        let copy = rig
+                            .history
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .redacted_copy(Some("synthetic-peer"), 10_000);
+                        if !copy.contains(UDP_DID_NOT_ANSWER) {
+                            bail!("missing \"{UDP_DID_NOT_ANSWER}\" on blocked-UDP seed {seed}");
+                        }
+                        verify_carrier_health_and_tag(&carrier, b"tcp-ok").await?;
+                        ledger.record_stream_verified();
                     }
-                    ledger.summary.connection_markers_checked += 1;
-                    ledger.summary.stream_markers_checked += 1;
-                    ledger.summary.publisher_markers_checked += 1;
+                    if !suppression.is_suppressed(key) {
+                        bail!("blocked-UDP seed {seed} did not activate suppression");
+                    }
+                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    if !ledger.accept_publisher_frame(pub_ep) {
+                        bail!("blocked-UDP publisher check failed");
+                    }
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     tcp_srv.stop();
                     let _ = h3_app.shutdown_and_verify_recovery().await?;
                 }
-                // 5: TCP win in dial race (seeded UDP delay > head start)
-                5 => {
+                FaultProfile::TcpWin => {
                     let tcp_srv = PqH2TcpServer::start(server_id, client_id.fingerprint()).await?;
                     let h3_app = LocalH3PairingApp::start(
                         &server_id.signer,
@@ -2939,68 +3285,55 @@ async fn run_seeded_real_socket_fault_matrix(
                     let dial_limits = DirectDialLimits {
                         quic_tcp_head_start: Duration::from_millis(head_start),
                         late_upgrade_timeout: Duration::from_millis(30),
+                        allow_late_upgrade: false,
                         ..DirectDialLimits::default()
                     };
-                    let tls = PinnedTls::new(server_id.fingerprint(), client_id, None)
-                        .map_err(|e| anyhow!("{e}"))?;
-                    let client = Arc::new(PairingHttpClient::asking_over(
-                        tls,
-                        WayDialer {
-                            proxies: DirectProxies::given("", ""),
-                            relays: GivenRelays::default(),
-                            wsl: Arc::new(UnsupportedWslTransport),
-                            server: server_id.fingerprint(),
-                            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
-                            handshake_timeout: Duration::from_secs(2),
-                            direct_head_start: Duration::from_millis(20),
-                            direct_retry_interval: Duration::from_secs(60),
-                            keepalive: Keepalive {
-                                interval: Duration::from_secs(10),
-                                timeout: Duration::from_secs(5),
-                            },
-                            keepalive_pause: None,
-                            direct_quic: qcfg,
-                        },
-                    ));
-                    let input = StagedDialInput {
-                        unproven_direct: vec![StagedDirectWay::Ip(
-                            DirectIpEndpoint::new(
-                                tcp_srv.addr,
-                                NonZeroU16::new(bridge.client_addr.port()),
-                                IpProvenance::Automatic,
-                                DirectAddressPolicy::ALLOWING_LOOPBACK,
-                            )
-                            .map_err(|e| anyhow!("{e}"))?,
-                        )],
-                        ..Default::default()
-                    };
+                    let rig = build_dual_dial_client(
+                        server_id.fingerprint(),
+                        client_id,
+                        tcp_srv.addr,
+                        bridge.client_addr.port(),
+                        Duration::from_secs(2),
+                        qcfg,
+                        true,
+                    )?;
                     let mut asked = Default::default();
-                    let (_, _, carrier, _) = client
-                        .carrier_staged(&input, &resolver, dial_limits, &mut asked, false, None)
+                    let (_, _, carrier, _) = rig
+                        .client
+                        .carrier_staged(&rig.input, &resolver, dial_limits, &mut asked, false, None)
                         .await
                         .map_err(|e| anyhow!("{e:?}"))?
                         .ok_or_else(|| anyhow!("missing TCP-win carrier"))?;
-                    if carrier.kind() != CarrierKind::Http2Tcp {
-                        bail!("expected TCP win on seed {seed}, got {:?}", carrier.kind());
+                    ledger.record_carrier_verified(carrier.kind(), CarrierKind::Http2Tcp)?;
+                    verify_carrier_health_and_tag(&carrier, b"tcp-ok").await?;
+                    if tcp_srv.tag_hits.load(Ordering::SeqCst) != 1 {
+                        bail!("TCP-win seed {seed} duplicated request");
                     }
-                    ledger.summary.connection_markers_checked += 1;
-                    ledger.summary.stream_markers_checked += 1;
-                    ledger.summary.publisher_markers_checked += 1;
+                    ledger.record_stream_verified();
+                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    if !ledger.accept_publisher_frame(pub_ep) {
+                        bail!("TCP-win publisher check failed");
+                    }
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     tcp_srv.stop();
                     let _ = h3_app.shutdown_and_verify_recovery().await?;
                 }
-                // 6: Stale route callbacks while live HTTP/3 stream advances
-                6 => {
+                FaultProfile::StaleRouteCallbacks => {
                     let mut rig =
                         LiveMultipathRig::start(&server_id.signer, &client_id.signer, 2, seed)
                             .await?;
-                    let _ = ledger.on_connection_established(rig.exporter, false)?;
-                    let pub_ep = ledger.fence_old_and_claim_publisher();
+                    let _ = ledger.on_connection_established(rig.pair.exporter, false)?;
+                    let pub_epoch = ledger.fence_old_and_claim_publisher();
                     ledger.enter_phase(InterruptionPhase::Connected)?;
                     let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
+                    verify_stale_lan_browse_generation(
+                        server_id.fingerprint(),
+                        &discovery_secret,
+                        seed,
+                        &proxies,
+                    )?;
                     rig.router.set_gates(1, SlotGate::Drop, SlotGate::Drop);
-                    let (dead, _) = rig
+                    let (dead_route, _) = rig
                         .client_coord
                         .open_standby(RouteDescriptor::from_remote(
                             RouteOwner::Direct,
@@ -3009,99 +3342,125 @@ async fn run_seeded_real_socket_fault_matrix(
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
                     rig.client_coord
-                        .cancel_validation(dead)
+                        .cancel_validation(dead_route)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
                     let _ = rig.read_next_seq(Duration::from_secs(2)).await?;
-                    if !ledger.accept_publisher_frame(pub_ep) {
+                    if !ledger.accept_publisher_frame(pub_epoch) {
                         bail!("publisher failed after stale callback");
                     }
-                    let _ = ledger
-                        .on_connection_established(tls_exporter_marker(&rig.client_conn), true)?;
+                    let _ = ledger.on_connection_established(rig.current_exporter()?, true)?;
                     ledger.check_stream_preserved(
                         rig.stream_id.into_inner(),
                         rig.body.stream_id().into_inner(),
                     )?;
                 }
-                // 7: Connection loss -> single-publisher fencing + fresh HTTP/3 snapshot
-                7 => {
-                    let app_1 = LocalH3PairingApp::start(
+                FaultProfile::ConnectionLoss => {
+                    let app_epoch_1 = LocalH3PairingApp::start(
                         &server_id.signer,
                         client_id.fingerprint(),
                         seed * 2,
                         25,
                         Duration::from_millis(2),
                     )?;
-                    let app_2 = LocalH3PairingApp::start(
+                    let app_epoch_2 = LocalH3PairingApp::start(
                         &server_id.signer,
                         client_id.fingerprint(),
                         seed * 2 + 1,
                         1,
                         Duration::from_millis(2),
                     )?;
-                    let t1 = H3PairingDialTarget::new(
+                    let target_epoch_1 = H3PairingDialTarget::new(
                         &client_ep,
                         server_id.fingerprint(),
                         &client_id.signer,
-                        app_1.addr,
+                        app_epoch_1.addr,
                     )
                     .with_config(H3PairingClientConfig::default().with_request_gzip(false));
-                    let (c1, _) = H3PairingClient::connect_authenticated(&t1)
+                    let (conn_epoch_1, _) = H3PairingClient::connect_authenticated(&target_epoch_1)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    let e1 = ledger.on_connection_established(
-                        tls_exporter_marker(c1.quic_connection()),
+                    let epoch_1 = ledger.on_connection_established(
+                        tls_exporter_marker(conn_epoch_1.quic_connection())
+                            .map_err(|e| anyhow!("{e}"))?,
                         false,
                     )?;
-                    let p1 = ledger.fence_old_and_claim_publisher();
-                    c1.close(H3ErrorCode::H3_NO_ERROR, b"loss");
-                    let _ = app_1.shutdown_and_verify_recovery().await?;
-                    ledger.enter_phase(InterruptionPhase::SilentStale)?;
-                    if ledger.admit_action(&ActId::new().to_string())? {
-                        bail!("stale action admitted during loss");
-                    }
-                    let p2 = ledger.fence_old_and_claim_publisher();
-                    if ledger.accept_publisher_frame(p1) {
-                        bail!("fenced publisher p1 accepted");
-                    }
-                    let t2 = H3PairingDialTarget::new(
-                        &client_ep,
-                        server_id.fingerprint(),
-                        &client_id.signer,
-                        app_2.addr,
-                    )
-                    .with_config(H3PairingClientConfig::default().with_request_gzip(false));
-                    let (c2, _) = H3PairingClient::connect_authenticated(&t2)
-                        .await
-                        .map_err(|e| anyhow!("{e}"))?;
-                    let e2 = ledger.on_connection_established(
-                        tls_exporter_marker(c2.quic_connection()),
-                        false,
-                    )?;
-                    if e2 <= e1 {
-                        bail!("connection epoch did not advance");
-                    }
-                    let r2 = c2
+                    let publisher_1 = ledger.fence_old_and_claim_publisher();
+                    let resp_epoch_1 = conn_epoch_1
                         .send_pairing_request(
                             Request::get("/v1/sessions/session-a/events")
                                 .body(RequestBody::new(Bytes::new()))?,
                         )
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    let mut b2 = r2.into_body();
-                    let _ = timeout(OP_TIMEOUT, b2.frame()).await?;
-                    if !ledger.accept_publisher_frame(p2) {
+                    let mut stream_body_1 = resp_epoch_1.into_body();
+                    let _ = timeout(OP_TIMEOUT, stream_body_1.frame()).await?;
+
+                    conn_epoch_1.close(H3ErrorCode::H3_NO_ERROR, b"loss");
+                    let stream_1_ended = loop {
+                        match timeout(Duration::from_secs(2), stream_body_1.frame()).await {
+                            Ok(None) | Ok(Some(Err(_))) => break true,
+                            Ok(Some(Ok(_))) => continue,
+                            Err(_) => break false,
+                        }
+                    };
+                    ledger.record_stream_terminated(stream_1_ended)?;
+                    drop(stream_body_1);
+                    if !wait_until(Duration::from_secs(2), || {
+                        app_epoch_1.state.sse_a_exited.load(Ordering::SeqCst)
+                    })
+                    .await
+                    {
+                        bail!("epoch-1 SSE producer did not exit");
+                    }
+                    let _ = app_epoch_1.shutdown_and_verify_recovery().await?;
+
+                    ledger.enter_phase(InterruptionPhase::SilentStale)?;
+                    if ledger.admit_action(&ActId::new().to_string())? {
+                        bail!("stale action admitted during loss");
+                    }
+                    let publisher_2 = ledger.fence_old_and_claim_publisher();
+                    if ledger.accept_publisher_frame(publisher_1) {
+                        bail!("fenced publisher 1 accepted");
+                    }
+                    let target_epoch_2 = H3PairingDialTarget::new(
+                        &client_ep,
+                        server_id.fingerprint(),
+                        &client_id.signer,
+                        app_epoch_2.addr,
+                    )
+                    .with_config(H3PairingClientConfig::default().with_request_gzip(false));
+                    let (conn_epoch_2, _) = H3PairingClient::connect_authenticated(&target_epoch_2)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    let epoch_2 = ledger.on_connection_established(
+                        tls_exporter_marker(conn_epoch_2.quic_connection())
+                            .map_err(|e| anyhow!("{e}"))?,
+                        false,
+                    )?;
+                    if epoch_2 <= epoch_1 {
+                        bail!("connection epoch did not advance");
+                    }
+                    let resp_epoch_2 = conn_epoch_2
+                        .send_pairing_request(
+                            Request::get("/v1/sessions/session-a/events")
+                                .body(RequestBody::new(Bytes::new()))?,
+                        )
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    let mut stream_body_2 = resp_epoch_2.into_body();
+                    let _ = timeout(OP_TIMEOUT, stream_body_2.frame()).await?;
+                    if !ledger.accept_publisher_frame(publisher_2) {
                         bail!("new publisher rejected");
                     }
                     ledger.enter_phase(InterruptionPhase::Connected)?;
-                    ledger.summary.stream_markers_checked += 1;
-                    b2.cancel();
-                    drop(b2);
-                    c2.close(H3ErrorCode::H3_NO_ERROR, b"done");
-                    let _ = app_2.shutdown_and_verify_recovery().await?;
+                    ledger.record_stream_verified();
+                    stream_body_2.cancel();
+                    drop(stream_body_2);
+                    conn_epoch_2.close(H3ErrorCode::H3_NO_ERROR, b"done");
+                    let _ = app_epoch_2.shutdown_and_verify_recovery().await?;
                 }
-                // 8: One-stream stall -> "Refreshing session" + sibling undisturbed
-                _ => {
+                FaultProfile::OneStreamStall => {
                     let app = LocalH3PairingApp::start(
                         &server_id.signer,
                         client_id.fingerprint(),
@@ -3119,59 +3478,59 @@ async fn run_seeded_real_socket_fault_matrix(
                     let (conn, _) = H3PairingClient::connect_authenticated(&target)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    let exp = tls_exporter_marker(conn.quic_connection());
-                    let _ = ledger.on_connection_established(exp, false)?;
-                    let p1 = ledger.fence_old_and_claim_publisher();
-                    let ra = conn
+                    let exporter =
+                        tls_exporter_marker(conn.quic_connection()).map_err(|e| anyhow!("{e}"))?;
+                    let _ = ledger.on_connection_established(exporter, false)?;
+                    let publisher_1 = ledger.fence_old_and_claim_publisher();
+                    let resp_a = conn
                         .send_pairing_request(
                             Request::get("/v1/sessions/session-a/events")
                                 .body(RequestBody::new(Bytes::new()))?,
                         )
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    let rb = conn
+                    let resp_b = conn
                         .send_pairing_request(
                             Request::get("/v1/sessions/session-b/events")
                                 .body(RequestBody::new(Bytes::new()))?,
                         )
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    let mut ba = ra.into_body();
-                    let mut bb = rb.into_body();
-                    let sb = bb.stream_id().into_inner();
-                    let _ = timeout(OP_TIMEOUT, ba.frame()).await?;
+                    let mut stream_a = resp_a.into_body();
+                    let mut stream_b = resp_b.into_body();
+                    let stream_b_id = stream_b.stream_id().into_inner();
+                    let _ = timeout(OP_TIMEOUT, stream_a.frame()).await?;
                     app.state.stall_session_a.store(true, Ordering::SeqCst);
                     ledger.enter_phase(InterruptionPhase::RefreshingSession)?;
                     if ledger.admit_action(&ActId::new().to_string())? {
                         bail!("stale action admitted while refreshing");
                     }
-                    // Sibling still delivers live frame on same stream ID!
-                    let _ = timeout(OP_TIMEOUT, bb.frame()).await?;
-                    ledger.check_stream_preserved(sb, bb.stream_id().into_inner())?;
-                    let p2 = ledger.fence_old_and_claim_publisher();
-                    if ledger.accept_publisher_frame(p1) {
+                    let _ = timeout(OP_TIMEOUT, stream_b.frame()).await?;
+                    ledger.check_stream_preserved(stream_b_id, stream_b.stream_id().into_inner())?;
+                    let publisher_2 = ledger.fence_old_and_claim_publisher();
+                    if ledger.accept_publisher_frame(publisher_1) {
                         bail!("fenced publisher accepted");
                     }
-                    ba.cancel();
-                    drop(ba);
+                    stream_a.cancel();
+                    drop(stream_a);
                     app.state.stall_session_a.store(false, Ordering::SeqCst);
-                    let ra2 = conn
+                    let resp_a_refreshed = conn
                         .send_pairing_request(
                             Request::get("/v1/sessions/session-a/events")
                                 .body(RequestBody::new(Bytes::new()))?,
                         )
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
-                    let mut ba2 = ra2.into_body();
-                    let _ = timeout(OP_TIMEOUT, ba2.frame()).await?;
-                    if !ledger.accept_publisher_frame(p2) {
+                    let mut stream_a_refreshed = resp_a_refreshed.into_body();
+                    let _ = timeout(OP_TIMEOUT, stream_a_refreshed.frame()).await?;
+                    if !ledger.accept_publisher_frame(publisher_2) {
                         bail!("refreshed publisher rejected");
                     }
                     ledger.enter_phase(InterruptionPhase::Connected)?;
-                    ba2.cancel();
-                    bb.cancel();
-                    drop(ba2);
-                    drop(bb);
+                    stream_a_refreshed.cancel();
+                    stream_b.cancel();
+                    drop(stream_a_refreshed);
+                    drop(stream_b);
                     conn.close(H3ErrorCode::H3_NO_ERROR, b"done");
                     let _ = app.shutdown_and_verify_recovery().await?;
                 }
@@ -3185,7 +3544,7 @@ async fn run_seeded_real_socket_fault_matrix(
             Ok(ms) => samples.push(ms),
             Err(err) => {
                 eprintln!(
-                    "[FAIL] seeded_real_socket_fault_matrix seed {seed} (profile {profile}): {err:#}"
+                    "[FAIL] seeded_real_socket_fault_matrix seed {seed} ({profile:?}): {err:#}"
                 );
                 failures += 1;
                 failing_seeds.push(seed);
@@ -3206,13 +3565,14 @@ async fn run_seeded_real_socket_fault_matrix(
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 8: 10,000-seed deterministic virtual-clock simulation covering all
-// 9 fault classes, exact `<`/`==`/`>` timing boundaries, and all 4 markers
+// Scenario 9: 10,000-seed deterministic virtual-clock simulation driving REAL
+// production state machines across all 9 fault classes & `<`/`==`/`>` bounds
 // ---------------------------------------------------------------------------
 
 async fn run_seeded_10k_virtual_clock_simulation(
     sim_seeds: usize,
-    server_pin: Fingerprint,
+    server_signer: IdentitySigner,
+    client_signer: IdentitySigner,
 ) -> ScenarioReport {
     let joined = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3221,12 +3581,17 @@ async fn run_seeded_10k_virtual_clock_simulation(
             .build()
             .expect("build paused virtual-clock runtime");
         rt.block_on(async move {
+            let server_pin = server_signer.fingerprint();
+            let pre_val_fixture = PreValidationSimFixture::new(&client_signer, &server_signer)
+                .expect("build real noq-proto PreValidationSimFixture");
             let mut samples = Vec::with_capacity(sim_seeds);
             let mut failures = 0usize;
             let mut failing_seeds = Vec::new();
             let mut markers = MarkerSummary::default();
             let proxies = DirectProxies::given("", "");
             let secret = DiscoverySecret::from_bytes([0x66; 32]);
+            let origin_primary = Outlook::Remote("synthetic-desk".to_owned());
+            let origin_sibling = Outlook::Remote("synthetic-lab".to_owned());
 
             for seed in 1..=(sim_seeds as u64) {
                 let wall_start = Instant::now();
@@ -3234,98 +3599,71 @@ async fn run_seeded_10k_virtual_clock_simulation(
                 let mut ledger = SessionMarkerLedger::default();
 
                 let trial: Result<()> = async {
-                    // 1. Packet loss / reordering / pre-validation 3x credit invariant
-                    //    (2x1,200 <= 7,200; 3x1,200 <= 10,800; never 7,248!).
-                    let arriving_datagrams = rng.range_u64(1, 3);
-                    let eligible_in = arriving_datagrams * 1_200;
-                    let budget_cap = eligible_in * 3;
-                    let max_full_datagrams = budget_cap / 1_200;
-                    if max_full_datagrams * 1_200 > budget_cap
-                        || (arriving_datagrams == 2 && budget_cap != 7_200)
-                        || (arriving_datagrams == 3 && budget_cap != 10_800)
+                    // 1. REAL `noq-proto` 3x pre-validation send budget under loss,
+                    //    reordering, asymmetric zero-ACK loss, and failed-send release.
+                    let deliver_count = rng.range_u64(1, 3) as usize;
+                    let reorder = rng.chance_pct(50);
+                    let regenerate = seed % 200 == 1;
+                    let test_release = rng.chance_pct(50);
+                    let audit = pre_val_fixture
+                        .run_seed(deliver_count, reorder, regenerate, test_release)
+                        .map_err(|e| anyhow!("seed {seed} pre-validation: {e}"))?;
+                    if audit.eligible_recvd_bytes != (deliver_count as u64) * 1_200
+                        || audit.pre_validation_sent_bytes > audit.max_allowed_bytes
                     {
-                        bail!("seed {seed}: 3x pre-validation cap invariant violated");
+                        bail!("seed {seed}: unexpected pre-validation audit {audit:?}");
                     }
+                    ledger.record_connection_check();
 
-                    // 2. Asymmetric failure & direct route change: suspect-path silence
-                    //    boundary `<`, `==`, `>` 500 ms -> validated backup preserves
-                    //    connection epoch and stream ID.
-                    let suspect_ms = rng.range_u64(100, 500);
-                    let backup_survives = rng.chance_pct(70);
-                    let mut exp1 = [0u8; 32];
-                    exp1[..8].copy_from_slice(&seed.to_be_bytes());
-                    let epoch_1 = ledger.on_connection_established(exp1, false)?;
-                    let pub_1 = ledger.fence_old_and_claim_publisher();
-                    let sid_1 = 0u64;
-                    ledger.enter_phase(InterruptionPhase::Connected)?;
-                    if !ledger.accept_publisher_frame(pub_1) {
-                        bail!("seed {seed}: active publisher rejected");
+                    // 2. REAL `shaman_quic::RoutePolicy` + `ServerRouteRegistry`:
+                    //    direct route changes, policy cuts, and stale relay generation fencing.
+                    let mut route_policy = RoutePolicy::default();
+                    let relay_assoc = seed;
+                    let relay_gen_old = rng.range_u64(1, 50);
+                    let relay_gen_new = relay_gen_old + 1;
+                    route_policy.advance_relay_generation(relay_assoc, relay_gen_new);
+                    let stale_min = route_policy
+                        .stale_relay_minimum(RouteOwner::Relay {
+                            association_id: relay_assoc,
+                            generation: relay_gen_old,
+                        })
+                        .ok_or_else(|| anyhow!("seed {seed}: missing stale relay minimum"))?;
+                    if stale_min.minimum != relay_gen_new {
+                        bail!("seed {seed}: stale relay minimum mismatch {stale_min:?}");
                     }
-                    let before_suspect = suspect_ms - 1;
-                    let at_suspect = suspect_ms;
-                    if before_suspect >= suspect_ms || at_suspect < suspect_ms {
-                        bail!("seed {seed}: suspect silence boundary arithmetic");
+                    if !route_policy.is_permitted(RouteOwner::Direct) {
+                        bail!("seed {seed}: Direct route unexpectedly denied");
                     }
-                    if backup_survives {
-                        // Surviving backup MUST preserve connection and stream!
-                        let epoch_same = ledger.on_connection_established(exp1, true)?;
-                        if epoch_same != epoch_1 {
-                            bail!("seed {seed}: surviving backup changed connection epoch");
-                        }
-                        ledger.check_stream_preserved(sid_1, sid_1)?;
-                    } else {
-                        // 3. Connection loss: immediate stale-action disabling at t=0,
-                        //    Reconnecting at 1 s, Unreachable at 3 s, single-publisher
-                        //    fencing, monotonic connection epoch, zero duplicate ActId!
-                        ledger.enter_phase(InterruptionPhase::SilentStale)?;
-                        if ledger.admit_action(&format!("stale-{seed}"))? {
-                            bail!("seed {seed}: stale action admitted during SilentStale");
-                        }
-                        ledger.enter_phase(InterruptionPhase::Reconnecting)?;
-                        if InterruptionPhase::Reconnecting.banner_label() != Some("Reconnecting")
-                            || ledger.admit_action(&format!("rec-{seed}"))?
-                        {
-                            bail!("seed {seed}: Reconnecting phase invariant failed");
-                        }
-                        ledger.enter_phase(InterruptionPhase::Unreachable)?;
-                        if InterruptionPhase::Unreachable.banner_label() != Some("Unreachable")
-                            || ledger.admit_action(&format!("unreach-{seed}"))?
-                        {
-                            bail!("seed {seed}: Unreachable phase invariant failed");
-                        }
-                        let pub_2 = ledger.fence_old_and_claim_publisher();
-                        if ledger.accept_publisher_frame(pub_1) {
-                            bail!("seed {seed}: fenced publisher accepted after connection loss");
-                        }
-                        let mut exp2 = exp1;
-                        exp2[31] ^= 0xFF;
-                        let epoch_2 = ledger.on_connection_established(exp2, false)?;
-                        if epoch_2 <= epoch_1 {
-                            bail!("seed {seed}: connection epoch failed monotonicity");
-                        }
-                        let sid_2 = 4u64;
-                        ledger.check_stream_reopened(sid_1, sid_2)?;
-                        if !ledger.accept_publisher_frame(pub_2) {
-                            bail!("seed {seed}: new publisher rejected");
-                        }
-                        ledger.enter_phase(InterruptionPhase::Connected)?;
-                        let act = format!("fresh-{seed}");
-                        if !ledger.admit_action(&act)? || ledger.admit_action(&act)? {
-                            bail!("seed {seed}: fresh action admission/dedup invariant failed");
-                        }
+                    route_policy.apply_cut(PolicyCut::DisableDirect);
+                    if route_policy.is_permitted(RouteOwner::Direct) {
+                        bail!("seed {seed}: DisableDirect did not cut Direct route");
                     }
+                    let registry = ServerRouteRegistry::new(None);
+                    let direct_remote = SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, (seed % 250 + 1) as u8)),
+                        7777,
+                    );
+                    registry.register_remote(direct_remote, RouteOwner::Direct);
+                    if registry.classify(
+                        shaman_quic::RouteDescriptor::from_remote(
+                            RouteOwner::Direct,
+                            direct_remote,
+                        )
+                        .tuple,
+                    ) != Some(RouteOwner::Direct)
+                    {
+                        bail!("seed {seed}: ServerRouteRegistry failed to classify Direct route");
+                    }
+                    ledger.record_connection_check();
 
-                    // 4. Blocked UDP & TCP win: UdpSuppressionTable `<`, `==`, `>` 5-min window,
-                    //    2-failure threshold, single active retry, network-change clear.
+                    // 3. REAL `UdpSuppressionTable` (`<`, `==`, `>` virtual-clock window) +
+                    //    REAL `ConnectivityHistory` (15-min TTL `<`/`==`/`>` & `"UDP didn't answer"`).
                     let window_ms = rng.range_u64(50, 300_000);
                     let table = UdpSuppressionTable::new(Duration::from_millis(window_ms), 2);
                     let key = UdpSuppressionKey {
                         network_generation: seed,
                         server_pin,
-                        udp_address: SocketAddr::new(
-                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, (seed % 250 + 1) as u8)),
-                            7777,
-                        ),
+                        udp_address: direct_remote,
                     };
                     if table.take_dial_plan(key, true) != UdpSuppressionDecision::TryQuicFirst {
                         bail!("seed {seed}: fresh destination unexpectedly suppressed");
@@ -3344,73 +3682,213 @@ async fn run_seeded_10k_virtual_clock_simulation(
                     if table.take_dial_plan(key, true) != UdpSuppressionDecision::PreferTcpOnly {
                         bail!("seed {seed}: second dial in window did not prefer TCP only");
                     }
-                    // Advance virtual clock before (`<`), at (`==`), and past (`>`) window.
                     tokio::time::advance(Duration::from_millis(window_ms - 1)).await;
                     if !table.is_suppressed(key) {
-                        bail!("seed {seed}: suppression expired before window");
+                        bail!("seed {seed}: suppression expired before window (< boundary)");
                     }
-                    tokio::time::advance(Duration::from_millis(2)).await;
+                    tokio::time::advance(Duration::from_millis(1)).await;
                     if table.is_suppressed(key) {
-                        bail!("seed {seed}: suppression persisted past window");
+                        bail!("seed {seed}: suppression persisted at/past window (== boundary)");
                     }
-
-                    // 5. Stale route callbacks: LanDiscoveryCache browse generation fencing.
-                    let cache = LanDiscoveryCache::default();
-                    let stale_gen = cache.browse_generation();
-                    let (wake_gen, _) = cache.on_wake();
-                    if wake_gen <= stale_gen {
-                        bail!("seed {seed}: wake did not advance browse generation");
-                    }
-                    let mut n_bytes = [0u8; 16];
-                    n_bytes[..8].copy_from_slice(&seed.to_be_bytes());
-                    let nonce = DiscoveryNonce::from_bytes(n_bytes);
-                    let inst = DiscoveryInstance::for_announcement(&secret, &server_pin, nonce);
-                    let obs = ObservedLanService {
-                        instance_name: inst.encode(),
-                        tcp_port: 7777,
-                        udp_port: NonZeroU16::new(7777),
-                        addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))],
-                        interface: DiscoveryInterface {
-                            index: 1,
-                            name: "eth0".to_owned(),
-                            on_link_prefixes: vec![
-                                IpPrefix::v4(Ipv4Addr::new(192, 0, 2, 0), 24).unwrap(),
-                            ],
-                        },
-                        ttl: Duration::from_secs(60),
-                        browse_generation: stale_gen,
-                    };
-                    let matched = vec![MatchedRemoteDiscovery {
-                        remote_name: "sim-peer".to_owned(),
-                        server_pin,
-                        generation: 1,
-                        nonce,
-                        ephemeral_srv_target: inst.ephemeral_srv_target(),
-                    }];
-                    let ingest = cache.ingest_matched(
-                        &obs,
-                        &matched,
-                        DirectAddressPolicy::STANDARD,
-                        &proxies,
-                        tokio::time::Instant::now(),
+                    let mut history = ConnectivityHistory::default();
+                    history.record(
+                        "synthetic-peer",
+                        ConnectivityTransitionKind::UdpSuppressed,
+                        Some(ServingPathKind::DirectTcp),
+                        RemoteDiagnosticReason::UdpDidNotAnswer,
+                        1_000,
                     );
-                    if ingest.rejected != Some(LanCandidateRejection::StaleBrowseGeneration) {
-                        bail!("seed {seed}: stale route callback was not fenced");
+                    let before_ttl = history.redacted_copy(Some("synthetic-peer"), 1_000 + 899_999);
+                    if !before_ttl.contains(UDP_DID_NOT_ANSWER) {
+                        bail!("seed {seed}: ConnectivityHistory evicted before 15-min TTL");
+                    }
+                    let after_ttl = history.redacted_copy(Some("synthetic-peer"), 1_000 + 900_001);
+                    if after_ttl.contains(UDP_DID_NOT_ANSWER) {
+                        bail!("seed {seed}: ConnectivityHistory did not expire past 15-min TTL");
                     }
 
-                    // 6. One-stream stall boundary (`<`/`==`/`>` 30 s keepalive-aware threshold):
-                    //    stalled stream enters "Refreshing session" without affecting sibling.
-                    let stall_ms = 30_000u64;
-                    let observed_silence = stall_ms + rng.range_u64(0, 5_000);
-                    if observed_silence >= stall_ms {
-                        ledger.enter_phase(InterruptionPhase::RefreshingSession)?;
-                        if InterruptionPhase::RefreshingSession.banner_label()
-                            != Some("Refreshing session")
-                            || ledger.admit_action(&format!("stall-act-{seed}"))?
-                        {
-                            bail!("seed {seed}: Refreshing session action gate failed");
+                    // 4. REAL `LanDiscoveryCache` (`<`, `==`, `>` TTL, per-interface removal,
+                    //    stale browse generation fencing).
+                    verify_stale_lan_browse_generation(server_pin, &secret, seed, &proxies)?;
+
+                    // 5. REAL `shaman_pairing::Liveness` + `KeepalivePause` under paused virtual
+                    //    clock at exact `<`, `==`, `>` keepalive stall threshold (30 s default:
+                    //    interval 10 s + 2 * timeout 10 s), PLUS background pause suppression!
+                    let ka_interval_ms = rng.range_u64(500, 10_000);
+                    let ka_timeout_ms = rng.range_u64(500, 10_000);
+                    let keepalive = Keepalive {
+                        interval: Duration::from_millis(ka_interval_ms),
+                        timeout: Duration::from_millis(ka_timeout_ms),
+                    };
+                    let stall_bound = keepalive.interval + keepalive.timeout * 2;
+                    let (_watched, liveness) = Liveness::watch((), Preface::of_server());
+                    liveness.begun.send_replace(true);
+                    let pause = Arc::new(KeepalivePause::new());
+                    let gone_task = tokio::spawn({
+                        let liveness = Arc::clone(&liveness);
+                        let pause = Arc::clone(&pause);
+                        async move {
+                            liveness
+                                .lost_pausable(Duration::from_secs(1), keepalive, Some(pause))
+                                .await;
                         }
-                        ledger.enter_phase(InterruptionPhase::Connected)?;
+                    });
+                    tokio::task::yield_now().await;
+                    // `<` boundary: 1 ms before stall_bound -> must still be alive!
+                    tokio::time::advance(stall_bound - Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
+                    if *liveness.gone.borrow() {
+                        bail!("seed {seed}: Liveness expired before stall bound (<)");
+                    }
+                    // Background pause must suppress stall expiry even across long sleeps!
+                    pause.set_paused(true);
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(stall_bound * 2).await;
+                    tokio::task::yield_now().await;
+                    if *liveness.gone.borrow() {
+                        bail!(
+                            "seed {seed}: Liveness expired while background KeepalivePause active"
+                        );
+                    }
+                    // Resume resets stall anchor; advancing `<` stays alive, `==` fires!
+                    pause.set_paused(false);
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(stall_bound - Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
+                    if *liveness.gone.borrow() {
+                        bail!("seed {seed}: resumed Liveness expired before fresh stall bound");
+                    }
+                    tokio::time::advance(Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
+                    if !*liveness.gone.borrow() {
+                        bail!("seed {seed}: Liveness did not fire at exact stall bound (==)");
+                    }
+                    let _ = gone_task.await;
+                    ledger.record_stream_verified();
+
+                    // 6. REAL `shaman_client_model::Client` interruption & single-stream refresh
+                    //    state machine (`SilentStale` -> `Reconnecting` -> `Unreachable` ->
+                    //    `Connected` -> `RefreshingSession` isolated from sibling origin) +
+                    //    REAL `JitteredBackoff` bounds!
+                    let mut model = ClientModel::new(Workspace::directory(
+                        std::path::PathBuf::from("/synthetic-workspace"),
+                    ));
+                    let moment = Instant::now();
+                    model
+                        .apply(ClientEvent::Catalog {
+                            origin: origin_primary.clone(),
+                            event: Box::new(ManagedEvent::Recovering(RecoveryStatus {
+                                attempt: 1,
+                                retry_in: Duration::from_millis(250),
+                                unreachable: None,
+                            })),
+                            moment,
+                        })
+                        .map_err(|e| anyhow!("seed {seed} apply Recovering: {e:?}"))?;
+                    let phase_0 = model.connection().interruption_phase(&origin_primary);
+                    if phase_0 != InterruptionPhase::SilentStale
+                        || !phase_0.disables_stale_actions()
+                        || phase_0.banner_label().is_some()
+                        || !model
+                            .connection()
+                            .origins_awaiting_reconnecting()
+                            .contains(&origin_primary)
+                        || model.connection().interruption_phase(&origin_sibling)
+                            != InterruptionPhase::Connected
+                    {
+                        bail!("seed {seed}: SilentStale state mismatch ({phase_0:?})");
+                    }
+                    ledger.enter_phase(phase_0)?;
+
+                    model
+                        .apply(ClientEvent::ReconnectingElapsed(origin_primary.clone()))
+                        .map_err(|e| anyhow!("seed {seed} apply ReconnectingElapsed: {e:?}"))?;
+                    let phase_1 = model.connection().interruption_phase(&origin_primary);
+                    if phase_1 != InterruptionPhase::Reconnecting
+                        || phase_1.banner_label() != Some("Reconnecting")
+                        || !phase_1.disables_stale_actions()
+                        || !model
+                            .connection()
+                            .origins_awaiting_grace()
+                            .contains(&origin_primary)
+                    {
+                        bail!("seed {seed}: Reconnecting state mismatch ({phase_1:?})");
+                    }
+                    ledger.enter_phase(phase_1)?;
+
+                    model
+                        .apply(ClientEvent::GraceElapsed(origin_primary.clone()))
+                        .map_err(|e| anyhow!("seed {seed} apply GraceElapsed: {e:?}"))?;
+                    let phase_2 = model.connection().interruption_phase(&origin_primary);
+                    if phase_2 != InterruptionPhase::Unreachable
+                        || phase_2.banner_label() != Some("Unreachable")
+                        || !model.connection().is_unreachable(&origin_primary)
+                    {
+                        bail!("seed {seed}: Unreachable state mismatch ({phase_2:?})");
+                    }
+                    ledger.enter_phase(phase_2)?;
+
+                    let pub_1 = ledger.fence_old_and_claim_publisher();
+                    model
+                        .apply(ClientEvent::Catalog {
+                            origin: origin_primary.clone(),
+                            event: Box::new(ManagedEvent::RemoteRecovered),
+                            moment,
+                        })
+                        .map_err(|e| anyhow!("seed {seed} apply RemoteRecovered: {e:?}"))?;
+                    let phase_3 = model.connection().interruption_phase(&origin_primary);
+                    if phase_3 != InterruptionPhase::Connected || phase_3.disables_stale_actions() {
+                        bail!("seed {seed}: RemoteRecovered did not clear interruption");
+                    }
+                    ledger.enter_phase(phase_3)?;
+                    let pub_2 = ledger.fence_old_and_claim_publisher();
+                    if ledger.accept_publisher_frame(pub_1) || !ledger.accept_publisher_frame(pub_2)
+                    {
+                        bail!("seed {seed}: publisher fencing invariant failed");
+                    }
+
+                    // Single-stream stall `"Refreshing session"` isolated from sibling origin.
+                    model
+                        .apply(ClientEvent::SessionRefreshing {
+                            origin: origin_primary.clone(),
+                            refreshing: true,
+                        })
+                        .map_err(|e| anyhow!("seed {seed} apply SessionRefreshing: {e:?}"))?;
+                    let phase_refresh = model.connection().interruption_phase(&origin_primary);
+                    if phase_refresh != InterruptionPhase::RefreshingSession
+                        || phase_refresh.banner_label() != Some("Refreshing session")
+                        || !phase_refresh.disables_stale_actions()
+                        || model.connection().interruption_phase(&origin_sibling)
+                            != InterruptionPhase::Connected
+                    {
+                        bail!("seed {seed}: RefreshingSession isolation mismatch");
+                    }
+                    ledger.enter_phase(phase_refresh)?;
+                    model
+                        .apply(ClientEvent::SessionRefreshing {
+                            origin: origin_primary.clone(),
+                            refreshing: false,
+                        })
+                        .map_err(|e| anyhow!("seed {seed} clear SessionRefreshing: {e:?}"))?;
+                    if model.connection().interruption_phase(&origin_primary)
+                        != InterruptionPhase::Connected
+                    {
+                        bail!("seed {seed}: clearing SessionRefreshing did not restore Connected");
+                    }
+
+                    // Active vs idle retry backoff bounds (250 ms..5 s active; 2 s..30 s idle).
+                    let mut active_backoff = JitteredBackoff::with_seed(
+                        Duration::from_millis(250),
+                        Duration::from_secs(5),
+                        seed,
+                    );
+                    let first_active = active_backoff.next();
+                    if first_active < Duration::from_millis(125)
+                        || first_active > Duration::from_secs(5)
+                    {
+                        bail!(
+                            "seed {seed}: active JitteredBackoff out of bounds: {first_active:?}"
+                        );
                     }
 
                     Ok(())
@@ -3570,28 +4048,40 @@ async fn main() -> Result<()> {
     )
     .await;
     let s2 = run_blocked_udp_fallback_and_tcp_win(cli.runs, &server_id, &client_id).await;
-    let s3 = run_direct_route_changes_multipath(
+    let s3 = run_return_to_direct_quic(
+        cli.runs,
+        cli.return_direct_budget_ms,
+        &server_id,
+        &client_id,
+    )
+    .await;
+    let s4 = run_direct_route_changes_multipath(
         cli.runs,
         cli.surviving_backup_budget_ms,
         &server_id.signer,
         &client_id.signer,
     )
     .await;
-    let s4 =
+    let s5 =
         run_stale_route_callbacks_fencing(cli.runs, &server_id.signer, &client_id.signer).await;
-    let s5 = run_connection_loss_snapshot_recovery(
+    let s6 = run_connection_loss_snapshot_recovery(
         cli.runs,
         cli.recovery_budget_ms,
         &server_id.signer,
         &client_id.signer,
     )
     .await;
-    let s6 = run_one_stream_stall_keepalive_refresh(cli.runs, &server_id.signer, &client_id.signer)
+    let s7 = run_one_stream_stall_keepalive_refresh(cli.runs, &server_id.signer, &client_id.signer)
         .await;
-    let s7 = run_seeded_real_socket_fault_matrix(cli.seeds, &server_id, &client_id).await;
-    let s8 = run_seeded_10k_virtual_clock_simulation(cli.sim_seeds, server_id.fingerprint()).await;
+    let s8 = run_seeded_real_socket_fault_matrix(cli.seeds, &server_id, &client_id).await;
+    let s9 = run_seeded_10k_virtual_clock_simulation(
+        cli.sim_seeds,
+        server_id.signer.clone(),
+        client_id.signer.clone(),
+    )
+    .await;
 
-    let scenarios = vec![s1.report, s2, s3, s4, s5, s6, s7, s8];
+    let scenarios = vec![s1.report, s2, s3, s4, s5, s6, s7, s8, s9];
     let mut total_markers = MarkerSummary::default();
     for s in &scenarios {
         total_markers.merge(&s.markers);

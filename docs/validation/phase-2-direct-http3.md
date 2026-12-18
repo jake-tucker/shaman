@@ -34,8 +34,8 @@ All items verified before committing this report:
 | Rust toolchain | `1.99.1` |
 | QUIC / HTTP/3 stack | Maintained local `patches/rustls` (`0.23.49`), `patches/noq-proto` (`1.7.0`), `patches/noq` (`1.7.0`), in-crate `h3_noq` + `h3` `=0.0.9` |
 | Relay protocol | `unstable-2` (unchanged in Phase 2; `shaman-relay` links zero QUIC/`h3`/`noq` crates) |
-| Anonymous environment categories (executed locally) | `macOS aarch64` |
-| Pending environments | `Linux x86_64/aarch64` & `Windows x86_64/aarch64` CI/release captures; physical macOS/Linux/Windows/iPhone hardware (`#1192`) |
+| Anonymous environment categories (executed locally) | `macOS aarch64` (host Rust suites + iOS simulator suites on base `a1e460e41933`) |
+| Pending environments | `Linux x86_64/aarch64` & `Windows x86_64/aarch64` CI/release captures; iOS `duo` / Pro Max simulator passes; physical macOS/Linux/Windows/iPhone hardware (`#1192`) |
 | Recorded date (UTC) | `2026-12-18` |
 
 ---
@@ -107,6 +107,19 @@ cargo tree --locked --duplicates
 cargo run --locked --example release_baselines -- check-public-safe \
   docs/validation/phase-2-direct-http3.md \
   docs/validation/baselines/phase-2-*.json
+
+# 9. iOS simulator checks (macOS with Xcode; omit SDKROOT for iOS targets)
+env -u SDKROOT scripts/build-ios-core.sh
+env -u SDKROOT scripts/ios-test.sh pro \
+  -only-testing:ShamanUIUnitTests \
+  -only-testing:ShamanTests \
+  -only-testing:ShamanUITests/ServersTests \
+  -only-testing:ShamanUITests/UnreachableTests \
+  -only-testing:ShamanUITests/SessionTests \
+  -only-testing:ShamanUITests/DraftTests \
+  -only-testing:ShamanUITests/ColdStartTests \
+  -only-testing:ShamanUITests/RelayLoginTests
+env -u SDKROOT scripts/ios-test.sh duo -only-testing:ShamanUITests/PairingTests
 ```
 
 ---
@@ -133,38 +146,40 @@ Executed on `macOS aarch64` (Rust `1.99.1`) using real compiled binaries built f
 
 ### 6.1 Repeatable 100-consecutive-pass and seeded simulation matrix (`phase_2_verification`)
 
-Executed on `macOS aarch64` with real UDP and TCP sockets, real PQ mTLS 1.3 (`X25519MLKEM768` + ML-DSA-87), real `noq` + `h3` direct HTTP/3 (`H3PairingServer`, `H3PairingClient`, `H3Client`, `H3ServerConnection`), real `ClientMultipathCoordinator` + `ServerMultipathCoordinator`, real `DirectH3Dialer` + `PairingHttpClient` + `UdpSuppressionTable`, real `ServingHandshakeAdmission` (64 slots), real `LanDiscoveryCache` and `ConnectivityHistory`, 100 seeded real-socket fault-matrix trials, and 10,000 deterministic virtual-clock simulation trials covering **packet loss**, **packet reordering**, **asymmetric failure**, **direct route changes**, **blocked UDP**, **TCP win**, **stale route callbacks**, **connection loss**, and **one-stream stalls**. Wired into `.github/workflows/build.yml` across all five desktop CI targets (`Linux x86_64`, `Linux aarch64`, `macOS aarch64`, `Windows x86_64`, `Windows aarch64`).
+Executed on `macOS aarch64` with real UDP and TCP sockets, real PQ mTLS 1.3 (`X25519MLKEM768` + ML-DSA-87), real `noq` + `h3` direct HTTP/3 (`H3PairingServer`, `H3PairingClient`, `H3Client`, `H3ServerConnection`), real `ClientMultipathCoordinator` + `ServerMultipathCoordinator`, real `DirectH3Dialer` + `PairingHttpClient` + `UdpSuppressionTable` + `ConnectivityObserver`, real `ServingHandshakeAdmission` (64 slots) + `IdentitySigner::signing_metrics()`, real `LanDiscoveryCache` and `ConnectivityHistory`, 100 seeded real-socket fault-matrix trials, and 10,000 deterministic virtual-clock simulation trials driving real production state machines (`noq-proto` `PreValidationBudget` + `on_transmit_failed`, `RoutePolicy` + `ServerRouteRegistry`, `UdpSuppressionTable` + `ConnectivityHistory`, `LanDiscoveryCache`, `Liveness` + `KeepalivePause` under paused Tokio virtual time, `ClientModel`, and `JitteredBackoff`) across **packet loss**, **packet reordering**, **asymmetric failure**, **direct route changes**, **blocked UDP**, **TCP win**, **stale route callbacks**, **connection loss**, and **one-stream stalls**. Wired into `.github/workflows/build.yml` across all five desktop CI targets (`Linux x86_64`, `Linux aarch64`, `macOS aarch64`, `Windows x86_64`, `Windows aarch64`).
 
 | Scenario | Scope | Runs | Failures | p50 (ms) | p95 (ms) | p99 (ms) | Worst (ms) | Budget | Status |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `direct_h3_pairing_stream_controls_and_recovery` | `automated-real-sockets` | 100 | 0 | 15.515 | 17.839 | 18.942 | 24.880 | `0 failures` | **PASS** |
-| `blocked_udp_tcp_fallback_and_tcp_win` | `automated-real-sockets` | 100 | 0 | 675.165 | 679.717 | 682.733 | 684.183 | `0 failures` | **PASS** |
-| `direct_route_changes_multipath_same_stream` | `automated-real-sockets` | 100 | 0 | 5.660 | 6.808 | 6.935 | 6.971 | `< 500 ms p95` | **PASS** |
-| `stale_route_callbacks_fencing` | `automated-real-sockets` | 100 | 0 | 16.672 | 20.442 | 22.227 | 23.859 | `0 failures` | **PASS** |
-| `connection_loss_single_publisher_snapshot_recovery` | `automated-real-sockets` | 100 | 0 | 2.472 | 3.069 | 3.322 | 4.393 | `< 3,000 ms p95` | **PASS** |
-| `one_stream_stall_keepalive_refresh` | `automated-real-sockets` | 100 | 0 | 0.714 | 0.888 | 0.957 | 1.044 | `0 failures` | **PASS** |
-| `seeded_real_socket_fault_matrix` (all 9 fault classes) | `automated-seeded-real-sockets` | 100 | 0 | 19.218 | 41.425 | 44.242 | 44.505 | `0 failures` | **PASS** |
-| `seeded_10k_virtual_clock_simulation` (all 9 fault classes, `<`/`==`/`>` boundaries) | `automated-seeded-virtual-clock` | 10000 | 0 | 0.008 | 0.012 | 0.017 | 0.071 | `0 failures` | **PASS** |
+| `direct_h3_pairing_stream_controls_and_recovery` | `automated-real-sockets` | 100 | 0 | 15.532 | 17.773 | 19.379 | 25.505 | `0 failures` | **PASS** |
+| `blocked_udp_tcp_fallback_and_tcp_win` | `automated-real-sockets` | 100 | 0 | 130.797 | 136.704 | 137.945 | 142.516 | `0 failures` | **PASS** |
+| `return_to_direct_quic` | `automated-real-sockets` | 100 | 0 | 77.815 | 81.836 | 82.973 | 83.901 | `< 1,000 ms p95` | **PASS** |
+| `direct_route_changes_multipath_same_stream` | `automated-real-sockets` | 100 | 0 | 5.586 | 6.707 | 6.958 | 7.000 | `< 500 ms p95` | **PASS** |
+| `stale_route_callbacks_fencing` | `automated-real-sockets` | 100 | 0 | 16.981 | 21.058 | 22.619 | 23.131 | `0 failures` | **PASS** |
+| `connection_loss_single_publisher_snapshot_recovery` | `automated-real-sockets` | 100 | 0 | 6.512 | 10.200 | 11.039 | 12.103 | `< 3,000 ms p95` | **PASS** |
+| `one_stream_stall_keepalive_refresh` | `automated-real-sockets` | 100 | 0 | 0.690 | 0.932 | 0.988 | 0.997 | `0 failures` | **PASS** |
+| `seeded_real_socket_fault_matrix` (all 9 fault classes) | `automated-seeded-real-sockets` | 100 | 0 | 23.339 | 107.809 | 109.332 | 109.413 | `0 failures` | **PASS** |
+| `seeded_10k_virtual_clock_simulation` (all 9 fault classes, `<`/`==`/`>` boundaries) | `automated-seeded-virtual-clock` | 10000 | 0 | 0.083 | 0.735 | 1.086 | 2.324 | `0 failures` | **PASS** |
 
-- **Total Phase 2 automated trials**: `10,700` runs (`600` ordinary consecutive passes + `100` real-socket seeded fault-matrix trials + `10,000` virtual-clock seeded trials), **`0` failures**, **`0` failing seeds**.
+- **Total Phase 2 automated trials**: `10,800` runs (`700` ordinary consecutive passes + `100` real-socket seeded fault-matrix trials + `10,000` virtual-clock seeded trials), **`0` failures**, **`0` failing seeds**.
 - **Marker invariants verified across all runs and seeds**:
-  - Connection markers checked: `21,567` (preserved TLS exporter on surviving backup; monotonic connection epochs on total loss)
-  - Stream markers checked: `11,000` (preserved `H3StreamId` on multipath switch; zero sequence gaps/duplicates; isolated sibling stream on one-stream stall)
-  - Publisher markers checked: `31,448` (single active publisher per epoch; local fencing of vanished producers before reopen)
-  - Action markers checked: `68,880` (immediate stale-action disabling during `SilentStale`/`Reconnecting`/`Unreachable`/`RefreshingSession`; zero duplicate `ActId` admissions; clean re-enable after snapshot recovery)
+  - Connection markers checked: `21,778` (preserved TLS exporter on surviving backup; monotonic connection epochs on total loss; real `CarrierKind` checks across direct HTTP/3, TCP fallback, and bounded late direct QUIC upgrade)
+  - Stream markers checked: `11,122` (preserved `H3StreamId` across multipath switches; zero sequence gaps/duplicates; verified EOF/fencing on cut stream; isolated sibling stream on one-stream stall)
+  - Publisher markers checked: `43,058` (single active publisher per epoch; local fencing of vanished producers before reopen)
+  - Action markers checked: `51,944` (immediate stale-action disabling during `SilentStale`/`Reconnecting`/`Unreachable`/`RefreshingSession`; zero duplicate `ActId` admissions; clean re-enable after snapshot recovery)
   - **Total marker violations**: **`0`**
 
 ### 6.2 Useful output, controls, resource recovery, and CPU (`phase_2_verification`)
 
 | Metric | Measured (`macOS aarch64`, loopback) | Target / Expectation | Status |
 | --- | --- | --- | --- |
-| First-frame latency (direct HTTP/3 SSE) | p50 `0.344 ms` · p95 `0.475 ms` · p99 `0.494 ms` · worst `0.513 ms` | Tracked (`< 500 ms` surviving backup / `< 3,000 ms` fresh recovery) | **PASS** |
-| Control latency (prompt, approval, cancel over live HTTP/3) | p50 `0.334 ms` · p95 `0.468 ms` · p99 `0.522 ms` · worst `0.705 ms` | Tracked; zero duplicate `ActId` admission; peer-visible `0x10c` | **PASS** |
-| Useful SSE output throughput (400 frames / 114,668 B across 100 runs) | `536.7 frames/s` (`150.2 KiB/s`, paced at 2 ms synthetic frame cadence) | Zero gaps, zero duplicates, zero whole-body buffering | **PASS** |
-| Surviving-backup multipath switch to next useful frame | p50 `5.660 ms` · p95 `6.808 ms` · p99 `6.935 ms` · worst `6.971 ms` | `< 500 ms` p95 (provisional Spec #1168 budget) | **PASS** |
-| Connection-loss fresh direct HTTP/3 + snapshot recovery | p50 `2.472 ms` · p95 `3.069 ms` · p99 `3.322 ms` · worst `4.393 ms` | `< 3,000 ms` p95 (provisional Spec #1168 budget) | **PASS** |
-| Resource & permit recovery (100 consecutive checks) | `100` passed / `0` failed: `active_handshakes = 0`, `available_slots = 64`, `waiting = 0`, `active_h3_connections = 0`, `stopped_watchers = 0` | Full permit/task/watcher recovery on every run | **PASS** |
-| Harness process CPU & memory (all 10,700 trials) | user `5,269.4 ms` · sys `2,766.9 ms` · peak RSS `27,033,600 B` (`25.78 MiB`) · open FDs after run `37` | Bounded CPU, memory, and socket/FD cleanup | **PASS** |
+| First-frame latency (direct HTTP/3 SSE) | p50 `0.352 ms` · p95 `0.447 ms` · p99 `0.527 ms` · worst `0.542 ms` | Tracked (`< 500 ms` surviving backup / `< 3,000 ms` fresh recovery) | **PASS** |
+| Control latency (prompt, approval, cancel over live HTTP/3) | p50 `0.348 ms` · p95 `0.450 ms` · p99 `0.500 ms` · worst `0.584 ms` | Tracked; zero duplicate `ActId` admission; peer-visible `0x10c` | **PASS** |
+| Useful SSE output throughput (400 frames / 114,668 B across 100 runs) | `543.3 frames/s` (`152.1 KiB/s`, paced at 2 ms synthetic frame cadence) | Zero gaps, zero duplicates, zero whole-body buffering | **PASS** |
+| Surviving-backup multipath switch to next useful frame | p50 `5.586 ms` · p95 `6.707 ms` · p99 `6.958 ms` · worst `7.000 ms` | `< 500 ms` p95 (provisional Spec #1168 budget) | **PASS** |
+| Return to available direct QUIC from TCP fallback (late upgrade + `/health`) | p50 `77.815 ms` · p95 `81.836 ms` · p99 `82.973 ms` · worst `83.901 ms` | `< 1,000 ms` p95 (provisional Spec #1168 budget) | **PASS** |
+| Connection-loss fresh direct HTTP/3 + snapshot recovery | p50 `6.512 ms` · p95 `10.200 ms` · p99 `11.039 ms` · worst `12.103 ms` | `< 3,000 ms` p95 (provisional Spec #1168 budget) | **PASS** |
+| Resource & permit recovery (100 consecutive checks) | `100` passed / `0` failed: `active_handshakes = 0`, `available_slots = 64`, `waiting = 0` (from `IdentitySigner::signing_metrics()`), `active_h3_connections = 0`, `stopped_watchers = 0` | Full permit/task/watcher recovery on every run | **PASS** |
+| Harness process CPU & memory (all 10,800 trials) | user `8,441.2 ms` · sys `3,052.5 ms` · peak RSS `33,161,216 B` (`31.62 MiB`) · open FDs after run `18` | Bounded CPU, memory, and socket/FD cleanup | **PASS** |
 
 ### 6.3 Retained automated coverage matrix (Phase 2 + verified earlier Phase 1 guarantees)
 
@@ -179,8 +194,9 @@ Executed on `macOS aarch64` with real UDP and TCP sockets, real PQ mTLS 1.3 (`X2
 | Path exhaustion, spare replacement reservation, both QUIC schedulers, silent one-way failover & policy cuts | `shaman-quic::multipath_coordination` (15) | `check` (all 5 targets) | **PASS** (`15/15`) |
 | Direct TCP-first/UDP binding (`serving.udpPort`), HTTP/3-vs-TCP racing, `"UDP didn't answer"` 2-failure suppression, bounded late upgrade & cuts | `shaman-quic::direct_udp_and_racing` (8), `shaman-pairing::direct_quic_racing` (12) | `check` (all 5 targets) | **PASS** (`20/20`) |
 | Subscription recovery, single-publisher fencing, lower post-restart revisions, in-flight request preservation & lost-reply non-replay | `shaman-pairing::connection_recovery` (13) | `check` (all 5 targets) | **PASS** (`13/13`) |
-| Thin-client recovery across network/scene changes, stale callbacks, `"Refreshing session"`, and uncertain iPhone prompt duplicate protection | `shaman-thin-client::integration` (`recovery::` & `drafts::`) (22) | `check` (all 5 targets) + `ios.yml` | **PASS** (`22/22`) |
-| Repeatable Phase 2 100-pass & 10,100-seed simulation harness | `phase_2_verification --runs 100 --seeds 100 --sim-seeds 10000` | `check` (all 5 targets) | **PASS** (`10,700/10,700`) |
+| Thin-client recovery across network/scene changes, stale callbacks, `"Refreshing session"`, and uncertain iPhone prompt duplicate protection | `shaman-thin-client::integration` (`recovery::` & `drafts::`) (22) | `check` (all 5 targets) | **PASS** (`22/22`) |
+| iOS simulator unit, keychain/core, and single-device UI suites (`ShamanUIUnitTests`, `ShamanTests`, `ShamanUITests`) | `scripts/ios-test.sh pro` (`ShamanUIUnitTests`, `ShamanTests`, `ServersTests`, `UnreachableTests`, `SessionTests`, `DraftTests`, `ColdStartTests`, `RelayLoginTests`) | `ios.yml` | **PASS** (`ShamanUIUnitTests` `288/288` + `ShamanTests` + 6 `ShamanUITests` suites on base `a1e460e41`, zero `ios/` or `shaman-thin-client/` changes since; `duo` / Pro Max runs pending) |
+| Repeatable Phase 2 100-pass & 10,100-seed simulation harness | `phase_2_verification --runs 100 --seeds 100 --sim-seeds 10000` | `check` (all 5 targets) | **PASS** (`10,800/10,800`) |
 | Cross-release pairing wire schema, floor manifest & real compiled floor-151 ↔ 153 (+ 147 refusal/healing) | `shaman-pairing-wire` (`check`, `check-floor`, `binary_fixtures` (5), `floor_compatibility` (10)), `pairing_floor_harness` | `pairing-wire`, `pairing-floor`, `check` | **PASS** |
 | Earlier Phase 1 HTTP/2, strict native `MdnsSdBackend` (`SHAMAN_REQUIRE_NATIVE_MDNS=1`), invite fixtures, LAN discovery & WSL guarantees | `shaman-pairing` (`invite_v2` 17, `interactive_v1` 8, `hostname_dial` 10, `pairing_updates` 13, `phase_1_system` 8), `shaman-thin-client` `lan_discovery` (2), `shaman` (`lan_discovery::tests::` & `wsl_helpers`, 26), `phase_1_verification` | `check` (all 5 targets) | **PASS** (`99/99` nextest + `10,800/10,800` `phase_1_verification`) |
 
@@ -311,8 +327,8 @@ Always use installed release builds on isolated disposable channels (`<DISPOSABL
 ## 11. Failures, limitations, and maintainer decision
 
 - **Failures observed**:
-  - **Automated correctness, transport, recovery, interop, and relay load**: **`0` failures** across all 136 Phase 2 regression tests, 99 Phase 1 regression tests (including strict `SHAMAN_REQUIRE_NATIVE_MDNS=1`), 10,700 `phase_2_verification` trials (`0` marker violations, `100/100` resource recovery), 10,800 `phase_1_verification` trials, real compiled floor-151 ↔ 153 (+ 147 refusal/healing) `pairing_floor_harness`, and sustained 256-join `release_baselines relay-load` (`load-compare --fail-on-budget` exit `0`).
+  - **Automated correctness, transport, recovery, interop, and relay load**: **`0` failures** across all 136 Phase 2 regression tests, 99 Phase 1 regression tests (including strict `SHAMAN_REQUIRE_NATIVE_MDNS=1`), 10,800 `phase_2_verification` trials (`0` marker violations, `100/100` resource recovery), 10,800 `phase_1_verification` trials, iOS simulator suites (`ShamanUIUnitTests` 288/288, `ShamanTests`, and `ServersTests`/`UnreachableTests`/`SessionTests`/`DraftTests`/`ColdStartTests`/`RelayLoginTests` verified on base `a1e460e41` with no subsequent `ios/` or `shaman-thin-client/` edits), real compiled floor-151 ↔ 153 (+ 147 refusal/healing) `pairing_floor_harness`, and sustained 256-join `release_baselines relay-load` (`load-compare --fail-on-budget` exit `0`).
   - **Release size budget miss (pre-Phase-1 cumulative comparison)**: `release_baselines size-compare docs/validation/baselines/pre-phase-1-aarch64-apple-darwin.json docs/validation/baselines/phase-2-aarch64-apple-darwin.json --fail-on-budget` exited nonzero because `shaman` (`+14.982 MiB` vs `+5.0 MiB`) and `Shaman.app/Shaman` (`+9.202 MiB` vs `+3.0 MiB`) exceeded cumulative pre-Phase-1 budgets, while `shaman-relay` (`+80 B` vs `+2.0 MiB`) and `libshaman_thin_client.a` (`+3.748 MiB` cumulative / `+2.762 MiB` Phase 1→2 vs `+5.0 MiB`) stayed within budget. As documented in Section 7, the excess growth originates primarily from non-transport `v0.6.0` Mermaid/HTML visual features (`#1211`, `#1227`, `#1233`) merged onto `main` after Phase 1 rather than from Phase 2 QUIC; requires explicit maintainer ratification or baseline re-anchoring under [`#1192`](https://github.com/jake-tucker/shaman/issues/1192).
 - **Limitations / unrun environments**:
-  - Linux (`x86_64`, `aarch64`) and Windows (`x86_64`, `aarch64`) CI runs, non-macOS `dist` release size snapshots, Linux 8,192-connection relay scale / real-NAT simulations, and all physical hardware checks (`QN1`–`QN-SW1`, physical handoffs, blocked-UDP firewall tests, iPhone lifecycle and 1 h standby energy) remain pending CI runners and [`#1192`](https://github.com/jake-tucker/shaman/issues/1192).
+  - Linux (`x86_64`, `aarch64`) and Windows (`x86_64`, `aarch64`) CI runs, non-macOS `dist` release size snapshots, iOS `duo` / Pro Max simulator runs, Linux 8,192-connection relay scale / real-NAT simulations, and all physical hardware checks (`QN1`–`QN-SW1`, physical handoffs, blocked-UDP firewall tests, iPhone lifecycle and 1 h standby energy) remain pending CI runners and [`#1192`](https://github.com/jake-tucker/shaman/issues/1192).
 - **Maintainer ratification**: `NOT YET RATIFIED` (held by [`#1192`](https://github.com/jake-tucker/shaman/issues/1192); update only after physical evidence review and release size budget disposition).
