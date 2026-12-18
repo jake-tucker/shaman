@@ -16,6 +16,14 @@ use shaman_pairing::relay::{
     PacketDialer, PacketLeg,
     v2::{PqDialer, Stop},
 };
+use shaman_pairing::{
+    EnrollmentPhase, EnrollmentRequest, PairingProtocol, invite_v2::parse_invite_v2,
+    pq::dial_health_carried,
+};
+use shaman_quic::{
+    H3CommitOutcome, H3HealthCheckOutcome, H3PairingClient, H3PairingClientConfig,
+    H3PairingDialTarget, H3PrepareOutcome, MultipathConfig, MultipathTimings, packet::PacketRoutes,
+};
 use shaman_relay::{Admission, RelayConfig, ScriptedProvider};
 use shaman_relay_protocol::{
     Refusal, SERVER_FINGERPRINT_HEADER,
@@ -184,14 +192,102 @@ async fn bootstrap(
     relay.shutdown().await
 }
 
+// A destination window is smaller than the default verifier pool. Exercise
+// queueing separately, without changing the executable's admission limits.
+async fn verification_burst() -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use shaman_relay_protocol::{ENDPOINT_PATH, v3, v3::Frame};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    async fn reply(ws: &mut WebSocketStream<TcpStream>) -> Result<v3::RelayMessage> {
+        let frame = ws.next().await.context("proof socket closed")??;
+        v3::RelayMessage::decode(frame.to_text()?).map_err(proof)
+    }
+
+    let dir = tempfile::tempdir()?;
+    let addr = SocketAddr::from((LOCAL.0, pick_free_tcp_port()?));
+    let public = format!("http://{addr}");
+    let config = RelayConfig::new(addr, dir.path().join("relay.db"), &public)
+        .with_connection_log(std::io::sink())
+        .with_verifications_at_once(std::num::NonZeroU32::MIN);
+    let relay = shaman_relay::start(config, Arc::new(ScriptedProvider::new())).await?;
+    let signers: Vec<_> = (0..48)
+        .map(|i| deterministic_signer(IdentityKind::SoftwareMlDsa87, [i; 32]))
+        .collect();
+    // Signing can take longer than verification. Hold every signed proof
+    // until all the challenges have been answered, then flush together.
+    let ready = timeout(
+        LIMIT,
+        try_join_all(signers.iter().map(|device| async {
+            let mut request = format!("ws://{addr}{ENDPOINT_PATH}").into_client_request()?;
+            request.headers_mut().insert(
+                SERVER_FINGERPRINT_HEADER,
+                device.fingerprint().to_hex().parse()?,
+            );
+            let (mut ws, _) =
+                tokio_tungstenite::client_async(request, TcpStream::connect(addr).await?).await?;
+            let (opening, hello) = v3::Opening::start(device, &public, true);
+            ws.send(Message::Text(hello.encode().map_err(proof)?.into()))
+                .await?;
+            let (pending, signed) = opening
+                .answer(
+                    &reply(&mut ws).await?,
+                    &shaman_identity::SignContext::local(),
+                )
+                .await
+                .map_err(proof)?;
+            Ok::<_, anyhow::Error>((
+                ws,
+                pending,
+                Message::Text(signed.encode().map_err(proof)?.into()),
+            ))
+        })),
+    )
+    .await??;
+    timeout(
+        LIMIT,
+        try_join_all(
+            ready
+                .into_iter()
+                .map(|(mut ws, pending, signed)| async move {
+                    ws.send(signed).await?;
+                    ensure!(
+                        pending
+                            .finish(&reply(&mut ws).await?)
+                            .map_err(proof)?
+                            .packets()
+                    );
+                    Ok::<_, anyhow::Error>(())
+                }),
+        ),
+    )
+    .await??;
+    let stats = relay
+        .workload_metrics()
+        .context("missing workload counters")?
+        .verification;
+    println!("single verifier {}", serde_json::to_string(&stats)?);
+    ensure!(
+        stats.succeeded as usize == signers.len()
+            && stats.peak_waiting > 0
+            && stats.waiting == 0
+            && !stats.queue_delay_max.is_zero()
+    );
+    relay.shutdown().await
+}
+
 // The installed client uses ordinary system trust. Keep its synthetic
 // login on HTTP loopback and switch only the proxy's upstream process.
 async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut node = DisposableNode::new("packet", current, None, false)?;
+    let direct = SocketAddr::from((LOCAL.0, pick_free_tcp_port()?));
     std::fs::write(
         node.config_dir.join("shaman.jsonc"),
-        r#"{"serving":{"enabled":true,"listener":false}}"#,
+        json!({"serving":{"enabled":true,"listener":true,"bindAddress":LOCAL.0,"port":direct.port()}}).to_string(),
     )?;
     let api = LoopbackApi::new(node.start(LIMIT)?)?;
     let listener = TcpListener::bind(LOCAL).await?;
@@ -224,7 +320,7 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
     serve("on")?;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &public, LIMIT);
-    let (leg, stream) = timeout(LIMIT, async {
+    let (pin, first) = timeout(LIMIT, async {
         loop {
             let list = dialer
                 .list_logins(&public, &peer, LIMIT)
@@ -237,17 +333,7 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
             {
                 match packets.join(&peer, login.fingerprint).await {
                     Ok(leg) => {
-                        let stream = dialer
-                            .join(
-                                &public,
-                                &peer,
-                                login.fingerprint,
-                                LIMIT,
-                                Arc::new(Stop::default()),
-                            )
-                            .await
-                            .map_err(proof)?;
-                        break Ok::<_, anyhow::Error>((leg, stream));
+                        break Ok::<_, anyhow::Error>((login.fingerprint, leg));
                     }
                     Err(Refusal::NotWaiting) => {}
                     Err(err) => return Err(proof(err)),
@@ -258,9 +344,174 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
     })
     .await
     .context("waiting for both endpoint waits")??;
+    let issued = node.cli_json(&[
+        "serve",
+        "invite",
+        "--no-addresses",
+        "--relay",
+        &public,
+        "--json",
+    ])?;
+    let invite = parse_invite_v2(issued["invite"].as_str().context("missing invite")?)
+        .map_err(|_| anyhow!("invalid synthetic invite"))?;
+    ensure!(invite.serving_pin == pin);
+    let config = MultipathConfig::default().with_timings(
+        MultipathTimings::default()
+            .with_probe_interval(Duration::from_millis(100))
+            .with_poll_tick(Duration::from_millis(10)),
+    );
+    let (client, routes) = PacketRoutes::websocket(None)?;
+    let target = |addr| {
+        H3PairingDialTarget::new(&client, pin, &peer, addr)
+            .with_config(H3PairingClientConfig::default().with_packet_routes(routes.clone()))
+    };
+    let open = async || {
+        routes
+            .install(packets.join(&peer, pin).await.map_err(proof)?)
+            .map_err(anyhow::Error::from)
+    };
+    let mut request = EnrollmentRequest {
+        hostname: Some("fixture".into()),
+        protocol_version: shaman_protocol::PROTOCOL_VERSION,
+        offer: None,
+        phase: EnrollmentPhase::Prepare,
+    };
+    let prepare = routes.install(first)?;
+    ensure!(matches!(
+        H3PairingClient::prepare_enrolment(
+            &target(prepare.route().tuple.remote()),
+            invite.token.clone(),
+            &request
+        )
+        .await?,
+        H3PrepareOutcome::Prepared { .. }
+    ));
+    drop(prepare);
+    request.phase = EnrollmentPhase::Commit;
+    let commit = open().await?;
+    ensure!(matches!(
+        H3PairingClient::commit_enrolment(
+            &target(commit.route().tuple.remote()),
+            invite.token,
+            &request
+        )
+        .await?,
+        H3CommitOutcome::Committed { .. }
+    ));
+    drop(commit);
+    let packet = open().await?;
+    let (connection, health) =
+        H3PairingClient::connect_authenticated(&target(packet.route().tuple.remote())).await?;
+    ensure!(health.protocol_version == shaman_protocol::PROTOCOL_VERSION);
+    let (status, byte_health, _) = dial_health_carried(
+        &dialer,
+        &public,
+        pin,
+        &peer,
+        PairingProtocol::CURRENT,
+        LIMIT,
+        Default::default(),
+    )
+    .await
+    .map_err(proof)?;
+    ensure!(
+        status.is_success()
+            && byte_health.is_some_and(|h| h.protocol_version == health.protocol_version)
+    );
+    println!("authenticated health passed over HTTP/3 packets and HTTP/2 bytes");
+
+    // Each independent direct connection needs its own bilaterally validated
+    // backup. Wait for real idle probes before promoting the group together.
+    let mut group = Vec::new();
+    for _ in 0..8 {
+        let (endpoint, paths) =
+            PacketRoutes::bind(std::net::UdpSocket::bind(LOCAL)?, None, config.clone())?;
+        let direct_target = H3PairingDialTarget::new(&endpoint, pin, &peer, direct)
+            .with_config(H3PairingClientConfig::default().with_packet_routes(paths.clone()));
+        let (conn, _) = timeout(
+            LIMIT,
+            H3PairingClient::connect_authenticated(&direct_target),
+        )
+        .await
+        .context("direct health")??;
+        let backup = paths.install(packets.join(&peer, pin).await.map_err(proof)?)?;
+        let (route, path) = timeout(
+            LIMIT,
+            conn.paths()
+                .context("no path coordinator")?
+                .validate(&backup),
+        )
+        .await
+        .context("validate standby")??;
+        let stats = conn
+            .quic_connection()
+            .path_stats(path)
+            .context("missing backup")?;
+        group.push((conn, (endpoint, backup), route, path, stats));
+    }
+    println!("validated {} backups", group.len());
+    let probes = timeout(
+        LIMIT,
+        try_join_all(group.iter().map(|(conn, _, _, path, before)| async move {
+            loop {
+                let stats = conn
+                    .quic_connection()
+                    .path_stats(*path)
+                    .context("standby retired")?;
+                let count = stats.frame_tx.path_challenge - before.frame_tx.path_challenge;
+                if count >= 3 && stats.frame_rx.path_response >= before.frame_rx.path_response + 3 {
+                    ensure!(
+                        conn.paths()
+                            .unwrap()
+                            .handle
+                            .snapshot()
+                            .await?
+                            .active_primary
+                            != Some(*path)
+                    );
+                    return Ok::<_, anyhow::Error>(count);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })),
+    )
+    .await
+    .context("observe standby responses")??;
+    let started = Instant::now();
+    let times = timeout(
+        LIMIT,
+        try_join_all(group.iter().map(|(conn, _, route, path, _)| async move {
+            let id = conn.stable_id();
+            let paths = conn.paths().unwrap();
+            ensure!(paths.handle.promote_route(*route).await? == *path);
+            ensure!(matches!(
+                conn.check_health().await?,
+                H3HealthCheckOutcome::Compatible(_)
+            ));
+            ensure!(
+                conn.stable_id() == id
+                    && paths.handle.snapshot().await?.active_primary == Some(*path)
+            );
+            Ok::<_, anyhow::Error>(started.elapsed().as_micros())
+        })),
+    )
+    .await
+    .context("promote standbys")??;
+    println!(
+        "validated standby probes {} simultaneous promotion through health {}",
+        probes.iter().sum::<u64>(),
+        distribution(times)
+    );
     serve("off")?;
-    timeout(LIMIT, leg.closed()).await?;
-    drop(stream);
+    timeout(LIMIT, async {
+        while shard.status().await?["packet_associations"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("stop serving")??;
+    drop((group, packet, connection));
     node.stop()?;
     proxy.abort();
     shard.child.kill().await?;
@@ -312,7 +563,7 @@ async fn proxy(
     tls: TlsAcceptor,
     backends: [SocketAddr; 2],
     pins: [String; 2],
-    cuts: mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
+    cuts: [mpsc::Sender<tokio::sync::oneshot::Sender<()>>; 2],
 ) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -325,7 +576,7 @@ async fn proxy(
         let cuts = cuts.clone();
         tasks.spawn(async move {
             stream.set_nodelay(true)?;
-            let (mut client, mut upstream, caller) = timeout(LIMIT, async {
+            let (mut client, mut upstream, leg) = timeout(LIMIT, async {
                 let mut client = tls.accept(stream).await?;
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
@@ -333,16 +584,17 @@ async fn proxy(
                     head.push(client.read_u8().await?);
                 }
                 let pin = routing_pin(&head)?;
-                let idx = usize::from(!pins.iter().any(|v| v == pin));
+                let leg = pins.iter().position(|v| v == pin);
+                let idx = usize::from(leg.is_none());
                 let mut upstream = TcpStream::connect(backends[idx]).await?;
                 upstream.set_nodelay(true)?;
                 upstream.write_all(&head).await?;
-                Ok::<_, anyhow::Error>((client, upstream, pin == pins[0]))
+                Ok::<_, anyhow::Error>((client, upstream, leg))
             })
             .await??;
             let (close, lost) = tokio::sync::oneshot::channel();
-            if caller {
-                let _ = cuts.send(close).await;
+            if let Some(index) = leg {
+                let _ = cuts[index].send(close).await;
             }
             tokio::select! {
                 Ok(()) = lost => {}
@@ -372,6 +624,40 @@ fn distribution(mut times: Vec<u128>) -> Value {
     times.sort_unstable();
     let p = |n: usize| times[(times.len() * n).div_ceil(100) - 1];
     json!({"count":times.len(),"p50_us":p(50),"p95_us":p(95),"p99_us":p(99),"worst_us":p(100)})
+}
+
+async fn recover_leg(
+    mut lost: PacketLeg,
+    survivor: &mut PacketLeg,
+    cuts: &mut mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+    runs: u32,
+    side: &str,
+) -> Result<PacketLeg> {
+    let mut times = Vec::new();
+    let stable = survivor.association();
+    for seq in 0..runs {
+        let old = lost.recovery();
+        let cut = timeout(LIMIT, cuts.recv())
+            .await?
+            .context("proxy stopped")?;
+        let start = Instant::now();
+        cut.send(()).map_err(|_| anyhow!("lost tunnel"))?;
+        timeout(LIMIT, lost.closed()).await?;
+        ensure!(!lost.try_send(&[0]));
+        lost = timeout(LIMIT, lost.reprove()).await?.map_err(proof)?;
+        let new = lost.recovery();
+        ensure!(
+            new.association == old.association
+                && new.leg == old.leg
+                && old.generation.checked_add(1) == Some(new.generation)
+                && new.credential != old.credential
+                && survivor.association() == stable
+        );
+        timeout(LIMIT, exchange(&mut lost, survivor, seq)).await??;
+        times.push(start.elapsed().as_micros());
+    }
+    println!("{side} reproof_roundtrip {}", distribution(times));
+    Ok(lost)
 }
 
 // Compare on the same observer connection so a commit from the running
@@ -416,7 +702,9 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
     endpoint(current, bin)
         .await
         .context("release endpoint login and listing")?;
-    println!("endpoint listing passed");
+    if capacity {
+        verification_burst().await.context("verification queue")?;
+    }
     let listener = TcpListener::bind(LOCAL).await?;
     let address = format!("https://{}", listener.local_addr()?);
     let (tls, dialer) = tls()?;
@@ -444,13 +732,14 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
     let mut isolated = Shard::start(bin, dirs[1].path(), &address, second).await?;
     let mut db = diesel::SqliteConnection::establish(shard.db.to_str().context("database path")?)?;
     let before = data_version(&mut db)?;
-    let (cuts, mut rx) = mpsc::channel(4);
+    let (call, mut caller_cuts) = mpsc::channel(2);
+    let (serve, mut serving_cuts) = mpsc::channel(2);
     let task = tokio::spawn(proxy(
         listener,
         tls,
         [backend, second],
         [caller.fingerprint().to_hex(), server.fingerprint().to_hex()],
-        cuts,
+        [call, serve],
     ));
     let packets = PacketDialer::new(&dialer, &address, LIMIT);
     let _other = packets.wait(&other).await.map_err(proof)?;
@@ -459,37 +748,25 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
         Err(Refusal::LoginNeeded)
     ));
     let mut wait = packets.wait(&server).await.map_err(proof)?;
+    // The first serving tunnel is the independent standing wait. Never
+    // close it when interrupting one of the accepted data connections.
+    drop(
+        timeout(LIMIT, serving_cuts.recv())
+            .await?
+            .context("missing wait tunnel")?,
+    );
     ensure!(matches!(
         packets.join(&other, server.fingerprint()).await,
         Err(Refusal::UnknownServer)
     ));
-    let mut join = async || {
-        tokio::try_join!(packets.join(&caller, server.fingerprint()), async {
-            packets.accept(&server, wait.reach().await?).await
-        })
-        .map_err(proof)
-    };
     let idle = shard.resources()?;
-    let (mut a, mut b) = join().await?;
-    let mut times = Vec::new();
-    for seq in 0..runs {
-        let old = a.recovery();
-        let cut = timeout(LIMIT, rx.recv()).await?.context("proxy stopped")?;
-        let start = Instant::now();
-        cut.send(()).map_err(|_| anyhow!("lost tunnel"))?;
-        timeout(LIMIT, a.closed()).await?;
-        ensure!(!a.try_send(&[0]));
-        a = timeout(LIMIT, a.reprove()).await?.map_err(proof)?;
-        ensure!(
-            a.recovery().association == old.association
-                && a.recovery().generation > old.generation
-                && a.recovery().credential != old.credential
-        );
-        timeout(LIMIT, exchange(&mut a, &mut b, seq)).await??;
-        times.push(start.elapsed().as_micros());
-    }
-    drop(rx);
-    println!("reproof_roundtrip {}", distribution(times));
+    let (a, mut b) = tokio::try_join!(packets.join(&caller, server.fingerprint()), async {
+        packets.accept(&server, wait.reach().await?).await
+    })
+    .map_err(proof)?;
+    let mut a = recover_leg(a, &mut b, &mut caller_cuts, runs, "caller").await?;
+    let b = recover_leg(b, &mut a, &mut serving_cuts, runs, "serving").await?;
+    drop((caller_cuts, serving_cuts));
     let (mut bytes, _) = dialer.open(&address, &server, LIMIT).await.map_err(proof)?;
     bytes.say(&ServerMessage::Wait).await.map_err(proof)?;
     ensure!(matches!(
@@ -520,9 +797,32 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
     let mut legs = vec![(a, b)];
     let mut opening = vec![];
     while legs.len() < 255 {
+        // Issue a full destination window before accepting. Proof completion
+        // order is independent on each leg, so match by association only.
+        let width = (255 - legs.len()).min(shaman_relay::JOINS_ASKED_PER_SERVER);
         let start = Instant::now();
-        legs.push(join().await?);
-        opening.push(start.elapsed().as_micros());
+        let calls = try_join_all((0..width).map(|_| async {
+            let leg = packets.join(&caller, server.fingerprint()).await?;
+            Ok::<_, Refusal>((leg, start.elapsed().as_micros()))
+        }));
+        let accepts = async {
+            let mut handles = Vec::new();
+            for _ in 0..width {
+                handles.push(wait.reach().await?);
+            }
+            try_join_all(handles.into_iter().map(|h| packets.accept(&server, h))).await
+        };
+        let (calls, mut accepted) = timeout(LIMIT, async { tokio::try_join!(calls, accepts) })
+            .await?
+            .map_err(proof)?;
+        for (leg, elapsed) in calls {
+            let index = accepted
+                .iter()
+                .position(|peer| peer.association().0 == leg.association().0)
+                .context("missing serving leg")?;
+            legs.push((leg, accepted.swap_remove(index)));
+            opening.push(elapsed);
+        }
     }
     ensure!(matches!(
         packets.join(&caller, server.fingerprint()).await,
@@ -542,7 +842,7 @@ pub async fn run(current: &Path, bin: &Path, runs: u32, capacity: bool) -> Resul
     ensure!(
         active["packet_associations"] == 255
             && active["byte_joins"] == 1
-            && active["recoveries"] == runs
+            && active["recoveries"] == 2 * u64::from(runs)
             && active["udp"]["endpoint"].is_null()
     );
     ensure!(isolated.status().await?["packet_associations"] == 0);
