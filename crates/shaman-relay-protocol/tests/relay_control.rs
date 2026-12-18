@@ -176,6 +176,13 @@ fn phase_three_ignores_remote_formats_and_never_issues_keys() {
 mod wire;
 
 fn joined(a: &IdentitySigner) -> (Control, Control, Recovery) {
+    let ((client, caller, recovery), _) = both_legs(a);
+    (client, caller, recovery)
+}
+
+type JoinedLeg = (Control, Control, Recovery);
+
+fn both_legs(a: &IdentitySigner) -> (JoinedLeg, JoinedLeg) {
     let b = &all_deterministic_signers([40; 32])[1];
     let (mut client, mut caller) = open(a, true, true);
     let (_, mut wait) = open(b, true, true);
@@ -209,7 +216,7 @@ fn joined(a: &IdentitySigner) -> (Control, Control, Recovery) {
         panic!()
     };
     assert!(recovery.association == other.association && recovery.credential != other.credential);
-    (client, caller, recovery)
+    ((client, caller, recovery), (serving, accept, other))
 }
 
 #[test]
@@ -436,3 +443,35 @@ fn login_needed_keeps_the_proven_socket_open_for_login() {
         .unwrap();
     }
 }
+
+#[test]
+fn udp_staging_requires_mutual_opt_in_on_that_socket() {
+    let [a, ..] = all_deterministic_signers([7; 32]);
+    let (mut endpoint, mut relay, _) = joined(&a);
+    for (local, remote, expected) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (true, true, Some(1)),
+    ] {
+        endpoint.stage_udp(local).unwrap();
+        relay.stage_udp(remote).unwrap();
+        let offer = S::Offer {
+            formats: endpoint.formats(),
+        };
+        endpoint.server(&offer).unwrap();
+        relay.server(&offer).unwrap();
+        let S::Offer { formats } = offer else {
+            unreachable!()
+        };
+        let select = relay.selection(&formats);
+        relay.relay(&select).unwrap();
+        endpoint.relay(&select).unwrap();
+        assert_eq!(endpoint.selected(), expected);
+        assert_eq!(relay.selected(), expected);
+        assert!(endpoint.permits_binary(1200));
+    }
+}
+
+#[path = "relay_control/udp.rs"]
+mod udp;

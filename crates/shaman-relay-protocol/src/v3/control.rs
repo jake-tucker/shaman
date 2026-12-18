@@ -1,6 +1,8 @@
 use super::{RelayMessage as R, ServerMessage as S, *};
 
 use std::time::Instant;
+mod udp;
+pub use udp::*;
 
 pub const MAX_PACKET_LEN: usize = 1200;
 
@@ -21,6 +23,8 @@ pub struct Control {
     side: Side,
     pub(super) packets: bool,
     identity: Fingerprint,
+    // Relay only. The accepting endpoint need not know the caller's pin.
+    peer: Option<Fingerprint>,
     address: String,
     pub(super) logged_in: bool,
     phase: Phase,
@@ -54,6 +58,7 @@ enum Phase {
 #[derive(Default)]
 struct Active {
     udp: formats::Negotiation,
+    traffic: Option<Box<udp::Traffic>>,
     server_ping: Option<u64>,
     relay_ping: Option<u64>,
 }
@@ -66,6 +71,7 @@ impl Control {
             side,
             packets,
             identity,
+            peer: None,
             address: relay.into(),
             logged_in: false,
             phase: Fresh,
@@ -81,7 +87,7 @@ impl Control {
         if let Joined(_, active) = &mut self.phase {
             return match message {
                 S::Offer { formats } => active.udp.offer(self.side, formats),
-                S::Withdraw { format } => active.udp.withdraw(self.side, Side::Server, *format),
+                S::Withdraw { format } => active.withdraw(self.side, Side::Server, *format),
                 S::Rekey { serial } => active.udp.rekey(self.side, *serial),
                 S::PacketRelease => {
                     self.phase = Releasing;
@@ -171,12 +177,25 @@ impl Control {
                 return active.udp.select(self.side, formats, *selected);
             }
             (Joined(_, active), R::Withdraw { format }) => {
-                return active.udp.withdraw(self.side, Side::Relay, *format);
+                return active.withdraw(self.side, Side::Relay, *format);
             }
-            (Joined(_, active), R::Credentials { grant })
+            (Joined(owner, active), R::Credentials { grant })
                 if self.address.starts_with("https://") =>
             {
-                return active.udp.issue(self.side, grant);
+                // Only UdpRoutes::issue can install a relay route.
+                if self.side == Side::Relay && grant.format == UDP_FORMAT {
+                    return Err(Refusal::Unexpected);
+                }
+                let result = active.udp.issue(self.side, grant)?;
+                if result == Apply && grant.format == UDP_FORMAT {
+                    active.traffic = Some(Box::new(udp::Traffic::endpoint(
+                        &self.address,
+                        self.identity,
+                        owner,
+                        grant,
+                    )));
+                }
+                return Ok(result);
             }
             (Joined(_, active), R::Ping { id }) => return ping(&mut active.relay_ping, *id),
             (Joined(_, active), R::Pong { id }) => return pong(&mut active.server_ping, *id),
@@ -269,6 +288,8 @@ impl Control {
             credential: random_token()?,
             ..caller
         };
+        self.peer = Some(other.identity);
+        other.peer = Some(self.identity);
         self.phase = Matched(caller);
         other.phase = Matched(serving);
         Ok((
@@ -314,8 +335,36 @@ impl Control {
             ..*old
         };
         self.phase = Closed;
+        fresh.peer = self.peer;
         fresh.phase = Replacing(recovery);
         Ok(R::PacketRecovered { recovery })
+    }
+
+    /// Internal staging only. Reconfigure between negotiations, after
+    /// withdrawing any selection on this proven socket.
+    pub fn stage_udp(&mut self, enable: bool) -> Result<(), Refusal> {
+        let Joined(_, active) = &mut self.phase else {
+            return Err(Refusal::Unexpected);
+        };
+        if enable && !self.address.starts_with("https://") {
+            return Err(Refusal::Unexpected);
+        }
+        active.udp.stage(enable)
+    }
+
+    pub fn formats(&self) -> Formats {
+        match &self.phase {
+            Joined(_, active) => Formats::local(active.udp.enabled),
+            _ => Formats::default(),
+        }
+    }
+
+    pub fn selection(&self, offer: &Formats) -> R {
+        let formats = self.formats();
+        R::Select {
+            selected: formats.select(offer),
+            formats,
+        }
     }
 
     /// A selection still needs fresh credentials and address validation.
