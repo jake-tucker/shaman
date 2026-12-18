@@ -4,7 +4,7 @@
     "protocol_floor": 151,
     "protocol_version": 151,
     "package_version": "0.5.17",
-    "revision": "HEAD",
+    "revision": "fbb388693b92775879aaf8bb1d280910126721d2",
     "toolchain": "1.99.1",
     "cargo_lock_sha256": "771f7773eced37cd6617f24bfcf917750d9b5a9b4f44078d7fc03130b8a46df2",
     "build_command": [

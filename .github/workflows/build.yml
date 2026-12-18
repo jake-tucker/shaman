@@ -367,22 +367,26 @@ jobs:
         # Build the test harnesses and skip linking the examples. Clippy checks all targets above.
         run: cargo nextest run --locked --tests --no-fail-fast --target "$TARGET"
 
-      # Explicitly require the QUIC dependency, HTTP/3 adapter, real pairing application parity,
-      # multipath coordination, direct UDP binding + HTTP/3-vs-TCP racing, and direct HTTP/3
-      # integration regressions (separate Initial/Retry suite, exact encryption-level forwarding,
-      # 16-strategy matrix, non-blocking signing suspension + shared TCP/QUIC admission under held
-      # signers, full pre-validation 3x send budget enforcement under loss/Retry/migration/failed
-      # sends, maintained h3-noq HTTP/3 streaming + immediate H3_REQUEST_CANCELLED / code-zero
-      # regression, real Axum/Tower pairing application parity + enrolment + revocation + posture
-      # ceilings + compression + load cleanup, coordinated multipath reservation + scheduler
-      # failover + policy cuts + sequenced HTTP/3 continuity, and real TCP-first/UDP binding +
-      # serving.udpPort + HTTP/3-vs-TCP racing + bounded late upgrade + UDP suppression +
-      # proxy/isolation/cuts) on every platform (#1181, #1182, #1183, #1184, #1185, #1186, #1189, #1190).
-      - name: Verify QUIC TLS, signing, pre-validation budget, HTTP/3 pairing application, multipath, and direct UDP racing regressions
+      # Explicitly require the Phase 2 direct HTTP/3 regression suites across all five desktop
+      # targets: startup & encryption levels (`stock_failures_and_validation`, `security_and_facts`),
+      # 16x2 identity/cipher matrix (`strategy_suite_matrix`), gated non-blocking signing & shared
+      # admission (`suspended_signing_and_admission`), pre-send 3x credit (`pre_validation_budget_and_loss`),
+      # HTTP/3 streams & cancellation (`h3_streams_and_cancellation`), live permissions & stale
+      # enrolment (`h3_pairing_application`), path exhaustion & both multipath schedulers
+      # (`multipath_coordination`), direct UDP/racing (`direct_udp_and_racing`, `direct_quic_racing`),
+      # subscription recovery & single-publisher fencing (`connection_recovery`), and thin-client
+      # recovery + uncertain-prompt duplicate safety (`shaman-thin-client` `recovery::` / `drafts::`)
+      # (#1180-#1191).
+      - name: Verify Phase 2 direct HTTP/3, multipath, recovery, and thin-client regressions
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E 'package(shaman-quic) & (binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation) | binary(h3_pairing_application) | binary(multipath_coordination) | binary(direct_udp_and_racing))'
+            -E '(package(shaman-quic) & (binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation) | binary(h3_pairing_application) | binary(multipath_coordination) | binary(direct_udp_and_racing))) | (package(shaman-pairing) & (binary(connection_recovery) | binary(direct_quic_racing))) | (package(shaman-thin-client) & binary(integration) & (test(/^recovery::/) | test(/^drafts::/)))'
+
+      - name: Run repeatable Phase 2 direct HTTP/3 verification and seeded simulation harness
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          cargo run --locked --target "$TARGET" --example phase_2_verification -- --runs 100 --seeds 100 --sim-seeds 10000 --markdown
 
       # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
       # combinations plus all unstable-2 relay proof tests on every platform.
