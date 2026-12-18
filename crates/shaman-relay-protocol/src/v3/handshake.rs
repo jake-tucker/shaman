@@ -1,7 +1,6 @@
 //! Each step consumes the preceding one. The endpoint supplies its configured
 //! address independently. The relay supplies its own address and opening header.
 use super::*;
-use ring::rand::{SecureRandom, SystemRandom};
 use shaman_identity::{IdentitySigner, SignContext, SignError};
 
 pub struct Opening<'a> {
@@ -126,10 +125,7 @@ impl Challenge {
         if header.and_then(|h| Fingerprint::from_hex(h).ok()) != Some(identity.fingerprint()) {
             return Err(Refusal::Unexpected);
         }
-        let mut nonce = [0; crate::NONCE_LEN];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| Refusal::Unavailable)?;
+        let nonce = random_bytes::<{ crate::NONCE_LEN }>()?;
         let transcript =
             proof_message(VERSION, address, &nonce, &identity).map_err(|_| Refusal::Unexpected)?;
         let control = Control::new(

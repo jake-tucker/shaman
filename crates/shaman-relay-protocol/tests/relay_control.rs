@@ -30,6 +30,23 @@ use futures_executor::block_on;
 use shaman_identity::{IdentitySigner, SignContext};
 
 fn open(signer: &IdentitySigner, offered: bool, enabled: bool) -> (Control, Control) {
+    open_with_login(
+        signer,
+        offered,
+        enabled,
+        Some(Account {
+            provider: "test".into(),
+            username: "fixture".into(),
+        }),
+    )
+}
+
+fn open_with_login(
+    signer: &IdentitySigner,
+    offered: bool,
+    enabled: bool,
+    login: Option<Account>,
+) -> (Control, Control) {
     let (opening, hello) = Opening::start(signer, ADDRESS, offered);
     let (issued, challenge) = Challenge::issue(
         ADDRESS,
@@ -41,10 +58,7 @@ fn open(signer: &IdentitySigner, offered: bool, enabled: bool) -> (Control, Cont
     let (pending, proof) = block_on(opening.answer(&challenge, &SignContext::local())).unwrap();
     let verified = issued.verify(&proof).unwrap();
     assert_eq!(verified.identity(), signer.identity());
-    let (relay, proven) = verified.proven(Some(Account {
-        provider: "test".into(),
-        username: "fixture".into(),
-    }));
+    let (relay, proven) = verified.proven(login);
     let endpoint = pending.finish(&proven).unwrap();
     (endpoint, relay)
 }
@@ -179,7 +193,7 @@ fn joined(a: &IdentitySigner) -> (Control, Control, Recovery) {
         panic!()
     };
     for c in [&mut serving, &mut accept] {
-        c.server(&S::PacketAccept { join }).unwrap()
+        c.server(&S::PacketAccept { join }).unwrap();
     }
     let (outgoing, incoming) = caller.accept(&mut accept).unwrap();
     for c in [&mut client, &mut caller] {
@@ -400,5 +414,25 @@ fn challenge_checks_the_last_pin_byte_before_proof_and_never_reuses_a_nonce() {
             Challenge::issue(ADDRESS, Some(&pin), &bad, true),
             Err(Refusal::UnsupportedKey)
         ));
+    }
+}
+
+#[test]
+fn login_needed_keeps_the_proven_socket_open_for_login() {
+    let [signer, ..] = all_deterministic_signers([15; 32]);
+    let (endpoint, relay) = open_with_login(&signer, true, true, None);
+    for mut leg in [endpoint, relay] {
+        for request in [S::ListLogins, S::Wait] {
+            assert_eq!(leg.server(&request), Err(Refusal::LoginNeeded));
+            leg.relay(&R::Refused {
+                refusal: Refusal::LoginNeeded,
+                message: String::new(),
+            })
+            .unwrap();
+        }
+        leg.server(&S::BeginLogin {
+            hostname: "fixture".into(),
+        })
+        .unwrap();
     }
 }

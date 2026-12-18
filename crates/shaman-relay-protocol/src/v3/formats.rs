@@ -2,6 +2,7 @@
 //! Withdrawing clears the current keys and requires a new offer. Neither
 //! carrier selection nor credential issue proves a path usable.
 use super::*;
+use Disposition::{Apply, Ignore};
 use std::num::NonZeroU16;
 
 /// No carrier is implemented or enabled in phase three.
@@ -46,13 +47,17 @@ pub(super) struct Negotiation {
     selected: Option<u8>,
     serial: u64,
     keys: Option<[Token<32>; 2]>,
-    rotating: bool,
+    // Highest request already seen, or the serial before this selection.
+    last_rekey: u64,
+    // Only a local withdrawal can cross messages from the opposite direction.
+    // Keep the id without retaining any keys until the peer catches up.
+    withdrawn: Option<u8>,
     #[cfg(test)]
     pub(super) enabled: &'static [u8],
 }
 
 impl Negotiation {
-    fn local(&self, formats: &Formats) -> bool {
+    fn all_enabled(&self, formats: &Formats) -> bool {
         #[cfg(test)]
         let enabled = self.enabled;
         #[cfg(not(test))]
@@ -64,15 +69,20 @@ impl Negotiation {
         self.selected
     }
 
-    pub(super) fn offer(&mut self, side: Side, formats: &Formats) -> Result<(), Refusal> {
+    pub(super) fn offer(&mut self, side: Side, formats: &Formats) -> Result<Disposition, Refusal> {
         if self.offer.is_some()
             || self.selected.is_some()
-            || (side == Side::Server && !self.local(formats))
+            || (side == Side::Server && !self.all_enabled(formats))
         {
             return Err(Refusal::Unexpected);
         }
+        // An endpoint offer follows every earlier endpoint request. A relay
+        // reply can still cross that offer until the endpoint sees Select.
+        if side == Side::Relay {
+            self.withdrawn = None;
+        }
         self.offer = Some(formats.clone());
-        Ok(())
+        Ok(Apply)
     }
 
     pub(super) fn select(
@@ -80,49 +90,80 @@ impl Negotiation {
         side: Side,
         formats: &Formats,
         selected: Option<u8>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Disposition, Refusal> {
         let offer = self.offer.as_ref().ok_or(Refusal::Unexpected)?;
-        if (side == Side::Relay && !self.local(formats)) || formats.select(offer) != selected {
+        if (side == Side::Relay && !self.all_enabled(formats)) || formats.select(offer) != selected
+        {
             return Err(Refusal::Unexpected);
         }
         self.offer = None;
+        self.withdrawn = None;
+        self.last_rekey = self.serial;
         self.selected = selected;
-        Ok(())
+        Ok(Apply)
     }
 
-    pub(super) fn issue(&mut self, grant: &Credentials) -> Result<(), Refusal> {
+    pub(super) fn issue(
+        &mut self,
+        side: Side,
+        grant: &Credentials,
+    ) -> Result<Disposition, Refusal> {
+        if self.serial.checked_add(1) != Some(grant.serial.get()) || !grant.valid() {
+            return Err(Refusal::Unexpected);
+        }
+        if side == Side::Server && self.withdrawn == Some(grant.format) {
+            // The relay spent this serial before it saw our withdrawal.
+            self.serial = grant.serial.get();
+            return Ok(Ignore);
+        }
         let keys = [grant.to_relay, grant.to_endpoint];
         if self.selected != Some(grant.format)
-            || self.serial.checked_add(1) != Some(grant.serial.get())
             || self
                 .keys
                 .is_some_and(|old| keys.iter().any(|key| old.contains(key)))
-            || !grant.valid()
         {
             return Err(Refusal::Unexpected);
         }
         self.serial = grant.serial.get();
         self.keys = Some(keys);
-        self.rotating = false;
-        Ok(())
+        Ok(Apply)
     }
 
-    pub(super) fn rekey(&mut self, serial: NonZeroU64) -> Result<(), Refusal> {
-        if self.keys.is_none() || self.serial != serial.get() || self.rotating {
+    pub(super) fn rekey(&mut self, side: Side, serial: NonZeroU64) -> Result<Disposition, Refusal> {
+        let requested = serial.get();
+        if requested <= self.last_rekey || requested > self.serial {
             return Err(Refusal::Unexpected);
         }
-        self.rotating = true;
-        Ok(())
+        // Requests arrive in order. A proactive rotation or our withdrawal
+        // may already have retired the keys the endpoint still knew.
+        let disposition = if self.keys.is_some() && requested == self.serial {
+            Apply
+        } else if side == Side::Relay && (self.keys.is_some() || self.withdrawn.is_some()) {
+            Ignore
+        } else {
+            return Err(Refusal::Unexpected);
+        };
+        self.last_rekey = requested;
+        Ok(disposition)
     }
 
-    pub(super) fn withdraw(&mut self, format: u8) -> Result<(), Refusal> {
+    pub(super) fn withdraw(
+        &mut self,
+        side: Side,
+        sender: Side,
+        format: u8,
+    ) -> Result<Disposition, Refusal> {
+        if side != sender && self.withdrawn == Some(format) {
+            self.withdrawn = None;
+            return Ok(Ignore);
+        }
         if self.selected != Some(format) {
             return Err(Refusal::Unexpected);
         }
+        self.withdrawn = (side == sender).then_some(format);
         self.selected = None;
         self.keys = None;
-        self.rotating = false;
-        Ok(())
+        Ok(Apply)
     }
 }
 

@@ -144,3 +144,54 @@ fn captured_signatures_verify_only_for_the_pinned_transcript() {
     }
     assert!(lines.next().is_none());
 }
+
+#[test]
+fn unsupported_protocol_takes_precedence_over_an_oversized_identity() {
+    let hello = |version| {
+        let text = serde_json::to_string(&S::Hello {
+            versions: vec![version],
+            identity: Bytes(vec![0; v2::MAX_IDENTITY_LEN + 1]),
+            packets: false,
+        })
+        .unwrap();
+        Challenge::issue(ADDRESS, None, &S::decode(&text).unwrap(), true)
+            .err()
+            .unwrap()
+    };
+    assert_eq!(
+        hello(v2::VERSION),
+        Refusal::VersionNotSupported {
+            versions: SPOKEN.to_vec(),
+            behind: Side::Server,
+        }
+    );
+    assert_eq!(hello(VERSION), Refusal::UnsupportedKey);
+}
+
+#[test]
+fn malformed_credentials_never_reach_negotiation() {
+    use serde_json::json;
+    let line = RELAY
+        .lines()
+        .find(|line| line.starts_with(r#"{"type":"credentials","#))
+        .unwrap();
+    let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+    // Four legal labels whose separators bring the name to 254 bytes.
+    let long_host = "a".repeat(62) + &format!(".{}", "b".repeat(63)).repeat(3);
+    for (field, value) in [
+        ("to_relay", frame["grant"]["to_endpoint"].clone()),
+        ("host", json!("bad..example")),
+        ("host", json!("-bad.example")),
+        ("host", json!("bad.example:443")),
+        ("host", json!(long_host)),
+        ("port", json!(0)),
+        ("serial", json!(0)),
+        ("expires_unix_seconds", json!(0)),
+        ("route", json!(Token([0; 10]))),
+        ("route", json!(Token([0; 12]))),
+    ] {
+        let mut bad = frame.clone();
+        bad["grant"][field] = value;
+        assert!(R::decode(&bad.to_string()).is_err(), "{field}");
+    }
+}

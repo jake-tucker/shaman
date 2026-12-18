@@ -90,29 +90,37 @@ pub enum ServerMessage {
     Unrecognized,
 }
 
+fn parse_canonical_version(text: &str) -> Option<Version> {
+    let version: Version = text.parse().ok()?;
+    (version.to_string() == text).then_some(version)
+}
+
 fn versions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Version>, D::Error> {
     Ok(Vec::<String>::deserialize(d)?
-        .into_iter()
-        .filter_map(|s| {
-            let v: Version = s.parse().ok()?;
-            (v.to_string() == s).then_some(v)
-        })
+        .iter()
+        .filter_map(|text| parse_canonical_version(text))
         .collect())
 }
 
-fn exact<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Version, D::Error> {
-    let s = String::deserialize(d)?;
-    s.parse::<Version>()
-        .ok()
-        .filter(|v| v.to_string() == s)
+fn canonical_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Version, D::Error> {
+    parse_canonical_version(&String::deserialize(d)?)
         .ok_or_else(|| serde::de::Error::custom("invalid relay protocol"))
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], Refusal> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| Refusal::Unavailable)?;
+    Ok(bytes)
 }
 
 #[derive(Serialize, Deserialize, Eq, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMessage {
     Challenge {
-        #[serde(deserialize_with = "exact")]
+        #[serde(deserialize_with = "canonical_version")]
         version: Version,
         nonce: Bytes,
         relay: String,
@@ -278,9 +286,6 @@ impl Frame for ServerMessage {
     fn validate(&self) -> Result<(), Refusal> {
         match self {
             Self::Unrecognized => Err(Refusal::Unexpected),
-            Self::Hello { identity, .. } if identity.0.len() > v2::MAX_IDENTITY_LEN => {
-                Err(Refusal::UnsupportedKey)
-            }
             Self::Proof { signature }
                 if signature.0.is_empty() || signature.0.len() > v2::MAX_SIGNATURE_LEN =>
             {
