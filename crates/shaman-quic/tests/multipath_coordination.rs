@@ -2556,24 +2556,32 @@ async fn revalidation_timeout_cancels_path_probe_and_ack_only_packets_never_trig
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_cut_during_promotion_fences_late_validation_on_both_schedulers() {
+    let relay = RouteOwner::Relay {
+        association_id: 155,
+        generation: 1,
+    };
+    cut_during_promotion(RouteOwner::Direct, relay, PolicyCut::DisableRelay).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_cut_during_punch_keeps_relay_and_rejects_late_validation() {
+    let relay = RouteOwner::Relay {
+        association_id: 156,
+        generation: 1,
+    };
+    cut_during_promotion(relay, RouteOwner::PunchedDirect, PolicyCut::DisableDirect).await;
+}
+
+async fn cut_during_promotion(initial: RouteOwner, candidate: RouteOwner, policy: PolicyCut) {
     timeout(TEST_TIMEOUT, async {
-        let relay = RouteOwner::Relay {
-            association_id: 155,
-            generation: 1,
-        };
-        let mut rig = LiveH3MultipathRig::start(
-            2,
-            fast_config_no_spare(2),
-            RouteOwner::Direct,
-            &[(1, relay)],
-        )
-        .await;
+        let mut rig =
+            LiveH3MultipathRig::start(2, fast_config_no_spare(2), initial, &[(1, candidate)]).await;
         rig.router
             .set_gates(1, Gate::AllowCountThenHold { remaining: 1 }, Gate::Open);
         let (route, path) = rig
             .client_coord
             .open_replacement(
-                RouteDescriptor::from_remote(relay, rig.router.addr(1)),
+                RouteDescriptor::from_remote(candidate, rig.router.addr(1)),
                 true,
             )
             .await
@@ -2588,16 +2596,9 @@ async fn relay_cut_during_promotion_fences_late_validation_on_both_schedulers() 
                 .any(|r| r.path_id == path && r.local_validated && !r.remote_validated)
         })
         .await;
-        let cut = rig
-            .client_coord
-            .apply_policy_cut(PolicyCut::DisableRelay)
-            .await
-            .unwrap();
+        let cut = rig.client_coord.apply_policy_cut(policy).await.unwrap();
         assert!(cut.revoked_paths.contains(&path));
-        rig.server_coord
-            .apply_policy_cut(PolicyCut::DisableRelay)
-            .await
-            .unwrap();
+        rig.server_coord.apply_policy_cut(policy).await.unwrap();
         rig.router.release_held(1).await;
         assert!(
             rig.client_coord

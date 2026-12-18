@@ -66,6 +66,7 @@ pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiv
         if viewing
             && !promoted
             && lease.is_none()
+            && !paths.has_validated_backup()
             && let Some(addr) = current.relay.clone()
         {
             tokio::select! {

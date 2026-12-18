@@ -950,6 +950,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .bind_connection_with_cut(verified, None, path_kind(owner))
             .into_parts();
         let direct = self.listener_cut.lock().unwrap().clone();
+        let router = router.layer(axum::Extension(paths.clone()));
         let mut primary = paths.primary();
         let guard = Arc::new(StdMutex::new(activity));
         let observing = guard.clone();
@@ -3207,7 +3208,6 @@ impl ServingController {
     /// Updates the staged independent transport feature support set advertised
     /// in `PairingUpdate` snapshots (always empty in Phase 1 production;
     /// injectable in tests to exercise independent propagation).
-    #[cfg(test)]
     pub(crate) fn set_staged_transport_support(&self, support: shaman_pairing::TransportSupport) {
         self.transport_support.send_if_modified(|current| {
             if *current == support {
@@ -5753,6 +5753,12 @@ impl ServingTransportSeam {
     /// wiring.
     pub fn redeemer(&self) -> Redeemer {
         self.controller.redeemer.clone()
+    }
+
+    /// Explicit opt-in for a staged endpoint. Ordinary listeners leave
+    /// transport support empty. This advertises no candidate or grant.
+    pub fn set_staged_transport_support(&self, support: shaman_pairing::TransportSupport) {
+        self.controller.set_staged_transport_support(support);
     }
 
     /// Bind a shared HTTP/3 endpoint with an independent direct-listener cut.

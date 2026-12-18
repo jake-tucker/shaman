@@ -38,11 +38,14 @@ use crate::multipath::{
     shared::{PathLiveness, RouteMeta, build_multipath_snapshot, observe_credit_replenished},
 };
 
+type PunchGuard = Box<dyn Fn() -> bool + Send + Sync>;
+
 enum ClientCommand {
     OpenRoute {
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
+        punch: Option<PunchGuard>,
         reply: oneshot::Sender<Result<(RouteId, PathId), MultipathError>>,
     },
     WaitValidatedBothEnds {
@@ -88,6 +91,7 @@ enum ClientCommand {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PacketStatus {
     pub relay_primary: bool,
+    pub punch_from: Option<RouteOwner>,
     pub backup: Option<RouteOwner>,
     // A standby PATH_RESPONSE remains relevant across promotion of that
     // exact route, but not across a cut or a new association generation.
@@ -111,7 +115,7 @@ impl ClientMultipathHandle {
         &self,
         route: RouteDescriptor,
     ) -> Result<(RouteId, PathId), MultipathError> {
-        self.open_route(route, false, false).await
+        self.open_route(route, false, false, None).await
     }
 
     /// Opens a replacement candidate path (permitted to consume the reserved spare slot).
@@ -122,7 +126,19 @@ impl ClientMultipathHandle {
         route: RouteDescriptor,
         promote_on_ready: bool,
     ) -> Result<(RouteId, PathId), MultipathError> {
-        self.open_route(route, promote_on_ready, true).await
+        self.open_route(route, promote_on_ready, true, None).await
+    }
+
+    /// A speculative upgrade always leaves the reserved replacement credit.
+    /// The driver rechecks demand in the same turn as bilateral promotion.
+    pub(crate) async fn punch(
+        &self,
+        remote: std::net::SocketAddr,
+        guard: PunchGuard,
+    ) -> Result<PathId, MultipathError> {
+        let route = RouteDescriptor::from_remote(RouteOwner::PunchedDirect, remote);
+        let (id, _) = self.open_route(route, true, false, Some(guard)).await?;
+        self.wait_validated_both_ends(id).await
     }
 
     async fn open_route(
@@ -130,6 +146,7 @@ impl ClientMultipathHandle {
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
+        punch: Option<PunchGuard>,
     ) -> Result<(RouteId, PathId), MultipathError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -137,6 +154,7 @@ impl ClientMultipathHandle {
                 route,
                 promote_on_ready,
                 allow_consuming_spare,
+                punch,
                 reply: tx,
             })
             .await
@@ -322,6 +340,7 @@ struct PendingRevalidation {
 struct ClientPathEntry {
     meta: RouteMeta,
     promote_on_ready: bool,
+    punch: Option<PunchGuard>,
     opened_at: Instant,
     standby_response: Option<Instant>,
     validation_waiters: Vec<oneshot::Sender<Result<PathId, MultipathError>>>,
@@ -342,6 +361,7 @@ impl ClientPathEntry {
     }
 
     fn resolve_validation_waiters(&mut self, result: Result<PathId, MultipathError>) {
+        self.punch = None;
         for waiter in self.validation_waiters.drain(..) {
             let _ = waiter.send(result.clone());
         }
@@ -437,6 +457,7 @@ impl ClientMultipathCoordinator {
                     liveness: PathLiveness::new(now, initial_progress),
                 },
                 promote_on_ready: false,
+                punch: None,
                 opened_at: now,
                 standby_response: None,
                 validation_waiters: Vec::new(),
@@ -506,13 +527,19 @@ impl ClientMultipathDriver {
                         e.meta.role == PathRole::Standby && e.is_healthy_survivor()
                     }
             });
+            let punch_from = relay
+                .filter(|_| relay_primary && self.policy.is_permitted(RouteOwner::PunchedDirect))
+                .map(|e| e.meta.owner);
             let backup = relay.filter(|_| !relay_primary).map(|e| e.meta.owner);
             let backup_response = relay.and_then(|e| Some((e.meta.owner, e.standby_response?)));
             self.observed.send_if_modified(|old| {
                 // Updating transport evidence alone need not wake the UI.
-                let changed = old.relay_primary != relay_primary || old.backup != backup;
+                let changed = old.punch_from != punch_from
+                    || old.relay_primary != relay_primary
+                    || old.backup != backup;
                 *old = PacketStatus {
                     relay_primary,
+                    punch_from,
                     backup,
                     backup_response,
                 };
@@ -542,10 +569,11 @@ impl ClientMultipathDriver {
                             route,
                             promote_on_ready,
                             allow_consuming_spare,
+                            punch,
                             reply,
                         }) => {
                             let res =
-                                self.handle_open_route(route, promote_on_ready, allow_consuming_spare);
+                                self.handle_open_route(route, promote_on_ready, allow_consuming_spare, punch);
                             let _ = reply.send(res);
                         }
                         Some(ClientCommand::WaitValidatedBothEnds { route_id, reply }) => {
@@ -706,6 +734,7 @@ impl ClientMultipathDriver {
         route: RouteDescriptor,
         promote_on_ready: bool,
         allow_consuming_spare: bool,
+        punch: Option<PunchGuard>,
     ) -> Result<(RouteId, PathId), MultipathError> {
         if let Some(ref need) = self.fresh_recovery {
             return Err(MultipathError::ConnectionFenced(need.clone()));
@@ -723,7 +752,11 @@ impl ClientMultipathDriver {
                 minimum,
             });
         }
-        if !self.policy.is_permitted(route.owner) {
+        if punch
+            .as_ref()
+            .is_some_and(|live| !live() || !self.has_healthy_survivor())
+            || !self.policy.is_permitted(route.owner)
+        {
             return Err(MultipathError::PolicyDenied(route.owner));
         }
 
@@ -803,6 +836,7 @@ impl ClientMultipathDriver {
                 liveness: PathLiveness::new(now, None),
             },
             promote_on_ready,
+            punch,
             opened_at: now,
             standby_response: None,
             validation_waiters: Vec::new(),
@@ -1227,6 +1261,16 @@ impl ClientMultipathDriver {
     }
 
     fn complete_both_ends_validation(&mut self, id: PathId) {
+        if let Some(entry) = self.routes.get_mut(&id)
+            && entry.punch.take().is_some_and(|live| !live())
+        {
+            // The last validation event raced a cancellation. Never make
+            // this candidate a survivor, even for automatic failover.
+            entry.meta.remote_validated = false;
+            let route = entry.meta.route_id;
+            let _ = self.handle_cancel_validation(route);
+            return;
+        }
         let (route_id, owner, promote_on_ready) = {
             let Some(entry) = self.routes.get_mut(&id) else {
                 return;
@@ -1400,6 +1444,19 @@ impl ClientMultipathDriver {
 
         let now = Instant::now();
         observe_credit_replenished(&self.conn, &mut self.last_capacity, &self.event_tx);
+
+        let cancelled: Vec<_> = self
+            .routes
+            .values()
+            .filter(|entry| {
+                entry.meta.role == PathRole::Validating
+                    && entry.punch.as_ref().is_some_and(|live| !live())
+            })
+            .map(|entry| entry.meta.route_id)
+            .collect();
+        for route in cancelled {
+            let _ = self.handle_cancel_validation(route);
+        }
 
         // 1. Expire timed-out candidate validations, cancel probes, and retire them so late
         //    completions are rejected and path-ID / peer-CID credit is replenished.

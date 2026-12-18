@@ -10,6 +10,7 @@ pub(super) async fn coordinate(
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     owner: Option<axum::Extension<Owner>>,
+    paths: Option<axum::Extension<shaman_quic::ServerMultipathHandle>>,
     request: Request<Body>,
 ) -> Response {
     let controller = &state.controller;
@@ -57,7 +58,11 @@ pub(super) async fn coordinate(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(axum::Extension(owner)) = owner else {
+    let owner = match paths {
+        Some(paths) => paths.probe_owner(),
+        None => owner.map(|extension| extension.0),
+    };
+    let Some(owner) = owner else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let window = owner.lock().unwrap().window();

@@ -132,6 +132,7 @@ enum ServerCommand {
 /// Cloneable control handle for [`ServerMultipathDriver`].
 #[derive(Clone)]
 pub struct ServerMultipathHandle {
+    pub(crate) probes: Option<Arc<crate::packet::traversal::Responder>>,
     primary: tokio::sync::watch::Receiver<RouteOwner>,
     cmd_tx: mpsc::Sender<ServerCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
@@ -154,6 +155,16 @@ impl ServerMultipathHandle {
         &self,
         cut: PolicyCut,
     ) -> Result<PolicyCutOutcome, MultipathError> {
+        if let Some(owner) = self.probe_owner() {
+            let mut probes = owner.lock().unwrap();
+            match cut {
+                PolicyCut::DisableDirect
+                | PolicyCut::DisablePunchedDirect
+                | PolicyCut::PeerRemoved
+                | PolicyCut::ServingShutdown => probes.withdraw(),
+                _ => probes.cancel(),
+            }
+        }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ServerCommand::ApplyPolicyCut { cut, reply: tx })
@@ -320,6 +331,7 @@ impl ServerMultipathCoordinator {
 
         let (primary, observed) = tokio::sync::watch::channel(initial_owner);
         let handle = ServerMultipathHandle {
+            probes: None,
             primary: observed,
             cmd_tx,
             event_tx: event_tx.clone(),

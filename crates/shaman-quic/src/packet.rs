@@ -3,6 +3,7 @@
 //! authenticates packets and sends PATH_STATUS on the original connection.
 //! Synthetic tuples are local to this socket and never reach the network.
 pub mod shared;
+pub mod traversal;
 use crate::{
     ClientMultipathCoordinator, ClientMultipathHandle, MultipathConfig, MultipathError, PolicyCut,
     RouteDescriptor, RouteOwner, RoutePolicy, ServerMultipathCoordinator, ServerMultipathHandle,
@@ -148,7 +149,8 @@ impl PacketPath {
             if self.replace(leg).is_err() {
                 return;
             }
-            let Ok((id, _)) = paths.open_replacement(&self, true).await else {
+            let promoted = paths.handle.observed.borrow().relay_primary;
+            let Ok((id, _)) = paths.open_replacement(&self, promoted).await else {
                 return;
             };
             if paths.handle.wait_validated_both_ends(id).await.is_err() {
@@ -529,7 +531,7 @@ impl PacketRoutes {
     ) -> Option<(RouteOwner, ServerMultipathHandle)> {
         let owner = self.owner(remote)?;
         let registry = ServerRouteRegistry::default();
-        let (handle, mut driver) = ServerMultipathCoordinator::attach(
+        let (mut handle, mut driver) = ServerMultipathCoordinator::attach(
             conn.clone(),
             owner,
             registry.clone(),
@@ -540,12 +542,20 @@ impl PacketRoutes {
         // The client knows when the app sleeps and owns the idle timer.
         // The server still monitors ACK progress for outstanding data.
         driver.initiate_idle_ping = false;
+        if self.0.shared.is_some() {
+            handle.probes = Some(Arc::new(traversal::Responder::new(self)));
+        }
         let id = Arc::new(());
         self.claim(remote, id.clone(), Scheduler::Server(handle.clone()))?;
         let routes = self.clone();
         let scheduler = handle.clone();
         let claim_id = id.clone();
         registry.set_classifier(move |addr| {
+            if !virtual_remote(addr)
+                && let Some(slot) = &scheduler.probes
+            {
+                return slot.classify(addr);
+            }
             routes.claim(addr, claim_id.clone(), Scheduler::Server(scheduler.clone()))
         });
         self.drive(conn, id, driver.run());

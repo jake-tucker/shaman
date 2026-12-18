@@ -68,6 +68,7 @@ pub struct DirectH3Carrier {
     /// long as this connection runs.
     _owned_endpoint: Option<Endpoint>,
     packet: Option<tokio::task::JoinSet<()>>,
+    traversal: std::sync::OnceLock<()>,
     demand: std::sync::OnceLock<tokio::sync::watch::Sender<shaman_pairing::PacketDemand>>,
 }
 
@@ -79,6 +80,7 @@ impl DirectH3Carrier {
             closed: AtomicBool::new(false),
             _owned_endpoint: None,
             packet: None,
+            traversal: Default::default(),
             demand: Default::default(),
         })
     }
@@ -102,8 +104,44 @@ impl DirectH3Carrier {
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
             packet,
+            traversal: Default::default(),
             demand: Default::default(),
         })
+    }
+
+    /// Opt in after the first demand report. The packet owner prepares
+    /// fresh reflections and a bounded inbox for each requested network.
+    pub fn start_traversal<F, T>(
+        &self,
+        timings: crate::packet::shared::probes::ProbeTimings,
+        prepare: F,
+    ) -> bool
+    where
+        F: FnMut(u64) -> T + Send + 'static,
+        T: Future<
+                Output = Option<(
+                    crate::packet::shared::probes::Probes,
+                    tokio::sync::mpsc::Receiver<crate::packet::shared::Received>,
+                )>,
+            > + Send
+            + 'static,
+    {
+        let Some(demand) = self.demand.get() else {
+            return false;
+        };
+        if timings.retry_cooldown.is_zero()
+            || timings.window.is_zero()
+            || self.traversal.set(()).is_err()
+        {
+            return false;
+        }
+        tokio::spawn(crate::packet::traversal::follow(
+            self.conn.clone(),
+            demand.subscribe(),
+            timings,
+            prepare,
+        ));
+        true
     }
 
     /// Underlying [`H3PairingConnection`] for inspection in tests.
@@ -165,12 +203,11 @@ impl CustomCarrier for DirectH3Carrier {
             .handle
             .paused
             .store(!demand.foreground, Ordering::Release);
-        if self.packet.is_some() {
-            return;
-        }
         let tx = self.demand.get_or_init(|| {
             let (tx, rx) = tokio::sync::watch::channel(demand.clone());
-            tokio::spawn(crate::packet::follow_viewing(paths.clone(), rx));
+            if self.packet.is_none() {
+                tokio::spawn(crate::packet::follow_viewing(paths.clone(), rx));
+            }
             tx
         });
         tx.send_if_modified(|old| {
