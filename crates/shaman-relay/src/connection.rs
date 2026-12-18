@@ -32,7 +32,7 @@ use crate::{
     Clock, Peer,
     admission::{Admission, Checks, Verdicts},
     caps::{Idle, Joined, Logins, Place, ProofVerifier, RelayWorkloadCounters},
-    connection_log::{ConnectionLog, Entry, Party, Room},
+    connection_log::{ConnectionLog, Entry, Outcome, Party, Room},
     connection_v2,
     forwarded::{self, TrustedProxy},
     identity::{IdentityProvider, LoginRefusal},
@@ -264,7 +264,7 @@ pub(crate) async fn carry<S: Socket>(
     joining: &mut Channel<S>,
     mut serving: Channel<S>,
     send_timeout: Duration,
-    entry: Entry<'_>,
+    mut entry: Entry,
     cut: impl Future<Output = ()>,
 ) {
     {
@@ -273,11 +273,11 @@ pub(crate) async fn carry<S: Socket>(
         let (to_serving, from_serving) = (&mut serving.socket).split();
         // Each way runs on its own, so neither side's backlog stalls what
         // the other sends.
-        tokio::select! {
-            () = forward(from_joining, to_serving, send_timeout, keepalive, &entry.joining) => {}
-            () = forward(from_serving, to_joining, send_timeout, keepalive, &entry.serving) => {}
-            () = cut => {}
-        }
+        entry.outcome = tokio::select! {
+            outcome = forward(from_joining, to_serving, send_timeout, keepalive, &entry.joining) => outcome,
+            outcome = forward(from_serving, to_joining, send_timeout, keepalive, &entry.serving) => outcome,
+            () = cut => Outcome::Cut,
+        };
     }
     // A frame given up on as the join ended may yet go out as its connection
     // closes, counted the moment it does, so the join ends only once both
@@ -303,7 +303,7 @@ async fn forward(
     send_timeout: Duration,
     keepalive: Duration,
     sender: &Party,
-) {
+) -> Outcome {
     let mut quiet = quiet_for(keepalive);
     loop {
         let message = tokio::select! {
@@ -311,14 +311,18 @@ async fn forward(
             _ = quiet.tick() => {
                 let pinged =
                     tokio::time::timeout(send_timeout, to.send(Message::Ping(Default::default())));
-                if !matches!(pinged.await, Ok(Ok(()))) {
-                    return;
+                match pinged.await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(_)) => return Outcome::Transport,
+                    Err(_) => return Outcome::SendTimeout,
                 }
                 continue;
             }
         };
-        let Some(Ok(message)) = message else {
-            return;
+        let message = match message {
+            Some(Ok(message)) => message,
+            Some(Err(_)) => return Outcome::Transport,
+            None => return Outcome::Closed,
         };
         match message {
             Message::Binary(bytes) => {
@@ -331,21 +335,22 @@ async fn forward(
                     to.feed(Message::Binary(bytes)).await?;
                     std::future::poll_fn(|context| to.poll_ready_unpin(context)).await
                 });
-                if !matches!(queued.await, Ok(Ok(()))) {
-                    return;
+                match queued.await {
+                    Ok(Ok(())) => sender.queue(length),
+                    Ok(Err(_)) => return Outcome::Transport,
+                    Err(_) => return Outcome::SendTimeout,
                 }
-                sender.queue(length);
-                if !matches!(
-                    tokio::time::timeout_at(deadline, to.flush()).await,
-                    Ok(Ok(()))
-                ) {
-                    return;
+                match tokio::time::timeout_at(deadline, to.flush()).await {
+                    Ok(Ok(())) => (),
+                    Ok(Err(_)) => return Outcome::Transport,
+                    Err(_) => return Outcome::SendTimeout,
                 }
                 sender.pass_on();
                 quiet.reset();
             }
             Message::Ping(_) | Message::Pong(_) => {}
-            Message::Text(_) | Message::Close(_) => return,
+            Message::Text(_) => return Outcome::Protocol,
+            Message::Close(_) => return Outcome::Closed,
         }
     }
 }
@@ -776,8 +781,13 @@ mod tests {
             let now = now.clone();
             Clock::from_fn(move || *now.lock().unwrap())
         };
-        let (log, writing) =
-            ConnectionLog::start(Arc::new(Mutex::new(Lines(lines))), 4, clock).unwrap();
+        let (log, writing) = ConnectionLog::start(
+            Arc::new(Mutex::new(Lines(lines))),
+            Default::default(),
+            4,
+            clock,
+        )
+        .unwrap();
         (log, writing, written, now)
     }
 

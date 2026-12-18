@@ -30,10 +30,16 @@ enum Command {
     /// Runs the Relay.
     ///
     /// It writes one JSON line to standard output for each connection it
-    /// joins, naming the Account and each Server, and its own diagnostics to
+    /// joins (anonymous by default), and its own diagnostics to
     /// standard error. It stops on Ctrl-C, and on Unix on SIGTERM, once the
     /// connection log has written what it owes.
     Run(Box<RunArguments>),
+    /// Show local observations from the relay running under this user.
+    Status {
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     #[command(flatten)]
     Operate(OperatorCommand),
 }
@@ -62,26 +68,34 @@ async fn main() -> ExitCode {
         ))
         .init();
     let CommandLine { global, command } = CommandLine::parse();
-    let outcome = match config::read(&global) {
-        Ok(configuration) => {
-            let database = config::database(&global, configuration.as_ref());
-            match command {
-                Command::Run(arguments) => run(*arguments, database, configuration.as_ref())
-                    .await
-                    .map(|()| Outcome::Done),
-                Command::Operate(command) => {
-                    shaman_relay::operate(
-                        &database,
-                        command,
-                        &mut std::io::stdout().lock(),
-                        &mut std::io::stderr().lock(),
-                    )
-                    .await
+    let outcome =
+        match config::read(&global) {
+            Ok(configuration) => {
+                let database = config::database(&global, configuration.as_ref());
+                match command {
+                    Command::Run(arguments) => run(*arguments, database, configuration.as_ref())
+                        .await
+                        .map(|()| Outcome::Done),
+                    Command::Status { json } => shaman_relay::status(&database, json)
+                        .await
+                        .and_then(|text| {
+                            use std::io::Write;
+                            writeln!(std::io::stdout().lock(), "{text}")?;
+                            Ok(Outcome::Done)
+                        }),
+                    Command::Operate(command) => {
+                        shaman_relay::operate(
+                            &database,
+                            command,
+                            &mut std::io::stdout().lock(),
+                            &mut std::io::stderr().lock(),
+                        )
+                        .await
+                    }
                 }
             }
-        }
-        Err(error) => Err(error),
-    };
+            Err(error) => Err(error),
+        };
     match outcome {
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::CutUnconfirmed) => ExitCode::from(CUT_UNCONFIRMED),
