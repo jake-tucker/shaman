@@ -208,7 +208,9 @@ async fn run_isolated_pair(
             .await
             .expect("server echoed payload");
         send.finish().expect("server finished stream");
-        conn.closed().await;
+        // Prove delivery by the stream ACK. A UDP CONNECTION_CLOSE can
+        // be lost after the client has already read the complete echo.
+        assert_eq!(send.stopped().await.expect("echo acknowledged"), None);
         server_exporter
     });
 
@@ -263,12 +265,12 @@ async fn run_isolated_pair(
     send.finish().expect("client finished stream");
     let echoed = recv.read_to_end(128).await.expect("client read echo");
     assert_eq!(echoed, payload.as_bytes());
-    conn.close(0u32.into(), b"done");
 
     let server_exporter = tokio::time::timeout(Duration::from_secs(10), server_task)
         .await
         .expect("server task timed out")
         .expect("server task succeeded");
+    conn.close(0u32.into(), b"done");
     assert_eq!(
         client_exporter, server_exporter,
         "client and server TLS exporters must match"

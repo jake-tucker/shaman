@@ -233,7 +233,18 @@ impl Probes {
         let Ok(addr) = port.socket.local_addr() else {
             return false;
         };
-        if !addr.ip().is_loopback() {
+        self.stage_test_alias(port, addr, now)
+    }
+
+    /// A loopback forwarder stands in for the tuple observed beyond a test NAT.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stage_test_alias(&mut self, port: &Port, addr: SocketAddr, now: Instant) -> bool {
+        if !port
+            .socket
+            .local_addr()
+            .is_ok_and(|local| local.ip().is_loopback())
+            || !addr.ip().is_loopback()
+        {
             return false;
         }
         let Some(socket) = port.reflected(addr, now) else {

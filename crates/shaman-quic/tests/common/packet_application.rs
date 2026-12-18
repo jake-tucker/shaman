@@ -2,7 +2,7 @@
 use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn packet_pairing_enrolment_health_and_stream_handoff() {
-    timeout(Duration::from_secs(20), packet_application(false))
+    timeout(Duration::from_secs(20), packet_application(false, None))
         .await
         .unwrap();
 }
@@ -10,12 +10,43 @@ async fn packet_pairing_enrolment_health_and_stream_handoff() {
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_shutdown() {
-    timeout(Duration::from_secs(12), packet_application(true))
+    timeout(Duration::from_secs(12), packet_application(true, None))
         .await
         .unwrap();
 }
 
-async fn packet_application(_relay_start: bool) {
+#[cfg(feature = "test-support")]
+#[path = "nat_lab.rs"]
+mod nat_lab;
+
+#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires unprivileged Linux user namespaces, nftables and netem (WSL on Windows)"]
+async fn linux_nat_stream_handoffs() {
+    for (case, expected) in [
+        ("independent", true),
+        ("filter", true),
+        ("mapping", false),
+        ("mapping-filter", false),
+        ("hairpin-on", true),
+        ("hairpin-off", false),
+        ("expiry", true),
+        ("rebind", false),
+        ("one-way", false),
+        ("mtu", true),
+        ("netem", true),
+    ] {
+        eprintln!("network {case}");
+        timeout(
+            Duration::from_secs(30),
+            packet_application(false, Some((case, expected))),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) {
     use super::packet_fixture::PacketFixture;
     use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
     use shaman_quic::{MultipathConfig, packet::shared::SharedSockets};
@@ -641,27 +672,49 @@ async fn packet_application(_relay_start: bool) {
         use shaman_pairing::{TransportFeature, TransportSupport};
         use shaman_quic::packet::shared::{Port, probes::ProbeTimings};
         let mut tasks = tokio::task::JoinSet::new();
+        let ([caller_addr, server_addr], attempted) = if let Some((case, _)) = _network {
+            nat_lab::start(case, [c, s], &mut tasks).await
+        } else {
+            ([c, s], Arc::new(AtomicUsize::new(0)))
+        };
         let mut dispatch = |mut port: Port| {
             let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let observer = tx.clone();
             tasks.spawn(async move {
                 while let Some(packet) = port.recv().await {
                     let _ = tx.try_send(packet);
                 }
             });
-            rx
+            (rx, observer)
+        };
+        let timing = if matches!(_network, Some((_, false))) {
+            ProbeTimings {
+                window: Duration::from_millis(400),
+                pace: Duration::from_millis(25),
+                ..Default::default()
+            }
+        } else {
+            ProbeTimings::default()
         };
         let now = std::time::Instant::now();
-        let mut responder = servers.probes(peer.fingerprint(), harness.server_pin, || true);
-        assert!(responder.stage_test_loopback(&server_port, now));
+        let mut responder = servers
+            .probes(peer.fingerprint(), harness.server_pin, || true)
+            .with_timings(timing)
+            .unwrap();
+        assert!(responder.stage_test_alias(&server_port, server_addr, now));
         let owner = Arc::new(Mutex::new(responder));
         server.attach_probes(&owner).unwrap();
         let reflection = server_port
             .test_reflection("192.0.2.5:4001".parse().unwrap(), now)
             .unwrap();
-        let input = dispatch(server_port);
-        let mut caller = clients.probes(peer.fingerprint(), harness.server_pin, || true);
-        assert!(caller.stage_test_loopback(&_client_port, now));
-        let mut prepared = Some((caller, dispatch(_client_port)));
+        let (input, _) = dispatch(server_port);
+        let mut caller = clients
+            .probes(peer.fingerprint(), harness.server_pin, || true)
+            .with_timings(timing)
+            .unwrap();
+        assert!(caller.stage_test_alias(&_client_port, caller_addr, now));
+        let (inbox, attempt) = dispatch(_client_port);
+        let mut prepared = Some((caller, inbox));
         let scheduler = server.clone();
         let responder = owner.clone();
         tasks.spawn(async move {
@@ -686,11 +739,33 @@ async fn packet_application(_relay_start: bool) {
         }
         checkpoint("relay-before-punch", now).await;
         let started = std::time::Instant::now();
-        assert!(
-            carrier.start_traversal(ProbeTimings::default(), move |_| std::future::ready(
-                prepared.take()
-            ))
-        );
+        assert!(carrier.start_traversal(timing, move |_| std::future::ready(prepared.take())));
+        if matches!(_network, Some((_, false))) {
+            timeout(Duration::from_secs(2), async {
+                while attempted.load(Ordering::Relaxed) == 0 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            checkpoint("nat-during-attempt", started).await;
+            timeout(Duration::from_secs(2), attempt.closed())
+                .await
+                .expect("probe consumer exits at expiry");
+            assert!(tasks.try_join_next().is_none(), "network lab exited");
+            assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
+            assert!(!server.primary().borrow().is_punched_direct());
+            checkpoint("nat-fallback", std::time::Instant::now()).await;
+            drop((events, updates, carrier, conn, tasks, wait));
+            serving_task.abort();
+            forward.abort();
+            tunnel.abort();
+            listener.abort();
+            handle.shutdown_abrupt().await;
+            relay.shutdown().await.unwrap();
+            harness.shutdown().await;
+            return;
+        }
         loop {
             let snapshot = paths.handle.snapshot().await.unwrap();
             let serving = server.snapshot().await.unwrap();

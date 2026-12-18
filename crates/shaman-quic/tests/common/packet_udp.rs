@@ -10,6 +10,7 @@ struct Traffic {
     full: AtomicUsize,
     drop_first: AtomicBool,
     blackhole: AtomicBool,
+    short_return: AtomicBool,
     retired: tokio::sync::Notify,
 }
 
@@ -25,6 +26,12 @@ impl PacketPort for Observed {
     }
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
         let packet = self.0.poll_recv(cx);
+        if self.1.short_return.load(Ordering::Relaxed)
+            && matches!(&packet, Poll::Ready(Some((_, wire))) if wire.len() >= 1232)
+        {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         if let Poll::Ready(Some((_, wire))) = &packet
             && wire[0] == 0x10
         {
@@ -150,7 +157,8 @@ async fn exercise() {
     let (fixture, dialer) =
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
-    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
+        .with_udp_size_recheck(Duration::from_millis(400));
     let mut wait = packets.wait(&signer).await.unwrap();
     let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -221,10 +229,12 @@ async fn exercise() {
         (true, false),
         (true, true),
         (true, true),
+        (true, false),
     ]
     .into_iter()
     .enumerate()
     {
+        let start = std::time::Instant::now();
         match i {
             0 => (),
             1 => {
@@ -235,6 +245,13 @@ async fn exercise() {
             2 => assert!(serve.replace(None).await),
             3 => assert!(call.replace(Some(observe(&caller, &c))).await),
             4 => assert!(serve.replace(Some(observe(&served, &s))).await),
+            6 => {
+                // A reduced MTU on just the return path still passes small echoes.
+                // A replacement has dropped the original observer already.
+                s.retired.notified().await;
+                s.short_return.store(true, Ordering::Relaxed);
+                s.retired.notified().await;
+            }
             _ => {
                 assert!(serve.replace(Some(observe(&served, &s))).await);
                 assert!(call.replace(Some(observe(&caller, &c))).await);
@@ -266,7 +283,18 @@ async fn exercise() {
                 ));
             }
         };
-        let (update, ()) = tokio::join!(updates.next(), load);
+        let (update, control) = tokio::join!(
+            async {
+                let update = updates.next().await;
+                (update, start.elapsed().as_micros())
+            },
+            async {
+                load.await;
+                start.elapsed().as_micros()
+            }
+        );
+        let (update, output) = update;
+        eprintln!("transition-{i} control_us={control} output_us={output}");
         assert_eq!(update.unwrap().grant.capabilities, Some(vec![cap]));
         for ((old, new), enabled) in before.into_iter().zip(counts()).zip([left, right]) {
             for (a, b) in old.into_iter().zip(new) {
@@ -276,6 +304,34 @@ async fn exercise() {
         assert_eq!(id, conn.stable_id());
         assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
     }
+    // Now interrupt the remaining UDP leg while issuing real work. Do
+    // not wait for the driver to detect loss before asking for output.
+    let interrupted = std::time::Instant::now();
+    c.blackhole.store(true, Ordering::Relaxed);
+    let output = async {
+        harness
+            .update_peer(
+                peer.fingerprint(),
+                UpdatePeerRequest::holding([PeerCapability::UsageRead]),
+            )
+            .await;
+        assert_eq!(
+            updates.next().await.unwrap().grant.capabilities,
+            Some(vec![PeerCapability::UsageRead])
+        );
+        interrupted.elapsed().as_micros()
+    };
+    let control = async {
+        assert!(matches!(
+            conn.check_health().await.unwrap(),
+            H3HealthCheckOutcome::Compatible(_)
+        ));
+        interrupted.elapsed().as_micros()
+    };
+    let (output, control) = tokio::join!(output, control);
+    eprintln!("active-loss control_us={control} output_us={output}");
+    assert_eq!(id, conn.stable_id());
+    assert_eq!(fixture.relay.workload_metrics().unwrap().active_joins, 1);
     drop((updates, conn, outgoing, _incoming, wait));
     handle.shutdown_abrupt().await;
     fixture.listener.abort();
