@@ -450,6 +450,21 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
 
+      - name: Configure swap space
+        # Azure's ubuntu-24.04-arm runners ship with 16 GiB RAM and no swap, which LTO release builds can exceed.
+        if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
+        run: |
+          set -euo pipefail
+          free -h
+          swap_mib=$(awk '/^SwapTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+          if [ "$swap_mib" -lt 8192 ]; then
+            sudo fallocate -l 8G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=8192 status=none
+            sudo chmod 600 /swapfile-ci
+            sudo mkswap /swapfile-ci
+            sudo swapon /swapfile-ci
+            free -h
+          fi
+
       - name: Install the toolchain
         if: steps.existing.outputs.skip != 'true'
         run: |

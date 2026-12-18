@@ -56,7 +56,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RELEASE_TAG: ${{ inputs.tag }}
-  # The dist profile's fat LTO is for the binaries that ship; any other run only leaves a binary to try.
+  # The dist profile's thin LTO is for the binaries that ship; any other run only leaves a binary to try.
   BUILD_PROFILE: ${{ inputs.tag && 'dist' || 'release' }}
 
 jobs:
