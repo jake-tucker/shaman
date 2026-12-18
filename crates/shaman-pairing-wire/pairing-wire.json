@@ -1,5 +1,5 @@
 {
-  "protocol_version": 153,
+  "protocol_version": 154,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -117,6 +117,18 @@
       "answer": {
         "lines": {
           "$ref": "#/$defs/PairingUpdate"
+        }
+      }
+    },
+    "POST /v1/pairing/direct-probes": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/ProbeOffer"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/ProbeAnswer"
         }
       }
     },
@@ -10586,6 +10598,153 @@
         "admitted_session"
       ]
     },
+    "ProbeAnswer": {
+      "type": "object",
+      "properties": {
+        "offer": {
+          "$ref": "#/$defs/ProbeOffer",
+          "default": {
+            "attempt": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "ipv4": null,
+            "ipv6": null,
+            "ready": false,
+            "lifetime_ms": 0
+          }
+        },
+        "secret": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "minItems": 32,
+          "maxItems": 32,
+          "default": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "x-always-written": [
+        "offer",
+        "secret"
+      ]
+    },
+    "ProbeOffer": {
+      "type": "object",
+      "properties": {
+        "attempt": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "minItems": 16,
+          "maxItems": 16,
+          "default": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        "ipv4": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ipv6": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ready": {
+          "type": "boolean",
+          "default": false
+        },
+        "lifetime_ms": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0
+        }
+      },
+      "x-always-written": [
+        "attempt",
+        "ipv4",
+        "ipv6",
+        "ready",
+        "lifetime_ms"
+      ]
+    },
     "Prompt": {
       "type": "object",
       "properties": {
@@ -19164,6 +19323,7 @@
       "type": "string",
       "enum": [
         "direct_h3",
+        "direct_probes",
         "unknown"
       ],
       "x-unknown-kinds": "tolerated"

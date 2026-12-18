@@ -825,3 +825,32 @@ fn floor_151_tcp_only_reader_accepts_phase_2_dual_port_invites_health_updates_an
         NonZeroU16::new(7443)
     );
 }
+
+#[test]
+fn direct_probes_require_both_a_new_enough_pairing_and_explicit_support() {
+    use shaman_pairing::probes::{ProbeAnswer, ProbeOffer, VERSION, supported};
+    let health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": PROTOCOL_FLOOR, "transport_support": ["direct_probes", "future"]
+    }))
+    .unwrap();
+    assert!(!supported(
+        health.protocol_version,
+        &health.transport_support
+    ));
+    assert!(supported(VERSION, &health.transport_support));
+    let mut update: PairingUpdate = serde_json::from_value(json!({
+        "direct":{"state":"closed"}, "relays":[]
+    }))
+    .unwrap();
+    assert!(!supported(PROTOCOL_VERSION, &update.transport_support));
+    update.transport_support = health.transport_support;
+    let wire = serde_json::to_value(&update).unwrap();
+    assert_eq!(wire["transport_support"], json!(["direct_probes"]));
+    for key in ["attempt", "ipv4", "ipv6", "secret", "ready", "lifetime_ms"] {
+        assert!(wire.get(key).is_none());
+    }
+    // Neither a defaulted control nor an unknown extension signals readiness.
+    let request: ProbeOffer = serde_json::from_value(json!({"future":true})).unwrap();
+    let answer: ProbeAnswer = serde_json::from_value(json!({"future":true})).unwrap();
+    assert!(!request.ready && !answer.offer.ready);
+}

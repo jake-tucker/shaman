@@ -62,6 +62,7 @@ pub mod invite_v2;
 pub mod lan_discovery;
 mod peer_name;
 pub mod pq;
+pub mod probes;
 pub mod reconnect;
 mod redeemer;
 pub mod relay;

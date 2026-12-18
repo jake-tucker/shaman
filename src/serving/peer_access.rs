@@ -24,6 +24,9 @@ pub(super) enum PeerAccess {
     RequiresBoth(PeerCapability, PeerCapability),
 }
 
+/// Listener-only control, never forwarded through the Session API proxy.
+pub(super) const DIRECT_PROBES: PeerAccess = PeerAccess::Enrolled;
+
 impl PeerAccess {
     /// The Capabilities it takes, in the order a lack of them is named.
     pub(super) fn capabilities(self) -> Vec<PeerCapability> {

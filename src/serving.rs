@@ -126,6 +126,7 @@ mod peer_activity;
 mod pq_enrolment;
 pub(crate) mod pq_interactive;
 pub(crate) mod pq_replacement;
+mod probes;
 #[cfg(test)]
 mod session_resumption;
 #[cfg(test)]
@@ -4980,6 +4981,7 @@ fn listener_routes() -> Routes<ServingState> {
         .get("/health", serving_health)
         .post("/v1/pairing/enroll", enroll_peer)
         .post(PAIRING_WITHDRAWAL_PATH, withdraw_peer)
+        .post(shaman_pairing::probes::PATH, probes::coordinate)
         .get(PAIRING_UPDATES_PATH, pairing_updates::tell_pairing_updates)
         .on_layered(Method::POST, OFFER_PATH, take_offer_word, |route| {
             route.layer(axum::extract::DefaultBodyLimit::max(PAIRING_ANSWER_BUDGET))

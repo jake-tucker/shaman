@@ -493,6 +493,10 @@ impl DirectH3Dialer {
             });
 
             let h3_conn = H3PairingConnection::from_established(
+                request
+                    .enrollment_token
+                    .is_none()
+                    .then(|| request.identity.fingerprint()),
                 paths,
                 h3,
                 established.authenticated,

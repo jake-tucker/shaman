@@ -511,6 +511,7 @@ impl Drop for DriverLifecycleGuard {
 /// Cloneable handle to one freshly authenticated HTTP/3 pairing connection.
 #[derive(Clone)]
 pub struct H3PairingConnection {
+    enrolled_client: Option<Fingerprint>,
     paths: Option<crate::packet::ClientPaths>,
     h3: H3Client,
     server_facts: CompletedQuicServerFacts,
@@ -537,6 +538,7 @@ impl H3PairingConnection {
     }
 
     pub(crate) fn from_established(
+        enrolled_client: Option<Fingerprint>,
         paths: Option<crate::packet::ClientPaths>,
         h3: H3Client,
         server_facts: CompletedQuicServerFacts,
@@ -545,6 +547,7 @@ impl H3PairingConnection {
         config: &H3PairingClientConfig,
     ) -> Self {
         Self {
+            enrolled_client,
             paths,
             h3,
             server_facts,
@@ -699,6 +702,55 @@ impl H3PairingConnection {
             return Ok(H3HealthCheckOutcome::Incompatible(Behind::Server));
         }
         Ok(H3HealthCheckOutcome::Compatible(Box::new(health)))
+    }
+
+    /// One bounded exchange on this same authenticated connection. No
+    /// redial, forwarding, error payload or retry on possible delivery.
+    pub async fn coordinate_probes(
+        &self,
+        probes: &mut crate::packet::shared::probes::Probes,
+    ) -> bool {
+        use shaman_pairing::probes::{LIFETIME_MS, MAX_BYTES, PATH, VERSION, supported};
+        use std::time::{Duration, Instant};
+
+        let exchange = async {
+            if self.protocol.version < VERSION
+                || !probes.matches(self.enrolled_client?, self.server_facts.peer_fingerprint())
+            {
+                return None;
+            }
+            let H3HealthCheckOutcome::Compatible(health) = self.check_health().await.ok()? else {
+                return None;
+            };
+            if !supported(health.protocol_version, &health.transport_support) {
+                return None;
+            }
+            let offer = probes.begin(Instant::now())?;
+            let request = Request::post(PATH)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&offer).ok()?)))
+                .ok()?;
+            let response = self.send_pairing_request(request).await.ok()?;
+            if response.status() != StatusCode::OK
+                || shaman_pairing::stated_version(response.headers())? < VERSION
+            {
+                return None;
+            }
+            let bytes = read_bounded_body(response.into_body(), MAX_BYTES)
+                .await
+                .ok()?;
+            let answer = serde_json::from_slice(&bytes).ok()?;
+            probes.finish(answer, Instant::now()).then_some(())
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(LIFETIME_MS.into()), exchange).await,
+            Ok(Some(()))
+        ) {
+            true
+        } else {
+            probes.cancel();
+            false
+        }
     }
 
     /// Opens the live `GET /v1/pairing/updates` NDJSON feed over this connection,
@@ -859,6 +911,9 @@ impl H3PairingClient {
         });
 
         Ok(H3PairingConnection::from_established(
+            enrollment_token
+                .is_none()
+                .then(|| target.client_signer.fingerprint()),
             paths,
             h3,
             established.authenticated,
