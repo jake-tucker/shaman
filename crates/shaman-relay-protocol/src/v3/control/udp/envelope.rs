@@ -7,8 +7,10 @@ const HEADER: usize = 16;
 const OVERHEAD: usize = HEADER + 16;
 
 pub(super) fn header(wire: &[u8]) -> Option<([u8; 11], u32)> {
-    if !(OVERHEAD + 1..=OVERHEAD + MAX_PACKET_LEN).contains(&wire.len()) || wire[0] != DATA {
-        return None;
+    match *wire.first()? {
+        DATA if (OVERHEAD + 1..=OVERHEAD + MAX_PACKET_LEN).contains(&wire.len()) => (),
+        echo::REQUEST..=echo::OBSERVATION if wire.len() == OVERHEAD + echo::SIZE => (),
+        _ => return None,
     }
     let seq = u32::from_be_bytes(wire[12..HEADER].try_into().ok()?);
     if !(1..=PACKET_LIMIT).contains(&seq) {
@@ -100,9 +102,9 @@ fn nonce(seq: u32) -> aead::Nonce {
 }
 
 impl Cipher {
-    pub fn seal(&self, route: [u8; 11], seq: u32, data: &[u8]) -> Vec<u8> {
+    pub fn seal(&self, kind: u8, route: [u8; 11], seq: u32, data: &[u8]) -> Vec<u8> {
         let mut wire = Vec::with_capacity(data.len() + OVERHEAD);
-        wire.push(DATA);
+        wire.push(kind);
         wire.extend(route);
         wire.extend(seq.to_be_bytes());
         wire.extend(data);

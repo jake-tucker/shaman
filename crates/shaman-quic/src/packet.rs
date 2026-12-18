@@ -2,6 +2,7 @@
 //! endpoint. Only noq demultiplexes destination CIDs (including rotations),
 //! authenticates packets and sends PATH_STATUS on the original connection.
 //! Synthetic tuples are local to this socket and never reach the network.
+pub mod shared;
 use crate::{
     ClientMultipathCoordinator, ClientMultipathHandle, MultipathConfig, MultipathError, PolicyCut,
     RouteDescriptor, RouteOwner, RoutePolicy, ServerMultipathCoordinator, ServerMultipathHandle,
@@ -90,6 +91,7 @@ struct Inner {
     runtime: tokio::runtime::Handle,
     v6: bool,
     listener: Option<Arc<Mutex<Listener>>>,
+    shared: Option<Arc<shared::Binding>>,
 }
 
 #[derive(Clone)]
@@ -210,7 +212,13 @@ impl PacketRoutes {
         config: MultipathConfig,
     ) -> io::Result<(Endpoint, Self)> {
         socket.set_nonblocking(true)?;
-        Self::open(TokioRuntime.wrap_udp_socket(socket)?, server, config, None)
+        Self::open(
+            TokioRuntime.wrap_udp_socket(socket)?,
+            server,
+            config,
+            None,
+            None,
+        )
     }
 
     /// Start a packet endpoint without opening a network port. A serving
@@ -222,6 +230,7 @@ impl PacketRoutes {
             server,
             MultipathConfig::default(),
             Some(listener),
+            None,
         )
     }
 
@@ -259,6 +268,7 @@ impl PacketRoutes {
         server: Option<noq::ServerConfig>,
         config: MultipathConfig,
         listener: Option<Arc<Mutex<Listener>>>,
+        shared: Option<Arc<shared::Binding>>,
     ) -> io::Result<(Endpoint, Self)> {
         config.validate().map_err(io::Error::other)?;
         let routes = Self(Arc::new(Inner {
@@ -269,14 +279,19 @@ impl PacketRoutes {
             serving: server.is_some(),
             v6: direct.local_addr()?.is_ipv6(),
             listener,
+            shared,
         }));
         let socket = Socket {
             direct,
             routes: routes.clone(),
             direct_first: false,
         };
+        let mut endpoint_config = EndpointConfig::default();
+        if routes.0.shared.is_some() {
+            endpoint_config.grease_quic_bit(false);
+        }
         let endpoint = Endpoint::new_with_abstract_socket(
-            EndpointConfig::default(),
+            endpoint_config,
             server,
             Box::new(socket),
             Arc::new(TokioRuntime),
@@ -735,8 +750,10 @@ impl AsyncUdpSocket for Socket {
         if let Poll::Ready(result) = self.direct.poll_recv(cx, bufs, meta) {
             self.direct_first = false;
             let count = result?;
-            for m in &mut meta[..count] {
-                if virtual_remote(m.addr) {
+            for (buf, m) in bufs.iter_mut().zip(&mut meta[..count]) {
+                if let Some(binding) = &self.routes.0.shared {
+                    binding.receive(buf, m);
+                } else if virtual_remote(m.addr) {
                     m.len = 0;
                 }
             }
@@ -760,6 +777,9 @@ impl UdpSender for Sender {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         if !virtual_remote(tx.destination) {
+            if let Some(binding) = self.routes.0.shared.clone() {
+                return binding.transmit(tx, || self.direct.as_mut().poll_send(tx, cx));
+            }
             return self.direct.as_mut().poll_send(tx, cx);
         }
         if let Some(entry) = self

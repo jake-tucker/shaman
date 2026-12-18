@@ -46,7 +46,7 @@ fn independent_grant_and_envelope_vectors() {
     binding.bind_seeds(&mut grant, 7, Fingerprint::from_bytes([8; 32]));
     let [up, down] = binding.ciphers(&grant);
     for (seed, cipher, line) in [(grant.to_relay, up, 0), (grant.to_endpoint, down, 1)] {
-        let wire = cipher.seal(grant.route.0, 1, b"hello");
+        let wire = cipher.seal(envelope::DATA, grant.route.0, 1, b"hello");
         assert_eq!(
             format!("{} {}", hex(&seed.0), hex(&wire)),
             include_str!("../../../../tests/fixtures/udp.txt")
@@ -63,7 +63,8 @@ fn changing_either_private_or_shared_binding_breaks_authentication() {
     let mut issued = grant();
     let peer = Fingerprint::from_bytes([8; 32]);
     binding(&original).bind_seeds(&mut issued, 7, peer);
-    let wire = binding(&original).ciphers(&issued)[0].seal(issued.route.0, 1, b"hello");
+    let wire =
+        binding(&original).ciphers(&issued)[0].seal(envelope::DATA, issued.route.0, 1, b"hello");
     for change in 0..12 {
         let mut owner = original;
         match change {
@@ -117,7 +118,8 @@ fn a_collision_cannot_replace_another_accounts_route() {
             Ok([draw; 11])
         })
         .unwrap();
-    let wire = binding(&owner()).ciphers(&grant())[0].seal(first.route, 1, b"hello");
+    let wire =
+        binding(&owner()).ciphers(&grant())[0].seal(envelope::DATA, first.route, 1, b"hello");
     assert_eq!(routes.lookup(&wire).unwrap().account, 7);
     assert_eq!(second.route, [2; 11]);
     drop(first);

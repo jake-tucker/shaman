@@ -143,12 +143,45 @@ datagram. The 16-byte clear header is the entire AEAD associated data.
 
 Reserve 0x10â€“0x1f for this format, disjoint from QUIC with fixed bit set
 and from long headers. Keep fixed-bit greasing off on shared sockets.
-Only 0x10 is defined here. Drop invalid input without trying another parser.
+Types 0x11–0x14 carry return-path checks. Drop invalid input without trying another parser.
 Draw 88 random bits from the OS on every issue. Reserve by atomic insert in
 one shared table for the listener across shards, failing after eight
 collisions. The hint identifies only a candidate account, association, leg
 and generation. Check the live owner, route and tag on that shard. Retire
 the mapping with the grant. A restarted listener starts empty.
+
+### Return-path checks (staged, #1204)
+
+Use the same configured socket, grant, directional keys, monotonically
+spent sequence and replay window as data. The authenticated first byte
+separates the purposes. Never feed echo bytes to QUIC or count them as
+inner amplification credit. Each echo is exactly 72 bytes including the
+usual header and tag. Its 40 encrypted bytes start with the endpoint's
+fresh random 16-byte request ID. Require zero padding after these fields.
+
+| Type | Sender | Following the ID |
+| --- | --- | --- |
+| 0x11 | Endpoint | Nothing |
+| 0x12 | Relay | Fresh random 16-byte challenge |
+| 0x13 | Endpoint | Same challenge |
+| 0x14 | Relay | Family byte (4 or 6), u16 port, 4 or 16 address bytes in network order |
+
+Keep one exchange per grant for less than five seconds from its start
+on each side. The endpoint pins the resolved relay tuple and local socket
+generation. The shard checks the current account, association, leg and
+owner generation. Reply once, only to the packet source. Only a proof
+matching the challenge, ID and exact source tuple replaces the validated
+return path. Seal that tuple only to its owner. A failed rebind leaves
+the old path unchanged. Retirement discards both paths. Keep observations
+in memory for this attempt alone. Require a separate size check before
+moving data. The staged listener budgets 4,096 arrivals per second and
+each grant permits eight authenticated echo inputs per second at the relay.
+
+On the shared endpoint socket, split each coalesced receive by stride,
+including a short last datagram. Dispatch fixed-bit-set datagrams to QUIC,
+reserve 0x20 for peer probes and drop unknown types. A relay-only binding
+admits neither direct QUIC nor probes. Use a concrete permitted local
+address and interface and recheck route and proxy policy on each use.
 
 ### Directional derivation
 
