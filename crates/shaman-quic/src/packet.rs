@@ -1,4 +1,4 @@
-//! Staged packet join adapter. A leg is a network path, never a second QUIC
+//! Packet join adapter. A leg is a network path, never a second QUIC
 //! endpoint. Only noq demultiplexes destination CIDs (including rotations),
 //! authenticates packets and sends PATH_STATUS on the original connection.
 //! Synthetic tuples are local to this socket and never reach the network.
@@ -89,6 +89,7 @@ struct Inner {
     serving: bool,
     runtime: tokio::runtime::Handle,
     v6: bool,
+    listener: Option<Arc<Mutex<Listener>>>,
 }
 
 #[derive(Clone)]
@@ -130,6 +131,28 @@ impl PacketPath {
         }
         *self = self.routes.insert(leg, Some(self))?;
         Ok(())
+    }
+
+    /// Keep an initial relay path alive for its carrier. Only transport loss
+    /// yields a leg. A policy cut drops the sender and cannot be recovered.
+    pub(crate) async fn maintain_primary(mut self, paths: ClientPaths) {
+        while let Ok(lost) = (&mut self.loss).await {
+            if paths.handle.paused.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(leg) = lost.reprove().await else {
+                return;
+            };
+            if self.replace(leg).is_err() {
+                return;
+            }
+            let Ok((id, _)) = paths.open_replacement(&self, true).await else {
+                return;
+            };
+            if paths.handle.wait_validated_both_ends(id).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Drive one serving lease until policy cut, release, or loss without
@@ -186,6 +209,57 @@ impl PacketRoutes {
         server: Option<noq::ServerConfig>,
         config: MultipathConfig,
     ) -> io::Result<(Endpoint, Self)> {
+        socket.set_nonblocking(true)?;
+        Self::open(TokioRuntime.wrap_udp_socket(socket)?, server, config, None)
+    }
+
+    /// Start a packet endpoint without opening a network port. A serving
+    /// endpoint can adopt and release a direct listener independently.
+    pub fn websocket(server: Option<noq::ServerConfig>) -> io::Result<(Endpoint, Self)> {
+        let listener = Arc::new(Mutex::new(Listener::default()));
+        Self::open(
+            Box::new(Detached(listener.clone())),
+            server,
+            MultipathConfig::default(),
+            Some(listener),
+        )
+    }
+
+    pub fn attach_listener(&self, socket: UdpSocket) -> io::Result<()> {
+        let listener = self
+            .0
+            .listener
+            .as_ref()
+            .ok_or_else(|| io::Error::other("fixed socket"))?;
+        socket.set_nonblocking(true)?;
+        let direct = TokioRuntime.wrap_udp_socket(socket)?;
+        let mut listener = listener.lock().unwrap();
+        if listener.socket.is_some() {
+            return Err(io::Error::other("listener already attached"));
+        }
+        listener.socket = Some(direct);
+        let reader = listener.reader.take();
+        drop(listener);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+        Ok(())
+    }
+
+    pub fn detach_listener(&self) {
+        if let Some(listener) = &self.0.listener {
+            let mut listener = listener.lock().unwrap();
+            listener.socket = None;
+            listener.senders.clear();
+        }
+    }
+
+    fn open(
+        direct: Box<dyn AsyncUdpSocket>,
+        server: Option<noq::ServerConfig>,
+        config: MultipathConfig,
+        listener: Option<Arc<Mutex<Listener>>>,
+    ) -> io::Result<(Endpoint, Self)> {
         config.validate().map_err(io::Error::other)?;
         let routes = Self(Arc::new(Inner {
             table: Mutex::default(),
@@ -193,11 +267,11 @@ impl PacketRoutes {
             config,
             runtime: tokio::runtime::Handle::current(),
             serving: server.is_some(),
-            v6: socket.local_addr()?.is_ipv6(),
+            v6: direct.local_addr()?.is_ipv6(),
+            listener,
         }));
-        socket.set_nonblocking(true)?;
         let socket = Socket {
-            direct: TokioRuntime.wrap_udp_socket(socket)?,
+            direct,
             routes: routes.clone(),
             direct_first: false,
         };
@@ -208,12 +282,6 @@ impl PacketRoutes {
             Arc::new(TokioRuntime),
         )?;
         Ok((endpoint, routes))
-    }
-
-    // A discovered LAN address keeps its own OS-confined socket. Its
-    // back-up WebSocket belongs to that socket's QUIC endpoint too.
-    pub(crate) fn confined_client(&self, socket: UdpSocket) -> io::Result<(Endpoint, Self)> {
-        Self::bind(socket, None, self.0.config.clone())
     }
 
     pub(crate) fn transport(&self) -> noq::TransportConfig {
@@ -711,5 +779,75 @@ impl UdpSender for Sender {
             entry.try_send(tx.contents);
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+// Keep the OS socket and all its write-readiness handles in the same
+// generation. No QUIC connection can retain the port once it is detached.
+#[derive(Debug, Default)]
+struct Listener {
+    socket: Option<Box<dyn AsyncUdpSocket>>,
+    reader: Option<Waker>,
+    next: u64,
+    senders: HashMap<u64, Pin<Box<dyn UdpSender>>>,
+}
+
+#[derive(Debug)]
+struct Detached(Arc<Mutex<Listener>>);
+
+impl AsyncUdpSocket for Detached {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        // Let noq accept both families before a direct listener exists.
+        Ok((std::net::Ipv6Addr::UNSPECIFIED, 0).into())
+    }
+
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        let mut listener = self.0.lock().unwrap();
+        listener.next += 1;
+        Box::pin(ListenerSender(self.0.clone(), listener.next))
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut listener = self.0.lock().unwrap();
+        listener.reader = Some(cx.waker().clone());
+        match &mut listener.socket {
+            Some(socket) => socket.poll_recv(cx, bufs, meta),
+            None => Poll::Pending,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ListenerSender(Arc<Mutex<Listener>>, u64);
+
+impl Drop for ListenerSender {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().senders.remove(&self.1);
+    }
+}
+
+impl UdpSender for ListenerSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        tx: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut listener = self.0.lock().unwrap();
+        let Listener {
+            socket, senders, ..
+        } = &mut *listener;
+        let Some(socket) = socket else {
+            return Poll::Ready(Ok(()));
+        };
+        senders
+            .entry(self.1)
+            .or_insert_with(|| socket.create_sender())
+            .as_mut()
+            .poll_send(tx, cx)
     }
 }

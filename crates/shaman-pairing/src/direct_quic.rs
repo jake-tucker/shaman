@@ -88,7 +88,7 @@ pub struct CustomUnanswered {
     pub stale: bool,
 }
 
-/// Device facts for one authenticated connection. Only a staged packet
+/// Device facts for one authenticated connection. Only a packet
 /// endpoint can act on these. A foreground listing never requests a backup.
 #[derive(Clone)]
 pub struct PacketDemand {

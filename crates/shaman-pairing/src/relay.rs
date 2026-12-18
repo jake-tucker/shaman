@@ -54,7 +54,7 @@ use crate::{
 mod carried;
 mod dial;
 mod intake;
-// Cross-crate staging seam. No packet listener on the live relay yet.
+// Packet waits and joins use independent proven sockets.
 mod packet;
 pub use packet::{PacketDialer, PacketLeg, PacketWait};
 pub mod v2;

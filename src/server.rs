@@ -389,6 +389,9 @@ pub struct ServerTimings {
     /// accepted in manual invites, stored records, and dialling. Always `false`
     /// in production; enabled only by single-machine test harnesses.
     pub allow_loopback_direct_ways: bool,
+    /// Exercise byte joins and their stream-specific failure modes without
+    /// racing a packet dial, even against a packet-capable relay.
+    pub byte_only_dialer_for_tests: bool,
     /// Periodic refresh interval for enumerating direct addresses while a
     /// wildcard Serving TCP listener is open (defaults to 5 seconds).
     pub direct_address_refresh_interval: Duration,
@@ -643,6 +646,7 @@ impl Default for ServerTimings {
             pair_back_retry_interval: Duration::from_secs(60),
             pair_back_offers_loopback: false,
             allow_loopback_direct_ways: false,
+            byte_only_dialer_for_tests: false,
             direct_address_refresh_interval:
                 crate::serving::DEFAULT_DIRECT_ADDRESS_REFRESH_INTERVAL,
             direct_address_scanner: None,
@@ -2430,9 +2434,12 @@ async fn started(
                 crate::serving::AWAITED_BODY_BYTES,
             )
             .with_direct_proxies(timings.direct_proxies.clone())
-            .with_wsl_transport(wsl_transport.clone())
-            .with_direct_quic_dialer(Arc::new(shaman_quic::DirectH3Dialer::default()));
-            Ok(redeemer)
+            .with_wsl_transport(wsl_transport.clone());
+            Ok(if timings.byte_only_dialer_for_tests {
+                redeemer
+            } else {
+                redeemer.with_direct_quic_dialer(Arc::new(shaman_quic::DirectH3Dialer::default()))
+            })
         },
         timings.invite_ttl,
         descriptor.base_url.clone(),

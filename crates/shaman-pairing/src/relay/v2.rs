@@ -1,9 +1,6 @@
-//! Staged `unstable-2` shared Relay dialler, PQ-only outer HTTPS client, intake
+//! `unstable-3` shared Relay dialler, PQ-only outer HTTPS client, intake
 //! sanitization, and durable full-pin login references (Issue #1139, Spec #1130,
 //! ADRs 0115-0117).
-//!
-//! Kept behind `shaman_pairing::relay::v2` until the coordinated cutover (#1146)
-//! so pre-cutover `unstable-1` paths and tests keep working unchanged.
 //!
 //! # Outer HTTPS Policy
 //!
@@ -69,7 +66,7 @@ const MAX_PROVIDER_CHARS: usize = 64;
 const MAX_USER_CODE_CHARS: usize = 64;
 const MAX_LOGIN_ADDRESS_LEN: usize = 2048;
 
-/// Durable `unstable-2` Relay entry storing the full 32-byte identity pin that
+/// Durable `unstable-3` Relay entry storing the full 32-byte identity pin that
 /// formed the Login alongside the Relay address and holder extension.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StoredRelayV2<X> {
@@ -97,7 +94,7 @@ impl<X> StoredRelayV2<X> {
     }
 }
 
-/// Opens `unstable-2` WebSocket connections to relays over PQ-only outer HTTPS
+/// Opens `unstable-3` WebSocket connections to relays over PQ-only outer HTTPS
 /// (TLS 1.3 + `X25519MLKEM768` alone, normal public WebPKI) or loopback HTTP.
 #[derive(Clone, Default)]
 pub struct PqDialer {
@@ -111,7 +108,7 @@ pub struct PqDialer {
     resolve_override: Option<(String, std::net::SocketAddr)>,
 }
 
-/// Outcome of listing logins on `unstable-2`: full 32-byte pins and untrusted
+/// Outcome of listing logins on `unstable-3`: full 32-byte pins and untrusted
 /// labels only, with no trusted identity details.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListedLoginsV2 {
@@ -119,7 +116,7 @@ pub struct ListedLoginsV2 {
     pub cut_short: bool,
 }
 
-/// Why an `unstable-2` join request failed.
+/// Why an `unstable-3` join request failed.
 #[derive(Debug)]
 pub enum JoinFailureV2 {
     Dial(DialFailure),
@@ -194,13 +191,13 @@ impl PqDialer {
         }
     }
 
-    /// Opens an `unstable-2` connection to `address` and proves `signer`'s
+    /// Opens an `unstable-3` connection to `address` and proves `signer`'s
     /// complete canonical identity over the exact signed transcript under
     /// [`SignOrigin::Local`] (for maintaining own relay presence, logging in,
     /// listing logins, or dialing a remote).
     ///
     /// Validates `canonical_relay(address)` before dialing, and validates exact
-    /// `unstable-2` version, exact canonical relay address, and exact 32-byte
+    /// `unstable-3` version, exact canonical relay address, and exact 32-byte
     /// nonce length before signing.
     pub async fn open(
         &self,
@@ -212,7 +209,7 @@ impl PqDialer {
             .await
     }
 
-    /// Opens an `unstable-2` connection to `address` and proves `signer`'s
+    /// Opens an `unstable-3` connection to `address` and proves `signer`'s
     /// complete canonical identity while threading `sign_context` (origin,
     /// enclosing deadline bounded by `answer_timeout`, and cancellation) into
     /// the shared bounded signing scheduler without blocking the async runtime.
@@ -467,7 +464,7 @@ impl PqDialer {
         }
     }
 
-    /// Takes up a join named `join` on a fresh proven `unstable-2` connection.
+    /// Takes up a join named `join` on a fresh proven `unstable-3` connection.
     ///
     /// Answering a join requested through a relay ALWAYS classifies signing as
     /// [`SignOrigin::Inbound`], even though this opens an outgoing WebSocket to
@@ -618,14 +615,7 @@ impl PqDialer {
             .header(header::SEC_WEBSOCKET_KEY, &key)
             .send()
             .await
-            .map_err(|error| {
-                tracing::warn!(
-                    relay = %address,
-                    cause = %error_chain(&error),
-                    "relay websocket dial failed"
-                );
-                DialFailure::Unreachable(unreachable_reason(&error))
-            })?;
+            .map_err(|error| DialFailure::Unreachable(unreachable_reason(&error)))?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
             return Err(DialFailure::Unreachable(format!(
                 "the relay's address answered HTTP {} rather than opening a connection",
@@ -659,7 +649,7 @@ impl PqDialer {
     }
 }
 
-/// Timings and concurrency limits for a staged `unstable-2` relay waiting
+/// Timings and concurrency limits for a `unstable-3` relay waiting
 /// connection ([`PqRelayPresence`]).
 #[derive(Clone, Debug)]
 pub struct PqRelayPresenceConfig {
@@ -709,7 +699,7 @@ struct AtomicPresenceMetrics {
     take_ups_failed: AtomicU64,
 }
 
-/// Staged `unstable-2` serving presence loop at one relay:
+/// `unstable-3` serving presence loop at one relay:
 /// - Maintains its own waiting connection under [`SignOrigin::Local`] with
 ///   jittered exponential backoff and explicit user-retry bypass.
 /// - Takes up each `RelayMessage::Reach { join }` up to `max_take_ups_at_once`
@@ -905,7 +895,7 @@ impl Drop for PqRelayPresence {
     }
 }
 
-/// Builds the production PQ-only outer HTTPS client for `unstable-2` relays:
+/// Builds the production PQ-only outer HTTPS client for `unstable-3` relays:
 /// - TLS 1.3 only
 /// - `X25519MLKEM768` key exchange only (via [`shaman_tls::pq_relay_https_provider()`])
 /// - Normal public WebPKI verification via the OS trust store
@@ -1016,17 +1006,6 @@ fn unreachable_reason(error: &reqwest::Error) -> String {
     }
 }
 
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut chain = error.to_string();
-    let mut current = error.source();
-    while let Some(source) = current {
-        chain.push_str(": ");
-        chain.push_str(&source.to_string());
-        current = source.source();
-    }
-    chain
-}
-
 fn untrusted_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
     if let Some(rustls::Error::InvalidCertificate(_)) = error.downcast_ref::<rustls::Error>() {
         return true;
@@ -1060,7 +1039,7 @@ fn mismatch_v2(relay_versions: &[relay_protocol::Version], behind: Side) -> Stri
     }
 }
 
-/// An `unstable-2` WebSocket conversation with a Relay, enforcing intake
+/// An `unstable-3` WebSocket conversation with a Relay, enforcing intake
 /// sanitization on every message received.
 pub struct PqConversation {
     pub(super) socket: WebSocketStream<reqwest::Upgraded>,
@@ -1156,7 +1135,7 @@ impl PqConversation {
     }
 }
 
-/// Applies the Relay intake rule to an `unstable-2` text frame.
+/// Applies the Relay intake rule to an `unstable-3` text frame.
 pub(crate) fn intake_told_v2(text: &str) -> Option<RelayMessage> {
     match serde_json::from_str(text) {
         Ok(RelayMessage::Unrecognized) | Err(_) => None,
@@ -1569,7 +1548,7 @@ mod tests {
         let route_addr = route.local_addr().unwrap();
         let public_address = format!("https://relay.test:{}", route_addr.port());
 
-        // Start a PQ HTTPS unstable-2 relay on an ephemeral port without rebinding.
+        // Start a PQ HTTPS unstable-3 relay on an ephemeral port without rebinding.
         let relay = start(
             RelayConfig::new(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1704,17 +1683,17 @@ mod tests {
         let route = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let public_address = format!("http://{}", route.local_addr().unwrap());
 
-        // 1. Against an unstable-1 relay, PqDialer reports Side::Relay behind without signing.
-        let v1_relay = start(
+        // 1. Against an unstable-2 relay, PqDialer reports Side::Relay behind without signing.
+        let older_relay = start(
             RelayConfig::new((Ipv4Addr::LOCALHOST, 0).into(), &db, &public_address)
-                .with_protocol_versions(vec![relay_protocol::Version::Unstable(1)])
+                .with_protocol_versions(vec![relay_protocol::Version::Unstable(2)])
                 .with_connection_log(std::io::sink())
                 .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
             provider,
         )
         .await
         .unwrap();
-        let forwarder = spawn_tcp_forwarder(route, v1_relay.address());
+        let forwarder = spawn_tcp_forwarder(route, older_relay.address());
 
         let inner = fresh_signer(IdentityKind::SoftwareMlDsa87);
         let sign_calls = Arc::new(AtomicUsize::new(0));
@@ -1739,7 +1718,7 @@ mod tests {
         ));
         assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
         forwarder.abort();
-        v1_relay.shutdown().await.unwrap();
+        older_relay.shutdown().await.unwrap();
 
         // 2. Against a hostile relay returning bad Challenge (wrong version, wrong address,
         //    non-canonical address such as trailing slash or uppercase scheme, or bad nonce length),
@@ -1752,7 +1731,7 @@ mod tests {
         }
         for (version, nonce_len, relay_kind) in [
             (
-                relay_protocol::Version::Unstable(1),
+                relay_protocol::Version::Unstable(2),
                 NONCE_LEN,
                 ChallengeRelay::Exact,
             ),

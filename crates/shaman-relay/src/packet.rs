@@ -1,4 +1,4 @@
-//! Staged packet admission (#1194). The listener still speaks unstable-2.
+//! Packet admission for proven connections.
 //! Take standing across the store snapshot and commit, then the in-memory
 //! lock only for synchronous work. Socket drops and timers need only the
 //! latter, so always look up the exact owner again after a database read.
@@ -16,7 +16,7 @@ use crate::{
 use shaman_relay_protocol::{
     Cap,
     v3::{
-        Challenge, Control, Disposition, Fingerprint, Leg, Recovery, Refusal, RelayMessage as R,
+        Control, Disposition, Fingerprint, Leg, Recovery, Refusal, RelayMessage as R,
         ServerMessage as S, Token,
     },
 };
@@ -37,14 +37,16 @@ mod tests;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Serving,
+    #[cfg(test)]
     CallerOnly,
 }
 
+#[cfg(test)]
 pub(crate) struct OpeningSocket<'a> {
     relay: &'a Relay,
     address: IpAddr,
     hint: i64,
-    challenge: Challenge,
+    challenge: shaman_relay_protocol::v3::Challenge,
 }
 
 pub(crate) struct Proven<'a> {
@@ -57,6 +59,7 @@ pub(crate) struct Proven<'a> {
     control: Control,
 }
 
+#[cfg(test)]
 impl Relay {
     pub(crate) fn packet_challenge(
         &self,
@@ -65,7 +68,8 @@ impl Relay {
         header: Option<&str>,
         hello: &S,
     ) -> Result<(OpeningSocket<'_>, R), Refusal> {
-        let (challenge, reply) = Challenge::issue(&self.public_address, header, hello, true)?;
+        let (challenge, reply) =
+            shaman_relay_protocol::v3::Challenge::issue(&self.public_address, header, hello, true)?;
         Ok((
             OpeningSocket {
                 relay: self,
@@ -78,6 +82,7 @@ impl Relay {
     }
 }
 
+#[cfg(test)]
 impl<'a> OpeningSocket<'a> {
     pub(crate) async fn prove(self, proof: S, role: Role) -> Result<(Proven<'a>, R), Refusal> {
         let relay = self.relay;
@@ -310,11 +315,34 @@ enum Request<T> {
     Recover(Recovery),
 }
 
-impl Proven<'_> {
+impl<'a> Proven<'a> {
+    pub(crate) fn new(
+        relay: &'a Relay,
+        address: IpAddr,
+        held: Held,
+        identity: Fingerprint,
+        control: Control,
+    ) -> Self {
+        Self {
+            relay,
+            address,
+            account: held.account,
+            held,
+            identity,
+            control,
+            role: Role::Serving,
+        }
+    }
+    #[cfg(test)]
     pub(crate) async fn request(mut self, message: S) -> Result<Socket, Refusal> {
         if self.control.server(&message)? != Disposition::Apply {
             return Err(Refusal::Unexpected);
         }
+        self.admit(message).await
+    }
+
+    /// The socket observer has already accepted this request.
+    pub(crate) async fn admit(self, message: S) -> Result<Socket, Refusal> {
         let relay = self.relay;
         let standing = relay.standing.lock().await;
         check_standing(relay, &standing, self.account)?;
@@ -695,27 +723,6 @@ impl Shard {
 }
 
 impl Socket {
-    /// The packet pump reports only the size of a whole datagram written
-    /// to the opposite leg. Fence late completions by association and socket.
-    pub(crate) fn forwarded(&self, association: Token<32>, bytes: u64) {
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        let locked = state.lock().unwrap();
-        let Some(join) = locked
-            .accounts
-            .get(&self.account)
-            .and_then(|shard| shard.associations.get(&association.0))
-        else {
-            return;
-        };
-        if self.id == join.caller.id {
-            join.entry.joining.forwarded(bytes);
-        } else if self.id == join.server.id {
-            join.entry.serving.forwarded(bytes);
-        }
-    }
-
     /// Only unexpected transport loss retains a place. Dropping the socket
     /// normally, including on release or failed handover, closes both legs.
     pub(crate) fn lost(mut self) -> Result<(), Refusal> {
@@ -755,6 +762,7 @@ impl Socket {
 impl Shards {
     /// An explicit withdrawal cuts even recovering associations. Losing a
     /// wait socket alone cancels only the reaches sent to that socket.
+    #[cfg(test)]
     pub(crate) fn stop_serving(&self, account: i64, server: Fingerprint) {
         self.0.lock().unwrap().edit(account, |shard| {
             shard.waits.retain(|w| w.endpoint.identity != server);

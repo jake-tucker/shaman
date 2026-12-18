@@ -802,7 +802,7 @@ async fn a_removed_login_is_refused_from_the_moment_it_is_removed() {
     let (_late, answer) = Client::take_up(&relay, &workstation, join).await;
     assert_eq!(
         refusal(&answer),
-        Some(&Refusal::Unexpected),
+        Some(&Refusal::LoginNeeded),
         "a join asked before the removal is taken up by nobody"
     );
     assert_eq!(refusal(&asking.hear().await), Some(&Refusal::UnknownServer));

@@ -1519,7 +1519,7 @@ mod tests {
         .with_join_timeout(Duration::from_secs(5));
         let relay = shaman_relay::start(relay_cfg, provider.clone())
             .await
-            .expect("start unstable-2 relay");
+            .expect("start unstable-3 relay");
 
         let dialer = PqDialer::new();
         let stop = Arc::new(Stop::default());
@@ -1532,7 +1532,7 @@ mod tests {
                 let (mut conv, _) = dialer
                     .open(&relay_addr, &signer, Duration::from_secs(5))
                     .await
-                    .expect("open unstable-2 relay for login");
+                    .expect("open unstable-3 relay for login");
                 conv.say(&shaman_relay_protocol::v2::ServerMessage::BeginLogin { hostname: label })
                     .await
                     .expect("send BeginLogin");
@@ -1703,7 +1703,7 @@ mod tests {
             server.shutdown();
         }
 
-        relay.shutdown().await.expect("shutdown unstable-2 relay");
+        relay.shutdown().await.expect("shutdown unstable-3 relay");
     }
 
     #[tokio::test]

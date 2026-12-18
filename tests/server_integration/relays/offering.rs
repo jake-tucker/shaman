@@ -257,7 +257,7 @@ async fn a_remote_whose_listener_is_turned_off_is_carried_through_a_relay_it_lea
         .laptop
         .wait_for_remote_ways(&[direct.clone(), relayed.clone()])
         .await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let unjoined = paired.relay.route.opened_connections();
 
     paired
@@ -282,11 +282,9 @@ async fn a_remote_whose_listener_is_turned_off_is_carried_through_a_relay_it_lea
     paired.shutdown().await;
 }
 
-/// A Remote reached through a Relay its Serving Server stops Serving through
-/// drops that way as it is told, over the joined stream already carrying the
-/// Remote — which stands where it is — and no longer dials it: nothing more is
-/// asked at the Relay. Serving through it again is told the same way, and the
-/// Remote takes the way up again.
+/// A withdrawn packet path is cut immediately. The surviving direct way
+/// carries the withdrawal and any later offer. Nothing dials the withdrawn
+/// relay even when the direct way fails again.
 #[tokio::test]
 async fn a_relay_way_no_longer_offered_is_dropped_and_no_longer_dialled() {
     let mut paired = PairedDirectly::start("relay-offering-dropped", true).await;
@@ -314,7 +312,8 @@ async fn a_relay_way_no_longer_offered_is_dropped_and_no_longer_dialled() {
         "the Relay way is remembered as having answered"
     );
 
-    // The workstation connects to the Relay again, now not to wait there.
+    // Restore an independent route for the authenticated update.
+    paired.direct.set_online(true).await;
     let opened = paired.relay.route.opened_connections();
     paired.workstation.serve_through(&paired.relay, false).await;
     paired
@@ -330,6 +329,8 @@ async fn a_relay_way_no_longer_offered_is_dropped_and_no_longer_dialled() {
         .laptop
         .wait_for_stored_ways("answered", |answered| !answered.contains(&relayed))
         .await;
+    paired.direct.set_online(false).await;
+    until_recovering(&mut catalog).await;
     let asked = paired.relay.route.opened_connections();
     assert_eq!(
         paired.probe_why().await,
@@ -342,6 +343,7 @@ async fn a_relay_way_no_longer_offered_is_dropped_and_no_longer_dialled() {
         "nothing is asked at a Relay the Remote no longer offers"
     );
 
+    paired.direct.set_online(true).await;
     paired.workstation.serve_through(&paired.relay, true).await;
     paired
         .laptop
@@ -377,7 +379,7 @@ async fn a_relay_learned_that_this_server_holds_no_login_at_is_listed_and_never_
         .wait_for_remote_ways(&[direct.clone(), relayed.clone()])
         .await;
 
-    paired.relay.route.wait_for_connections(1).await;
+    paired.relay.route.wait_for_connections(2).await;
     let asked = paired.relay.route.opened_connections();
     paired.direct.set_online(false).await;
     assert_eq!(
@@ -685,19 +687,15 @@ async fn a_lapse_told_before_the_join_is_cut_leaves_a_relay_only_remote_its_way(
         next_catalog_event(&mut catalog).await,
         Some(ManagedEvent::SessionCatalogReconciled(_))
     ));
-    // Told over the join carrying the Remote: the workstation stops Serving
-    // through the Relay, and Serves through it again.
-    workstation
-        .client
-        .set_relay_serve_through(&relay.address, false)
-        .await
-        .unwrap();
-    laptop.wait_for_remote_ways(&[]).await;
-    workstation
-        .client
-        .set_relay_serve_through(&relay.address, true)
-        .await
-        .unwrap();
+    // Establish that updates are live before the lapse. Withdrawing the
+    // only route would cut the stream needed to tell us of a later offer.
+    let other = TestRelay::start().await;
+    workstation.log_in(&other, "583231", "octocat").await;
+    workstation.serve_through(&other, true).await;
+    laptop
+        .wait_for_remote_ways(&[relayed.clone(), Way::Relay(other.address())])
+        .await;
+    workstation.serve_through(&other, false).await;
     laptop
         .wait_for_remote_ways(std::slice::from_ref(&relayed))
         .await;

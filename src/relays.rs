@@ -571,67 +571,117 @@ impl RelayController {
         let retry_now = Arc::new(Notify::new());
         let controller = self.clone();
         let retry = retry_now.clone();
+        let packet_wish = wish.clone();
         let task = tokio::spawn(async move {
-            let RelayTimings {
-                retry_initial,
-                retry_max,
-                ..
-            } = controller.layer().timings;
-            let mut backoff = JitteredBackoff::new(retry_initial, retry_max);
-            loop {
-                let waiting = wish.now();
-                let rewished = match controller.client.dial(&address).await {
-                    Ok((conversation, Some(account))) => {
-                        controller.client.observe(
-                            &address,
-                            Observed::LoggedIn(RelayAccount {
-                                provider: account.provider,
-                                username: account.username,
-                            }),
-                        );
+            let bytes = async {
+                let RelayTimings {
+                    retry_initial,
+                    retry_max,
+                    ..
+                } = controller.layer().timings;
+                let mut backoff = JitteredBackoff::new(retry_initial, retry_max);
+                loop {
+                    let waiting = wish.now();
+                    let rewished = match controller.client.dial(&address).await {
+                        Ok((conversation, Some(account))) => {
+                            controller.client.observe(
+                                &address,
+                                Observed::LoggedIn(RelayAccount {
+                                    provider: account.provider,
+                                    username: account.username,
+                                }),
+                            );
+                            backoff.reset();
+                            // Drop any stale retry permit that arrived before this
+                            // connection succeeded so a later disconnect still backs off.
+                            let _ = futures_util::FutureExt::now_or_never(std::pin::pin!(
+                                retry.notified()
+                            ));
+                            controller
+                                .attend(&address, conversation, waiting, &mut wish)
+                                .await
+                        }
+                        Ok((conversation, None)) => {
+                            conversation.close().await;
+                            controller.client.observe(&address, Observed::LoginNeeded);
+                            false
+                        }
+                        Err(failure) => {
+                            controller
+                                .client
+                                .observe(&address, Observed::Unreachable(failure.unreachable()));
+                            false
+                        }
+                    };
+                    // An address nothing is ever asked at stays one, so the entry
+                    // is left as it reads until it is removed.
+                    if !canonical_relay(&address) {
+                        return;
+                    }
+                    // A connection ended because the Server now is, or is no
+                    // longer, to wait is opened again at once.
+                    if rewished {
+                        continue;
+                    }
+                    let delay = backoff.next();
+                    let bypassed = tokio::select! {
+                        biased;
+                        () = retry.notified() => true,
+                        () = tokio::time::sleep(delay) => false,
+                    };
+                    if bypassed {
                         backoff.reset();
-                        // Drop any stale retry permit that arrived before this
-                        // connection succeeded so a later disconnect still backs off.
-                        let _ =
-                            futures_util::FutureExt::now_or_never(std::pin::pin!(retry.notified()));
-                        controller
-                            .attend(&address, conversation, waiting, &mut wish)
-                            .await
                     }
-                    Ok((conversation, None)) => {
-                        conversation.close().await;
-                        controller.client.observe(&address, Observed::LoginNeeded);
-                        false
-                    }
-                    Err(failure) => {
-                        controller
-                            .client
-                            .observe(&address, Observed::Unreachable(failure.unreachable()));
-                        false
-                    }
-                };
-                // An address nothing is ever asked at stays one, so the entry
-                // is left as it reads until it is removed.
-                if !canonical_relay(&address) {
-                    return;
                 }
-                // A connection ended because the Server now is, or is no
-                // longer, to wait is opened again at once.
-                if rewished {
-                    continue;
-                }
-                let delay = backoff.next();
-                let bypassed = tokio::select! {
-                    biased;
-                    () = retry.notified() => true,
-                    () = tokio::time::sleep(delay) => false,
-                };
-                if bypassed {
-                    backoff.reset();
-                }
+            };
+            tokio::select! {
+                () = bytes => {},
+                () = controller.serve_packets(&address, packet_wish), if canonical_relay(&address) => {},
             }
         });
         KeptConnection { task, retry_now }
+    }
+
+    // Independent waits. A byte socket reconnect must never retire a live path.
+    async fn serve_packets(&self, address: &str, mut wish: WaitingWish) {
+        let layer = self.layer();
+        let dialer = shaman_pairing::relay::v2::PqDialer::new();
+        let packets = shaman_pairing::relay::PacketDialer::new(
+            &dialer,
+            address,
+            layer.timings.answer_timeout,
+        );
+        loop {
+            let waiting = wish.now();
+            let Some(routes) = waiting.and_then(|_| layer.serving.packet_routes()) else {
+                wish.departs_from(waiting).await;
+                continue;
+            };
+            let serve = async {
+                let mut paths = tokio::task::JoinSet::new();
+                let mut backoff =
+                    JitteredBackoff::new(layer.timings.retry_initial, layer.timings.retry_max);
+                loop {
+                    if let Ok(signer) = layer.serving.transport_seam().identity_signer().await
+                        && let Ok(mut wait) = packets.wait(&signer).await
+                    {
+                        backoff.reset();
+                        while let Ok(path) =
+                            routes.accept_demand(&packets, &signer, &mut wait).await
+                        {
+                            while paths.try_join_next().is_some() {}
+                            paths.spawn(path.serve());
+                        }
+                    }
+                    tokio::time::sleep(backoff.next()).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = wish.departs_from(waiting) => {},
+                () = serve => {},
+            }
+        }
     }
 
     /// Keeps `conversation`, on which the Relay at `address` has taken the
@@ -937,6 +987,9 @@ struct Joining {
 }
 
 impl RelayWays for Joining {
+    fn packet_login(&self, relay: &str) -> bool {
+        self.joiner.packet_login(relay)
+    }
     fn join_packet(
         &self,
         relay: String,
@@ -1056,6 +1109,7 @@ impl HandOff {
 
 /// What decides whether the Server waits at one of its Relays to be reached:
 /// its user's choice to Serve through that Relay, and its Serving at all.
+#[derive(Clone)]
 struct WaitingWish {
     serve_through: watch::Receiver<ServeThrough>,
     serving: watch::Receiver<ServingStretch>,

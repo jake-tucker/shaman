@@ -1568,7 +1568,7 @@ async fn a_join_asked_is_given_up_once_either_login_is_forgotten_before_it_is_ta
     let join = waiting.reached().await;
     forget(&relay, &workstation).await;
     let (_late, answer) = Client::take_up(&relay, &workstation, join).await;
-    assert_eq!(refusal(&answer), Some(&Refusal::Unexpected));
+    assert_eq!(refusal(&answer), Some(&Refusal::LoginNeeded));
     assert_eq!(refusal(&asking.hear().await), Some(&Refusal::UnknownServer));
     relay.running.shutdown().await.unwrap();
 }
@@ -3580,7 +3580,7 @@ async fn a_join_asked_as_its_account_lapses_is_given_up() {
     let (_late, answer) = Client::take_up(&relay, &workstation, join).await;
     assert_eq!(
         refusal(&answer),
-        Some(&Refusal::Unexpected),
+        Some(&Refusal::LoginNeeded),
         "a join given up is taken up by nobody"
     );
     relay.running.shutdown().await.unwrap();

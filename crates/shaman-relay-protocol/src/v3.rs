@@ -1,4 +1,4 @@
-//! Staged control contract (ADR-0122). The crate root stays on unstable-2 until #1200.
+//! Live relay control contract (ADR-0122).
 use crate::v2;
 pub use crate::{CanonicalIdentity, TranscriptError, Version};
 

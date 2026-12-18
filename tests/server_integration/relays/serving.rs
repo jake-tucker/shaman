@@ -1296,6 +1296,110 @@ async fn a_server_tells_its_own_clients_the_key_its_remotes_know_it_by() {
     workstation.shutdown().await;
 }
 
+#[tokio::test]
+async fn unstable_three_upgrade_keeps_logins_and_enrols_over_two_websocket_packet_joins() {
+    let mut relay = TestRelay::start().await;
+    let server = TestServer::start("upgrade-serving").await;
+    let mut peer = TestServer::start("upgrade-calling").await;
+    server.serve().await;
+    server.listen(false).await.unwrap();
+    for device in [&server, &peer] {
+        device.log_in(&relay, "583231", "octocat").await;
+    }
+    server.serve_through(&relay, true).await;
+    let address = relay.address();
+    let pin = server.identity().fingerprint();
+    let account = relay.running().store().accounts().await.unwrap()[0].id;
+    relay
+        .restart_speaking(vec![shaman_relay_protocol::Version::Unstable(2)])
+        .await;
+    let mismatch = peer
+        .wait_for_relay(&address, |entry| {
+            entry
+                .unreachable
+                .as_ref()
+                .is_some_and(|reason| reason.behind == Some(shaman::protocol::RelaySide::Relay))
+        })
+        .await;
+    let guidance = mismatch.unreachable.unwrap().message;
+    assert!(guidance.contains("the relay is behind") && guidance.contains("upgrade"));
+    assert!(!guidance.contains("version") && !guidance.contains("floor"));
+
+    relay.restart().await;
+    assert_eq!(
+        relay.running().store().accounts().await.unwrap()[0].id,
+        account
+    );
+    assert_eq!(relay.running().store().logins().await.unwrap().len(), 2);
+    let dialer = shaman_pairing::relay::v2::PqDialer::new();
+    let packets = shaman_pairing::relay::PacketDialer::new(&dialer, &address, PROGRESS_DEADLINE);
+    let caller = peer.identity();
+    // Wait for the serving registration independently of the byte wait.
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Ok(path) = packets.join(&caller, pin).await {
+                let _ = path.release().await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("standing logins rejoin after the upgrade");
+    relay.wait_for_joined_connections_logged(1).await;
+    let invite = server
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Relay(address)]))
+        .await
+        .unwrap();
+    peer.client
+        .redeem_invite(RedeemInviteRequest {
+            invite: invite.invite,
+            name: Some(super::pairing::REMOTE.into()),
+            ways: vec![],
+            pair_back: false,
+        })
+        .await
+        .expect("redeem on the relay-only server");
+    relay.wait_for_joined_connections_logged(3).await;
+    {
+        let log = relay.connection_log.0.lock().unwrap();
+        for line in log
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .skip(1)
+            .take(2)
+        {
+            let join: serde_json::Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(join["kind"], "packet");
+            assert!(join.get("account").is_none());
+            for side in ["joining", "serving"] {
+                assert_eq!(join[side]["carrier"], "websocket");
+                assert!(join[side]["bytes_sent"].as_u64().unwrap() > 0);
+            }
+        }
+    }
+    // Reopen the stored pairing across another mismatch without a new invite.
+    let peer_pin = peer.identity().fingerprint();
+    relay
+        .restart_speaking(vec![shaman_relay_protocol::Version::Unstable(2)])
+        .await;
+    peer.restart().await;
+    peer.wait_for_relay(&relay.address(), |entry| {
+        entry
+            .unreachable
+            .as_ref()
+            .is_some_and(|why| why.behind == Some(shaman::protocol::RelaySide::Relay))
+    })
+    .await;
+    relay.restart().await;
+    peer.wait_for_remote(RemoteStatus::Available).await;
+    assert_eq!(peer.identity().fingerprint(), peer_pin);
+    assert_eq!(server.identity().fingerprint(), pin);
+    peer.shutdown().await;
+    server.shutdown().await;
+}
+
 /// Mixed post-quantum identity strategies (`HardwareMlDsa65` and
 /// `HybridMlDsa65EcdsaP256Sha512`) enroll and communicate over both direct and
 /// relay-carried PQ mTLS 1.3 connections against a live `SoftwareMlDsa87`

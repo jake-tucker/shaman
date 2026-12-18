@@ -96,7 +96,7 @@ impl RelayVoice {
             panic!("the Relay challenges a Server that says hello");
         };
         let proof = proof_message(
-            shaman_relay_protocol::Version::Unstable(2),
+            shaman_relay_protocol::VERSION,
             &self.known_as,
             &nonce.0,
             canonical,

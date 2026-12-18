@@ -45,6 +45,8 @@ pub struct Carried {
     pub fingerprint: Option<String>,
     /// What it asked of the Relay, by each message's type, in order.
     pub asked: Vec<String>,
+    /// A nonempty or malformed UDP offer on this socket.
+    pub advertised_udp: bool,
     /// Whether the route carries it still.
     pub open: bool,
 }
@@ -53,7 +55,9 @@ impl Carried {
     /// Whether it carries a join to a Serving Server, rather than standing
     /// at the Relay itself.
     pub fn joins(&self) -> bool {
-        self.asked.iter().any(|asked| asked == "join")
+        self.asked
+            .iter()
+            .any(|asked| matches!(asked.as_str(), "join" | "packet_join" | "packet_recover"))
     }
 }
 
@@ -236,6 +240,9 @@ async fn carry(
                     carried.fingerprint = Some(identity.fingerprint().to_hex());
                 }
                 if let Some(kind) = message.get("type").and_then(serde_json::Value::as_str) {
+                    if kind == "offer" && message.get("formats") != Some(&serde_json::json!([])) {
+                        carried.advertised_udp = true;
+                    }
                     carried.asked.push(kind.to_owned());
                 }
             }

@@ -67,7 +67,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 // ---------------------------------------------------------------------------
 // Test helpers: eligibility, fake WSL listener, controllable slow hardware
-// signer, and in-process unstable-2 relay.
+// signer, and in-process unstable-3 relay.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -279,7 +279,7 @@ async fn start_unstable2_relay(
     }
     let relay = shaman_relay::start(cfg, provider.clone())
         .await
-        .expect("start unstable-2 relay");
+        .expect("start unstable-3 relay");
     (relay, public_address, provider)
 }
 
@@ -295,7 +295,7 @@ async fn log_in_v2(
     let (mut conv, _) = dialer
         .open(relay_addr, signer, Duration::from_secs(5))
         .await
-        .expect("open unstable-2 relay for login");
+        .expect("open unstable-3 relay for login");
     conv.say(&shaman_relay_protocol::v2::ServerMessage::BeginLogin {
         hostname: label.to_owned(),
     })
@@ -783,7 +783,7 @@ async fn relay_requested_joins_count_as_inbound_and_local_work_reclaims_reserved
     );
     let carried_inbox = mux.carried_inbox();
 
-    // Start staged unstable-2 relay presence (waiting connection uses SignOrigin::Local).
+    // Start staged unstable-3 relay presence (waiting connection uses SignOrigin::Local).
     let stop = Arc::new(Stop::default());
     let mut presence = PqRelayPresence::start(
         dialer.clone(),

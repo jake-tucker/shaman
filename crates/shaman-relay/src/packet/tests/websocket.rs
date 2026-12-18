@@ -74,11 +74,11 @@ async fn exercise(reject_path: bool) {
     let relay = running.relay.upgrade().unwrap();
     let caller = Device::login(&relay, 1, "one").await;
     let server = Device::login(&relay, 2, "one").await;
-    // The staged route has no registration on the real listener.
+    // Use a second listener to synchronize on the live handler releasing a lost leg.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = listener.local_addr().unwrap();
     let listener = tls::TlsListener::new(listener, config, LIMIT, 4).unwrap();
-    let (app, mut ended) = staged(relay, server.account, pump::Timings::default().idle);
+    let (app, mut ended) = fixture_router(relay, pump::Timings::default().idle);
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = PqDialer::new()
@@ -297,7 +297,7 @@ async fn byte_traffic(dialer: &PqDialer, caller: &Device, server: &Device, leg: 
     assert!(sent > 0);
 }
 
-use crate::packet::fixture::staged;
+use crate::packet::fixture::fixture_router;
 type Wire = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 struct Fixture {
@@ -331,7 +331,7 @@ impl Fixture {
         let relay = running.relay.upgrade().unwrap();
         let caller = Device::login(&relay, 1, "one").await;
         let server = Device::login(&relay, 2, "one").await;
-        let (app, ended) = staged(relay, server.account, idle);
+        let (app, ended) = fixture_router(relay, idle);
         let listener = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             _dir: dir,

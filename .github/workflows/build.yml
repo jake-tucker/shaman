@@ -388,13 +388,13 @@ jobs:
         run: |
           cargo run --locked --target "$TARGET" --example phase_2_verification -- --runs 100 --seeds 100 --sim-seeds 10000 --markdown
 
-      # Explicitly require all 16 direct and carried (unstable-2 relay) strategy pair & reconnect
-      # combinations plus all unstable-2 relay proof tests on every platform.
+      # Explicitly require all 16 direct and carried (unstable-3 relay) strategy pair & reconnect
+      # combinations plus all unstable-3 relay proof tests on every platform.
       - name: Verify post-quantum 16-combination matrix and relay proofs
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E 'test(all_16_ordered_strategies) | test(all_16_ordered_strategy_pairs) | (package(shaman-relay) & binary(unstable_2))'
+            -E 'test(all_16_ordered_strategies) | test(all_16_ordered_strategy_pairs) | (package(shaman-relay) & binary(unstable_3)) | binary(relay_control) | test(unstable_three_upgrade)'
 
       # Explicitly require Phase 1 addressing, exact invite/binary fixtures, native desktop discovery
       # (MdnsSdBackend), thin-client permission/window discovery, WSL preference, privacy, wake, and

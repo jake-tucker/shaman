@@ -51,7 +51,7 @@ pub struct H3PairingClientConfig {
     pub cipher_policy: QuicCipherSuitePolicy,
     /// Bounded HTTP/3 and QUIC flow-control / stream limits.
     pub limits: H3Limits,
-    /// Staged shared UDP and packet endpoint. Owns the fixed MTU and path budget.
+    /// Shared UDP and packet endpoint. Owns the fixed MTU and path budget.
     pub packet_routes: Option<crate::packet::PacketRoutes>,
     /// Optional explicit transport for a direct-only endpoint.
     pub transport_config: Option<Arc<noq::TransportConfig>>,
