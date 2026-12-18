@@ -1697,6 +1697,7 @@ async fn what_a_new_session_would_get_is_asked_each_time_it_is_wanted_and_again_
     let asker = tokio::spawn(ask_when_wanted(
         wanted.clone(),
         TryNow::never(),
+        None,
         Arc::new(crate::recovery::DeviceVisibility::new()),
         SessionCommandTimings {
             initial_recovery_backoff: Duration::from_millis(1),
@@ -1752,6 +1753,7 @@ async fn what_the_landing_shows_is_not_asked_again_once_refused_until_it_is_want
     let asker = tokio::spawn(ask_when_wanted(
         wanted.clone(),
         TryNow::never(),
+        None,
         Arc::new(crate::recovery::DeviceVisibility::new()),
         SessionCommandTimings {
             initial_recovery_backoff: Duration::from_millis(1),

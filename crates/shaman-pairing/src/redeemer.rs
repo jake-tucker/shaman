@@ -495,9 +495,10 @@ pub struct Redeemer {
     /// Shared Low Data Mode flag (ADR-0123): suppresses speculative direct
     /// upgrades and standby while allowing necessary recovery.
     low_data_mode: Arc<AtomicBool>,
-    /// Shared background flag (ADR-0123): suppresses speculative upgrades and
-    /// standby while backgrounded without closing primary connections.
-    backgrounded: Arc<AtomicBool>,
+    /// Shared background pause gate (ADR-0123): suppresses speculative
+    /// upgrades, standby, HTTP/2 idle keepalive PINGs, and `Liveness` stall
+    /// expiry while backgrounded without closing primary connections.
+    backgrounded: Arc<crate::KeepalivePause>,
 }
 
 #[derive(Clone, Copy)]
@@ -693,10 +694,11 @@ impl Redeemer {
     }
 
     /// Marks the app as backgrounded or foregrounded (ADR-0123): when
-    /// backgrounded, cancels speculative direct upgrades without closing
-    /// primary connections.
+    /// backgrounded, cancels speculative direct upgrades and pauses HTTP/2
+    /// idle keepalive PINGs and `Liveness` stall expiry without closing
+    /// surviving primary connections.
     pub fn set_backgrounded(&self, backgrounded: bool) {
-        let prev = self.backgrounded.swap(backgrounded, Ordering::AcqRel);
+        let prev = self.backgrounded.set_paused(backgrounded);
         if backgrounded && !prev {
             self.cancel_all_direct_retries();
         }
@@ -704,7 +706,7 @@ impl Redeemer {
 
     /// Returns whether the app is currently backgrounded.
     pub fn is_backgrounded(&self) -> bool {
-        self.backgrounded.load(Ordering::Acquire)
+        self.backgrounded.is_paused()
     }
 
     /// Returns whether standby backup preparation is permitted for Remote
@@ -4064,6 +4066,7 @@ impl Redeemer {
             direct_retry_interval: self.timings.direct_retry_interval,
             keepalive: self.timings.keepalive,
             direct_address_policy: self.timings.direct_address_policy,
+            keepalive_pause: Some(Arc::clone(&self.backgrounded)),
         }
     }
 

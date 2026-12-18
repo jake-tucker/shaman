@@ -26,14 +26,18 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use shaman_pairing::{ConnectionCheckOrReplaceOutcome, JitteredBackoff, PairingFailure, Redeemer};
 use shaman_protocol::SessionErrorCode;
-use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
 
 use crate::{
     behind::Behind,
@@ -603,7 +607,6 @@ struct RecoverySignal {
     seq: u64,
     kind: RecoveryTriggerKind,
     network_generation: u64,
-    force_snapshot: bool,
 }
 
 /// Snapshot of a Remote's recovery round completion for coalesced callers.
@@ -611,6 +614,20 @@ struct RecoverySignal {
 struct RoundCompletion {
     completed_seq: u64,
     succeeded: bool,
+}
+
+/// Shared per-remote context passed to [`RemoteRecovery::spawn`].
+pub(crate) struct RecoveryWorkerContext {
+    pub redeemer: Redeemer,
+    pub name: String,
+    pub fingerprint: String,
+    pub transport: Arc<shaman_client::PairingTransport>,
+    pub reach: Reach,
+    pub visibility: Arc<DeviceVisibility>,
+    pub network: Network,
+    pub timings: RecoveryTimings,
+    pub listing_wanted: Arc<Notify>,
+    pub is_remedy_blocked: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Single authoritative per-remote recovery coordinator shared across all
@@ -626,7 +643,11 @@ struct RemoteRecoveryInner {
     signal_tx: watch::Sender<RecoverySignal>,
     completion_tx: watch::Sender<RoundCompletion>,
     snapshot_refresh_tx: watch::Sender<u64>,
-    rounds_started: AtomicU64,
+    /// Sticky flag set on [`RecoveryTriggerKind::GenuineWake`] so a concurrent
+    /// path change superseding an in-flight wake round never drops the required
+    /// visible-snapshot refresh and listing reconciliation until a round
+    /// actually succeeds (or the app returns to background).
+    wake_refresh_pending: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -644,51 +665,26 @@ impl Drop for RemoteRecoveryInner {
 }
 
 impl RemoteRecovery {
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        runtime: &Handle,
-        redeemer: Redeemer,
-        name: String,
-        fingerprint: String,
-        transport: Arc<shaman_client::PairingTransport>,
-        reach: Reach,
-        visibility: Arc<DeviceVisibility>,
-        network: Network,
-        timings: RecoveryTimings,
-        is_remedy_blocked: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
+    pub fn spawn(runtime: &Handle, ctx: RecoveryWorkerContext) -> Self {
         let initial_signal = RecoverySignal {
             seq: 0,
             kind: RecoveryTriggerKind::ConditionChanged,
-            network_generation: redeemer.network_generation(),
-            force_snapshot: false,
+            network_generation: ctx.redeemer.network_generation(),
         };
         let (signal_tx, signal_rx) = watch::channel(initial_signal);
         let (completion_tx, _) = watch::channel(RoundCompletion::default());
         let (snapshot_refresh_tx, _) = watch::channel(0u64);
         let inner = Arc::new(RemoteRecoveryInner {
-            redeemer: redeemer.clone(),
+            redeemer: ctx.redeemer.clone(),
             signal_seq: AtomicU64::new(0),
             signal_tx,
             completion_tx,
             snapshot_refresh_tx,
-            rounds_started: AtomicU64::new(0),
+            wake_refresh_pending: AtomicBool::new(false),
             worker: Mutex::new(None),
         });
         let worker_inner = Arc::downgrade(&inner);
-        let worker = runtime.spawn(run_recovery_worker(
-            worker_inner,
-            redeemer,
-            name,
-            fingerprint,
-            transport,
-            reach,
-            visibility,
-            network,
-            timings,
-            is_remedy_blocked,
-            signal_rx,
-        ));
+        let worker = runtime.spawn(run_recovery_worker(worker_inner, ctx, signal_rx));
         *inner
             .worker
             .lock()
@@ -707,14 +703,17 @@ impl RemoteRecovery {
     /// for the same `network_generation` without extending interruption
     /// deadlines. Returns the monotonic trigger sequence number.
     pub fn trigger(&self, kind: RecoveryTriggerKind) -> u64 {
+        if kind == RecoveryTriggerKind::GenuineWake {
+            self.inner
+                .wake_refresh_pending
+                .store(true, Ordering::Release);
+        }
         let seq = self.inner.signal_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let network_generation = self.inner.redeemer.network_generation();
-        let force_snapshot = kind == RecoveryTriggerKind::GenuineWake;
         self.inner.signal_tx.send_replace(RecoverySignal {
             seq,
             kind,
             network_generation,
-            force_snapshot,
         });
         seq
     }
@@ -740,36 +739,35 @@ impl RemoteRecovery {
             .await
             .unwrap_or(false)
     }
+}
 
-    /// Number of distinct recovery rounds actually executed (for coalescing
-    /// assertions in tests).
-    #[allow(dead_code)]
-    pub fn rounds_started(&self) -> u64 {
-        self.inner.rounds_started.load(Ordering::Acquire)
+fn publish_completion(
+    inner: &std::sync::Weak<RemoteRecoveryInner>,
+    completed_seq: u64,
+    succeeded: bool,
+) {
+    if let Some(inner) = inner.upgrade() {
+        inner.completion_tx.send_replace(RoundCompletion {
+            completed_seq,
+            succeeded,
+        });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_recovery_worker(
     inner: std::sync::Weak<RemoteRecoveryInner>,
-    redeemer: Redeemer,
-    name: String,
-    fingerprint: String,
-    transport: Arc<shaman_client::PairingTransport>,
-    reach: Reach,
-    visibility: Arc<DeviceVisibility>,
-    network: Network,
-    timings: RecoveryTimings,
-    is_remedy_blocked: Arc<dyn Fn() -> bool + Send + Sync>,
+    ctx: RecoveryWorkerContext,
     mut signal_rx: watch::Receiver<RecoverySignal>,
 ) {
-    let mut visibility_rx = visibility.subscribe();
-    let mut network_rx = network.subscribe();
-    let mut active_backoff =
-        timings.make_backoff(timings.active_retry_initial, timings.active_retry_max);
-    let mut idle_backoff = timings.make_backoff(
-        timings.foreground_retry_initial,
-        timings.foreground_retry_max,
+    let mut visibility_rx = ctx.visibility.subscribe();
+    let mut network_rx = ctx.network.subscribe();
+    let mut active_backoff = ctx.timings.make_backoff(
+        ctx.timings.active_retry_initial,
+        ctx.timings.active_retry_max,
+    );
+    let mut idle_backoff = ctx.timings.make_backoff(
+        ctx.timings.foreground_retry_initial,
+        ctx.timings.foreground_retry_max,
     );
     let mut last_handled_seq: u64 = 0;
     let mut retry_pending = false;
@@ -802,16 +800,11 @@ async fn run_recovery_worker(
         }
 
         // 2. Gate on network availability: lost connectivity pauses dials immediately.
-        if !network.has_path() {
+        if !ctx.network.has_path() {
             last_handled_seq = last_handled_seq.max(current_signal.seq);
             retry_pending = false;
-            reach.unreached(Unreached::NoNetwork);
-            if let Some(inner) = inner.upgrade() {
-                inner.completion_tx.send_replace(RoundCompletion {
-                    completed_seq: last_handled_seq,
-                    succeeded: false,
-                });
-            }
+            ctx.reach.unreached(Unreached::NoNetwork);
+            publish_completion(&inner, last_handled_seq, false);
             tokio::select! {
                 res = signal_rx.changed() => if res.is_err() { return; },
                 res = network_rx.changed() => if res.is_err() { return; },
@@ -820,16 +813,16 @@ async fn run_recovery_worker(
         }
 
         // 3. Gate on foreground presence: NO background probes or retries.
-        let mode = visibility.viewing_mode(&fingerprint);
+        let mode = ctx.visibility.viewing_mode(&ctx.fingerprint);
         if mode == RemoteViewingMode::Background && !explicit {
             last_handled_seq = last_handled_seq.max(current_signal.seq);
             retry_pending = false;
-            if let Some(inner) = inner.upgrade() {
-                inner.completion_tx.send_replace(RoundCompletion {
-                    completed_seq: last_handled_seq,
-                    succeeded: false,
-                });
+            if let Some(inner_arc) = inner.upgrade() {
+                inner_arc
+                    .wake_refresh_pending
+                    .store(false, Ordering::Release);
             }
+            publish_completion(&inner, last_handled_seq, false);
             tokio::select! {
                 res = signal_rx.changed() => if res.is_err() { return; },
                 res = visibility_rx.changed() => if res.is_err() { return; },
@@ -840,15 +833,10 @@ async fn run_recovery_worker(
         // 4. Gate on user-remedy blocks (local network denied on local-only,
         //    relay login needed/wrong account on relay-only, Behind): suspend
         //    futile retries until conditions change or user retries explicitly.
-        if is_remedy_blocked() && !explicit && !genuine_wake {
+        if (ctx.is_remedy_blocked)() && !explicit && !genuine_wake {
             last_handled_seq = last_handled_seq.max(current_signal.seq);
             retry_pending = false;
-            if let Some(inner) = inner.upgrade() {
-                inner.completion_tx.send_replace(RoundCompletion {
-                    completed_seq: last_handled_seq,
-                    succeeded: false,
-                });
-            }
+            publish_completion(&inner, last_handled_seq, false);
             tokio::select! {
                 res = signal_rx.changed() => if res.is_err() { return; },
                 res = visibility_rx.changed() => if res.is_err() { return; },
@@ -857,27 +845,23 @@ async fn run_recovery_worker(
         }
 
         // 5. Execute ONE coalesced recovery round for the current network generation.
-        let round_gen = redeemer.network_generation();
+        let round_gen = ctx.redeemer.network_generation();
         let mut round_seq = current_signal.seq;
-        let mut needs_wake_snapshot =
-            current_signal.seq > last_handled_seq && current_signal.force_snapshot;
         retry_pending = false;
 
-        if let Some(inner) = inner.upgrade() {
-            inner.rounds_started.fetch_add(1, Ordering::AcqRel);
-        } else {
+        if inner.upgrade().is_none() {
             return;
         }
 
         // Start interruption clock without extending any existing deadline.
-        reach.begin_interruption();
-        reach.begin_check();
+        ctx.reach.begin_interruption();
+        ctx.reach.begin_check();
 
-        let round_fut = redeemer.validate_or_replace_connection(
-            &name,
+        let round_fut = ctx.redeemer.validate_or_replace_connection(
+            &ctx.name,
             Some(round_gen),
-            timings.promote_after,
-            timings.check_deadline,
+            ctx.timings.promote_after,
+            ctx.timings.check_deadline,
         );
         tokio::pin!(round_fut);
 
@@ -893,14 +877,11 @@ async fn run_recovery_worker(
                 res = &mut round_fut => break RoundResult::Completed(res),
                 changed = signal_rx.changed() => {
                     if changed.is_err() {
-                        reach.end_check();
+                        ctx.reach.end_check();
                         return;
                     }
                     let next = *signal_rx.borrow_and_update();
                     round_seq = round_seq.max(next.seq);
-                    if next.force_snapshot {
-                        needs_wake_snapshot = true;
-                    }
                     // Coalesce same-generation PathOrSuspect/ConditionChanged
                     // bursts without restarting or extending interruption
                     // deadlines; supersede any hanging in-flight dial
@@ -919,7 +900,7 @@ async fn run_recovery_worker(
                 }
                 changed = network_rx.changed() => {
                     if changed.is_err() {
-                        reach.end_check();
+                        ctx.reach.end_check();
                         return;
                     }
                     if !*network_rx.borrow_and_update() {
@@ -928,11 +909,11 @@ async fn run_recovery_worker(
                 }
                 changed = visibility_rx.changed() => {
                     if changed.is_err() {
-                        reach.end_check();
+                        ctx.reach.end_check();
                         return;
                     }
                     visibility_rx.borrow_and_update();
-                    if visibility.viewing_mode(&fingerprint) == RemoteViewingMode::Background
+                    if ctx.visibility.viewing_mode(&ctx.fingerprint) == RemoteViewingMode::Background
                         && !explicit
                     {
                         break RoundResult::InterruptedBackground;
@@ -941,14 +922,14 @@ async fn run_recovery_worker(
             }
         };
 
-        reach.end_check();
+        ctx.reach.end_check();
 
         match round_result {
             RoundResult::SupersededNewGeneration => {
                 // Abandon any hanging in-flight dial on the superseded round
                 // and immediately start a fresh round WITHOUT extending the
-                // interruption clock!
-                if let Some(client) = redeemer.client_of(&name) {
+                // interruption clock or dropping sticky `wake_refresh_pending`!
+                if let Some(client) = ctx.redeemer.client_of(&ctx.name) {
                     client.abandon_in_flight_dial();
                 }
                 retry_pending = true;
@@ -956,23 +937,18 @@ async fn run_recovery_worker(
             }
             RoundResult::InterruptedNoNetwork => {
                 last_handled_seq = last_handled_seq.max(round_seq);
-                reach.unreached(Unreached::NoNetwork);
-                if let Some(inner) = inner.upgrade() {
-                    inner.completion_tx.send_replace(RoundCompletion {
-                        completed_seq: last_handled_seq,
-                        succeeded: false,
-                    });
-                }
+                ctx.reach.unreached(Unreached::NoNetwork);
+                publish_completion(&inner, last_handled_seq, false);
                 continue;
             }
             RoundResult::InterruptedBackground => {
                 last_handled_seq = last_handled_seq.max(round_seq);
-                if let Some(inner) = inner.upgrade() {
-                    inner.completion_tx.send_replace(RoundCompletion {
-                        completed_seq: last_handled_seq,
-                        succeeded: false,
-                    });
+                if let Some(inner_arc) = inner.upgrade() {
+                    inner_arc
+                        .wake_refresh_pending
+                        .store(false, Ordering::Release);
                 }
+                publish_completion(&inner, last_handled_seq, false);
                 continue;
             }
             RoundResult::Completed(Ok(ConnectionCheckOrReplaceOutcome::Survived { .. }))
@@ -980,18 +956,20 @@ async fn run_recovery_worker(
                 last_handled_seq = last_handled_seq.max(round_seq);
                 active_backoff.reset();
                 idle_backoff.reset();
-                reach.answered();
-                if let Some(inner) = inner.upgrade() {
-                    if needs_wake_snapshot {
-                        // Visible sessions get snapshot refresh FIRST (even when
-                        // a surviving connection answered `/health`).
-                        inner
+                ctx.reach.answered();
+                if let Some(inner_arc) = inner.upgrade() {
+                    if inner_arc.wake_refresh_pending.swap(false, Ordering::AcqRel) {
+                        // Visible sessions get authoritative snapshot refresh
+                        // FIRST (even when a surviving connection passed
+                        // `/health`), then listings reconcile too (ADR-0123).
+                        inner_arc
                             .snapshot_refresh_tx
                             .send_modify(|v| *v = v.wrapping_add(1));
                         tokio::task::yield_now().await;
+                        ctx.listing_wanted.notify_one();
                     }
-                    transport.say_try_now();
-                    inner.completion_tx.send_replace(RoundCompletion {
+                    ctx.transport.say_try_now();
+                    inner_arc.completion_tx.send_replace(RoundCompletion {
                         completed_seq: last_handled_seq,
                         succeeded: true,
                     });
@@ -1000,27 +978,24 @@ async fn run_recovery_worker(
             }
             RoundResult::Completed(Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded)) => {
                 // Another network/pairing change landed concurrently; loop
-                // without extending the interruption clock.
-                if network.has_path()
-                    && visibility.viewing_mode(&fingerprint) != RemoteViewingMode::Background
+                // without extending the interruption clock or clearing
+                // `wake_refresh_pending`.
+                if ctx.network.has_path()
+                    && ctx.visibility.viewing_mode(&ctx.fingerprint)
+                        != RemoteViewingMode::Background
                 {
                     retry_pending = true;
                 } else {
                     last_handled_seq = last_handled_seq.max(round_seq);
-                    if let Some(inner) = inner.upgrade() {
-                        inner.completion_tx.send_replace(RoundCompletion {
-                            completed_seq: last_handled_seq,
-                            succeeded: false,
-                        });
-                    }
+                    publish_completion(&inner, last_handled_seq, false);
                 }
                 continue;
             }
             RoundResult::Completed(Err(failure)) => {
                 last_handled_seq = last_handled_seq.max(round_seq);
                 let definitive_stop = if let Some(behind) = Behind::of_code(failure.code) {
-                    reach.answered();
-                    reach.found_behind(Some(behind));
+                    ctx.reach.answered();
+                    ctx.reach.found_behind(Some(behind));
                     true
                 } else if matches!(
                     failure.code,
@@ -1029,18 +1004,13 @@ async fn run_recovery_worker(
                 ) {
                     true
                 } else {
-                    reach.unreached(network.unreached());
+                    ctx.reach.unreached(ctx.network.unreached());
                     false
                 };
 
-                if let Some(inner) = inner.upgrade() {
-                    inner.completion_tx.send_replace(RoundCompletion {
-                        completed_seq: last_handled_seq,
-                        succeeded: false,
-                    });
-                }
+                publish_completion(&inner, last_handled_seq, false);
 
-                if definitive_stop || !network.has_path() || is_remedy_blocked() {
+                if definitive_stop || !ctx.network.has_path() || (ctx.is_remedy_blocked)() {
                     continue;
                 }
 
@@ -1048,7 +1018,7 @@ async fn run_recovery_worker(
                 //    - ActiveViewing: 250 ms – 5 s
                 //    - ForegroundIdle: 2 s – 30 s
                 //    - Background: do NOT schedule a retry.
-                let mode_now = visibility.viewing_mode(&fingerprint);
+                let mode_now = ctx.visibility.viewing_mode(&ctx.fingerprint);
                 let delay = match mode_now {
                     RemoteViewingMode::Background => continue,
                     RemoteViewingMode::ActiveViewing => active_backoff.next(),
@@ -1073,7 +1043,7 @@ async fn run_recovery_worker(
                                 RecoveryTriggerKind::ExplicitRetry
                                     | RecoveryTriggerKind::ConnectivityRestored
                                     | RecoveryTriggerKind::GenuineWake
-                            ) || redeemer.network_generation() != round_gen;
+                            ) || ctx.redeemer.network_generation() != round_gen;
                             if bypass {
                                 // Explicit retry, restored connectivity, genuine
                                 // wake, or a new network generation bypasses
@@ -1084,19 +1054,14 @@ async fn run_recovery_worker(
                             // already backing off on this broken path coalesces
                             // without bypassing the active/idle retry schedule.
                             last_handled_seq = last_handled_seq.max(next.seq);
-                            if let Some(inner) = inner.upgrade() {
-                                inner.completion_tx.send_replace(RoundCompletion {
-                                    completed_seq: last_handled_seq,
-                                    succeeded: false,
-                                });
-                            }
+                            publish_completion(&inner, last_handled_seq, false);
                         }
                         changed = network_rx.changed() => {
                             if changed.is_err() {
                                 return;
                             }
                             if !*network_rx.borrow_and_update() {
-                                reach.unreached(Unreached::NoNetwork);
+                                ctx.reach.unreached(Unreached::NoNetwork);
                                 break;
                             }
                         }
@@ -1105,7 +1070,7 @@ async fn run_recovery_worker(
                                 return;
                             }
                             visibility_rx.borrow_and_update();
-                            let next_mode = visibility.viewing_mode(&fingerprint);
+                            let next_mode = ctx.visibility.viewing_mode(&ctx.fingerprint);
                             if next_mode == RemoteViewingMode::Background {
                                 // Stop background retries immediately!
                                 break;

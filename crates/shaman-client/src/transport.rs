@@ -63,6 +63,15 @@ pub trait Transport: Send + Sync {
         ConnectionChanges::never()
     }
 
+    /// Waits until automatic background stream/subscription reconnection is
+    /// permitted (default: immediately permitted).
+    ///
+    /// Thin-client transports override this to pause automatic stream
+    /// reconnects while the app is backgrounded or while the single per-remote
+    /// recovery effort owns reconnection (ADR-0123), without blocking bounded
+    /// in-flight user mutations sent through [`Self::send`].
+    async fn wait_for_stream_reconnect(&self) {}
+
     /// The transport a stream attached to one Session runs over: one bound
     /// to the Server this transport reaches as it stands, where it can tell
     /// that Server from a successor, so the stream ends once it is replaced

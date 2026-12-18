@@ -77,6 +77,17 @@ impl SessionCommands {
         self.transport.allowed_again(wanted).await;
     }
 
+    /// Waits until automatic stream/subscription reconnection is permitted by
+    /// the underlying transport (ADR-0123).
+    pub async fn wait_for_stream_reconnect(&self) {
+        self.transport.wait_for_stream_reconnect().await;
+    }
+
+    /// Signal that the underlying ordinary connection was replaced.
+    pub fn connection_replaced(&self) -> crate::ConnectionChanges {
+        self.transport.connection_replaced()
+    }
+
     pub fn subscribe_catalog(&self) -> SessionCatalogSubscription {
         SessionCatalogSubscription::open_attached(
             self.transport.clone(),

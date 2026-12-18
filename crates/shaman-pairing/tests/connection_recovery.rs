@@ -1398,6 +1398,7 @@ async fn real_enrollment_commit_lost_reply_never_replays_across_ways() {
             timeout: Duration::from_secs(5),
         },
         direct_address_policy: policy,
+        keepalive_pause: None,
     };
 
     let ways = vec![
@@ -3447,5 +3448,242 @@ async fn low_data_mode_suppresses_speculative_upgrades_and_standby_but_allows_ne
     drop(relay_updates_tx);
     direct_task.abort();
     relay_task.abort();
+    redeemer.shutdown().await;
+}
+
+/// ADR-0123 / #1188: Last background transition pauses HTTP/2 idle PING
+/// keepalives and `Liveness` stall expiry without closing surviving primary
+/// connections, and foreground return resumes keepalives cleanly.
+#[tokio::test]
+async fn backgrounding_pauses_http2_keepalive_pings_and_liveness_without_closing_primary_connection()
+ {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let server_pin = server_id.fingerprint();
+    let client_id = fresh_identity();
+    let policy = DirectAddressPolicy::ALLOWING_LOOPBACK;
+
+    let pq = pq_server_config(
+        &server_id.signer,
+        Arc::new(AdmitAll),
+        vec![MULTIPLEXED.to_vec()],
+        false,
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(pq.config);
+    let backend_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let (bg_updates_tx, _bg_updates_rx_keep) = mpsc::unbounded_channel::<PairingUpdate>();
+    let backend_task = {
+        let bg_updates_tx = bg_updates_tx.clone();
+        tokio::spawn(async move {
+            let _keep_tx = bg_updates_tx;
+            loop {
+                let Ok((tcp, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls),
+                            service_fn(move |req: Request<Incoming>| async move {
+                                let version = PairingProtocol::CURRENT.version.to_string();
+                                if req.uri().path() == "/health" {
+                                    return Ok::<_, Infallible>(health_response(
+                                        StatusCode::OK,
+                                        PairingProtocol::CURRENT.version,
+                                        PairingProtocol::CURRENT.floor,
+                                        &[PeerCapability::SessionsRead],
+                                    ));
+                                }
+                                if req.uri().path() == PAIRING_UPDATES_PATH {
+                                    let (tx, rx) = mpsc::unbounded_channel::<PairingUpdate>();
+                                    let stream = futures_util::stream::unfold(
+                                        (tx, rx),
+                                        |(tx, mut rx)| async move {
+                                            let upd = rx.recv().await?;
+                                            let line =
+                                                encode_pairing_update_line(&upd).unwrap().bytes;
+                                            Some((Ok::<_, Infallible>(Frame::data(line)), (tx, rx)))
+                                        },
+                                    );
+                                    return Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(PAIRING_PROTOCOL_HEADER, &version)
+                                            .header(header::CONTENT_TYPE, "application/x-ndjson")
+                                            .body(StreamBody::new(stream).boxed())
+                                            .unwrap(),
+                                    );
+                                }
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(PAIRING_PROTOCOL_HEADER, &version)
+                                        .body(full_box("ok"))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        })
+    };
+
+    // Byte-counting TCP forwarder in front of `backend_addr` so we can observe
+    // exact client -> server HTTP/2 PING frames on the wire.
+    let proxy_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let client_to_server_bytes = Arc::new(AtomicUsize::new(0));
+    let proxy_task = {
+        let accepts = Arc::clone(&accepts);
+        let client_to_server_bytes = Arc::clone(&client_to_server_bytes);
+        tokio::spawn(async move {
+            loop {
+                let Ok((client_tcp, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                accepts.fetch_add(1, Ordering::AcqRel);
+                let Ok(server_tcp) = tokio::net::TcpStream::connect(backend_addr).await else {
+                    break;
+                };
+                let (mut cr, mut cw) = client_tcp.into_split();
+                let (mut sr, mut sw) = server_tcp.into_split();
+                let counter = Arc::clone(&client_to_server_bytes);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = cr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        counter.fetch_add(n, Ordering::AcqRel);
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut sr, &mut cw).await;
+                });
+            }
+        })
+    };
+
+    let mut timings = fast_timings(policy);
+    timings.keepalive = Keepalive {
+        interval: Duration::from_millis(35),
+        timeout: Duration::from_millis(25),
+    };
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id)),
+        timings,
+    )
+    .unwrap();
+    let stored = seed_remote(
+        &redeemer,
+        StoredRemote {
+            remote: Remote {
+                name: "bg-keepalive".to_owned(),
+                fingerprint: server_pin.to_hex(),
+                ways: vec![Way::Direct(proxy_addr)],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin,
+            answered: Vec::new(),
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: StoredDirectWays::default(),
+        },
+    );
+    let _held_client = unwrap_ok(redeemer.staged_pairing_client(&stored).await);
+
+    let Carried::Answered(init) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "bg-keepalive",
+                Request::get("/init").body(Full::new(Bytes::new())).unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    let _ = init.into_body().collect().await.unwrap();
+    assert_eq!(accepts.load(Ordering::Acquire), 1);
+
+    // 1. In foreground, idle HTTP/2 keepalive PINGs run at the 35 ms interval.
+    let before_fg_idle = client_to_server_bytes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        client_to_server_bytes.load(Ordering::Acquire) > before_fg_idle,
+        "foreground idle keepalive PINGs must flow"
+    );
+
+    // 2. Enter background: pause keepalives & Liveness expiry without closing
+    //    the primary connection.
+    redeemer.set_backgrounded(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let at_bg_start = client_to_server_bytes.load(Ordering::Acquire);
+    // Sleep well past 6x keepalive interval (35 ms) AND > 2.5x Liveness bound (85 ms).
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        client_to_server_bytes.load(Ordering::Acquire),
+        at_bg_start,
+        "zero HTTP/2 keepalive PING bytes may be sent while backgrounded"
+    );
+
+    // Primary connection must still be alive (bounded in-flight work rides the
+    // exact same connection without redialling).
+    let Carried::Answered(in_flight) = unwrap_ok(
+        redeemer
+            .ask_remote(
+                "bg-keepalive",
+                Request::get("/in-flight")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+                None,
+                1024,
+            )
+            .await,
+    ) else {
+        panic!("unexpected TooLarge");
+    };
+    assert_eq!(
+        in_flight.into_body().collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"ok")
+    );
+    assert_eq!(
+        accepts.load(Ordering::Acquire),
+        1,
+        "primary connection survived backgrounding naturally without redialling"
+    );
+
+    // 3. Return to foreground: keepalive PINGs resume cleanly.
+    redeemer.set_backgrounded(false);
+    let before_fg_resume = client_to_server_bytes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        client_to_server_bytes.load(Ordering::Acquire) > before_fg_resume,
+        "foreground keepalive PINGs must resume after returning from background"
+    );
+
+    proxy_task.abort();
+    backend_task.abort();
     redeemer.shutdown().await;
 }

@@ -544,7 +544,13 @@ pub async fn walk_every_command(judge: impl Fn(&'static str, Vec<(Method, http::
 /// What [`SessionCommands`] offers that asks its Server nothing, and so is
 /// not walked.
 #[cfg(test)]
-const ASKING_NOTHING: &[&str] = &["new", "recovery_backoff", "allowed_again"];
+const ASKING_NOTHING: &[&str] = &[
+    "new",
+    "recovery_backoff",
+    "allowed_again",
+    "wait_for_stream_reconnect",
+    "connection_replaced",
+];
 
 #[cfg(test)]
 mod tests {

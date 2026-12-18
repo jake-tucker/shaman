@@ -842,24 +842,67 @@ impl<S> Liveness<S> {
     /// beginning HTTP/2 within `startup`, or, once it has, the transport
     /// stalling for as long as `keepalive` gives the stream and its close.
     pub async fn lost(&self, startup: tokio::time::Duration, keepalive: Keepalive) {
+        self.lost_pausable(startup, keepalive, None).await;
+    }
+
+    /// [`Self::lost`], pausing stall expiry while `pause` says the app is
+    /// backgrounded so primary connections survive naturally without background
+    /// keepalive probes or spurious background tear-downs (ADR-0123).
+    pub async fn lost_pausable(
+        &self,
+        startup: tokio::time::Duration,
+        keepalive: Keepalive,
+        pause: Option<Arc<KeepalivePause>>,
+    ) {
         let judging = async {
             if self.begun_within(startup).await.is_err() {
                 return;
             }
             let bound = keepalive.interval + keepalive.timeout * 2;
             loop {
+                if let Some(ref gate) = pause
+                    && gate.is_paused()
+                {
+                    gate.wait_resumed().await;
+                    // Time spent suspended/backgrounded must never count as a
+                    // stall on return; foreground `/health` validates the path.
+                    self.reset_stall_anchor();
+                    continue;
+                }
                 let given_up_at = self.stalled_since() + bound;
                 if tokio::time::Instant::now() >= given_up_at {
                     self.give_up();
                     return;
                 }
-                tokio::time::sleep_until(given_up_at).await;
+                match pause {
+                    Some(ref gate) => {
+                        tokio::select! {
+                            () = tokio::time::sleep_until(given_up_at) => {}
+                            () = gate.wait_paused() => {}
+                        }
+                    }
+                    None => tokio::time::sleep_until(given_up_at).await,
+                }
             }
         };
         let mut gone = self.gone.subscribe();
         tokio::select! {
             () = judging => {}
             _ = gone.wait_for(|gone| *gone) => {}
+        }
+    }
+
+    /// Resets the liveness stall anchor to now (used when resuming from a
+    /// background pause so background silence does not trigger false expiry).
+    fn reset_stall_anchor(&self) {
+        let mut moved = self
+            .moved
+            .lock()
+            .expect("connection movement lock is not poisoned");
+        let now = tokio::time::Instant::now();
+        moved.heard = now;
+        if moved.held_since.is_some() {
+            moved.held_since = Some(now);
         }
     }
 
@@ -896,6 +939,71 @@ impl<S> Liveness<S> {
         );
         self.waker.wake();
         self.gone.send_replace(true);
+    }
+}
+
+/// Shared foreground/background pause gate used to stop HTTP/2 idle PING
+/// keepalives and [`Liveness`] stall expiry while the app is backgrounded
+/// without closing surviving primary connections (ADR-0123).
+#[derive(Debug)]
+pub struct KeepalivePause {
+    paused: std::sync::atomic::AtomicBool,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Default for KeepalivePause {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeepalivePause {
+    pub fn new() -> Self {
+        Self {
+            paused: std::sync::atomic::AtomicBool::new(false),
+            changed: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets whether keepalives are paused, returning the previous state.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        let prev = self
+            .paused
+            .swap(paused, std::sync::atomic::Ordering::AcqRel);
+        if prev != paused {
+            self.changed.notify_waiters();
+        }
+        prev
+    }
+
+    pub fn notified_owned(&self) -> tokio::sync::futures::OwnedNotified {
+        Arc::clone(&self.changed).notified_owned()
+    }
+
+    pub async fn wait_paused(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.notified_owned());
+            notified.as_mut().enable();
+            if self.is_paused() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn wait_resumed(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.notified_owned());
+            notified.as_mut().enable();
+            if !self.is_paused() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 

@@ -640,15 +640,12 @@ pub(crate) fn frame_of(
         bar,
         composer,
         // One not read says why where its conversation would be, and a
-        // Subagent's takes no Prompt, so it says only that it is stale,
-        // reconnecting, or refreshing.
+        // Subagent's takes no Prompt, so it shows any active cut line
+        // ("Reconnecting", "Unreachable", version mismatch, or "Refreshing
+        // session") and otherwise says why it is stale.
         withheld: if subagent {
-            match cut {
-                Some(Cut::Refreshing | Cut::Reconnecting) => {
-                    cut.and_then(|cut| cut_line(cut, listed))
-                }
-                _ => listed.access.why_stale().filter(|_| snapshot.is_some()),
-            }
+            cut.and_then(|cut| cut_line(cut, listed))
+                .or_else(|| listed.access.why_stale().filter(|_| snapshot.is_some()))
         } else if operates {
             None
         } else {

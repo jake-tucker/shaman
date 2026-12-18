@@ -355,6 +355,11 @@ async fn run_attached(
         let next_response = match response.take() {
             Some(response) => Ok(response),
             None => {
+                tokio::select! {
+                    biased;
+                    () = events.closed() => return,
+                    () = transport.wait_for_stream_reconnect() => {}
+                }
                 let _ = connection_replaced.mark_current();
                 tokio::select! {
                     biased;

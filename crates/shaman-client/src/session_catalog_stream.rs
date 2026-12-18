@@ -306,6 +306,11 @@ async fn run_attached(
         if events.is_closed() {
             return;
         }
+        tokio::select! {
+            biased;
+            () = events.closed() => return,
+            () = transport.wait_for_stream_reconnect() => {}
+        }
         let _ = connection_replaced.mark_current();
         let opened = tokio::select! {
             biased;

@@ -70,8 +70,8 @@ use crate::{
     providers::{Providers, UNCATALOGUED},
     reach::{self, ConnectionStanding, Network, Reach, Reaching, Reading, Unreached},
     recovery::{
-        DeviceVisibility, RecoveryTimings, RecoveryTriggerKind, RemoteRecovery,
-        wake_with_visible_priority,
+        DeviceVisibility, RecoveryTimings, RecoveryTriggerKind, RecoveryWorkerContext,
+        RemoteRecovery, wake_with_visible_priority,
     },
     relays::{self, LoginOffer, RelayHint, Relays},
     tree::{Paired, Pairings},
@@ -2418,10 +2418,11 @@ impl Shared {
             self.hold,
             self.network.clone(),
         );
-        let reaching = Arc::new(Reaching::new(
+        let reaching = Arc::new(Reaching::with_visibility(
             transport.clone(),
             reach.clone(),
             self.network.clone(),
+            Arc::clone(&self.visibility),
         ));
         let is_remedy_blocked: Arc<dyn Fn() -> bool + Send + Sync> = {
             let weak = Arc::downgrade(self);
@@ -2458,22 +2459,25 @@ impl Shared {
                 false
             })
         };
-        let recovery = RemoteRecovery::spawn(
-            &self.runtime,
-            self.redeemer.clone(),
-            name.clone(),
-            stored.remote.fingerprint.clone(),
-            transport.clone(),
-            reach.clone(),
-            Arc::clone(&self.visibility),
-            self.network.clone(),
-            self.recovery_timings,
-            is_remedy_blocked,
-        );
-        let commands = SessionCommands::new(reaching, self.timings);
         let wanted = Arc::new(Notify::new());
         let agent_wanted = Arc::new(Notify::new());
         let resolve_wanted = Arc::new(Notify::new());
+        let recovery = RemoteRecovery::spawn(
+            &self.runtime,
+            RecoveryWorkerContext {
+                redeemer: self.redeemer.clone(),
+                name: name.clone(),
+                fingerprint: stored.remote.fingerprint.clone(),
+                transport: transport.clone(),
+                reach: reach.clone(),
+                visibility: Arc::clone(&self.visibility),
+                network: self.network.clone(),
+                timings: self.recovery_timings,
+                listing_wanted: wanted.clone(),
+                is_remedy_blocked,
+            },
+        );
+        let commands = SessionCommands::new(reaching, self.timings);
         let landing_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
         let generation = stored.generation;
         reach.settle();
@@ -2508,6 +2512,7 @@ impl Shared {
         let agent_asker = self.runtime.spawn(ask_when_wanted(
             agent_wanted.clone(),
             transport.try_now(),
+            Some(commands.clone()),
             Arc::clone(&self.visibility),
             self.timings,
             move || {
@@ -2538,6 +2543,7 @@ impl Shared {
         let resolver = self.runtime.spawn(ask_when_wanted(
             resolve_wanted.clone(),
             transport.try_now(),
+            Some(commands.clone()),
             Arc::clone(&self.visibility),
             self.timings,
             move || {
@@ -2921,7 +2927,8 @@ async fn follow_catalog(
                 // catalog endpoint does not incur unsolicited `/health` probes.
                 SessionCatalogEvent::Recovering(_) => {
                     if !visibility.is_backgrounded() {
-                        if ever_reconciled {
+                        let standing = *reach.standing().borrow();
+                        if ever_reconciled || standing != ConnectionStanding::Available {
                             reach.begin_interruption();
                             if let Some(recovery) = &recovery {
                                 recovery.trigger(RecoveryTriggerKind::PathOrSuspect);
@@ -3029,9 +3036,9 @@ async fn follow_catalog(
             None => return,
             Some(Refused::Behind) => try_now.heard().await,
             Some(Refused::OtherKey) => {
-                visibility.wait_foreground().await;
+                commands.wait_for_stream_reconnect().await;
                 try_now.or_after(backoff.next()).await;
-                visibility.wait_foreground().await;
+                commands.wait_for_stream_reconnect().await;
             }
         }
     }
@@ -3057,6 +3064,7 @@ enum Refused {
 async fn ask_when_wanted<T, F>(
     wanted: Arc<Notify>,
     mut try_now: TryNow,
+    reconnect: Option<SessionCommands>,
     visibility: Arc<DeviceVisibility>,
     timings: SessionCommandTimings,
     mut ask: impl FnMut() -> F,
@@ -3068,10 +3076,23 @@ async fn ask_when_wanted<T, F>(
         timings.initial_recovery_backoff,
         timings.max_recovery_backoff,
     );
+    let mut connection_replaced = reconnect
+        .as_ref()
+        .map(SessionCommands::connection_replaced)
+        .unwrap_or_else(shaman_client::ConnectionChanges::never);
+    let _ = connection_replaced.mark_current();
     loop {
         wanted.notified().await;
         loop {
-            match ask().await {
+            let answered = tokio::select! {
+                biased;
+                _ = connection_replaced.changed() => {
+                    backoff.reset();
+                    continue;
+                }
+                answered = ask() => answered,
+            };
+            match answered {
                 Ok(agent) => {
                     backoff.reset();
                     if !take(agent) {
@@ -3086,13 +3107,22 @@ async fn ask_when_wanted<T, F>(
                 }
                 Err(error) => {
                     tracing::debug!("what the landing shows was not answered: {error:#}");
-                    visibility.wait_foreground().await;
+                    if let Some(ref commands) = reconnect {
+                        commands.wait_for_stream_reconnect().await;
+                    } else {
+                        visibility.wait_foreground().await;
+                    }
                     let retry_in = backoff.next();
                     tokio::select! {
                         () = wanted.notified() => {}
+                        _ = connection_replaced.changed() => backoff.reset(),
                         _ = try_now.or_after(retry_in) => {}
                     }
-                    visibility.wait_foreground().await;
+                    if let Some(ref commands) = reconnect {
+                        commands.wait_for_stream_reconnect().await;
+                    } else {
+                        visibility.wait_foreground().await;
+                    }
                 }
             }
         }
@@ -3110,18 +3140,28 @@ async fn ask_when_wanted<T, F>(
 async fn ask_for_listings(
     commands: SessionCommands,
     mut try_now: TryNow,
-    visibility: Arc<DeviceVisibility>,
+    _visibility: Arc<DeviceVisibility>,
     wanted: Arc<Notify>,
     name: String,
     take: impl Fn(Vec<SessionListItem>, std::time::Instant) -> bool,
 ) {
     let (initial, max) = commands.recovery_backoff();
     let mut backoff = RecoveryBackoff::new(initial, max);
+    let mut connection_replaced = commands.connection_replaced();
+    let _ = connection_replaced.mark_current();
     loop {
         wanted.notified().await;
         loop {
             let asked = std::time::Instant::now();
-            match commands.list_sessions(None).await {
+            let listed = tokio::select! {
+                biased;
+                _ = connection_replaced.changed() => {
+                    backoff.reset();
+                    continue;
+                }
+                listed = commands.list_sessions(None) => listed,
+            };
+            match listed {
                 Ok(sessions) => {
                     backoff.reset();
                     if !take(sessions, asked) {
@@ -3136,13 +3176,14 @@ async fn ask_for_listings(
                 }
                 Err(error) => {
                     tracing::debug!("the listing of {name} was not answered: {error:#}");
-                    visibility.wait_foreground().await;
+                    commands.wait_for_stream_reconnect().await;
                     let retry_in = backoff.next();
                     tokio::select! {
                         () = wanted.notified() => {}
+                        _ = connection_replaced.changed() => backoff.reset(),
                         _ = try_now.or_after(retry_in) => {}
                     }
-                    visibility.wait_foreground().await;
+                    commands.wait_for_stream_reconnect().await;
                 }
             }
         }

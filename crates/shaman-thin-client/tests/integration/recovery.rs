@@ -21,7 +21,6 @@ use shaman::{
     protocol::Way,
     provider::{ProviderActivityId, ProviderEvent},
 };
-use shaman_client::SessionCommandTimings;
 use shaman_pairing::{Keepalive, RedeemerTimings};
 use shaman_thin_client::{
     AppSceneState, CoreTimings, DeviceLogin, ItemKind, LanDiscoveryPermission, NetworkInterface,
@@ -33,12 +32,11 @@ use crate::support::{self, Cut, Gate, Phone, SCRIPTED, ServingServer, WORKING, r
 
 fn recovery_timings(recovery: RecoveryTimings) -> CoreTimings {
     let paced = support::timings();
+    // Deliberately keep `paced.readers` (5 ms - 50 ms, even more aggressive
+    // than production's 50 ms - 5 s default) so these tests prove independent
+    // stream retry loops NEVER bypass background-probe suppression or
+    // `RemoteRecovery`'s active/foreground-idle retry schedules!
     CoreTimings {
-        readers: SessionCommandTimings {
-            initial_recovery_backoff: Duration::from_secs(60),
-            max_recovery_backoff: Duration::from_secs(60),
-            ..paced.readers
-        },
         redeemer: RedeemerTimings {
             handshake_timeout: Duration::from_millis(250),
             keepalive: Keepalive {
@@ -737,5 +735,126 @@ async fn genuine_wake_evicts_same_address_candidates_rechecks_permission_priorit
 
     drop(reopened);
     relaunched.shutdown();
+    desk.shutdown().await;
+}
+
+/// Regression test for ADR-0123 / #1188 Spec findings:
+/// 1. On genuine return when the surviving connection passes `/health`
+///    (`Survived`), visible sessions refresh from authoritative snapshots AND
+///    listings reconcile cleanly without needing a new TCP dial.
+/// 2. When a `GenuineWake` recovery round is superseded mid-flight by a
+///    concurrent newer-generation `PathOrSuspect`, sticky `wake_refresh_pending`
+///    is preserved so the succeeding round still refreshes visible snapshots
+///    and reconciles listings!
+#[tokio::test(flavor = "multi_thread")]
+async fn genuine_wake_reconciles_listings_after_surviving_health_and_preserves_wake_refresh_across_superseded_path_change()
+ {
+    let desk = ServingServer::start("thin-rec-wake-supersede").await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let phone = Phone::with(recovery_timings(RecoveryTimings {
+        promote_after: Duration::from_millis(80),
+        reconnecting_after: Duration::from_millis(120),
+        check_deadline: Duration::from_millis(250),
+        ..RecoveryTimings::default()
+    }));
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone.window.bind_scene("scene-1".to_owned());
+    pair_through(&phone, &desk, &gate, "desk").await;
+
+    let holder = tempfile::tempdir().expect("temp workspaces");
+    let scripted_dir = workspace(&holder, SCRIPTED);
+    let session_id = desk.begin(&scripted_dir, "Superseded wake check").await;
+    let script = desk.script().await;
+    script
+        .send(Ok(ProviderEvent::CommandStarted {
+            read: None,
+            activity_id: ProviderActivityId::new("lint"),
+            command: "cargo clippy".to_owned(),
+            cwd: None,
+        }
+        .into()))
+        .expect("script receives command");
+
+    let session_ref = listed_session(&phone, "Superseded wake check").await;
+    phone.window.set_visible_session(Some(session_ref.clone()));
+    let reading = phone.open(&session_ref);
+    reading
+        .conversation_until(|items| {
+            items.iter().any(
+                |item| matches!(&item.kind, ItemKind::Turn { card } if card.line == "cargo clippy"),
+            )
+        })
+        .await;
+
+    // Establish baseline path at generation 1.
+    phone.core.network_path_updated(wifi_path(1, false, false));
+
+    // Part 1: Genuine return when the surviving connection passes `/health`
+    // (`Survived` while preparing an alternative in parallel per ADR-0123)
+    // still reconciles listings and refreshes visible snapshots promptly.
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
+    desk.begin(&workspace(&holder, WORKING), "Listed on surviving wake")
+        .await;
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone
+        .listing_until(|listing| {
+            listing
+                .active
+                .iter()
+                .any(|row| row.title == "Listed on surviving wake")
+        })
+        .await;
+
+    // Part 2: Background the app, then hold the old connection silent so
+    // `GenuineWake` enters validation and can be superseded mid-flight by a
+    // newer-generation `network_path_updated` (`PathOrSuspect`)!
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
+    gate.cut(Cut::Silent);
+    desk.interrupt(session_id).await;
+    desk.begin(&workspace(&holder, WORKING), "Created while asleep")
+        .await;
+
+    // Genuine return starts `GenuineWake` round (which stalls on the silent gate).
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Mend the gate and immediately supersede the in-flight `GenuineWake` round
+    // with a newer-generation `PathOrSuspect` (VPN toggled while satisfied).
+    gate.mend();
+    phone.core.network_path_updated(wifi_path(2, true, false));
+
+    // Sticky `wake_refresh_pending` MUST survive supersession so BOTH the
+    // visible session refreshes its snapshot AND listings reconcile!
+    reading
+        .conversation_until(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::Turn { card } if card.outcome == TurnOutcome::Stopped
+                )
+            })
+        })
+        .await;
+    phone
+        .listing_until(|listing| {
+            listing
+                .active
+                .iter()
+                .any(|row| row.title == "Created while asleep")
+        })
+        .await;
+
+    drop(reading);
+    phone.shutdown();
     desk.shutdown().await;
 }

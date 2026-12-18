@@ -35,7 +35,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::behind::Behind;
+use crate::{behind::Behind, recovery::DeviceVisibility};
 
 /// Why a Remote reads Unreachable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,14 +379,31 @@ pub(crate) struct Reaching {
     transport: Arc<dyn Transport>,
     reach: Reach,
     network: Network,
+    visibility: Option<Arc<DeviceVisibility>>,
 }
 
 impl Reaching {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(transport: Arc<dyn Transport>, reach: Reach, network: Network) -> Self {
         Self {
             transport,
             reach,
             network,
+            visibility: None,
+        }
+    }
+
+    pub fn with_visibility(
+        transport: Arc<dyn Transport>,
+        reach: Reach,
+        network: Network,
+        visibility: Arc<DeviceVisibility>,
+    ) -> Self {
+        Self {
+            transport,
+            reach,
+            network,
+            visibility: Some(visibility),
         }
     }
 }
@@ -449,6 +466,37 @@ impl Transport for Reaching {
 
     async fn allowed_again(&self, wanted: Option<PeerCapability>) {
         self.transport.allowed_again(wanted).await;
+    }
+
+    /// Pauses automatic stream/subscription reconnect loops while the app is
+    /// backgrounded, has no network path, or while the single per-remote
+    /// `RemoteRecovery` worker owns reconnection (`standing != Available`),
+    /// without blocking bounded in-flight user mutations sent through `send`.
+    async fn wait_for_stream_reconnect(&self) {
+        let mut standing = self.reach.standing();
+        let mut network = self.network.subscribe();
+        let mut visibility = self.visibility.as_ref().map(|v| v.subscribe());
+        loop {
+            let backgrounded = self
+                .visibility
+                .as_ref()
+                .is_some_and(|v| v.is_backgrounded());
+            let has_path = self.network.has_path();
+            let current_standing = *standing.borrow_and_update();
+            if !backgrounded && has_path && current_standing == ConnectionStanding::Available {
+                return;
+            }
+            tokio::select! {
+                res = standing.changed() => if res.is_err() { return; },
+                res = network.changed() => if res.is_err() { return; },
+                res = async {
+                    match visibility.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => if res.is_err() { return; },
+            }
+        }
     }
 
     /// Itself: a Pairing's transport attaches as itself, and a stream over

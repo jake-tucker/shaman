@@ -32,7 +32,7 @@ public final class AppFollower {
     self.lanDiscovery = lanDiscovery
     ScenePhases.follow(center) { [weak self] scene, phase in
       guard let self else { return }
-      let sceneId = String(UInt(bitPattern: scene))
+      let sceneId = ScenePhases.sceneId(for: scene)
       let state = ScenePhases.appSceneState(for: phase)
       if state == .disconnected {
         self.knownScenes.removeValue(forKey: sceneId)

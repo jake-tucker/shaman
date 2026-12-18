@@ -54,7 +54,12 @@ enum ScenePhases {
   /// Stable per-process identifier for a `UIWindowScene`, shared between scene lifecycle notifications and each
   /// window's `bindScene(_:)` call.
   static func sceneId(for scene: UIWindowScene) -> String {
-    String(UInt(bitPattern: ObjectIdentifier(scene)))
+    sceneId(for: ObjectIdentifier(scene))
+  }
+
+  /// Stable per-process identifier for a scene's `ObjectIdentifier`.
+  static func sceneId(for id: ObjectIdentifier) -> String {
+    String(UInt(bitPattern: id))
   }
 
   /// Converts a `ScenePhase?` reported by UIKit into the typed `AppSceneState` carried to the Rust core.

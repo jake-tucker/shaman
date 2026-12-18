@@ -245,6 +245,73 @@ fn interrupted_and_reconnecting_freeze_elapsed_hide_intervention_and_disable_sta
     assert_eq!(unreachable.queued[0].cancel, None);
 }
 
+#[test]
+fn subagent_screen_shows_reconnecting_unreachable_behind_and_refreshing_notices() {
+    let mut subagent = approving(ApprovalId::new());
+    subagent.session.parent = Some(SessionId::new());
+    let tree = InTree {
+        subagent: true,
+        ..InTree::default()
+    };
+    let build = |cut: Option<Cut>| {
+        frame_of(
+            Reaching {
+                remote: "desk-key",
+                pairings: &Pairings::default(),
+            },
+            Some(&listed(Some("Desk"))),
+            Some(&subagent),
+            None,
+            &Local::default(),
+            cut,
+            &tree,
+        )
+    };
+
+    // Quiet < 1 s interruption shows no banner while freezing stale actions.
+    let interrupted = build(Some(Cut::Interrupted));
+    assert_eq!(interrupted.composer, None);
+    assert_eq!(interrupted.withheld, None);
+    assert_eq!(interrupted.bar.as_ref().and_then(|b| b.since), None);
+    assert_eq!(
+        interrupted.bar.as_ref().and_then(|b| b.stop.as_deref()),
+        None
+    );
+    assert_eq!(interrupted.intervention, None);
+
+    // 1..3 s Reconnecting notice.
+    let reconnecting = build(Some(Cut::Reconnecting));
+    assert_eq!(reconnecting.composer, None);
+    assert_eq!(reconnecting.withheld.as_deref(), Some("Reconnecting"));
+
+    // >= 3 s Unreachable notice MUST stay visible on subagent screens!
+    let unreachable = build(Some(Cut::Unreachable));
+    assert_eq!(unreachable.composer, None);
+    assert_eq!(
+        unreachable.withheld.as_deref(),
+        Some("Desk is unreachable. Nothing sent goes anywhere until it answers.")
+    );
+    assert_eq!(
+        unreachable.bar.as_ref().and_then(|b| b.stop.as_deref()),
+        None
+    );
+
+    // Version mismatch (`Cut::Behind`) MUST also stay visible on subagent screens!
+    let behind = build(Some(Cut::Behind(Behind::App)));
+    assert_eq!(behind.composer, None);
+    assert_eq!(
+        behind.withheld.as_deref(),
+        Some(
+            "Desk no longer works with an app as old as this one: update the app. Nothing sent goes anywhere until then."
+        )
+    );
+
+    // Lone silent stream refreshing notice.
+    let refreshing = build(Some(Cut::Refreshing));
+    assert_eq!(refreshing.composer, None);
+    assert_eq!(refreshing.withheld.as_deref(), Some("Refreshing session"));
+}
+
 /// `snapshot`, its Agent on the ACP Provider "gemini".
 fn on_gemini(mut snapshot: SessionSnapshot) -> SessionSnapshot {
     snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {

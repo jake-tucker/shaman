@@ -2378,16 +2378,28 @@ impl Reader {
         local: &mut watch::Receiver<Local>,
         attaching: &mut watch::Receiver<u64>,
     ) -> anyhow::Result<SessionSubscription> {
-        let commands = self.commands.clone();
-        let reading = commands.attach_session(self.session_id);
-        tokio::pin!(reading);
+        let mut connection_replaced = self.commands.connection_replaced();
+        let _ = connection_replaced.mark_current();
         loop {
-            tokio::select! {
-                attached = &mut reading => return attached,
-                Ok(()) = local.changed() => self.show(),
-                Ok(()) = attaching.changed() => self.fill_attached(),
-                Ok(()) = self.pairings.changed() => self.take_pairings(),
-                Ok(()) = self.tree_seen.changed() => self.show_frame(),
+            let commands = self.commands.clone();
+            let reading = commands.attach_session(self.session_id);
+            tokio::pin!(reading);
+            loop {
+                tokio::select! {
+                    attached = &mut reading => return attached,
+                    _ = connection_replaced.changed() => break,
+                    Ok(()) = self.snapshot_refresh.changed() => {
+                        self.snapshot_refresh.borrow_and_update();
+                        self.awaiting_wake_snapshot = true;
+                        self.show_frame();
+                        break;
+                    }
+                    Ok(()) = local.changed() => self.show(),
+                    Ok(()) = attaching.changed() => self.fill_attached(),
+                    Ok(()) = self.pairings.changed() => self.take_pairings(),
+                    Ok(()) = self.standing.changed() => self.show_frame(),
+                    Ok(()) = self.tree_seen.changed() => self.show_frame(),
+                }
             }
         }
     }
@@ -2408,17 +2420,29 @@ impl Reader {
         if self.behind.borrow().is_some() {
             self.show();
         }
-        // Pause automatic retries while backgrounded: no background probes or
-        // dials (ADR-0123).
-        while self.visibility.is_backgrounded() {
-            let visibility = Arc::clone(&self.visibility);
-            let fg = visibility.wait_foreground();
-            tokio::pin!(fg);
+        // Pause automatic retries while backgrounded OR while the single
+        // per-remote recovery worker owns reconnection (`standing != Available`):
+        // no background probes and no independent stream retries overriding
+        // active/foreground-idle backoff schedules (ADR-0123).
+        let mut waited_for_recovery = false;
+        while self.visibility.is_backgrounded()
+            || *self.standing.borrow() != crate::reach::ConnectionStanding::Available
+        {
+            waited_for_recovery = true;
+            let commands = self.commands.clone();
+            let ready = commands.wait_for_stream_reconnect();
+            tokio::pin!(ready);
             tokio::select! {
-                () = &mut fg => break,
+                () = &mut ready => break,
+                Ok(()) = self.snapshot_refresh.changed() => {
+                    self.snapshot_refresh.borrow_and_update();
+                    self.awaiting_wake_snapshot = true;
+                    self.show_frame();
+                }
                 Ok(()) = listing.changed() => match self.relist() {
                     Relisted::Gone => return Err(GONE_REMOTE.to_owned()),
-                    Relisted::Renamed | Relisted::Changed | Relisted::Same | Relisted::Refresh => {}
+                    Relisted::Renamed => return Ok(()),
+                    Relisted::Changed | Relisted::Same | Relisted::Refresh => {}
                 },
                 Ok(()) = local.changed() => self.show(),
                 Ok(()) = attaching.changed() => self.fill_attached(),
@@ -2428,15 +2452,15 @@ impl Reader {
                 Ok(()) = self.behind.changed() => self.show(),
             }
         }
+        if waited_for_recovery {
+            return Ok(());
+        }
         let until = tokio::time::Instant::now() + retry_in;
         loop {
             let left = until.saturating_duration_since(tokio::time::Instant::now());
             tokio::select! {
                 _ = self.try_now.or_after(left) => {
-                    if !self.visibility.is_backgrounded() {
-                        return Ok(());
-                    }
-                    self.visibility.wait_foreground().await;
+                    self.commands.wait_for_stream_reconnect().await;
                     return Ok(());
                 }
                 Ok(()) = self.snapshot_refresh.changed() => {
