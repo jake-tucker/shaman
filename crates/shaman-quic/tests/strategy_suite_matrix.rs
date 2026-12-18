@@ -1,9 +1,11 @@
 //! Full 16 ordered strategy pairs × both 256-bit TLS 1.3 cipher suites
 //! (`TLS13_AES_256_GCM_SHA384` and `TLS13_CHACHA20_POLY1305_SHA256`) on real
-//! isolated loopback UDP sockets, asserting all immutable completed connection
+//! isolated loopback UDP sockets and two-WebSocket packet joins, asserting all immutable completed connection
 //! facts, bidirectional 1-RTT data, and distinct matching TLS exporters.
 
 mod common;
+#[path = "common/packet_fixture.rs"]
+mod packet_fixture;
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -27,16 +29,84 @@ async fn run_isolated_pair(
     suite: QuicNegotiatedSuite,
     seed_base: u8,
     enrollment_token: Option<InviteToken>,
+    relayed: bool,
 ) -> [u8; 32] {
     let client_signer = deterministic_signer(client_kind, [seed_base; 32]);
     let server_signer = deterministic_signer(server_kind, [seed_base.wrapping_add(64); 32]);
     let policy = QuicCipherSuitePolicy::single(suite);
 
-    let server_cfg = QuicTlsServerConfig::new(&server_signer, Arc::new(AllowAll), policy)
+    let mut server_cfg = QuicTlsServerConfig::new(&server_signer, Arc::new(AllowAll), policy)
         .unwrap()
         .into_noq_server_config();
-    let server_ep = noq::Endpoint::server(server_cfg, loopback_v4()).unwrap();
-    let server_addr = server_ep.local_addr().unwrap();
+    let client_factory = QuicPinnedClient::new(
+        server_signer.fingerprint(),
+        &client_signer,
+        enrollment_token.as_ref(),
+        policy,
+    )
+    .unwrap();
+    let (mut client_cfg, verifier) = client_factory
+        .for_attempt()
+        .unwrap()
+        .into_noq_client_config();
+
+    let (server_ep, client_ep, server_addr, packet_join) = if relayed {
+        use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
+        use shaman_quic::{MultipathConfig, packet::PacketRoutes};
+        let fixture = packet_fixture::PacketFixture::start(
+            server_signer.identity(),
+            client_signer.identity(),
+        )
+        .await;
+        let dialer = PqDialer::new();
+        let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(5));
+        let mut wait = packets.wait(&server_signer).await.unwrap();
+        let (outgoing, incoming) = tokio::try_join!(
+            packets.join(&client_signer, server_signer.fingerprint()),
+            async {
+                packets
+                    .accept(&server_signer, wait.reach().await.unwrap())
+                    .await
+            }
+        )
+        .unwrap();
+        let mp = MultipathConfig::default();
+        let packet_transport = |mut config: noq::TransportConfig| {
+            config
+                .mtu_discovery_config(None)
+                .enable_segmentation_offload(false);
+            Arc::new(config)
+        };
+        server_cfg.transport_config(packet_transport(mp.build_server_transport()));
+        client_cfg.transport_config(packet_transport(mp.build_client_transport()));
+        let bind = |cfg| {
+            PacketRoutes::bind(
+                std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+                cfg,
+                mp.clone(),
+            )
+            .unwrap()
+        };
+        let (server, serving) = bind(Some(server_cfg));
+        let (client, calling) = bind(None);
+        let left = calling.install(outgoing).unwrap();
+        let right = serving.install(incoming).unwrap();
+        (
+            server,
+            client,
+            left.route().tuple.remote(),
+            Some((fixture, left, right)),
+        )
+    } else {
+        let server = noq::Endpoint::server(server_cfg, loopback_v4()).unwrap();
+        let addr = server.local_addr().unwrap();
+        (
+            server,
+            noq::Endpoint::client(loopback_v4()).unwrap(),
+            addr,
+            None,
+        )
+    };
 
     let expected_client_identity = client_signer.identity().clone();
     let expected_client_leaf =
@@ -82,19 +152,6 @@ async fn run_isolated_pair(
         conn.closed().await;
         server_exporter
     });
-
-    let client_factory = QuicPinnedClient::new(
-        server_signer.fingerprint(),
-        &client_signer,
-        enrollment_token.as_ref(),
-        policy,
-    )
-    .unwrap();
-    let (client_cfg, verifier) = client_factory
-        .for_attempt()
-        .unwrap()
-        .into_noq_client_config();
-    let client_ep = noq::Endpoint::client(loopback_v4()).unwrap();
 
     let conn = tokio::time::timeout(
         Duration::from_secs(10),
@@ -158,11 +215,26 @@ async fn run_isolated_pair(
         "client and server TLS exporters must match"
     );
 
+    if let Some((fixture, left, right)) = packet_join {
+        drop((left, right, fixture.saved));
+        fixture.listener.abort();
+        let _ = fixture.listener.await;
+        fixture.relay.shutdown().await.unwrap();
+    }
     client_exporter
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_16_ordered_strategy_pairs_times_both_256bit_suites_on_real_isolated_sockets() {
+    run_matrix(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_16_ordered_strategy_pairs_times_both_suites_over_two_websockets() {
+    run_matrix(true).await;
+}
+
+async fn run_matrix(relayed: bool) {
     let mut observed_exporters = BTreeSet::new();
     let mut completed_runs = 0usize;
 
@@ -178,7 +250,8 @@ async fn all_16_ordered_strategy_pairs_times_both_256bit_suites_on_real_isolated
                 });
 
                 let exporter =
-                    run_isolated_pair(client_kind, server_kind, suite, seed_base, token).await;
+                    run_isolated_pair(client_kind, server_kind, suite, seed_base, token, relayed)
+                        .await;
                 assert!(
                     observed_exporters.insert(exporter),
                     "each fresh QUIC handshake must derive a distinct TLS exporter"

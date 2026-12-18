@@ -8,30 +8,19 @@ async fn packet_pairing_enrolment_health_and_stream_handoff() {
 }
 
 async fn packet_application() {
+    use super::packet_fixture::PacketFixture;
     use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
     use shaman_quic::{MultipathConfig, packet::PacketRoutes};
-    use shaman_relay::{Admission, AdmissionRule, RelayConfig, ScriptedProvider};
     let harness = RealPairingHarness::start("h3-packets").await;
     let signer = harness.seam.identity_signer().await.unwrap();
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [73; 32]);
-    let dir = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind(loopback_v4()).await.unwrap();
-    let saved = listener.into_std().unwrap();
-    let listener = tokio::net::TcpListener::from_std(saved.try_clone().unwrap()).unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
-    let relay = shaman_relay::start(
-        RelayConfig::new(loopback_v4(), dir.path().join("relay.db"), &address)
-            .with_connection_log(io::sink())
-            .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
-        provider,
-    )
-    .await
-    .unwrap();
-    let app = relay
-        .packet_fixture(&[signer.identity(), peer.identity()])
-        .await;
-    let listener = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let PacketFixture {
+        _dir,
+        saved,
+        address,
+        relay,
+        listener,
+    } = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &address, TEST_TIMEOUT);
     let mut wait = packets.wait(&signer).await.unwrap();

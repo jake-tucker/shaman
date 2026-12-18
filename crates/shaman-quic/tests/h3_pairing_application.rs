@@ -7,6 +7,8 @@
 //! millisecond-scale timers, and anonymous evidence only.
 
 mod common;
+#[path = "common/packet_fixture.rs"]
+mod packet_fixture;
 
 use std::{
     collections::{HashMap, VecDeque},
