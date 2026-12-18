@@ -235,7 +235,7 @@ jobs:
               --manifest "$manifest" \
               --out "$prec_bin" \
               --target-dir "$RUNNER_TEMP/target-floor-preceding"
-            extra_args+=(--preceding-bin "$prec_bin")
+            extra_args+=(--preceding-bin "$prec_bin" --preceding-relay-bin "$RUNNER_TEMP/floor-preceding/preceding_relay")
           fi
           "$harness" run \
             --old-bin "$old_bin" \

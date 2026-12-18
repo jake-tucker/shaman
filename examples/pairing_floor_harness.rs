@@ -53,8 +53,7 @@ use shaman_pairing_wire::{
     validate_pinned_build_in_slot,
 };
 use shaman_relay::{
-    Admission, AdmissionRule, Identity as RelayIdentity, RelayConfig, RunningRelay,
-    ScriptedProvider,
+    Admission, Identity as RelayIdentity, RelayConfig, RunningRelay, ScriptedProvider,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -100,8 +99,11 @@ enum HarnessCommand {
         current_bin: PathBuf,
         /// Optional path to the preceding-floor `shaman` executable for
         /// bidirectional refusal and trust-preserving healing checks.
-        #[arg(long)]
+        #[arg(long, requires = "preceding_relay_bin")]
         preceding_bin: Option<PathBuf>,
+        /// Relay fixture built beside the preceding executable by build-floor.
+        #[arg(long, requires = "preceding_bin")]
+        preceding_relay_bin: Option<PathBuf>,
         /// Path to `pairing-floor.json` (default: crates/shaman-pairing-wire/pairing-floor.json).
         #[arg(long, default_value = FLOOR_MANIFEST_FILE)]
         manifest: PathBuf,
@@ -612,6 +614,7 @@ async fn main() -> Result<()> {
             old_bin,
             current_bin,
             preceding_bin,
+            preceding_relay_bin,
             manifest,
             timeout_secs,
             json: emit_json,
@@ -620,6 +623,7 @@ async fn main() -> Result<()> {
                 &old_bin,
                 &current_bin,
                 preceding_bin.as_deref(),
+                preceding_relay_bin.as_deref(),
                 &manifest,
                 Duration::from_secs(timeout_secs),
             )
@@ -663,6 +667,7 @@ async fn run_harness(
     old_bin: &Path,
     current_bin: &Path,
     preceding_bin: Option<&Path>,
+    preceding_relay_bin: Option<&Path>,
     manifest_path: &Path,
     timeout: Duration,
 ) -> Result<HarnessReport> {
@@ -713,6 +718,8 @@ async fn run_harness(
     let mut preceding_summary = None;
     let mut refusal_and_heal_directions = Vec::new();
     if let Some(prec_path) = preceding_bin {
+        let relay_bin = preceding_relay_bin
+            .context("pass --preceding-relay-bin from build-floor --slot preceding")?;
         let prec_info = read_build_info(prec_path)?;
         if let Some(pinned_prec) = &manifest.preceding_floor {
             verify_binary_matches_manifest("preceding", &prec_info, pinned_prec, manifest_path)?;
@@ -729,6 +736,7 @@ async fn run_harness(
             exercise_refusal_and_heal(
                 "preceding-peer -> current-server",
                 prec_path,
+                relay_bin,
                 current_bin,
                 UpgradeFirst::Server,
                 timeout,
@@ -740,6 +748,7 @@ async fn run_harness(
             exercise_refusal_and_heal(
                 "current-peer -> preceding-server",
                 prec_path,
+                relay_bin,
                 current_bin,
                 UpgradeFirst::Peer,
                 timeout,
@@ -1190,6 +1199,7 @@ fn read_cli_peers(server_node: &DisposableNode) -> Result<Vec<CliPeerRecord>> {
 async fn exercise_refusal_and_heal(
     label: &str,
     preceding_bin: &Path,
+    preceding_relay: &Path,
     current_bin: &Path,
     upgrade_first: UpgradeFirst,
     timeout: Duration,
@@ -1198,10 +1208,7 @@ async fn exercise_refusal_and_heal(
     let serving_port = pick_free_tcp_port()?;
     let peer_serving_port = pick_free_tcp_port()?;
 
-    // Start a real local unstable-3 relay so both nodes hold standing relay
-    // logins across the mixed-floor refusal and healing transition.
     let relay_dir = TempDir::new().context("create tempdir for local relay")?;
-    let (relay, relay_provider, relay_addr) = start_local_relay(relay_dir.path()).await?;
 
     // 1. Pair two preceding-floor binaries on fresh disposable channels with:
     //    - an explicit non-default grant (`operate` + `contained`),
@@ -1221,12 +1228,17 @@ async fn exercise_refusal_and_heal(
     peer_api.mark_onboarded().await?;
     revoked_peer_api.mark_onboarded().await?;
 
-    log_in_node_at_relay(&server_api, &relay_addr, &relay_provider, timeout)
-        .await
-        .context("log in preceding server at local relay")?;
-    log_in_node_at_relay(&peer_api, &relay_addr, &relay_provider, timeout)
-        .await
-        .context("log in preceding peer at local relay")?;
+    let (relay, relay_addr) = tokio::time::timeout(
+        timeout,
+        upgrade_relay(
+            preceding_relay,
+            relay_dir.path(),
+            [&server_api, &peer_api],
+            timeout,
+        ),
+    )
+    .await
+    .context("relay cutover timed out")??;
 
     let issued_json = server_node
         .cli_json(&[
@@ -1382,8 +1394,14 @@ async fn exercise_refusal_and_heal(
     }
 
     // (2) relay logins
-    assert_relay_logged_in(&server_api, &relay_addr, "server during refusal").await?;
-    assert_relay_logged_in(&peer_api, &relay_addr, "peer during refusal").await?;
+    // The old endpoint retains its account but cannot authenticate the
+    // upgraded relay wire. Both must authenticate again after healing.
+    let (upgraded, preceding) = match upgrade_first {
+        UpgradeFirst::Server => (&server_api, &peer_api),
+        UpgradeFirst::Peer => (&peer_api, &server_api),
+    };
+    assert_relay_state(upgraded, &relay_addr, "logged_in", "during refusal").await?;
+    assert_relay_state(preceding, &relay_addr, "unreachable", "during refusal").await?;
 
     // (3) grants & (4) revocations (revoked peer not resurrected; tombstone intact)
     let peers_after_refusal = read_cli_peers(&server_node)?;
@@ -1477,8 +1495,8 @@ async fn exercise_refusal_and_heal(
     }
 
     // (2) relay logins survive healing and remain usable against the relay
-    assert_relay_logged_in(&server_api, &relay_addr, "server after heal").await?;
-    assert_relay_logged_in(&peer_api, &relay_addr, "peer after heal").await?;
+    assert_relay_state(&server_api, &relay_addr, "logged_in", "server after heal").await?;
+    assert_relay_state(&peer_api, &relay_addr, "logged_in", "peer after heal").await?;
     assert_relay_machines_usable(&server_api, &relay_addr, "server after heal").await?;
     assert_relay_machines_usable(&peer_api, &relay_addr, "peer after heal").await?;
 
@@ -1584,27 +1602,51 @@ fn percent_encode_path_segment(input: &str) -> String {
     out
 }
 
-async fn start_local_relay(dir: &Path) -> Result<(RunningRelay, Arc<ScriptedProvider>, String)> {
-    let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
-    let admission = Admission::by([provider.clone() as Arc<dyn AdmissionRule>]);
+// The preceding binaries cannot log in on today's exact-match relay wire.
+// Use their own relay first, then upgrade the relay before either endpoint.
+async fn upgrade_relay(
+    bin: &Path,
+    dir: &Path,
+    nodes: [&LoopbackApi; 2],
+    timeout: Duration,
+) -> Result<(RunningRelay, String)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let port = pick_free_tcp_port()?;
     let listen_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let relay_addr = format!("http://{listen_addr}");
+    let mut old = tokio::process::Command::new(bin)
+        .arg(dir.join("relay.db"))
+        .arg(listen_addr.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = tokio::io::BufReader::new(old.stdout.take().context("relay output")?).lines();
+    if output.next_line().await?.as_deref() != Some("ready") {
+        bail!("preceding relay failed to start");
+    }
+    let mut input = old.stdin.take().context("relay input")?;
+    for api in nodes {
+        let code = begin_relay_login(api, &relay_addr).await?;
+        input.write_all(format!("{code}\n").as_bytes()).await?;
+        wait_for_login(api, &relay_addr, timeout).await?;
+    }
+    drop(input);
+    if !old.wait().await?.success() {
+        bail!("preceding relay failed at shutdown");
+    }
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
+    provider.set_name("cutover-user", Some("cutover-acct"));
     let config = RelayConfig::new(listen_addr, dir.join("relay.db"), relay_addr.clone())
         .with_connection_log(std::io::sink())
-        .with_admission(admission);
-    let relay = shaman_relay::start(config, provider.clone())
+        .with_admission(Admission::nobody().with_named_users(["cutover-user"]));
+    let relay = shaman_relay::start(config, provider)
         .await
         .context("start in-process local relay")?;
-    Ok((relay, provider, relay_addr))
+    Ok((relay, relay_addr))
 }
 
-async fn log_in_node_at_relay(
-    api: &LoopbackApi,
-    relay_addr: &str,
-    provider: &ScriptedProvider,
-    timeout: Duration,
-) -> Result<()> {
+async fn begin_relay_login(api: &LoopbackApi, relay_addr: &str) -> Result<String> {
     let _: Value = api
         .post_json("/v1/relays", &json!({ "address": relay_addr }))
         .await
@@ -1621,20 +1663,33 @@ async fn log_in_node_at_relay(
         .pointer("/standing/begun/login/user_code")
         .or_else(|| lead.pointer("/standing/under_way/login/user_code"))
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("relay login lead missing user_code: {lead}"))?;
+        .context("relay login lead missing user_code")?;
+    Ok(user_code.to_owned())
+}
+
+async fn log_in_node_at_relay(
+    api: &LoopbackApi,
+    relay_addr: &str,
+    provider: &ScriptedProvider,
+    timeout: Duration,
+) -> Result<()> {
+    let user_code = begin_relay_login(api, relay_addr).await?;
     if !provider.approve(
-        user_code,
+        &user_code,
         RelayIdentity {
             subject: "cutover-acct".to_owned(),
             username: "cutover-user".to_owned(),
         },
     ) {
-        bail!("scripted relay provider had no pending login for user_code `{user_code}`");
+        bail!("scripted relay provider had no pending login");
     }
+    wait_for_login(api, relay_addr, timeout).await
+}
 
+async fn wait_for_login(api: &LoopbackApi, relay_addr: &str, timeout: Duration) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if assert_relay_logged_in(api, relay_addr, "awaiting login")
+        if assert_relay_state(api, relay_addr, "logged_in", "awaiting login")
             .await
             .is_ok()
         {
@@ -1647,9 +1702,10 @@ async fn log_in_node_at_relay(
     }
 }
 
-async fn assert_relay_logged_in(
+async fn assert_relay_state(
     api: &LoopbackApi,
     relay_addr: &str,
+    expected: &str,
     context_label: &str,
 ) -> Result<()> {
     let listing: Value = api
@@ -1672,9 +1728,9 @@ async fn assert_relay_logged_in(
         .pointer("/account/username")
         .and_then(Value::as_str)
         .unwrap_or("<missing>");
-    if state != "logged_in" || username != "cutover-user" {
+    if state != expected || username != "cutover-user" {
         bail!(
-            "{context_label}: expected logged_in relay for cutover-user, got state={state:?}, username={username:?}"
+            "{context_label}: expected {expected} relay for the synthetic account, got state={state:?}"
         );
     }
     Ok(())
@@ -2040,6 +2096,25 @@ fn run_build_floor(
                 out_path.display()
             )
         })?;
+        if slot == ManifestSlot::Preceding {
+            // Build the fixture only after checking and copying the unmodified
+            // pinned endpoint. Use the same locked dependency graph and target.
+            let examples = worktree_dir.join("examples");
+            fs::create_dir_all(&examples)?;
+            fs::write(
+                examples.join("preceding_relay.rs"),
+                include_str!("support/preceding_relay.rs"),
+            )?;
+            let status = cmd.args(["--example", "preceding_relay"]).status()?;
+            if !status.success() {
+                bail!("pinned relay fixture build exited with {status}");
+            }
+            let name = format!("preceding_relay{}", env::consts::EXE_SUFFIX);
+            fs::copy(
+                built_bin.with_file_name("examples").join(&name),
+                out_path.with_file_name(name),
+            )?;
+        }
         println!(
             "Built verified floor {} binary (v{}, protocol {}/floor {}) -> {}",
             pinned.protocol_floor,
