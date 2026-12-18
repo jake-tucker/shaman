@@ -96,6 +96,22 @@ impl Device {
 }
 
 #[tokio::test]
+async fn exhausted_socket_ids_refuse_without_replacing_a_live_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let server = Device::login(&relay, 1, "one").await;
+    relay.packets.0.lock().unwrap().next = u64::MAX - 1;
+    let mut wait = server.wait(&relay).await;
+    assert_eq!(
+        server.request(&relay, S::PacketWait).await.err(),
+        Some(Refusal::Unavailable)
+    );
+    assert_eq!(relay.packets.0.lock().unwrap().next, u64::MAX);
+    assert!(wait.next().now_or_never().is_none());
+}
+
+#[tokio::test]
 async fn a_hint_never_grants_standing_and_a_phone_cannot_wait() {
     let dir = tempfile::tempdir().unwrap();
     let running = run(&dir, 1, 1).await;
