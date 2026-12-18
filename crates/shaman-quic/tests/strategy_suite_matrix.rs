@@ -23,13 +23,20 @@ use shaman_quic::{
 };
 use shaman_tls::rustls_signature_scheme;
 
+#[derive(Clone, Copy)]
+enum Carrier {
+    Direct,
+    WebSocket,
+    Shared,
+}
+
 async fn run_isolated_pair(
     client_kind: IdentityKind,
     server_kind: IdentityKind,
     suite: QuicNegotiatedSuite,
     seed_base: u8,
     enrollment_token: Option<InviteToken>,
-    relayed: bool,
+    carrier: Carrier,
 ) -> [u8; 32] {
     let client_signer = deterministic_signer(client_kind, [seed_base; 32]);
     let server_signer = deterministic_signer(server_kind, [seed_base.wrapping_add(64); 32]);
@@ -50,7 +57,9 @@ async fn run_isolated_pair(
         .unwrap()
         .into_noq_client_config();
 
-    let (server_ep, client_ep, server_addr, packet_join) = if relayed {
+    let mut shared_ports = Vec::new();
+    let (server_ep, client_ep, server_addr, packet_join) = if matches!(carrier, Carrier::WebSocket)
+    {
         use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
         use shaman_quic::{MultipathConfig, packet::PacketRoutes};
         let fixture = packet_fixture::PacketFixture::start(
@@ -97,6 +106,25 @@ async fn run_isolated_pair(
             left.route().tuple.remote(),
             Some((fixture, left, right)),
         )
+    } else if matches!(carrier, Carrier::Shared) {
+        // One registry per machine. Only allow the isolated test network.
+        let mut bind = |cfg| {
+            let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
+            let (endpoint, _, mut port) = sockets
+                .open(
+                    std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+                    None,
+                    cfg,
+                    |_, addr| addr.ip().is_loopback(),
+                )
+                .unwrap();
+            port.set_direct(true);
+            shared_ports.push((sockets, port));
+            endpoint
+        };
+        let server = bind(Some(server_cfg));
+        let addr = server.local_addr().unwrap();
+        (server, bind(None), addr, None)
     } else {
         let server = noq::Endpoint::server(server_cfg, loopback_v4()).unwrap();
         let addr = server.local_addr().unwrap();
@@ -226,15 +254,20 @@ async fn run_isolated_pair(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_16_ordered_strategy_pairs_times_both_256bit_suites_on_real_isolated_sockets() {
-    run_matrix(false).await;
+    run_matrix(Carrier::Direct).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_16_ordered_strategy_pairs_times_both_suites_over_two_websockets() {
-    run_matrix(true).await;
+    run_matrix(Carrier::WebSocket).await;
 }
 
-async fn run_matrix(relayed: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_16_ordered_strategy_pairs_times_both_suites_on_shared_sockets() {
+    run_matrix(Carrier::Shared).await;
+}
+
+async fn run_matrix(carrier: Carrier) {
     let mut observed_exporters = BTreeSet::new();
     let mut completed_runs = 0usize;
 
@@ -250,7 +283,7 @@ async fn run_matrix(relayed: bool) {
                 });
 
                 let exporter =
-                    run_isolated_pair(client_kind, server_kind, suite, seed_base, token, relayed)
+                    run_isolated_pair(client_kind, server_kind, suite, seed_base, token, carrier)
                         .await;
                 assert!(
                     observed_exporters.insert(exporter),

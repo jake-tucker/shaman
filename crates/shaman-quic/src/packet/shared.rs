@@ -1,0 +1,405 @@
+//! Staged shared sockets. The original socket remains the sole reader.
+//! Only QUIC datagrams survive compaction into noq's receive buffers.
+use super::*;
+use shaman_relay_protocol::v3::{Control, udp_envelope};
+use std::{net::IpAddr, sync::atomic::AtomicU64};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Quic,
+    Relay,
+    Probe,
+}
+
+fn classify(packet: &[u8]) -> Option<Kind> {
+    match *packet.first()? {
+        first if first & 0x40 != 0 => Some(Kind::Quic),
+        0x20 if (2..=MAX_PACKET_LEN).contains(&packet.len()) => Some(Kind::Probe),
+        0x10..=0x1f if udp_envelope(packet) => Some(Kind::Relay),
+        _ => None,
+    }
+}
+
+fn split(buf: &mut [u8], meta: &mut udp::RecvMeta, mut keep: impl FnMut(Kind, &[u8]) -> bool) {
+    let len = std::mem::take(&mut meta.len);
+    if meta.stride == 0 || len > buf.len() || virtual_remote(meta.addr) {
+        return;
+    }
+    for start in (0..len).step_by(meta.stride) {
+        let end = start.saturating_add(meta.stride).min(len);
+        let packet = &buf[start..end];
+        if let Some(kind) = classify(packet)
+            && keep(kind, packet)
+        {
+            if meta.len != start {
+                buf.copy_within(start..end, meta.len);
+            }
+            meta.len += end - start;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SharedSockets {
+    ports: HashMap<(IpAddr, Option<u32>), Weak<Binding>>,
+}
+
+pub struct Received {
+    pub kind: Kind,
+    pub source: SocketAddr,
+    pub bytes: Vec<u8>,
+}
+
+struct Access {
+    direct: bool,
+    inbox: mpsc::Sender<Received>,
+}
+
+pub(super) struct Binding {
+    local: IpAddr,
+    interface: Option<u32>,
+    policy: Box<dyn Fn(Kind, SocketAddr) -> bool + Send + Sync>,
+    access: Mutex<Option<Access>>,
+}
+
+pub struct Port {
+    epoch: u64,
+    socket: UdpSocket,
+    binding: Arc<Binding>,
+    inbox: mpsc::Receiver<Received>,
+}
+
+impl SharedSockets {
+    /// Adopt an already policy-bound socket. Require affirmative route
+    /// and proxy permission for every destination, including the relay.
+    /// Policy must be nonblocking. Never substitute a wildcard socket.
+    pub fn open(
+        &mut self,
+        socket: UdpSocket,
+        interface: Option<u32>,
+        server: Option<noq::ServerConfig>,
+        policy: impl Fn(Kind, SocketAddr) -> bool + Send + Sync + 'static,
+    ) -> io::Result<(Endpoint, PacketRoutes, Port)> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let epoch = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| io::Error::other("socket identities exhausted"))?;
+        let local = socket.local_addr()?.ip();
+        if local.is_unspecified() || local != local.to_canonical() || interface == Some(0) {
+            return Err(io::Error::other("expected a concrete local binding"));
+        }
+        self.ports.retain(|_, p| {
+            p.upgrade()
+                .is_some_and(|b| b.access.lock().unwrap().is_some())
+        });
+        let key = (local, interface);
+        // An unscoped binding overlaps every interface for this IP.
+        if self.ports.keys().any(|&(ip, index)| {
+            ip == local && (index.is_none() || interface.is_none() || interface == index)
+        }) {
+            return Err(io::Error::from(io::ErrorKind::AddrInUse));
+        }
+        socket.set_nonblocking(true)?;
+        let (tx, inbox) = mpsc::channel(32);
+        let binding = Arc::new(Binding {
+            local,
+            interface,
+            policy: Box::new(policy),
+            access: Mutex::new(Some(Access {
+                direct: server.is_none(),
+                inbox: tx,
+            })),
+        });
+        let direct = TokioRuntime.wrap_udp_socket(socket.try_clone()?)?;
+        let (endpoint, routes) = PacketRoutes::open(
+            direct,
+            server,
+            MultipathConfig::default(),
+            None,
+            Some(binding.clone()),
+        )?;
+        self.ports.insert(key, Arc::downgrade(&binding));
+        Ok((
+            endpoint,
+            routes,
+            Port {
+                epoch,
+                socket,
+                binding,
+                inbox,
+            },
+        ))
+    }
+
+    /// Fence the old network synchronously, including queued arrivals.
+    pub fn invalidate(&mut self) {
+        for port in self.ports.drain().filter_map(|(_, p)| p.upgrade()) {
+            port.access.lock().unwrap().take();
+        }
+    }
+}
+
+impl Drop for SharedSockets {
+    fn drop(&mut self) {
+        self.invalidate()
+    }
+}
+
+impl Binding {
+    fn permitted(&self, access: &Access, kind: Kind, addr: SocketAddr) -> bool {
+        (access.direct || kind == Kind::Relay)
+            && !virtual_remote(addr)
+            && self.local.is_ipv4() == addr.is_ipv4()
+            && (self.policy)(kind, addr)
+    }
+
+    pub(super) fn receive(&self, buf: &mut [u8], meta: &mut udp::RecvMeta) {
+        let access = self.access.lock().unwrap();
+        let source = meta.addr;
+        if meta.dst_ip.is_some_and(|ip| ip != self.local)
+            || self
+                .interface
+                .is_some_and(|i| Some(i) != meta.interface_index)
+        {
+            meta.len = 0;
+            return;
+        }
+        split(buf, meta, |kind, packet| {
+            let Some(access) = access.as_ref().filter(|a| self.permitted(a, kind, source)) else {
+                return false;
+            };
+            if kind == Kind::Quic {
+                return true;
+            }
+            if let Ok(slot) = access.inbox.try_reserve() {
+                slot.send(Received {
+                    kind,
+                    source,
+                    bytes: packet.to_vec(),
+                });
+            }
+            false
+        })
+    }
+
+    pub(super) fn transmit(
+        &self,
+        tx: &udp::Transmit<'_>,
+        send: impl FnOnce() -> Poll<io::Result<()>>,
+    ) -> Poll<io::Result<()>> {
+        let access = self.access.lock().unwrap();
+        if tx.src_ip.is_none_or(|ip| ip == self.local)
+            && access
+                .as_ref()
+                .is_some_and(|a| self.permitted(a, Kind::Quic, tx.destination))
+        {
+            send()
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
+
+impl Port {
+    /// A serving socket starts relay-only. Closing direct admission also
+    /// suppresses probes while leaving the joined relay transport usable.
+    pub fn set_direct(&mut self, enabled: bool) {
+        if let Some(a) = self.binding.access.lock().unwrap().as_mut() {
+            a.direct = enabled;
+        }
+    }
+
+    /// Resolve the grant host under the same policy used for this socket.
+    /// No queued ciphertext or delayed writes escape the grant fence.
+    pub fn begin_echo(
+        &self,
+        control: &mut Control,
+        relay: SocketAddr,
+        now: u64,
+    ) -> Option<io::Result<usize>> {
+        control.begin_echo(relay, self.epoch, now, |wire| self.send(relay, wire))
+    }
+
+    pub fn receive_echo(
+        &self,
+        control: &mut Control,
+        packet: &Received,
+        now: u64,
+    ) -> Option<SocketAddr> {
+        let access = self.binding.access.lock().unwrap();
+        if packet.kind != Kind::Relay
+            || !self
+                .binding
+                .permitted(access.as_ref()?, Kind::Relay, packet.source)
+        {
+            return None;
+        }
+        control.receive_echo(packet.source, self.epoch, &packet.bytes, now, |proof| {
+            let _ = self.socket.send_to(proof, packet.source);
+        })
+    }
+
+    pub fn send(&self, to: SocketAddr, bytes: &[u8]) -> io::Result<usize> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let kind = classify(bytes)
+            .filter(|k| *k != Kind::Quic)
+            .ok_or_else(denied)?;
+        let access = self.binding.access.lock().unwrap();
+        if !access
+            .as_ref()
+            .is_some_and(|a| self.binding.permitted(a, kind, to))
+        {
+            return Err(denied());
+        }
+        self.socket.send_to(bytes, to)
+    }
+
+    pub async fn recv(&mut self) -> Option<Received> {
+        while let Some(packet) = self.inbox.recv().await {
+            let access = self.binding.access.lock().unwrap();
+            if self
+                .binding
+                .permitted(access.as_ref()?, packet.kind, packet.source)
+            {
+                return Some(packet);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        self.binding.access.lock().unwrap().take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_bound_port_for_each_interface_and_family_and_no_bypass_after_change() {
+        use tokio::{
+            net::UdpSocket as Peer,
+            time::{Duration, timeout},
+        };
+        let mut sockets = SharedSockets::default();
+        for ip in ["127.0.0.1:0", "[::1]:0"] {
+            let peer = Peer::bind(ip).await.unwrap();
+            let remote = peer.local_addr().unwrap();
+            let socket = UdpSocket::bind(ip).unwrap();
+            let local = socket.local_addr().unwrap();
+            let (_endpoint, _routes, mut port) = sockets
+                .open(socket, None, None, move |_, addr| addr == remote)
+                .unwrap();
+            assert!(
+                sockets
+                    .open(UdpSocket::bind(ip).unwrap(), None, None, |_, _| true)
+                    .is_err()
+            );
+            let mut wire = [0; 72];
+            wire[0] = 0x11;
+            wire[15] = 1;
+            assert!(port.send(local, &wire).is_err());
+            for data in [&wire[..], &[0x20, 1]] {
+                port.send(remote, data).unwrap();
+                let mut buf = [0; 100];
+                let (n, from) = timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(from, local);
+                peer.send_to(&buf[..n], from).await.unwrap();
+                let received = timeout(Duration::from_secs(2), port.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(received.source, remote);
+                assert_eq!(received.bytes, data);
+            }
+            port.set_direct(false);
+            assert!(port.send(remote, &[0x20, 1]).is_err());
+            port.send(remote, &wire).unwrap();
+            sockets.invalidate();
+            assert!(port.send(remote, &wire).is_err());
+            assert!(port.recv().await.is_none());
+        }
+    }
+
+    #[test]
+    fn wrong_interface_and_malformed_prefixes_never_reach_another_parser() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let binding = Binding {
+            local: "192.0.2.1".parse().unwrap(),
+            interface: Some(7),
+            policy: Box::new(|kind, _| kind != Kind::Probe),
+            access: Mutex::new(Some(Access {
+                direct: true,
+                inbox: tx,
+            })),
+        };
+        let mut meta = udp::RecvMeta::default();
+        meta.addr = "192.0.2.2:443".parse().unwrap();
+        meta.dst_ip = Some(binding.local);
+        meta.stride = 72;
+        let mut buf = [0; 72];
+        buf[15] = 1;
+        for (index, prefix) in [
+            (None, 0x11),
+            (Some(6), 0x11),
+            (Some(7), 0x20),
+            (Some(7), 0x15),
+            (Some(7), 0x80),
+        ] {
+            buf[0] = prefix;
+            meta.interface_index = index;
+            meta.len = 72;
+            binding.receive(&mut buf, &mut meta);
+            assert_eq!(meta.len, 0);
+            assert!(rx.try_recv().is_err());
+        }
+        buf[0] = 0x11;
+        meta.len = 71;
+        binding.receive(&mut buf, &mut meta);
+        assert_eq!(meta.len, 0);
+        assert!(rx.try_recv().is_err());
+        meta.len = 72;
+        binding.receive(&mut buf, &mut meta);
+        assert_eq!(rx.try_recv().unwrap().kind, Kind::Relay);
+    }
+
+    #[test]
+    fn mixed_receive_keeps_quic_boundaries_including_short_tail() {
+        let mut bytes = vec![0; 4 * 40 + 3];
+        bytes[0] = 0x40;
+        bytes[40] = 0x20;
+        bytes[80] = 0x1f;
+        bytes[120] = 0x10;
+        bytes[135] = 1;
+        bytes[160] = 0xc0;
+        let mut meta = udp::RecvMeta::default();
+        meta.addr = "192.0.2.1:1234".parse().unwrap();
+        meta.stride = 40;
+        meta.len = bytes.len();
+        let mut seen = vec![];
+        split(&mut bytes, &mut meta, |kind, packet| {
+            seen.push((kind, packet.len()));
+            kind == Kind::Quic
+        });
+        assert_eq!(
+            seen,
+            [
+                (Kind::Quic, 40),
+                (Kind::Probe, 40),
+                (Kind::Relay, 40),
+                (Kind::Quic, 3)
+            ]
+        );
+        assert_eq!((meta.len, meta.stride, bytes[40]), (43, 40, 0xc0));
+        meta.stride = 0;
+        split(&mut bytes, &mut meta, |_, _| panic!());
+        assert_eq!(meta.len, 0);
+    }
+}

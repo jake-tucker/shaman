@@ -341,3 +341,174 @@ fn crossed_rotation_cannot_reactivate_a_withdrawn_format() {
         b"fresh"
     );
 }
+
+#[test]
+fn echo_only_reports_the_proven_source_to_the_requesting_leg() {
+    let [a, ..] = all_deterministic_signers([11; 32]);
+    for (source, server) in [
+        ("192.0.2.1:4040", "192.0.2.2:443"),
+        ("[2001:db8::1]:4040", "[2001:db8::2]:443"),
+    ] {
+        let source = source.parse().unwrap();
+        let server = server.parse().unwrap();
+        let (mut endpoint, mut relay, _) = joined(&a);
+        let routes = UdpRoutes::default();
+        negotiate(&mut endpoint, &mut relay);
+        rotate(&routes, &mut endpoint, &mut relay);
+        let mut wire = vec![];
+        endpoint
+            .begin_echo(server, 1, NOW, |w| wire = w.to_vec())
+            .unwrap();
+        let target = routes.lookup(&wire).unwrap();
+        assert!(relay.owns_udp(target));
+        assert!(!relay.owns_udp(UdpTarget {
+            account: 8,
+            ..target
+        }));
+        assert!(!relay.owns_udp(UdpTarget {
+            generation: 2.try_into().unwrap(),
+            ..target
+        }));
+        assert!(!relay.owns_udp(UdpTarget {
+            leg: Leg::Serving,
+            ..target
+        }));
+        let mut challenge = vec![];
+        relay
+            .relay_echo(source, &wire, NOW, |w| challenge = w.to_vec())
+            .unwrap();
+        assert!(challenge.len() <= wire.len());
+        assert!(relay.validated_source(NOW).is_none());
+        assert!(relay.relay_echo(source, &wire, NOW, |_| panic!()).is_none());
+        let mut proof = vec![];
+        assert_eq!(
+            endpoint.receive_echo(server, 1, &challenge, NOW, |w| proof = w.to_vec()),
+            None
+        );
+        let mut answer = vec![];
+        relay
+            .relay_echo(source, &proof, NOW, |w| answer = w.to_vec())
+            .unwrap();
+        assert!(answer.len() <= proof.len());
+        assert_eq!(relay.validated_source(NOW), Some(source));
+        assert_eq!(
+            endpoint.receive_echo(server, 1, &answer, NOW, |_| panic!()),
+            Some(source)
+        );
+        assert_eq!(
+            endpoint.receive_echo(server, 1, &answer, NOW, |_| panic!()),
+            None
+        );
+    }
+}
+
+#[test]
+fn changes_cannot_rebind_by_replay_or_delayed_proof() {
+    let [a, ..] = all_deterministic_signers([12; 32]);
+    let ((mut endpoint, mut relay, _), (mut other, mut wrong, _)) = both_legs(&a);
+    let routes = UdpRoutes::default();
+    negotiate(&mut endpoint, &mut relay);
+    negotiate(&mut other, &mut wrong);
+    rotate(&routes, &mut endpoint, &mut relay);
+    rotate(&routes, &mut other, &mut wrong);
+    let old = "192.0.2.1:5000".parse().unwrap();
+    let new = "192.0.2.1:5001".parse().unwrap();
+    let server = "192.0.2.2:443".parse().unwrap();
+    assert!(endpoint.begin_echo(old, 1, NOW, |_| panic!()).is_none());
+    for (offset, source, proof_from, delay, expected) in [
+        (0, old, old, 0, old),
+        (1, new, old, 0, old),
+        (2, new, new, 5, old),
+        (8, new, new, 4, new),
+    ] {
+        let now = NOW + offset;
+        let request = endpoint.begin_echo(server, 1, now, <[u8]>::to_vec).unwrap();
+        assert!(
+            wrong
+                .relay_echo(source, &request, now, |_| panic!())
+                .is_none()
+        );
+        assert!(relay.open_udp(&request, now).is_none());
+        let challenge = relay
+            .relay_echo(source, &request, now, <[u8]>::to_vec)
+            .unwrap();
+        assert!(
+            endpoint
+                .receive_echo(server, 2, &challenge, now, |_| panic!())
+                .is_none()
+        );
+        assert!(
+            endpoint
+                .receive_echo(old, 1, &challenge, now, |_| panic!())
+                .is_none()
+        );
+        let mut proof = vec![];
+        endpoint.receive_echo(server, 1, &challenge, now, |w| proof = w.to_vec());
+        let reply = relay.relay_echo(proof_from, &proof, now + delay, <[u8]>::to_vec);
+        assert_eq!(reply.is_some(), source == expected);
+        assert_eq!(relay.validated_source(now + delay), Some(expected));
+        let other_addr = if expected == old { new } else { old };
+        let data = packet(&mut endpoint, b"quic");
+        assert!(
+            relay
+                .open_validated_udp(other_addr, &data, now + delay)
+                .is_none()
+        );
+        assert_eq!(
+            relay
+                .open_validated_udp(expected, &data, now + delay)
+                .unwrap(),
+            b"quic"
+        );
+        assert!(
+            relay
+                .relay_echo(source, &proof, now + delay, |_| panic!())
+                .is_none()
+        );
+    }
+    assert_eq!(relay.validated_source(NOW + 600), None);
+}
+
+#[test]
+fn malformed_and_excess_echoes_do_not_elicit_replies() {
+    let [a, ..] = all_deterministic_signers([13; 32]);
+    let (mut endpoint, mut relay, _) = joined(&a);
+    let routes = UdpRoutes::default();
+    negotiate(&mut endpoint, &mut relay);
+    rotate(&routes, &mut endpoint, &mut relay);
+    let server = "192.0.2.2:443".parse().unwrap();
+    let source = "192.0.2.1:5050".parse().unwrap();
+    for n in 0..9 {
+        let request = endpoint
+            .begin_echo(server, 1, NOW + n, <[u8]>::to_vec)
+            .unwrap();
+        assert_eq!(request.len(), 72);
+        assert!(routes.lookup(&request[..71]).is_none());
+        let mut forged = request.clone();
+        forged[0] = 0x13;
+        assert!(
+            relay
+                .relay_echo(source, &forged, NOW, |_| panic!())
+                .is_none()
+        );
+        assert_eq!(
+            relay.relay_echo(source, &request, NOW, |w| w.len()),
+            (n < 8).then_some(72)
+        );
+    }
+    let request = endpoint
+        .begin_echo(server, 1, NOW + 9, <[u8]>::to_vec)
+        .unwrap();
+    assert!(
+        relay
+            .relay_echo(source, &request, NOW + 1, |_| ())
+            .is_some()
+    );
+    rotate(&routes, &mut endpoint, &mut relay);
+    assert!(routes.lookup(&request).is_none());
+    assert!(
+        relay
+            .relay_echo(source, &request, NOW + 1, |_| panic!())
+            .is_none()
+    );
+}

@@ -76,6 +76,16 @@ impl Device {
         hint: i64,
         role: Role,
     ) -> Result<Proven<'a>, Refusal> {
+        self.prove_both(relay, hint, role)
+            .await
+            .map(|(proven, _)| proven)
+    }
+    async fn prove_both<'a>(
+        &self,
+        relay: &'a Relay,
+        hint: i64,
+        role: Role,
+    ) -> Result<(Proven<'a>, Control), Refusal> {
         let (opening, hello) = Opening::start(&self.signer, ADDRESS, true);
         let (challenge, reply) = relay.packet_challenge(
             "192.0.2.1".parse().unwrap(),
@@ -85,8 +95,9 @@ impl Device {
         )?;
         let (pending, proof) = opening.answer(&reply, &SignContext::local()).await.unwrap();
         let (socket, reply) = challenge.prove(proof, role).await?;
-        assert!(pending.finish(&reply).unwrap().packets());
-        Ok(socket)
+        let control = pending.finish(&reply).unwrap();
+        assert!(control.packets());
+        Ok((socket, control))
     }
     async fn open<'a>(&self, relay: &'a Relay) -> Proven<'a> {
         self.prove(relay, self.account, Role::Serving)
@@ -1250,4 +1261,95 @@ async fn revocation_cuts_a_lost_leg_immediately_even_if_the_identity_logs_in_aga
     );
     let mut wait = server.wait(&relay).await;
     connect(&relay, &caller, &server, &mut wait).await;
+}
+
+#[tokio::test]
+async fn udp_listener_replies_only_from_the_configured_port_until_cut() {
+    use tokio::{net::UdpSocket, time::timeout};
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 2).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (proven, mut endpoint) = caller
+        .prove_both(&relay, caller.account, Role::Serving)
+        .await
+        .unwrap();
+    endpoint.server(&server.join()).unwrap();
+    let mut call = proven.request(server.join()).await.unwrap();
+    let join = reach(&mut wait).await;
+    let mut serving = server
+        .request(&relay, S::PacketAccept { join })
+        .await
+        .unwrap();
+    joined(&mut serving).await;
+    let recovery = joined(&mut call).await;
+    endpoint.relay(&R::PacketJoined { recovery }).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut listener = udp::Listener::new(socket);
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let now = relay
+        .clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    endpoint.stage_udp(true).unwrap();
+    let formats = endpoint.formats();
+    let offer = S::Offer {
+        formats: formats.clone(),
+    };
+    endpoint.server(&offer).unwrap();
+    {
+        let mut state = relay.packets.0.lock().unwrap();
+        let owner = &mut state
+            .accounts
+            .get_mut(&caller.account)
+            .unwrap()
+            .associations
+            .get_mut(&recovery.association.0)
+            .unwrap()
+            .caller
+            .control;
+        owner.stage_udp(true).unwrap();
+        owner.server(&offer).unwrap();
+        let selected = owner.selection(&formats);
+        owner.relay(&selected).unwrap();
+        endpoint.relay(&selected).unwrap();
+        let grant = listener
+            .routes
+            .issue(
+                owner,
+                caller.account,
+                "udp.example",
+                addr.port().try_into().unwrap(),
+                now,
+            )
+            .unwrap();
+        endpoint.relay(&grant).unwrap();
+    }
+    let request = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
+    let mut buf = [0; 128];
+    let mut outgoing = request.clone();
+    for step in 0..2 {
+        client.send_to(&outgoing, addr).await.unwrap();
+        timeout(Duration::from_secs(2), listener.receive(&relay))
+            .await
+            .unwrap()
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, addr);
+        assert!(n <= outgoing.len());
+        let result =
+            endpoint.receive_echo(from, 1, &buf[..n], now, |proof| outgoing = proof.to_vec());
+        assert_eq!(result, (step == 1).then(|| client.local_addr().unwrap()));
+    }
+    assert!(listener.routes.lookup(&request).is_some());
+    relay.packets.cut_account(caller.account);
+    assert!(listener.routes.lookup(&request).is_none());
 }

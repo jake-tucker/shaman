@@ -29,8 +29,11 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 pub(crate) mod pump;
+// Staged until the operator explicitly enables UDP (#1208).
 #[cfg(test)]
 mod tests;
+#[allow(dead_code)]
+mod udp;
 
 /// Local serving choice, never inferred from a routing header or label.
 /// The wire carries no phone attestation. A phone is caller-only.

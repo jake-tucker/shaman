@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+mod echo;
 mod envelope;
 use envelope::{Binding, Cipher, header};
 
@@ -30,6 +31,7 @@ pub struct UdpTarget {
 pub struct UdpRoutes(Arc<Mutex<HashMap<[u8; 11], UdpTarget>>>);
 
 struct Lease {
+    account: i64,
     routes: UdpRoutes,
     route: [u8; 11],
 }
@@ -38,6 +40,11 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.routes.0.lock().unwrap().remove(&self.route);
     }
+}
+
+/// Structural dispatch only. Authentication still requires the current grant.
+pub fn udp_envelope(packet: &[u8]) -> bool {
+    header(packet).is_some()
 }
 
 impl UdpRoutes {
@@ -58,6 +65,7 @@ impl UdpRoutes {
             {
                 slot.insert(target);
                 return Ok(Lease {
+                    account: target.account,
                     routes: self.clone(),
                     route,
                 });
@@ -150,11 +158,13 @@ pub struct PendingUdp {
 
 pub(super) struct Traffic {
     epoch: Arc<()>,
-    _lease: Option<Lease>,
+    lease: Option<Lease>,
     expires: u64,
     route: [u8; 11],
     send: Cipher,
     receive: Cipher,
+    echo: echo::State,
+    port: NonZeroU16,
     sent: u32,
     failures: u32,
     window: Window,
@@ -187,11 +197,13 @@ impl Traffic {
         };
         Self {
             epoch: Arc::new(()),
-            _lease: lease,
+            lease,
             expires: grant.expires_unix_seconds.get(),
             route: grant.route.0,
             send,
             receive,
+            echo: Default::default(),
+            port: grant.port,
             sent: 0,
             failures: 0,
             window: Window::default(),
@@ -200,6 +212,22 @@ impl Traffic {
 }
 
 impl Control {
+    /// Recheck the untrusted lookup under the shard lock. Route and tag
+    /// verification still run against the current grant on every packet.
+    pub fn owns_udp(&self, target: UdpTarget) -> bool {
+        let Joined(owner, active) = &self.phase else {
+            return false;
+        };
+        owner.association == target.association
+            && owner.generation == target.generation
+            && owner.leg == target.leg
+            && active
+                .traffic
+                .as_ref()
+                .and_then(|t| t.lease.as_ref())
+                .is_some_and(|lease| lease.account == target.account)
+    }
+
     fn active(&mut self) -> Option<&mut Active> {
         match &mut self.phase {
             Joined(_, active) => Some(active),
@@ -247,11 +275,21 @@ impl Control {
         if !Arc::ptr_eq(&pending.epoch.upgrade()?, &traffic.epoch) {
             return None;
         }
+        self.send_frame(envelope::DATA, &pending.payload, now, write)
+    }
+
+    fn send_frame<T>(
+        &mut self,
+        kind: u8,
+        data: &[u8],
+        now: u64,
+        write: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
+        let active = self.active()?;
+        let traffic = active.live(now)?;
         // Spend even on write failure. No key ever seals sequence zero.
         traffic.sent += 1;
-        let wire = traffic
-            .send
-            .seal(traffic.route, traffic.sent, &pending.payload);
+        let wire = traffic.send.seal(kind, traffic.route, traffic.sent, data);
         if traffic.sent == PACKET_LIMIT {
             active.traffic = None;
         }
@@ -260,6 +298,13 @@ impl Control {
 
     /// A successful open proves only the grant, never the return address.
     pub fn open_udp(&mut self, wire: &[u8], now: u64) -> Option<Vec<u8>> {
+        if *wire.first()? != envelope::DATA {
+            return None;
+        }
+        self.open_frame(wire, now)
+    }
+
+    fn open_frame(&mut self, wire: &[u8], now: u64) -> Option<Vec<u8>> {
         let active = self.active()?;
         let traffic = active.live(now)?;
         let (route, seq) = header(wire)?;
