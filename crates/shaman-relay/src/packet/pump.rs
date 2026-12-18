@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use shaman_relay_protocol::v3::CloseReason;
 use shaman_relay_protocol::v3::{Frame, PacketRefusal};
 use std::collections::VecDeque;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
 const CAPACITY: usize = 32;
@@ -16,7 +16,6 @@ pub(super) struct Queue {
     packets: VecDeque<(Instant, Bytes)>,
     ready: Arc<Notify>,
     closed: oneshot::Sender<CloseReason>,
-    invalidated: watch::Sender<()>,
 }
 
 pub(super) struct Signals {
@@ -32,7 +31,6 @@ pub(super) fn queue() -> (Queue, Signals) {
             packets: VecDeque::new(),
             ready: ready.clone(),
             closed: tx,
-            invalidated: watch::Sender::new(()),
         },
         Signals { ready, closed },
     )
@@ -41,8 +39,6 @@ pub(super) fn queue() -> (Queue, Signals) {
 impl Queue {
     pub(super) fn clear(&mut self) {
         self.packets.clear();
-        // A writer may already be blocked with a dequeued packet.
-        self.invalidated.send_replace(());
     }
 }
 
@@ -107,14 +103,11 @@ impl Owner {
         })
     }
 
-    pub(super) fn take(
-        &self,
-        age: Duration,
-    ) -> Result<Option<(Bytes, watch::Receiver<()>)>, Refusal> {
+    pub(super) fn take(&self, age: Duration) -> Result<Option<Bytes>, Refusal> {
         self.with_pair(|owner, _| {
             while let Some((arrival, bytes)) = owner.outbound.packets.pop_front() {
                 if arrival.elapsed() < age {
-                    return Ok(Some((bytes, owner.outbound.invalidated.subscribe())));
+                    return Ok(Some(bytes));
                 }
             }
             Ok(None)
@@ -195,7 +188,7 @@ pub(crate) async fn converse(
             Err(_) => return,
         };
         if let Ok(recovery) = await_join(&mut ws, &mut socket, &relay).await {
-            joined(ws, socket, recovery, relay.send_timeout, timings).await;
+            joined(ws.split(), socket, recovery, relay.send_timeout, timings).await;
         }
     };
     tokio::select! {
@@ -329,29 +322,27 @@ impl Owner {
         })
     }
 
-    async fn packet(
-        &self,
-        ready: &Notify,
-        age: Duration,
-    ) -> Result<(Bytes, watch::Receiver<()>), Refusal> {
+    async fn packet(&self, ready: &Notify, age: Duration) -> Result<Message, Refusal> {
         loop {
-            if let Some(packet) = self.take(age)? {
-                return Ok(packet);
+            if let Some(bytes) = self.take(age)? {
+                return Ok(Message::Binary(bytes));
             }
             ready.notified().await;
         }
     }
 }
 
-async fn joined(
-    ws: WebSocket,
+pub(super) async fn joined(
+    (mut sink, mut source): (
+        impl futures_util::Sink<Message, Error = axum::Error> + Unpin,
+        impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+    ),
     mut socket: Socket,
     recovery: Recovery,
     budget: Duration,
     timings: Timings,
 ) {
     let owner = socket.owner(recovery);
-    let (mut sink, mut source) = ws.split();
     let receive = async {
         while let Some(result) = source.next().await {
             let frame = match result {
@@ -384,16 +375,13 @@ async fn joined(
     let send = async {
         let mut id = 0u64;
         loop {
-            let (frame, mut fence) = tokio::select! {
+            let frame = tokio::select! {
                 biased;
                 reply = socket.replies.recv() => match reply {
-                    Some(reply) => (text(reply), None),
+                    Some(reply) => text(reply),
                     None => return End::Invalid,
                 },
-                packet = owner.packet(ready, timings.age) => match packet {
-                    Ok((bytes, fence)) => (Ok(Message::Binary(bytes)), Some(fence)),
-                    Err(_) => return End::Invalid,
-                },
+                packet = owner.packet(ready, timings.age) => packet,
                 _ = tokio::time::sleep(timings.idle) => {
                     id = id.wrapping_add(1);
                     if owner.with_pair(|owner, _| owner.send(R::Ping { id })).is_err() {
@@ -406,16 +394,10 @@ async fn joined(
                 return End::Invalid;
             };
             sending = true;
-            tokio::select! {
-                biased;
-                // A partial frame cannot be taken back or resumed on the
-                // surviving leg. Retire that transport too if interrupted.
-                _ = async { fence.as_mut().unwrap().changed().await }, if fence.is_some() => return End::Lost,
-                result = timeout(budget, sink.send(frame)) => match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => return End::websocket(error),
-                    Err(_) => return End::Lost,
-                }
+            match timeout(budget, sink.send(frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return End::websocket(error),
+                Err(_) => return End::Lost,
             }
             sending = false;
             tokio::task::yield_now().await;

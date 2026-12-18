@@ -673,6 +673,8 @@ impl Socket {
             .values_mut()
             .find(|a| a.caller.id == self.id || a.server.id == self.id)
             .ok_or(Refusal::NotWaiting)?;
+        // Discard both backlogs. Only the lost socket's pump stops. A
+        // surviving writer must finish a frame it has already started.
         pair.caller.outbound.clear();
         pair.server.outbound.clear();
         let owner = [&mut pair.caller, &mut pair.server]

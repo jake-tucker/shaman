@@ -404,7 +404,9 @@ impl Driver {
                             slot.send((Instant::now(), Bytes::copy_from_slice(&bytes)));
                         }
                     }
-                    Message::Close(_) | Message::Frame(_) => return Err(Refusal::Unexpected),
+                    // A proxy can close the transport without a relay cut.
+                    Message::Close(_) => return Err(Refusal::Unavailable),
+                    Message::Frame(_) => return Err(Refusal::Unexpected),
                     _ => {}
                 }
                 tokio::task::yield_now().await;
