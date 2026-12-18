@@ -60,11 +60,9 @@ pub(super) async fn coordinate(
     let Some(axum::Extension(owner)) = owner else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(Ok(bytes)) = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        axum::body::to_bytes(request.into_body(), MAX_BYTES),
-    )
-    .await
+    let window = owner.lock().unwrap().window();
+    let Ok(Ok(bytes)) =
+        tokio::time::timeout(window, axum::body::to_bytes(request.into_body(), MAX_BYTES)).await
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -80,7 +78,8 @@ pub(super) async fn coordinate(
     };
     let mut probes = owner.lock().unwrap();
     if probes.matches(pin, server)
-        && let Some(answer) = probes.accept(offer, std::time::Instant::now(), permitted)
+        && let Some(answer) =
+            probes.accept(offer, tokio::time::Instant::now().into_std(), permitted)
     {
         return ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response();
     }
@@ -97,19 +96,12 @@ mod tests {
     use shaman_protocol::{IssueInviteRequest, PeerGrant, PostureCeiling, ServingSettings, Way};
     use shaman_quic::packet::shared::SharedSockets;
 
-    #[tokio::test]
-    async fn paused_peer_needs_open_listener_live_owner_and_transport_support() {
-        assert_eq!(peer_access::DIRECT_PROBES, PeerAccess::Enrolled);
-        assert_eq!(
-            peer_route_class(&Method::POST, PATH),
-            PeerRouteClass::Administration
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let controller = ServingController::for_tests(
-            dir.path(),
-            IdentityKey::new(dir.path()),
-            "http://127.0.0.1:9",
-        );
+    async fn paused_peer(
+        dir: &std::path::Path,
+        pin: Fingerprint,
+    ) -> (ServingController, ServingSettings) {
+        let controller =
+            ServingController::for_tests(dir, IdentityKey::new(dir), "http://127.0.0.1:9");
         let settings = ServingSettings {
             enabled: true,
             listener: true,
@@ -119,7 +111,6 @@ mod tests {
             ..Default::default()
         };
         controller.adopt(settings.clone()).await.unwrap();
-        let pin = Fingerprint::from_bytes([11; 32]);
         let issued = controller
             .issue_invite(
                 IssueInviteRequest::offering(vec![Way::Direct("192.0.2.5:4000".parse().unwrap())])
@@ -135,6 +126,19 @@ mod tests {
             "paused",
         );
 
+        (controller, settings)
+    }
+
+    #[tokio::test]
+    async fn paused_peer_needs_open_listener_live_owner_and_transport_support() {
+        assert_eq!(peer_access::DIRECT_PROBES, PeerAccess::Enrolled);
+        assert_eq!(
+            peer_route_class(&Method::POST, PATH),
+            PeerRouteClass::Administration
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let pin = Fingerprint::from_bytes([11; 32]);
+        let (controller, settings) = paused_peer(dir.path(), pin).await;
         let mut sockets = SharedSockets::default();
         let (_endpoint, _routes, port) = sockets
             .open(
@@ -145,11 +149,12 @@ mod tests {
             )
             .unwrap();
         let mut probes = sockets.probes(pin, controller.current_serving_pin().unwrap(), || true);
+        let now = std::time::Instant::now();
         assert!(
             probes.stage(
-                port.test_reflection("192.0.2.5:4001".parse().unwrap())
+                port.test_reflection("192.0.2.5:4001".parse().unwrap(), now)
                     .unwrap(),
-                std::time::Instant::now()
+                now
             )
         );
         let owner = Arc::new(StdMutex::new(probes));
@@ -246,6 +251,144 @@ mod tests {
             ask(VERSION, true, offer()).await.status(),
             StatusCode::UNAUTHORIZED
         );
+        controller.shutdown().await;
+    }
+
+    struct ProbeBinder {
+        seam: ServingTransportSeam,
+        owner: Owner,
+    }
+
+    impl shaman_quic::H3PairingBinder for ProbeBinder {
+        type Service = shaman_quic::MapRequestBody<Router, fn(shaman_quic::H3RequestBody) -> Body>;
+        type ResBody = Body;
+
+        fn bind_peer(
+            &self,
+            facts: shaman_quic::CompletedQuicPeerFacts,
+        ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+            let (router, cut, activity) = self
+                .seam
+                .bind_connection(VerifiedPeerFacts::new(
+                    facts.peer_identity().clone(),
+                    facts.enrollment_token().cloned(),
+                    facts.arrived_via_wsl(),
+                ))
+                .into_parts();
+            shaman_quic::H3BoundPeerService::new(
+                shaman_quic::MapRequestBody::new(
+                    router.layer(axum::Extension(self.owner.clone())),
+                    Body::new,
+                ),
+                Box::pin(async move { cut.revoked().await }),
+                Box::new(activity),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinate_probes_survives_floor_refusal_until_peer_removal() {
+        use shaman_identity::{IdentityKind, testing::deterministic_signer};
+        use shaman_quic::{
+            H3PairingClient, H3PairingDialTarget, H3PairingServer, H3PairingServerConfig,
+            QuicCipherSuitePolicy, QuicTlsServerConfig,
+        };
+        use std::{
+            net::UdpSocket,
+            time::{Duration, Instant},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [23; 32]);
+        let pin = signer.fingerprint();
+        let (controller, _) = paused_peer(dir.path(), pin).await;
+        let server = controller.transport_seam().identity_signer().await.unwrap();
+        let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client_sockets = SharedSockets::default();
+        let (endpoint, _routes, mut client_port) = client_sockets
+            .open(bind(), None, None, |_, to| to.ip().is_loopback())
+            .unwrap();
+        let mut probes = client_sockets.probes(pin, server.fingerprint(), || true);
+        assert!(probes.stage_test_loopback(&client_port, Instant::now()));
+
+        for version in [
+            PairingProtocol::CURRENT.floor,
+            PairingProtocol::CURRENT.version,
+        ] {
+            let mut serving = controller.clone();
+            serving.protocol.version = version;
+            let seam = serving.transport_seam();
+            let tls = QuicTlsServerConfig::new(
+                &server,
+                seam.client_eligibility(),
+                QuicCipherSuitePolicy::Standard,
+            )
+            .unwrap();
+            let mut sockets = SharedSockets::default();
+            let (listener, _routes, mut port) = sockets
+                .open(
+                    bind(),
+                    None,
+                    Some(tls.clone().into_noq_server_config()),
+                    |_, to| to.ip().is_loopback(),
+                )
+                .unwrap();
+            port.set_direct(true);
+            let mut responder = sockets.probes(pin, server.fingerprint(), || true);
+            assert!(responder.stage_test_loopback(&port, Instant::now()));
+            let owner = Arc::new(StdMutex::new(responder));
+            let handle = H3PairingServer::start(
+                listener,
+                tls,
+                seam.handshake_admission(),
+                Arc::new(ProbeBinder {
+                    seam,
+                    owner: owner.clone(),
+                }),
+                H3PairingServerConfig::default(),
+            )
+            .unwrap();
+            let target = H3PairingDialTarget::new(
+                &endpoint,
+                server.fingerprint(),
+                &signer,
+                handle.local_addr().unwrap(),
+            );
+            let (connection, health) = H3PairingClient::connect_authenticated(&target)
+                .await
+                .unwrap();
+            assert_eq!(health.protocol_version, version);
+            assert!(!connection.coordinate_probes(&mut probes).await);
+            if version == PairingProtocol::CURRENT.version {
+                serving.set_staged_transport_support(TransportSupport::from_features([
+                    TransportFeature::DirectProbes,
+                ]));
+                assert!(connection.coordinate_probes(&mut probes).await);
+                // No restaging after either unsupported health response.
+                probes.tick(Instant::now()).unwrap();
+                let challenge = tokio::time::timeout(Duration::from_secs(2), port.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                owner.lock().unwrap().receive(&challenge, Instant::now());
+                let response = tokio::time::timeout(Duration::from_secs(2), client_port.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    probes.receive(&response, Instant::now()),
+                    Some(handle.local_addr().unwrap())
+                );
+                let now = Instant::now();
+                assert!(owner.lock().unwrap().tick(now).is_some());
+                controller
+                    .remove_peer(&pin.to_hex())
+                    .unwrap_or_else(|e| panic!("{}", e.message));
+                assert!(controller.advertised_udp_listener().is_some());
+                assert!(owner.lock().unwrap().tick(now).is_none());
+            }
+            handle.shutdown_abrupt().await;
+        }
         controller.shutdown().await;
     }
 }
