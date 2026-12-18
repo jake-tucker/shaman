@@ -251,10 +251,7 @@ impl Owner {
                 return Ok(());
             }
             match message {
-                S::Offer { .. } => owner.send(R::Select {
-                    formats: Default::default(),
-                    selected: None,
-                }),
+                S::Offer { formats } => owner.send(owner.control.selection(&formats)),
                 S::Ping { id } => owner.send(R::Pong { id }),
                 S::Pong { .. } => Ok(()),
                 _ => Err(Refusal::Unexpected),

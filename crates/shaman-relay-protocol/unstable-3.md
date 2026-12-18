@@ -115,6 +115,97 @@ Neither a join nor a control reply establishes end-to-end validation.
   reservations and credentials. No recovery grace after explicit cuts,
   revocation, shutdown or restart.
 
+## Optional UDP format 1 (staged, #1203)
+
+Ordinary deployments still advertise no formats. For internal checks, call
+`Control::stage_udp` on each participating joined socket before the offer.
+The relay calls `UdpRoutes::issue` under the account shard lock after
+rechecking standing. This performs the relay's credentials transition.
+Write its result once, over the proven HTTPS control. The endpoint applies
+the frame through `Control::relay` as usual. A failed write drops the owner.
+Keep the socket and its WebSocket data path throughout. No selection or
+successful decryption validates a return address or authorizes forwarding.
+Require validation and a bidirectional 1,232-byte path check on each leg
+before moving data (#1204–1205). No fragmentation or reassembly.
+
+### Data envelope
+
+All integers are big endian. One outer UDP datagram carries one inner
+datagram. The 16-byte clear header is the entire AEAD associated data.
+
+| Offset | Bytes | Value |
+| --- | --- | --- |
+| 0 | 1 | 0x10 (format 1 in the high nibble, data type 0 in the low nibble) |
+| 1 | 11 | opaque route |
+| 12 | 4 | unsigned sequence, starting at 1 |
+| 16 | 1–1,200 | encrypted inner datagram |
+| final 16 | 16 | full ChaCha20-Poly1305 tag |
+
+Reserve 0x10–0x1f for this format, disjoint from QUIC with fixed bit set
+and from long headers. Keep fixed-bit greasing off on shared sockets.
+Only 0x10 is defined here. Drop invalid input without trying another parser.
+Draw 88 random bits from the OS on every issue. Reserve by atomic insert in
+one shared table for the listener across shards, failing after eight
+collisions. The hint identifies only a candidate account, association, leg
+and generation. Check the live owner, route and tag on that shard. Retire
+the mapping with the grant. A restarted listener starts empty.
+
+### Directional derivation
+
+Concatenate the fields below without padding. Text is UTF-8 followed by
+one zero byte. Pins and tokens are raw bytes. For each direction form C
+in this order.
+
+1. Text `unstable-3`, canonical relay address as text, this leg's 32-byte
+   endpoint pin and 32-byte association.
+2. Leg byte (caller 0, serving 1), u64 ownership generation, format byte
+   1, purpose byte 0x10, direction byte (to relay 0, to endpoint 1).
+3. U64 serial, u64 expiry in Unix seconds, grant host as text, u16 port,
+   11-byte route.
+
+For each direction draw an independent fresh 32-byte OS secret. Use it
+as the HMAC-SHA-256 key over text `shaman udp grant`, stable signed i64
+account id, full 32-byte caller pin, full 32-byte serving pin and C.
+Send only the resulting 32-byte seed in the corresponding credentials
+field. This binds relay-private admission facts without exposing them to
+the endpoint or using a mutable login label. On both sides use that seed
+as the HMAC-SHA-256 key over text `shaman udp data` and C. Use the full
+digest as the RFC 8439 ChaCha20-Poly1305 key.
+
+### Limits and retirement
+
+Nonce = eight zero bytes followed by the four sequence bytes. Spend the
+sequence before writing, even on failure. Never reset under the same key.
+Serialize sends, opens and control changes per owner. An authenticated
+sequence advances a 128-bit sliding bitmap. Accept each sequence at most
+once, at most 127 behind the highest. A failed tag cannot move the window.
+
+Each grant lasts 600 seconds. Poll `udp_rekey_due` on the control timer
+and after each packet. Rotate proactively on the relay or request the
+current serial once on the endpoint at 60 seconds remaining, at sequence
+2^24 − 1,024 in either direction, or after 2,048 failed tag checks.
+These are conservative per-grant budgets. At expiry (inclusive), after
+sequence 2^24 or after 4,096 failed verifications, retire both directions
+even if rotation has stalled. Malformed headers, route misses and known
+replays never reach the cipher. Keep only WebSocket until fresh credentials
+and validation. Withdrawal also requires a new offer and selection.
+
+Only queue bounded plaintext work tied to the current grant. Check the
+grant again at the synchronous socket write. Withdrawal, rotation, loss,
+release and cuts invalidate queued work and reception together. A delayed
+grant crossing a withdrawal consumes only its serial.
+
+### Synthetic known answers
+
+`tests/fixtures/udp.txt` contains lowercase hex seed and complete datagram
+separated by a space, first to relay then to endpoint. Generated independently
+with Node crypto HMAC and chacha20-poly1305. Inputs are relay
+`https://relay.example`, account 7, caller leg, pins filled with 0x01
+(caller) and 0x08 (serving), association filled with 0x02, generation 3,
+serial 4, expiry 2100000000, host `udp.example`, port 443, route filled
+with 0x05, OS secret filled with 0x06 upstream or 0x07 downstream,
+sequence 1 and five plaintext bytes `hello`.
+
 ## Unexpected socket loss
 
 Each joined result carries a shared random 32-byte association id, leg,

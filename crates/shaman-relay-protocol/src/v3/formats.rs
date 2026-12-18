@@ -5,8 +5,9 @@ use super::*;
 use Disposition::{Apply, Ignore};
 use std::num::NonZeroU16;
 
-/// No carrier is implemented or enabled in phase three.
+/// Production remains WebSocket-only until the deployment cutover.
 pub const ENABLED_FORMATS: &[u8] = &[];
+pub const UDP_FORMAT: u8 = 1;
 pub const MAX_FORMATS: usize = 16;
 
 #[derive(Default, Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -24,6 +25,10 @@ impl TryFrom<Vec<u8>> for Formats {
 }
 
 impl Formats {
+    pub(super) fn local(enabled: &[u8]) -> Self {
+        Self(enabled.to_vec())
+    }
+
     pub fn select(&self, offer: &Self) -> Option<u8> {
         self.0.iter().copied().find(|id| offer.0.contains(id))
     }
@@ -46,23 +51,47 @@ pub(super) struct Negotiation {
     offer: Option<Formats>,
     selected: Option<u8>,
     serial: u64,
-    keys: Option<[Token<32>; 2]>,
+    key_hashes: Option<[Token<32>; 2]>,
     // Highest request already seen, or the serial before this selection.
     last_rekey: u64,
     // Only a local withdrawal can cross messages from the opposite direction.
     // Keep the id without retaining any keys until the peer catches up.
     withdrawn: Option<u8>,
-    #[cfg(test)]
     pub(super) enabled: &'static [u8],
 }
 
 impl Negotiation {
+    pub(super) fn rotation(&self, side: Side) -> Option<NonZeroU64> {
+        if self.selected != Some(UDP_FORMAT)
+            || self.key_hashes.is_none()
+            || (side == Side::Server && self.last_rekey == self.serial)
+        {
+            return None;
+        }
+        NonZeroU64::new(self.serial)
+    }
+
+    pub(super) fn next_serial(&self) -> Result<NonZeroU64, Refusal> {
+        self.serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Refusal::Unavailable)
+    }
+
     fn all_enabled(&self, formats: &Formats) -> bool {
-        #[cfg(test)]
-        let enabled = self.enabled;
-        #[cfg(not(test))]
-        let enabled = ENABLED_FORMATS;
-        formats.0.iter().all(|id| enabled.contains(id))
+        formats.0.iter().all(|id| self.enabled.contains(id))
+    }
+
+    pub(super) fn stage(&mut self, enable: bool) -> Result<(), Refusal> {
+        if self.offer.is_some() || self.selected.is_some() {
+            return Err(Refusal::Unexpected);
+        }
+        self.enabled = if enable {
+            &[UDP_FORMAT]
+        } else {
+            ENABLED_FORMATS
+        };
+        Ok(())
     }
 
     pub(super) fn selected(&self) -> Option<u8> {
@@ -116,16 +145,19 @@ impl Negotiation {
             self.serial = grant.serial.get();
             return Ok(Ignore);
         }
-        let keys = [grant.to_relay, grant.to_endpoint];
+        let keys = [grant.to_relay, grant.to_endpoint].map(|key| {
+            use ring::digest::{SHA256, digest};
+            Token(digest(&SHA256, &key.0).as_ref().try_into().unwrap())
+        });
         if self.selected != Some(grant.format)
             || self
-                .keys
+                .key_hashes
                 .is_some_and(|old| keys.iter().any(|key| old.contains(key)))
         {
             return Err(Refusal::Unexpected);
         }
         self.serial = grant.serial.get();
-        self.keys = Some(keys);
+        self.key_hashes = Some(keys);
         Ok(Apply)
     }
 
@@ -136,9 +168,9 @@ impl Negotiation {
         }
         // Requests arrive in order. A proactive rotation or our withdrawal
         // may already have retired the keys the endpoint still knew.
-        let disposition = if self.keys.is_some() && requested == self.serial {
+        let disposition = if self.key_hashes.is_some() && requested == self.serial {
             Apply
-        } else if side == Side::Relay && (self.keys.is_some() || self.withdrawn.is_some()) {
+        } else if side == Side::Relay && (self.key_hashes.is_some() || self.withdrawn.is_some()) {
             Ignore
         } else {
             return Err(Refusal::Unexpected);
@@ -162,7 +194,7 @@ impl Negotiation {
         }
         self.withdrawn = (side == sender).then_some(format);
         self.selected = None;
-        self.keys = None;
+        self.key_hashes = None;
         Ok(Apply)
     }
 }

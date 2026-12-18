@@ -194,7 +194,7 @@ impl<'a> PacketDialer<'a> {
             };
             connection
                 .send(S::Offer {
-                    formats: Default::default(),
+                    formats: connection.control.formats(),
                 })
                 .await?;
             let (tx, outgoing) = mpsc::channel(CAPACITY);
