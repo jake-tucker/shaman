@@ -45,7 +45,7 @@ struct PairedBothWays {
     /// The laptop's route to the workstation's listener.
     direct: ObservedTcpProxy,
     /// How many connections the Relay's route had opened once the two were
-    /// paired: one from each Server, and those a test's own joins opened.
+    /// paired: two byte connections, a packet wait and any test joins.
     unjoined: usize,
 }
 
@@ -69,7 +69,7 @@ impl PairedBothWays {
             .redeem_as(invite, REMOTE)
             .await
             .expect("pair by both ways");
-        relay.route.wait_for_connections(2).await;
+        relay.route.wait_for_connections(3).await;
         let unjoined = relay.route.opened_connections();
         Self {
             relay,
@@ -385,7 +385,7 @@ async fn the_direct_ways_are_tried_again_in_the_background_at_a_pace_and_only_wh
         .expect("the Remote answers over the joined stream");
     paired.direct.wait_for_opened_connections(dialled + 1).await;
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let dialled = paired.direct.opened_connections();
     tokio::time::sleep(GAP * 3).await;
     assert_eq!(

@@ -1,10 +1,13 @@
 # Running a Relay
 
-A **Relay** lets Shaman Servers that cannot reach each other directly — behind a company firewall, across NAT, on a
-network that lets only ordinary web traffic out — carry a Pairing between them. Every Server connects outward to
-the Relay over HTTPS, and the Relay joins two such connections and passes bytes between them. It cannot read or
-alter what the Servers say to each other: the Pairing's own mutual-key TLS runs end to end through it. It admits
-users by GitHub login, and joins only Servers logged in under the same Account.
+A **relay** connects Shaman servers and phones behind firewalls, across NAT, or on networks that only
+allow outbound HTTPS. Each side opens a WebSocket. The relay forwards encrypted bytes for HTTP/2
+or whole QUIC datagrams for HTTP/3. The pairing authenticates both endpoints and protects their
+traffic end to end. The relay admits users by GitHub login and joins only machines on the same account.
+
+The relay offers no UDP format and issues no UDP credentials. A phone following live work can keep
+a validated WebSocket backup for a direct HTTP/3 connection. TCP loss on either WebSocket leg can
+delay every stream. See [how to upgrade](#upgrading-from-unstable-2-to-unstable-3).
 
 This guide is for whoever runs one: yourself, for your own machines, or a company, for its people. You run your
 own Relay; the Shaman project runs none, there is no default Relay address in Shaman, and a running Relay depends on
@@ -72,7 +75,7 @@ somewhere on the machine's `PATH`, such as `/usr/local/bin/shaman-relay`.
 
 ```console
 $ shaman-relay --version
-shaman-relay 0.1.0 (Relay protocol unstable-2)
+shaman-relay 0.1.5 (Relay protocol unstable-3)
 ```
 
 ## Registering a GitHub App
@@ -225,16 +228,16 @@ With `listen_http`, the Relay listens for plain HTTP, and a reverse proxy in fro
 address. Servers speak WebSocket to the Relay at `/connect` beneath its address, so the proxy must pass on WebSocket
 upgrades and leave the connection open for as long as it lasts:
 
-- **TLS terminator (`unstable-2`)**: on Relay protocol `unstable-2`, every Shaman server and thin client requires
+- **TLS terminator (`unstable-3`)**: on Relay protocol `unstable-3`, every Shaman server and thin client requires
   **TLS 1.3** with hybrid post-quantum key exchange **`X25519MLKEM768`** alone on the outer HTTPS connection to a
   relay, with **no TLS 1.2 and no classical fallback or retry**. Any reverse proxy, load balancer, or TLS-inspecting
-  proxy terminating TLS in front of the relay must therefore support TLS 1.3 and `X25519MLKEM768` (for example,
-  Caddy built with Go 1.24 or newer, or nginx built against OpenSSL 3.5+ / BoringSSL with TLS 1.3 and
-  `X25519MLKEM768` enabled). A terminator offering only classical key exchange (`X25519`, `P-256`) or TLS 1.2 fails
+  proxy terminating TLS in front of the relay must restrict the public endpoint to TLS 1.3 and
+  `X25519MLKEM768` alone. A terminator offering only classical key exchange (`X25519`, `P-256`) or TLS 1.2 fails
   the handshake without downgrade. Ordinary public web PKI certificate verification against the operating system's
   trust store, loopback `http://` exceptions, and the relay's own outbound HTTPS requests to GitHub are unchanged.
-- **Upgrade**: pass on the `Upgrade` and `Connection` headers, over HTTP/1.1 to the Relay.
-- **Timeouts**: a Server keeps one connection open at the Relay for as long as it Serves through it, and one for
+- **Upgrade**: pass on the `Upgrade` and `Connection` headers, over HTTP/1.1 to the relay.
+  Forward the full 64-digit `Shaman-Server-Fingerprint` unchanged on every upgrade.
+- **Timeouts**: a serving machine keeps separate byte and packet waits, plus connections for
   each Remote it keeps in view through it, which can stay quiet for hours, and a login waits on its user. The Relay
   sends a WebSocket ping on any connection it has sent nothing on for 20 seconds (`keepalive_seconds`) — a Server
   waiting to be reached, one logging in, however long its user or GitHub takes, and either side of a joined
@@ -243,12 +246,12 @@ upgrades and leave the connection open for as long as it lasts:
 - **No buffering**: the proxy passes bytes on as they come.
 - **Request headers**: the proxy passes on the headers of the request that opens the connection, among them
   `Shaman-Server-Fingerprint`, by which each Server names its identity key's fingerprint. The Relay refuses a
-  connection that does not name it. nginx and Caddy pass on request headers unless told not to.
+  connection that does not name it. Keep this header intact at every proxy.
 - **The client's address**: the proxy names the address it forwards for in `X-Forwarded-For`, and you name the
   proxy in `trusted_proxies`, so [the identified connection log](#the-connection-log) names each Server's own address. The
   Relay believes the header from the proxies you name and from nothing else, so a Server cannot forge it.
 
-**nginx** (built against OpenSSL 3.5+ or BoringSSL for `X25519MLKEM768` on `unstable-2`):
+**nginx** (built against OpenSSL 3.5+ or BoringSSL for `X25519MLKEM768` on `unstable-3`):
 
 ```nginx
 server {
@@ -273,17 +276,7 @@ server {
 }
 ```
 
-**Caddy** (built with Go 1.24+, which enables TLS 1.3 with `X25519MLKEM768` by default, passes WebSocket upgrades, sets `X-Forwarded-For`, and sets no idle timeout on them):
-
-```caddy
-relay.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
-
-Reloading Caddy's configuration closes the WebSockets it carries; Servers reconnect on their own.
-
-With either, in the Relay's configuration:
+For the proxy above, use these relay settings.
 
 ```toml
 public_address = "https://relay.example.com"
@@ -310,7 +303,7 @@ tls_certificate_chain_file = "/etc/shaman-relay/fullchain.pem"
 tls_private_key_file = "/etc/shaman-relay/privkey.pem"
 ```
 
-On `unstable-2`, the built-in HTTPS listener enforces **TLS 1.3** with hybrid post-quantum **`X25519MLKEM768`** key
+On `unstable-3`, the built-in HTTPS listener enforces **TLS 1.3** with hybrid post-quantum **`X25519MLKEM768`** key
 exchange and 256-bit AEAD cipher suites alone (no TLS 1.2 and no classical key-exchange fallback), while continuing to
 serve ordinary RSA or ECDSA public web PKI certificates from the PEM files you provide. The Relay reads the files as it starts,
 refusing to start with files it cannot serve from, and reads them again every minute: where they have changed, and
@@ -343,10 +336,10 @@ there. Or listen at another port, such as `0.0.0.0:8443`, and make the public ad
 What a network must allow, and nothing more:
 
 - **From every Server to the Relay**: outbound HTTPS — TCP to the Relay's public address, on port 443 unless the
-  address names another. It is one WebSocket over HTTPS, the one address and port a network rule has to name. A
+  address names another. All WebSockets use that one HTTPS address and port. A
   Server reaches it through the system's HTTP proxy where one is set, and verifies the Relay's certificate against
   the operating system's trust store, so a TLS-inspecting proxy whose certificate authority the machine trusts
-  works, as long as it passes WebSocket upgrades on and (on `unstable-2`) supports TLS 1.3 with `X25519MLKEM768`.
+  works, as long as it passes WebSocket upgrades on and (on `unstable-3`) supports TLS 1.3 with `X25519MLKEM768`.
   Shaman never retries a failed `X25519MLKEM768` handshake with classical key exchange.
 - **From the Relay to GitHub**: outbound HTTPS to `github.com` and `api.github.com`, on port 443, for logins and
   admission checks — through the system's HTTP proxy where one is set (`HTTPS_PROXY`). This follows ordinary
@@ -531,8 +524,8 @@ but has no usable carrier. Recoveries, forwarded bytes by sender,
 completed joins by outcome and refusals accumulate since startup.
 Log slots cover reservations and queued lines. JSON also includes capacity limits, peak counts,
 proof verification and queue timings under `pressure`. Counters can change during a read.
-UDP validation and fallback are disabled while only WebSocket is available. The live
-`unstable-2` listener accepts byte joins only. The relay cannot tell whether a quiet association
+UDP validation and fallback are disabled while only WebSocket is available. The listener accepts both
+byte and packet joins. The relay cannot tell whether a quiet association
 is a validated backup or whether an end-to-end path works.
 
 ## The connection log
@@ -674,18 +667,28 @@ Relay carries the database forward before it looks up the names in its admission
 GitHub not answering as it checks an organization, say — has carried it forward already, and the older Relay will
 not start on it again.
 
-### Upgrading to `unstable-2`
+### Upgrading from `unstable-2` to `unstable-3`
 
-Moving from `unstable-1` to `unstable-2` is a **one-time coordinated breaking cutover** for post-quantum identities and pairing (ADR-0117; see the full [post-quantum release notes and operator guidance](../release-notes/post-quantum-identities-pairing.md)). Follow this rollout order within the same release window:
+Schedule one maintenance window for the relay, every server and the iPhone app.
+Restarting the relay interrupts existing joins. A mismatch in either direction stops **all**
+relay access, including HTTP/2 byte joins. Permitted direct TCP and direct QUIC paths still work.
 
-1. **Back up the relay database** before upgrading. Starting `unstable-2` carries the database forward one-way; an older `unstable-1` relay will refuse it.
-2. **Update any reverse proxy or TLS terminator first** so it serves **TLS 1.3** with hybrid post-quantum **`X25519MLKEM768`** key exchange alone (no TLS 1.2 and no classical fallback or retry) — or use the relay's built-in `listen_https`, which enforces TLS 1.3 with `X25519MLKEM768` out of the box.
-3. **Publish and start the `unstable-2` relay** on the existing configuration and database (`shaman-relay run` before running operator commands). `unstable-2` is exact-match only (no fallback to `unstable-1`). On startup, it idempotently removes positively identified legacy pre-`unstable-2` logins and pending legacy removal records — freeing account login capacity even for absent machines — while preserving accounts, GitHub App associations, admission rules, username pins, and configuration.
-4. **Upgrade every Shaman server and the iPhone app in the same release window.** On upgrade, servers and phones automatically retire legacy P-256 trust once without using legacy keys, with no migration wizard, notice, or retained device list. Every machine must log in to each relay again and pair again in every desired direction with `shaman-v2-` invites; unsent iPhone drafts and peer-owned subagent trees are dropped as on ordinary removal (while ordinary local sessions, settings, iPhone device name, relay addresses, config pins, serving preferences, historical attribution, and ADR-0107 restrictions are preserved).
-5. **Verify post-upgrade capacity bounds:** `unstable-2` bounds concurrent post-upgrade identity proof verification separately from HTTPS handshake and connection caps (default `64` active verifications and `64` queued, shedding excess arrivals immediately rather than queuing without bound; final sizing is confirmed from distributed physical measurements before release).
-6. **Removing surviving old records after a compromise:** no old identity can vouch for a replacement, live rotation attempts withdrawal and login removal for at most 2 seconds, and offline rotation or reset contacts nobody. After a suspected compromise or offline reset, remove surviving old logins on the relay with `shaman-relay logins remove <fingerprint-prefix>` and remove surviving peer entries on remote servers with `shaman serve peers remove <peer>` (or `/serve`).
+1. Back up the database and configuration. Check that the public HTTPS endpoint and any
+   TLS terminator meet the [proxy requirements](#behind-a-reverse-proxy). Allow long-lived
+   WebSockets. No UDP port or HTTP/3 support at the proxy is needed.
+2. Upgrade **the relay first**, including every shard. Use the existing configuration and
+   database. Check `shaman-relay --version` for `Relay protocol unstable-3` and check
+   `shaman-relay status`. Review log collection because the default is now anonymous.
+3. Upgrade all servers and phones. Keep their identity and pairing files. Accounts, provider
+   links, policy, pins, logins and removals carry forward. No new login or pairing is required.
+   If a machine cannot connect, update the side named by Shaman. Never roll back to stale
+   trust data, which can undo a removal.
+4. Check that existing machines are listed, serving machines reconnect and existing peers
+   can read live work. Watch capacity during reconnection. An idle backup uses a join slot.
 
-Note that freezing relay protocol v1 ([#505](https://github.com/jake-tucker/shaman/issues/505)) remains separate and waits on both this work and [#1064](https://github.com/jake-tucker/shaman/issues/1064) (dynamic addressing, NAT traversal, and QUIC transport).
+The [release notes](../release-notes/relay-unstable-3.md) cover transport behaviour.
+The earlier [legacy identity migration](../release-notes/post-quantum-identities-pairing.md)
+applies only to installations predating `unstable-2`. The stable freeze remains separate.
 
 ## Using the Relay from Shaman
 

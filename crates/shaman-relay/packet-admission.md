@@ -1,24 +1,21 @@
 # Packet admission on an account shard
 
-[Issue #1194](https://github.com/jake-tucker/shaman/issues/1194) stages the
-relay side of the [control contract](../shaman-relay-protocol/unstable-3.md).
-The relay builds the packet interfaces internally. Its listener continues
-to speak only `unstable-2` until #1200.
+The live listener shares the [control contract](../shaman-relay-protocol/unstable-3.md)
+and identity proof between byte and packet requests.
 
 ## Socket ownership
 
 Keep the listener's existing connection permit and greeting deadlines.
-Pass the full routing header and the account selected by the directory to
-`Relay::packet_challenge`. Check the proof frame and signature size
+Pass the full routing header to `Challenge::issue`. Check the proof frame and signature size
 before submitting cryptographic verification to the bounded worker pool.
-The store has to confirm that the proven identity belongs to that exact
-account. A stale directory entry, undecided admission or shutdown returns
+The store selects the account by the proven identity.
+Undecided admission or shutdown returns
 `Unavailable`. Reserve `LoginNeeded` for a lost login. A join distinguishes
 `UnknownServer`, `DifferentAccounts` and `NotWaiting`. This interface is for
 already logged-in packet sockets. Login and byte requests stay separate.
 
-A serving machine requests a wait. The phone adapter must always use
-`Role::CallerOnly`. The protocol contains no device attestation. The relay
+A serving machine requests a wait. The phone only joins and never registers
+a wait. The protocol contains no device attestation. The relay
 knows a serving choice through an acknowledged wait, and a fresh accept
 is required for each reach. After writing `PacketWaiting`, call
 `Socket::acknowledged`. Read subsequent replies in order with `next`.

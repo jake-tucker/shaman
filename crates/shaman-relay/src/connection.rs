@@ -22,10 +22,8 @@ use axum::{
     response::Response,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use ring::rand::{SecureRandom, SystemRandom};
-use shaman_relay_protocol::{
-    self as protocol, Cap, MAX_MESSAGE_LEN, NONCE_LEN, Refusal, Side, Version,
-};
+
+use shaman_relay_protocol::{self as protocol, Cap, MAX_MESSAGE_LEN, Refusal, Side, Version};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
@@ -128,7 +126,7 @@ pub(crate) struct Relay {
     pub(crate) logins_per_account: NonZeroU32,
     /// The connections joined for each Account, held to their cap.
     pub(crate) joined: Joined,
-    /// Bounded post-upgrade identity proof verifier (`unstable-2`).
+    /// Bounded post-upgrade identity proof verifier (`unstable-3`).
     pub(crate) verifier: ProofVerifier,
     /// Secret-free relay workload counters separated from endpoint signing.
     pub(crate) workload: Arc<RelayWorkloadCounters>,
@@ -229,7 +227,7 @@ pub(crate) async fn connect(
             // conversation allows from here.
             begun.begin();
             async move {
-                connection_v2::converse(socket, relay, address, named).await;
+                connection_v2::converse(socket, relay, address, named, Default::default()).await;
             }
         })
 }
@@ -378,14 +376,14 @@ pub(crate) const STOPPED_STANDING_V2: &str =
 pub(crate) fn refused_v2(
     refusal: Refusal,
     message: impl Into<String>,
-) -> protocol::v2::RelayMessage {
-    protocol::v2::RelayMessage::Refused {
+) -> protocol::v3::RelayMessage {
+    protocol::v3::RelayMessage::Refused {
         refusal,
         message: message.into(),
     }
 }
 
-pub(crate) fn login_refused_v2(refusal: LoginRefusal) -> protocol::v2::RelayMessage {
+pub(crate) fn login_refused_v2(refusal: LoginRefusal) -> protocol::v3::RelayMessage {
     match refusal {
         LoginRefusal::Denied => refused_v2(Refusal::LoginDenied, "the login was refused"),
         LoginRefusal::Expired => refused_v2(
@@ -402,7 +400,7 @@ pub(crate) fn login_refused_v2(refusal: LoginRefusal) -> protocol::v2::RelayMess
     }
 }
 
-pub(crate) fn login_needed_v2() -> protocol::v2::RelayMessage {
+pub(crate) fn login_needed_v2() -> protocol::v3::RelayMessage {
     refused_v2(
         Refusal::LoginNeeded,
         "this server holds no login at this relay that stands; log in to it",
@@ -413,7 +411,7 @@ pub(crate) fn logins_capped_v2(
     provider: &str,
     username: &str,
     cap: NonZeroU32,
-) -> protocol::v2::RelayMessage {
+) -> protocol::v3::RelayMessage {
     refused_v2(
         Refusal::CapReached {
             cap: Cap::Logins,
@@ -427,7 +425,7 @@ pub(crate) fn logins_capped_v2(
     )
 }
 
-pub(crate) fn joins_capped_v2(cap: NonZeroU32) -> protocol::v2::RelayMessage {
+pub(crate) fn joins_capped_v2(cap: NonZeroU32) -> protocol::v3::RelayMessage {
     refused_v2(
         Refusal::CapReached {
             cap: Cap::JoinedConnections,
@@ -441,7 +439,7 @@ pub(crate) fn joins_capped_v2(cap: NonZeroU32) -> protocol::v2::RelayMessage {
     )
 }
 
-pub(crate) fn not_admitted_v2(provider: &str, username: &str) -> protocol::v2::RelayMessage {
+pub(crate) fn not_admitted_v2(provider: &str, username: &str) -> protocol::v3::RelayMessage {
     refused_v2(
         Refusal::NotAdmitted,
         format!(
@@ -477,14 +475,6 @@ pub(crate) fn label(hostname: &str) -> String {
     listing::without_controls(hostname, MAX_HOSTNAME_CHARS)
 }
 
-pub(crate) fn fresh_nonce() -> [u8; NONCE_LEN] {
-    let mut nonce = [0; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .expect("the operating system supplies randomness");
-    nonce
-}
-
 /// What a Server's connection runs over: its WebSocket, or in a test a
 /// stand-in for one.
 pub(crate) trait Socket:
@@ -500,7 +490,7 @@ impl<S> Socket for S where
 /// A Server's WebSocket, carrying one JSON message to a text frame until it
 /// carries a join.
 pub(crate) struct Channel<S = WebSocket> {
-    socket: S,
+    pub(crate) socket: S,
     /// How long the Server may take to take in what is sent it.
     send_timeout: Duration,
     /// How long the connection may go with nothing sent on it before the
@@ -510,6 +500,7 @@ pub(crate) struct Channel<S = WebSocket> {
     address: IpAddr,
     /// Whether the Relay has closed the connection.
     closed: bool,
+    pub(crate) control: Option<protocol::v3::Control>,
 }
 
 impl<S: Socket> Channel<S> {
@@ -525,6 +516,7 @@ impl<S: Socket> Channel<S> {
             keepalive,
             address,
             closed: false,
+            control: None,
         }
     }
 
@@ -534,9 +526,17 @@ impl<S: Socket> Channel<S> {
 
     pub(crate) async fn send_v2(
         &mut self,
-        message: &protocol::v2::RelayMessage,
+        message: &protocol::v3::RelayMessage,
     ) -> Result<(), Ended> {
-        let text = serde_json::to_string(message).expect("a Relay message always encodes");
+        use protocol::v3::{Disposition, Frame};
+        if let Some(control) = &mut self.control {
+            match control.relay(message) {
+                Ok(Disposition::Apply) => {}
+                Ok(Disposition::Ignore) => return Ok(()),
+                Err(_) => return Err(Ended),
+            }
+        }
+        let text = message.encode().map_err(|_| Ended)?;
         self.deliver(Message::Text(text.into())).await
     }
 
@@ -583,7 +583,7 @@ impl<S: Socket> Channel<S> {
         Err(Ended)
     }
 
-    pub(crate) async fn receive_v2(&mut self) -> Result<protocol::v2::ServerMessage, Ended> {
+    pub(crate) async fn receive_v2(&mut self) -> Result<protocol::v3::ServerMessage, Ended> {
         let mut quiet = quiet_for(self.keepalive);
         loop {
             let frame = tokio::select! {
@@ -596,10 +596,10 @@ impl<S: Socket> Channel<S> {
             match frame {
                 Some(Ok(Message::Text(text))) => {
                     return Ok(serde_json::from_str(text.as_str())
-                        .unwrap_or(protocol::v2::ServerMessage::Unrecognized));
+                        .unwrap_or(protocol::v3::ServerMessage::Unrecognized));
                 }
                 Some(Ok(Message::Binary(_))) => {
-                    return Ok(protocol::v2::ServerMessage::Unrecognized);
+                    return Ok(protocol::v3::ServerMessage::Unrecognized);
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Ended),
@@ -749,6 +749,7 @@ mod tests {
                 keepalive: KEEPALIVE,
                 address: Ipv4Addr::LOCALHOST.into(),
                 closed: false,
+                control: None,
             },
             StubServer { says, sent },
         )

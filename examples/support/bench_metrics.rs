@@ -1,5 +1,5 @@
 //! Shared cross-platform process resource measurement (RSS, CPU, FDs/handles,
-//! threads) and `unstable-2` scripted relay login helpers for benchmark examples
+//! threads) and `unstable-3` scripted relay login helpers for benchmark examples
 //! (`pq_workload_harness` and `release_baselines`).
 
 #![allow(dead_code)]
@@ -11,7 +11,7 @@ use shaman_identity::IdentitySigner;
 use shaman_pairing::relay::v2::PqDialer;
 use shaman_relay::{Identity as RelayIdentity, ScriptedProvider};
 
-/// Logs `signer` in at a local `unstable-2` [`ScriptedProvider`] relay.
+/// Logs `signer` in at a local `unstable-3` [`ScriptedProvider`] relay.
 pub async fn log_in_v2(
     dialer: &PqDialer,
     relay_addr: &str,

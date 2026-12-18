@@ -6,7 +6,7 @@
 //! repetitions each, zero failed reconnects required, timing from first attempt
 //! through the last usable connection including retries) plus both stress
 //! workloads (64 reconnects to one serving machine and 256 distributed relayed
-//! reconnects) with genuine PQ mTLS 1.3 (`X25519MLKEM768`) and `unstable-2`
+//! reconnects) with genuine PQ mTLS 1.3 (`X25519MLKEM768`) and `unstable-3`
 //! relay proofs, strictly separating relay proof verification from endpoint
 //! signing and recording all required timing and resource metrics.
 //!
@@ -88,7 +88,7 @@ enum WorkloadSelection {
     OneDirectLan,
     /// 10 simultaneous direct PQ mTLS reconnects to 1 server (provisional p95 < 2 s).
     TenDirectLan,
-    /// 10 simultaneous carried (`unstable-2` relay) reconnects to 1 server (provisional p95 < 5 s).
+    /// 10 simultaneous carried (`unstable-3` relay) reconnects to 1 server (provisional p95 < 5 s).
     TenCarriedOneServer,
     /// 64 simultaneous distributed carried reconnects across servers & accounts (provisional p95 < 5 s).
     SixtyFourDistributedCarried,

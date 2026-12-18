@@ -1,17 +1,12 @@
-//! Staged `unstable-2` Relay protocol with canonical post-quantum identities,
-//! exact transcript proofs, and full 32-byte BLAKE3-256 fingerprint routing
-//! (ADR-0115, ADR-0117, Spec #1130).
-//!
-//! Kept behind `shaman_relay_protocol::v2` until the coordinated cutover
-//! (#1146), while the crate root continues to serve pre-cutover `unstable-1`
-//! paths unchanged.
+//! Byte joins and identity primitives shared with the packet control contract.
+//! The byte projection omits the optional packets field (false).
 //!
 //! # Wire and Proof Rules
 //!
-//! - Exact negotiated version `unstable-2` only (`SPOKEN = &[Version::Unstable(2)]`).
+//! - Exact negotiated version `unstable-3` only (`SPOKEN = &[Version::Unstable(3)]`).
 //! - `Hello` carries the full canonical tagged identity
 //!   (`0x01 || strategy || canonical DER SubjectPublicKeyInfo`) under the JSON
-//!   field `"key"` so an `unstable-1` Server and an `unstable-2` Relay (or vice
+//!   field `"key"` so an `unstable-2` Server and an `unstable-3` Relay (or vice
 //!   versa) still parse each other's `Hello` and emit an explicit
 //!   [`Refusal::VersionNotSupported`] naming the side behind.
 //! - The opening [`SERVER_FINGERPRINT_HEADER`] carries the 64 lowercase hex
@@ -20,7 +15,7 @@
 //!   `Hello` identity before any challenge is issued.
 //! - Exact signed transcript:
 //!   `b"shaman-relay identity proof\0"` followed by
-//!   `F("unstable-2", canonical_relay_address_utf8, nonce, canonical_identity)`
+//!   `F("unstable-3", canonical_relay_address_utf8, nonce, canonical_identity)`
 //!   where `F` concatenates each field preceded by its big-endian `u32` byte
 //!   length. Version, canonical relay address, and 32-byte nonce length are
 //!   validated before signing and before verifying.
@@ -47,14 +42,9 @@ pub use crate::{
     on_loopback, parse_address,
 };
 
-/// The exact Relay protocol version staged by this module.
-pub const VERSION: Version = Version::Unstable(2);
+pub use crate::v3::{SPOKEN, VERSION, proof_message};
 
-/// The versions spoken by `unstable-2` endpoints: exact match only, with no
-/// fallback to `unstable-1`.
-pub const SPOKEN: &[Version] = &[VERSION];
-
-/// Exact domain-separation prefix for `unstable-2` Relay identity proofs:
+/// Exact domain-separation prefix for `unstable-3` Relay identity proofs:
 /// literal ASCII `"shaman-relay identity proof"` followed by a single NUL byte.
 pub const PROOF_CONTEXT: &[u8] = b"shaman-relay identity proof\0";
 
@@ -64,10 +54,10 @@ pub const MAX_IDENTITY_LEN: usize = MAX_CANONICAL_IDENTITY_LEN;
 /// Maximum decoded byte length of a signature in `Proof` (ML-DSA-87).
 pub const MAX_SIGNATURE_LEN: usize = ML_DSA_87_SIGNATURE_LEN;
 
-/// Why an `unstable-2` Relay proof transcript could not be constructed.
+/// Why an `unstable-3` Relay proof transcript could not be constructed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TranscriptError {
-    /// The negotiated protocol version is not exact `unstable-2`.
+    /// The negotiated protocol version is not exact `unstable-3`.
     UnsupportedVersion(Version),
     /// The Relay address is not in exact canonical form.
     NonCanonicalRelayAddress,
@@ -92,7 +82,7 @@ impl fmt::Display for TranscriptError {
 
 impl std::error::Error for TranscriptError {}
 
-/// Why signing an `unstable-2` Relay proof failed.
+/// Why signing an `unstable-3` Relay proof failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SignProofError {
     /// Pre-signing validation of version, canonical address, or nonce length failed.
@@ -112,7 +102,7 @@ impl fmt::Display for SignProofError {
 
 impl std::error::Error for SignProofError {}
 
-/// Why verifying an `unstable-2` Relay proof failed.
+/// Why verifying an `unstable-3` Relay proof failed.
 ///
 /// Separates unsupported identities (unknown format, strategy, algorithm, or
 /// combination — including legacy standalone P-256/P-384/Ed25519), structurally
@@ -154,7 +144,7 @@ pub fn decode_identity(bytes: &[u8]) -> Result<CanonicalIdentity, DecodeError> {
     CanonicalIdentity::from_bytes(bytes)
 }
 
-/// Whether `bytes` is a valid canonical post-quantum identity accepted on `unstable-2`.
+/// Whether `bytes` is a valid canonical post-quantum identity accepted on `unstable-3`.
 pub fn supports_identity(bytes: &[u8]) -> bool {
     decode_identity(bytes).is_ok()
 }
@@ -186,26 +176,6 @@ pub fn check_signature_bounds(
     Ok(())
 }
 
-/// Builds the exact `unstable-2` signed transcript:
-/// `b"shaman-relay identity proof\0"` followed by
-/// `F("unstable-2", canonical_relay_address_utf8, nonce, canonical_identity)`
-/// where `F` prefixes each field with its big-endian `u32` byte length.
-///
-/// Validates exact `unstable-2` version, canonical relay address, and exact
-/// 32-byte nonce length before returning.
-pub fn proof_message(
-    version: Version,
-    relay: &str,
-    nonce: &[u8],
-    identity: &CanonicalIdentity,
-) -> Result<Vec<u8>, TranscriptError> {
-    if version != VERSION {
-        return Err(TranscriptError::UnsupportedVersion(version));
-    }
-    transcript(version, relay, nonce, identity)
-}
-
-// Both protocols pin their own exact version before framing the fields.
 pub(super) fn transcript(
     version: Version,
     relay: &str,
@@ -246,7 +216,7 @@ pub(super) fn transcript(
 }
 
 /// Validates version, canonical relay address, and 32-byte nonce length before
-/// signing the exact `unstable-2` transcript with `signer`, inheriting any
+/// signing the exact `unstable-3` transcript with `signer`, inheriting any
 /// thread-local [`SignContext`] or defaulting to [`SignOrigin::Local`].
 pub fn sign_proof(
     signer: &IdentitySigner,
@@ -259,7 +229,7 @@ pub fn sign_proof(
 }
 
 /// Validates version, canonical relay address, and 32-byte nonce length before
-/// signing the exact `unstable-2` transcript synchronously under `context`.
+/// signing the exact `unstable-3` transcript synchronously under `context`.
 pub fn sign_proof_with_context(
     signer: &IdentitySigner,
     version: Version,
@@ -275,7 +245,7 @@ pub fn sign_proof_with_context(
 }
 
 /// Validates version, canonical relay address, and 32-byte nonce length before
-/// submitting the exact `unstable-2` transcript to `signer` under `context`,
+/// submitting the exact `unstable-3` transcript to `signer` under `context`,
 /// returning a runtime-independent [`PendingSignature`] future.
 pub fn submit_proof_with_context(
     signer: &IdentitySigner,
@@ -292,7 +262,7 @@ pub fn submit_proof_with_context(
 }
 
 /// Verifies `signature` against a validated `Hello` [`CanonicalIdentity`] over
-/// the exact `unstable-2` transcript using the single scheme implied by
+/// the exact `unstable-3` transcript using the single scheme implied by
 /// `identity`.
 pub fn verify_proof_for_identity(
     version: Version,
@@ -309,7 +279,7 @@ pub fn verify_proof_for_identity(
         .map_err(ProofError::WrongProof)
 }
 
-/// Decodes `identity_bytes` and verifies `signature` over the exact `unstable-2`
+/// Decodes `identity_bytes` and verifies `signature` over the exact `unstable-3`
 /// transcript, returning the validated [`CanonicalIdentity`].
 pub fn verify_proof(
     version: Version,
@@ -371,13 +341,13 @@ pub mod fingerprint_hex_opt {
     }
 }
 
-/// What a Server says to a Relay on `unstable-2`.
+/// What a Server says to a Relay on `unstable-3`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     /// The first message: offered protocol versions and the canonical tagged
     /// identity (`0x01 || strategy || DER SPKI`). Serialized under `"key"` so
-    /// `unstable-1` and `unstable-2` endpoints both parse `Hello` and emit an
+    /// `unstable-2` and `unstable-3` endpoints both parse `Hello` and emit an
     /// explicit [`Refusal::VersionNotSupported`] naming the side behind.
     Hello {
         #[serde(deserialize_with = "recognized_versions")]
@@ -413,11 +383,11 @@ pub enum ServerMessage {
     Unrecognized,
 }
 
-/// What a Relay says to a Server on `unstable-2`.
+/// What a Relay says to a Server on `unstable-3`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RelayMessage {
-    /// The negotiated version (`unstable-2`), fresh 32-byte connection nonce,
+    /// The negotiated version (`unstable-3`), fresh 32-byte connection nonce,
     /// and the Relay's canonical address.
     Challenge {
         version: Version,
@@ -462,7 +432,7 @@ pub enum RelayMessage {
     Unrecognized,
 }
 
-/// A Login a Relay lists on `unstable-2`.
+/// A Login a Relay lists on `unstable-3`.
 ///
 /// Supplies no trusted details: only the full 32-byte identity pin as an
 /// untrusted routing hint, the untrusted hostname label reported at login, and
@@ -523,7 +493,7 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"shaman-relay identity proof\0");
         expected.extend_from_slice(&(10u32).to_be_bytes());
-        expected.extend_from_slice(b"unstable-2");
+        expected.extend_from_slice(b"unstable-3");
         expected.extend_from_slice(&u32::try_from(RELAY.len()).unwrap().to_be_bytes());
         expected.extend_from_slice(RELAY.as_bytes());
         expected.extend_from_slice(&u32::try_from(NONCE_LEN).unwrap().to_be_bytes());
@@ -611,14 +581,14 @@ mod tests {
             // Different version rejected before verification
             assert_eq!(
                 verify_proof(
-                    Version::Unstable(1),
+                    Version::Unstable(2),
                     RELAY,
                     signer.identity().as_bytes(),
                     &NONCE,
                     &sig
                 ),
                 Err(ProofError::InvalidTranscript(
-                    TranscriptError::UnsupportedVersion(Version::Unstable(1))
+                    TranscriptError::UnsupportedVersion(Version::Unstable(2))
                 ))
             );
 
@@ -634,11 +604,11 @@ mod tests {
                 ))
             ));
 
-            // Signature made over a transcript with mutated version ("unstable-1" instead of "unstable-2")
+            // Signature made over a transcript with mutated version ("unstable-2" instead of "unstable-3")
             let mut mutated_version_transcript = Vec::new();
             mutated_version_transcript.extend_from_slice(PROOF_CONTEXT);
             for part in [
-                b"unstable-1".as_slice(),
+                b"unstable-2".as_slice(),
                 RELAY.as_bytes(),
                 &NONCE,
                 signer.identity().as_bytes(),
@@ -714,9 +684,9 @@ mod tests {
         let signer = all_deterministic_signers([0x77; 32])[0].clone();
 
         assert_eq!(
-            sign_proof(&signer, Version::Unstable(1), RELAY, &NONCE),
+            sign_proof(&signer, Version::Unstable(2), RELAY, &NONCE),
             Err(SignProofError::InvalidTranscript(
-                TranscriptError::UnsupportedVersion(Version::Unstable(1))
+                TranscriptError::UnsupportedVersion(Version::Unstable(2))
             ))
         );
         assert_eq!(
@@ -833,30 +803,30 @@ mod tests {
     }
 
     #[test]
-    fn version_agreement_is_exact_unstable_2_only() {
-        assert_eq!(agree(&[Version::Unstable(2)], SPOKEN), Ok(VERSION));
-        assert_eq!(agree(&[Version::Unstable(1)], SPOKEN), Err(Side::Server));
+    fn version_agreement_is_exact_unstable_3_only() {
+        assert_eq!(agree(&[Version::Unstable(3)], SPOKEN), Ok(VERSION));
+        assert_eq!(agree(&[Version::Unstable(2)], SPOKEN), Err(Side::Server));
         assert_eq!(agree(&[], SPOKEN), Err(Side::Server));
-        assert_eq!(agree(&[Version::Unstable(3)], SPOKEN), Err(Side::Relay));
+        assert_eq!(agree(&[Version::Unstable(4)], SPOKEN), Err(Side::Relay));
         assert_eq!(agree(&[Version::Stable(1)], SPOKEN), Err(Side::Relay));
     }
 
     #[test]
-    fn hello_wire_format_interoperates_with_unstable_1_for_version_mismatch() {
-        // An unstable-1 Server Hello JSON payload (carrying `"key"`) still
-        // parses as ServerMessage::Hello so an unstable-2 Relay replies with
+    fn hello_wire_format_interoperates_with_unstable_2_for_version_mismatch() {
+        // An unstable-2 Server Hello JSON payload (carrying `"key"`) still
+        // parses as ServerMessage::Hello so an unstable-3 Relay replies with
         // VersionNotSupported { behind: Side::Server }.
-        let v1_hello = r#"{"type":"hello","versions":["unstable-1"],"key":"MFk"}"#;
-        let parsed: ServerMessage = serde_json::from_str(v1_hello).unwrap();
+        let old_hello = r#"{"type":"hello","versions":["unstable-2"],"key":"MFk"}"#;
+        let parsed: ServerMessage = serde_json::from_str(old_hello).unwrap();
         assert_eq!(
             parsed,
             ServerMessage::Hello {
-                versions: vec![Version::Unstable(1)],
+                versions: vec![Version::Unstable(2)],
                 identity: Bytes(vec![0x30, 0x59]),
             }
         );
 
-        // And an unstable-2 Server Hello serializes its canonical identity
+        // And an unstable-3 Server Hello serializes its canonical identity
         // under `"key"`, so an old Relay can parse it and report
         // VersionNotSupported { behind: Side::Relay }.
         let v2_hello = serde_json::to_value(ServerMessage::Hello {
@@ -868,7 +838,7 @@ mod tests {
             v2_hello,
             serde_json::json!({
                 "type": "hello",
-                "versions": ["unstable-2"],
+                "versions": ["unstable-3"],
                 "key": "AQM",
             })
         );

@@ -21,7 +21,7 @@ pub(super) fn unreachable(reason: &str) -> RelayMachinesAnswer {
     }
 }
 
-/// Projects `unstable-2` listed logins into loopback [`RelayMachine`] entries
+/// Projects `unstable-3` listed logins into loopback [`RelayMachine`] entries
 /// for a Server whose own full identity pin is `own_fingerprint`.
 ///
 /// Filters out `own_fingerprint`, deduplicates by full 32-byte pin, substitutes

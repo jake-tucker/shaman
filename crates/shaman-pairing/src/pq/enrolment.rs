@@ -329,7 +329,7 @@ pub async fn dial_direct_pq_tls_with_context(
     connect_pq_tls_over_stream(tcp, expected_pin, signer, enrollment_token, sign_context).await
 }
 
-/// Opens a fresh `unstable-2` carried connection through `relay_address` and
+/// Opens a fresh `unstable-3` carried connection through `relay_address` and
 /// completes end-to-end PQ mTLS 1.3 pinning `expected_pin`.
 pub async fn dial_carried_pq_tls(
     dialer: &PqDialer,
@@ -360,7 +360,7 @@ pub async fn dial_carried_pq_tls(
     .await
 }
 
-/// Opens a fresh `unstable-2` carried connection through `relay_address` and
+/// Opens a fresh `unstable-3` carried connection through `relay_address` and
 /// completes end-to-end PQ mTLS 1.3 with an explicit [`SignContext`].
 #[allow(clippy::too_many_arguments)]
 pub async fn dial_carried_pq_tls_with_context(
@@ -502,7 +502,7 @@ pub async fn send_fresh_direct_request(
     send_fresh_pq_http2_request(stream, server, protocol, method, path, body).await
 }
 
-/// Sends a single HTTP/2 request over a brand-new carried (`unstable-2` relay)
+/// Sends a single HTTP/2 request over a brand-new carried (`unstable-3` relay)
 /// PQ mTLS 1.3 connection, bounding the response body to
 /// [`PAIRING_ANSWER_BUDGET`] before buffering, then closes the connection.
 pub async fn send_fresh_carried_request(
@@ -672,7 +672,7 @@ pub async fn dial_health_direct(
     Ok((outcome.status, health, outcome.server))
 }
 
-/// Sends a single `Prepare` request over a fresh carried (`unstable-2` relay)
+/// Sends a single `Prepare` request over a fresh carried (`unstable-3` relay)
 /// PQ mTLS 1.3 connection.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial_enroll_prepare_carried(
@@ -703,7 +703,7 @@ pub async fn dial_enroll_prepare_carried(
     .await
 }
 
-/// Sends a single `Commit` request over a fresh carried (`unstable-2` relay)
+/// Sends a single `Commit` request over a fresh carried (`unstable-3` relay)
 /// PQ mTLS 1.3 connection.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial_enroll_commit_carried(
@@ -737,7 +737,7 @@ pub async fn dial_enroll_commit_carried(
 }
 
 /// Performs full v2 Prepare + Commit over two separate freshly authenticated
-/// carried (`unstable-2` relay) PQ mTLS 1.3 connections, taking the token
+/// carried (`unstable-3` relay) PQ mTLS 1.3 connections, taking the token
 /// exclusively via the client leaf CN (no HTTP token).
 #[allow(clippy::too_many_arguments)]
 pub async fn redeem_invite_v2_carried(
@@ -781,7 +781,7 @@ pub async fn redeem_invite_v2_carried(
     })
 }
 
-/// Sends `GET /health` over a fresh non-enrolment carried (`unstable-2` relay)
+/// Sends `GET /health` over a fresh non-enrolment carried (`unstable-3` relay)
 /// PQ mTLS 1.3 connection.
 #[allow(clippy::too_many_arguments)]
 pub async fn dial_health_carried(

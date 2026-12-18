@@ -76,8 +76,8 @@ pub const MAX_MESSAGE_LEN: usize = 64 * 1024;
 /// by, and a Server reads of what a Relay lists.
 pub const MAX_LISTED_HOSTNAME_CHARS: usize = 64;
 
-/// The versions of this protocol this build speaks: exact `unstable-2` only,
-/// with no fallback to `unstable-1` (ADR-0115, ADR-0117).
+/// The versions of this protocol this build speaks: exact `unstable-3` only,
+/// with no fallback to `unstable-2` (ADR-0115, ADR-0117).
 pub const SPOKEN: &[Version] = v2::SPOKEN;
 
 /// A version of this protocol.
@@ -128,10 +128,12 @@ impl FromStr for Version {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let number = |digits: &str| {
-            (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| digits.parse().ok())
-                .flatten()
-                .ok_or(UnrecognizedVersion)
+            (!digits.is_empty()
+                && (digits == "0" || !digits.starts_with('0'))
+                && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| digits.parse().ok())
+            .flatten()
+            .ok_or(UnrecognizedVersion)
         };
         match text.strip_prefix("unstable-") {
             Some(digits) => number(digits).map(Self::Unstable),
@@ -324,6 +326,7 @@ mod tests {
             "-1",
             "+1",
             "unstable-+1",
+            "unstable-03",
         ] {
             assert_eq!(
                 text.parse::<Version>(),
@@ -614,7 +617,7 @@ mod tests {
         }
         for message in [
             RelayMessage::Challenge {
-                version: Version::Unstable(2),
+                version: VERSION,
                 nonce: Bytes(vec![7; NONCE_LEN]),
                 relay: "https://relay.example.com".to_owned(),
             },

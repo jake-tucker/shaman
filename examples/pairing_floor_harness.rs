@@ -1177,7 +1177,7 @@ async fn exercise_refusal_and_heal(
     let serving_port = pick_free_tcp_port()?;
     let peer_serving_port = pick_free_tcp_port()?;
 
-    // Start a real local unstable-2 relay so both nodes hold standing relay
+    // Start a real local unstable-3 relay so both nodes hold standing relay
     // logins across the mixed-floor refusal and healing transition.
     let relay_dir = TempDir::new().context("create tempdir for local relay")?;
     let (relay, relay_provider, relay_addr) = start_local_relay(relay_dir.path()).await?;

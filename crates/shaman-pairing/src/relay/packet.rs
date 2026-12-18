@@ -1,4 +1,4 @@
-//! Staged packet transport. Each leg owns its proven HTTPS upgrade for
+//! WebSocket packet transport. Each leg owns its proven HTTPS upgrade for
 //! its entire lifetime. Only encrypted datagrams belong at this boundary.
 use super::v2::PqDialer;
 use bytes::Bytes;

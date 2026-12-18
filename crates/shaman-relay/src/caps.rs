@@ -90,7 +90,7 @@ pub const IDLE_CONNECTIONS_PER_SERVER: NonZeroU32 = NonZeroU32::new(32).unwrap()
 /// and asks what it came for at once, so it has one or two at a time.
 pub const IDLE_CONNECTIONS_PER_SERVER_WITHOUT_LOGIN: NonZeroU32 = NonZeroU32::new(4).unwrap();
 
-/// How many post-upgrade identity proof verifications an `unstable-2` Relay
+/// How many post-upgrade identity proof verifications an `unstable-3` Relay
 /// runs concurrently in blocking worker threads, unless its configuration says
 /// otherwise (Spec #1130, Decision #1124).
 pub const VERIFICATIONS_AT_ONCE: NonZeroU32 = NonZeroU32::new(64).unwrap();
@@ -671,35 +671,6 @@ impl ProofVerifier {
         };
         counter.fetch_add(1, Ordering::AcqRel);
         outcome
-    }
-
-    /// Verifies an `unstable-2` identity proof within the bounded post-upgrade
-    /// concurrency and queue limits.
-    pub(crate) async fn verify_v2(
-        &self,
-        version: shaman_relay_protocol::Version,
-        relay: String,
-        identity: shaman_relay_protocol::v2::CanonicalIdentity,
-        nonce: [u8; shaman_relay_protocol::NONCE_LEN],
-        signature: Vec<u8>,
-        deadline: std::time::Duration,
-    ) -> Result<Result<(), shaman_relay_protocol::v2::ProofError>, VerificationBusy> {
-        let outcome = self
-            .run_bounded(deadline, move || {
-                shaman_relay_protocol::v2::verify_proof_for_identity(
-                    version, &relay, &identity, &nonce, &signature,
-                )
-            })
-            .await?;
-        match &outcome {
-            Ok(()) => {
-                self.metrics.succeeded.fetch_add(1, Ordering::AcqRel);
-            }
-            Err(_) => {
-                self.metrics.invalid_proof.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-        Ok(outcome)
     }
 }
 

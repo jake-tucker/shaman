@@ -11,7 +11,7 @@
 //!   Spec #1168 growth budgets (5 MiB stripped `shaman`, 2 MiB stripped
 //!   `shaman-relay`, 5 MiB iOS Rust archive, 3 MiB linked iOS executable) and
 //!   fails if any baseline-measured artifact is missing in the candidate.
-//! - `relay-load`: exercises an in-process `shaman-relay` (`unstable-2`,
+//! - `relay-load`: exercises an in-process `shaman-relay` (`unstable-3`,
 //!   configured at `CONNECTIONS_AT_ONCE` = 8,192 and
 //!   `JOINED_CONNECTIONS_PER_ACCOUNT` = 256) with synthetic identities, holding
 //!   all 256 active byte joins open across multiple serving machines under one
@@ -129,7 +129,7 @@ enum BaselineCommand {
         #[arg(long)]
         fail_on_budget: bool,
     },
-    /// Capture a sustained, repeated `unstable-2` relay byte-throughput and
+    /// Capture a sustained, repeated `unstable-3` relay byte-throughput and
     /// active-join memory rehearsal baseline (default: 256 joins/account across
     /// 4 serving machines, 5 iterations of 64 MiB one-way / 128 MiB bidirectional).
     RelayLoad {
@@ -459,7 +459,7 @@ fn audit_duplicate_dependencies() -> Result<DuplicateDependencyAudit> {
 }
 
 // ---------------------------------------------------------------------------
-// Sustained, repeated relay load rehearsal (`unstable-2`, 256 joins/account)
+// Sustained, repeated relay load rehearsal (`unstable-3`, 256 joins/account)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -516,7 +516,7 @@ async fn measure_relay_load(
 
     let relay = shaman_relay::start(config, provider.clone())
         .await
-        .context("start in-process unstable-2 RunningRelay")?;
+        .context("start in-process unstable-3 RunningRelay")?;
 
     let dialer = PqDialer::new();
     let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, seed_for(0x52, 0));
@@ -792,7 +792,7 @@ async fn measure_relay_load(
         phase: phase.to_owned(),
         revision,
         toolchain,
-        relay_protocol: "unstable-2".to_owned(),
+        relay_protocol: shaman_relay_protocol::VERSION.to_string(),
         environment_category: environment_category
             .map(str::to_owned)
             .unwrap_or_else(default_environment_category),

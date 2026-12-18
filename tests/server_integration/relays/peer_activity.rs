@@ -202,14 +202,16 @@ async fn a_peer_coming_going_or_found_behind_is_told_and_one_heard_from_again_is
     let told = workstation.next_told_peers().await.remove(0);
     assert!(told.connected && told.last_seen_at >= at_rest.last_seen_at);
 
-    // However often it is heard from, and by however many connections, it is
-    // told of no more than it was, and read as it is.
+    // New requests alone publish nothing. A change in the number of
+    // active paths does publish an updated connection count.
     let mut seen = told.last_seen_at;
     for _ in 0..3 {
         seen = Some(seen_after(&workstation, &mut first, seen).await);
     }
     let mut second = hostile(&laptop, &workstation).await;
     assert_eq!(second.health().await.unwrap(), StatusCode::OK);
+    let opened = workstation.next_told_peers().await.remove(0);
+    assert_eq!(opened.active_paths[0].connections, 2);
     let told = workstation
         .told_next_of_an_edit(PeerCapability::SessionsRead)
         .await;
@@ -217,6 +219,8 @@ async fn a_peer_coming_going_or_found_behind_is_told_and_one_heard_from_again_is
 
     drop(first);
     assert_eq!(second.health().await.unwrap(), StatusCode::OK);
+    let remaining = workstation.next_told_peers().await.remove(0);
+    assert_eq!(remaining.active_paths[0].connections, 1);
     let told = workstation
         .told_next_of_an_edit(PeerCapability::UsageRead)
         .await;

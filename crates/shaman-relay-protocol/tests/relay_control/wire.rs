@@ -23,7 +23,7 @@ fn every_control_frame_has_a_stable_direction_and_encoding() {
 
 #[test]
 fn both_cutover_directions_refuse_before_interpreting_identity() {
-    assert_eq!(shaman_relay_protocol::SPOKEN, &[Version::Unstable(2)]);
+    assert_eq!(shaman_relay_protocol::SPOKEN, &[Version::Unstable(3)]);
     let old = r#"{"type":"hello","versions":["unstable-2"],"key":"AQ"}"#;
     let new = r#"{"type":"hello","versions":["unstable-3"],"key":"AQ","packets":true}"#;
     let error = Challenge::issue(ADDRESS, None, &S::decode(old).unwrap(), true)
@@ -32,11 +32,11 @@ fn both_cutover_directions_refuse_before_interpreting_identity() {
     let v2::ServerMessage::Hello { versions, .. } = serde_json::from_str(new).unwrap() else {
         panic!()
     };
-    let behind = v2::agree(&versions, v2::SPOKEN).unwrap_err();
+    let behind = v2::agree(&versions, &[Version::Unstable(2)]).unwrap_err();
     let lines: Vec<_> = RELAY.lines().rev().take(2).collect();
     let old_refusal = v2::RelayMessage::Refused {
         refusal: Refusal::VersionNotSupported {
-            versions: v2::SPOKEN.to_vec(),
+            versions: [Version::Unstable(2)].to_vec(),
             behind,
         },
         message: "Update the relay.".into(),
@@ -128,7 +128,11 @@ fn captured_signatures_verify_only_for_the_pinned_transcript() {
         )
         .unwrap();
         for other in [
-            v2::proof_message(v2::VERSION, ADDRESS, &NONCE, id).unwrap(),
+            {
+                let mut legacy = proof_message(VERSION, ADDRESS, &NONCE, id).unwrap();
+                legacy[v2::PROOF_CONTEXT.len() + 4 + "unstable-".len()] = b'2';
+                legacy
+            },
             proof_message(VERSION, "https://other.example", &NONCE, id).unwrap(),
             proof_message(VERSION, ADDRESS, &[0; 32], id).unwrap(),
             proof_message(
@@ -159,7 +163,7 @@ fn unsupported_protocol_takes_precedence_over_an_oversized_identity() {
             .unwrap()
     };
     assert_eq!(
-        hello(v2::VERSION),
+        hello(Version::Unstable(2)),
         Refusal::VersionNotSupported {
             versions: SPOKEN.to_vec(),
             behind: Side::Server,

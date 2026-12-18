@@ -63,6 +63,27 @@ impl Socket {
 }
 
 impl Owner {
+    // This writer delivers the opposite leg's traffic. Only count complete
+    // writes on the current association, never queue drops or control frames.
+    pub(super) fn delivered(&self, bytes: u64) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let locked = state.lock().unwrap();
+        let Some(join) = locked
+            .accounts
+            .get(&self.account)
+            .and_then(|s| s.associations.get(&self.key))
+        else {
+            return;
+        };
+        if self.id == join.caller.id {
+            join.entry.serving.forwarded(bytes);
+        } else if self.id == join.server.id {
+            join.entry.joining.forwarded(bytes);
+        }
+    }
+
     fn with_pair<T>(
         &self,
         f: impl FnOnce(&mut Endpoint, &mut Endpoint) -> Result<T, Refusal>,
@@ -129,13 +150,6 @@ impl Default for Timings {
     }
 }
 
-async fn read(ws: &mut WebSocket) -> Result<S, Refusal> {
-    match ws.recv().await {
-        Some(Ok(Message::Text(text))) => S::decode(&text),
-        _ => Err(Refusal::Unexpected),
-    }
-}
-
 fn text(reply: R) -> Result<Message, Refusal> {
     Ok(Message::Text(reply.encode()?.into()))
 }
@@ -147,56 +161,9 @@ async fn write(ws: &mut WebSocket, reply: R, budget: Duration) -> Result<(), Ref
         .map_err(|_| Refusal::Unavailable)
 }
 
-async fn open(
-    ws: &mut WebSocket,
-    relay: &Relay,
-    address: std::net::IpAddr,
-    hint: i64,
-    role: Role,
-    named: Option<&str>,
-) -> Result<Socket, Refusal> {
-    let hello = read(ws).await?;
-    let (challenge, reply) = relay.packet_challenge(address, hint, named, &hello)?;
-    write(ws, reply, relay.send_timeout).await?;
-    let (proven, reply) = challenge.prove(read(ws).await?, role).await?;
-    write(ws, reply, relay.send_timeout).await?;
-    proven.request(read(ws).await?).await
-}
-
-/// Staged entry point after the bounded WebSocket upgrade. The hint comes
-/// from shard routing and the role from local policy, never the frame.
-pub(crate) async fn converse(
-    mut ws: WebSocket,
-    relay: Arc<Relay>,
-    address: std::net::IpAddr,
-    hint: i64,
-    role: Role,
-    named: Option<String>,
-    timings: Timings,
-) {
-    let mut stopping = relay.stopping.clone();
-    let serve = async {
-        let opening = open(&mut ws, &relay, address, hint, role, named.as_deref());
-        let mut socket = match timeout(relay.greeting_timeout, opening).await {
-            Ok(Ok(socket)) => socket,
-            Ok(Err(refusal)) => {
-                let reply = R::Refused {
-                    refusal,
-                    message: "The relay declined this connection.".into(),
-                };
-                let _ = write(&mut ws, reply, relay.send_timeout).await;
-                return;
-            }
-            Err(_) => return,
-        };
-        if let Ok(recovery) = await_join(&mut ws, &mut socket, &relay).await {
-            joined(ws.split(), socket, recovery, relay.send_timeout, timings).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = stopping.wait_for(|stop| *stop) => {}
-        () = serve => {}
+pub(crate) async fn run(ws: &mut WebSocket, mut socket: Socket, relay: &Relay, timings: Timings) {
+    if let Ok(recovery) = await_join(ws, &mut socket, relay).await {
+        joined(ws.split(), socket, recovery, relay.send_timeout, timings).await;
     }
 }
 
@@ -395,6 +362,10 @@ pub(super) async fn joined(
             let Ok(frame) = frame else {
                 return End::Invalid;
             };
+            let forwarded = match &frame {
+                Message::Binary(bytes) => Some(bytes.len() as u64),
+                _ => None,
+            };
             sending = true;
             match timeout(budget, sink.send(frame)).await {
                 Ok(Ok(())) => {}
@@ -402,6 +373,9 @@ pub(super) async fn joined(
                 Err(_) => return End::Lost,
             }
             sending = false;
+            if let Some(bytes) = forwarded {
+                owner.delivered(bytes);
+            }
             tokio::task::yield_now().await;
         }
     };

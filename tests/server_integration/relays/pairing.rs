@@ -138,8 +138,9 @@ impl PairedThrough {
         Self::with_timings(channel, relay_timings()).await
     }
 
-    /// Two Servers paired so, each running by `timings`.
-    async fn with_timings(channel: &str, timings: ServerTimings) -> Self {
+    /// Exercise byte streams against a relay offering both kinds of joins.
+    async fn with_timings(channel: &str, mut timings: ServerTimings) -> Self {
+        timings.byte_only_dialer_for_tests = true;
         let relay = TestRelay::start().await;
         let (workstation, laptop) = serving_through(&relay, channel, timings).await;
         let invite = workstation.invite(vec![Way::Relay(relay.address())]).await;
@@ -237,7 +238,7 @@ async fn a_relay_the_server_serves_through_is_offered_by_an_invite_and_redeemed_
     assert_eq!(preview.ways, vec![through.clone()]);
     assert_eq!(preview.fingerprint, workstation.fingerprint());
 
-    relay.route.wait_for_connections(2).await;
+    relay.route.wait_for_connections(3).await;
     let opened = relay.route.opened_connections();
     let remote = laptop
         .redeem_as(issued.invite, REMOTE)
@@ -432,7 +433,7 @@ async fn an_invite_of_both_kinds_issued_before_the_listener_is_turned_off_is_red
         .listen(false)
         .await
         .expect("turn the listener off");
-    relay.route.wait_for_connections(2).await;
+    relay.route.wait_for_connections(3).await;
     let opened = relay.route.opened_connections();
     let remote = laptop
         .redeem_as(invite, REMOTE)
@@ -1235,7 +1236,7 @@ async fn a_session_is_created_prompted_and_streamed_through_a_relay_as_directly(
     .expect("the admitted Prompt is streamed through the Relay");
 
     drop(events);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     paired.shutdown().await;
 }
 
@@ -1434,7 +1435,7 @@ async fn removing_the_peer_ends_the_pairing_and_closes_what_the_relay_carried() 
     ));
     let session = api.begin_session(workspace.path()).await;
     let mut events = api.session_events(&session).await;
-    paired.relay.route.wait_for_connections_at_least(4).await;
+    paired.relay.route.wait_for_connections_at_least(5).await;
 
     let peer = paired.laptop.fingerprint();
     paired.workstation.client.remove_peer(&peer).await.unwrap();
@@ -1463,7 +1464,7 @@ async fn removing_the_peer_ends_the_pairing_and_closes_what_the_relay_carried() 
         RemoteStatus::Revoked
     );
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
 
     paired.shutdown().await;
 }
@@ -1471,9 +1472,9 @@ async fn removing_the_peer_ends_the_pairing_and_closes_what_the_relay_carried() 
 #[tokio::test]
 async fn a_join_is_asked_only_while_a_client_holds_interest_in_the_remote() {
     let mut paired = PairedThrough::start("relay-pairing-interest").await;
-    // The laptop's own connection to the Relay, and the one the workstation
-    // waits on: nothing is joined while nobody looks at the Remote.
-    paired.relay.route.wait_for_connections(2).await;
+    // The laptop's own connection and the workstation's byte and packet
+    // waits remain while nobody looks at the remote.
+    paired.relay.route.wait_for_connections(3).await;
     let opened = paired.relay.route.opened_connections();
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(
@@ -1491,10 +1492,10 @@ async fn a_join_is_asked_only_while_a_client_holds_interest_in_the_remote() {
         next_catalog_event(&mut catalog).await,
         Some(ManagedEvent::SessionCatalogReconciled(_))
     ));
-    paired.relay.route.wait_for_connections_at_least(4).await;
+    paired.relay.route.wait_for_connections_at_least(5).await;
 
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let opened = paired.relay.route.opened_connections();
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(
@@ -1615,7 +1616,7 @@ async fn a_lapsed_account_cuts_a_live_stream_through_its_relay_and_one_fresh_log
         next_catalog_event(&mut catalog).await,
         Some(ManagedEvent::SessionCatalogReconciled(_))
     ));
-    paired.relay.route.wait_for_connections_at_least(5).await;
+    paired.relay.route.wait_for_connections_at_least(6).await;
 
     // Not admitted.
     paired.relay.provider.set_admitted("583231", false);
@@ -1935,7 +1936,7 @@ async fn a_stream_through_a_relay_that_falls_silent_ends_and_the_remote_answers_
         next_catalog_event(&mut catalog).await,
         Some(ManagedEvent::SessionCatalogReconciled(_))
     ));
-    paired.relay.route.wait_for_connections_at_least(4).await;
+    paired.relay.route.wait_for_connections_at_least(5).await;
 
     // Every connection through the Relay stays open and carries nothing, so
     // only asking the Relay finds it silent.
@@ -2638,7 +2639,7 @@ async fn everything_open_to_a_remote_through_a_relay_shares_one_joined_connectio
     let mut paired = PairedThrough::start("relay-pairing-one-join").await;
     // The laptop's own connection to the Relay, and the one the workstation
     // waits on.
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let opened = paired.relay.route.opened_connections();
     let logged = paired.relay.settled_joined_connections().await;
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
@@ -2669,12 +2670,12 @@ async fn everything_open_to_a_remote_through_a_relay_shares_one_joined_connectio
             paired.relay.route.connections(),
             paired.relay.route.opened_connections() - opened
         ),
-        (4, 2),
+        (5, 2),
         "one join carries it all: a connection to the Relay from each Server"
     );
     drop(events);
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     paired
         .relay
         .wait_for_joined_connections_logged(logged + 1)
@@ -2693,7 +2694,7 @@ async fn everything_open_to_a_remote_through_a_relay_shares_one_joined_connectio
 #[tokio::test]
 async fn the_joined_connection_ends_with_the_last_interest_in_the_remote() {
     let mut paired = PairedThrough::start("relay-pairing-last-interest").await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let opened = paired.relay.route.opened_connections();
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
     let api = RemoteApi::of(&paired.laptop);
@@ -2709,7 +2710,7 @@ async fn the_joined_connection_ends_with_the_last_interest_in_the_remote() {
     ));
     let session = api.begin_session(workspace.path()).await;
     let events = api.session_events(&session).await;
-    assert_eq!(paired.relay.route.connections(), 4);
+    assert_eq!(paired.relay.route.connections(), 5);
 
     drop(events);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2718,12 +2719,12 @@ async fn the_joined_connection_ends_with_the_last_interest_in_the_remote() {
             paired.relay.route.connections(),
             paired.relay.route.opened_connections() - opened
         ),
-        (4, 2),
+        (5, 2),
         "the join goes on while the catalog is still open, and none other is asked"
     );
 
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let opened = paired.relay.route.opened_connections();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
@@ -2741,7 +2742,7 @@ async fn the_joined_connection_ends_with_the_last_interest_in_the_remote() {
 #[tokio::test]
 async fn a_joined_connection_that_drops_fails_all_it_carried_and_the_remote_answers_again() {
     let mut paired = PairedThrough::start("relay-pairing-join-drops").await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let before_joining = paired.relay.route.opened_connections();
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
     let api = RemoteApi::of(&paired.laptop);
@@ -2756,7 +2757,7 @@ async fn a_joined_connection_that_drops_fails_all_it_carried_and_the_remote_answ
     ));
     let session = api.begin_session(workspace.path()).await;
     let mut events = api.session_events(&session).await;
-    assert_eq!(paired.relay.route.connections(), 4);
+    assert_eq!(paired.relay.route.connections(), 5);
 
     paired.relay.route.cut_opened_after(before_joining);
     let ended = timeout(PROGRESS_DEADLINE, async {
@@ -2798,7 +2799,7 @@ async fn a_joined_connection_that_drops_fails_all_it_carried_and_the_remote_answ
     prompt_added(&mut events, &prompt).await;
     assert_eq!(
         paired.relay.route.connections(),
-        4,
+        5,
         "everything is carried again on one join"
     );
 
@@ -2815,7 +2816,7 @@ async fn attachments_left_unread_hold_up_no_session_stream_through_the_relay() {
     const ATTACHMENT: usize = 5 * 1024 * 1024;
     const FETCHES: usize = 4;
     let mut paired = PairedThrough::start("relay-pairing-unread-attachments").await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let logged = paired.relay.settled_joined_connections().await;
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
     let api = RemoteApi::of(&paired.laptop);
@@ -2871,14 +2872,14 @@ async fn attachments_left_unread_hold_up_no_session_stream_through_the_relay() {
         .expect("the Remote answers beside the fetches");
     assert_eq!(
         paired.relay.route.connections(),
-        4,
+        5,
         "the fetches and the Session share one join"
     );
 
     drop(unread);
     drop(events);
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     paired
         .relay
         .wait_for_joined_connections_logged(logged + 1)
@@ -2913,7 +2914,7 @@ async fn a_relay_carries_nothing_of_a_remote_in_view_but_the_pinned_tls() {
         .await
         .expect("the Remote answers through the Relay");
     drop(catalog);
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
 
     const HANDSHAKE: u8 = 22;
     const CHANGE_CIPHER_SPEC: u8 = 20;
@@ -3207,7 +3208,7 @@ async fn requests_past_what_a_joined_stream_carries_at_once_wait_their_turn() {
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
     let api = RemoteApi::of(&paired.laptop);
     let session = api.begin_session(workspace.path()).await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let opened = paired.relay.route.opened_connections();
 
     let streams = filled(&api, &session).await;
@@ -3253,7 +3254,7 @@ async fn the_relays_are_told_beside_as_much_as_a_joined_stream_carries_at_once()
 
     // The join is held at the Relay until every request waits on it, so all
     // are asked over it together as it comes to stand.
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     paired.relay.route.delay(true);
     let mut opening = (0..101)
         .map(|_| api.session_events(&session))
@@ -3312,7 +3313,7 @@ async fn awaiting_a_held_join(channel: &str) -> PairedThrough {
         relay_timings().with_remote_requests_at_once(ASKED_AT_ONCE),
     )
     .await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     paired.relay.route.delay(true);
     paired
 }
@@ -3538,7 +3539,7 @@ async fn a_remote_reached_through_a_relay_alone_refuses_its_peers_server_adminis
     } = PairedThrough::start("relay-pairing-remote-admin").await;
     let descriptor = laptop.server.as_ref().unwrap().descriptor().clone();
     let peer_id = workstation.client.list_peers().await.unwrap()[0].id.clone();
-    relay.route.wait_for_connections(2).await;
+    relay.route.wait_for_connections(3).await;
     let opened = relay.route.opened_connections();
     let logged = relay.joined_connections_logged();
     // The Remote kept in view, so all that is asked of it is asked over one
@@ -3589,7 +3590,7 @@ async fn requests_waiting_on_a_joined_stream_that_drops_fail_at_once() {
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
     let api = RemoteApi::of(&paired.laptop);
     let session = api.begin_session(workspace.path()).await;
-    paired.relay.route.wait_for_connections(2).await;
+    paired.relay.route.wait_for_connections(3).await;
     let before_joining = paired.relay.route.opened_connections();
 
     let mut streams = filled(&api, &session).await;
