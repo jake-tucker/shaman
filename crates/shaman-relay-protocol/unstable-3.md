@@ -41,8 +41,10 @@ through proxies. Only loopback may use HTTP. Forward the full
 ## After proof
 
 Both sides apply `Control::server` to endpoint messages and `Control::relay`
-to relay messages, in order before acting or sending. Abandon the socket
-on failed writes. A fresh socket has taken no request since proof.
+to relay messages, in order before acting or sending. Act only on
+`Disposition::Apply`. Discard `Disposition::Ignore` without replying,
+installing keys or changing the carrier. Abandon the socket on failed
+writes. A fresh socket has taken no request since proof.
 Only the account shard may admit a join. It must check both current logins,
 account, target, serving policy, limits and ownership at request, acceptance
 and replacement. Hold capacity and log space before notifying a wait.
@@ -67,8 +69,10 @@ the pending request. `accept` consumes the pending request and matching
 fresh proven target together. Send its two replies to caller and serving
 socket respectively. The wait stays independent. `packet_refused` ends a
 packet request. Use `refused` for general failures, including login and
-cap reasons. Missing packet support permits a separate byte join with fresh
-pairing proof. Never reinterpret a packet as a byte stream.
+cap reasons. A `login_needed` refusal of an idle request leaves the
+socket ready for `begin_login`. Missing packet support permits a separate
+byte join with fresh pairing proof. Never reinterpret a packet as a byte
+stream.
 
 ## One joined leg
 
@@ -98,12 +102,19 @@ Neither a join nor a control reply establishes end-to-end validation.
   The format implementation must check expiry and validate the return
   address and payload size before use. Either side → other `withdraw`
   immediately invalidates the selected format, routes, keys and queued
-  sends on this leg. Reject stale control and datagrams. Require fresh
-  negotiation and validation for any replacement. Preserve the other leg.
+  sends on this leg. If both sides withdraw at once, each ignores the
+  other's withdrawal. Until the next selection, the endpoint counts
+  serials of grants already in flight without installing their keys.
+  The relay ignores an in-flight rekey request for keys it already
+  rotated or withdrew. Reject duplicate requests, serial gaps and stale
+  datagrams. Require fresh negotiation and validation for any replacement.
+  Preserve the other leg.
 * Endpoint → relay `packet_release` stops data immediately. Relay →
   endpoint `packet_closed` ends the association on release or unilateral
-  cut. Drop both owners, reservations and credentials. No recovery grace
-  after explicit cuts, revocation, shutdown or restart.
+  cut. While awaiting closure, the endpoint ignores in-flight pings,
+  pongs, selections, withdrawals and grants. Drop both owners,
+  reservations and credentials. No recovery grace after explicit cuts,
+  revocation, shutdown or restart.
 
 ## Unexpected socket loss
 
@@ -134,38 +145,3 @@ captured Proof for the four deterministic test identities in
 `IdentityKind::ALL` order, seed 32 copies of 0x11. Use the challenge in
 `relay.jsonl` (32 copies of 0x42). Signatures may be randomized. Verify the
 captured bytes instead of expecting a fresh signature to be identical.
-
-## Local checks for #1193
-
-macOS arm64, Rust 1.99.1, base `67f92a7b6`. Host Cargo commands used
-`SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"`. These results cover
-the staged contract and the existing live wire. They do not establish
-cross-platform interoperability or release approval.
-
-* `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` passed.
-* `cargo nextest run --locked --test relay_control` passed all 13 integration tests.
-* `cargo nextest run --locked --tests --stress-count 100 -E 'binary(=relay_control) | (package(=shaman-relay-protocol) & test(/^v3::/))'`
-  passed 100 consecutive rounds of all 15 scenarios (1,500 passes).
-  Round duration in seconds, nearest rank from nextest output, was
-  0.850 median, 1.653 p95, 1.793 p99 and 2.098 worst. These are test
-  execution times, unrelated to handoff latency.
-* `cargo nextest run --locked --tests` stopped on the existing serving
-  route count (28 session read routes, expected 23). Repeating that test
-  on the same build reproduced it. With `--no-fail-fast`, 12,212 passed,
-  15 failed and 35 were skipped. All staged scenarios passed.
-* Rerunning those 15 with `--no-fail-fast -E <failing-tests>` gave the
-  same ten failures here and on the unchanged base. These cover the
-  route count, listener capacity, peer activity, two relay offers, four
-  remote session cases and proxy log redaction. Of the other five, one
-  relay GitHub test and four thin-client compatibility tests passed on
-  immediate rerun. Repeating that group with `--stress-count 5` yielded
-  22/25 passes here and 24/25 on base. The intermittent failures in those
-  repeats were thin-client compatibility tests. The workspace is not green.
-* `scripts/build-ios-core.sh` and the iOS 27.2 simulator build passed.
-  `scripts/ios-pair-scratch-server.sh --test` paired and read the initial
-  session, then failed at the second prompt assertion in
-  `LivePairingTests.swift:75` on three attempts. Two used disabled provider
-  executables and one supplied a local Codex fixture. The last scratch
-  database held only the initial prompt and its failed turn. This limits
-  the evidence to the earlier pairing and reading steps. No live provider
-  was required for the staged protocol checks.

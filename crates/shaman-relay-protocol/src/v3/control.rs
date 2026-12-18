@@ -1,9 +1,18 @@
 use super::{RelayMessage as R, ServerMessage as S, *};
-use ring::rand::{SecureRandom, SystemRandom};
 
 use std::time::Instant;
 
 pub const MAX_PACKET_LEN: usize = 1200;
+
+/// Crossed frames can be valid on the wire but already superseded locally.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Disposition {
+    Apply,
+    /// Discard without acting, replying or installing credentials.
+    Ignore,
+}
+
+use Disposition::{Apply, Ignore};
 
 /// Observe both directions in socket order. Each side owns its own state.
 /// A failed transition never advances the socket. Reject the offending
@@ -68,15 +77,15 @@ impl Control {
 
     /// The packet feature is independent of serving policy. Only a serving
     /// endpoint may register a wait. Phones must never initiate one.
-    pub fn server(&mut self, message: &S) -> Result<(), Refusal> {
+    pub fn server(&mut self, message: &S) -> Result<Disposition, Refusal> {
         if let Joined(_, active) = &mut self.phase {
             return match message {
                 S::Offer { formats } => active.udp.offer(self.side, formats),
-                S::Withdraw { format } => active.udp.withdraw(*format),
-                S::Rekey { serial } => active.udp.rekey(*serial),
+                S::Withdraw { format } => active.udp.withdraw(self.side, Side::Server, *format),
+                S::Rekey { serial } => active.udp.rekey(self.side, *serial),
                 S::PacketRelease => {
                     self.phase = Releasing;
-                    Ok(())
+                    Ok(Apply)
                 }
                 S::Ping { id } => ping(&mut active.server_ping, *id),
                 S::Pong { id } => pong(&mut active.relay_ping, *id),
@@ -111,10 +120,10 @@ impl Control {
             S::PacketRecover { recovery } if self.packets && fresh => Recovering(*recovery),
             _ => return Err(Refusal::Unexpected),
         };
-        Ok(())
+        Ok(Apply)
     }
 
-    pub fn relay(&mut self, message: &R) -> Result<(), Refusal> {
+    pub fn relay(&mut self, message: &R) -> Result<Disposition, Refusal> {
         self.phase = match (&mut self.phase, message) {
             (Closed | Lost(..) | ByteStream, _) => return Err(Refusal::Unexpected),
             (Login, R::LoginStarted { .. }) => Authorizing,
@@ -161,30 +170,45 @@ impl Control {
             (Joined(_, active), R::Select { formats, selected }) => {
                 return active.udp.select(self.side, formats, *selected);
             }
-            (Joined(_, active), R::Withdraw { format }) => return active.udp.withdraw(*format),
+            (Joined(_, active), R::Withdraw { format }) => {
+                return active.udp.withdraw(self.side, Side::Relay, *format);
+            }
             (Joined(_, active), R::Credentials { grant })
                 if self.address.starts_with("https://") =>
             {
-                return active.udp.issue(grant);
+                return active.udp.issue(self.side, grant);
             }
             (Joined(_, active), R::Ping { id }) => return ping(&mut active.relay_ping, *id),
             (Joined(_, active), R::Pong { id }) => return pong(&mut active.server_ping, *id),
+            (
+                Releasing,
+                R::Ping { .. }
+                | R::Pong { .. }
+                | R::Select { .. }
+                | R::Withdraw { .. }
+                | R::Credentials { .. },
+            ) if self.side == Side::Server => return Ok(Ignore),
             (Joined(..) | Releasing, R::PacketClosed { .. }) => Closed,
             (
                 PacketWait | Calling(_) | Reaching(..) | Taking(_) | Matched(_) | Recovering(_)
                 | Replacing(_),
                 R::PacketRefused { .. },
             ) => Closed,
-            (Login | Authorizing | Listing | ByteWait | ByteJoin, R::Refused { refusal, .. }) => {
-                if *refusal == Refusal::LoginNeeded {
-                    self.logged_in = false
-                }
+            (
+                Fresh | Idle | Login | Authorizing | Listing | ByteWait | ByteJoin,
+                R::Refused {
+                    refusal: Refusal::LoginNeeded,
+                    ..
+                },
+            ) => {
+                self.logged_in = false;
                 Idle
             }
+            (Login | Authorizing | Listing | ByteWait | ByteJoin, R::Refused { .. }) => Idle,
             (_, R::Refused { .. }) => Closed,
             _ => return Err(Refusal::Unexpected),
         };
-        Ok(())
+        Ok(Apply)
     }
 
     /// Relay only. Reserve capacity and check both current logins and the
@@ -297,26 +321,22 @@ impl Control {
 }
 
 fn random_token() -> Result<Token<32>, Refusal> {
-    let mut token = [0; 32];
-    SystemRandom::new()
-        .fill(&mut token)
-        .map_err(|_| Refusal::Unavailable)?;
-    Ok(Token(token))
+    random_bytes().map(Token)
 }
 
-fn ping(slot: &mut Option<u64>, id: u64) -> Result<(), Refusal> {
+fn ping(slot: &mut Option<u64>, id: u64) -> Result<Disposition, Refusal> {
     if slot.is_some() {
         return Err(Refusal::Unexpected);
     }
     *slot = Some(id);
-    Ok(())
+    Ok(Apply)
 }
-fn pong(slot: &mut Option<u64>, id: u64) -> Result<(), Refusal> {
+fn pong(slot: &mut Option<u64>, id: u64) -> Result<Disposition, Refusal> {
     if *slot != Some(id) {
         return Err(Refusal::Unexpected);
     }
     *slot = None;
-    Ok(())
+    Ok(Apply)
 }
 
 #[cfg(test)]
@@ -392,7 +412,7 @@ mod tests {
             assert!(one.relay(&grant(254, 1, 1)).is_err());
             one.server(&S::Withdraw { format: 254 }).unwrap();
             assert_eq!(one.selected(), None);
-            assert!(one.relay(&grant(254, 3, 5)).is_err());
+            assert!(one.relay(&grant(254, 2, 5)).is_err());
             assert!(one.permits_binary(1200));
             negotiate(&mut one, &[255], &[255], Some(255));
             one.relay(&grant(255, 3, 5)).unwrap();
@@ -409,5 +429,116 @@ mod tests {
             negotiate(&mut leg, &[254], &[254], Some(254));
             assert!(leg.relay(&grant(254, 1, 1)).is_err());
         }
+    }
+
+    fn keyed(side: Side) -> Control {
+        let mut leg = fixture(side, "https://relay.example");
+        negotiate(&mut leg, &[254], &[254], Some(254));
+        leg.relay(&grant(254, 1, 1)).unwrap();
+        leg
+    }
+
+    #[test]
+    fn release_drains_crossed_relay_controls_until_closed() {
+        let mut leg = keyed(Side::Server);
+        leg.server(&S::PacketRelease).unwrap();
+        for frame in [
+            R::Ping { id: 1 },
+            R::Pong { id: 2 },
+            R::Select {
+                formats: Formats::default(),
+                selected: None,
+            },
+            R::Withdraw { format: 254 },
+            grant(254, 2, 3),
+        ] {
+            assert_eq!(leg.relay(&frame), Ok(Ignore));
+            assert_eq!(leg.selected(), None);
+            assert!(!leg.permits_binary(1));
+        }
+        assert!(leg.relay(&R::Waiting).is_err());
+        leg.relay(&R::PacketClosed {
+            reason: CloseReason::Released,
+        })
+        .unwrap();
+        assert!(leg.relay(&R::Ping { id: 1 }).is_err());
+    }
+
+    #[test]
+    fn crossed_withdrawals_retire_the_same_selection_once() {
+        let mut endpoint = keyed(Side::Server);
+        let mut relay = keyed(Side::Relay);
+        let local = S::Withdraw { format: 254 };
+        let remote = R::Withdraw { format: 254 };
+        endpoint.server(&local).unwrap();
+        relay.relay(&remote).unwrap();
+        assert_eq!(endpoint.relay(&remote), Ok(Ignore));
+        assert_eq!(relay.server(&local), Ok(Ignore));
+        for mut leg in [endpoint, relay] {
+            assert_eq!(leg.selected(), None);
+            assert!(leg.server(&local).is_err());
+            assert!(leg.relay(&remote).is_err());
+            negotiate(&mut leg, &[255], &[255], Some(255));
+        }
+    }
+
+    #[test]
+    fn withdrawn_grants_advance_the_serial_without_restoring_keys() {
+        let mut endpoint = keyed(Side::Server);
+        endpoint.server(&S::Withdraw { format: 254 }).unwrap();
+        endpoint
+            .server(&S::Offer {
+                formats: Formats::try_from(vec![255]).unwrap(),
+            })
+            .unwrap();
+        assert!(endpoint.relay(&grant(255, 2, 3)).is_err());
+        assert!(endpoint.relay(&grant(254, 3, 3)).is_err());
+        assert_eq!(endpoint.relay(&grant(254, 2, 3)), Ok(Ignore));
+        assert!(endpoint.relay(&grant(254, 2, 3)).is_err());
+        assert_eq!(endpoint.selected(), None);
+        assert!(
+            endpoint
+                .server(&S::Rekey {
+                    serial: 2.try_into().unwrap()
+                })
+                .is_err()
+        );
+        endpoint
+            .relay(&R::Select {
+                formats: Formats::try_from(vec![255]).unwrap(),
+                selected: Some(255),
+            })
+            .unwrap();
+        assert!(endpoint.relay(&grant(254, 3, 5)).is_err());
+        assert_eq!(endpoint.relay(&grant(255, 3, 5)), Ok(Apply));
+    }
+
+    #[test]
+    fn a_proactive_rotation_satisfies_an_in_flight_rekey() {
+        let mut relay = keyed(Side::Relay);
+        relay.relay(&grant(254, 2, 3)).unwrap();
+        let old = S::Rekey {
+            serial: NonZeroU64::MIN,
+        };
+        assert_eq!(relay.server(&old), Ok(Ignore));
+        assert!(relay.server(&old).is_err());
+        relay
+            .server(&S::Rekey {
+                serial: 2.try_into().unwrap(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn relay_withdrawal_discards_an_in_flight_rekey() {
+        let mut relay = keyed(Side::Relay);
+        relay.relay(&R::Withdraw { format: 254 }).unwrap();
+        let old = S::Rekey {
+            serial: NonZeroU64::MIN,
+        };
+        assert_eq!(relay.server(&old), Ok(Ignore));
+        assert!(relay.server(&old).is_err());
+        assert_eq!(relay.selected(), None);
+        assert!(relay.relay(&grant(254, 2, 3)).is_err());
     }
 }
