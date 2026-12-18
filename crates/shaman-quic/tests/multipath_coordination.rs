@@ -64,21 +64,19 @@ fn fast_config(max_paths: u32) -> MultipathConfig {
         .with_timings(fast_timings())
 }
 
+fn fast_config_no_spare(max_paths: u32) -> MultipathConfig {
+    fast_config(max_paths).with_reserved_spare_paths(0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
     Open,
     Drop,
     Hold,
-    /// Allow `remaining` packets through, then switch automatically to `after`.
-    AllowCountThen {
+    /// Allow `remaining` packets through, then switch automatically to `Hold`.
+    AllowCountThenHold {
         remaining: usize,
-        after: GateKind,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GateKind {
-    Hold,
 }
 
 #[derive(Debug)]
@@ -178,23 +176,16 @@ impl SyntheticRouter {
                                 }
                                 false
                             }
-                            Gate::AllowCountThen {
-                                ref mut remaining,
-                                after,
-                            } => {
+                            Gate::AllowCountThenHold { ref mut remaining } => {
                                 if *remaining > 0 {
                                     *remaining -= 1;
                                     *counter += 1;
                                     if *remaining == 0 {
-                                        *gate = match after {
-                                            GateKind::Hold => Gate::Hold,
-                                        };
+                                        *gate = Gate::Hold;
                                     }
                                     true
                                 } else {
-                                    *gate = match after {
-                                        GateKind::Hold => Gate::Hold,
-                                    };
+                                    *gate = Gate::Hold;
                                     false
                                 }
                             }
@@ -415,6 +406,16 @@ impl LiveH3MultipathRig {
         initial_owner: RouteOwner,
         slot_owners: &[(usize, RouteOwner)],
     ) -> Self {
+        Self::start_with_configs(slots, config.clone(), config, initial_owner, slot_owners).await
+    }
+
+    async fn start_with_configs(
+        slots: usize,
+        client_config: MultipathConfig,
+        server_config: MultipathConfig,
+        initial_owner: RouteOwner,
+        slot_owners: &[(usize, RouteOwner)],
+    ) -> Self {
         let client_signer: IdentitySigner =
             deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x41; 32]);
         let server_signer: IdentitySigner =
@@ -426,7 +427,7 @@ impl LiveH3MultipathRig {
             QuicPinnedClient::new(server_signer.fingerprint(), &client_signer, None, policy)
                 .unwrap();
         let attempt = pinned.for_attempt().unwrap();
-        let mut client_transport = config.build_client_transport();
+        let mut client_transport = client_config.build_client_transport();
         h3_limits
             .apply_to_transport_config(&mut client_transport)
             .unwrap();
@@ -441,7 +442,7 @@ impl LiveH3MultipathRig {
         let server_tls =
             QuicTlsServerConfig::new(&server_signer, Arc::new(common::AllowAll), policy)
                 .expect("server TLS config");
-        let mut server_transport = config.build_server_transport();
+        let mut server_transport = server_config.build_server_transport();
         h3_limits
             .apply_to_transport_config(&mut server_transport)
             .unwrap();
@@ -490,7 +491,7 @@ impl LiveH3MultipathRig {
             initial_owner,
             server_registry,
             RoutePolicy::default(),
-            config.clone(),
+            server_config,
         )
         .unwrap();
         let server_coord_task = tokio::spawn(server_driver.run());
@@ -499,7 +500,7 @@ impl LiveH3MultipathRig {
             client_conn.clone(),
             RouteDescriptor::from_remote(initial_owner, router.addr(0)),
             RoutePolicy::default(),
-            config,
+            client_config,
         )
         .unwrap();
         let client_coord_task = tokio::spawn(client_driver.run());
@@ -671,7 +672,7 @@ async fn three_occupied_slots_vs_fourth_spare_and_sequenced_http3_continuity() {
         };
         let pressure = LiveH3MultipathRig::start(
             4,
-            fast_config(3),
+            fast_config_no_spare(3),
             RouteOwner::Direct,
             &[
                 (1, relay_gen1),
@@ -882,7 +883,7 @@ async fn retire_dead_routes_replenishes_credit_and_never_abandons_validated_surv
         // and recovers credit once dead/unreached validation Path 2 is cancelled/retired.
         let mut rig = LiveH3MultipathRig::start(
             5,
-            fast_config(3),
+            fast_config_no_spare(3),
             RouteOwner::Direct,
             &[
                 (1, RouteOwner::PunchedDirect),
@@ -1330,14 +1331,8 @@ async fn both_ends_validation_gate_and_late_validation_rejection() {
         // --- Part A: Half-validated path (client validates, server never receives PATH_RESPONSE) ---
         // Allow exactly 1 client->server packet (PATH_CHALLENGE) through, then hold all
         // subsequent client->server packets (blocking client's PATH_RESPONSE to server).
-        rig.router.set_gates(
-            1,
-            Gate::AllowCountThen {
-                remaining: 1,
-                after: GateKind::Hold,
-            },
-            Gate::Open,
-        );
+        rig.router
+            .set_gates(1, Gate::AllowCountThenHold { remaining: 1 }, Gate::Open);
         let (half_route, half_path) = rig
             .client_coord
             .open_standby(RouteDescriptor::from_remote(
@@ -1661,8 +1656,13 @@ async fn loss_of_all_routes_with_no_replacement_credit_emits_fresh_recovery() {
             association_id: 99,
             generation: 1,
         };
-        let rig =
-            LiveH3MultipathRig::start(2, fast_config(2), RouteOwner::Direct, &[(1, relay)]).await;
+        let rig = LiveH3MultipathRig::start(
+            2,
+            fast_config_no_spare(2),
+            RouteOwner::Direct,
+            &[(1, relay)],
+        )
+        .await;
 
         let (_standby_route, standby_path) = rig
             .client_coord
@@ -1959,4 +1959,597 @@ fn peer_cid_exhaustion_is_distinguished_from_path_id_capacity() {
             .unwrap(),
         ProtoPathId::from(1u32)
     );
+}
+
+/// Regression: `MultipathConfig::reserved_spare_paths` is enforced by `open_standby` so
+/// non-emergency standby openings never consume the reserved 4th spare slot while healthy
+/// survivors exist, whereas `open_replacement` can consume it for recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_standby_enforces_reserved_spare_while_open_replacement_can_use_it() {
+    timeout(TEST_TIMEOUT, async {
+        let relay_g1 = RouteOwner::Relay {
+            association_id: 110,
+            generation: 1,
+        };
+        let relay_g2 = RouteOwner::Relay {
+            association_id: 110,
+            generation: 2,
+        };
+        let mut rig = LiveH3MultipathRig::start(
+            5,
+            fast_config(4), // default reserved_spare_paths = 1
+            RouteOwner::Direct,
+            &[
+                (1, relay_g1),
+                (2, RouteOwner::PunchedDirect),
+                (3, relay_g2),
+                (4, RouteOwner::Direct),
+            ],
+        )
+        .await;
+
+        // Slot 1: primary (Path 0). Slot 2: validated standby (Path 1). Slot 3: validation (Path 2).
+        let (_s_route, s_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay_g1, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(s_path, pid(1));
+
+        rig.router.cut_both(2);
+        let (_v_route, v_path) = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::PunchedDirect,
+                rig.router.addr(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(v_path, pid(2));
+
+        // 1 usable replacement spare remains; `open_standby` MUST refuse to consume it!
+        let err = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                rig.router.addr(4),
+            ))
+            .await
+            .expect_err("open_standby must protect the reserved spare slot");
+        match err {
+            MultipathError::ReservedSpareProtected {
+                reserved_spare_paths,
+                capacity,
+            } => {
+                assert_eq!(reserved_spare_paths, 1);
+                assert_eq!(capacity.usable_replacement_paths, 1);
+                assert!(capacity.next_path_has_remote_cid);
+            }
+            other => panic!("expected ReservedSpareProtected, got {other:?}"),
+        }
+
+        // Meanwhile `open_replacement` CAN consume that 4th reserved spare for recovery!
+        rig.router.cut_both(0);
+        rig.router.cut_both(1);
+        let (rep_route, rep_path) = rig
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(relay_g2, rig.router.addr(3)),
+                true,
+            )
+            .await
+            .expect("open_replacement must be allowed to use reserved spare");
+        assert_eq!(rep_path, pid(3));
+        assert_eq!(
+            rig.client_coord
+                .wait_validated_both_ends(rep_route)
+                .await
+                .unwrap(),
+            pid(3)
+        );
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Regression: When primary goes silently dead organically (WITHOUT manual `mark_path_doubtful`),
+/// the coordinator immediately probes surviving standbys via on-path `PATH_CHALLENGE`, skips a
+/// dead higher-preference standby, and promotes the probe-confirmed live standby on both ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn organic_primary_silence_probes_standbys_and_skips_dead_standby() {
+    timeout(TEST_TIMEOUT, async {
+        let relay = RouteOwner::Relay {
+            association_id: 120,
+            generation: 1,
+        };
+        let mut rig = LiveH3MultipathRig::start(
+            4,
+            fast_config(4),
+            RouteOwner::Direct,
+            &[(1, RouteOwner::PunchedDirect), (2, relay)],
+        )
+        .await;
+
+        // Standby A: higher preference (PunchedDirect, Path 1).
+        let (_a_route, a_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(
+                RouteOwner::PunchedDirect,
+                rig.router.addr(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a_path, pid(1));
+
+        // Standby B: lower preference (Relay, Path 2).
+        let (_b_route, b_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(2)))
+            .await
+            .unwrap();
+        assert_eq!(b_path, pid(2));
+
+        let b_responses_before = rig
+            .client_conn
+            .path_progress(pid(2))
+            .unwrap()
+            .on_path_responses;
+
+        // Silently blackhole Primary (Path 0) AND higher-preference Standby A (Path 1)
+        // WITHOUT calling `mark_path_doubtful`!
+        rig.router.cut_both(0);
+        rig.router.cut_both(1);
+
+        // Organic primary doubt must probe Standby B (advancing its on-path PATH_RESPONSE
+        // count) and promote probe-confirmed Standby B (Path 2) over dead Standby A (Path 1)!
+        wait_async_until(Duration::from_secs(3), || {
+            let cc = rig.client_coord.clone();
+            let sc = rig.server_coord.clone();
+            async move {
+                cc.snapshot().await.unwrap().active_primary == Some(pid(2))
+                    && sc.snapshot().await.unwrap().active_primary == Some(pid(2))
+            }
+        })
+        .await;
+
+        let b_responses_after = rig
+            .client_conn
+            .path_progress(pid(2))
+            .unwrap()
+            .on_path_responses;
+        assert!(
+            b_responses_after > b_responses_before,
+            "organic primary doubt must trigger on-path PATH_CHALLENGE/PATH_RESPONSE probe on surviving standby"
+        );
+        let frames_before = rig.server_stream_frames(pid(2));
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(2)) > frames_before);
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Regression: Even during emergency replacement (all prior paths dead), the client MUST
+/// NOT promote a replacement path before `remote_validated == true` (server validation +
+/// policy check), and failing the last replacement with no spare credit emits
+/// `FreshRecoveryReason::AllRoutesLostValidationFailed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emergency_replacement_never_promotes_before_server_validation_and_policy_check() {
+    timeout(TEST_TIMEOUT, async {
+        // Use a 2-slot connection with 0 spare: Path 0 (primary) + Path 1 (only replacement).
+        let relay = RouteOwner::Relay {
+            association_id: 130,
+            generation: 1,
+        };
+        let rig = LiveH3MultipathRig::start(
+            2,
+            fast_config_no_spare(2),
+            RouteOwner::Direct,
+            &[(1, relay)],
+        )
+        .await;
+
+        // Kill Path 0 silently and mark it doubtful so primary is unhealthy.
+        rig.router.cut_both(0);
+        rig.client_coord
+            .mark_path_doubtful(PathId::ZERO)
+            .await
+            .unwrap();
+
+        // Allow client's initial PATH_CHALLENGE on slot 1 through so client receives
+        // server's PATH_RESPONSE (`local_validated = true`), then HOLD all further
+        // client->server packets so the server NEVER validates Path 1!
+        rig.router
+            .set_gates(1, Gate::AllowCountThenHold { remaining: 1 }, Gate::Open);
+
+        let (rep_route, rep_path) = rig
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(relay, rig.router.addr(1)),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep_path, pid(1));
+
+        // Wait for client's local_validated == true.
+        wait_async_until(Duration::from_secs(2), || {
+            let cc = rig.client_coord.clone();
+            async move {
+                cc.snapshot()
+                    .await
+                    .unwrap()
+                    .routes
+                    .iter()
+                    .any(|r| r.path_id == pid(1) && r.local_validated)
+            }
+        })
+        .await;
+
+        // Client MUST NOT have promoted Path 1 before server validation!
+        let snap = rig.client_coord.snapshot().await.unwrap();
+        let entry = snap.routes.iter().find(|r| r.path_id == pid(1)).unwrap();
+        assert!(entry.local_validated);
+        assert!(!entry.remote_validated);
+        assert_ne!(
+            snap.active_primary,
+            Some(pid(1)),
+            "emergency replacement must not promote before remote_validated"
+        );
+        assert_eq!(
+            rig.client_stream_frames(pid(1)),
+            0,
+            "zero client STREAM frames may be scheduled on unvalidated replacement"
+        );
+
+        // Once validation times out with no healthy survivor and 0 spare credit, the
+        // coordinator fences with `FreshRecoveryReason::AllRoutesLostValidationFailed`!
+        let err = rig
+            .client_coord
+            .wait_validated_both_ends(rep_route)
+            .await
+            .expect_err("unvalidated emergency replacement must fail");
+        assert!(matches!(
+            err,
+            MultipathError::ValidationFailed { .. } | MultipathError::ConnectionFenced(_)
+        ));
+
+        wait_async_until(Duration::from_secs(2), || {
+            let cc = rig.client_coord.clone();
+            async move {
+                cc.snapshot()
+                    .await
+                    .unwrap()
+                    .fresh_recovery
+                    .as_ref()
+                    .is_some_and(|need| {
+                        need.reason == FreshRecoveryReason::AllRoutesLostValidationFailed
+                    })
+            }
+        })
+        .await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Regression: Relay generation supersession on an **active primary** promotes the new
+/// generation on BOTH client and server BEFORE retiring the superseded older generation,
+/// and a failed `open_replacement` under no credit preserves the working older generation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_generation_supersession_on_active_primary_and_no_credit_preservation() {
+    timeout(TEST_TIMEOUT, async {
+        let relay_g1 = RouteOwner::Relay {
+            association_id: 140,
+            generation: 1,
+        };
+        let relay_g2 = RouteOwner::Relay {
+            association_id: 140,
+            generation: 2,
+        };
+
+        // --- Part A: No credit must preserve working active Relay gen 1 (never false-fence) ---
+        let mut no_credit = LiveH3MultipathRig::start(
+            3,
+            fast_config_no_spare(2),
+            relay_g1, // Active primary IS Relay gen 1!
+            &[(1, RouteOwner::Direct), (2, relay_g2)],
+        )
+        .await;
+        // Occupy slot 2 with an unreached validation path so 0 slots remain.
+        no_credit.router.cut_both(1);
+        let _ = no_credit
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                no_credit.router.addr(1),
+            ))
+            .await
+            .unwrap();
+
+        let err = no_credit
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(relay_g2, no_credit.router.addr(2)),
+                true,
+            )
+            .await
+            .expect_err("open_replacement must fail with NoReplacementCredit");
+        assert!(matches!(
+            err,
+            MultipathError::NoReplacementCredit {
+                error: PathError::MaxPathIdReached,
+                ..
+            }
+        ));
+        // Active Relay gen 1 MUST still be primary, permitted, unfenced, and carrying HTTP/3!
+        let snap = no_credit.client_coord.snapshot().await.unwrap();
+        assert!(snap.fresh_recovery.is_none());
+        assert_eq!(snap.active_primary, Some(PathId::ZERO));
+        assert!(
+            snap.routes
+                .iter()
+                .any(|r| r.path_id == PathId::ZERO && r.permitted && !r.superseded)
+        );
+        no_credit
+            .read_next_revisions(4, Duration::from_secs(2))
+            .await;
+        drop(no_credit);
+
+        // --- Part B: With credit, opening Relay gen 2 promotes gen 2 on BOTH ends BEFORE
+        // retiring active primary Relay gen 1, leaving zero unpromoted-backup deadlock! ---
+        let mut rig = LiveH3MultipathRig::start(
+            3,
+            fast_config(4),
+            relay_g1, // Active primary IS Relay gen 1!
+            &[(1, relay_g2), (2, relay_g1)],
+        )
+        .await;
+
+        let (g2_route, g2_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay_g2, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(g2_path, pid(1));
+
+        // Both client AND server must have promoted Relay gen 2 (Path 1) AND retired gen 1 (Path 0)!
+        wait_async_until(Duration::from_secs(2), || {
+            let cc = rig.client_coord.clone();
+            let sc = rig.server_coord.clone();
+            async move {
+                let cs = cc.snapshot().await.unwrap();
+                let ss = sc.snapshot().await.unwrap();
+                cs.active_primary == Some(pid(1))
+                    && ss.active_primary == Some(pid(1))
+                    && cs.routes.iter().any(|r| {
+                        r.path_id == PathId::ZERO
+                            && matches!(r.role, PathRole::Retiring | PathRole::Retired)
+                    })
+                    && ss.routes.iter().any(|r| {
+                        r.path_id == PathId::ZERO
+                            && matches!(r.role, PathRole::Retiring | PathRole::Retired)
+                    })
+            }
+        })
+        .await;
+
+        let _ = g2_route;
+        let frames_before = rig.server_stream_frames(pid(1));
+        rig.read_next_revisions(5, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(1)) > frames_before);
+
+        // Stale gen 1 is now rejected!
+        assert_eq!(
+            rig.client_coord
+                .open_standby(RouteDescriptor::from_remote(relay_g1, rig.router.addr(2)))
+                .await
+                .unwrap_err(),
+            MultipathError::StaleRelayGeneration {
+                association_id: 140,
+                offered: 1,
+                minimum: 2,
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Regression:
+/// - Client `on_remote_status` handles `Available(new)` arriving BEFORE `Backup(old)` on
+///   active primary, coordinating onto `new` as soon as `Backup(old)` arrives.
+/// - Server `handle_policy_cut` promotes a sole remaining permitted survivor even if it was
+///   previously marked `Suspect`, rather than leaving `active_primary` unset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordered_remote_status_and_server_sole_suspect_survivor_policy_cut() {
+    timeout(TEST_TIMEOUT, async {
+        let relay = RouteOwner::Relay {
+            association_id: 150,
+            generation: 1,
+        };
+        // Give the server a shorter silence timeout than the client so Part B deterministically
+        // lets the server mark Path 1 `Suspect` before the client's silence timer fires.
+        let client_cfg = fast_config(4)
+            .with_timings(fast_timings().with_suspect_silence_timeout(Duration::from_millis(500)));
+        let server_cfg = fast_config(4)
+            .with_timings(fast_timings().with_suspect_silence_timeout(Duration::from_millis(90)));
+        let mut rig = LiveH3MultipathRig::start_with_configs(
+            3,
+            client_cfg,
+            server_cfg,
+            RouteOwner::Direct,
+            &[(1, relay)],
+        )
+        .await;
+
+        let (_standby_route, standby_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(standby_path, pid(1));
+
+        // Part A: Server announces `Available(1)` FIRST while Path 0 is still healthy
+        // (client stays on Path 0 because Path 0 is not demoted/unhealthy yet), THEN server
+        // announces `Backup(0)` -> client MUST immediately coordinate onto Path 1!
+        rig.server_conn
+            .path(pid(1))
+            .unwrap()
+            .announce_status(PathStatus::Available)
+            .unwrap();
+        wait_async_until(Duration::from_secs(2), || {
+            let cc = rig.client_coord.clone();
+            async move {
+                cc.snapshot()
+                    .await
+                    .unwrap()
+                    .routes
+                    .iter()
+                    .any(|r| r.path_id == pid(1) && r.remote_status == Some(PathStatus::Available))
+            }
+        })
+        .await;
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO),
+            "client must stay on healthy Path 0 until server demotes Path 0"
+        );
+
+        rig.server_conn
+            .path(PathId::ZERO)
+            .unwrap()
+            .announce_status(PathStatus::Backup)
+            .unwrap();
+        wait_async_until(Duration::from_secs(2), || {
+            let cc = rig.client_coord.clone();
+            async move { cc.snapshot().await.unwrap().active_primary == Some(pid(1)) }
+        })
+        .await;
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+
+        // Part B: Cut Path 1 temporarily so server marks Path 1 Suspect & fails back to Path 0,
+        // then restore Path 1 and cut Direct (`PolicyCut::DisableDirect`) on server while Path 1
+        // is the sole remaining permitted (Suspect) survivor: server MUST promote Path 1!
+        rig.router.cut_both(1);
+        wait_async_until(Duration::from_secs(3), || {
+            let sc = rig.server_coord.clone();
+            async move {
+                let s = sc.snapshot().await.unwrap();
+                s.active_primary == Some(PathId::ZERO)
+                    && s.routes
+                        .iter()
+                        .any(|r| r.path_id == pid(1) && r.role == PathRole::Suspect)
+            }
+        })
+        .await;
+        rig.router.restore_both(1);
+
+        let cut = rig
+            .server_coord
+            .apply_policy_cut(PolicyCut::DisableDirect)
+            .await
+            .unwrap();
+        assert!(cut.fresh_recovery.is_none());
+        assert_eq!(
+            cut.active_primary,
+            Some(pid(1)),
+            "server must promote sole remaining permitted survivor even when marked Suspect"
+        );
+        let _ = rig
+            .client_coord
+            .apply_policy_cut(PolicyCut::DisableDirect)
+            .await
+            .unwrap();
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Regression:
+/// - Revalidation timeout cancels the in-flight `PATH_CHALLENGE` probe (`is_probing == false`)
+///   so `PathTimer::PathChallengeLost` and `unconfirmed_challenges` never leak.
+/// - Non-ack-eliciting `ACK`-only packets on a quiet healthy path NEVER trigger false
+///   suspect silence or failover even when `probe_interval >= suspect_silence_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revalidation_timeout_cancels_path_probe_and_ack_only_packets_never_trigger_false_silence()
+{
+    timeout(TEST_TIMEOUT, async {
+        // Configure `probe_interval (450 ms) > suspect_silence_timeout (90 ms)` to catch
+        // any false trigger from ACK-only packets sent in response to server STREAM frames!
+        let timings = MultipathTimings::default()
+            .with_suspect_silence_timeout(Duration::from_millis(90))
+            .with_probe_interval(Duration::from_millis(450))
+            .with_poll_tick(Duration::from_millis(15))
+            .with_validation_timeout(Duration::from_millis(500))
+            .with_revalidation_timeout(Duration::from_millis(200))
+            .with_initial_rtt(Duration::from_millis(15));
+        let cfg = MultipathConfig::default().with_timings(timings);
+
+        let relay = RouteOwner::Relay {
+            association_id: 160,
+            generation: 1,
+        };
+        let mut rig = LiveH3MultipathRig::start(2, cfg, RouteOwner::Direct, &[(1, relay)]).await;
+
+        let (standby_route, _) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+            .await
+            .unwrap();
+
+        // Part A: Client sends zero application data while server streams HTTP/3 revisions
+        // continuously for > 3x suspect_silence_timeout (300 ms). Client emits many ACK-only
+        // packets (`udp_tx_datagrams` increases), yet ZERO false failover occurs!
+        let tx_before = rig
+            .client_conn
+            .path_progress(PathId::ZERO)
+            .unwrap()
+            .udp_tx_datagrams;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            rig.read_next_revisions(2, Duration::from_secs(1)).await;
+        }
+        let prog = rig.client_conn.path_progress(PathId::ZERO).unwrap();
+        assert!(
+            prog.udp_tx_datagrams > tx_before,
+            "client must have transmitted ACK-only packets while receiving stream"
+        );
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO),
+            "ACK-only packets must never trigger false silence failover"
+        );
+        assert_eq!(
+            rig.server_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+
+        // Part B: Switch to Path 1, cut Path 0, let `revalidate_and_switch_back` time out,
+        // and verify the `PATH_CHALLENGE` probe is cancelled (`is_probing == false`)!
+        rig.client_coord.promote_route(standby_route).await.unwrap();
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(pid(1)) }
+        })
+        .await;
+
+        rig.router.cut_both(0);
+        let err = rig
+            .client_coord
+            .revalidate_and_switch_back(rig.initial_route_id)
+            .await
+            .expect_err("revalidation on dead path must time out");
+        assert!(matches!(err, MultipathError::ValidationFailed { .. }));
+
+        let after_timeout = rig.client_conn.path_progress(PathId::ZERO).unwrap();
+        assert!(
+            !after_timeout.is_probing,
+            "revalidation timeout must cancel PATH_CHALLENGE probe and PathChallengeLost timer"
+        );
+    })
+    .await
+    .expect("test timed out");
 }

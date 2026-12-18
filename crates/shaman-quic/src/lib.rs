@@ -41,7 +41,7 @@ pub use multipath::{
     MultipathError, MultipathEvent, MultipathSnapshot, MultipathTimings, PathRole, PolicyCut,
     PolicyCutOutcome, PromotionReason, RESERVED_REPLACEMENT_PATHS, RetireReason, RouteDescriptor,
     RouteId, RouteOwner, RoutePolicy, RoutePreference, ServerMultipathCoordinator,
-    ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry,
+    ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry, StaleRelayGeneration,
 };
 pub use tls::{
     QuicCipherSuitePolicy, QuicHandshakeData, QuicOpeningFlightPadding, QuicPinnedClient,

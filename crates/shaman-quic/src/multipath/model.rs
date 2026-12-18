@@ -133,6 +133,15 @@ impl Default for RoutePolicy {
     }
 }
 
+/// Details of a rejected relay generation that fell behind the association's monotonic
+/// minimum permitted generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaleRelayGeneration {
+    pub association_id: u64,
+    pub offered: u64,
+    pub minimum: u64,
+}
+
 impl RoutePolicy {
     /// Returns `true` when `owner` is currently permitted under this policy.
     pub fn is_permitted(&self, owner: RouteOwner) -> bool {
@@ -154,8 +163,8 @@ impl RoutePolicy {
     }
 
     /// Checks whether `owner` violates the minimum generation recorded for its relay
-    /// association, returning `Some(minimum_generation)` when stale.
-    pub fn stale_relay_minimum(&self, owner: RouteOwner) -> Option<(u64, u64, u64)> {
+    /// association, returning [`StaleRelayGeneration`] when stale.
+    pub fn stale_relay_minimum(&self, owner: RouteOwner) -> Option<StaleRelayGeneration> {
         let RouteOwner::Relay {
             association_id,
             generation,
@@ -163,8 +172,12 @@ impl RoutePolicy {
         else {
             return None;
         };
-        let &min_gen = self.min_relay_generation.get(&association_id)?;
-        (generation < min_gen).then_some((association_id, generation, min_gen))
+        let &minimum = self.min_relay_generation.get(&association_id)?;
+        (generation < minimum).then_some(StaleRelayGeneration {
+            association_id,
+            offered: generation,
+            minimum,
+        })
     }
 
     /// Advances the minimum permitted generation for `association_id` monotonically,
@@ -420,6 +433,12 @@ pub enum MultipathError {
         offered: u64,
         minimum: u64,
     },
+    /// Opening a non-replacement standby path would consume the reserved spare slot(s)
+    /// while healthy survivors exist.
+    ReservedSpareProtected {
+        reserved_spare_paths: u32,
+        capacity: MultipathCapacity,
+    },
     /// No usable replacement path ID or peer CID credit is available.
     NoReplacementCredit {
         error: PathError,
@@ -455,6 +474,14 @@ impl fmt::Display for MultipathError {
             } => write!(
                 f,
                 "stale relay generation {offered} for association {association_id} (minimum {minimum})"
+            ),
+            Self::ReservedSpareProtected {
+                reserved_spare_paths,
+                capacity,
+            } => write!(
+                f,
+                "standby open refused to preserve {reserved_spare_paths} reserved spare replacement path(s) (usable_with_cid={})",
+                capacity.usable_replacement_paths
             ),
             Self::NoReplacementCredit { error, capacity } => write!(
                 f,
@@ -505,7 +532,14 @@ mod tests {
         assert!(policy.is_permitted(gen1));
         policy.advance_relay_generation(7, 2);
         assert!(!policy.is_permitted(gen1));
-        assert_eq!(policy.stale_relay_minimum(gen1), Some((7, 1, 2)));
+        assert_eq!(
+            policy.stale_relay_minimum(gen1),
+            Some(StaleRelayGeneration {
+                association_id: 7,
+                offered: 1,
+                minimum: 2,
+            })
+        );
         assert!(policy.is_permitted(gen2));
         assert!(policy.is_permitted(other_assoc));
 

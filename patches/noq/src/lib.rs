@@ -65,12 +65,11 @@ pub use proto::{
     ClosedStream, ConfigError, ConnectError, ConnectionClose, ConnectionError, ConnectionId,
     ConnectionIdGenerator, ConnectionStats, DecryptedInitial, Dir, EcnCodepoint, EndpointConfig,
     FourTuple, FrameStats, FrameType, IdleTimeout, InvalidCid, MtuDiscoveryConfig,
-    MultipathCapacity, MultipathNotNegotiated, NetworkChangeHint, NoneTokenLog, NoneTokenStore,
-    PathError, PathEvent, PathId, PathProgress, PathStats, PathStatus, PreValidationBudget,
-    ServerConfig, SetPathStatusError, Side, StdSystemTime, StreamAffinity, StreamId, TimeSource,
-    TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
-    TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, congestion,
-    crypto,
+    MultipathCapacity, NetworkChangeHint, NoneTokenLog, NoneTokenStore, PathError, PathEvent,
+    PathId, PathProgress, PathStats, PathStatus, PreValidationBudget, ServerConfig,
+    SetPathStatusError, Side, StdSystemTime, StreamAffinity, StreamId, TimeSource, TokenLog,
+    TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig, TransportErrorCode,
+    UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, congestion, crypto,
 };
 #[cfg(feature = "qlog")]
 pub use proto::{QlogConfig, QlogFactory, QlogFileFactory};

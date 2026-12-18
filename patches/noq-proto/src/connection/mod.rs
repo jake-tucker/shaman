@@ -1028,6 +1028,20 @@ impl Connection {
         Ok(())
     }
 
+    /// Cancels any in-flight on-path `PATH_CHALLENGE` revalidation probe on `path_id`,
+    /// clearing unconfirmed challenges and stopping `PathTimer::PathChallengeLost`.
+    pub fn cancel_path_probe(&mut self, now: Instant, path_id: PathId) -> Result<(), ClosedPath> {
+        if self.abandoned_paths.contains(&path_id) {
+            return Err(ClosedPath { _private: () });
+        }
+        let path = self.path_mut(path_id).ok_or(ClosedPath { _private: () })?;
+        path.reset_on_path_challenges();
+        let qlog = self.qlog.with_time(now);
+        self.timers
+            .stop(Timer::PerPath(path_id, PathTimer::PathChallengeLost), qlog);
+        Ok(())
+    }
+
     /// Returns a snapshot of multipath path-ID and peer-CID replacement capacity, or
     /// `None` if multipath has not been negotiated.
     pub fn multipath_capacity(&self) -> Option<MultipathCapacity> {
@@ -1084,18 +1098,24 @@ impl Connection {
         let path_state = self.paths.get(&path_id)?;
         let stats = self.path_stats.get(path_id).unwrap_or_default();
         let pns = self.spaces[SpaceId::Data].number_spaces.get(&path_id);
+        let largest_ack_eliciting_sent = pns.and_then(|space| {
+            space
+                .time_of_last_ack_eliciting_packet
+                .map(|_| space.largest_ack_eliciting_sent)
+        });
         Some(PathProgress {
             validated: path_state.data.validated,
             abandoned: self.abandoned_paths.contains(&path_id),
             local_status: path_state.data.local_status(),
             remote_status: path_state.data.remote_status(),
             largest_acked_packet: pns.and_then(|space| space.largest_acked_packet_pn),
-            next_packet_number: pns.map_or(0, |space| space.next_packet_number),
+            largest_ack_eliciting_sent,
             in_flight_ack_eliciting: path_state.data.in_flight.ack_eliciting,
             udp_rx_datagrams: stats.udp_rx.datagrams,
             udp_tx_datagrams: stats.udp_tx.datagrams,
             lost_packets: stats.lost_packets,
             on_path_responses: path_state.data.on_path_responses,
+            is_probing: path_state.data.is_validating_path(),
         })
     }
 
@@ -7064,6 +7084,35 @@ impl Connection {
         }
 
         // PATH_STATUS_AVAILABLE & PATH_STATUS_BACKUP
+        // Allow a validated Backup path to transmit its own pending PATH_STATUS_* control
+        // frame directly on itself so validation/status confirmation reaches the peer even
+        // when the prior primary path has silently failed, without allowing app data on Backup.
+        if space_id == SpaceId::Data
+            && !scheduling_info.is_abandoned
+            && scheduling_info.can_send_data
+            && !scheduling_info.status_allows_data
+            && frame::PathStatusAvailable::SIZE_BOUND <= builder.frame_space_remaining()
+            && space.pending.path_status.remove(&path_id)
+        {
+            let path = &self.paths.get(&path_id).expect("known path").data;
+            let seq = path.status.seq();
+            match path.local_status() {
+                PathStatus::Available => {
+                    let frame = frame::PathStatusAvailable {
+                        path_id,
+                        status_seq_no: seq,
+                    };
+                    builder.write_frame(frame, stats);
+                }
+                PathStatus::Backup => {
+                    let frame = frame::PathStatusBackup {
+                        path_id,
+                        status_seq_no: seq,
+                    };
+                    builder.write_frame(frame, stats);
+                }
+            }
+        }
         while space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
@@ -7672,6 +7721,16 @@ impl Connection {
     /// may need to be sent.
     fn can_send_1rtt(&self, path_id: PathId, max_size: usize) -> SendableFrames {
         let network_path = self.path_data(path_id).network_path;
+        let has_own_path_status = self.is_multipath_negotiated()
+            && !self.abandoned_paths.contains(&path_id)
+            && self
+                .paths
+                .get(&path_id)
+                .is_some_and(|path| path.data.validated)
+            && self.spaces[SpaceId::Data]
+                .pending
+                .path_status
+                .contains(&path_id);
         let probing_frames = self
             .paths
             .get(&path_id)
@@ -7679,7 +7738,8 @@ impl Connection {
             || self.spaces[SpaceKind::Data]
                 .number_spaces
                 .get(&path_id)
-                .is_some_and(|pns| pns.pending_path_responses.has_pending_on_path(network_path));
+                .is_some_and(|pns| pns.pending_path_responses.has_pending_on_path(network_path))
+            || has_own_path_status;
         let space_specific = self.streams.can_send_sticky_stream_data(path_id);
 
         // Stream control frames are checked in PacketSpace::can_send, only check data here.

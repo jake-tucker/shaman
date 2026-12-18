@@ -1178,8 +1178,8 @@ pub struct PathProgress {
     pub remote_status: Option<PathStatus>,
     /// Largest 1-RTT packet number acknowledged on this path.
     pub largest_acked_packet: Option<u64>,
-    /// Next 1-RTT packet number to be sent on this path (equals total 1-RTT packets sent).
-    pub next_packet_number: u64,
+    /// Largest 1-RTT ack-eliciting packet number sent on this path, if any.
+    pub largest_ack_eliciting_sent: Option<u64>,
     /// Count of ack-eliciting packets currently in flight on this path.
     pub in_flight_ack_eliciting: u64,
     /// Number of UDP datagrams received on this path.
@@ -1190,6 +1190,23 @@ pub struct PathProgress {
     pub lost_packets: u64,
     /// Number of valid on-path `PATH_RESPONSE` frames received on this path.
     pub on_path_responses: u64,
+    /// Whether an on-path `PATH_CHALLENGE` probe is currently active on this path.
+    pub is_probing: bool,
+}
+
+impl PathProgress {
+    /// Returns `true` when at least one ack-eliciting 1-RTT packet sent on this path
+    /// has not yet been acknowledged (ignoring non-ack-eliciting `ACK`-only packets).
+    pub const fn has_unacked_ack_eliciting(&self) -> bool {
+        if self.in_flight_ack_eliciting > 0 {
+            return true;
+        }
+        match (self.largest_ack_eliciting_sent, self.largest_acked_packet) {
+            (Some(sent), Some(acked)) => sent > acked,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
 }
 
 /// The QUIC-MULTIPATH path status

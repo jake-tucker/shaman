@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod model;
 mod server;
+mod shared;
 
 pub use client::{ClientMultipathCoordinator, ClientMultipathDriver, ClientMultipathHandle};
 pub use config::{
@@ -17,7 +18,7 @@ pub use config::{
 pub use model::{
     FreshRecoveryNeed, FreshRecoveryReason, ManagedRouteSnapshot, MultipathError, MultipathEvent,
     MultipathSnapshot, PathRole, PolicyCut, PolicyCutOutcome, PromotionReason, RetireReason,
-    RouteDescriptor, RouteId, RouteOwner, RoutePolicy, RoutePreference,
+    RouteDescriptor, RouteId, RouteOwner, RoutePolicy, RoutePreference, StaleRelayGeneration,
 };
 pub use server::{
     ServerMultipathCoordinator, ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry,

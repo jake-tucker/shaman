@@ -208,6 +208,14 @@ impl Path {
             .probe_path(self.id())
     }
 
+    /// Cancels any in-flight on-path `PATH_CHALLENGE` probe on this path, stopping its
+    /// retry timer and clearing unconfirmed challenge state.
+    pub fn cancel_probe(&self) -> Result<(), ClosedPath> {
+        let mut state = self.conn.lock_and_wake("cancel path probe");
+        let now = state.runtime.now();
+        state.inner.cancel_path_probe(now, self.id())
+    }
+
     /// Returns the [`PathStats`] for this path.
     pub fn stats(&self) -> PathStats {
         // The `expect` is safe:

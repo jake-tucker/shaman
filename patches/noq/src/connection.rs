@@ -4,7 +4,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroUsize,
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -32,9 +32,9 @@ use crate::{
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, FourTuple,
-    MultipathCapacity, MultipathNotNegotiated, PathError, PathEvent, PathId, PathProgress,
-    PathStats, PathStatus, Side, StreamEvent, StreamId, TransportError, TransportErrorCode,
-    congestion::Controller, n0_nat_traversal,
+    MultipathCapacity, PathError, PathEvent, PathId, PathProgress, PathStats, PathStatus, Side,
+    StreamEvent, StreamId, TransportError, TransportErrorCode, congestion::Controller,
+    n0_nat_traversal,
 };
 
 /// In-progress connection attempt future
@@ -1005,13 +1005,6 @@ impl Connection {
     /// Returns all currently known path IDs (open or draining) on this connection.
     pub fn path_ids(&self) -> Vec<PathId> {
         self.0.lock_without_waking("path_ids").inner.paths()
-    }
-
-    /// Modifies the maximum number of concurrent multipath paths allowed on this connection.
-    pub fn set_max_concurrent_paths(&self, count: NonZeroU32) -> Result<(), MultipathNotNegotiated> {
-        let mut conn = self.0.lock_and_wake("set_max_concurrent_paths");
-        let now = conn.runtime.now();
-        conn.inner.set_max_concurrent_paths(now, count)
     }
 
     /// Registers one address at which this endpoint might be reachable

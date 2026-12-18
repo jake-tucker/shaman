@@ -145,7 +145,8 @@ Only eleven files are modified (`config/transport.rs`, `crypto.rs`, `crypto/rust
    - Queued `pending.path_status` in `open_path` whenever `local_update(initial_status)` changes from `Available` to `Backup`, and made `PathStatusState::remote_update` return `bool` so `on_path_status` drops stale/reordered `PATH_STATUS_*` frames instead of emitting stale `PathEvent::RemoteStatus`.
    - Handled `Frame::PathAbandon` for valid unopened path IDs (`path_id <= local_max_path_id`, not in `paths` or `abandoned_paths`) by recording abandonment, echoing `PATH_ABANDON`, retiring unused local CIDs/reset tokens, and advancing `MAX_PATH_ID` + issuing new CIDs (without emitting spurious `PathEvent::Abandoned`).
    - Updated `on_loss_detection_timeout` so when a demoted `PathStatus::Backup` path hits PTO in `SpaceId::Data` while another validated `Available` path exists (`!status_allows_data`), unacknowledged in-flight packets on the demoted path are declared lost via `handle_lost_packets`, immediately retransmitting stuck `STREAM` and control frames over the active path without discarding the backup path.
-   - Added `MultipathCapacity`, `PathProgress`, `PathStatusState::{with_initial, announce}`, `PathData::on_path_responses`, and `Connection::{announce_path_status, probe_path, multipath_capacity, path_progress}`.
+   - Allowed a validated `Backup` path to transmit its own pending `PATH_STATUS_*` control frame directly (`can_send_1rtt` / `populate_packet`) without enabling application data on `Backup`, so server-side validation confirmation reaches the client even when a prior primary has silently failed.
+   - Added `MultipathCapacity`, `PathProgress` (including `largest_ack_eliciting_sent`, `is_probing`, and `has_unacked_ack_eliciting`), `PathStatusState::{with_initial, announce}`, `PathData::on_path_responses`, and `Connection::{announce_path_status, probe_path, cancel_path_probe, multipath_capacity, path_progress}`.
 
 ### Regression coverage
 
@@ -160,7 +161,7 @@ Covered in `crates/shaman-quic/tests/`:
 - All 10 tests in `suspended_signing_and_admission.rs`
 - All 14 tests in `pre_validation_budget_and_loss.rs` (3×1,200 opening target with/without Retry, 7,248-byte regression / 7,200 & 10,800 caps, eligible inner byte counting excluding relay framing/login/echo/corrupt/duplicate/spoofed, discarded mismatched-SCID & rejected `TransportError` packets, multi-`PATH_CHALLENGE` single-packet off-path credit, smaller eligible counts and changed-address migration, Retry per-arrival screening before expensive work, individual flight loss + 24-seed loss/delay/reordering + deadlock recovery, failed-send reservation release including uncharged off-path non-release on same 4-tuple and idempotency, cancellation, and real UDP loopback)
 - `h3_streams_and_cancellation::locally_reset_streams_do_not_leak_noq_stopped_watchers`
-- All 9 tests in `multipath_coordination.rs` (3-slot vs 4th-spare reservation + peer CID exhaustion vs path-ID headroom, retiring dead/unreached routes + 6-round replenishment without reusing retired IDs or abandoning validated survivors, silent downlink/uplink/two-way failure coordination independently of agent output, on-path revalidation for switch-back + new tuple handoff, both-ends validation gate + late validation rejection, distinct relay generations + server/client policy cuts + `PeerRemoved`/`ServingShutdown`, and total-loss explicit `FreshRecoveryNeed`)
+- All 15 tests in `multipath_coordination.rs` (3-slot vs 4th-spare reservation, `open_standby` spare protection vs `open_replacement`, peer CID exhaustion vs path-ID headroom, retiring dead/unreached routes + 6-round replenishment without reusing retired IDs or abandoning validated survivors, silent downlink/uplink/two-way failure coordination independently of agent output, organic primary-doubt standby probing, ACK-only no-false-silence control, on-path revalidation + probe-timer cancellation on timeout + new tuple handoff, both-ends validation gate + emergency non-premature promotion + `AllRoutesLostValidationFailed` + late validation rejection, active-primary relay generation supersession + no-credit preservation, reordered `RemoteStatus` failover, server sole-suspect survivor policy cut, `PeerRemoved`/`ServingShutdown`, and total-loss explicit `FreshRecoveryNeed`)
 
 ### Conditions for retiring this patch
 
@@ -189,7 +190,7 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from `crates/shaman-q
 1. **Async crypto polling (#1182):** In stock `noq 1.7.0`, `ConnectionDriver::poll` drives `process_conn_events`, `drive_transmit`, `drive_timer`, `forward_endpoint_events`, and `forward_app_events`, but never polls `proto::Connection` for asynchronous crypto handshake progress with the driver task's `Context`. Without polling `conn.inner.poll_crypto(now, cx)` in `ConnectionDriver::poll`, a suspended TLS signing job cannot register the connection driver's waker or advance handshake transmission/completion upon scheduler wakeup.
 2. **Failed-send reservation release and cancellation cleanup (#1183):** In stock `noq 1.7.0`, when a custom `UdpSender::poll_send` (such as a simulated or relayed packet route) returns `Poll::Ready(Err(_))`, `State::drive_transmit` propagates the error out of `ConnectionDriver`, killing the driver permanently without releasing the failed transmit's pre-validation anti-amplification reservation. Likewise, closing a connection while `buffered_transmit` is held retains an obsolete pre-close reservation instead of freeing budget for `CONNECTION_CLOSE`.
 3. **Bounded `State::stopped` watcher cleanup on locally reset streams (#1184):** In stock `noq 1.7.0`, `SendStream::stopped()` inserts an `Arc<Notify>` into `State::stopped` that is only removed on `StreamEvent::Finished`/`Stopped` or connection close, never on local `SendStream::reset()`. Locally reset streams (handler errors, header timeouts, `GOAWAY` rejections, cancelled uploads) therefore leak entries in `State::stopped` for the connection lifetime, and calling `stopped()` on an already-terminal stream inserts an orphan entry.
-4. **Multipath capacity, progress, probing, and status announcement wrappers (#1186):** Stock `noq 1.7.0` does not expose `noq-proto`'s `multipath_capacity`, `path_progress`, `path_ids`, `set_max_concurrent_paths`, `remote_status`, `announce_path_status`, or `probe_path` on `noq::Connection` / `noq::Path`, and `Path::close` passed wall-clock `Instant::now()` instead of `state.runtime.now()`.
+4. **Multipath capacity, progress, probing, and status announcement wrappers (#1186):** Stock `noq 1.7.0` does not expose `noq-proto`'s `multipath_capacity`, `path_progress`, `path_ids`, `remote_status`, `announce_path_status`, `probe_path`, or `cancel_path_probe` on `noq::Connection` / `noq::Path`, and `Path::close` passed wall-clock `Instant::now()` instead of `state.runtime.now()`.
 
 ### Exact narrow diff
 
@@ -199,15 +200,15 @@ Only four files are modified:
    - In `ConnectionDriver::poll`, added `let now = conn.runtime.now(); let mut keep_going = conn.inner.poll_crypto(now, cx);` immediately after `process_conn_events` and before `drive_transmit(cx)`.
    - In `State::drive_transmit`, handled `Poll::Ready(Err(e))` by calling `self.inner.on_transmit_failed(now, &t)`, logging the transient send failure, and returning `Ok(false)` so the connection driver stays alive and retransmissions progress within the restored pre-validation budget.
    - In `State::close`, released any unsent `self.buffered_transmit` via `self.inner.on_transmit_failed(now, &t)` before closing.
-   - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, `Connection::stopped_watcher_count`, `Connection::multipath_capacity`, `Connection::path_progress`, `Connection::path_ids`, and `Connection::set_max_concurrent_paths`.
+   - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, `Connection::stopped_watcher_count`, `Connection::multipath_capacity`, `Connection::path_progress`, and `Connection::path_ids`.
 2. `patches/noq/src/path.rs`:
-   - Added `Path::{announce_status, remote_status, progress, probe}` and updated `Path::close` to use `state.runtime.now()`.
+   - Added `Path::{announce_status, remote_status, progress, probe, cancel_probe}` and updated `Path::close` to use `state.runtime.now()`.
 3. `patches/noq/src/send_stream.rs`:
    - In `SendStream::reset`, removed `self.stream` from `conn.blocked_writers` and `conn.stopped` and woke any awaiting `Stopped` futures via `notify_waiters()`.
    - In `SendStream::stopped`, skipped inserting into `conn.stopped` when `send_stream_stopped` already reports a terminal state (`ClosedStream`, peer `Stopped`, or connection error).
    - In `SendStream::drop`, cleaned up any residual `conn.stopped` entry on `FinishError::Stopped` or `FinishError::ClosedStream`.
 4. `patches/noq/src/lib.rs`:
-   - Re-exported `proto::{MultipathCapacity, MultipathNotNegotiated, PathProgress, PreValidationBudget}`.
+   - Re-exported `proto::{MultipathCapacity, PathProgress, PreValidationBudget}`.
 
 ### Regression coverage
 
@@ -228,7 +229,7 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crate
 - `cancellation_while_unvalidated_and_backpressured_releases_reservations_and_slots`
 - `direct_udp_loopback_completes_with_3_datagram_target_2_datagram_extra_rtt_and_retry`
 - `locally_reset_streams_do_not_leak_noq_stopped_watchers`
-- All 9 tests in `multipath_coordination.rs`
+- All 15 tests in `multipath_coordination.rs`
 
 ### Conditions for retiring this patch
 

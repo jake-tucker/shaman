@@ -223,6 +223,11 @@ impl MultipathConfig {
 
     pub fn validate(&self) -> Result<(), MultipathConfigError> {
         self.timings.validate()?;
+        if self.reserved_spare_paths >= self.max_concurrent_paths.get() {
+            return Err(MultipathConfigError {
+                reason: "reserved_spare_paths must be less than max_concurrent_paths".into(),
+            });
+        }
         if self.channel_capacity == 0 {
             return Err(MultipathConfigError {
                 reason: "channel_capacity must be non-zero".into(),
@@ -295,5 +300,10 @@ mod tests {
 
         let bad_routes = MultipathConfig::default().with_max_managed_routes(3);
         assert!(bad_routes.validate().is_err());
+
+        let bad_spare = MultipathConfig::default()
+            .with_max_concurrent_paths(NonZeroU32::new(3).unwrap())
+            .with_reserved_spare_paths(3);
+        assert!(bad_spare.validate().is_err());
     }
 }
