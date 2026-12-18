@@ -511,7 +511,7 @@ impl Drop for DriverLifecycleGuard {
 /// Cloneable handle to one freshly authenticated HTTP/3 pairing connection.
 #[derive(Clone)]
 pub struct H3PairingConnection {
-    enrolled_client: Option<Fingerprint>,
+    pub(crate) enrolled_client: Option<Fingerprint>,
     paths: Option<crate::packet::ClientPaths>,
     h3: H3Client,
     server_facts: CompletedQuicServerFacts,

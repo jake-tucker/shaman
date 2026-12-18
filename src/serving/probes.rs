@@ -49,17 +49,27 @@ pub(super) async fn coordinate(
     let available = || {
         controller.address().is_some()
             && controller.advertised_udp_listener().is_some()
-            && supported(
-                state.protocol.version,
-                &controller.transport_support.borrow(),
-            )
+            && state.protocol.version >= VERSION
+            && (paths
+                .as_ref()
+                .is_some_and(|paths| paths.can_respond() || paths.probe_owner().is_some())
+                || supported(
+                    state.protocol.version,
+                    &controller.transport_support.borrow(),
+                ))
     };
     if !available() || shaman_pairing::stated_version(request.headers()).is_none_or(|v| v < VERSION)
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let owner = match paths {
-        Some(paths) => paths.probe_owner(),
+    let Some(server) = controller.current_serving_pin() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let owner = match &paths {
+        Some(paths) => {
+            paths.prepare_responder(pin, server);
+            paths.probe_owner()
+        }
         None => owner.map(|extension| extension.0),
     };
     let Some(owner) = owner else {
@@ -78,9 +88,6 @@ pub(super) async fn coordinate(
     if !available() || !controller.is_enrolled_peer(pin) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(server) = controller.current_serving_pin() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
     let mut probes = owner.lock().unwrap();
     if probes.matches(pin, server)
         && let Some(answer) =

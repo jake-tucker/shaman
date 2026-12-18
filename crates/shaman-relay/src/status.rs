@@ -43,9 +43,10 @@ pub(crate) fn snapshot(relay: &Relay, listen: SocketAddr) -> Value {
         },
         "udp": {
             "endpoint": packets.udp_endpoint,
+            "advertised": packets.advertised,
             "last_data_from":{"joining":packets.last_udp[0],"serving":packets.last_udp[1]},
-            "validation": if packets.udp_endpoint.is_some() {"per_leg"}else{"disabled"},
-            "fallback": if packets.udp_endpoint.is_some() {"websocket"}else{"disabled"},
+            "validation": if packets.udp_endpoint.is_some() {"per_leg"}else if packets.advertised.is_some() {"degraded"}else{"disabled"},
+            "fallback": if packets.advertised.is_some() {"websocket"}else{"disabled"},
         },
         "traffic":relay.connection_log.status(),
         "pressure":load,
@@ -118,10 +119,13 @@ pub async fn status(database: &Path, json: bool) -> Result<String> {
     let legs = &s["websocket_legs"];
     let udp = &s["udp"];
     let udp_status = match udp["endpoint"].as_str() {
+        None if udp["advertised"].is_string() => "UDP degraded, using WebSocket".to_string(),
         None => "UDP endpoint, validation and fallback  disabled".to_string(),
         Some(addr) => format!(
-            "UDP at {addr}, last data received over UDP from {} joining, {} serving",
-            udp["last_data_from"]["joining"], udp["last_data_from"]["serving"]
+            "UDP at {addr}, last data received over UDP from {} joining, {} serving, advertised {}, per-leg validation with WebSocket fallback",
+            udp["last_data_from"]["joining"],
+            udp["last_data_from"]["serving"],
+            udp["advertised"].as_str().unwrap_or_default()
         ),
     };
     let traffic = &s["traffic"];
@@ -150,7 +154,7 @@ pub async fn status(database: &Path, json: bool) -> Result<String> {
         Completed joins  {outcomes}\n\
         Log slots available  {} of {} (failed {})\n\
         Limits  {} connections, {} joins per account, {} pending per destination\n\
-        Connections shed  {}\n\
+        Connections shed  {}, UDP datagrams shed  {}\n\
         Joins  {} capped, {} busy, {} timed out\n\
         Proofs  {} invalid, {} waiting, {} shed, {} timed out",
         s["listen"].as_str().context("missing listen address")?,
@@ -174,6 +178,7 @@ pub async fn status(database: &Path, json: bool) -> Result<String> {
         pressure["joined_connections_per_account"],
         pressure["pending_joins_per_destination"],
         pressure["connections_shed"],
+        pressure["udp_datagrams_shed"],
         pressure["joins_account_capped"],
         pressure["joins_busy_destination"],
         pressure["joins_timed_out"],

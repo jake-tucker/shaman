@@ -87,6 +87,12 @@ pub struct RunArguments {
     /// `0.0.0.0:443`. The Relay listens one way: this, or --listen-http.
     #[arg(long, value_name = "ADDRESS")]
     pub listen_https: Option<std::net::SocketAddr>,
+    /// Optional UDP bind address. Requires --public-udp-address or its file key.
+    #[arg(long, value_name = "IP:PORT")]
+    pub listen_udp: Option<std::net::SocketAddr>,
+    /// External UDP socket advertised on secure connections. Requires --listen-udp or its file key.
+    #[arg(long, value_name = "IP:PORT")]
+    pub public_udp_address: Option<std::net::SocketAddr>,
     /// The PEM file holding the certificate the Relay serves HTTPS with,
     /// followed by the certificates that issued it, as a certificate
     /// authority issues them. The Relay obtains no certificate itself: it
@@ -229,6 +235,8 @@ struct ConfigFile {
     public_address: Option<String>,
     listen_http: Option<std::net::SocketAddr>,
     listen_https: Option<std::net::SocketAddr>,
+    listen_udp: Option<std::net::SocketAddr>,
+    public_udp_address: Option<std::net::SocketAddr>,
     tls_certificate_chain_file: Option<PathBuf>,
     tls_private_key_file: Option<PathBuf>,
     trusted_proxies: Option<Vec<TrustedProxy>>,
@@ -435,6 +443,7 @@ pub struct Settings {
     pub connection_log: ConnectionLogMode,
     pub database: PathBuf,
     pub listen: Listen,
+    pub udp: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     pub public_address: String,
     pub trusted_proxies: Vec<TrustedProxy>,
     pub github_client_id: Option<String>,
@@ -570,7 +579,25 @@ pub fn settle(
     let number = |flag: Option<NonZeroU32>, key: fn(&ConfigFile) -> Option<NonZeroU32>| {
         flag.or_else(|| file.and_then(key))
     };
+    let udp = match (
+        arguments
+            .listen_udp
+            .or_else(|| file.and_then(|config| config.listen_udp)),
+        arguments
+            .public_udp_address
+            .or_else(|| file.and_then(|config| config.public_udp_address)),
+    ) {
+        (None, None) => None,
+        (Some(bind), Some(public)) => {
+            crate::validate_udp(&public_address.value, public)?;
+            Some((bind, public))
+        }
+        _ => bail!(
+            "give listen_udp (--listen-udp) and public_udp_address (--public-udp-address) together or omit both"
+        ),
+    };
     Ok(Settings {
+        udp,
         connection_log: arguments
             .connection_log
             .or_else(|| file.and_then(|file| file.connection_log))
@@ -711,6 +738,9 @@ impl Settings {
                     .with_named_users(self.admit_users.clone())
                     .with_organizations(self.admit_organizations.clone()),
             );
+        if let Some((bind, public)) = self.udp {
+            config = config.with_udp(bind, public);
+        }
         if let Some(files) = tls {
             config = config.with_tls(files);
         }
@@ -784,6 +814,8 @@ mod tests {
             public_address,
             listen_http,
             listen_https,
+            listen_udp,
+            public_udp_address,
             tls_certificate_chain_file,
             tls_private_key_file,
             trusted_proxies,
@@ -820,6 +852,61 @@ mod tests {
 
     const MINIMAL: &str = "public_address = \"https://relay.example.com\"\n\
                            listen_http = \"127.0.0.1:8080\"\n";
+
+    #[test]
+    fn udp_requires_both_endpoints_and_a_secure_public_address() {
+        let bind = "listen_udp = '127.0.0.1:9000'\n";
+        let public = "public_udp_address = '192.0.2.1:9443'\n";
+        for half in [bind, public] {
+            let error = refusal(&format!("{MINIMAL}{half}"), RunArguments::default());
+            assert!(
+                error.contains("listen_udp") && error.contains("public_udp_address"),
+                "{error}"
+            );
+        }
+        let mixed = format!("{MINIMAL}{bind}{public}");
+        settled(&mixed, RunArguments::default()).unwrap();
+        for invalid in [
+            "udp.example.com",
+            "192.0.2.1:0",
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "https://udp.example.com:443",
+            "u@host:443",
+            "[::1]:123/path",
+        ] {
+            refusal(
+                &mixed.replace("192.0.2.1:9443", invalid),
+                RunArguments::default(),
+            );
+        }
+        refusal(
+            &mixed.replace("https://relay.example.com", "http://localhost"),
+            RunArguments::default(),
+        );
+    }
+
+    #[test]
+    fn sample_udp_pair_and_flag_overrides_preserve_the_advertised_port() {
+        let mixed = EXAMPLE
+            .replace("# listen_udp =", "listen_udp =")
+            .replace("# public_udp_address =", "public_udp_address =");
+        let bind = "0.0.0.0:9000".parse().unwrap();
+        let public = "192.0.2.1:9443".parse().unwrap();
+        assert_eq!(settled(EXAMPLE, RunArguments::default()).unwrap().udp, None);
+        assert_eq!(
+            settled(&mixed, RunArguments::default()).unwrap().udp,
+            Some((bind, public))
+        );
+        let v6 = "[2001:db8::1]:9000".parse().unwrap();
+        let local = "[::]:9000".parse().unwrap();
+        let args = RunArguments {
+            listen_udp: Some(local),
+            public_udp_address: Some(v6),
+            ..Default::default()
+        };
+        assert_eq!(settled(&mixed, args).unwrap().udp, Some((local, v6)));
+    }
 
     #[test]
     fn connection_log_attribution_requires_explicit_opt_in() {

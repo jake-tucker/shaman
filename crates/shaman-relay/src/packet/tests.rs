@@ -1311,7 +1311,12 @@ async fn udp_listener_reflects_ipv6_when_available() {
 async fn exercise_listener(bind: &str, end: EndOfGrant) {
     use tokio::{net::UdpSocket, time::timeout};
     let dir = tempfile::tempdir().unwrap();
-    let running = run(&dir, 1, 2).await;
+    let log = tempfile::tempfile().unwrap();
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let running = start_with(&dir, 1, 2, provider, |config| {
+        config.with_connection_log(log.try_clone().unwrap())
+    })
+    .await;
     let relay = running.relay.upgrade().unwrap();
     let caller = Device::login(&relay, 1, "one").await;
     let server = Device::login(&relay, 2, "one").await;
@@ -1334,11 +1339,7 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     let socket = UdpSocket::bind(bind).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let mut listener = udp::Listener::new(socket);
-    let _gateway = listener.install(
-        &relay,
-        addr.ip().to_string(),
-        addr.port().try_into().unwrap(),
-    );
+    let _gateway = listener.install(&relay, addr);
     let client = UdpSocket::bind(bind).await.unwrap();
     let now = relay
         .clock
@@ -1471,6 +1472,7 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
                 status["udp"],
                 serde_json::json!({
                     "endpoint":addr,
+                    "advertised":addr,
                     "validation":"per_leg",
                     "fallback":"websocket",
                     "last_data_from":{"joining":1,"serving":0}
@@ -1484,6 +1486,13 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
             assert!(text.contains(&format!(
                 "UDP at {addr}, last data received over UDP from 1 joining, 0 serving"
             )));
+            let pressure = relay.standing.lock().await;
+            silent(&mut listener, &fresh).await;
+            drop(pressure);
+            assert_eq!(
+                crate::status::snapshot(&relay, running.address())["pressure"]["udp_datagrams_shed"],
+                1
+            );
             relay.packets.cut_account(caller.account);
         }
         EndOfGrant::ReplaceListener => {
@@ -1492,11 +1501,7 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
             let socket = UdpSocket::bind(bind).await.unwrap();
             let next = socket.local_addr().unwrap();
             let replacement = udp::Listener::new(socket);
-            let _installed = replacement.install(
-                &relay,
-                next.ip().to_string(),
-                next.port().try_into().unwrap(),
-            );
+            let _installed = replacement.install(&relay, next);
             // The old listener still exists, but can no longer answer or send.
             silent(&mut listener, &fresh).await;
             assert!(peer.websocket(b"survivor", &relay).unwrap());
@@ -1682,4 +1687,28 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     }
     assert!(listener.routes.lookup(&fresh).is_none());
     silent(&mut listener, &fresh).await;
+    if matches!(end, EndOfGrant::Status | EndOfGrant::Loss) {
+        use std::io::Seek;
+        drop(relay);
+        running.shutdown().await.unwrap();
+        (&log).rewind().unwrap();
+        let summary: serde_json::Value = serde_json::from_reader(log).unwrap();
+        assert_eq!(summary.as_object().unwrap().len(), 8);
+        assert!(summary.get("account").is_none());
+        for side in ["joining", "serving"] {
+            let leg = &summary[side];
+            assert_eq!(leg.as_object().unwrap().len(), 3);
+            assert!(leg["bytes_sent"].is_number());
+            assert!(leg["carrier_changes"].is_number());
+            assert!(leg["carrier"].is_string());
+        }
+        assert!(!summary.to_string().contains(&addr.ip().to_string()));
+        let (carrier, changes) = if matches!(end, EndOfGrant::Status) {
+            ("udp", 1)
+        } else {
+            ("websocket", 3)
+        };
+        assert_eq!(summary["joining"]["carrier"], carrier);
+        assert_eq!(summary["joining"]["carrier_changes"], changes);
+    }
 }

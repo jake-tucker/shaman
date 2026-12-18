@@ -1,4 +1,4 @@
-//! Staged shared sockets. The original socket remains the sole reader.
+//! Shared sockets. The original socket remains the sole reader.
 //! Only QUIC datagrams survive compaction into noq's receive buffers.
 pub mod probes;
 use super::*;
@@ -58,6 +58,7 @@ struct Access {
     direct: Option<Arc<()>>,
     inbox: mpsc::Sender<Received>,
     routes: HashMap<[u8; 11], mpsc::Sender<Received>>,
+    probes: Vec<(SocketAddr, mpsc::WeakSender<Received>)>,
 }
 
 pub(super) struct Binding {
@@ -71,7 +72,7 @@ pub(super) struct Binding {
 pub struct Port {
     network: Weak<()>,
     socket: Arc<UdpSocket>,
-    binding: Arc<Binding>,
+    pub(super) binding: Arc<Binding>,
     inbox: mpsc::Receiver<Received>,
 }
 
@@ -103,10 +104,6 @@ impl SharedSockets {
         policy: impl Fn(Kind, SocketAddr) -> bool + Send + Sync + 'static,
         config: MultipathConfig,
     ) -> io::Result<(Endpoint, PacketRoutes, Port)> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let epoch = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| io::Error::other("socket identities exhausted"))?;
         let local = socket.local_addr()?.ip();
         if local.is_unspecified() || local != local.to_canonical() || interface == Some(0) {
             return Err(io::Error::other("expected a concrete local binding"));
@@ -123,6 +120,26 @@ impl SharedSockets {
             return Err(io::Error::from(io::ErrorKind::AddrInUse));
         }
         socket.set_nonblocking(true)?;
+        let port = self.port(socket, interface, server.is_none(), policy)?;
+        let direct = TokioRuntime.wrap_udp_socket(port.socket.try_clone()?)?;
+        let (endpoint, routes) =
+            PacketRoutes::open(direct, server, config, None, Some(port.binding.clone()))?;
+        self.ports.insert(key, Arc::downgrade(&port.binding));
+        Ok((endpoint, routes, port))
+    }
+
+    pub(super) fn port(
+        &self,
+        socket: UdpSocket,
+        interface: Option<u32>,
+        direct: bool,
+        policy: impl Fn(Kind, SocketAddr) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Port> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let epoch = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| io::Error::other("socket identities exhausted"))?;
+        let local = socket.local_addr()?.ip();
         let (tx, inbox) = mpsc::channel(32);
         let binding = Arc::new(Binding {
             epoch,
@@ -130,25 +147,18 @@ impl SharedSockets {
             interface,
             policy: Box::new(policy),
             access: Mutex::new(Some(Access {
-                direct: server.is_none().then(Arc::default),
+                direct: direct.then(Arc::default),
+                probes: Vec::new(),
                 routes: HashMap::new(),
                 inbox: tx,
             })),
         });
-        let direct = TokioRuntime.wrap_udp_socket(socket.try_clone()?)?;
-        let (endpoint, routes) =
-            PacketRoutes::open(direct, server, config, None, Some(binding.clone()))?;
-        self.ports.insert(key, Arc::downgrade(&binding));
-        Ok((
-            endpoint,
-            routes,
-            Port {
-                network: Arc::downgrade(&self.network),
-                socket: Arc::new(socket),
-                binding,
-                inbox,
-            },
-        ))
+        Ok(Port {
+            network: Arc::downgrade(&self.network),
+            socket: Arc::new(socket),
+            binding,
+            inbox,
+        })
     }
 
     /// Fence the old network synchronously, including queued arrivals.
@@ -177,7 +187,7 @@ impl Binding {
     pub(super) fn receive(&self, buf: &mut [u8], meta: &mut udp::RecvMeta) {
         let access = self.access.lock().unwrap();
         let source = meta.addr;
-        if meta.dst_ip.is_some_and(|ip| ip != self.local)
+        if (!self.local.is_unspecified() && meta.dst_ip.is_some_and(|ip| ip != self.local))
             || self
                 .interface
                 .is_some_and(|expected| match meta.interface_index {
@@ -196,6 +206,20 @@ impl Binding {
             };
             if kind == Kind::Quic {
                 return true;
+            }
+            if kind == Kind::Probe && packet.len() == 52 {
+                for (_, weak) in access.probes.iter().filter(|(addr, _)| *addr == source) {
+                    if let Some(tx) = weak.upgrade()
+                        && let Ok(slot) = tx.try_reserve()
+                    {
+                        slot.send(Received {
+                            epoch: self.epoch,
+                            kind,
+                            source,
+                            bytes: packet.to_vec(),
+                        });
+                    }
+                }
             }
             let inbox = if kind == Kind::Relay {
                 access.routes.get(&packet[1..12]).unwrap_or(&access.inbox)
@@ -220,7 +244,9 @@ impl Binding {
         send: impl FnOnce() -> Poll<io::Result<()>>,
     ) -> Poll<io::Result<()>> {
         let access = self.access.lock().unwrap();
-        if tx.src_ip.is_none_or(|ip| ip == self.local)
+        if tx
+            .src_ip
+            .is_none_or(|ip| self.local.is_unspecified() || ip == self.local)
             && access
                 .as_ref()
                 .is_some_and(|a| self.permitted(a, Kind::Quic, tx.destination))
@@ -326,16 +352,20 @@ impl Port {
 /// Port remains available for probes and other independent associations.
 pub struct RelayPort {
     binding: Arc<Binding>,
-    socket: UdpSocket,
+    socket: Weak<UdpSocket>,
     inbox: mpsc::Receiver<Received>,
     route: Option<[u8; 11]>,
 }
 
 impl Port {
+    pub(super) fn supports(&self, addr: SocketAddr) -> bool {
+        self.binding.local.is_ipv4() == addr.is_ipv4()
+    }
+
     pub fn relay_port(&self) -> io::Result<RelayPort> {
         Ok(RelayPort {
             binding: self.binding.clone(),
-            socket: self.socket.try_clone()?,
+            socket: Arc::downgrade(&self.socket),
             inbox: mpsc::channel(1).1,
             route: None,
         })
@@ -393,7 +423,10 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
             && access
                 .as_ref()
                 .is_some_and(|a| self.binding.permitted(a, Kind::Relay, to))
-            && self.socket.send_to(wire, to).is_ok_and(|n| n == wire.len())
+            && self
+                .socket
+                .upgrade()
+                .is_some_and(|socket| socket.send_to(wire, to).is_ok_and(|n| n == wire.len()))
     }
 }
 
@@ -490,6 +523,7 @@ mod tests {
             policy: Box::new(|kind, _| kind != Kind::Probe),
             access: Mutex::new(Some(Access {
                 direct: Some(Arc::default()),
+                probes: Vec::new(),
                 routes: HashMap::new(),
                 inbox: tx,
             })),

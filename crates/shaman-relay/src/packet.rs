@@ -29,11 +29,9 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 pub(crate) mod pump;
-// Staged until the operator explicitly enables UDP (#1208).
 #[cfg(test)]
 mod tests;
-#[allow(dead_code)]
-mod udp;
+pub(crate) mod udp;
 
 /// Local serving choice, never inferred from a routing header or label.
 /// The wire carries no phone attestation. A phone is caller-only.
@@ -130,6 +128,7 @@ pub(crate) struct Shards(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     udp: Weak<udp::Gateway>,
+    advertised: Option<std::net::SocketAddr>,
     next: u64,
     recoveries: u64,
     accounts: HashMap<i64, Shard>,
@@ -844,6 +843,7 @@ pub(crate) struct Status {
     pub recovering: [usize; 2],
     pub recoveries: u64,
     pub udp_endpoint: Option<std::net::SocketAddr>,
+    pub advertised: Option<std::net::SocketAddr>,
     pub last_udp: [usize; 2],
 }
 
@@ -852,6 +852,7 @@ impl Shards {
         let state = self.0.lock().unwrap();
         let mut status = Status {
             recoveries: state.recoveries,
+            advertised: state.advertised,
             udp_endpoint: state.udp.upgrade().and_then(|gateway| gateway.local_addr()),
             ..Default::default()
         };

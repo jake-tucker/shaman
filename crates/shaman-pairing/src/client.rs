@@ -1400,7 +1400,17 @@ impl PairingHttpClient {
         use std::collections::BTreeMap;
 
         let mut counts: BTreeMap<ServingPathKind, u32> = BTreeMap::new();
+        let mut packet = None;
         for carrier in self.live_carriers() {
+            if carrier.kind() == CarrierKind::Http3Relay
+                && let CarrierSender::Custom(custom) = &carrier.sender
+            {
+                let local = custom.local_relay_udp();
+                packet = Some(match packet {
+                    Some(previous) if previous != local => None,
+                    _ => local,
+                });
+            }
             *counts
                 .entry(carrier.kind().to_serving_path_kind())
                 .or_default() += 1;
@@ -1431,7 +1441,17 @@ impl PairingHttpClient {
                 && connections > 0
             {
                 let carrying_selected_work = selected_path == Some(kind);
-                let this_device_carrier = kind.is_relay().then_some(RelayLegCarrier::WebSocket);
+                let this_device_carrier = match kind {
+                    ServingPathKind::RelayHttp2WebSocket => Some(RelayLegCarrier::WebSocket),
+                    ServingPathKind::RelayQuic => packet.flatten().map(|udp| {
+                        if udp {
+                            RelayLegCarrier::Udp
+                        } else {
+                            RelayLegCarrier::WebSocket
+                        }
+                    }),
+                    _ => None,
+                };
                 details.push(ActiveConnectionDetail {
                     path: kind,
                     connections,

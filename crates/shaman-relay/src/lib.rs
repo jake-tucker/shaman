@@ -217,6 +217,7 @@ pub fn version() -> &'static str {
 #[derive(Clone)]
 pub struct RelayConfig {
     listen: SocketAddr,
+    udp: Option<(SocketAddr, SocketAddr)>,
     tls: Option<TlsFiles>,
     certificate_check_interval: Duration,
     handshakes_at_once: usize,
@@ -253,7 +254,29 @@ pub struct RelayConfig {
     undecided_recheck_interval: Duration,
 }
 
+fn validate_udp(address: &str, public: SocketAddr) -> Result<()> {
+    anyhow::ensure!(
+        address.starts_with("https://"),
+        "public_udp_address requires an HTTPS public_address"
+    );
+    anyhow::ensure!(
+        public.port() != 0
+            && !public.ip().is_unspecified()
+            && !public.ip().is_multicast()
+            && public.ip().to_canonical() == public.ip()
+            && !matches!(public, SocketAddr::V6(v6) if v6.scope_id()!=0),
+        "public_udp_address must be a unicast IP and nonzero port"
+    );
+    Ok(())
+}
+
 impl RelayConfig {
+    /// Require a UDP listener at startup and advertise only the supplied external address.
+    pub fn with_udp(mut self, bind: SocketAddr, public: SocketAddr) -> Self {
+        self.udp = Some((bind, public));
+        self
+    }
+
     /// A Relay listening for plain HTTP at `listen`, keeping its records in
     /// the SQLite database at `database`, and known as `public_address`: the
     /// address Servers reach it at, which every proof made for it names. A
@@ -267,6 +290,7 @@ impl RelayConfig {
     ) -> Self {
         Self {
             listen,
+            udp: None,
             tls: None,
             certificate_check_interval: CERTIFICATE_CHECK_INTERVAL,
             handshakes_at_once: HANDSHAKES_AT_ONCE,
@@ -790,6 +814,15 @@ pub async fn start(
         .await
         .with_context(|| format!("listen at {}", config.listen))?;
     let address = listener.local_addr().context("read the Relay's address")?;
+    let udp = if let Some((bind, public)) = config.udp {
+        validate_udp(&public_address, public)?;
+        let socket = tokio::net::UdpSocket::bind(bind)
+            .await
+            .with_context(|| format!("listen for UDP at {bind}"))?;
+        Some((packet::udp::Listener::new(socket), public))
+    } else {
+        None
+    };
     let workload = Arc::new(caps::RelayWorkloadCounters::default());
     // Every connection the Relay takes counts against its cap from the moment
     // it is taken — before its TLS handshake, where it serves HTTPS — until
@@ -939,6 +972,9 @@ pub async fn start(
             }
         }
     });
+    if let Some((listener, public)) = udp {
+        listener.start(relay.clone(), public);
+    }
     let shared = Arc::downgrade(&relay);
     let app = Router::new()
         .route(ENDPOINT_PATH, get(connection::connect))
@@ -1021,6 +1057,7 @@ impl connection::Relay {
             connections_at_once: self.connections_at_once.get(),
             joined_connections_per_account: self.joined.limit().get(),
             pending_joins_per_destination: JOINS_ASKED_PER_SERVER,
+            udp_datagrams_shed: self.workload.udp_datagrams_shed.load(ordering),
             connections_shed: self.workload.connections_shed.load(ordering),
             joins_succeeded: self.workload.joins_succeeded.load(ordering),
             joins_busy_destination: self.workload.joins_busy_destination.load(ordering),

@@ -80,7 +80,14 @@ each user adding it again and logging in again.
 
 Byte and packet joins share this address and the same WebSocket upgrade.
 Forward the complete `Shaman-Server-Fingerprint` header to the selected shard.
-No relay UDP format is enabled. There is no UDP port to configure or advertise.
+For TCP only, omit both UDP settings. To enable packet forwarding and reflection,
+set both `listen_udp` (`--listen-udp`, local IP and port) and `public_udp_address`
+(`--public-udp-address`, external unicast IP and nonzero port) with an HTTPS
+`public_address`. For example, bind `0.0.0.0:9000` and advertise `192.0.2.1:9443`
+after replacing the documentation address. IPv6 uses brackets, such as
+`[2001:db8::1]:9443`. DNS names and URLs are unsupported here. Flags override
+individual keys. Startup fails if a requested bind fails. See the
+[deployment checks](README.md#optional-udp) before enabling forwarding.
 
 ### `listen_http`, `listen_https`, `tls_certificate_chain_file`, `tls_private_key_file`
 

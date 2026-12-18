@@ -366,6 +366,7 @@ pub struct RelayWorkloadMetricsSnapshot {
     pub pending_joins_per_destination: usize,
     /// Observed workload counters.
     pub connections_shed: u64,
+    pub udp_datagrams_shed: u64,
     pub joins_succeeded: u64,
     pub joins_busy_destination: u64,
     pub joins_account_capped: u64,
@@ -377,6 +378,7 @@ pub struct RelayWorkloadMetricsSnapshot {
 
 #[derive(Default)]
 pub(crate) struct RelayWorkloadCounters {
+    pub(crate) udp_datagrams_shed: AtomicU64,
     pub(crate) connections_shed: Arc<AtomicU64>,
     pub(crate) joins_succeeded: AtomicU64,
     pub(crate) joins_busy_destination: AtomicU64,

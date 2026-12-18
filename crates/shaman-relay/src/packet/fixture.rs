@@ -20,11 +20,7 @@ impl crate::RunningRelay {
         let listener =
             crate::tls::TlsListener::new(listener, tls, Duration::from_secs(5), 4).unwrap();
         let mut udp = udp::Listener::new(socket);
-        let gateway = udp.install(
-            &relay,
-            addr.ip().to_string(),
-            addr.port().try_into().unwrap(),
-        );
+        let gateway = udp.install(&relay, addr);
         tokio::spawn(async move {
             let _gateway = gateway;
             tokio::select! {

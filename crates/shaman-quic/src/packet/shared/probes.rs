@@ -73,7 +73,11 @@ impl Port {
         self.reflected(observed, now)
     }
 
-    fn reflected(&self, observed: SocketAddr, now: Instant) -> Option<Reflection> {
+    pub(in crate::packet) fn reflected(
+        &self,
+        observed: SocketAddr,
+        now: Instant,
+    ) -> Option<Reflection> {
         let access = self.binding.access.lock().unwrap();
         let admission = access.as_ref()?.direct.as_ref()?;
         (observed.is_ipv4() == self.binding.local.is_ipv4()).then(|| Reflection {
@@ -87,7 +91,7 @@ impl Port {
     }
 }
 
-fn eligible(addr: SocketAddr) -> bool {
+pub(in crate::packet) fn eligible(addr: SocketAddr) -> bool {
     !virtual_remote(addr) && DirectAddressPolicy::STANDARD.normalize_socket_addr(addr) == Ok(addr)
 }
 
@@ -127,6 +131,7 @@ pub struct Probes {
     pending: Option<(ProbeOffer, Instant)>,
     running: Option<Attempt>,
     responder: Option<u64>,
+    pub(in crate::packet) dispatch: Option<mpsc::Sender<Received>>,
     pub(crate) ready: Arc<tokio::sync::Notify>,
 
     #[cfg(any(test, feature = "test-support"))]
@@ -174,6 +179,7 @@ impl SharedSockets {
             pending: None,
             running: None,
             responder: None,
+            dispatch: None,
             ready: Arc::default(),
             timings: ProbeTimings::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -213,7 +219,7 @@ impl Probes {
     }
 
     /// Use the actual bound loopback address as a synthetic observation.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn stage_test_loopback(&mut self, port: &Port, now: Instant) -> bool {
         let Ok(addr) = port.socket.local_addr() else {
             return false;
@@ -239,7 +245,7 @@ impl Probes {
         if self.responder.is_some() || self.running.is_some() {
             return None;
         }
-        self.responder = Some(routes.0.shared.as_ref()?.epoch);
+        self.responder = Some(routes.binding()?.epoch);
         Some(())
     }
 
@@ -470,6 +476,18 @@ impl Probes {
             self.next_offer = Some(now + self.timings.pace);
         }
         self.ready.notify_one();
+        if let Some(tx) = &self.dispatch {
+            for path in &paths {
+                if let Some(binding) = self.sockets[path.index].binding.upgrade()
+                    && let Some(access) = binding.access.lock().unwrap().as_mut()
+                {
+                    access.probes.retain(|(_, weak)| {
+                        weak.upgrade().is_some_and(|old| !old.same_channel(tx))
+                    });
+                    access.probes.push((path.remote, tx.downgrade()));
+                }
+            }
+        }
         self.running = Some(Attempt {
             deadline,
             permitted: Box::new(permitted),
@@ -521,7 +539,7 @@ impl Probes {
         input: &Received,
         now: Instant,
     ) -> Option<(SocketAddr, impl Fn() -> bool + use<>)> {
-        let binding = routes.0.shared.as_ref()?;
+        let binding = routes.binding()?;
         if input.epoch != binding.epoch {
             return None;
         }
@@ -529,7 +547,7 @@ impl Probes {
         let admission = binding.access.lock().unwrap().as_ref()?.direct.clone()?;
         let admission = Arc::downgrade(&admission);
         let remote = self.receive(input, now)?;
-        let binding = Arc::downgrade(binding);
+        let binding = Arc::downgrade(&binding);
         Some((remote, move || {
             tokio::time::Instant::now().into_std() < deadline
                 && binding.upgrade().is_some_and(|b| {

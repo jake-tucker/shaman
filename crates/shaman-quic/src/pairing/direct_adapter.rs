@@ -207,9 +207,29 @@ impl CustomCarrier for DirectH3Carrier {
             {
                 return false;
             }
+            let changed = current
+                .as_ref()
+                .is_some_and(|old| old.network != demand.network);
+            if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
+                paths.refresh_ports(demand.foreground, changed);
+            }
             *current = Some(demand);
             true
         });
+        if paths.automatic_probes()
+            && let Some(client) = self.conn.enrolled_client
+        {
+            let paths = paths.clone();
+            let server = self.conn.server_facts().peer_fingerprint();
+            self.start_traversal(Default::default(), move |_| {
+                let paths = paths.clone();
+                async move { paths.prepare_probes(client, server).await }
+            });
+        }
+    }
+
+    fn local_relay_udp(&self) -> Option<bool> {
+        self.conn.paths()?.local_udp()
     }
 
     fn has_validated_backup(&self) -> bool {

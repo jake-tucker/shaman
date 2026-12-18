@@ -123,7 +123,7 @@ impl ServerConnectionDetails {
         let validated_backup = obs.validated_backup.map(|path| {
             if path == shaman_protocol::ServingPathKind::RelayQuic {
                 format!(
-                    "{} · WebSocket on this device. {BACKUP_COST} Low Data Mode turns it off.",
+                    "{}. {BACKUP_COST} Low Data Mode turns it off.",
                     path.label()
                 )
             } else {
@@ -1238,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_validated_backup_shows_the_local_carrier_and_cellular_cost() {
+    fn a_validated_backup_shows_cellular_cost_without_guessing_a_carrier() {
         use shaman_protocol::{RemoteConnectivitySnapshot, ServingPathKind};
         let mut snapshot = RemoteConnectivitySnapshot {
             selected_work_path: Some(ServingPathKind::DirectQuic),
@@ -1250,7 +1250,7 @@ mod tests {
         let label = super::ServerConnectionDetails::from_snapshot(&snapshot)
             .validated_backup
             .unwrap();
-        assert!(label.contains("WebSocket on this device"));
+        assert!(!label.contains("WebSocket on this device"));
         assert!(!label.contains("on remote"));
         assert!(label.contains("cellular") && label.contains("Low Data Mode"));
     }

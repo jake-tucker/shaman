@@ -1,5 +1,4 @@
-//! Staged listener. Activation supplies the configured, already-bound
-//! socket and uses its single route table for all account shards.
+//! One configured socket and one in-memory route table for all account shards.
 use super::*;
 use shaman_relay_protocol::v3::UdpRoutes;
 use std::{io, time::UNIX_EPOCH};
@@ -66,7 +65,7 @@ impl Gateway {
     }
 }
 
-pub(super) struct Listener {
+pub(crate) struct Listener {
     socket: Arc<UdpSocket>,
     buffer: Box<[u8]>,
     pub(super) routes: UdpRoutes,
@@ -75,7 +74,37 @@ pub(super) struct Listener {
 }
 
 impl Listener {
-    pub(super) fn new(socket: UdpSocket) -> Self {
+    pub(crate) fn start(mut self, relay: Arc<Relay>, public: std::net::SocketAddr) {
+        let gateway = self.install(&relay, public);
+        let mut stopping = relay.stopping.clone();
+        tokio::spawn(async move {
+            // The last strong reference disappears on failure. Pumps withdraw
+            // the old grants while continuing to carry framed traffic.
+            let _gateway = gateway;
+            loop {
+                let result = tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stop| *stop) => break,
+                    result = self.receive(&relay) => result,
+                };
+                if let Err(error) = result {
+                    use io::ErrorKind::*;
+                    // Windows may surface ICMP errors for an individual destination.
+                    if matches!(
+                        error.kind(),
+                        Interrupted | ConnectionReset | ConnectionRefused
+                    ) {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    tracing::warn!(kind=?error.kind(),"UDP listener stopped, continuing over WebSocket");
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn new(socket: UdpSocket) -> Self {
         Self {
             socket: Arc::new(socket),
             // Read even oversized datagrams whole. Windows can otherwise
@@ -89,19 +118,16 @@ impl Listener {
 
     /// Install before accepting joins. Only this listener holds the strong
     /// reference between operations. Losing it restores framed delivery.
-    pub(super) fn install(
-        &self,
-        relay: &Relay,
-        host: String,
-        port: std::num::NonZeroU16,
-    ) -> Arc<Gateway> {
+    pub(super) fn install(&self, relay: &Relay, public: std::net::SocketAddr) -> Arc<Gateway> {
         let gateway = Arc::new(Gateway {
             socket: self.socket.clone(),
             routes: self.routes.clone(),
-            host,
-            port,
+            host: public.ip().to_string(),
+            port: public.port().try_into().expect("validated UDP port"),
         });
-        relay.packets.0.lock().unwrap().udp = Arc::downgrade(&gateway);
+        let mut state = relay.packets.0.lock().unwrap();
+        state.advertised = Some(public);
+        state.udp = Arc::downgrade(&gateway);
         gateway
     }
 
@@ -119,6 +145,10 @@ impl Listener {
             self.remaining = 4096;
         }
         if self.remaining == 0 || self.second != now {
+            relay
+                .workload
+                .udp_datagrams_shed
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         self.remaining -= 1;
@@ -127,12 +157,20 @@ impl Listener {
             return Ok(());
         };
         let Ok(standing) = relay.standing.try_lock() else {
+            relay
+                .workload
+                .udp_datagrams_shed
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
         if check_standing(relay, &standing, target.account).is_err() {
             return Ok(());
         }
         let Ok(mut state) = relay.packets.0.try_lock() else {
+            relay
+                .workload
+                .udp_datagrams_shed
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
         let Some(gateway) = state

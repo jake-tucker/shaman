@@ -8,4 +8,7 @@
 !crates/
 !src/
 !migrations/
+# Cargo resolves these workspace path patches even for a relay-only build.
+!patches/
+patches/*/target
 crates/*/target

@@ -14,13 +14,16 @@ use shaman_identity::Fingerprint;
 use super::{Arc, PeerRecords, StdMutex, StoredPeer, watch};
 use crate::protocol::{Peer, PeerActivePath, RelayLegCarrier, ServingPathKind, SessionTimestamp};
 
+type Path = (ServingPathKind, Option<RelayLegCarrier>);
+type Connections = HashMap<String, BTreeMap<Path, u32>>;
+
 #[derive(Clone)]
 pub(super) struct PeerActivity {
     /// Active connection counts per serving path for each key, by its
     /// fingerprint, enrolled or yet to: a connection a key enrolls over goes
     /// on as its Peer's, and overlapping connections (e.g. direct QUIC +
     /// direct TCP) are preserved distinctly.
-    connections: Arc<StdMutex<HashMap<String, BTreeMap<ServingPathKind, u32>>>>,
+    connections: Arc<StdMutex<Connections>>,
     /// When each Peer, by its id, was last heard from since this Server
     /// started.
     seen: Arc<StdMutex<HashMap<String, SessionTimestamp>>>,
@@ -42,13 +45,23 @@ impl Default for PeerActivity {
 pub(super) struct PeerConnection {
     peers: PeerRecords,
     id: String,
-    path: ServingPathKind,
+    path: Path,
 }
 
 impl PeerConnection {
     /// Move exactly one open connection without reporting a disconnect or
     /// changing the last time the peer made a request.
-    pub(super) fn moved_to(&mut self, path: ServingPathKind) {
+    pub(super) fn moved_to(&mut self, kind: ServingPathKind, udp: Option<bool>) {
+        let path = (
+            kind,
+            udp.map(|used| {
+                if used {
+                    RelayLegCarrier::Udp
+                } else {
+                    RelayLegCarrier::WebSocket
+                }
+            }),
+        );
         if self.path == path {
             return;
         }
@@ -100,9 +113,7 @@ impl Drop for PeerConnection {
 }
 
 impl PeerRecords {
-    fn connections(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, BTreeMap<ServingPathKind, u32>>> {
+    fn connections(&self) -> std::sync::MutexGuard<'_, Connections> {
         self.activity
             .connections
             .lock()
@@ -112,6 +123,10 @@ impl PeerRecords {
     /// Takes that the holder of `pin` connected over `path`, until what this
     /// answers is let go.
     pub(super) fn connected_on(&self, pin: Fingerprint, path: ServingPathKind) -> PeerConnection {
+        let path = (
+            path,
+            (path == ServingPathKind::RelayHttp2WebSocket).then_some(RelayLegCarrier::WebSocket),
+        );
         let id = pin.to_hex();
         {
             let mut connections = self.connections();
@@ -145,11 +160,9 @@ impl PeerRecords {
         paths
             .iter()
             .filter(|&(_, &count)| count > 0)
-            .map(|(&kind, &count)| {
+            .map(|(&(kind, local), &count)| {
                 let mut active = PeerActivePath::new(kind, count);
-                if kind.is_relay() {
-                    active.this_device_carrier = Some(RelayLegCarrier::WebSocket);
-                }
+                active.this_device_carrier = local;
                 active
             })
             .collect()

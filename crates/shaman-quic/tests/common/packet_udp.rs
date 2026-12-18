@@ -202,3 +202,126 @@ async fn exercise() {
     fixture.relay.shutdown().await.unwrap();
     harness.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_health() {
+    use shaman_pairing::CustomCarrier;
+    use shaman_quic::packet::PacketRoutes;
+    timeout(TEST_TIMEOUT, async {
+        let harness = RealPairingHarness::start("packet-udp").await;
+        let signer = harness.seam.identity_signer().await.unwrap();
+        let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [42; 32]);
+        harness
+            .enroll_peer_over_h3(
+                &Endpoint::client(loopback_v4()).unwrap(),
+                &peer,
+                PeerGrantPreset::Full.grant(),
+                "fixture",
+            )
+            .await;
+        let (fixture, dialer) =
+            super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
+        let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
+            // The relay allows eight echo inputs per second, two per round
+            // trip. Include the initial validation even on a busy runner.
+            .with_udp_check_interval(Duration::from_millis(350));
+        let mut wait = packets.wait(&signer).await.unwrap();
+        let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
+            packets.accept(&signer, wait.reach().await.unwrap()).await
+        })
+        .unwrap();
+        let tls = QuicTlsServerConfig::new(
+            &signer,
+            harness.seam.client_eligibility(),
+            QuicCipherSuitePolicy::Standard,
+        )
+        .unwrap();
+
+        let (client, calling) = PacketRoutes::websocket(None).unwrap();
+        let (server, serving) =
+            PacketRoutes::websocket(Some(tls.clone().into_noq_server_config())).unwrap();
+        serving
+            .attach_listener(std::net::UdpSocket::bind(loopback_v4()).unwrap())
+            .unwrap();
+        let (binder, _cut) = harness.seam.multipath_h3_binder();
+        let handle = H3PairingServer::start(
+            server,
+            tls,
+            harness.admission.clone(),
+            Arc::new(binder),
+            H3PairingServerConfig::default().with_packet_routes(serving.clone()),
+        )
+        .unwrap();
+        let serve = right.carrier();
+        let incoming = serving.install(right).unwrap();
+        let outgoing = calling.install(left).unwrap();
+        let target = H3PairingDialTarget::new(
+            &client,
+            harness.server_pin,
+            &peer,
+            outgoing.route().tuple.remote(),
+        )
+        .with_config(H3PairingClientConfig::default().with_packet_routes(calling));
+        let (conn, health) = H3PairingClient::connect_authenticated(&target)
+            .await
+            .unwrap();
+        assert!(
+            !health
+                .transport_support
+                .contains(shaman_pairing::TransportFeature::DirectProbes),
+            "loopback reflection is ineligible"
+        );
+        let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
+        let check = async |joining: usize, serving: usize| {
+            loop {
+                assert!(matches!(
+                    conn.check_health().await.unwrap(),
+                    H3HealthCheckOutcome::Compatible(_)
+                ));
+                let status: serde_json::Value = serde_json::from_str(
+                    &shaman_relay::status(&fixture._dir.path().join("relay.db"), true)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                if status["udp"]["last_data_from"]
+                    == serde_json::json!({"joining":joining,"serving":serving})
+                    && carrier.local_relay_udp() == Some(joining == 1)
+                {
+                    let expected = if serving == 1 {
+                        shaman_protocol::RelayLegCarrier::Udp
+                    } else {
+                        shaman_protocol::RelayLegCarrier::WebSocket
+                    };
+                    if harness.list_peers().await[0]
+                        .active_paths
+                        .iter()
+                        .any(|path| {
+                            path.kind == shaman_protocol::ServingPathKind::RelayQuic
+                                && path.this_device_carrier == Some(expected)
+                                && path.remote_carrier.is_none()
+                        })
+                    {
+                        return status;
+                    }
+                }
+                // Leave the packet pump a chance to take the shard between
+                // status reads and health requests.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        check(1, 1).await;
+        assert!(serve.replace(None).await);
+        check(1, 0).await;
+        fixture.listener.abort();
+        let report = check(0, 0).await;
+        assert_eq!(report["udp"]["validation"], "degraded");
+        assert_eq!(report["packet_associations"], 1);
+        drop((carrier, conn, outgoing, incoming, wait));
+        handle.shutdown_abrupt().await;
+        fixture.relay.shutdown().await.unwrap();
+        harness.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
