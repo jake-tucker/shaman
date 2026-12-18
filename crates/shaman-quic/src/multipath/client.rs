@@ -22,7 +22,11 @@ use std::{collections::HashMap, time::Instant};
 
 use futures_util::StreamExt;
 use noq::{Connection, MultipathCapacity, PathError, PathEvent, PathId, PathStatus};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::multipath::{
     config::MultipathConfig,
@@ -84,6 +88,8 @@ enum ClientCommand {
 /// Cloneable control handle for [`ClientMultipathDriver`].
 #[derive(Clone)]
 pub struct ClientMultipathHandle {
+    pub(crate) observed: watch::Receiver<(bool, Option<RouteOwner>)>,
+    pub(crate) paused: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<ClientCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
 }
@@ -244,6 +250,17 @@ impl ClientMultipathHandle {
         rx.await.map_err(|_| MultipathError::CoordinatorStopped)
     }
 
+    /// Synchronous membership changes cannot wait on a full queue. The
+    /// caller cuts the entire connection if we cannot enqueue the fence.
+    pub(crate) fn disable_direct(&self) -> bool {
+        self.cmd_tx
+            .try_send(ClientCommand::ApplyPolicyCut {
+                cut: PolicyCut::DisableDirect,
+                reply: oneshot::channel().0,
+            })
+            .is_ok()
+    }
+
     /// Applies a [`PolicyCut`] immediately on the client connection.
     pub async fn apply_policy_cut(
         &self,
@@ -336,6 +353,9 @@ pub struct ClientMultipathDriver {
     path_events: noq::PathEvents,
     config: MultipathConfig,
     policy: RoutePolicy,
+    // Whether a relay carries work and whether a validated relay stands by.
+    observed: watch::Sender<(bool, Option<RouteOwner>)>,
+    paused: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<ClientCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
     next_route_id: u64,
@@ -415,11 +435,17 @@ impl ClientMultipathCoordinator {
         route_to_path.insert(initial_route_id, PathId::ZERO);
 
         let last_capacity = connection.multipath_capacity();
+        let (observed, rx) = watch::channel((initial_route.owner.is_relay(), None));
+        let paused = Arc::new(AtomicBool::new(false));
         let handle = ClientMultipathHandle {
+            observed: rx,
+            paused: paused.clone(),
             cmd_tx,
             event_tx: event_tx.clone(),
         };
         let driver = ClientMultipathDriver {
+            observed,
+            paused,
             conn: connection,
             path_events,
             config,
@@ -451,6 +477,22 @@ impl ClientMultipathDriver {
         let mut conn_closed = false;
 
         loop {
+            let relay = self.active_owner().is_some_and(|o| o.is_relay());
+            let ready = self.routes.values().find_map(|e| {
+                (!relay
+                    && self.fresh_recovery.is_none()
+                    && e.meta.owner.is_relay()
+                    && e.meta.role == PathRole::Standby
+                    && e.is_healthy_survivor())
+                .then_some(e.meta.owner)
+            });
+            self.observed.send_if_modified(|old| {
+                if *old == (relay, ready) {
+                    return false;
+                }
+                *old = (relay, ready);
+                true
+            });
             if conn_closed {
                 match self.cmd_rx.recv().await {
                     Some(ClientCommand::Snapshot { reply }) => {
@@ -1465,6 +1507,29 @@ impl ClientMultipathDriver {
             }
         }
 
+        if self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        // Only the client initiates idle traffic on packet joins. An on-path
+        // response covers the whole association, including both WebSockets.
+        for entry in self.routes.values_mut() {
+            if entry.meta.role == PathRole::Standby
+                && entry.meta.owner.is_relay()
+                && entry.is_validated_permitted_survivor()
+                && !entry.meta.liveness.probe_waiting_ack
+                && now.saturating_duration_since(entry.meta.liveness.last_progress_at)
+                    >= self.config.timings.probe_interval
+                && let Some(path) = self.conn.path(entry.meta.path_id)
+                && path.probe().is_ok()
+            {
+                entry.meta.liveness.begin_probe(
+                    now,
+                    self.conn.path_progress(entry.meta.path_id),
+                    false,
+                );
+            }
+        }
+
         // 4. Measure transport progress on active primary independently of agent output.
         let Some(primary_id) = self.active_primary else {
             self.evaluate_total_loss(false);
@@ -1487,6 +1552,7 @@ impl ClientMultipathDriver {
                     progress,
                     now,
                     &self.config.timings,
+                    true,
                 );
                 if s.silence_elapsed.is_none() && entry.meta.liveness.suspect_since.is_none() {
                     entry.meta.dead = false;

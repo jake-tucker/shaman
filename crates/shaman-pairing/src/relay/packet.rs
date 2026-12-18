@@ -129,37 +129,11 @@ impl<'a> PacketDialer<'a> {
     pub async fn recover(
         &self,
         signer: &IdentitySigner,
-        mut lost: PacketLeg,
+        lost: PacketLeg,
         start_alternatives: impl FnOnce(),
         validate: impl AsyncFnOnce(&mut PacketLeg) -> Result<()>,
     ) -> Result<PacketLeg> {
-        if !lost.tx.is_closed() {
-            return Err(Refusal::Unexpected);
-        }
-        let (result, ended) = (&mut lost.task).await.map_err(|_| Refusal::Unexpected)?;
-        if result != Err(Refusal::Unavailable) {
-            return Err(Refusal::NotWaiting);
-        }
-        start_alternatives();
-        // Do not send even a spent credential to another relay or signer.
-        if self.address != lost.address || signer.fingerprint() != lost.identity {
-            return Err(Refusal::Unexpected);
-        }
-        let deadline = ended + lost.recovery_grace;
-        let recovery = lost.recovery;
-        drop(lost);
-        if Instant::now() >= deadline {
-            return Err(Refusal::NotWaiting);
-        }
-        let mut candidate =
-            tokio::time::timeout_at(deadline, self.leg(signer, S::PacketRecover { recovery }))
-                .await
-                .map_err(|_| Refusal::NotWaiting)??;
-        // Tokio can poll a ready operation even at equality. Path validation
-        // has its own budget after the ownership transfer.
-        if Instant::now() >= deadline {
-            return Err(Refusal::NotWaiting);
-        }
+        let mut candidate = self.reprove(signer, lost, start_alternatives).await?;
         let transport = candidate.tx.clone();
         tokio::select! {
             biased;
@@ -174,6 +148,42 @@ impl<'a> PacketDialer<'a> {
         candidate.validating = false;
         Ok(candidate)
     }
+    async fn reprove(
+        &self,
+        signer: &IdentitySigner,
+        mut lost: PacketLeg,
+        start_alternatives: impl FnOnce(),
+    ) -> Result<PacketLeg> {
+        if !lost.tx.is_closed() {
+            return Err(Refusal::Unexpected);
+        }
+        let (result, ended) = (&mut lost.task).await.map_err(|_| Refusal::Unexpected)?;
+        if result != Err(Refusal::Unavailable) {
+            return Err(Refusal::NotWaiting);
+        }
+        start_alternatives();
+        // Do not send even a spent credential to another relay or signer.
+        if self.address != lost.address || signer.fingerprint() != lost.signer.fingerprint() {
+            return Err(Refusal::Unexpected);
+        }
+        let deadline = ended + lost.recovery_grace;
+        let recovery = lost.recovery;
+        drop(lost);
+        if Instant::now() >= deadline {
+            return Err(Refusal::NotWaiting);
+        }
+        let candidate =
+            tokio::time::timeout_at(deadline, self.leg(signer, S::PacketRecover { recovery }))
+                .await
+                .map_err(|_| Refusal::NotWaiting)??;
+        // Tokio can poll a ready operation even at equality. Path validation
+        // has its own budget after the ownership transfer.
+        if Instant::now() >= deadline {
+            return Err(Refusal::NotWaiting);
+        }
+        Ok(candidate)
+    }
+
     async fn leg(&self, signer: &IdentitySigner, request: S) -> Result<PacketLeg> {
         timeout(self.budget, async {
             let (mut connection, reply) = self.open(signer, request).await?;
@@ -205,7 +215,8 @@ impl<'a> PacketDialer<'a> {
             let leg = PacketLeg {
                 terminated,
                 validating,
-                identity: signer.fingerprint(),
+                signer: signer.clone(),
+                dialer: self.dialer.clone(),
                 address: self.address.to_owned(),
                 recovery_grace: self.recovery_grace,
                 recovery,
@@ -291,7 +302,8 @@ pub struct PacketLeg {
     terminated: Arc<AtomicBool>,
     validating: bool,
     address: String,
-    identity: Fingerprint,
+    signer: IdentitySigner,
+    dialer: PqDialer,
     recovery_grace: Duration,
     recovery: Recovery,
     tx: mpsc::Sender<Packet>,
@@ -303,6 +315,32 @@ pub struct PacketLeg {
 }
 
 impl PacketLeg {
+    /// Re-prove only to the original relay, under the original identity.
+    /// This is still a candidate. The packet adapter must exchange the
+    /// exact previous lease and validate the new path before using it.
+    pub async fn reprove(self) -> Result<Self> {
+        let signer = self.signer.clone();
+        let address = self.address.clone();
+        let dialer = self.dialer.clone();
+        PacketDialer::new(&dialer, &address, self.budget)
+            .with_max_age(self.age)
+            .with_recovery_grace(self.recovery_grace)
+            .reprove(&signer, self, || {})
+            .await
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn association(&self) -> (Token<32>, Leg, u64) {
+        (
+            self.recovery.association,
+            self.recovery.leg,
+            self.recovery.generation.get(),
+        )
+    }
+
     #[cfg(feature = "test-support")]
     pub fn recovery(&self) -> Recovery {
         self.recovery

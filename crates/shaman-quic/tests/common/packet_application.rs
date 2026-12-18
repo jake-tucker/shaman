@@ -165,7 +165,29 @@ async fn packet_application() {
     let probe = conn;
     let probe_leases = (a, b);
     let (incoming, left) = join().await;
+    // A synthetic proxy drops just the first caller socket. The second
+    // upgrade carries a fresh proof and a single-use recovery credential.
+    let proxy = tokio::net::TcpListener::bind(loopback_v4()).await.unwrap();
+    let proxy_dialer = PqDialer::new().with_proxy(
+        reqwest::Proxy::http(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+    );
+    let (disconnect, cut) = tokio::sync::oneshot::channel();
+    let destination = saved.local_addr().unwrap();
+    let tunnel = tokio::spawn(async move {
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        tokio::select! {
+            _ = cut => {},
+            _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => panic!("caller ended early"),
+        }
+        drop(upstream);
+        drop(phone);
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
+    });
     let joins = Arc::new(TestJoins {
+        proxy: Mutex::new(Some(proxy_dialer)),
         peer: peer.clone(),
         packets: Mutex::new(Some(left)),
         attempts: AtomicUsize::new(0),
@@ -201,10 +223,14 @@ async fn packet_application() {
     direct.addr = udp.local_addr().unwrap();
     let c = client.local_addr().unwrap();
     let s = target.addr;
+    let (forwarding, enabled) = tokio::sync::watch::channel(true);
     let forward = tokio::spawn(async move {
         let mut buf = [0; 1500];
         loop {
             let (n, addr) = udp.recv_from(&mut buf).await.unwrap();
+            if !*enabled.borrow() {
+                continue;
+            }
             udp.send_to(&buf[..n], if addr == c { s } else { c })
                 .await
                 .unwrap();
@@ -248,22 +274,69 @@ async fn packet_application() {
         .into_body();
     let stream = events.stream_id();
     wait_for_sse_substring(&mut events, &session.session.id.to_string()).await;
-    let (a, leg) = join().await;
-    let mut b = calling.install(leg).unwrap();
+    use shaman_pairing::{CustomCarrier, PacketDemand};
+    let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
     let paths = conn.paths().unwrap();
-    let (_, path) = paths.validate(&b).await.unwrap();
+    let mut demand = PacketDemand {
+        relay: Some(address.clone()),
+        ways: joins.clone(),
+        server: harness.server_pin,
+        viewing: true,
+        foreground: true,
+        network: 1,
+        changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+    };
+    let before = joins.attempts.load(Ordering::Relaxed);
+    carrier.set_packet_demand(PacketDemand {
+        viewing: false,
+        ..demand.clone()
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(joins.attempts.load(Ordering::Relaxed), before);
+    carrier.set_packet_demand(demand.clone());
+    carrier.set_packet_demand(demand.clone());
+    assert!(!carrier.has_validated_backup());
+    let a = serving
+        .accept_demand(&packets, &signer, &mut wait)
+        .await
+        .unwrap();
+    while !carrier.has_validated_backup() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(joins.attempts.load(Ordering::Relaxed), before + 1);
+    disconnect.send(()).unwrap();
+    let path =
+        loop {
+            let snapshot = paths.handle.snapshot().await.unwrap();
+            if let Some(r) = snapshot.routes.iter().find(|r| {
+                r.owner.relay_generation() == Some(2) && r.is_validated_permitted_survivor()
+            }) && carrier.has_validated_backup()
+            {
+                break r.path_id;
+            }
+            sleep(Duration::from_millis(5)).await;
+        };
+    assert_eq!(joins.attempts.load(Ordering::Relaxed), before + 1);
+    let validated = paths
+        .handle
+        .snapshot()
+        .await
+        .unwrap()
+        .routes
+        .into_iter()
+        .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
+        .unwrap()
+        .path_id;
+    assert_eq!(validated, path);
     assert_ne!(path, noq::PathId::ZERO);
     assert!(paths.validate(&a).await.is_err());
-    let (unrelated, other_leg) = join().await;
-    assert!(b.replace(other_leg).is_err());
-    drop(unrelated);
     let server = a.server().unwrap();
     assert_eq!(
         server.snapshot().await.unwrap().active_primary,
         Some(noq::PathId::ZERO)
     );
-    forward.abort();
-    let _ = forward.await;
+    let serving_task = tokio::spawn(a.serve());
+    forwarding.send_replace(false);
     timeout(TEST_TIMEOUT, async {
         loop {
             if paths.handle.snapshot().await.unwrap().active_primary == Some(path)
@@ -276,6 +349,96 @@ async fn packet_application() {
     })
     .await
     .unwrap();
+    assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
+    assert!(!carrier.has_validated_backup());
+    // The serving view moves one connection, leaving the independent
+    // packet probe in place. No endpoint infers the other leg's carrier.
+    loop {
+        let peers = harness.list_peers().await;
+        if let Some(active) = peers[0].active_paths.iter().find(|path| {
+            path.kind == shaman_protocol::ServingPathKind::RelayQuic && path.connections == 2
+        }) {
+            assert_eq!(
+                active.this_device_carrier,
+                Some(shaman_protocol::RelayLegCarrier::WebSocket)
+            );
+            assert_eq!(active.remote_carrier, None);
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    // A promoted primary survives the last reader leaving.
+    carrier.set_packet_demand(PacketDemand {
+        viewing: false,
+        ..demand.clone()
+    });
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+    carrier.set_packet_demand(demand.clone());
+    forwarding.send_replace(true);
+    demand.network += 1;
+    carrier.set_packet_demand(demand.clone());
+    while server.snapshot().await.unwrap().active_primary != Some(noq::PathId::ZERO)
+        || !carrier.has_validated_backup()
+    {
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
+    carrier.set_packet_demand(PacketDemand {
+        viewing: false,
+        ..demand.clone()
+    });
+    while carrier.has_validated_backup() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    serving_task.await.unwrap();
+    tunnel.await.unwrap();
+    carrier.set_packet_demand(demand.clone());
+    let temporary = serving
+        .accept_demand(&packets, &signer, &mut wait)
+        .await
+        .unwrap();
+    while !carrier.has_validated_backup() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // Login withdrawal cuts only the relay lease.
+    carrier.set_packet_demand(PacketDemand {
+        relay: None,
+        ..demand.clone()
+    });
+    while carrier.has_validated_backup() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    drop(temporary);
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+    carrier.set_packet_demand(demand);
+    let a = serving
+        .accept_demand(&packets, &signer, &mut wait)
+        .await
+        .unwrap();
+    while !carrier.has_validated_backup() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let route = paths
+        .handle
+        .snapshot()
+        .await
+        .unwrap()
+        .routes
+        .into_iter()
+        .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
+        .unwrap();
+    let path = route.path_id;
+    assert_eq!(carrier.retire_direct().as_deref(), Some(address.as_str()));
+    while server.snapshot().await.unwrap().active_primary != Some(path) {
+        sleep(Duration::from_millis(5)).await;
+    }
+    forward.abort();
     // Exercise the actual serving binder, including its continuing peer cut
     // after the direct listener has gone away.
     let mut changes = server.subscribe_events();
@@ -292,11 +455,7 @@ async fn packet_application() {
         }
     }
     assert_eq!(server.snapshot().await.unwrap().active_primary, Some(path));
-    let cut = paths
-        .handle
-        .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
-        .await
-        .unwrap();
+    let cut = paths.handle.snapshot().await.unwrap();
     assert_eq!(cut.active_primary, Some(path));
     assert!(cut.fresh_recovery.is_none());
     let title_path = format!("/v1/pairing/proxy/v1/sessions/{}/title", session.session.id);
@@ -336,7 +495,7 @@ async fn packet_application() {
         .unwrap();
     assert!(loss.fresh_recovery.is_some());
     assert!(updates.next().await.is_err());
-    drop((a, b));
+    drop((a, carrier));
     listener.abort();
     let _ = listener.await;
     byte_recovery(
@@ -362,6 +521,7 @@ async fn packet_application() {
 }
 
 struct TestJoins {
+    proxy: Mutex<Option<shaman_pairing::relay::v2::PqDialer>>,
     packets: Mutex<Option<shaman_pairing::relay::PacketLeg>>,
     peer: IdentitySigner,
     attempts: AtomicUsize,
@@ -382,11 +542,16 @@ impl shaman_pairing::RelayWays for TestJoins {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         let leg = self.packets.lock().unwrap().take();
         let peer = self.peer.clone();
+        let proxy = if leg.is_none() {
+            self.proxy.lock().unwrap().take()
+        } else {
+            None
+        };
         Box::pin(async move {
             if leg.is_some() {
                 return leg;
             }
-            let dialer = shaman_pairing::relay::v2::PqDialer::new();
+            let dialer = proxy.unwrap_or_default();
             shaman_pairing::relay::PacketDialer::new(&dialer, &address, TEST_TIMEOUT)
                 .join(&peer, server)
                 .await

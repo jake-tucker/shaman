@@ -54,11 +54,9 @@ use crate::{
 mod carried;
 mod dial;
 mod intake;
-// Staged until #1200. Only the cross-crate fixture needs external access.
-#[allow(dead_code)]
-pub(crate) mod packet;
-#[cfg(feature = "test-support")]
-pub use packet::{PacketDialer, PacketLeg};
+// Cross-crate staging seam. No packet listener on the live relay yet.
+mod packet;
+pub use packet::{PacketDialer, PacketLeg, PacketWait};
 pub mod v2;
 
 pub use carried::CarriedStream;
@@ -603,6 +601,12 @@ impl<H: RelayHooks> RelayJoiner<H> {
 /// The Relays as a redeemer reaches Relay ways through them, for a holder
 /// that Serves through none.
 impl<H: RelayHooks> RelayWays for RelayJoiner<H> {
+    fn packet_login(&self, relay: &str) -> bool {
+        self.lock().iter().any(|held| {
+            held.stored.address == relay && held.stored.logged_in && !held.stored.login_needed
+        })
+    }
+
     fn join_packet(&self, relay: String, server: Fingerprint, wanted: Wanted) -> crate::PacketJoin {
         let joining = self.clone();
         Box::pin(async move {

@@ -60,8 +60,9 @@ impl Wake for Signal {
 }
 
 struct Entry {
-    leg: PacketLeg,
-    lost: bool,
+    leg: Option<PacketLeg>,
+    association: Token<32>,
+    lost: Option<tokio::sync::oneshot::Sender<PacketLeg>>,
     owner: RouteOwner,
     signal: Arc<Signal>,
     claimed: Claim,
@@ -103,6 +104,7 @@ impl fmt::Debug for PacketRoutes {
 /// the owning scheduler. The packet pump owns the only datagram queues.
 pub struct PacketPath {
     routes: PacketRoutes,
+    loss: tokio::sync::oneshot::Receiver<PacketLeg>,
     route: RouteDescriptor,
     association: Token<32>,
     claimed: Claim,
@@ -115,19 +117,49 @@ impl PacketPath {
     /// Accept only a proven successor of this exact leg. A replacement
     /// receives a fresh tuple and must run path validation again.
     pub fn replace(&mut self, leg: PacketLeg) -> io::Result<()> {
-        let proof = leg.recovery();
-        if self.association != proof.association
+        let (association, _, generation) = leg.association();
+        if self.association != association
             || self
                 .route
                 .owner
                 .relay_generation()
                 .and_then(|g| g.checked_add(1))
-                != Some(proof.generation.get())
+                != Some(generation)
         {
             return Err(io::Error::other("stale packet generation"));
         }
         *self = self.routes.insert(leg, Some(self))?;
         Ok(())
+    }
+
+    /// Drive one serving lease until policy cut, release, or loss without
+    /// recovery. Dropping the future also releases an unclaimed route.
+    pub async fn serve(mut self) {
+        if !self.routes.0.serving {
+            return;
+        }
+        // A caller must authenticate a QUIC connection or path promptly.
+        // Merely proving a relay login cannot hold a server slot forever.
+        let deadline = tokio::time::sleep(self.routes.0.config.timings.validation_timeout);
+        tokio::pin!(deadline);
+        loop {
+            let lost = tokio::select! {
+                result = &mut self.loss => match result {
+                    Ok(lost) => lost,
+                    Err(_) => return,
+                },
+                () = &mut deadline, if self.claimed.get().is_none() => {
+                    if self.claimed.get().is_none() { return; }
+                    continue;
+                }
+            };
+            let Ok(candidate) = lost.reprove().await else {
+                return;
+            };
+            if self.replace(candidate).is_err() {
+                return;
+            }
+        }
     }
 
     /// Only available after the server has authenticated the connection or path.
@@ -197,19 +229,41 @@ impl PacketRoutes {
         tc
     }
 
+    /// Consume a request on the proven wait socket. No association is
+    /// allocated by a serving endpoint before the caller asks.
+    pub async fn accept_demand(
+        &self,
+        dialer: &shaman_pairing::relay::PacketDialer<'_>,
+        signer: &shaman_identity::IdentitySigner,
+        wait: &mut shaman_pairing::relay::PacketWait,
+    ) -> io::Result<PacketPath> {
+        if !self.0.serving {
+            return Err(io::Error::other("not a serving endpoint"));
+        }
+        let join = wait
+            .reach()
+            .await
+            .map_err(|_| io::Error::other("packet wait ended"))?;
+        let leg = dialer
+            .accept(signer, join)
+            .await
+            .map_err(|_| io::Error::other("packet join refused"))?;
+        self.install(leg)
+    }
+
     /// The opaque, full-width association token is only used for equality.
     /// Give each admitted leg a local serial instead of truncating a token
     /// into a public scheduler ID. No former lease can remove its successor.
     pub fn install(&self, leg: PacketLeg) -> io::Result<PacketPath> {
-        if leg.recovery().generation.get() != 1 {
+        if leg.association().2 != 1 {
             return Err(io::Error::other("missing original packet route"));
         }
         self.insert(leg, None)
     }
 
     fn insert(&self, leg: PacketLeg, previous: Option<&PacketPath>) -> io::Result<PacketPath> {
-        let proof = leg.recovery();
-        if self.0.serving != (proof.leg == Leg::Serving) {
+        let (association, role, generation) = leg.association();
+        if self.0.serving != (role == Leg::Serving) {
             return Err(io::Error::other("wrong packet leg role"));
         }
         let mut table = self.0.table.lock().unwrap();
@@ -221,15 +275,16 @@ impl PacketRoutes {
             if !current.is_some_and(|e| {
                 e.owner == path.route.owner
                     && Arc::ptr_eq(&e.claimed, &path.claimed)
-                    && !e.leg.terminated()
+                    && e.leg.as_ref().is_none_or(|l| !l.terminated())
             }) {
                 return Err(io::Error::other("retired packet route"));
             }
         }
         if (old.is_none() && table.entries.len() >= 256)
-            || table.entries.iter().any(|(addr, e)| {
-                Some(*addr) != old && e.leg.recovery().association == proof.association
-            })
+            || table
+                .entries
+                .iter()
+                .any(|(addr, e)| Some(*addr) != old && e.association == association)
         {
             return Err(io::Error::other("packet route unavailable"));
         }
@@ -250,7 +305,7 @@ impl PacketRoutes {
             association_id: previous
                 .and_then(|p| p.route.owner.relay_association_id())
                 .unwrap_or(id),
-            generation: proof.generation.get(),
+            generation,
         };
         let signal = Arc::new(Signal {
             remote,
@@ -263,11 +318,13 @@ impl PacketRoutes {
         if let Some(addr) = old {
             self.detach(&mut table, addr);
         }
+        let (lost, loss) = tokio::sync::oneshot::channel();
         table.entries.insert(
             remote,
             Entry {
-                leg,
-                lost: false,
+                leg: Some(leg),
+                association,
+                lost: Some(lost),
                 owner,
                 signal: signal.clone(),
                 claimed: claimed.clone(),
@@ -276,7 +333,8 @@ impl PacketRoutes {
         signal.wake();
         Ok(PacketPath {
             routes: self.clone(),
-            association: proof.association,
+            association,
+            loss,
             claimed,
             route: RouteDescriptor::from_remote(owner, remote),
         })
@@ -296,9 +354,11 @@ impl PacketRoutes {
     }
 
     fn retire(&self, entry: Entry) {
-        self.0.runtime.spawn(async move {
-            let _ = entry.leg.release().await;
-        });
+        if let Some(leg) = entry.leg {
+            self.0.runtime.spawn(async move {
+                let _ = leg.release().await;
+            });
+        }
         if let Some((_, scheduler)) = entry.claimed.get() {
             let scheduler = scheduler.clone();
             let association_id = entry.owner.relay_association_id().unwrap();
@@ -329,7 +389,7 @@ impl PacketRoutes {
             .unwrap()
             .entries
             .get(&remote)
-            .filter(|e| !e.lost)
+            .filter(|e| e.leg.as_ref().is_some_and(|l| !l.is_closed()))
             .map(|e| e.owner)
     }
 
@@ -340,7 +400,10 @@ impl PacketRoutes {
             return Some(RouteOwner::Direct);
         }
         let table = self.0.table.lock().unwrap();
-        let entry = table.entries.get(&remote).filter(|e| !e.lost)?;
+        let entry = table
+            .entries
+            .get(&remote)
+            .filter(|e| e.leg.as_ref().is_some_and(|l| !l.is_closed()))?;
         let (current, _) = entry.claimed.get_or_init(|| (id.clone(), scheduler));
         Arc::ptr_eq(current, &id).then_some(entry.owner)
     }
@@ -387,7 +450,7 @@ impl PacketRoutes {
     ) -> Option<(RouteOwner, ServerMultipathHandle)> {
         let owner = self.owner(remote)?;
         let registry = ServerRouteRegistry::default();
-        let (handle, driver) = ServerMultipathCoordinator::attach(
+        let (handle, mut driver) = ServerMultipathCoordinator::attach(
             conn.clone(),
             owner,
             registry.clone(),
@@ -395,6 +458,9 @@ impl PacketRoutes {
             self.0.config.clone(),
         )
         .ok()?;
+        // The client knows when the app sleeps and owns the idle timer.
+        // The server still monitors ACK progress for outstanding data.
+        driver.initiate_idle_ping = false;
         let id = Arc::new(());
         self.claim(remote, id.clone(), Scheduler::Server(handle.clone()))?;
         let routes = self.clone();
@@ -440,6 +506,26 @@ pub struct ClientPaths {
     pub handle: ClientMultipathHandle,
 }
 impl ClientPaths {
+    pub(crate) fn has_validated_backup(&self) -> bool {
+        let Some(owner) = self.handle.observed.borrow().1 else {
+            return false;
+        };
+        self.routes
+            .0
+            .table
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .any(|e| {
+                e.owner == owner
+                    && e.leg.as_ref().is_some_and(|leg| !leg.is_closed())
+                    && e.claimed
+                        .get()
+                        .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
+            })
+    }
+
     pub async fn install(&self, leg: PacketLeg) -> io::Result<PacketPath> {
         let path = self.routes.install(leg)?;
         self.validate(&path).await.map_err(io::Error::other)?;
@@ -484,6 +570,9 @@ impl ClientPaths {
     }
 }
 
+mod viewing;
+pub(crate) use viewing::follow_viewing;
+
 #[derive(Debug)]
 struct Socket {
     direct: Box<dyn AsyncUdpSocket>,
@@ -510,10 +599,13 @@ impl Socket {
             };
             entry.signal.queued.store(false, Ordering::Release);
             let waker = Waker::from(entry.signal.clone());
-            let result = pin!(entry.leg.recv()).poll(&mut Context::from_waker(&waker));
+            let Some(leg) = entry.leg.as_mut() else {
+                continue;
+            };
+            let result = pin!(leg.recv()).poll(&mut Context::from_waker(&waker));
             match result {
                 Poll::Pending => continue,
-                Poll::Ready(None) if entry.leg.terminated() => {
+                Poll::Ready(None) if leg.terminated() => {
                     drop(table);
                     self.routes.remove(addr);
                 }
@@ -521,7 +613,9 @@ impl Socket {
                     // EOF is transport loss, not a policy cut. Keep only the
                     // lease available for re-proof or explicit retirement.
                     // Silence detection still runs, including no-credit loss.
-                    entry.lost = true;
+                    if let Some(lost) = entry.lost.take() {
+                        let _ = lost.send(entry.leg.take().unwrap());
+                    }
                     entry.signal.queued.store(true, Ordering::Release);
                 }
                 Poll::Ready(Some(data)) => {
@@ -605,9 +699,9 @@ impl UdpSender for Sender {
             .unwrap()
             .entries
             .get(&tx.destination)
-            .filter(|e| !e.lost)
+            .and_then(|e| e.leg.as_ref())
         {
-            entry.leg.try_send(tx.contents);
+            entry.try_send(tx.contents);
         }
         Poll::Ready(Ok(()))
     }

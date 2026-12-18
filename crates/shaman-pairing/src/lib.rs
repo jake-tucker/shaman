@@ -95,8 +95,8 @@ pub use direct_quic::{
     BoxAnswerBody, CarrierKind, CustomCarrier, CustomUnanswered, DEFAULT_LATE_UPGRADE_TIMEOUT,
     DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_UDP_SUPPRESSION_THRESHOLD, DEFAULT_UDP_SUPPRESSION_WINDOW,
     DirectQuicConfig, DirectQuicDialRequest, DirectQuicDialSuccess, DirectQuicDialer,
-    MAX_UDP_SUPPRESSION_ENTRIES, QuicDialError, QuicDialFailureKind, UdpSuppressionDecision,
-    UdpSuppressionKey, UdpSuppressionTable,
+    MAX_UDP_SUPPRESSION_ENTRIES, PacketDemand, QuicDialError, QuicDialFailureKind,
+    UdpSuppressionDecision, UdpSuppressionKey, UdpSuppressionTable,
 };
 pub use direct_resolver::{
     DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,
@@ -315,6 +315,11 @@ pub type GivenRelays = Arc<OnceLock<Arc<dyn RelayWays>>>;
 /// joins it asks at those it holds a Login at, so a Relay way reaches the
 /// Serving Server it names.
 pub trait RelayWays: Send + Sync {
+    /// A selected relay with a current login. Admission is still checked at join.
+    fn packet_login(&self, relay: &str) -> bool {
+        self.chosen(relay)
+    }
+
     /// Only used by a packet-capable transport. Byte-only relays skip this step.
     fn join_packet(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> PacketJoin {
         Box::pin(async { None })
