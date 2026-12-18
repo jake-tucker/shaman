@@ -5,6 +5,10 @@
 //! Uses synthetic in-memory post-quantum identities and anonymous fixtures only.
 
 mod common;
+#[path = "common/packet_credit.rs"]
+mod packet_credit;
+#[path = "common/packet_fixture.rs"]
+mod packet_fixture;
 
 use std::{
     collections::VecDeque,
