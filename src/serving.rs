@@ -42,7 +42,9 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use crate::route_table::Routes;
-use futures_util::{FutureExt as _, Stream, StreamExt, stream, task::AtomicWaker};
+use futures_util::{
+    FutureExt as _, Stream, StreamExt, future::BoxFuture, stream, task::AtomicWaker,
+};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     service::TowerToHyperService,
@@ -56,7 +58,8 @@ use shaman_pairing::{
     DirectAddressPolicy, MAX_DIRECT_ADDRESSES,
     invite_v2::InviteToken,
     pq::{
-        AuthenticatedPeerConnection, ClientEligibility,
+        ArrivalKind, AuthenticatedPeerConnection, ClientEligibility, HandshakeFailureKind,
+        ServingAdmissionConfig, ServingHandshakeAdmission,
         interactive::{CanonicalRelayAddress, DesktopInteractiveCoordinator, INTERACTIVE_ALPN},
         pq_server_config, pq_tls_accept_with_context, pq_tls_finish_handshake_with_context,
     },
@@ -87,8 +90,8 @@ use crate::{
         ACT_HEADER, AUTHOR_HEADER, ActId, Author, FOR_AGENT_HEADER, IdentityAlgorithmTag,
         IdentityStrategyTag, InvitePreview, InviteStanding, InviteState, IssueInviteRequest,
         IssuedInvite, ListenerState, Peer, PeerCapability, PeerGrant, PeerGrantPreset,
-        PeersRemoved, PostureCeiling, SavedIdentityDetails, ServingSettings, SessionError,
-        SessionErrorCode, SessionTimestamp, StatedGrant, UpdatePeerRequest, Way,
+        PeersRemoved, PostureCeiling, SavedIdentityDetails, ServingSettings, ServingUdpPort,
+        SessionError, SessionErrorCode, SessionTimestamp, StatedGrant, UpdatePeerRequest, Way,
     },
 };
 
@@ -125,6 +128,8 @@ pub(crate) mod pq_interactive;
 pub(crate) mod pq_replacement;
 #[cfg(test)]
 mod session_resumption;
+#[cfg(test)]
+mod udp_tests;
 pub(crate) mod wsl;
 
 pub use direct_addresses::{
@@ -164,6 +169,7 @@ const PEERS_FILE: &str = "peers.json";
 const REVOKED_PEERS_FILE: &str = "revoked-peers.json";
 /// How many connections may be finishing their TLS handshakes with the
 /// Serving side at once; past it, no more are taken until one finishes.
+#[cfg(test)]
 const SERVING_HANDSHAKES_AT_ONCE: usize = 64;
 /// How many connections Relays carried may wait for the Serving side's
 /// acceptor to take them; past it, more are dropped until it does.
@@ -206,6 +212,19 @@ pub(crate) struct ServingController {
     unstarted: Arc<StdMutex<Option<ServingSettings>>>,
     /// How the listener stands, as the Server tells its Clients.
     listening: watch::Sender<ListenerState>,
+    /// How the Serving UDP listener stands alongside TCP (ADR-0121, ADR-0124,
+    /// #1189).
+    udp_listening: Arc<watch::Sender<UdpListenerState>>,
+    /// Explicit opt-in gate controlling whether opened UDP ports are emitted
+    /// in live invites, `PairingUpdate`s, and LAN DNS-SD TXT `q=<port>` records.
+    /// Defaults to `false` until Phase 2 advertisement activation (#1190).
+    advertise_direct_quic: Arc<watch::Sender<bool>>,
+    /// Shared serving handshake admission budget (64 slots across direct TCP,
+    /// WSL, carried Relays, and direct QUIC; Spec #1168, #1189).
+    handshake_admission: ServingHandshakeAdmission,
+    /// Optional transport-agnostic hook attaching a direct QUIC / HTTP/3 server
+    /// to the bound UDP socket opened by [`ServingController`].
+    direct_quic_hook: Arc<StdMutex<Option<Arc<dyn DirectQuicServerHook>>>>,
     /// Single injectable live source of the Serving TCP listener's direct
     /// addresses, shared by `/serve`, CLI issuance, pair-back, and staged
     /// Phase 1 consumers.
@@ -683,9 +702,16 @@ impl WslServingListener {
 struct ServingListener {
     /// Where the Settings asked it to listen.
     requested: SocketAddr,
+    /// Actual bound TCP listener metadata (address and dual-stack coverage).
+    open_tcp: OpenTcpListener,
     /// Where it listens: where it was asked to, its port chosen by the
     /// operating system where the Settings ask for none in particular.
     address: SocketAddr,
+    /// The `serving.udpPort` setting last applied to this listener.
+    requested_udp: ServingUdpPort,
+    /// Active direct UDP socket or attached QUIC server guard, released before
+    /// any rebind or shutdown.
+    udp_handle: Option<UdpListenerHandle>,
     task: JoinHandle<()>,
     /// The connections it has handed the acceptor that the acceptor has yet
     /// to take, closed as it stops however long the acceptor would take to
@@ -694,6 +720,172 @@ struct ServingListener {
     /// Revoked as the listener stops, and every connection dialled to it
     /// with it.
     connections: Arc<ConnectionRevocation>,
+}
+
+/// Active direct UDP listener ownership held by [`ServingListener`].
+struct UdpListenerHandle {
+    open: OpenUdpListener,
+    /// Revoked immediately when the direct UDP listener stops or rebinds,
+    /// cutting direct QUIC connections without affecting independent Relays.
+    connections: Arc<ConnectionRevocation>,
+    owner: UdpSocketOwner,
+}
+
+enum UdpSocketOwner {
+    /// Shipping default: holds the bound OS UDP socket directly until close or
+    /// rebind.
+    Socket(Option<std::net::UdpSocket>),
+    /// Release-candidate / test hook: handed the bound OS UDP socket and shut
+    /// down cleanly before releasing or rebinding the port.
+    Hook(Box<dyn DirectQuicListenerGuard>),
+}
+
+/// Actual bound direct UDP listener state and covered interface families
+/// (ADR-0121, ADR-0124, #1189).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenUdpListener {
+    /// Actual bound local UDP socket address.
+    pub address: SocketAddr,
+    /// For an IPv6 wildcard bind (`[::]:port`), whether the UDP socket accepts
+    /// IPv4 datagrams too (`!IPV6_V6ONLY`).
+    pub dual_stack: bool,
+    /// Whether this UDP port came from an explicit fixed `serving.udpPort`.
+    pub explicit: bool,
+    /// Whether automatic UDP port selection fell back to an OS-assigned port
+    /// because the bound TCP port was unavailable on UDP.
+    pub os_assigned_fallback: bool,
+}
+
+impl OpenUdpListener {
+    /// Nonzero bound local UDP port.
+    pub fn port(self) -> Option<std::num::NonZeroU16> {
+        std::num::NonZeroU16::new(self.address.port())
+    }
+
+    /// Whether this bound UDP socket covers traffic arriving on `ip`
+    /// (normalizing IPv4-mapped IPv6 addresses first).
+    pub fn covers_address(self, ip: std::net::IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        match self.address.ip().to_canonical() {
+            std::net::IpAddr::V4(bind) if bind.is_unspecified() => canonical.is_ipv4(),
+            std::net::IpAddr::V6(bind) if bind.is_unspecified() => {
+                canonical.is_ipv6() || self.dual_stack
+            }
+            specific => specific == canonical,
+        }
+    }
+}
+
+/// Live status of the Serving direct UDP listener bound alongside TCP.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum UdpListenerState {
+    /// Direct listener is off or Serving is disabled.
+    #[default]
+    Off,
+    /// Direct UDP listener opened on the reported address and families.
+    Open(OpenUdpListener),
+    /// Direct UDP bind failed while TCP stayed open; no QUIC port is offered.
+    Failed {
+        /// Fixed port requested via `serving.udpPort`, or `None` for automatic.
+        requested_port: Option<std::num::NonZeroU16>,
+        /// Plain explanation of the bind failure.
+        reason: String,
+    },
+}
+
+impl UdpListenerState {
+    /// Returns the open UDP listener metadata when bound.
+    pub const fn open(&self) -> Option<OpenUdpListener> {
+        match self {
+            Self::Open(open) => Some(*open),
+            Self::Off | Self::Failed { .. } => None,
+        }
+    }
+
+    /// Returns the nonzero bound UDP port when open.
+    pub fn open_port(&self) -> Option<std::num::NonZeroU16> {
+        self.open().and_then(OpenUdpListener::port)
+    }
+}
+
+/// Advisory warning about port forwarding and explicit external ports
+/// (ADR-0124, #1189). Shaman never changes router settings automatically.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForwardingWarning {
+    /// An explicit external TCP port has no explicit external UDP port; TCP
+    /// forwarding never implies UDP forwarding.
+    ExternalTcpWithoutUdp { endpoint: String },
+    /// Automatic UDP port selection is active alongside explicit forwarding or
+    /// fell back to an OS-assigned UDP port; pin `serving.udpPort` for stable
+    /// manual router forwarding.
+    UnfixedLocalUdpPort {
+        tcp_port: u16,
+        udp_port: u16,
+        os_assigned_fallback: bool,
+    },
+    /// Fixed `serving.udpPort` failed to bind; TCP stays open and no alternate
+    /// UDP port is bound or advertised.
+    ExplicitUdpBindFailed {
+        requested_port: std::num::NonZeroU16,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ForwardingWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExternalTcpWithoutUdp { endpoint } => write!(
+                f,
+                "{endpoint} specifies an explicit external TCP port without an external UDP port; \
+                 clients will use TCP unless UDP forwarding is configured and supplied explicitly"
+            ),
+            Self::UnfixedLocalUdpPort {
+                tcp_port,
+                udp_port,
+                os_assigned_fallback: true,
+            } => write!(
+                f,
+                "UDP fell back to OS-assigned port {udp_port} (TCP is {tcp_port}); set \
+                 serving.udpPort if you forward a fixed UDP port on your router"
+            ),
+            Self::UnfixedLocalUdpPort {
+                tcp_port,
+                udp_port,
+                os_assigned_fallback: false,
+            } => write!(
+                f,
+                "UDP is using automatic port {udp_port} (matching TCP {tcp_port}); set \
+                 serving.udpPort if router forwarding requires a fixed local UDP port"
+            ),
+            Self::ExplicitUdpBindFailed {
+                requested_port,
+                reason,
+            } => write!(
+                f,
+                "fixed serving.udpPort {requested_port} could not bind ({reason}); TCP remains \
+                 open with no QUIC port advertised"
+            ),
+        }
+    }
+}
+
+/// Lifecycle guard returned by [`DirectQuicServerHook::attach_udp`] and shut
+/// down cleanly before the Serving listener releases or rebinds its UDP port.
+pub trait DirectQuicListenerGuard: Send + Sync {
+    fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()>;
+}
+
+/// Transport-agnostic hook allowing a staged direct QUIC / HTTP/3 server to
+/// adopt the bound OS UDP socket opened by [`ServingController`] without
+/// linking QUIC into shipping builds.
+pub trait DirectQuicServerHook: Send + Sync + 'static {
+    fn attach_udp(
+        &self,
+        seam: ServingTransportSeam,
+        socket: std::net::UdpSocket,
+        open: OpenUdpListener,
+        listener_cut: ServingConnectionCut,
+    ) -> BoxFuture<'static, std::result::Result<Box<dyn DirectQuicListenerGuard>, String>>;
 }
 
 /// A connection the listener took, waiting for the acceptor to take it in
@@ -730,15 +922,20 @@ impl ServingListener {
     /// Listens on `listener`, opened at `address` as `requested`, handing
     /// each connection dialled to it to the acceptor through `dialled`, and
     /// telling `listening` should it stop on its own.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         listener: TcpListener,
         requested: SocketAddr,
-        address: SocketAddr,
+        open_tcp: OpenTcpListener,
+        requested_udp: ServingUdpPort,
+        udp_handle: Option<UdpListenerHandle>,
         dialled: mpsc::Sender<Dialled>,
         listening: watch::Sender<ListenerState>,
+        udp_listening: Arc<watch::Sender<UdpListenerState>>,
         direct_addresses: Arc<DirectAddressMonitor>,
         direct_generation: u64,
     ) -> Self {
+        let address = open_tcp.address;
         let connections = Arc::new(ConnectionRevocation::default());
         let waiting = Arc::default();
         let listened = listen(listener, dialled, Arc::clone(&waiting), connections.clone());
@@ -749,6 +946,7 @@ impl ServingListener {
             // to hand on to.
             tracing::error!("Serving listener stopped on its own");
             direct_addresses.listener_closed_if_generation(direct_generation);
+            tell_udp(&udp_listening, UdpListenerState::Off);
             listening.send_if_modified(|state| {
                 let listened_here = *state == ListenerState::Open { address };
                 if listened_here {
@@ -761,7 +959,10 @@ impl ServingListener {
         });
         Self {
             requested,
+            open_tcp,
             address,
+            requested_udp,
+            udp_handle,
             task,
             waiting,
             connections,
@@ -772,6 +973,10 @@ impl ServingListener {
     /// before, or where it came to listen — and has not stopped on its own.
     fn listens_as(&self, requested: SocketAddr) -> bool {
         (requested == self.requested || requested == self.address) && !self.task.is_finished()
+    }
+
+    fn udp_matches(&self, requested_udp: ServingUdpPort) -> bool {
+        self.requested_udp == requested_udp
     }
 }
 
@@ -1080,6 +1285,7 @@ impl IdentityPause {
         stop_active(
             &mut self.active,
             &controller.listening,
+            &controller.udp_listening,
             &controller.direct_addresses,
             &controller.wsl_listening,
             &controller.external_connections,
@@ -1281,11 +1487,19 @@ impl ServingController {
         };
         let relays = redeemer.relays();
         let configured_hostnames = Arc::new(watch::channel(Vec::new()).0);
+        let udp_listening = Arc::new(watch::channel(UdpListenerState::Off).0);
+        let advertise_direct_quic = Arc::new(watch::channel(false).0);
+        let handshake_admission = ServingHandshakeAdmission::new(
+            ServingAdmissionConfig::default()
+                .with_handshake_timeout(defaults.serving_handshake_timeout),
+        );
         let offering = pair_back::Offering {
             invites: invites.clone(),
             peers: peers.clone(),
             identity: identity.clone(),
             listening: listening.clone(),
+            udp_listening: udp_listening.clone(),
+            advertise_direct_quic: advertise_direct_quic.clone(),
             direct_addresses: direct_addresses.clone(),
             direct_address_policy,
             configured_hostnames: configured_hostnames.clone(),
@@ -1306,6 +1520,10 @@ impl ServingController {
             active: Arc::new(Mutex::new(None)),
             unstarted: Arc::default(),
             listening,
+            udp_listening,
+            advertise_direct_quic,
+            handshake_admission,
+            direct_quic_hook: Arc::default(),
             direct_addresses,
             direct_address_scanner,
             direct_address_refresh_interval,
@@ -1551,6 +1769,8 @@ impl ServingController {
             peers: self.peers.clone(),
             identity: self.identity.clone(),
             listening: self.listening.clone(),
+            udp_listening: self.udp_listening.clone(),
+            advertise_direct_quic: self.advertise_direct_quic.clone(),
             direct_addresses: self.direct_addresses.clone(),
             direct_address_policy: self.direct_address_policy,
             wsl_listening: self.wsl_listening.clone(),
@@ -1689,7 +1909,73 @@ impl ServingController {
     /// handshake before it is dropped.
     pub(crate) fn with_handshake_timeout(mut self, timeout: tokio::time::Duration) -> Self {
         self.handshake_timeout = timeout;
+        self.handshake_admission = ServingHandshakeAdmission::new(
+            ServingAdmissionConfig::default().with_handshake_timeout(timeout),
+        );
         self
+    }
+
+    /// Installs or clears the optional transport-agnostic direct QUIC server
+    /// hook that adopts the bound UDP socket opened by [`ServingController`].
+    pub(crate) fn set_direct_quic_hook(&self, hook: Option<Arc<dyn DirectQuicServerHook>>) {
+        *self
+            .direct_quic_hook
+            .lock()
+            .expect("direct QUIC hook lock is not poisoned") = hook;
+    }
+
+    /// Returns the live direct UDP listener state bound alongside TCP.
+    pub(crate) fn udp_listener_state(&self) -> UdpListenerState {
+        self.udp_listening.borrow().clone()
+    }
+
+    /// Subscribes to live direct UDP listener state transitions.
+    pub(crate) fn subscribe_udp_listening(&self) -> watch::Receiver<UdpListenerState> {
+        self.udp_listening.subscribe()
+    }
+
+    /// Explicit opt-in gate for emitting opened direct UDP ports in invites,
+    /// `PairingUpdate`s, and LAN DNS-SD TXT `q=<port>` records (default
+    /// `false` until Phase 2 advertisement activation, #1190).
+    pub(crate) fn set_advertise_direct_quic(&self, enabled: bool) {
+        self.advertise_direct_quic.send_if_modified(|current| {
+            if *current == enabled {
+                false
+            } else {
+                *current = enabled;
+                true
+            }
+        });
+    }
+
+    /// Whether direct UDP/QUIC advertisement is currently enabled.
+    pub(crate) fn advertise_direct_quic(&self) -> bool {
+        *self.advertise_direct_quic.borrow()
+    }
+
+    /// Subscribes to changes in the direct QUIC advertisement opt-in gate.
+    pub(crate) fn subscribe_advertise_direct_quic(&self) -> watch::Receiver<bool> {
+        self.advertise_direct_quic.subscribe()
+    }
+
+    /// Returns the opened UDP listener iff direct QUIC advertisement is opted
+    /// in AND the local UDP listener is currently open.
+    pub(crate) fn advertised_udp_listener(&self) -> Option<OpenUdpListener> {
+        self.advertise_direct_quic()
+            .then(|| self.udp_listening.borrow().open())
+            .flatten()
+    }
+
+    /// Computes advisory port-forwarding warnings for the current listener and
+    /// configured hostnames (ADR-0124, #1189). Never alters router settings.
+    pub(crate) fn forwarding_warnings(&self) -> Vec<ForwardingWarning> {
+        let tcp_port = match &*self.listening.borrow() {
+            ListenerState::Open { address } => Some(address.port()),
+            ListenerState::Off | ListenerState::Failed { .. } => None,
+        };
+        let udp_state = self.udp_listening.borrow().clone();
+        let configured = self.configured_hostnames.borrow().clone();
+        compute_forwarding_warnings(tcp_port, &udp_state, &configured)
     }
 
     /// Attaches the live experimental interactive pairing coordinator so
@@ -1823,9 +2109,13 @@ impl ServingController {
                     }
                 }
             }
+            let advertised_udp = self.advertised_udp_listener();
             let listener_ports = match &listening {
                 ListenerState::Open { address, .. } => std::num::NonZeroU16::new(address.port())
-                    .map(shaman_pairing::DirectPorts::tcp_only),
+                    .map(|tcp| shaman_pairing::DirectPorts {
+                        tcp,
+                        udp: advertised_udp.and_then(OpenUdpListener::port),
+                    }),
                 ListenerState::Off => {
                     return Err(PairingFailure::new(
                         SessionErrorCode::InvalidInviteWays,
@@ -1860,9 +2150,9 @@ impl ServingController {
                     })
                     .collect()
             };
-            let persistent_hostnames = parse_hostnames(&request.configured_hostnames)?;
-            let invite_only_hostnames = parse_hostnames(&request.invite_only_hostnames)?;
-            let manual_ips = request
+            let mut persistent_hostnames = parse_hostnames(&request.configured_hostnames)?;
+            let mut invite_only_hostnames = parse_hostnames(&request.invite_only_hostnames)?;
+            let mut manual_ips = request
                 .manual_addresses
                 .iter()
                 .map(|entry| {
@@ -1875,6 +2165,13 @@ impl ServingController {
                         })
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            if advertised_udp.is_none() {
+                strip_explicit_udp_from_hostnames(&mut persistent_hostnames);
+                strip_explicit_udp_from_hostnames(&mut invite_only_hostnames);
+                for ip in &mut manual_ips {
+                    ip.ports = shaman_pairing::DirectPorts::tcp_only(ip.ports.tcp);
+                }
+            }
             let offer = shaman_pairing::StagedOffer::build(&shaman_pairing::StagedOfferInput {
                 listener_ports,
                 automatic_ips,
@@ -1889,6 +2186,7 @@ impl ServingController {
             .map_err(|err| {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
             })?;
+            let offer = filter_offer_udp_coverage(offer, advertised_udp);
             return self.issue_invite_offer(&offer, grant).await;
         }
 
@@ -1927,6 +2225,7 @@ impl ServingController {
             .active_direct_addresses()
             .into_iter()
             .collect();
+        let advertised_udp = self.advertised_udp_listener();
         let mut staged_ways = Vec::with_capacity(ways.len());
         for way in &ways {
             match way {
@@ -1945,9 +2244,19 @@ impl ServingController {
                     } else {
                         shaman_pairing::IpProvenance::Automatic
                     };
+                    let is_listener_self = matches!(
+                        listening,
+                        ListenerState::Open { address } if address == *addr
+                    );
+                    let udp_port = (provenance == shaman_pairing::IpProvenance::Automatic
+                        || is_listener_self)
+                        .then_some(advertised_udp)
+                        .flatten()
+                        .filter(|open_udp| open_udp.covers_address(addr.ip()))
+                        .and_then(OpenUdpListener::port);
                     let ep = shaman_pairing::DirectIpEndpoint::new(
                         *addr,
-                        None,
+                        udp_port,
                         provenance,
                         self.direct_address_policy,
                     )
@@ -1988,15 +2297,23 @@ impl ServingController {
                 Way::Unknown => {}
             }
         }
-        let invite = shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
-            &shaman_pairing::invite_v2::StagedInviteV2 {
-                serving_pin: identity.fingerprint(),
-                token: token.clone(),
-                hostname: machine_hostname(),
-                ways: staged_ways,
-            },
-            self.direct_address_policy,
-        )
+        let staged_invite = shaman_pairing::invite_v2::StagedInviteV2 {
+            serving_pin: identity.fingerprint(),
+            token: token.clone(),
+            hostname: machine_hostname(),
+            ways: staged_ways,
+        };
+        let invite = if advertised_udp.is_some() {
+            shaman_pairing::invite_v2::encode_staged_invite_v2_with_policy(
+                &staged_invite,
+                self.direct_address_policy,
+            )
+        } else {
+            shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
+                &staged_invite,
+                self.direct_address_policy,
+            )
+        }
         .map_err(|err| match err {
             shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
             | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
@@ -2063,15 +2380,23 @@ impl ServingController {
         }
         let identity = self.identity().await.map_err(identity_failure)?;
         let token = new_token();
-        let invite = shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
-            &shaman_pairing::invite_v2::StagedInviteV2 {
-                serving_pin: identity.fingerprint(),
-                token: token.clone(),
-                hostname: machine_hostname(),
-                ways: offer.ways.clone(),
-            },
-            self.direct_address_policy,
-        )
+        let staged_invite = shaman_pairing::invite_v2::StagedInviteV2 {
+            serving_pin: identity.fingerprint(),
+            token: token.clone(),
+            hostname: machine_hostname(),
+            ways: offer.ways.clone(),
+        };
+        let invite = if self.advertised_udp_listener().is_some() {
+            shaman_pairing::invite_v2::encode_staged_invite_v2_with_policy(
+                &staged_invite,
+                self.direct_address_policy,
+            )
+        } else {
+            shaman_pairing::invite_v2::encode_live_invite_v2_with_policy(
+                &staged_invite,
+                self.direct_address_policy,
+            )
+        }
         .map_err(|err| match err {
             shaman_pairing::invite_v2::InviteEncodeError::TooManyWays(_)
             | shaman_pairing::invite_v2::InviteEncodeError::TooLarge { .. }
@@ -2764,6 +3089,7 @@ impl ServingController {
             stop_active(
                 active,
                 &self.listening,
+                &self.udp_listening,
                 &self.direct_addresses,
                 &self.wsl_listening,
                 &self.external_connections,
@@ -2868,15 +3194,41 @@ impl ServingController {
         if !settings.listener {
             stop_listening(&mut running.listener).await;
             self.direct_addresses.listener_closed();
+            tell_udp(&self.udp_listening, UdpListenerState::Off);
             tell(&self.listening, ListenerState::Off);
             return Ok(());
         }
         let requested = SocketAddr::new(settings.bind_address, settings.port);
+        let requested_udp = settings.udp_port;
         if running
             .listener
             .as_ref()
             .is_some_and(|listening| listening.listens_as(requested))
         {
+            let needs_udp_rebind = running
+                .listener
+                .as_ref()
+                .is_some_and(|listening| !listening.udp_matches(requested_udp));
+            if needs_udp_rebind {
+                let open_tcp = running
+                    .listener
+                    .as_ref()
+                    .expect("listener present")
+                    .open_tcp;
+                let prev_udp = self.udp_listening.borrow().open_port();
+                if let Some(listening) = running.listener.as_mut() {
+                    stop_udp_handle(&mut listening.udp_handle).await;
+                    let (udp_handle, udp_state) =
+                        self.open_udp_for_tcp(open_tcp, requested_udp).await;
+                    listening.requested_udp = requested_udp;
+                    listening.udp_handle = udp_handle;
+                    let next_udp = udp_state.open_port();
+                    tell_udp(&self.udp_listening, udp_state);
+                    if self.advertise_direct_quic() && prev_udp != next_udp {
+                        self.discard_invites();
+                    }
+                }
+            }
             let _ = self.direct_addresses.refresh().await;
             return Ok(());
         }
@@ -2886,6 +3238,7 @@ impl ServingController {
             .is_some_and(|listening| listening.task.is_finished())
         {
             stop_listening(&mut running.listener).await;
+            tell_udp(&self.udp_listening, UdpListenerState::Off);
         }
         let opened = bind_listener(requested)
             .with_context(|| format!("bind Serving listener to {requested}"));
@@ -2896,6 +3249,7 @@ impl ServingController {
                 // listener stands failed, saying why.
                 if running.listener.is_none() {
                     self.direct_addresses.listener_closed();
+                    tell_udp(&self.udp_listening, UdpListenerState::Off);
                     tell(
                         &self.listening,
                         ListenerState::Failed {
@@ -2911,19 +3265,111 @@ impl ServingController {
             self.discard_invites();
         }
         stop_listening(&mut running.listener).await;
+        // Bind UDP AFTER TCP succeeded and AFTER releasing any prior listener's
+        // UDP socket so fixed `serving.udpPort` rebinds cleanly without
+        // self-conflict. UDP failure leaves TCP open and working.
+        let (udp_handle, udp_state) = self.open_udp_for_tcp(open, requested_udp).await;
         let direct_generation = self.direct_addresses.listener_opened(open).await;
         running.listener = Some(ServingListener::open(
             listener,
             requested,
-            address,
+            open,
+            requested_udp,
+            udp_handle,
             running.dialled.clone(),
             self.listening.clone(),
+            self.udp_listening.clone(),
             self.direct_addresses.clone(),
             direct_generation,
         ));
+        tell_udp(&self.udp_listening, udp_state);
         tell(&self.listening, ListenerState::Open { address });
         tracing::info!(%address, "Serving listener ready");
         Ok(())
+    }
+
+    async fn open_udp_for_tcp(
+        &self,
+        open_tcp: OpenTcpListener,
+        requested_udp: ServingUdpPort,
+    ) -> (Option<UdpListenerHandle>, UdpListenerState) {
+        let (socket, open_udp) = match bind_udp_for_tcp(open_tcp, requested_udp) {
+            Ok(bound) => bound,
+            Err((requested_port, reason)) => {
+                tracing::warn!(
+                    tcp_address = %open_tcp.address,
+                    requested_port = ?requested_port.map(std::num::NonZeroU16::get),
+                    %reason,
+                    "Serving UDP bind failed; keeping TCP listener open with no QUIC port"
+                );
+                return (
+                    None,
+                    UdpListenerState::Failed {
+                        requested_port,
+                        reason,
+                    },
+                );
+            }
+        };
+        let connections = Arc::new(ConnectionRevocation::default());
+        let hook = self
+            .direct_quic_hook
+            .lock()
+            .expect("direct QUIC hook lock is not poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            let cut = ServingConnectionCut::single(connections.clone());
+            match hook
+                .attach_udp(self.transport_seam(), socket, open_udp, cut)
+                .await
+            {
+                Ok(guard) => {
+                    tracing::info!(
+                        udp_address = %open_udp.address,
+                        dual_stack = open_udp.dual_stack,
+                        explicit = open_udp.explicit,
+                        os_assigned_fallback = open_udp.os_assigned_fallback,
+                        "Serving direct UDP listener attached to QUIC hook"
+                    );
+                    (
+                        Some(UdpListenerHandle {
+                            open: open_udp,
+                            connections,
+                            owner: UdpSocketOwner::Hook(guard),
+                        }),
+                        UdpListenerState::Open(open_udp),
+                    )
+                }
+                Err(error) => {
+                    connections.revoke();
+                    let reason = format!("direct QUIC hook failed to attach UDP socket: {error:#}");
+                    tracing::warn!(%reason, "keeping TCP listener open with no QUIC port");
+                    (
+                        None,
+                        UdpListenerState::Failed {
+                            requested_port: requested_udp.fixed(),
+                            reason,
+                        },
+                    )
+                }
+            }
+        } else {
+            tracing::info!(
+                udp_address = %open_udp.address,
+                dual_stack = open_udp.dual_stack,
+                explicit = open_udp.explicit,
+                os_assigned_fallback = open_udp.os_assigned_fallback,
+                "Serving direct UDP listener bound"
+            );
+            (
+                Some(UdpListenerHandle {
+                    open: open_udp,
+                    connections,
+                    owner: UdpSocketOwner::Socket(Some(socket)),
+                }),
+                UdpListenerState::Open(open_udp),
+            )
+        }
     }
 
     /// Reconciles `running`'s host-only WSL listener to channel-local
@@ -3006,6 +3452,7 @@ impl ServingController {
         stop_active(
             &mut active,
             &self.listening,
+            &self.udp_listening,
             &self.direct_addresses,
             &self.wsl_listening,
             &self.external_connections,
@@ -3670,12 +4117,204 @@ fn bind_listener(requested: SocketAddr) -> Result<(TcpListener, OpenTcpListener)
     ))
 }
 
+/// Binds one UDP socket at `requested` matching the TCP listener's dual-stack
+/// mode. `SO_REUSEADDR` / `SO_REUSEPORT` are deliberately NOT set so occupied
+/// ports fail cleanly (allowing automatic fallback to OS-assigned ports and
+/// explicit `serving.udpPort` failure diagnostics without silent hijacking).
+fn bind_one_udp(requested: SocketAddr, dual_stack: bool) -> Result<(std::net::UdpSocket, bool)> {
+    let domain = match requested {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .context("open Serving UDP socket")?;
+    let mut actual_dual_stack = false;
+    if requested.is_ipv6() {
+        socket
+            .set_only_v6(!dual_stack)
+            .context("configure Serving UDP IPv6 stack mode")?;
+        actual_dual_stack = !socket.only_v6().unwrap_or(!dual_stack);
+    }
+    socket
+        .bind(&requested.into())
+        .with_context(|| format!("bind Serving UDP socket to {requested}"))?;
+    socket
+        .set_nonblocking(true)
+        .context("prepare Serving UDP socket for the async runtime")?;
+    Ok((socket.into(), actual_dual_stack))
+}
+
+/// Binds the Serving direct UDP listener alongside an already-bound TCP
+/// listener (ADR-0121, ADR-0124, #1189).
+///
+/// - `ServingUdpPort::Auto`: tries the bound TCP port first, then an
+///   OS-assigned port (`0`) on the same address and covered families.
+/// - `ServingUdpPort::Fixed(port)`: tries ONLY `port`, with no alternate on
+///   failure.
+fn bind_udp_for_tcp(
+    open_tcp: OpenTcpListener,
+    setting: ServingUdpPort,
+) -> std::result::Result<
+    (std::net::UdpSocket, OpenUdpListener),
+    (Option<std::num::NonZeroU16>, String),
+> {
+    let bind_ip = open_tcp.address.ip();
+    match setting {
+        ServingUdpPort::Fixed(fixed_port) => {
+            let requested = SocketAddr::new(bind_ip, fixed_port.get());
+            match bind_one_udp(requested, open_tcp.dual_stack) {
+                Ok((socket, dual_stack)) => {
+                    let address = socket.local_addr().map_err(|err| {
+                        (
+                            Some(fixed_port),
+                            format!("read bound Serving UDP address: {err}"),
+                        )
+                    })?;
+                    Ok((
+                        socket,
+                        OpenUdpListener {
+                            address,
+                            dual_stack,
+                            explicit: true,
+                            os_assigned_fallback: false,
+                        },
+                    ))
+                }
+                Err(error) => Err((
+                    Some(fixed_port),
+                    format!("could not bind fixed serving.udpPort {fixed_port}: {error:#}"),
+                )),
+            }
+        }
+        ServingUdpPort::Auto => {
+            let same_port = SocketAddr::new(bind_ip, open_tcp.address.port());
+            match bind_one_udp(same_port, open_tcp.dual_stack) {
+                Ok((socket, dual_stack)) => {
+                    let address = socket
+                        .local_addr()
+                        .map_err(|err| (None, format!("read bound Serving UDP address: {err}")))?;
+                    Ok((
+                        socket,
+                        OpenUdpListener {
+                            address,
+                            dual_stack,
+                            explicit: false,
+                            os_assigned_fallback: false,
+                        },
+                    ))
+                }
+                Err(same_port_err) => {
+                    let os_assigned = SocketAddr::new(bind_ip, 0);
+                    match bind_one_udp(os_assigned, open_tcp.dual_stack) {
+                        Ok((socket, dual_stack)) => {
+                            let address = socket.local_addr().map_err(|err| {
+                                (None, format!("read bound Serving UDP address: {err}"))
+                            })?;
+                            Ok((
+                                socket,
+                                OpenUdpListener {
+                                    address,
+                                    dual_stack,
+                                    explicit: false,
+                                    os_assigned_fallback: true,
+                                },
+                            ))
+                        }
+                        Err(fallback_err) => Err((
+                            None,
+                            format!(
+                                "could not bind UDP on TCP port {} ({same_port_err:#}) or an \
+                                 OS-assigned port ({fallback_err:#})",
+                                open_tcp.address.port()
+                            ),
+                        )),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn strip_explicit_udp_from_hostnames(hostnames: &mut [shaman_pairing::HostnameSpec]) {
+    for spec in hostnames {
+        if let shaman_pairing::HostnamePortMode::Explicit(ports) = spec.port_mode {
+            spec.port_mode = shaman_pairing::HostnamePortMode::Explicit(
+                shaman_pairing::DirectPorts::tcp_only(ports.tcp),
+            );
+        }
+    }
+}
+
+pub(super) fn filter_offer_udp_coverage(
+    mut offer: shaman_pairing::StagedOffer,
+    advertised_udp: Option<OpenUdpListener>,
+) -> shaman_pairing::StagedOffer {
+    let Some(open_udp) = advertised_udp else {
+        return offer;
+    };
+    for way in &mut offer.ways {
+        if let shaman_pairing::StagedWay::Direct(shaman_pairing::StagedDirectWay::Ip(ep)) = way
+            && ep.provenance == shaman_pairing::IpProvenance::Automatic
+            && !open_udp.covers_address(ep.ip)
+        {
+            ep.ports = shaman_pairing::DirectPorts::tcp_only(ep.ports.tcp);
+        }
+    }
+    offer
+}
+
+fn compute_forwarding_warnings(
+    tcp_port: Option<u16>,
+    udp_state: &UdpListenerState,
+    configured_hostnames: &[shaman_pairing::HostnameSpec],
+) -> Vec<ForwardingWarning> {
+    let mut warnings = Vec::new();
+    match udp_state {
+        UdpListenerState::Failed {
+            requested_port: Some(requested_port),
+            reason,
+        } => {
+            warnings.push(ForwardingWarning::ExplicitUdpBindFailed {
+                requested_port: *requested_port,
+                reason: reason.clone(),
+            });
+        }
+        UdpListenerState::Open(open_udp) => {
+            let has_explicit_external = configured_hostnames.iter().any(|spec| {
+                matches!(
+                    spec.port_mode,
+                    shaman_pairing::HostnamePortMode::Explicit(_)
+                )
+            });
+            if !open_udp.explicit && (open_udp.os_assigned_fallback || has_explicit_external) {
+                warnings.push(ForwardingWarning::UnfixedLocalUdpPort {
+                    tcp_port: tcp_port.unwrap_or(open_udp.address.port()),
+                    udp_port: open_udp.address.port(),
+                    os_assigned_fallback: open_udp.os_assigned_fallback,
+                });
+            }
+            for spec in configured_hostnames {
+                if let shaman_pairing::HostnamePortMode::Explicit(ports) = spec.port_mode
+                    && !ports.has_udp()
+                {
+                    warnings.push(ForwardingWarning::ExternalTcpWithoutUdp {
+                        endpoint: spec.to_string(),
+                    });
+                }
+            }
+        }
+        UdpListenerState::Off | UdpListenerState::Failed { .. } => {}
+    }
+    warnings
+}
+
 /// Stops Serving: the listener, the acceptor, and every connection either
 /// took, whichever way it came, telling the Server's Clients the listener is
 /// off.
 async fn stop_active(
     active: &mut Option<ActiveServing>,
     listening: &watch::Sender<ListenerState>,
+    udp_listening: &watch::Sender<UdpListenerState>,
     direct_addresses: &DirectAddressMonitor,
     wsl_listening: &watch::Sender<WslListenerState>,
     external_connections: &Arc<RevocableConnections>,
@@ -3690,6 +4329,7 @@ async fn stop_active(
     }
     external_connections.revoke_all();
     direct_addresses.listener_closed();
+    tell_udp(udp_listening, UdpListenerState::Off);
     tell(listening, ListenerState::Off);
     tell_wsl(wsl_listening, WslListenerState::Off);
 }
@@ -3724,12 +4364,28 @@ fn tell_wsl(wsl_listening: &watch::Sender<WslListenerState>, state: WslListenerS
     });
 }
 
+async fn stop_udp_handle(handle: &mut Option<UdpListenerHandle>) {
+    if let Some(udp) = handle.take() {
+        udp.connections.revoke();
+        match udp.owner {
+            UdpSocketOwner::Socket(mut sock) => {
+                drop(sock.take());
+            }
+            UdpSocketOwner::Hook(guard) => {
+                guard.shutdown().await;
+            }
+        }
+        tracing::info!(udp_address = %udp.open.address, "Serving UDP listener stopped");
+    }
+}
+
 /// Closes `listener`, where it is open, its port released before this
 /// answers, and every connection dialled to it with it — those it has handed
 /// on that the acceptor has yet to take among them. Nothing a Relay carried
 /// is touched.
 async fn stop_listening(listener: &mut Option<ServingListener>) {
-    if let Some(listening) = listener.take() {
+    if let Some(mut listening) = listener.take() {
+        stop_udp_handle(&mut listening.udp_handle).await;
         listening.task.abort();
         let _ = listening.task.await;
         let waiting = std::mem::take(
@@ -3744,6 +4400,16 @@ async fn stop_listening(listener: &mut Option<ServingListener>) {
         listening.connections.revoke();
         tracing::info!("Serving listener stopped");
     }
+}
+
+fn tell_udp(udp_listening: &watch::Sender<UdpListenerState>, state: UdpListenerState) {
+    udp_listening.send_if_modified(|told| {
+        let news = *told != state;
+        if news {
+            *told = state;
+        }
+        news
+    });
 }
 
 /// Tells the Server's Clients the listener stands as `state`, where that is
@@ -3772,6 +4438,7 @@ async fn serve(
         tls,
         signer,
         interactive: controller.interactive.clone(),
+        admission: controller.handshake_admission.clone(),
         handshake_timeout: controller.handshake_timeout,
         handshakes: tokio::task::JoinSet::new(),
         revocations: controller.revocations.clone(),
@@ -4550,6 +5217,9 @@ struct PairingAcceptor {
     tls: ServingTls,
     signer: shaman_identity::IdentitySigner,
     interactive: Arc<StdMutex<Option<DesktopInteractiveCoordinator>>>,
+    /// Shared serving handshake admission budget (64 slots across direct TCP,
+    /// WSL, carried Relays, and direct QUIC).
+    admission: ServingHandshakeAdmission,
     /// How long each connection may take to finish its handshake.
     handshake_timeout: tokio::time::Duration,
     /// Each under way, with where its connection came from and what closes
@@ -4655,20 +5325,46 @@ impl std::fmt::Debug for VerifiedPeerFacts {
 
 /// Revocation signal for a connection bound through [`ServingTransportSeam`].
 ///
-/// Fires immediately when the peer is removed, Serving is turned off, or the
-/// Server shuts down.
+/// Fires immediately when the peer is removed, Serving is turned off, the
+/// Server shuts down, or (for direct listener connections) the direct listener
+/// is turned off or rebound.
 #[derive(Clone)]
-pub struct ServingConnectionCut(Arc<ConnectionRevocation>);
+pub struct ServingConnectionCut {
+    primary: Arc<ConnectionRevocation>,
+    secondary: Option<Arc<ConnectionRevocation>>,
+}
 
 impl ServingConnectionCut {
+    fn single(revocation: Arc<ConnectionRevocation>) -> Self {
+        Self {
+            primary: revocation,
+            secondary: None,
+        }
+    }
+
+    fn paired(primary: Arc<ConnectionRevocation>, secondary: Arc<ConnectionRevocation>) -> Self {
+        Self {
+            primary,
+            secondary: Some(secondary),
+        }
+    }
+
     /// Returns `true` if this connection has already been revoked.
     pub fn is_revoked(&self) -> bool {
-        !self.0.is_live()
+        !self.primary.is_live() || self.secondary.as_ref().is_some_and(|s| !s.is_live())
     }
 
     /// Resolves once this connection is revoked.
     pub async fn revoked(&self) {
-        self.0.revoked().await;
+        match &self.secondary {
+            Some(secondary) => {
+                tokio::select! {
+                    () = self.primary.revoked() => {}
+                    () = secondary.revoked() => {}
+                }
+            }
+            None => self.primary.revoked().await,
+        }
     }
 }
 
@@ -4722,9 +5418,80 @@ impl ServingTransportSeam {
         self.controller.protocol
     }
 
+    /// Returns the shared [`ServingHandshakeAdmission`] budget (64 slots across
+    /// direct TCP, WSL, carried Relays, and direct QUIC).
+    pub fn handshake_admission(&self) -> ServingHandshakeAdmission {
+        self.controller.handshake_admission.clone()
+    }
+
+    /// Installs or clears the optional transport-agnostic direct QUIC server
+    /// hook that adopts the bound UDP socket opened by [`ServingController`].
+    pub fn set_direct_quic_hook(&self, hook: Option<Arc<dyn DirectQuicServerHook>>) {
+        self.controller.set_direct_quic_hook(hook);
+    }
+
+    /// Returns the live direct UDP listener state bound alongside TCP.
+    pub fn udp_listener_state(&self) -> UdpListenerState {
+        self.controller.udp_listener_state()
+    }
+
+    /// Subscribes to live direct UDP listener state transitions.
+    pub fn subscribe_udp_listening(&self) -> watch::Receiver<UdpListenerState> {
+        self.controller.subscribe_udp_listening()
+    }
+
+    /// Explicit opt-in gate for emitting opened direct UDP ports in invites,
+    /// `PairingUpdate`s, and LAN DNS-SD TXT `q=<port>` records (default `false`
+    /// until Phase 2 advertisement activation, #1190).
+    pub fn set_advertise_direct_quic(&self, enabled: bool) {
+        self.controller.set_advertise_direct_quic(enabled);
+    }
+
+    /// Whether direct UDP/QUIC advertisement is currently enabled.
+    pub fn advertise_direct_quic(&self) -> bool {
+        self.controller.advertise_direct_quic()
+    }
+
+    /// Returns the opened UDP listener iff direct QUIC advertisement is opted
+    /// in AND the local UDP listener is currently open.
+    pub fn advertised_udp_listener(&self) -> Option<OpenUdpListener> {
+        self.controller.advertised_udp_listener()
+    }
+
+    /// Computes advisory port-forwarding warnings for the current listener and
+    /// configured hostnames (ADR-0124, #1189).
+    pub fn forwarding_warnings(&self) -> Vec<ForwardingWarning> {
+        self.controller.forwarding_warnings()
+    }
+
+    /// Returns the Server's shared [`Redeemer`] for release-candidate / test
+    /// wiring.
+    pub fn redeemer(&self) -> Redeemer {
+        self.controller.redeemer.clone()
+    }
+
     /// Binds one authenticated peer connection's verified facts to the shared
     /// Pairing router, peer activity counter, and revocation lifecycle.
     pub fn bind_connection(&self, facts: VerifiedPeerFacts) -> BoundServingConnection {
+        self.bind_connection_with_cut(facts, None)
+    }
+
+    /// Binds one authenticated direct-listener peer connection so disabling or
+    /// rebinding the direct listener cuts this connection immediately alongside
+    /// peer removal, Serving disablement, and Server shutdown.
+    pub fn bind_direct_connection(
+        &self,
+        facts: VerifiedPeerFacts,
+        listener_cut: ServingConnectionCut,
+    ) -> BoundServingConnection {
+        self.bind_connection_with_cut(facts, Some(listener_cut.primary))
+    }
+
+    fn bind_connection_with_cut(
+        &self,
+        facts: VerifiedPeerFacts,
+        listener_revocation: Option<Arc<ConnectionRevocation>>,
+    ) -> BoundServingConnection {
         let pin = facts.peer_fingerprint();
         let connection_revocation = self.controller.external_connections.register();
         self.controller
@@ -4740,9 +5507,15 @@ impl ServingTransportSeam {
             .controller
             .pairing_router()
             .layer(axum::Extension(ConnectInfo(connection)));
+        let cut = match listener_revocation {
+            Some(listener_revocation) => {
+                ServingConnectionCut::paired(connection_revocation, listener_revocation)
+            }
+            None => ServingConnectionCut::single(connection_revocation),
+        };
         BoundServingConnection {
             router,
-            cut: ServingConnectionCut(connection_revocation),
+            cut,
             activity: ServingPeerActivityGuard {
                 _activity: activity,
             },
@@ -4782,10 +5555,54 @@ impl PairingAcceptor {
         ArrivedFrom,
         Option<Arc<ConnectionRevocation>>,
     ) {
+        let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
         loop {
-            let room = self.handshakes.len() < SERVING_HANDSHAKES_AT_ONCE;
+            if reserved_permit.is_none() {
+                // Only reserve a shared admission slot before taking an arrival
+                // so queued TCP connections wait cleanly when all 64 shared
+                // TCP/WSL/Relay/QUIC slots are occupied.
+                tokio::select! {
+                    biased;
+                    Some(finished) = self.handshakes.join_next(), if !self.handshakes.is_empty() => {
+                        match finished {
+                            Ok(Some((Ok(Ok(stream)), from, closes_with))) => {
+                                return (stream, from, closes_with);
+                            }
+                            Ok(Some((_, from, _))) => {
+                                tracing::debug!(peer = %from, "Serving TLS handshake refused");
+                            }
+                            Ok(None) | Err(_) => {}
+                        }
+                        continue;
+                    }
+                    permit = self.admission.reserve_slot() => {
+                        let Some(permit) = permit else {
+                            // Admission shut down; drain any remaining handshakes.
+                            while let Some(finished) = self.handshakes.join_next().await {
+                                if let Ok(Some((Ok(Ok(stream)), from, closes_with))) = finished {
+                                    return (stream, from, closes_with);
+                                }
+                            }
+                            std::future::pending::<()>().await;
+                            unreachable!();
+                        };
+                        reserved_permit = Some(permit);
+                    }
+                }
+            }
             tokio::select! {
-                Some(arrival) = self.arrivals.next(), if room => {
+                Some(arrival) = self.arrivals.next() => {
+                    let permit = reserved_permit
+                        .take()
+                        .expect("reserved admission permit held before taking arrival");
+                    let arrival_kind = match &arrival.from {
+                        ArrivedFrom::Direct(_) => ArrivalKind::Direct,
+                        ArrivedFrom::Wsl { .. } => ArrivalKind::Wsl,
+                        ArrivedFrom::Relay(_) => ArrivalKind::Relay,
+                    };
+                    let Ok(slot) = self.admission.admit_reserved_slot(permit, arrival_kind, None) else {
+                        continue;
+                    };
                     let tls = self.tls.clone();
                     let handshake_timeout = self.handshake_timeout;
                     let signer = self.signer.clone();
@@ -4796,6 +5613,7 @@ impl PairingAcceptor {
                         let by = arrival.deadline.map_or(default_by, |dl| dl.min(default_by));
                         let initial_remaining = by.saturating_duration_since(now);
                         if initial_remaining.is_zero() {
+                            slot.finish_failed(HandshakeFailureKind::TimedOut);
                             return Some((
                                 Ok(Err(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
@@ -4833,8 +5651,14 @@ impl PairingAcceptor {
                                 );
                                 let start = match tokio::time::timeout_at(by, lazy).await {
                                     Ok(Ok(start)) => start,
-                                    Ok(Err(err)) => return Some((Ok(Err(err)), arrival.from, arrival.closes_with)),
-                                    Err(elapsed) => return Some((Err(elapsed), arrival.from, arrival.closes_with)),
+                                    Ok(Err(err)) => {
+                                        slot.finish_failed(HandshakeFailureKind::TransportFailed);
+                                        return Some((Ok(Err(err)), arrival.from, arrival.closes_with));
+                                    }
+                                    Err(elapsed) => {
+                                        slot.finish_failed(HandshakeFailureKind::TimedOut);
+                                        return Some((Err(elapsed), arrival.from, arrival.closes_with));
+                                    }
                                 };
                                 let wants_interactive = start
                                     .client_hello()
@@ -4845,6 +5669,7 @@ impl PairingAcceptor {
                                 let remaining =
                                     by.saturating_duration_since(tokio::time::Instant::now());
                                 if remaining.is_zero() {
+                                    slot.finish_failed(HandshakeFailureKind::TimedOut);
                                     return Some((
                                         Ok(Err(std::io::Error::new(
                                             std::io::ErrorKind::TimedOut,
@@ -4870,6 +5695,7 @@ impl PairingAcceptor {
                                             )
                                             .await
                                     {
+                                        let _established = slot.into_established();
                                         // Release the bounded serving handshake slot immediately
                                         // once TLS establishes; the 2-minute interactive exchange
                                         // runs on its own task.
@@ -4880,6 +5706,8 @@ impl PairingAcceptor {
                                                 )
                                                 .await;
                                         });
+                                    } else {
+                                        slot.finish_failed(HandshakeFailureKind::TransportFailed);
                                     }
                                     return None;
                                 }
@@ -4891,6 +5719,13 @@ impl PairingAcceptor {
                                 tokio::time::timeout_at(by, finish).await
                             }
                         };
+                        match &handshake {
+                            Ok(Ok(_)) => {
+                                let _established = slot.into_established();
+                            }
+                            Err(_) => slot.finish_failed(HandshakeFailureKind::TimedOut),
+                            Ok(Err(_)) => slot.finish_failed(HandshakeFailureKind::TransportFailed),
+                        }
                         Some((handshake, arrival.from, arrival.closes_with))
                     });
                 }

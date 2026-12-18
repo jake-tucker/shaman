@@ -5615,6 +5615,7 @@ mod tests {
                 enabled: true,
                 listener: true,
                 port: 0,
+                udp_port: crate::protocol::ServingUdpPort::Auto,
                 bind_address: Ipv4Addr::LOCALHOST.into(),
                 relays: Vec::new(),
                 hostnames: Vec::new(),

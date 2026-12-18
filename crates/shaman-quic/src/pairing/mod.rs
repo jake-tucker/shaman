@@ -6,6 +6,7 @@
 //! integration (#1189).
 
 mod client;
+mod direct_adapter;
 mod server;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub use client::{
     H3PairingDialTarget, H3PrepareOutcome, H3TwoPhaseEnrollment, H3Unanswered,
     H3UpdatesOpenOutcome,
 };
+pub use direct_adapter::{DirectH3Carrier, DirectH3Dialer};
 pub use server::{
     H3BoundPeerService, H3PairingBinder, H3PairingServer, H3PairingServerConfig,
     H3PairingServerHandle, H3PairingServerSnapshot, MapRequestBody,

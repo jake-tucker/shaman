@@ -349,6 +349,7 @@ fn test_dialer(
         },
         direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
         keepalive_pause: None,
+        direct_quic: shaman_pairing::DirectQuicConfig::default(),
     }
 }
 
@@ -359,6 +360,7 @@ fn fast_limits() -> DirectDialLimits {
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(25),
         direct_attempt_timeout: Duration::from_millis(500),
+        ..DirectDialLimits::default()
     }
 }
 
@@ -1061,6 +1063,7 @@ async fn direct_attempts_respect_max_four_concurrency_bound_and_cancel_stalled_l
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(15),
         direct_attempt_timeout: Duration::from_secs(5),
+        ..DirectDialLimits::default()
     };
     let resolver = Arc::new(QueueResolver::new(vec![]));
     let (tx, _) = watch::channel(());
@@ -1148,6 +1151,7 @@ async fn literal_ip_never_waits_behind_four_hanging_hostname_lookups() {
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(20),
         direct_attempt_timeout: Duration::from_secs(2),
+        ..DirectDialLimits::default()
     };
     let (tx, _) = watch::channel(());
 
@@ -1243,6 +1247,7 @@ async fn four_stalled_addresses_time_out_per_attempt_and_allow_fifth_hostname_to
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(10),
         direct_attempt_timeout: Duration::from_millis(75),
+        ..DirectDialLimits::default()
     };
     let (tx, _) = watch::channel(());
 

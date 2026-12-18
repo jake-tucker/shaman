@@ -710,6 +710,75 @@ impl ServingHandshakeAdmission {
     /// handshake admission.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
+        self.slots.close();
+    }
+
+    /// Waits until one shared serving handshake slot is available without
+    /// pulling an arrival from its queue, returning `None` once shutdown is
+    /// signalled. Callers pass the returned permit into
+    /// [`Self::admit_reserved_slot`] as soon as an arrival is dequeued.
+    pub async fn reserve_slot(&self) -> Option<OwnedSemaphorePermit> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let permit = self.slots.clone().acquire_owned().await.ok()?;
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        Some(permit)
+    }
+
+    /// Converts a permit obtained from [`Self::reserve_slot`] into an active
+    /// [`HandshakeSlot`], recording admission metrics and enclosing deadline
+    /// checks.
+    pub fn admit_reserved_slot(
+        &self,
+        permit: OwnedSemaphorePermit,
+        kind: ArrivalKind,
+        enclosing_deadline: Option<Instant>,
+    ) -> Result<HandshakeSlot, AdmissionShed> {
+        if self.shutdown.is_cancelled() {
+            return Err(AdmissionShed::ShuttingDown);
+        }
+        let now = self.config.clock.now();
+        let default_deadline = now
+            .checked_add(self.config.handshake_timeout)
+            .unwrap_or(now);
+        let effective_deadline = match enclosing_deadline {
+            Some(existing) => existing.min(default_deadline),
+            None => default_deadline,
+        };
+        if now >= effective_deadline {
+            self.metrics
+                .way(kind)
+                .timed_out
+                .fetch_add(1, Ordering::AcqRel);
+            return Err(AdmissionShed::DeadlineExpired);
+        }
+        let active = self
+            .metrics
+            .active_handshakes
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.metrics
+            .peak_active_handshakes
+            .fetch_max(active, Ordering::AcqRel);
+        self.metrics
+            .way(kind)
+            .admitted
+            .fetch_add(1, Ordering::AcqRel);
+        let (cancel, shutdown_link) = self.shutdown.linked_child();
+        Ok(HandshakeSlot {
+            _permit: permit,
+            kind,
+            enclosing_deadline: effective_deadline,
+            started_at: now,
+            cancel,
+            _shutdown_link: shutdown_link,
+            clock: Arc::clone(&self.config.clock),
+            metrics: Arc::clone(&self.metrics),
+            settled: false,
+        })
     }
 
     /// Attempts to acquire one shared handshake slot immediately without

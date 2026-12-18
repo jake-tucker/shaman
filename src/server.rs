@@ -61,8 +61,9 @@ use crate::provider::{
 use crate::route_table::Routes;
 use crate::runtime::{protect_current_user_file, publish_runtime_file};
 pub use crate::serving::{
-    BoundServingConnection, ServingConnectionCut, ServingPeerActivityGuard, ServingTransportSeam,
-    VerifiedPeerFacts,
+    BoundServingConnection, DirectQuicListenerGuard, DirectQuicServerHook, ForwardingWarning,
+    OpenUdpListener, ServingConnectionCut, ServingPeerActivityGuard, ServingTransportSeam,
+    UdpListenerState, VerifiedPeerFacts,
 };
 use crate::serving::{ForgedAuthor, ServingController};
 use crate::sessions::{

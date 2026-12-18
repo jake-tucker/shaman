@@ -58,7 +58,8 @@ use tokio::{
 };
 
 use crate::serving::{
-    direct_addresses::OpenTcpListener, discovery_secret::ServingDiscoveryPublication,
+    OpenUdpListener, direct_addresses::OpenTcpListener,
+    discovery_secret::ServingDiscoveryPublication,
 };
 
 /// Default periodic rotation interval for per-interface LAN discovery instance
@@ -853,6 +854,7 @@ struct ActiveInterfaceAd {
 #[derive(Clone, Eq, PartialEq)]
 struct ReadyAdvertiseSnapshot {
     listener: OpenTcpListener,
+    advertised_udp: Option<OpenUdpListener>,
     listener_epoch: u64,
     tcp_port: NonZeroU16,
     serving_pin: Fingerprint,
@@ -863,6 +865,7 @@ struct ReadyAdvertiseSnapshot {
 struct AdvertiserState {
     discovery_enabled: bool,
     listener: Option<OpenTcpListener>,
+    advertised_udp: Option<OpenUdpListener>,
     listener_epoch: u64,
     enrolled_peers: usize,
     publication: ServingDiscoveryPublication,
@@ -892,6 +895,7 @@ impl AdvertiserState {
         };
         Some(ReadyAdvertiseSnapshot {
             listener,
+            advertised_udp: self.advertised_udp,
             listener_epoch: self.listener_epoch,
             tcp_port,
             serving_pin: *serving_pin,
@@ -903,6 +907,7 @@ impl AdvertiserState {
     fn matches_snapshot(&self, expected: &ReadyAdvertiseSnapshot) -> bool {
         self.ready_snapshot().as_ref().is_some_and(|current| {
             current.listener == expected.listener
+                && current.advertised_udp == expected.advertised_udp
                 && current.listener_epoch == expected.listener_epoch
                 && current.tcp_port == expected.tcp_port
                 && current.serving_pin == expected.serving_pin
@@ -969,6 +974,7 @@ impl LanAdvertiser {
             state: StdMutex::new(AdvertiserState {
                 discovery_enabled: true,
                 listener: None,
+                advertised_udp: None,
                 listener_epoch: 0,
                 enrolled_peers: 0,
                 publication: ServingDiscoveryPublication::Suppressed {
@@ -1017,6 +1023,26 @@ impl LanAdvertiser {
             state.listener_epoch = state.listener_epoch.saturating_add(1);
         }
         self.reconcile(true).await;
+    }
+
+    /// Updates the optional advertised UDP listener (`None` by default until
+    /// direct QUIC advertisements are opted in and UDP is open). Changes
+    /// advance `listener_epoch` so TXT `q=<port>` refreshes immediately on
+    /// covered interfaces.
+    pub(crate) async fn set_advertised_udp(&self, udp: Option<OpenUdpListener>) {
+        let changed = {
+            let mut state = self.lock_state();
+            if state.advertised_udp == udp {
+                false
+            } else {
+                state.advertised_udp = udp;
+                state.listener_epoch = state.listener_epoch.saturating_add(1);
+                true
+            }
+        };
+        if changed {
+            self.reconcile(true).await;
+        }
     }
 
     /// Updates the count of currently enrolled peers and reconciles
@@ -1200,11 +1226,22 @@ impl LanAdvertiser {
         self.send_goodbyes(goodbyes).await;
 
         for iface in to_register {
+            let udp_port = snap
+                .advertised_udp
+                .filter(|open_udp| {
+                    !iface.addresses.is_empty()
+                        && iface
+                            .addresses
+                            .iter()
+                            .all(|ip| open_udp.covers_address(*ip))
+                })
+                .and_then(OpenUdpListener::port);
             let Ok(record) = build_interface_record(
                 &iface,
                 &snap.secret,
                 &snap.serving_pin,
                 snap.tcp_port,
+                udp_port,
                 &self.nonce_generator,
             ) else {
                 tracing::warn!(
@@ -1296,6 +1333,7 @@ fn build_interface_record(
     secret: &DiscoverySecret,
     serving_pin: &Fingerprint,
     tcp_port: NonZeroU16,
+    udp_port: Option<NonZeroU16>,
     nonce_generator: &NonceGenerator,
 ) -> Result<AdvertisedLanRecord> {
     let nonce = nonce_generator()?;
@@ -1303,8 +1341,7 @@ fn build_interface_record(
     let instance_name = instance.encode();
     let srv_target = instance.ephemeral_srv_target();
     let fullname = format!("{instance_name}.{DISCOVERY_SERVICE_TYPE}");
-    // Phase 1 emits empty TXT (no `q` until QUIC opens in Phase 2).
-    let txt_properties = format_discovery_txt_records(None);
+    let txt_properties = format_discovery_txt_records(udp_port);
     Ok(AdvertisedLanRecord {
         interface_index: iface.index,
         interface_name: iface.name.clone(),
@@ -1789,6 +1826,8 @@ impl LiveLanDiscovery {
 
         let mut discovery_enabled_rx = controller.subscribe_discovery_enabled();
         let mut direct_addresses_rx = controller.direct_addresses_monitor().subscribe();
+        let mut udp_listening_rx = controller.subscribe_udp_listening();
+        let mut advertise_quic_rx = controller.subscribe_advertise_direct_quic();
         let mut peers_rx = controller.peer_changes();
         let mut publication_rx = controller.subscribe_discovery_publication();
 
@@ -1798,6 +1837,11 @@ impl LiveLanDiscovery {
         advertiser.set_discovery_enabled(initial_enabled).await;
         advertiser
             .set_listener(controller.direct_addresses_monitor().open_listener())
+            .await;
+        udp_listening_rx.borrow_and_update();
+        advertise_quic_rx.borrow_and_update();
+        advertiser
+            .set_advertised_udp(controller.advertised_udp_listener())
             .await;
         advertiser.set_enrolled_peers(controller.peer_count()).await;
         let initial_publication = publication_rx.borrow_and_update().clone();
@@ -1865,6 +1909,24 @@ impl LiveLanDiscovery {
                                 last_browser_sig = None;
                             }
                         }
+                    }
+                    changed = udp_listening_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        udp_listening_rx.borrow_and_update();
+                        advertiser_bg
+                            .set_advertised_udp(controller_bg.advertised_udp_listener())
+                            .await;
+                    }
+                    changed = advertise_quic_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        advertise_quic_rx.borrow_and_update();
+                        advertiser_bg
+                            .set_advertised_udp(controller_bg.advertised_udp_listener())
+                            .await;
                     }
                     changed = peers_rx.changed() => {
                         if changed.is_err() {
@@ -2173,6 +2235,18 @@ mod tests {
         }
     }
 
+    fn iface_v6(index: u32, name: &str, ip: &str, prefix_len: u8, is_up: bool) -> HostLanInterface {
+        let parsed: std::net::Ipv6Addr = ip.parse().unwrap();
+        HostLanInterface {
+            index,
+            name: name.to_owned(),
+            is_up,
+            is_loopback: parsed.is_loopback(),
+            addresses: vec![IpAddr::V6(parsed)],
+            on_link_prefixes: vec![IpPrefix::v6(parsed, prefix_len).unwrap()],
+        }
+    }
+
     fn seed_remote(
         data_dir: &std::path::Path,
         name: &str,
@@ -2390,6 +2464,100 @@ mod tests {
         advertiser.set_listener(None).await;
         assert!(backend.live_records().is_empty());
         assert!(backend.emitted_history().len() >= 6);
+
+        advertiser.stop().await;
+    }
+
+    #[tokio::test]
+    async fn advertiser_emits_txt_q_hint_only_on_covered_interfaces_and_refreshes_on_rebind() {
+        let serving_pin = Fingerprint::from_bytes([0x44; 32]);
+        let secret = DiscoverySecret::from_bytes([0x55; 32]);
+        let eth0 = iface_v4(2, "eth0", "192.168.10.10", 24, true);
+        let eth1 = iface_v6(3, "eth1", "2001:db8::10", 64, true);
+        let scanner = ScriptedLanScanner::new(vec![eth0, eth1]);
+        let backend = FakeMdnsBackend::new();
+        let advertiser = LanAdvertiser::with_nonce_generator(
+            scanner.clone(),
+            backend.clone(),
+            DirectAddressPolicy::STANDARD,
+            Duration::from_secs(1800),
+            sequential_nonce_generator(),
+        );
+        advertiser.set_discovery_enabled(true).await;
+        advertiser.set_enrolled_peers(1).await;
+        advertiser
+            .set_publication(ServingDiscoveryPublication::Ready {
+                serving_pin,
+                generation: 1,
+                secret,
+            })
+            .await;
+        advertiser
+            .set_listener(Some(OpenTcpListener {
+                address: "[::]:7777".parse::<SocketAddr>().unwrap(),
+                dual_stack: true,
+            }))
+            .await;
+
+        // Default (`advertised_udp == None`): TXT is empty on all interfaces.
+        let initial = backend.live_records();
+        assert_eq!(initial.len(), 2);
+        assert!(initial.iter().all(|rec| rec.txt_properties.is_empty()));
+
+        // Opt-in UDP bound to IPv4-only wildcard on equal port 7777:
+        // IPv4 interface advertises `q=7777`; IPv6-only interface stays empty TXT!
+        advertiser
+            .set_advertised_udp(Some(OpenUdpListener {
+                address: "0.0.0.0:7777".parse::<SocketAddr>().unwrap(),
+                dual_stack: false,
+                explicit: false,
+                os_assigned_fallback: false,
+            }))
+            .await;
+        let v4_only = backend.live_records();
+        let rec_v4 = v4_only.iter().find(|r| r.interface_index == 2).unwrap();
+        let rec_v6 = v4_only.iter().find(|r| r.interface_index == 3).unwrap();
+        assert_eq!(
+            rec_v4.txt_properties,
+            vec![("q".to_owned(), "7777".to_owned())],
+            "covered IPv4 interface advertises q=7777 even when equal to TCP port"
+        );
+        assert!(
+            rec_v6.txt_properties.is_empty(),
+            "uncovered IPv6 interface must NOT advertise q hint"
+        );
+
+        // Rebind to dual-stack UDP on fixed port 9443: BOTH interfaces refresh to `q=9443`!
+        let prev_v4_instance = rec_v4.instance_name.clone();
+        advertiser
+            .set_advertised_udp(Some(OpenUdpListener {
+                address: "[::]:9443".parse::<SocketAddr>().unwrap(),
+                dual_stack: true,
+                explicit: true,
+                os_assigned_fallback: false,
+            }))
+            .await;
+        let dual = backend.live_records();
+        for rec in &dual {
+            assert_eq!(
+                rec.txt_properties,
+                vec![("q".to_owned(), "9443".to_owned())]
+            );
+        }
+        assert_ne!(
+            dual.iter()
+                .find(|r| r.interface_index == 2)
+                .unwrap()
+                .instance_name,
+            prev_v4_instance,
+            "UDP rebind refreshes announcement with a fresh instance name"
+        );
+
+        // Clearing UDP (e.g. bind failure or toggle off) withdraws `q` immediately while keeping TCP!
+        advertiser.set_advertised_udp(None).await;
+        let cleared = backend.live_records();
+        assert_eq!(cleared.len(), 2);
+        assert!(cleared.iter().all(|rec| rec.txt_properties.is_empty()));
 
         advertiser.stop().await;
     }

@@ -523,6 +523,27 @@ impl fmt::Debug for H3PairingConnection {
 }
 
 impl H3PairingConnection {
+    pub(crate) fn from_established(
+        h3: H3Client,
+        server_facts: CompletedQuicServerFacts,
+        connection: noq::Connection,
+        driver_abort: tokio::task::AbortHandle,
+        config: &H3PairingClientConfig,
+    ) -> Self {
+        Self {
+            h3,
+            server_facts,
+            places: Arc::new(Semaphore::new(STREAMS_AT_ONCE as usize)),
+            protocol: config.protocol,
+            request_gzip: config.request_gzip,
+            max_answer_bytes: config.max_answer_bytes,
+            driver: Arc::new(DriverLifecycleGuard {
+                quic: connection,
+                driver_abort,
+            }),
+        }
+    }
+
     /// Immutable verified server facts proven by this connection's fresh mTLS
     /// 1.3 handshake.
     pub fn server_facts(&self) -> &CompletedQuicServerFacts {

@@ -1,0 +1,450 @@
+//! Concrete `noq` + `h3` implementations of `shaman_pairing`'s QUIC-free
+//! [`CustomCarrier`] and [`DirectQuicDialer`] seams (Spec #1168, ADR-0121,
+//! #1189).
+//!
+//! Kept strictly inside the isolated `crates/shaman-quic` workspace until
+//! general direct HTTP/3 activation (#1190).
+
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use http::{Request, Response};
+use http_body::Frame;
+use noq::{ConnectionError, Endpoint, EndpointConfig, TokioRuntime};
+use noq_proto::TransportErrorCode;
+use shaman_identity::{SignCancelToken, SignContext, SystemSigningClock};
+use shaman_pairing::{
+    AttemptFailure, BoxAnswerBody, BoxError, CarrierKind, CustomCarrier, CustomUnanswered,
+    DirectQuicDialRequest, DirectQuicDialSuccess, DirectQuicDialer, QuicDialError, RequestBody,
+    SERVING_IDENTITY_NAME, bind_udp_socket_on_interface, pq::AuthenticatedServerConnection,
+};
+
+use crate::{
+    admission::{QuicClientConnectError, QuicConnectOptions, connect_quic_with_context_detailed},
+    facts::QuicConnectionAuthError,
+    http3::{H3Client, H3ClientError, H3ErrorCode},
+    pairing::{
+        H3PairingAnswerBody, H3PairingClientConfig, H3PairingConnection, resolve_transport_config,
+    },
+    signing::QuicSignFailureKind,
+    tls::QuicPinnedClient,
+};
+
+/// Wraps [`H3PairingAnswerBody`] as `shaman_pairing`'s type-erased
+/// [`BoxAnswerBody`].
+struct H3BoxedBody(H3PairingAnswerBody);
+
+impl http_body::Body for H3BoxedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.0)
+            .poll_frame(cx)
+            .map_err(|err| Box::new(err) as BoxError)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+}
+
+/// Multiplexed direct HTTP/3 carrier adapting [`H3PairingConnection`] to
+/// `shaman_pairing`'s transport-agnostic [`CustomCarrier`] seam.
+pub struct DirectH3Carrier {
+    conn: H3PairingConnection,
+    closed: AtomicBool,
+    /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
+    /// long as this connection runs.
+    _owned_endpoint: Option<Endpoint>,
+}
+
+impl DirectH3Carrier {
+    /// Wraps an already established [`H3PairingConnection`].
+    pub fn new(conn: H3PairingConnection) -> Arc<Self> {
+        Arc::new(Self {
+            conn,
+            closed: AtomicBool::new(false),
+            _owned_endpoint: None,
+        })
+    }
+
+    fn with_owned_endpoint(conn: H3PairingConnection, endpoint: Option<Endpoint>) -> Arc<Self> {
+        Arc::new(Self {
+            conn,
+            closed: AtomicBool::new(false),
+            _owned_endpoint: endpoint,
+        })
+    }
+
+    /// Underlying [`H3PairingConnection`] for inspection in tests.
+    pub fn connection(&self) -> &H3PairingConnection {
+        &self.conn
+    }
+}
+
+impl CustomCarrier for DirectH3Carrier {
+    fn send(
+        &self,
+        request: Request<RequestBody>,
+    ) -> BoxFuture<'static, Result<Response<BoxAnswerBody>, CustomUnanswered>> {
+        if self.is_closed() {
+            return Box::pin(async {
+                Err(CustomUnanswered {
+                    delivered: false,
+                    stale: true,
+                })
+            });
+        }
+        let conn = self.conn.clone();
+        Box::pin(async move {
+            match conn.send_pairing_request(request).await {
+                Ok(resp) => Ok(resp.map(|body| Box::pin(H3BoxedBody(body)) as BoxAnswerBody)),
+                Err(unanswered) => {
+                    let stale = !unanswered.delivered
+                        && (matches!(unanswered.error, H3ClientError::DriverClosed)
+                            || conn.quic_connection().close_reason().is_some());
+                    Err(CustomUnanswered {
+                        delivered: unanswered.delivered,
+                        stale,
+                    })
+                }
+            }
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.conn.quic_connection().close_reason().is_some()
+    }
+
+    fn give_up(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.conn.close(H3ErrorCode::H3_NO_ERROR, b"carrier closed");
+    }
+
+    fn kind(&self) -> CarrierKind {
+        CarrierKind::Http3DirectQuic
+    }
+}
+
+/// Real `noq` + `h3` [`DirectQuicDialer`] plugging into `shaman-pairing`'s
+/// direct candidate scheduler, `Redeemer`, and `shaman-thin-client`.
+///
+/// Enforces:
+/// - Fresh PQ mTLS 1.3 client authentication pinned to the full 32-byte server
+///   identity fingerprint (`QuicPinnedClient`).
+/// - Shared non-blocking signing scheduler via `IdentityMaterial::signer` and
+///   carried enclosing deadline + cooperative cancellation (`request.wanted`).
+/// - Strict OS interface confinement on LAN discovery candidates (failing
+///   closed with `QuicDialFailureKind::Policy` if confinement cannot be
+///   enforced).
+/// - Strict failure classification so authentication, overload shedding
+///   (`CONNECTION_REFUSED`), slow signing, policy restrictions, and
+///   cancellation NEVER count as UDP reachability failures.
+pub struct DirectH3Dialer {
+    config: H3PairingClientConfig,
+    custom_endpoint: Option<Endpoint>,
+    v4_endpoint: StdMutex<Option<Endpoint>>,
+    v6_endpoint: StdMutex<Option<Endpoint>>,
+}
+
+impl Default for DirectH3Dialer {
+    fn default() -> Self {
+        Self::new(H3PairingClientConfig::default().with_request_gzip(false))
+    }
+}
+
+impl DirectH3Dialer {
+    /// Creates a real direct HTTP/3 dialer using `config`.
+    ///
+    /// Forces `request_gzip = false` unless the caller intentionally overrides
+    /// it via [`Self::with_raw_config`], matching HTTP/2 `Carrier::send` where
+    /// higher-level pairing callers decide whether to request & decode gzip.
+    pub fn new(config: H3PairingClientConfig) -> Self {
+        Self {
+            config: config.with_request_gzip(false),
+            custom_endpoint: None,
+            v4_endpoint: StdMutex::new(None),
+            v6_endpoint: StdMutex::new(None),
+        }
+    }
+
+    /// Creates a dialer pinned to an explicit caller-supplied `noq::Endpoint`
+    /// (for deterministic simulated-socket / blackhole / loss tests).
+    pub fn with_endpoint(endpoint: Endpoint, config: H3PairingClientConfig) -> Self {
+        Self {
+            config: config.with_request_gzip(false),
+            custom_endpoint: Some(endpoint),
+            v4_endpoint: StdMutex::new(None),
+            v6_endpoint: StdMutex::new(None),
+        }
+    }
+
+    fn endpoint_for(
+        &self,
+        target: SocketAddr,
+        lan_interface: Option<(u32, String)>,
+    ) -> Result<(Endpoint, Option<Endpoint>), QuicDialError> {
+        if let Some((iface_index, iface_name)) = lan_interface {
+            let std_socket = bind_udp_socket_on_interface(
+                target.is_ipv4(),
+                iface_index,
+                &iface_name,
+            )
+            .map_err(|err| {
+                QuicDialError::policy(format!(
+                    "LAN UDP interface confinement failed on {iface_name} (#{iface_index}): {err}"
+                ))
+            })?;
+            let endpoint = Endpoint::new(
+                EndpointConfig::default(),
+                None,
+                std_socket,
+                Arc::new(TokioRuntime),
+            )
+            .map_err(|err| {
+                QuicDialError::policy(format!(
+                    "failed to initialize interface-confined QUIC endpoint: {err}"
+                ))
+            })?;
+            return Ok((endpoint.clone(), Some(endpoint)));
+        }
+
+        if let Some(custom) = &self.custom_endpoint {
+            return Ok((custom.clone(), None));
+        }
+
+        let slot = if target.is_ipv4() {
+            &self.v4_endpoint
+        } else {
+            &self.v6_endpoint
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Ok((existing.clone(), None));
+        }
+        let bind_addr = if target.is_ipv4() {
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0)
+        } else {
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
+        };
+        let endpoint = Endpoint::client(bind_addr).map_err(|err| {
+            QuicDialError::udp_reachability(format!(
+                "failed to bind local QUIC client UDP socket {bind_addr}: {err}"
+            ))
+        })?;
+        *guard = Some(endpoint.clone());
+        Ok((endpoint, None))
+    }
+}
+
+impl DirectQuicDialer for DirectH3Dialer {
+    fn dial(
+        &self,
+        request: DirectQuicDialRequest,
+    ) -> BoxFuture<'static, Result<DirectQuicDialSuccess, QuicDialError>> {
+        let config = self.config.clone();
+        let endpoint_result = self.endpoint_for(request.address, request.lan_interface.clone());
+        Box::pin(async move {
+            let (endpoint, owned_endpoint) = endpoint_result?;
+
+            let mut wanted = request.wanted.0;
+            if wanted.has_changed().is_err() {
+                return Err(QuicDialError::cancelled(
+                    "direct QUIC dial cancelled before start",
+                ));
+            }
+
+            let transport_config =
+                resolve_transport_config(&config.limits, config.transport_config.clone())
+                    .map_err(|err| QuicDialError::policy(err.to_string()))?;
+
+            let pinned = QuicPinnedClient::new(
+                request.server_pin,
+                &request.identity.signer,
+                request.enrollment_token.as_ref(),
+                config.cipher_policy,
+            )
+            .map_err(|err| QuicDialError::policy(err.to_string()))?;
+
+            let clock = config
+                .clock
+                .clone()
+                .unwrap_or_else(|| Arc::new(SystemSigningClock));
+            let cancel_token = SignCancelToken::new();
+            let cancel_watcher = {
+                let token = cancel_token.clone();
+                tokio::spawn(async move {
+                    while wanted.changed().await.is_ok() {}
+                    token.cancel();
+                })
+            };
+
+            let deadline = clock.now() + request.timeout;
+            let sign_context = SignContext::local()
+                .with_enclosing_deadline(deadline)
+                .with_cancel(cancel_token.clone());
+            let opts = QuicConnectOptions::default()
+                .with_sign_context(sign_context)
+                .with_transport_config(transport_config)
+                .with_clock(clock);
+
+            let (connect_res, failure_latch) = connect_quic_with_context_detailed(
+                &endpoint,
+                &pinned,
+                request.address,
+                SERVING_IDENTITY_NAME,
+                opts,
+            )
+            .await;
+
+            cancel_watcher.abort();
+
+            let established = match connect_res {
+                Ok(established) => established,
+                Err(err) => {
+                    return Err(classify_quic_connect_error(
+                        err,
+                        failure_latch.get(),
+                        failure_latch.sign_started(),
+                        cancel_token.is_cancelled(),
+                    ));
+                }
+            };
+
+            let server = AuthenticatedServerConnection::from_verified_identity(
+                established.authenticated.peer_identity().clone(),
+                &request.server_pin,
+            )
+            .map_err(|err| {
+                QuicDialError::authentication(AttemptFailure::FailedProof, err.to_string())
+            })?;
+
+            let (h3, driver) = H3Client::connect_with_observer(
+                established.connection.clone(),
+                config.limits,
+                config.stream_observer.clone(),
+            )
+            .await
+            .map_err(|err| QuicDialError::policy(format!("HTTP/3 setup failed: {err}")))?;
+
+            let driver_task = tokio::spawn(async move {
+                let _ = driver.run().await;
+            });
+
+            let h3_conn = H3PairingConnection::from_established(
+                h3,
+                established.authenticated,
+                established.connection,
+                driver_task.abort_handle(),
+                &config,
+            );
+
+            Ok(DirectQuicDialSuccess {
+                carrier: DirectH3Carrier::with_owned_endpoint(h3_conn, owned_endpoint),
+                server,
+            })
+        })
+    }
+}
+
+fn classify_quic_connect_error(
+    err: QuicClientConnectError,
+    sign_failure: QuicSignFailureKind,
+    sign_started: bool,
+    externally_cancelled: bool,
+) -> QuicDialError {
+    if externally_cancelled || sign_failure == QuicSignFailureKind::Cancelled {
+        return QuicDialError::cancelled("direct QUIC dial cancelled");
+    }
+    match err {
+        QuicClientConnectError::Cancelled => QuicDialError::cancelled("direct QUIC dial cancelled"),
+        QuicClientConnectError::TimedOut => {
+            if sign_failure == QuicSignFailureKind::TimedOut || sign_started {
+                QuicDialError::slow_signing("client signing exceeded QUIC handshake deadline")
+            } else {
+                QuicDialError::udp_reachability("UDP didn't answer before handshake timeout")
+            }
+        }
+        QuicClientConnectError::PeerAuth {
+            failure,
+            connection,
+        } => QuicDialError::authentication(AttemptFailure::from(*failure), connection.to_string()),
+        QuicClientConnectError::AuthInvariant(auth) => {
+            let detail = auth.to_string();
+            let kind = match auth {
+                QuicConnectionAuthError::WrongServerPin { expected, actual } => {
+                    AttemptFailure::WrongPin { expected, actual }
+                }
+                _ => AttemptFailure::FailedProof,
+            };
+            QuicDialError::authentication(kind, detail)
+        }
+        QuicClientConnectError::Config(err) => QuicDialError::policy(err.to_string()),
+        QuicClientConnectError::Connect(err) => QuicDialError::udp_reachability(err.to_string()),
+        QuicClientConnectError::Connection(conn_err) => {
+            if sign_failure == QuicSignFailureKind::TimedOut
+                || sign_failure == QuicSignFailureKind::Other
+            {
+                return QuicDialError::slow_signing(conn_err.to_string());
+            }
+            match &conn_err {
+                ConnectionError::TimedOut | ConnectionError::Reset => {
+                    if sign_started {
+                        QuicDialError::slow_signing(conn_err.to_string())
+                    } else {
+                        QuicDialError::udp_reachability(conn_err.to_string())
+                    }
+                }
+                ConnectionError::LocallyClosed => {
+                    QuicDialError::cancelled("QUIC connection closed locally")
+                }
+                ConnectionError::ConnectionClosed(close) => {
+                    let code = close.error_code;
+                    let raw = u64::from(code);
+                    if code == TransportErrorCode::CONNECTION_REFUSED {
+                        QuicDialError::overload(format!(
+                            "serving server refused QUIC handshake: {conn_err}"
+                        ))
+                    } else if raw == 0x0150 {
+                        // TLS AlertDescription::InternalError (80) is emitted when
+                        // server-side async signing fails or expires.
+                        QuicDialError::slow_signing(format!(
+                            "peer TLS internal error during handshake: {conn_err}"
+                        ))
+                    } else if (0x0100..=0x01ff).contains(&raw) {
+                        QuicDialError::authentication(
+                            AttemptFailure::FailedProof,
+                            conn_err.to_string(),
+                        )
+                    } else {
+                        // Peer answered over UDP with a transport-level close;
+                        // never count as UDP reachability failure.
+                        QuicDialError::overload(conn_err.to_string())
+                    }
+                }
+                ConnectionError::ApplicationClosed(_) => {
+                    // Peer answered over UDP and closed at application level.
+                    QuicDialError::overload(conn_err.to_string())
+                }
+                ConnectionError::VersionMismatch
+                | ConnectionError::CidsExhausted
+                | ConnectionError::TransportError(_) => QuicDialError::policy(conn_err.to_string()),
+            }
+        }
+    }
+}

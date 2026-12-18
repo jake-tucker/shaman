@@ -988,6 +988,23 @@ pub struct AuthenticatedServerConnection {
 }
 
 impl AuthenticatedServerConnection {
+    /// Constructs verified server connection facts from an already-completed
+    /// mutual TLS 1.3 transport handshake (such as `shaman-quic`'s verified
+    /// `CompletedQuicServerFacts`), re-checking exact 32-byte pin equality.
+    pub fn from_verified_identity(
+        identity: CanonicalIdentity,
+        expected_pin: &Fingerprint,
+    ) -> Result<Self, ConnectionAuthError> {
+        let actual = identity.fingerprint();
+        if &actual != expected_pin {
+            return Err(ConnectionAuthError::WrongServerPin {
+                expected: *expected_pin,
+                actual,
+            });
+        }
+        Ok(Self { identity })
+    }
+
     /// Extracts the proven serving identity from a completed `ClientConnection`,
     /// re-checking TLS 1.3, `X25519MLKEM768`, fresh handshake, single RFC 9925
     /// server leaf, and exact 32-byte pin match.

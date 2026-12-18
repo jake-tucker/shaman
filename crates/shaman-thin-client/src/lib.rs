@@ -846,6 +846,22 @@ impl ThinClient {
         )
     }
 
+    /// Installs or clears the optional direct QUIC / HTTP/3 dialer for
+    /// release-candidate testing before general direct HTTP/3 activation
+    /// (#1189, #1190).
+    pub fn set_direct_quic_dialer(
+        &self,
+        dialer: Option<Arc<dyn shaman_pairing::DirectQuicDialer>>,
+    ) {
+        self.inner.redeemer.set_direct_quic_dialer(dialer);
+    }
+
+    /// Shared in-memory per-network / per-destination UDP suppression table
+    /// owned by this thin client's [`Redeemer`].
+    pub fn udp_suppression(&self) -> Arc<shaman_pairing::UdpSuppressionTable> {
+        Arc::clone(self.inner.redeemer.udp_suppression())
+    }
+
     /// [`Self::open_with`], speaking `protocol` to every Server: stating its
     /// version, and working with one at or above its floor. Injectable, so a
     /// test can stand the phone at any release.

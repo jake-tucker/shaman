@@ -952,6 +952,7 @@ mod tests {
             enabled: true,
             listener: true,
             port: 7777,
+            udp_port: shaman_protocol::ServingUdpPort::Auto,
             bind_address: "::".parse().unwrap(),
             relays: vec!["https://relay.example.com".to_owned()],
             hostnames: vec!["Workstation.Example".to_owned()],

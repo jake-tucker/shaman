@@ -694,6 +694,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(10),
         direct_attempt_timeout: Duration::from_secs(2),
+        ..DirectDialLimits::default()
     });
 
     let stored = seed_remote(
@@ -1688,6 +1689,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
             max_concurrent_direct_attempts: 4,
             address_attempt_stagger: Duration::from_millis(5),
             direct_attempt_timeout: Duration::from_secs(2),
+            ..DirectDialLimits::default()
         });
         seed_remote(
             &redeemer_ok,
@@ -1748,6 +1750,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
             max_concurrent_direct_attempts: 4,
             address_attempt_stagger: Duration::from_millis(5),
             direct_attempt_timeout: Duration::from_millis(dns_timeout_ms + 40),
+            ..DirectDialLimits::default()
         });
         seed_remote(
             &redeemer_slow,

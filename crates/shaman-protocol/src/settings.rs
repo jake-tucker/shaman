@@ -26,8 +26,8 @@ use crate::{
     EffectiveSettings, FoldPosture, GroupPosture, LandingPage, MAX_DIRECT_HOSTNAMES,
     MAX_WRITING_STYLE_INSTRUCTIONS_CHARS, NotificationEvents, PenaltyThreshold, PreviewBrowserMode,
     ProviderId, ReasoningSummaryDetail, ReasoningVisibility, RelayAddressError,
-    ScheduledCompactionSessions, SessionContentWidth, SettingMutation, SettingScope,
-    SidebarRowDensity, SidebarScope, SidebarVisibility, SubagentInactivityTimeout,
+    ScheduledCompactionSessions, ServingUdpPort, SessionContentWidth, SettingMutation,
+    SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility, SubagentInactivityTimeout,
     TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode, VisualDisplayMode,
     WritingStyle, holdable_relay_address, holdable_relay_addresses, holdable_serving_hostname,
     holdable_serving_hostnames, parse_relay_address, parse_serving_hostname,
@@ -84,6 +84,7 @@ pub mod keys {
     pub const SERVING_ENABLED: &str = "serving.enabled";
     pub const SERVING_LISTENER: &str = "serving.listener";
     pub const SERVING_PORT: &str = "serving.port";
+    pub const SERVING_UDP_PORT: &str = "serving.udpPort";
     pub const SERVING_BIND_ADDRESS: &str = "serving.bindAddress";
     pub const SERVING_RELAYS: &str = "serving.relays";
     pub const SERVING_HOSTNAMES: &str = "serving.hostnames";
@@ -919,6 +920,33 @@ const SERVING_PORT_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
     },
 );
 
+fn validate_serving_udp_port(value: &str) -> Result<u64, &'static str> {
+    value
+        .parse::<std::num::NonZeroU16>()
+        .map(|port| u64::from(port.get()))
+        .map_err(|_| "a port from 1 to 65535")
+}
+
+const SERVING_UDP_PORT_NUMERIC: NumericSettingChoice = NumericSettingChoice::new(
+    "Serving UDP port",
+    |settings| {
+        u64::from(
+            settings
+                .serving
+                .udp_port
+                .fixed()
+                .map_or_else(|| settings.serving.port.max(1), std::num::NonZeroU16::get),
+        )
+    },
+    validate_serving_udp_port,
+    |port| port.to_string(),
+    |port| SettingMutation::ServingUdpPort {
+        value: Some(ServingUdpPort::Fixed(
+            std::num::NonZeroU16::new(port as u16).expect("validated nonzero UDP port"),
+        )),
+    },
+);
+
 /// The least a Broker cap counts: a tree of the top-level Session alone, or one
 /// brokered Subagent at a time. A cap is typed rather than chosen from a list,
 /// and like the side columns' widths it is bounded below alone: Shaman sets it no
@@ -1370,6 +1398,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         },
         SettingMutation::ServingPort { .. } => SettingMutation::ServingPort {
             value: Some(settings.serving.port),
+        },
+        SettingMutation::ServingUdpPort { .. } => SettingMutation::ServingUdpPort {
+            value: Some(settings.serving.udp_port),
         },
         SettingMutation::ServingBindAddress { .. } => SettingMutation::ServingBindAddress {
             value: Some(settings.serving.bind_address),
@@ -2775,6 +2806,30 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::ServingPort { value: None },
     },
     SettingDescriptor {
+        key: SERVING_UDP_PORT,
+        label: "Serving UDP port",
+        description: "Optional fixed local UDP port for direct HTTP/3; automatic selection tries the TCP port then an OS-assigned port",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        sidekick: SidekickAccess::Hidden,
+        values: SettingValues::Open {
+            named: &[SettingChoice {
+                value: "auto",
+                plain: None,
+                build_mutation: || SettingMutation::ServingUdpPort {
+                    value: Some(ServingUdpPort::Auto),
+                },
+            }],
+            accepts: "a port from 1 to 65535",
+            spell: |settings| match settings.serving.udp_port {
+                ServingUdpPort::Auto => "auto".to_owned(),
+                ServingUdpPort::Fixed(port) => port.to_string(),
+            },
+            chosen_at: Some(SettingChoiceSurface::Numeric(SERVING_UDP_PORT_NUMERIC)),
+        },
+        reset: SettingMutation::ServingUdpPort { value: None },
+    },
+    SettingDescriptor {
         key: SERVING_BIND_ADDRESS,
         label: "Serving bind address",
         description: "Which local network address the serving listener binds",
@@ -3561,6 +3616,7 @@ mod tests {
                 keys::SERVING_ENABLED,
                 keys::SERVING_LISTENER,
                 keys::SERVING_PORT,
+                keys::SERVING_UDP_PORT,
                 keys::SERVING_BIND_ADDRESS,
                 keys::SERVING_RELAYS,
                 keys::SERVING_HOSTNAMES,
@@ -4365,6 +4421,28 @@ mod tests {
             _ => panic!("serving.port is Numeric"),
         };
         assert_eq!(port.parse("65536"), Err("a port from 0 to 65535"));
+
+        let udp_port = match setting(keys::SERVING_UDP_PORT).chosen_at() {
+            Some(SettingChoiceSurface::Numeric(choice)) => choice,
+            _ => panic!("serving.udpPort is Numeric"),
+        };
+        assert_eq!(udp_port.parse("0"), Err("a port from 1 to 65535"));
+        assert_eq!(udp_port.parse("65536"), Err("a port from 1 to 65535"));
+        assert_eq!(udp_port.parse("8443"), Ok(8443));
+        assert_eq!(
+            (udp_port.pin)(8443),
+            SettingMutation::ServingUdpPort {
+                value: Some(ServingUdpPort::Fixed(
+                    std::num::NonZeroU16::new(8443).unwrap()
+                )),
+            }
+        );
+        assert_eq!(
+            setting(keys::SERVING_UDP_PORT)
+                .default_spelling()
+                .as_deref(),
+            Some("auto")
+        );
     }
 
     #[test]

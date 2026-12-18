@@ -1236,6 +1236,7 @@ async fn run_hostname_churn_scenario(
                 max_concurrent_direct_attempts: 4,
                 address_attempt_stagger: Duration::from_millis(5),
                 direct_attempt_timeout: Duration::from_secs(2),
+                ..DirectDialLimits::default()
             });
 
             let stored = seed_remote(
@@ -2000,6 +2001,7 @@ async fn run_seeded_deadline_boundaries(
                 max_concurrent_direct_attempts: 4,
                 address_attempt_stagger: Duration::from_millis(5),
                 direct_attempt_timeout: Duration::from_secs(2),
+                ..DirectDialLimits::default()
             });
             seed_remote(
                 &r_ok,
@@ -2077,6 +2079,7 @@ async fn run_seeded_deadline_boundaries(
                 max_concurrent_direct_attempts: 4,
                 address_attempt_stagger: Duration::from_millis(5),
                 direct_attempt_timeout: Duration::from_millis(dns_timeout_ms + 20),
+                ..DirectDialLimits::default()
             });
             seed_remote(
                 &r_slow,

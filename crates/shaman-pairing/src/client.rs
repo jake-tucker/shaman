@@ -59,10 +59,10 @@ use super::{
     relay_refusal, small_answer,
 };
 use crate::{
-    DirectAddressPolicy, DirectDialLimits, DirectEndpointKey, DirectHostname,
-    DiscoveryCandidateKey, HostResolver, HostnameKey, MAX_CONCURRENT_DIRECT_ATTEMPTS,
-    StagedDialInput, StagedDialWinner, StagedDirectWay, StagedWay, canonical_relay,
-    dial_staged_input_with_permits,
+    BoxAnswerBody, CarrierKind, CustomCarrier, DirectAddressPolicy, DirectDialLimits,
+    DirectEndpointKey, DirectHostname, DirectQuicConfig, DiscoveryCandidateKey, HostResolver,
+    HostnameKey, MAX_CONCURRENT_DIRECT_ATTEMPTS, PendingLateUpgrade, StagedDialInput,
+    StagedDialWinner, StagedDirectWay, StagedWay, canonical_relay, dial_staged_input_with_upgrade,
     protocol::{SessionError, SessionErrorCode, Way},
 };
 #[cfg(test)]
@@ -255,6 +255,46 @@ pub(crate) async fn open_direct_socket_on_interface(
     }
     let stream = socket.connect(address).await?;
     Ok(Box::new(stream))
+}
+
+/// Binds an ephemeral local UDP socket confined strictly to the receiving OS
+/// interface `(interface_index, interface_name)` for a matched on-link LAN
+/// discovery QUIC candidate (ADR-0120, #1189).
+///
+/// Fails closed when `interface_index == 0`, `interface_name` is empty, or the
+/// platform cannot enforce interface confinement on the UDP socket.
+pub fn bind_udp_socket_on_interface(
+    is_ipv4: bool,
+    interface_index: u32,
+    interface_name: &str,
+) -> std::io::Result<std::net::UdpSocket> {
+    if interface_index == 0 || interface_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "LAN discovery candidate interface confinement is uncertain",
+        ));
+    }
+    let domain = if is_ipv4 {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    if !is_ipv4 {
+        let _ = socket.set_only_v6(true);
+    }
+    {
+        let sock_ref = socket2::SockRef::from(&socket);
+        bind_socket_to_interface(&sock_ref, is_ipv4, interface_index, interface_name)?;
+    }
+    let bind_addr: SocketAddr = if is_ipv4 {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    };
+    socket.bind(&bind_addr.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(std::net::UdpSocket::from(socket))
 }
 
 fn bind_socket_to_interface(
@@ -590,11 +630,15 @@ pub async fn dial_enrollment_staged(
         request.headers_mut().extend(protocol.stated());
         request
     };
+    let mut enrollment_limits = limits;
+    // Enrolment Prepare and Commit NEVER perform a background late upgrade and
+    // NEVER duplicate Commit (Spec #1168, ADR-0121).
+    enrollment_limits.allow_late_upgrade = false;
     let enrolled = first_answer_staged_with_policy(
         &client,
         &input,
         &resolver,
-        limits,
+        enrollment_limits,
         policy,
         None,
         asking,
@@ -817,7 +861,7 @@ pub(crate) fn exclude_staged_winner(
 ///   hostnames, WSL, or healthy Relays) within the total dial budget.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_and_verify_staged(
-    mut remaining: StagedDialInput,
+    remaining: StagedDialInput,
     tls: PinnedTls,
     dialer: WayDialer,
     resolver: Arc<dyn HostResolver>,
@@ -827,6 +871,35 @@ pub(crate) async fn dial_and_verify_staged(
     verify_health: Option<PairingProtocol>,
     observations: &AtomicU64,
 ) -> StagedDialOutcome {
+    let mut no_upgrade = limits;
+    no_upgrade.allow_late_upgrade = false;
+    let (outcome, _pending) = dial_and_verify_staged_with_upgrade(
+        remaining,
+        tls,
+        dialer,
+        resolver,
+        no_upgrade,
+        wanted,
+        permits,
+        verify_health,
+        observations,
+    )
+    .await;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dial_and_verify_staged_with_upgrade(
+    mut remaining: StagedDialInput,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    wanted: Wanted,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
+    verify_health: Option<PairingProtocol>,
+    observations: &AtomicU64,
+) -> (StagedDialOutcome, Option<PendingLateUpgrade>) {
     let total_deadline = tokio::time::Instant::now() + dialer.handshake_timeout;
     let mut accumulated_failures = AttemptFailures::default();
 
@@ -838,7 +911,7 @@ pub(crate) async fn dial_and_verify_staged(
         let round_budget = total_deadline.saturating_duration_since(now);
         let dialed = tokio::time::timeout(
             round_budget,
-            dial_staged_input_with_permits(
+            dial_staged_input_with_upgrade(
                 remaining.clone(),
                 tls.clone(),
                 dialer.clone(),
@@ -849,66 +922,99 @@ pub(crate) async fn dial_and_verify_staged(
             ),
         )
         .await;
-        let mut winner = match dialed {
-            Ok(Ok(winner)) => winner,
+        let result = match dialed {
+            Ok(Ok(result)) => result,
             Ok(Err(failed)) => {
                 accumulated_failures.merge(&failed.failures);
                 break;
             }
             Err(_) => break,
         };
+        let mut winner = result.winner;
+        let failed_udp_keys = result.failed_udp_keys_for_winner;
+        let late_upgrade = result.late_upgrade;
         let Some(protocol) = verify_health else {
-            return StagedDialOutcome {
-                winner: Some(winner),
-                health_rejection: None,
-                failures: accumulated_failures,
-            };
+            for key in failed_udp_keys {
+                dialer
+                    .direct_quic
+                    .suppression
+                    .record_udp_reachability_failure_with_working_tcp(key);
+            }
+            return (
+                StagedDialOutcome {
+                    winner: Some(winner),
+                    health_rejection: None,
+                    failures: accumulated_failures,
+                },
+                late_upgrade,
+            );
         };
         let health_budget = total_deadline.saturating_duration_since(tokio::time::Instant::now());
         if health_budget.is_zero() {
             winner.carrier.give_up();
+            drop(late_upgrade);
             break;
         }
         match verify_connection_health(&winner.carrier, protocol, health_budget).await {
             ConnectionHealthResult::Compatible(health) => {
+                // Only record confirmed UDP reachability failures once TCP
+                // actually passed authenticated `/health`.
+                for key in failed_udp_keys {
+                    dialer
+                        .direct_quic
+                        .suppression
+                        .record_udp_reachability_failure_with_working_tcp(key);
+                }
                 winner.carrier.verified_health = Some(Arc::new(*health));
-                return StagedDialOutcome {
-                    winner: Some(winner),
-                    health_rejection: None,
-                    failures: accumulated_failures,
-                };
+                return (
+                    StagedDialOutcome {
+                        winner: Some(winner),
+                        health_rejection: None,
+                        failures: accumulated_failures,
+                    },
+                    late_upgrade,
+                );
             }
             ConnectionHealthResult::Revoked => {
                 let (way, _) = staged_winner_identity(&winner);
                 let server = winner.carrier.server.clone();
                 let observation = next_observation(observations);
                 winner.carrier.give_up();
-                return StagedDialOutcome {
-                    winner: None,
-                    health_rejection: Some(CarrierHealthRejection::Revoked {
-                        way,
-                        server,
-                        observation,
-                    }),
-                    failures: accumulated_failures,
-                };
+                drop(late_upgrade);
+                return (
+                    StagedDialOutcome {
+                        winner: None,
+                        health_rejection: Some(CarrierHealthRejection::Revoked {
+                            way,
+                            server,
+                            observation,
+                        }),
+                        failures: accumulated_failures,
+                    },
+                    None,
+                );
             }
             ConnectionHealthResult::Incompatible(behind) => {
                 let (way, _) = staged_winner_identity(&winner);
                 let observation = next_observation(observations);
                 winner.carrier.give_up();
-                return StagedDialOutcome {
-                    winner: None,
-                    health_rejection: Some(CarrierHealthRejection::Incompatible {
-                        way,
-                        behind,
-                        observation,
-                    }),
-                    failures: accumulated_failures,
-                };
+                drop(late_upgrade);
+                return (
+                    StagedDialOutcome {
+                        winner: None,
+                        health_rejection: Some(CarrierHealthRejection::Incompatible {
+                            way,
+                            behind,
+                            observation,
+                        }),
+                        failures: accumulated_failures,
+                    },
+                    None,
+                );
             }
             ConnectionHealthResult::Failed => {
                 winner.carrier.give_up();
+                drop(late_upgrade);
                 if !exclude_staged_winner(&mut remaining, &winner) {
                     break;
                 }
@@ -916,11 +1022,14 @@ pub(crate) async fn dial_and_verify_staged(
         }
     }
 
-    StagedDialOutcome {
-        winner: None,
-        health_rejection: None,
-        failures: accumulated_failures,
-    }
+    (
+        StagedDialOutcome {
+            winner: None,
+            health_rejection: None,
+            failures: accumulated_failures,
+        },
+        None,
+    )
 }
 
 /// The pinned-key client a Serving Server is asked through. Over each way it
@@ -975,6 +1084,9 @@ pub struct PairingHttpClient {
     /// Coalesced bounded active direct retry triggered by changed
     /// `PairingUpdate` offers during active Relay use (Spec #1168, #507).
     pub changed_offer_retry: Arc<StdMutex<ChangedOfferRetry>>,
+    /// Cancellation handle for the single bounded late direct QUIC upgrade
+    /// permitted after TCP answers first (Spec #1168, ADR-0121, #1189).
+    pub late_upgrade_cancel: Arc<StdMutex<Option<watch::Sender<()>>>>,
     /// How many bounded active direct retry loops were started on changed offers.
     pub direct_retries_started: AtomicU64,
     /// How many rapid changed-offer retry requests coalesced into an in-flight retry.
@@ -1677,7 +1789,6 @@ impl PairingHttpClient {
                 return OneCheck::NoneStanding;
             };
             let checked_places = Arc::clone(&carrier.places);
-            let liveness = carrier.liveness.clone();
             let server = carrier.server.clone();
             match verify_connection_health(&carrier, protocol, deadline).await {
                 ConnectionHealthResult::Compatible(health) => OneCheck::Healthy(health),
@@ -1691,9 +1802,7 @@ impl PairingHttpClient {
                             *guard = None;
                         }
                     }
-                    if let Some(liveness) = liveness {
-                        liveness.give_up();
-                    }
+                    carrier.give_up();
                     match other {
                         ConnectionHealthResult::Revoked => OneCheck::Revoked { way, server },
                         ConnectionHealthResult::Incompatible(behind) => {
@@ -1709,7 +1818,7 @@ impl PairingHttpClient {
         let hostname_check = check_standing_carrier(
             &self.standing_direct_hostname,
             |(host_key, _, carrier)| {
-                (!carrier.sender.is_closed()).then(|| {
+                (!carrier.is_closed()).then(|| {
                     (
                         Way::Hostname {
                             host: host_key.canonical_ascii.clone(),
@@ -1727,7 +1836,7 @@ impl PairingHttpClient {
         let lan_check = check_standing_carrier(
             &self.standing_direct_lan,
             |(lan_key, carrier)| {
-                (!carrier.sender.is_closed())
+                (!carrier.is_closed())
                     .then(|| (Way::Direct(lan_key.tcp_socket_addr()), carrier.clone()))
             },
             |(_, current), checked_places| Arc::ptr_eq(&current.places, checked_places),
@@ -1816,7 +1925,7 @@ impl PairingHttpClient {
     /// standing HTTP/2 connection on at least one way permitted by `input`.
     pub fn has_live_validated_connection(&self, input: &StagedDialInput) -> bool {
         let is_validated = |carrier: &Carrier| {
-            !carrier.sender.is_closed()
+            !carrier.is_closed()
                 && (self.health_protocol.is_none() || carrier.verified_health.is_some())
         };
         for &port in &input.wsl_ports {
@@ -2355,8 +2464,13 @@ impl PairingHttpClient {
         let verify_health = require_health.then_some(self.health_protocol).flatten();
 
         let result = if asked.failed.is_empty() {
-            let (id, outcome, waiting) =
-                self.coalesced_staged_dial(&filtered, resolver, limits, verify_health);
+            let (id, outcome, waiting) = self.coalesced_staged_dial(
+                &filtered,
+                resolver,
+                limits,
+                verify_health,
+                on_upgraded.cloned(),
+            );
             let _guard = WaitingOnStagedDial {
                 in_flight: Arc::clone(&self.in_flight_staged_dial),
                 id,
@@ -2365,7 +2479,7 @@ impl PairingHttpClient {
             outcome.await
         } else {
             let permits = self.direct_attempt_permits(limits.max_concurrent_direct_attempts);
-            dial_and_verify_staged(
+            let (outcome, pending_upgrade) = dial_and_verify_staged_with_upgrade(
                 filtered,
                 self.tls.clone(),
                 self.dialer.clone(),
@@ -2376,7 +2490,11 @@ impl PairingHttpClient {
                 verify_health,
                 &self.observations,
             )
-            .await
+            .await;
+            if let Some(pending) = pending_upgrade {
+                self.spawn_bounded_late_upgrade(pending, verify_health, on_upgraded.cloned());
+            }
+            outcome
         };
 
         asked.failures.merge(&result.failures);
@@ -2408,7 +2526,7 @@ impl PairingHttpClient {
                 .expect("standing LAN direct lock is not poisoned");
             let already_live = slot
                 .as_ref()
-                .is_some_and(|(_, existing)| !existing.sender.is_closed());
+                .is_some_and(|(_, existing)| !existing.is_closed());
             if !already_live {
                 *slot = Some((lan_key, winner.carrier.clone()));
             }
@@ -2436,7 +2554,7 @@ impl PairingHttpClient {
                         .expect("standing hostname direct lock is not poisoned");
                     let already_live = slot
                         .as_ref()
-                        .is_some_and(|(_, _, existing)| !existing.sender.is_closed());
+                        .is_some_and(|(_, _, existing)| !existing.is_closed());
                     if !already_live {
                         *slot = Some((key, resolved_addr, winner.carrier.clone()));
                     }
@@ -2463,11 +2581,12 @@ impl PairingHttpClient {
     }
 
     fn coalesced_staged_dial(
-        &self,
+        self: &Arc<Self>,
         input: &StagedDialInput,
         resolver: &Arc<dyn HostResolver>,
         limits: DirectDialLimits,
         verify_health: Option<PairingProtocol>,
+        on_upgraded: Option<ConnectionUpgradedHook>,
     ) -> (
         u64,
         Shared<BoxFuture<'static, StagedDialOutcome>>,
@@ -2509,8 +2628,9 @@ impl PairingHttpClient {
         let waiting = Arc::new(watch::Sender::new(()));
         let interest = waiting.subscribe();
         let in_flight = Arc::clone(&self.in_flight_staged_dial);
+        let weak_client = Arc::downgrade(self);
         let task = tokio::spawn(async move {
-            let outcome = dial_and_verify_staged(
+            let (outcome, pending_upgrade) = dial_and_verify_staged_with_upgrade(
                 dial_input,
                 tls,
                 dialer,
@@ -2522,6 +2642,13 @@ impl PairingHttpClient {
                 &observations,
             )
             .await;
+            if let Some(pending) = pending_upgrade {
+                if let Some(client) = weak_client.upgrade() {
+                    client.spawn_bounded_late_upgrade(pending, verify_health, on_upgraded);
+                } else {
+                    drop(pending);
+                }
+            }
             {
                 let mut slot = in_flight
                     .lock()
@@ -2543,6 +2670,96 @@ impl PairingHttpClient {
             abort,
         });
         (id, outcome, waiting)
+    }
+
+    /// Runs the single permitted bounded late direct QUIC upgrade after TCP
+    /// answered first (Spec #1168, ADR-0121, #1189).
+    ///
+    /// Guarantees:
+    /// - Replaces any prior late-upgrade cancel handle so at most ONE bounded
+    ///   late upgrade is ever active for this remote.
+    /// - Never duplicates or aborts in-flight TCP requests; installs the proven
+    ///   QUIC carrier for future requests via `on_upgraded` /
+    ///   `install_upgraded_direct_winner` ONLY after compatible authenticated
+    ///   `GET /health` passes on that exact QUIC connection.
+    /// - Records a confirmed UDP reachability failure (with working TCP!) ONLY
+    ///   when the late QUIC attempt fails with `UdpReachability`, and clears
+    ///   suppression immediately on QUIC success.
+    fn spawn_bounded_late_upgrade(
+        self: &Arc<Self>,
+        pending: PendingLateUpgrade,
+        verify_health: Option<PairingProtocol>,
+        on_upgraded: Option<ConnectionUpgradedHook>,
+    ) {
+        let (cancel_tx, mut cancel_rx) = watch::channel(());
+        {
+            let mut slot = self
+                .late_upgrade_cancel
+                .lock()
+                .expect("late upgrade cancel lock is not poisoned");
+            // Cancel any superseded late upgrade before installing this one.
+            drop(slot.replace(cancel_tx));
+        }
+        let weak_client = Arc::downgrade(self);
+        let suppression = Arc::clone(&self.dialer.direct_quic.suppression);
+        let suppression_key = pending.suppression_key;
+        let health_budget = pending.timeout;
+        let mut client_interest = self.interest.subscribe();
+        let (combined_cancel_tx, combined_cancel_rx) = watch::channel(());
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                () = async { while client_interest.changed().await.is_ok() {} } => {
+                    drop(combined_cancel_tx);
+                    return;
+                }
+                () = async { while cancel_rx.changed().await.is_ok() {} } => {
+                    drop(combined_cancel_tx);
+                    return;
+                }
+                result = pending.finish(combined_cancel_rx) => {
+                    drop(combined_cancel_tx);
+                    result
+                }
+            };
+            let mut winner = match outcome {
+                Ok(winner) => winner,
+                Err(err) => {
+                    if err.kind.counts_as_udp_reachability_failure() {
+                        suppression
+                            .record_udp_reachability_failure_with_working_tcp(suppression_key);
+                    }
+                    return;
+                }
+            };
+            suppression.record_quic_success(suppression_key);
+            if let Some(protocol) = verify_health {
+                match verify_connection_health(&winner.carrier, protocol, health_budget).await {
+                    ConnectionHealthResult::Compatible(health) => {
+                        winner.carrier.verified_health = Some(Arc::new(*health));
+                    }
+                    ConnectionHealthResult::Revoked
+                    | ConnectionHealthResult::Incompatible(_)
+                    | ConnectionHealthResult::Failed => {
+                        winner.carrier.give_up();
+                        return;
+                    }
+                }
+            }
+            if cancel_rx.has_changed().is_err() {
+                winner.carrier.give_up();
+                return;
+            }
+            let Some(client) = weak_client.upgrade() else {
+                winner.carrier.give_up();
+                return;
+            };
+            if let Some(cb) = on_upgraded {
+                let _ = cb(&client, winner);
+            } else {
+                let _ = client.install_upgraded_direct_winner(winner);
+            }
+        });
     }
 
     /// Periodic background direct retry triggered when requests ride a
@@ -2720,7 +2937,7 @@ impl PairingHttpClient {
             .lock()
             .expect("standing hostname direct lock is not poisoned");
         match slot.as_ref() {
-            Some((key, addr, carrier)) if !carrier.sender.is_closed() => Some((
+            Some((key, addr, carrier)) if !carrier.is_closed() => Some((
                 key.clone(),
                 *addr,
                 Carrier {
@@ -2745,7 +2962,7 @@ impl PairingHttpClient {
             .lock()
             .expect("standing LAN direct lock is not poisoned");
         match slot.as_ref() {
-            Some((key, carrier)) if !carrier.sender.is_closed() => Some((
+            Some((key, carrier)) if !carrier.is_closed() => Some((
                 *key,
                 Carrier {
                     standing: true,
@@ -2820,7 +3037,7 @@ impl PairingHttpClient {
                 .lock()
                 .expect("standing hostname direct lock is not poisoned");
             match slot.as_ref() {
-                Some((_, _, carrier)) if !carrier.sender.is_closed() => Some(carrier.clone()),
+                Some((_, _, carrier)) if !carrier.is_closed() => Some(carrier.clone()),
                 Some(_) => {
                     *slot = None;
                     None
@@ -2870,7 +3087,7 @@ impl PairingHttpClient {
                 .lock()
                 .expect("standing LAN direct lock is not poisoned");
             match slot.as_ref() {
-                Some((_, carrier)) if !carrier.sender.is_closed() => Some(carrier.clone()),
+                Some((_, carrier)) if !carrier.is_closed() => Some(carrier.clone()),
                 Some(_) => {
                     *slot = None;
                     None
@@ -2941,6 +3158,13 @@ impl PairingHttpClient {
     pub fn cancel_direct_retry(&self, clear_standing_hostname: bool) {
         self.cancel_background_direct_retry();
         {
+            let mut slot = self
+                .late_upgrade_cancel
+                .lock()
+                .expect("late upgrade cancel lock is not poisoned");
+            drop(slot.take());
+        }
+        {
             let mut retry = self
                 .changed_offer_retry
                 .lock()
@@ -2981,7 +3205,7 @@ impl PairingHttpClient {
                 .lock()
                 .expect("standing hostname direct lock is not poisoned");
             match slot.as_ref() {
-                Some((key, _, carrier)) if !carrier.sender.is_closed() => Some(key.clone()),
+                Some((key, _, carrier)) if !carrier.is_closed() => Some(key.clone()),
                 Some(_) => {
                     *slot = None;
                     None
@@ -3326,32 +3550,55 @@ pub async fn race<T>(
 /// What a Serving Server answers over a Pairing connection.
 pub type Answer = hyper::Response<AnswerBody>;
 
+enum AnswerBodyInner {
+    Http2(Incoming),
+    Custom(BoxAnswerBody),
+}
+
 /// The body of what a Serving Server answers, holding the place what was
 /// asked took among the streams its connection carries at once until the
 /// body is read to its end or let go.
 pub struct AnswerBody {
-    pub body: Incoming,
+    inner: AnswerBodyInner,
     pub _place: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl http_body::Body for AnswerBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BoxError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         context: &mut TaskContext<'_>,
-    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.body).poll_frame(context)
+    ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        match &mut self.inner {
+            AnswerBodyInner::Http2(body) => Pin::new(body)
+                .poll_frame(context)
+                .map_err(|err| Box::new(err) as BoxError),
+            AnswerBodyInner::Custom(body) => body.as_mut().poll_frame(context),
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        match &self.inner {
+            AnswerBodyInner::Http2(body) => body.is_end_stream(),
+            AnswerBodyInner::Custom(body) => body.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        self.body.size_hint()
+        match &self.inner {
+            AnswerBodyInner::Http2(body) => body.size_hint(),
+            AnswerBodyInner::Custom(body) => body.size_hint(),
+        }
     }
+}
+
+/// Underlying multiplexed HTTP sender carried by [`Carrier`].
+#[derive(Clone)]
+pub enum CarrierSender {
+    Http2(http2::SendRequest<RequestBody>),
+    Custom(Arc<dyn CustomCarrier>),
 }
 
 /// What carries one request to a Serving Server: the connection one of its
@@ -3360,7 +3607,10 @@ impl http_body::Body for AnswerBody {
 /// connection's handshake.
 #[derive(Clone)]
 pub struct Carrier {
-    pub sender: http2::SendRequest<RequestBody>,
+    pub sender: CarrierSender,
+    /// Transport protocol backing this connection (`Http2Tcp`, `Http2Wsl`,
+    /// `Http2Relay`, or `Http3DirectQuic`).
+    pub kind: CarrierKind,
     /// One for each of [`STREAMS_AT_ONCE`], each held by what is asked over
     /// the connection until its answer is read or let go, and closed as the
     /// connection ends. The stream the Relays are told over takes none, so
@@ -3382,11 +3632,45 @@ pub struct Carrier {
 }
 
 impl Carrier {
-    /// Signals the underlying connection liveness watcher, if any, to close
-    /// this carrier gracefully.
+    /// Wraps an authenticated transport-agnostic [`CustomCarrier`] (such as an
+    /// HTTP/3 direct QUIC carrier) in a [`Carrier`].
+    pub fn from_custom(
+        custom: Arc<dyn CustomCarrier>,
+        server: AuthenticatedServerConnection,
+    ) -> Self {
+        let kind = custom.kind();
+        Self {
+            sender: CarrierSender::Custom(custom),
+            kind,
+            places: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize)),
+            standing: false,
+            liveness: None,
+            server,
+            verified_health: None,
+        }
+    }
+
+    /// Transport protocol backing this carrier.
+    pub const fn kind(&self) -> CarrierKind {
+        self.kind
+    }
+
+    /// Whether the underlying HTTP/2 or custom transport connection has closed.
+    pub fn is_closed(&self) -> bool {
+        match &self.sender {
+            CarrierSender::Http2(sender) => sender.is_closed(),
+            CarrierSender::Custom(custom) => custom.is_closed(),
+        }
+    }
+
+    /// Signals the underlying connection liveness watcher or custom carrier to
+    /// close this carrier immediately.
     pub fn give_up(&self) {
         if let Some(liveness) = &self.liveness {
             liveness.give_up();
+        }
+        if let CarrierSender::Custom(custom) = &self.sender {
+            custom.give_up();
         }
     }
 
@@ -3396,7 +3680,7 @@ impl Carrier {
         mut request: Request<RequestBody>,
     ) -> std::result::Result<Answer, Unanswered> {
         let Self {
-            mut sender,
+            sender,
             places,
             standing,
             ..
@@ -3426,20 +3710,32 @@ impl Carrier {
             .path_and_query(path_and_query)
             .build()
             .expect("a path on the Serving Server is a target");
-        match sender.try_send_request(request).await {
-            Ok(response) => Ok(response.map(|body| AnswerBody {
-                body,
-                _place: place,
-            })),
-            Err(mut error) => {
-                let delivered = error.take_message().is_none();
-                Err(Unanswered {
-                    delivered,
-                    // Only a connection that has ended is asked past, so what
-                    // is asked again never finds the same one standing.
-                    stale: standing && !delivered && sender.is_closed(),
-                })
-            }
+        match sender {
+            CarrierSender::Http2(mut sender) => match sender.try_send_request(request).await {
+                Ok(response) => Ok(response.map(|body| AnswerBody {
+                    inner: AnswerBodyInner::Http2(body),
+                    _place: place,
+                })),
+                Err(mut error) => {
+                    let delivered = error.take_message().is_none();
+                    Err(Unanswered {
+                        delivered,
+                        // Only a connection that has ended is asked past, so what
+                        // is asked again never finds the same one standing.
+                        stale: standing && !delivered && sender.is_closed(),
+                    })
+                }
+            },
+            CarrierSender::Custom(custom) => match custom.send(request).await {
+                Ok(response) => Ok(response.map(|body| AnswerBody {
+                    inner: AnswerBodyInner::Custom(body),
+                    _place: place,
+                })),
+                Err(err) => Err(Unanswered {
+                    delivered: err.delivered,
+                    stale: standing && !err.delivered && (err.stale || custom.is_closed()),
+                }),
+            },
         }
     }
 }
@@ -3643,7 +3939,7 @@ impl SharedConnection {
             .expect("shared connection lock is not poisoned");
         let made = current.as_mut()?;
         let carrier = match made.connection.peek() {
-            Some(Ok(carrier)) if !carrier.sender.is_closed() => carrier.clone(),
+            Some(Ok(carrier)) if !carrier.is_closed() => carrier.clone(),
             _ => return None,
         };
         made.carried = true;
@@ -3769,16 +4065,13 @@ impl SharedConnection {
             }
         };
         match connection.peek().cloned() {
-            Some(Ok(carrier)) if !carrier.sender.is_closed() => {
-                let liveness = carrier.liveness.clone();
+            Some(Ok(carrier)) if !carrier.is_closed() => {
                 let server = carrier.server.clone();
                 match verify_connection_health(&carrier, protocol, deadline).await {
                     ConnectionHealthResult::Compatible(health) => CheckedHealth::Healthy(health),
                     other => {
                         let_go();
-                        if let Some(liveness) = liveness {
-                            liveness.give_up();
-                        }
+                        carrier.give_up();
                         match other {
                             ConnectionHealthResult::Revoked => CheckedHealth::Revoked(server),
                             ConnectionHealthResult::Incompatible(behind) => {
@@ -3843,7 +4136,7 @@ impl SharedConnection {
             }
         };
         match connection.peek().cloned() {
-            Some(Ok(carrier)) if !carrier.sender.is_closed() => {
+            Some(Ok(carrier)) if !carrier.is_closed() => {
                 let liveness = carrier.liveness.clone();
                 if matches!(
                     tokio::time::timeout(deadline, carrier.send(request)).await,
@@ -3896,7 +4189,7 @@ impl SharedConnection {
             .expect("shared connection lock is not poisoned");
         if let Some(made) = current.as_ref() {
             match made.connection.peek() {
-                Some(Ok(carrier)) if !carrier.sender.is_closed() => {
+                Some(Ok(carrier)) if !carrier.is_closed() => {
                     return (made.number, made.connection.clone(), None);
                 }
                 None => {
@@ -3993,6 +4286,7 @@ pub(crate) async fn upgrade_stream_to_carrier(
     tls: &PinnedTls,
     dialer: &WayDialer,
     mut interest: watch::Receiver<()>,
+    kind: CarrierKind,
 ) -> std::result::Result<Carrier, ConnectFailure> {
     let upgrading = async {
         let paired = finish_pinned_tls(connection, tls, dialer.handshake_timeout).await?;
@@ -4001,6 +4295,7 @@ pub(crate) async fn upgrade_stream_to_carrier(
             dialer.keepalive,
             dialer.handshake_timeout,
             dialer.keepalive_pause.clone(),
+            kind,
         )
         .await
     };
@@ -4169,6 +4464,7 @@ async fn start_h2_carrier(
     keepalive: Keepalive,
     startup: tokio::time::Duration,
     keepalive_pause: Option<Arc<crate::KeepalivePause>>,
+    kind: CarrierKind,
 ) -> std::result::Result<Carrier, ConnectFailure> {
     if paired.stream.get_ref().1.alpn_protocol() != Some(MULTIPLEXED) {
         return Err(ConnectFailure::connection_failed(std::io::Error::new(
@@ -4226,7 +4522,8 @@ async fn start_h2_carrier(
             .await
     });
     Ok(Carrier {
-        sender,
+        sender: CarrierSender::Http2(sender),
+        kind,
         places,
         standing: false,
         liveness: Some(liveness),
@@ -4243,6 +4540,11 @@ pub async fn make_connection(
     connector: WayConnector,
 ) -> std::result::Result<Carrier, ConnectFailure> {
     let mut interest = connector.interest.clone();
+    let kind = match &connector.way {
+        Way::Wsl { .. } => CarrierKind::Http2Wsl,
+        Way::Relay(_) => CarrierKind::Http2Relay,
+        Way::Direct(_) | Way::Hostname { .. } | Way::Unknown => CarrierKind::Http2Tcp,
+    };
     let making = async {
         let paired = connector.connect().await?;
         start_h2_carrier(
@@ -4250,6 +4552,7 @@ pub async fn make_connection(
             connector.dialer.keepalive,
             connector.dialer.handshake_timeout,
             connector.dialer.keepalive_pause.clone(),
+            kind,
         )
         .await
     };
@@ -4328,6 +4631,9 @@ pub struct WayDialer {
     /// Optional foreground/background pause gate for HTTP/2 idle PING
     /// keepalives and [`Liveness`] stall expiry (ADR-0123).
     pub keepalive_pause: Option<Arc<crate::KeepalivePause>>,
+    /// Optional direct QUIC / HTTP/3 dialer, shared per-network/destination
+    /// UDP suppression table, and network generation fence.
+    pub direct_quic: DirectQuicConfig,
 }
 
 impl WayDialer {
@@ -4950,6 +5256,8 @@ pub struct AttemptTls {
 #[derive(Clone)]
 pub struct PinnedTls {
     expected_pin: Fingerprint,
+    identity: IdentityMaterial,
+    enrollment_token: Option<InviteToken>,
     client_cert: Arc<dyn ResolvesClientCert>,
 }
 
@@ -4966,6 +5274,8 @@ impl PinnedTls {
         ));
         let tls = Self {
             expected_pin: server_pin,
+            identity: identity.clone(),
+            enrollment_token: enrollment_token.cloned(),
             client_cert,
         };
         let _ = tls.for_attempt()?;
@@ -4975,6 +5285,16 @@ impl PinnedTls {
     /// The full 32-byte Serving Server identity pin enforced by every attempt.
     pub const fn expected_pin(&self) -> Fingerprint {
         self.expected_pin
+    }
+
+    /// Local client identity material used for fresh mutual TLS 1.3 proof.
+    pub fn identity(&self) -> &IdentityMaterial {
+        &self.identity
+    }
+
+    /// Single-use enrolment token carried in the client leaf CN when enrolling.
+    pub fn enrollment_token(&self) -> Option<&InviteToken> {
+        self.enrollment_token.as_ref()
     }
 
     /// Builds a fresh `TlsConnector` paired with a private, attempt-scoped
@@ -5014,6 +5334,7 @@ impl PairingHttpClient {
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
             changed_offer_retry: Arc::default(),
+            late_upgrade_cancel: Arc::default(),
             direct_retries_started: AtomicU64::default(),
             direct_retries_coalesced: AtomicU64::default(),
             following: watch::Sender::new(Following::Unfollowed),
@@ -5572,6 +5893,7 @@ mod tests {
             },
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let interest = client.interest.subscribe();
@@ -5684,6 +6006,7 @@ mod tests {
             },
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         }
     }
 
@@ -5917,9 +6240,12 @@ mod tests {
         dialer.keepalive = TEST_KEEPALIVE;
         let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let connector = client.connector(&Way::Relay("https://relay.invalid".to_owned()));
-        let Carrier { mut sender, .. } = make_connection(connector)
+        let Carrier { sender, .. } = make_connection(connector)
             .await
             .expect("the joined stream stands");
+        let CarrierSender::Http2(mut sender) = sender else {
+            panic!("expected HTTP/2 carrier for relay stream");
+        };
 
         shut.store(true, Ordering::Release);
         let _uploading = tokio::spawn(
@@ -6137,6 +6463,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         Arc::new(paired_http_client(identity.fingerprint(), identity, None, dialer).unwrap())
     }
@@ -6180,7 +6507,8 @@ mod tests {
             "the standing connection is open to a request"
         );
         let standing = Carrier {
-            sender,
+            sender: CarrierSender::Http2(sender),
+            kind: CarrierKind::Http2Tcp,
             places: Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize)),
             standing: false,
             liveness: None,
@@ -6423,6 +6751,7 @@ mod tests {
                 },
                 direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
                 keepalive_pause: None,
+                direct_quic: DirectQuicConfig::default(),
             };
             let interest = watch::Sender::new(());
             let refusal = open_connection(&way, &dialer, Wanted(interest.subscribe()))
@@ -6483,6 +6812,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         assert!(dialer.relays.set(Arc::new(EveryRelay)).is_ok());
         for (relay, dialled) in [
@@ -6515,6 +6845,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         assert!(!unsupported.dials(&wsl_way));
 
@@ -6563,6 +6894,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let client = paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap();
         let ways = [
@@ -6640,6 +6972,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let client =
             Arc::new(paired_http_client(identity.fingerprint(), &identity, None, dialer).unwrap());
@@ -6709,6 +7042,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let client =
             Arc::new(paired_http_client(pinned.fingerprint(), &pinned, None, dialer).unwrap());
@@ -6871,6 +7205,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x42; InviteToken::LEN]);
         let (enrolled, proven_identity) = dial_enrollment(
@@ -6953,6 +7288,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x55; InviteToken::LEN]);
         let refused = dial_enrollment(
@@ -7015,6 +7351,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let client =
             Arc::new(paired_http_client(pinned.fingerprint(), &pinned, None, dialer).unwrap());
@@ -7146,6 +7483,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x61; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -7375,6 +7713,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x62; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -7451,6 +7790,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x63; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -7514,7 +7854,8 @@ mod tests {
         let closed_places = Arc::new(tokio::sync::Semaphore::new(1));
         closed_places.close();
         let dead_carrier = Carrier {
-            sender,
+            sender: CarrierSender::Http2(sender),
+            kind: CarrierKind::Http2Tcp,
             places: closed_places,
             standing: false,
             liveness: None,
@@ -7601,6 +7942,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x64; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -7704,6 +8046,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
         let token = InviteToken::from_bytes([0x65; InviteToken::LEN]);
         let commit = EnrollmentRequest {
@@ -7786,6 +8129,7 @@ mod tests {
             keepalive: TEST_KEEPALIVE,
             direct_address_policy: DirectAddressPolicy::STANDARD,
             keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
         };
 
         // Ineligible direct addresses are refused by both `dials` and `open_connection`.

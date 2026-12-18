@@ -1883,6 +1883,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
         max_concurrent_direct_attempts: 4,
         address_attempt_stagger: Duration::from_millis(15),
         direct_attempt_timeout: Duration::from_secs(5),
+        ..DirectDialLimits::default()
     };
 
     let redeemer = Redeemer::new(

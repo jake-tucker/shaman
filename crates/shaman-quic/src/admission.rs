@@ -460,6 +460,22 @@ pub async fn connect_quic_with_context(
     server_name: &str,
     options: QuicConnectOptions,
 ) -> Result<EstablishedQuicClientConnection, QuicClientConnectError> {
+    connect_quic_with_context_detailed(endpoint, pinned, addr, server_name, options)
+        .await
+        .0
+}
+
+pub(crate) async fn connect_quic_with_context_detailed(
+    endpoint: &Endpoint,
+    pinned: &QuicPinnedClient,
+    addr: SocketAddr,
+    server_name: &str,
+    options: QuicConnectOptions,
+) -> (
+    Result<EstablishedQuicClientConnection, QuicClientConnectError>,
+    crate::signing::QuicSignFailureLatch,
+) {
+    let empty_latch = crate::signing::QuicSignFailureLatch::new();
     let QuicConnectOptions {
         transport_config,
         sign_context,
@@ -467,12 +483,12 @@ pub async fn connect_quic_with_context(
     } = options;
     let clock = clock.unwrap_or_else(|| Arc::new(SystemSigningClock));
     if sign_context.cancel.is_cancelled() {
-        return Err(QuicClientConnectError::Cancelled);
+        return (Err(QuicClientConnectError::Cancelled), empty_latch);
     }
     if let Some(deadline) = sign_context.enclosing_deadline
         && clock.now() >= deadline
     {
-        return Err(QuicClientConnectError::TimedOut);
+        return (Err(QuicClientConnectError::TimedOut), empty_latch);
     }
 
     let (attempt_cancel, _parent_link) = sign_context.cancel.linked_child();
@@ -482,16 +498,18 @@ pub async fn connect_quic_with_context(
         cancel: attempt_cancel.clone(),
     };
 
-    let attempt = pinned
-        .for_attempt_with_context(attempt_ctx)
-        .map_err(QuicClientConnectError::Config)?;
+    let attempt = match pinned.for_attempt_with_context(attempt_ctx) {
+        Ok(attempt) => attempt,
+        Err(err) => return (Err(QuicClientConnectError::Config(err)), empty_latch),
+    };
     let expected_pin = attempt.config.expected_pin();
     let failure_latch = attempt.failure_latch.clone();
     let (client_cfg, verifier) = attempt.into_noq_client_config_with_transport(transport_config);
 
-    let connecting = endpoint
-        .connect_with(client_cfg, addr, server_name)
-        .map_err(QuicClientConnectError::Connect)?;
+    let connecting = match endpoint.connect_with(client_cfg, addr, server_name) {
+        Ok(connecting) => connecting,
+        Err(err) => return (Err(QuicClientConnectError::Connect(err)), failure_latch),
+    };
 
     let deadline = sign_context.enclosing_deadline;
     let outcome = DriveQuicHandshake::new(
@@ -504,26 +522,32 @@ pub async fn connect_quic_with_context(
 
     let connection = match outcome {
         DriveOutcome::Connected(conn) => conn,
-        DriveOutcome::TimedOut => return Err(QuicClientConnectError::TimedOut),
-        DriveOutcome::Cancelled => return Err(QuicClientConnectError::Cancelled),
+        DriveOutcome::TimedOut => return (Err(QuicClientConnectError::TimedOut), failure_latch),
+        DriveOutcome::Cancelled => return (Err(QuicClientConnectError::Cancelled), failure_latch),
         DriveOutcome::Failed(conn_err) => {
             if failure_latch.get() == QuicSignFailureKind::TimedOut
                 || deadline.is_some_and(|d| clock.now() >= d)
             {
-                return Err(QuicClientConnectError::TimedOut);
+                return (Err(QuicClientConnectError::TimedOut), failure_latch);
             }
             if failure_latch.get() == QuicSignFailureKind::Cancelled
                 || attempt_cancel.is_cancelled()
             {
-                return Err(QuicClientConnectError::Cancelled);
+                return (Err(QuicClientConnectError::Cancelled), failure_latch);
             }
             if let Some(failure) = verifier.last_failure() {
-                return Err(QuicClientConnectError::PeerAuth {
-                    failure: Box::new(failure),
-                    connection: conn_err,
-                });
+                return (
+                    Err(QuicClientConnectError::PeerAuth {
+                        failure: Box::new(failure),
+                        connection: conn_err,
+                    }),
+                    failure_latch,
+                );
             }
-            return Err(QuicClientConnectError::Connection(conn_err));
+            return (
+                Err(QuicClientConnectError::Connection(conn_err)),
+                failure_latch,
+            );
         }
     };
 
@@ -531,15 +555,21 @@ pub async fn connect_quic_with_context(
         Ok(facts) => facts,
         Err(err) => {
             connection.close(0u32.into(), b"server auth invariant failed");
-            return Err(QuicClientConnectError::AuthInvariant(err));
+            return (
+                Err(QuicClientConnectError::AuthInvariant(err)),
+                failure_latch,
+            );
         }
     };
 
-    Ok(EstablishedQuicClientConnection {
-        connection,
-        authenticated,
-        verifier,
-    })
+    (
+        Ok(EstablishedQuicClientConnection {
+            connection,
+            authenticated,
+            verifier,
+        }),
+        failure_latch,
+    )
 }
 
 enum DriveOutcome {

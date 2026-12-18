@@ -27,7 +27,7 @@
 //!   without waiting on DNS.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZeroU16,
     pin::Pin,
@@ -38,14 +38,16 @@ use std::{
 use futures_util::future::BoxFuture;
 use hyper_util::client::proxy::matcher::Intercept;
 use tokio::{
-    sync::{Semaphore, watch},
-    task::JoinSet,
+    sync::{Semaphore, mpsc, oneshot, watch},
+    task::{JoinHandle, JoinSet},
 };
 
 use crate::{
-    DirectAddressPolicy, DirectHostname, DirectHostnameEndpoint, DirectIpEndpoint, DirectProxies,
-    DiscoveryCandidateKey, IpProvenance, LanDiscoveryCandidate, StagedDirectWay, StagedWay,
-    StoredRemote, Wanted, canonical_relay,
+    DEFAULT_LATE_UPGRADE_TIMEOUT, DEFAULT_QUIC_TCP_HEAD_START, DirectAddressPolicy, DirectHostname,
+    DirectHostnameEndpoint, DirectIpEndpoint, DirectProxies, DirectQuicDialRequest,
+    DirectQuicDialSuccess, DiscoveryCandidateKey, IpProvenance, LanDiscoveryCandidate,
+    QuicDialError, StagedDirectWay, StagedWay, StoredRemote, UdpSuppressionDecision,
+    UdpSuppressionKey, Wanted, canonical_relay,
     client::{
         AttemptFailures, Carrier, ConnectFailure, PinnedTls, WayDialer, open_connection,
         open_direct_socket, open_direct_socket_on_interface, race, upgrade_stream_to_carrier,
@@ -85,15 +87,32 @@ pub struct DirectDialLimits {
     pub lookup_timeout: Duration,
     /// Maximum eligible interleaved addresses kept per hostname (default `16`).
     pub max_addresses_per_name: usize,
-    /// Maximum concurrent direct attempts per remote (default `4`).
+    /// Maximum concurrent direct attempts per remote across QUIC and TCP
+    /// (default `4`).
     pub max_concurrent_direct_attempts: usize,
     /// Delay before launching the next direct candidate while earlier attempts
     /// are still pending (default `250 ms`).
     pub address_attempt_stagger: Duration,
-    /// Per-attempt timeout covering TCP connect + TLS handshake + HTTP/2
+    /// Per-attempt timeout covering TCP/QUIC connect + TLS handshake + HTTP
     /// startup for one direct candidate (default `3 s`, separate from the
     /// overall 10 s dial budget).
     pub direct_attempt_timeout: Duration,
+    /// Delay before launching direct TCP when an advertised direct QUIC attempt
+    /// is running for the same target (default `100 ms`, injectable; skipped
+    /// immediately if QUIC is absent, suppressed, blocked by proxy policy, or
+    /// fails early).
+    pub quic_tcp_head_start: Duration,
+    /// Upper bound on the single permitted late direct QUIC upgrade after TCP
+    /// answers first (default `3 s`, injectable).
+    pub late_upgrade_timeout: Duration,
+    /// Whether one bounded late direct QUIC upgrade is permitted when TCP wins
+    /// first (`true` for ordinary dials; forced `false` for enrolment and
+    /// Low Data Mode).
+    pub allow_late_upgrade: bool,
+    /// Whether the single active-use QUIC retry per 5-minute suppression
+    /// interval is permitted on this dial (`true` by default; `false` under
+    /// Low Data Mode).
+    pub allow_suppressed_active_retry: bool,
 }
 
 impl Default for DirectDialLimits {
@@ -104,6 +123,10 @@ impl Default for DirectDialLimits {
             max_concurrent_direct_attempts: MAX_CONCURRENT_DIRECT_ATTEMPTS,
             address_attempt_stagger: DEFAULT_ADDRESS_ATTEMPT_STAGGER,
             direct_attempt_timeout: DEFAULT_DIRECT_ATTEMPT_TIMEOUT,
+            quic_tcp_head_start: DEFAULT_QUIC_TCP_HEAD_START,
+            late_upgrade_timeout: DEFAULT_LATE_UPGRADE_TIMEOUT,
+            allow_late_upgrade: true,
+            allow_suppressed_active_retry: true,
         }
     }
 }
@@ -545,6 +568,80 @@ pub async fn dial_staged_input(
     dial_staged_input_with_permits(input, tls, dialer, resolver, limits, wanted, None).await
 }
 
+/// One surviving direct QUIC attempt detached after TCP wins first, bounded by
+/// [`PendingLateUpgrade::timeout`] and cancelled immediately on drop.
+pub struct PendingLateUpgrade {
+    pub way: StagedDirectWay,
+    pub resolved_address: SocketAddr,
+    pub udp_address: SocketAddr,
+    pub lan_candidate: Option<DiscoveryCandidateKey>,
+    pub suppression_key: UdpSuppressionKey,
+    pub timeout: Duration,
+    cancel_tx: Option<watch::Sender<()>>,
+    result_rx: oneshot::Receiver<Result<DirectQuicDialSuccess, QuicDialError>>,
+    task: JoinHandle<()>,
+}
+
+impl PendingLateUpgrade {
+    /// Awaits the surviving direct QUIC attempt up to `self.timeout` or until
+    /// `cancel` closes, returning `Ok(winner)` on QUIC establishment or
+    /// `Err(QuicDialError)` on failure/timeout/cancellation.
+    pub async fn finish(
+        mut self,
+        mut cancel: watch::Receiver<()>,
+    ) -> Result<StagedDialWinner, QuicDialError> {
+        let timeout = self.timeout;
+        let result = tokio::select! {
+            biased;
+            () = async { while cancel.changed().await.is_ok() {} } => {
+                Err(QuicDialError::cancelled("late direct QUIC upgrade cancelled"))
+            }
+            timed = tokio::time::timeout(timeout, &mut self.result_rx) => match timed {
+                Ok(Ok(Ok(success))) => Ok(success),
+                Ok(Ok(Err(err))) => Err(err),
+                Ok(Err(_)) => Err(QuicDialError::cancelled("late direct QUIC upgrade task ended")),
+                Err(_) => Err(QuicDialError::cancelled("late direct QUIC upgrade window elapsed")),
+            }
+        };
+        if let Some(cancel_tx) = self.cancel_tx.take() {
+            drop(cancel_tx);
+        }
+        self.task.abort();
+        match result {
+            Ok(success) => Ok(StagedDialWinner {
+                way: StagedWay::Direct(self.way.clone()),
+                resolved_address: Some(self.resolved_address),
+                lan_candidate: self.lan_candidate,
+                carrier: Carrier::from_custom(success.carrier, success.server),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Drop for PendingLateUpgrade {
+    fn drop(&mut self) {
+        drop(self.cancel_tx.take());
+        self.task.abort();
+    }
+}
+
+/// Full outcome of one staged dial, including any confirmed UDP reachability
+/// failures for the winning TCP destination (recorded once TCP proves healthy)
+/// and at most one bounded late direct QUIC upgrade.
+pub struct StagedDialResult {
+    pub winner: StagedDialWinner,
+    /// Destinations on the same IP as the winning TCP connection whose QUIC
+    /// attempt failed with `QuicDialFailureKind::UdpReachability` earlier in
+    /// this dial. Recorded in [`crate::UdpSuppressionTable`] ONLY once the TCP
+    /// winner passes health verification (or immediately when no health check
+    /// is required).
+    pub failed_udp_keys_for_winner: Vec<UdpSuppressionKey>,
+    /// At most one surviving direct QUIC attempt when TCP won first and
+    /// `limits.allow_late_upgrade` is enabled.
+    pub late_upgrade: Option<PendingLateUpgrade>,
+}
+
 /// Like [`dial_staged_input`], enforcing an optional shared per-remote
 /// direct-attempt [`Semaphore`] so concurrent upgrades, probes, and dials for
 /// the same Remote share one 4-attempt direct concurrency budget (Spec #1168,
@@ -558,6 +655,40 @@ pub async fn dial_staged_input_with_permits(
     wanted: Wanted,
     shared_permits: Option<Arc<Semaphore>>,
 ) -> Result<StagedDialWinner, StagedDialFailed> {
+    let mut no_upgrade_limits = limits;
+    no_upgrade_limits.allow_late_upgrade = false;
+    let result = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer.clone(),
+        resolver,
+        no_upgrade_limits,
+        wanted,
+        shared_permits,
+    )
+    .await?;
+    for key in result.failed_udp_keys_for_winner {
+        dialer
+            .direct_quic
+            .suppression
+            .record_udp_reachability_failure_with_working_tcp(key);
+    }
+    Ok(result.winner)
+}
+
+/// Like [`dial_staged_input_with_permits`], preserving up to one bounded
+/// [`PendingLateUpgrade`] when direct TCP answers while a direct QUIC attempt
+/// is still in flight, and deferring UDP-suppression recording until the caller
+/// confirms TCP health (Spec #1168, ADR-0121, #1189).
+pub async fn dial_staged_input_with_upgrade(
+    input: StagedDialInput,
+    tls: PinnedTls,
+    dialer: WayDialer,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    wanted: Wanted,
+    shared_permits: Option<Arc<Semaphore>>,
+) -> Result<StagedDialResult, StagedDialFailed> {
     Box::pin(async move {
         if !wanted.still() {
             return Err(StagedDialFailed {
@@ -719,14 +850,65 @@ struct DialContext {
     dial_interest: Arc<watch::Sender<()>>,
 }
 
+#[derive(Clone)]
 struct ReadyDirectTarget {
     way: StagedDirectWay,
     address: SocketAddr,
+    /// Optional normalized UDP target address (`ip:udp_port`). Always `None`
+    /// when an HTTP proxy intercepts this target (QUIC never bypasses proxy
+    /// restrictions).
+    udp_address: Option<SocketAddr>,
     proxy: Option<Intercept>,
     /// When `Some`, this target came from a matched LAN discovery candidate
     /// and MUST be dialled strictly confined to `(interface_index, name)` with
     /// NO HTTP proxy.
     lan_confinement: Option<(DiscoveryCandidateKey, String)>,
+}
+
+struct InFlightQuic {
+    way: StagedDirectWay,
+    tcp_address: SocketAddr,
+    udp_address: SocketAddr,
+    lan_candidate: Option<DiscoveryCandidateKey>,
+    suppression_key: UdpSuppressionKey,
+    cancel_tx: Option<watch::Sender<()>>,
+    result_rx: oneshot::Receiver<Result<DirectQuicDialSuccess, QuicDialError>>,
+    task: JoinHandle<()>,
+}
+
+impl InFlightQuic {
+    fn into_pending_late_upgrade(mut self, timeout: Duration) -> PendingLateUpgrade {
+        // Move ownership without triggering `Drop`'s cancel/abort.
+        let way = self.way.clone();
+        let resolved_address = self.tcp_address;
+        let udp_address = self.udp_address;
+        let lan_candidate = self.lan_candidate;
+        let suppression_key = self.suppression_key;
+        let cancel_tx = self.cancel_tx.take();
+        // Swap out the receiver & task with inert placeholders before `self` drops.
+        let (_dummy_tx, dummy_rx) = oneshot::channel();
+        let result_rx = std::mem::replace(&mut self.result_rx, dummy_rx);
+        let dummy_task = tokio::spawn(async {});
+        let task = std::mem::replace(&mut self.task, dummy_task);
+        PendingLateUpgrade {
+            way,
+            resolved_address,
+            udp_address,
+            lan_candidate,
+            suppression_key,
+            timeout,
+            cancel_tx,
+            result_rx,
+            task,
+        }
+    }
+}
+
+impl Drop for InFlightQuic {
+    fn drop(&mut self) {
+        drop(self.cancel_tx.take());
+        self.task.abort();
+    }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -753,7 +935,7 @@ async fn dial_direct_side(
     resolver: Arc<dyn HostResolver>,
     limits: DirectDialLimits,
     shared_permits: Option<Arc<Semaphore>>,
-) -> Option<StagedDialWinner> {
+) -> Option<StagedDialResult> {
     // Keep WSL preference ahead of network direct ways (Spec #1168).
     for port in wsl_ports {
         let interest = ctx.dial_interest.subscribe();
@@ -763,13 +945,25 @@ async fn dial_direct_side(
             .map_err(ConnectFailure::from_open_error)
         {
             Ok(stream) => {
-                match upgrade_stream_to_carrier(stream, &ctx.tls, &ctx.dialer, interest).await {
+                match upgrade_stream_to_carrier(
+                    stream,
+                    &ctx.tls,
+                    &ctx.dialer,
+                    interest,
+                    crate::CarrierKind::Http2Wsl,
+                )
+                .await
+                {
                     Ok(carrier) => {
-                        return Some(StagedDialWinner {
-                            way: StagedWay::Wsl { port },
-                            resolved_address: None,
-                            lan_candidate: None,
-                            carrier,
+                        return Some(StagedDialResult {
+                            winner: StagedDialWinner {
+                                way: StagedWay::Wsl { port },
+                                resolved_address: None,
+                                lan_candidate: None,
+                                carrier,
+                            },
+                            failed_udp_keys_for_winner: Vec::new(),
+                            late_upgrade: None,
                         });
                     }
                     Err(failure) => {
@@ -810,17 +1004,35 @@ async fn dial_direct_side(
         .chain(unproven_hostnames.into_iter().map(|h| (h, false)))
         .collect();
     let mut lookups: JoinSet<(DirectHostnameEndpoint, bool, ResolveOutcome)> = JoinSet::new();
-    type DirectAttemptJoin = (
+
+    type TcpAttemptJoin = (
         StagedDirectWay,
         SocketAddr,
         Option<DiscoveryCandidateKey>,
         Result<Carrier, ConnectFailure>,
     );
-    let mut attempts: JoinSet<DirectAttemptJoin> = JoinSet::new();
+    let mut tcp_attempts: JoinSet<TcpAttemptJoin> = JoinSet::new();
+    let mut in_flight_quics: HashMap<u64, InFlightQuic> = HashMap::new();
+    let (quic_done_tx, mut quic_done_rx) = mpsc::unbounded_channel::<u64>();
+    let mut next_target_id: u64 = 1;
+
+    // TCP fallbacks waiting for `quic_tcp_head_start` (default 100 ms) while
+    // their paired QUIC attempt runs, or promoted immediately on early QUIC failure.
+    let mut scheduled_tcp_fallbacks: Vec<(tokio::time::Instant, u64, ReadyDirectTarget)> =
+        Vec::new();
+    let mut ready_tcp_fallbacks: VecDeque<ReadyDirectTarget> = VecDeque::new();
+    // Parallel active-use QUIC retries queued during an active suppression
+    // window without ever delaying TCP.
+    let mut pending_active_quic_retries: VecDeque<(
+        ReadyDirectTarget,
+        SocketAddr,
+        UdpSuppressionKey,
+    )> = VecDeque::new();
+    let mut udp_reachability_failed_keys: HashSet<UdpSuppressionKey> = HashSet::new();
     let mut next_stagger: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     // Scoped child interest dropped immediately on return/cancellation so all
-    // losing lookups and socket attempts cancel at once.
+    // losing lookups and TCP socket attempts cancel at once.
     let (direct_cancel_tx, _) = watch::channel(());
     let mut parent_interest = ctx.dial_interest.subscribe();
 
@@ -835,6 +1047,14 @@ async fn dial_direct_side(
             StagedDirectWay::Ip(_) => proxies.for_address(address),
         };
         let proxy_key = proxy.as_ref().map(|intercept| intercept.uri().to_string());
+        // Proxy restriction: raw UDP/QUIC NEVER bypasses an HTTP proxy!
+        let udp_address = if proxy.is_none() {
+            way.ports()
+                .udp
+                .map(|udp_port| SocketAddr::new(address.ip(), udp_port.get()))
+        } else {
+            None
+        };
         if seen.insert(SeenDirectTarget::Saved {
             proxy: proxy_key,
             address,
@@ -842,6 +1062,7 @@ async fn dial_direct_side(
             let target = ReadyDirectTarget {
                 way,
                 address,
+                udp_address,
                 proxy,
                 lan_confinement: None,
             };
@@ -858,6 +1079,10 @@ async fn dial_direct_side(
                        queue: &mut VecDeque<ReadyDirectTarget>| {
         let key = candidate.key();
         let addr = key.tcp_socket_addr();
+        let udp_address = candidate
+            .ports
+            .udp
+            .map(|udp_port| SocketAddr::new(addr.ip(), udp_port.get()));
         if seen.insert(SeenDirectTarget::Lan {
             interface_index: candidate.interface_index,
             address: addr,
@@ -869,6 +1094,7 @@ async fn dial_direct_side(
                     provenance: IpProvenance::Automatic,
                 }),
                 address: addr,
+                udp_address,
                 proxy: None,
                 lan_confinement: Some((key, candidate.interface_name)),
             });
@@ -917,7 +1143,94 @@ async fn dial_direct_side(
         );
     }
 
+    let spawn_tcp = |tcp_attempts: &mut JoinSet<TcpAttemptJoin>,
+                     target: ReadyDirectTarget,
+                     permit: tokio::sync::OwnedSemaphorePermit,
+                     ctx: &DialContext,
+                     direct_cancel_tx: &watch::Sender<()>,
+                     attempt_timeout: Duration| {
+        let tls = ctx.tls.clone();
+        let dialer = ctx.dialer.clone();
+        let interest = direct_cancel_tx.subscribe();
+        let lan_key = target.lan_confinement.as_ref().map(|(key, _)| *key);
+        tcp_attempts.spawn(async move {
+            let _permit = permit;
+            let result =
+                dial_one_direct_target(&target, &tls, &dialer, attempt_timeout, interest).await;
+            (target.way, target.address, lan_key, result)
+        });
+    };
+
+    let spawn_quic = |in_flight_quics: &mut HashMap<u64, InFlightQuic>,
+                      target_id: u64,
+                      target: &ReadyDirectTarget,
+                      udp_address: SocketAddr,
+                      suppression_key: UdpSuppressionKey,
+                      permit: tokio::sync::OwnedSemaphorePermit,
+                      quic_dialer: Arc<dyn crate::DirectQuicDialer>,
+                      ctx: &DialContext,
+                      attempt_timeout: Duration,
+                      quic_done_tx: &mpsc::UnboundedSender<u64>| {
+        let per_attempt_timeout = ctx.dialer.handshake_timeout.min(attempt_timeout);
+        let (cancel_tx, cancel_rx) = watch::channel(());
+        let (result_tx, result_rx) = oneshot::channel();
+        let lan_interface = target
+            .lan_confinement
+            .as_ref()
+            .map(|(key, name)| (key.interface_index, name.clone()));
+        let lan_candidate = target.lan_confinement.as_ref().map(|(key, _)| *key);
+        let request = DirectQuicDialRequest {
+            address: udp_address,
+            server_pin: ctx.dialer.server,
+            identity: ctx.tls.identity().clone(),
+            enrollment_token: ctx.tls.enrollment_token().cloned(),
+            timeout: per_attempt_timeout,
+            lan_interface,
+            wanted: Wanted(cancel_rx),
+        };
+        let done_tx = quic_done_tx.clone();
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let outcome = match tokio::time::timeout(
+                per_attempt_timeout.saturating_add(Duration::from_millis(5)),
+                quic_dialer.dial(request),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(QuicDialError::udp_reachability("UDP didn't answer")),
+            };
+            let _ = result_tx.send(outcome);
+            let _ = done_tx.send(target_id);
+        });
+        in_flight_quics.insert(
+            target_id,
+            InFlightQuic {
+                way: target.way.clone(),
+                tcp_address: target.address,
+                udp_address,
+                lan_candidate,
+                suppression_key,
+                cancel_tx: Some(cancel_tx),
+                result_rx,
+                task,
+            },
+        );
+    };
+
     loop {
+        // 0. Promote any scheduled TCP fallbacks whose head-start delay elapsed.
+        let now = tokio::time::Instant::now();
+        let mut idx = 0;
+        while idx < scheduled_tcp_fallbacks.len() {
+            if scheduled_tcp_fallbacks[idx].0 <= now {
+                let (_, _, target) = scheduled_tcp_fallbacks.remove(idx);
+                ready_tcp_fallbacks.push_back(target);
+            } else {
+                idx += 1;
+            }
+        }
+
         // 1. Feed bounded concurrent OS DNS lookups independently of literal IPs
         //    and fresh LAN candidates.
         while lookups.len() < max_conc {
@@ -941,13 +1254,82 @@ async fn dial_direct_side(
             });
         }
 
-        // 2. Launch next direct attempt when a shared per-remote concurrency
-        //    permit is available and either nothing is in flight or the
-        //    stagger timer has elapsed.
-        while attempts.len() < max_conc
-            && (attempts.is_empty() || next_stagger.is_none())
+        // 2a. Strict priority: launch ready TCP fallbacks (head-start elapsed
+        //     or paired QUIC failed early) under the shared 4-attempt budget.
+        while tcp_attempts.len() + in_flight_quics.len() < max_conc
+            && !ready_tcp_fallbacks.is_empty()
+        {
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                break;
+            };
+            let Some(target) = ready_tcp_fallbacks.pop_front() else {
+                drop(permit);
+                break;
+            };
+            spawn_tcp(
+                &mut tcp_attempts,
+                target,
+                permit,
+                ctx,
+                &direct_cancel_tx,
+                limits.direct_attempt_timeout,
+            );
+        }
+
+        // 2b. Launch parallel active-use QUIC retries (from suppressed targets
+        //     whose TCP leg already started immediately), without ever starving
+        //     TCP fallbacks.
+        while tcp_attempts.len() + in_flight_quics.len() < max_conc
+            && !pending_active_quic_retries.is_empty()
+        {
+            let reserve_for_tcp =
+                max_conc >= 2 && tcp_attempts.is_empty() && !scheduled_tcp_fallbacks.is_empty();
+            if reserve_for_tcp && tcp_attempts.len() + in_flight_quics.len() + 1 >= max_conc {
+                break;
+            }
+            let Some(quic_dialer) = ctx.dialer.direct_quic.dialer() else {
+                pending_active_quic_retries.clear();
+                break;
+            };
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                break;
+            };
+            let Some((target, udp_address, suppression_key)) =
+                pending_active_quic_retries.pop_front()
+            else {
+                drop(permit);
+                break;
+            };
+            let target_id = next_target_id;
+            next_target_id = next_target_id.wrapping_add(1);
+            spawn_quic(
+                &mut in_flight_quics,
+                target_id,
+                &target,
+                udp_address,
+                suppression_key,
+                permit,
+                quic_dialer,
+                ctx,
+                limits.direct_attempt_timeout,
+                &quic_done_tx,
+            );
+        }
+
+        // 2c. Launch next direct candidate when a shared per-remote concurrency
+        //     permit is available and either nothing is in flight or the
+        //     stagger timer has elapsed. Reserve 1 permit whenever scheduled
+        //     TCP fallbacks exist and no TCP attempt is running yet so blocked
+        //     UDP attempts can never starve TCP fallback.
+        while tcp_attempts.len() + in_flight_quics.len() < max_conc
+            && ((tcp_attempts.is_empty() && in_flight_quics.is_empty()) || next_stagger.is_none())
             && !ready_targets.is_empty()
         {
+            let reserve_for_tcp =
+                max_conc >= 2 && tcp_attempts.is_empty() && !scheduled_tcp_fallbacks.is_empty();
+            if reserve_for_tcp && tcp_attempts.len() + in_flight_quics.len() + 1 >= max_conc {
+                break;
+            }
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                 break;
             };
@@ -955,57 +1337,261 @@ async fn dial_direct_side(
                 drop(permit);
                 break;
             };
-            let tls = ctx.tls.clone();
-            let dialer = ctx.dialer.clone();
-            let interest = direct_cancel_tx.subscribe();
-            let attempt_timeout = limits.direct_attempt_timeout;
-            let lan_key = target.lan_confinement.as_ref().map(|(key, _)| *key);
-            attempts.spawn(async move {
-                let _permit = permit;
-                let result =
-                    dial_one_direct_target(&target, &tls, &dialer, attempt_timeout, interest).await;
-                (target.way, target.address, lan_key, result)
-            });
+
+            let maybe_quic = ctx
+                .dialer
+                .direct_quic
+                .dialer()
+                .zip(target.udp_address)
+                .filter(|_| target.proxy.is_none());
+
+            match maybe_quic {
+                Some((quic_dialer, udp_address)) => {
+                    let suppression_key = UdpSuppressionKey {
+                        network_generation: ctx.dialer.direct_quic.current_network_generation(),
+                        server_pin: ctx.dialer.server,
+                        udp_address,
+                    };
+                    match ctx
+                        .dialer
+                        .direct_quic
+                        .suppression
+                        .take_dial_plan(suppression_key, limits.allow_suppressed_active_retry)
+                    {
+                        UdpSuppressionDecision::TryQuicFirst => {
+                            let target_id = next_target_id;
+                            next_target_id = next_target_id.wrapping_add(1);
+                            spawn_quic(
+                                &mut in_flight_quics,
+                                target_id,
+                                &target,
+                                udp_address,
+                                suppression_key,
+                                permit,
+                                quic_dialer,
+                                ctx,
+                                limits.direct_attempt_timeout,
+                                &quic_done_tx,
+                            );
+                            let tcp_at = tokio::time::Instant::now() + limits.quic_tcp_head_start;
+                            scheduled_tcp_fallbacks.push((tcp_at, target_id, target));
+                        }
+                        UdpSuppressionDecision::PreferTcpWithOneActiveRetry => {
+                            // Prefer TCP immediately at t=0; run 1 active QUIC
+                            // retry in parallel without delaying TCP.
+                            let retry_target = target.clone();
+                            spawn_tcp(
+                                &mut tcp_attempts,
+                                target,
+                                permit,
+                                ctx,
+                                &direct_cancel_tx,
+                                limits.direct_attempt_timeout,
+                            );
+                            pending_active_quic_retries.push_back((
+                                retry_target,
+                                udp_address,
+                                suppression_key,
+                            ));
+                        }
+                        UdpSuppressionDecision::PreferTcpOnly => {
+                            spawn_tcp(
+                                &mut tcp_attempts,
+                                target,
+                                permit,
+                                ctx,
+                                &direct_cancel_tx,
+                                limits.direct_attempt_timeout,
+                            );
+                        }
+                    }
+                }
+                None => {
+                    spawn_tcp(
+                        &mut tcp_attempts,
+                        target,
+                        permit,
+                        ctx,
+                        &direct_cancel_tx,
+                        limits.direct_attempt_timeout,
+                    );
+                }
+            }
+
             if !ready_targets.is_empty() || !lookups.is_empty() || !pending_hostnames.is_empty() {
                 next_stagger = Some(Box::pin(tokio::time::sleep(limits.address_attempt_stagger)));
             }
         }
 
+        // Launch any parallel active QUIC retry queued right above if a permit
+        // is immediately available.
+        while tcp_attempts.len() + in_flight_quics.len() < max_conc
+            && !pending_active_quic_retries.is_empty()
+        {
+            let Some(quic_dialer) = ctx.dialer.direct_quic.dialer() else {
+                pending_active_quic_retries.clear();
+                break;
+            };
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                break;
+            };
+            let Some((target, udp_address, suppression_key)) =
+                pending_active_quic_retries.pop_front()
+            else {
+                drop(permit);
+                break;
+            };
+            let target_id = next_target_id;
+            next_target_id = next_target_id.wrapping_add(1);
+            spawn_quic(
+                &mut in_flight_quics,
+                target_id,
+                &target,
+                udp_address,
+                suppression_key,
+                permit,
+                quic_dialer,
+                ctx,
+                limits.direct_attempt_timeout,
+                &quic_done_tx,
+            );
+        }
+
         // 3. Done if nothing remains pending, resolving, queued, or in flight.
         if pending_hostnames.is_empty()
             && ready_targets.is_empty()
+            && scheduled_tcp_fallbacks.is_empty()
+            && ready_tcp_fallbacks.is_empty()
+            && pending_active_quic_retries.is_empty()
             && lookups.is_empty()
-            && attempts.is_empty()
+            && tcp_attempts.is_empty()
+            && in_flight_quics.is_empty()
         {
             return None;
         }
 
-        // 4. Wait for parent cancellation, lookup completion, attempt
-        //    completion, shared permit availability, or stagger timer.
+        // 4. Wait for parent cancellation, QUIC completion, TCP completion,
+        //    lookup completion, scheduled TCP head-start timer, shared permit
+        //    availability, or stagger timer.
+        let total_in_flight = tcp_attempts.len() + in_flight_quics.len();
+        let next_tcp_fallback_deadline = scheduled_tcp_fallbacks.iter().map(|(at, _, _)| *at).min();
         let stagger_active =
-            next_stagger.is_some() && !ready_targets.is_empty() && attempts.len() < max_conc;
-        let waiting_for_shared_permit = !ready_targets.is_empty()
-            && attempts.len() < max_conc
-            && (attempts.is_empty() || next_stagger.is_none());
+            next_stagger.is_some() && !ready_targets.is_empty() && total_in_flight < max_conc;
+        let can_launch_new_target = !ready_targets.is_empty()
+            && total_in_flight < max_conc
+            && (total_in_flight == 0 || next_stagger.is_none())
+            && !(max_conc >= 2
+                && tcp_attempts.is_empty()
+                && !scheduled_tcp_fallbacks.is_empty()
+                && total_in_flight + 1 >= max_conc);
+        let waiting_for_shared_permit = total_in_flight < max_conc
+            && (!ready_tcp_fallbacks.is_empty()
+                || !pending_active_quic_retries.is_empty()
+                || can_launch_new_target);
+
         tokio::select! {
             biased;
             () = async { while parent_interest.changed().await.is_ok() {} } => {
                 drop(direct_cancel_tx);
                 lookups.abort_all();
-                attempts.abort_all();
+                tcp_attempts.abort_all();
+                in_flight_quics.clear();
                 return None;
             }
-            Some(joined) = attempts.join_next(), if !attempts.is_empty() => {
-                match joined {
-                    Ok((way, address, lan_candidate, Ok(carrier))) => {
+            Some(finished_id) = quic_done_rx.recv(), if !in_flight_quics.is_empty() => {
+                let Some(mut quic) = in_flight_quics.remove(&finished_id) else {
+                    continue;
+                };
+                match quic.result_rx.try_recv() {
+                    Ok(Ok(success)) => {
+                        ctx.dialer
+                            .direct_quic
+                            .suppression
+                            .record_quic_success(quic.suppression_key);
+                        let winner = StagedDialWinner {
+                            way: StagedWay::Direct(quic.way.clone()),
+                            resolved_address: Some(quic.tcp_address),
+                            lan_candidate: quic.lan_candidate,
+                            carrier: Carrier::from_custom(success.carrier, success.server),
+                        };
                         drop(direct_cancel_tx);
                         lookups.abort_all();
-                        attempts.abort_all();
-                        return Some(StagedDialWinner {
-                            way: StagedWay::Direct(way),
-                            resolved_address: Some(address),
-                            lan_candidate,
-                            carrier,
+                        tcp_attempts.abort_all();
+                        in_flight_quics.clear();
+                        return Some(StagedDialResult {
+                            winner,
+                            failed_udp_keys_for_winner: Vec::new(),
+                            late_upgrade: None,
+                        });
+                    }
+                    Ok(Err(quic_err)) => {
+                        if quic_err.kind.counts_as_udp_reachability_failure() {
+                            udp_reachability_failed_keys.insert(quic.suppression_key);
+                        }
+                        ctx.failures
+                            .lock()
+                            .expect("failures lock not poisoned")
+                            .record_failure(false, &quic_err.kind.into_attempt_failure());
+                        // Promote this target's scheduled TCP fallback immediately
+                        // rather than waiting out the 100 ms QUIC head start!
+                        if let Some(pos) = scheduled_tcp_fallbacks
+                            .iter()
+                            .position(|(_, id, _)| *id == finished_id)
+                        {
+                            let (_, _, target) = scheduled_tcp_fallbacks.remove(pos);
+                            ready_tcp_fallbacks.push_front(target);
+                        }
+                        next_stagger = None;
+                    }
+                    Err(_) => {
+                        if let Some(pos) = scheduled_tcp_fallbacks
+                            .iter()
+                            .position(|(_, id, _)| *id == finished_id)
+                        {
+                            let (_, _, target) = scheduled_tcp_fallbacks.remove(pos);
+                            ready_tcp_fallbacks.push_front(target);
+                        }
+                        next_stagger = None;
+                    }
+                }
+            }
+            Some(joined) = tcp_attempts.join_next(), if !tcp_attempts.is_empty() => {
+                match joined {
+                    Ok((way, address, lan_candidate, Ok(carrier))) => {
+                        let failed_udp_keys_for_winner: Vec<UdpSuppressionKey> =
+                            udp_reachability_failed_keys
+                                .iter()
+                                .copied()
+                                .filter(|key| key.udp_address.ip() == address.ip())
+                                .collect();
+                        // Permit AT MOST ONE bounded late direct QUIC upgrade
+                        // when an in-flight QUIC attempt is already running,
+                        // cancelling all other losers immediately!
+                        let late_upgrade = if limits.allow_late_upgrade && !in_flight_quics.is_empty() {
+                            let selected_id = in_flight_quics
+                                .iter()
+                                .find(|(_, q)| q.tcp_address.ip() == address.ip())
+                                .map(|(id, _)| *id)
+                                .or_else(|| in_flight_quics.keys().min().copied());
+                            selected_id
+                                .and_then(|id| in_flight_quics.remove(&id))
+                                .map(|q| q.into_pending_late_upgrade(limits.late_upgrade_timeout))
+                        } else {
+                            None
+                        };
+                        drop(direct_cancel_tx);
+                        lookups.abort_all();
+                        tcp_attempts.abort_all();
+                        in_flight_quics.clear();
+                        return Some(StagedDialResult {
+                            winner: StagedDialWinner {
+                                way: StagedWay::Direct(way),
+                                resolved_address: Some(address),
+                                lan_candidate,
+                                carrier,
+                            },
+                            failed_udp_keys_for_winner,
+                            late_upgrade,
                         });
                     }
                     Ok((_way, _address, _lan_candidate, Err(failure))) => {
@@ -1051,28 +1637,50 @@ async fn dial_direct_side(
                     }
                 }
             }
+            () = async {
+                if let Some(deadline) = next_tcp_fallback_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if next_tcp_fallback_deadline.is_some() => {
+                // Loop header promotes all due scheduled TCP fallbacks.
+            }
             permit = Arc::clone(&permits).acquire_owned(), if waiting_for_shared_permit => {
-                if let Ok(permit) = permit
-                    && let Some(target) = ready_targets.pop_front()
-                {
-                    let tls = ctx.tls.clone();
-                    let dialer = ctx.dialer.clone();
-                    let interest = direct_cancel_tx.subscribe();
-                    let attempt_timeout = limits.direct_attempt_timeout;
-                    let lan_key = target.lan_confinement.as_ref().map(|(key, _)| *key);
-                    attempts.spawn(async move {
-                        let _permit = permit;
-                        let result =
-                            dial_one_direct_target(&target, &tls, &dialer, attempt_timeout, interest)
-                                .await;
-                        (target.way, target.address, lan_key, result)
-                    });
-                    if !ready_targets.is_empty()
-                        || !lookups.is_empty()
-                        || !pending_hostnames.is_empty()
+                if let Ok(permit) = permit {
+                    if let Some(target) = ready_tcp_fallbacks.pop_front() {
+                        spawn_tcp(
+                            &mut tcp_attempts,
+                            target,
+                            permit,
+                            ctx,
+                            &direct_cancel_tx,
+                            limits.direct_attempt_timeout,
+                        );
+                    } else if let Some((target, udp_address, suppression_key)) =
+                        pending_active_quic_retries.pop_front()
                     {
-                        next_stagger =
-                            Some(Box::pin(tokio::time::sleep(limits.address_attempt_stagger)));
+                        if let Some(quic_dialer) = ctx.dialer.direct_quic.dialer() {
+                            let target_id = next_target_id;
+                            next_target_id = next_target_id.wrapping_add(1);
+                            spawn_quic(
+                                &mut in_flight_quics,
+                                target_id,
+                                &target,
+                                udp_address,
+                                suppression_key,
+                                permit,
+                                quic_dialer,
+                                ctx,
+                                limits.direct_attempt_timeout,
+                                &quic_done_tx,
+                            );
+                        }
+                    } else if can_launch_new_target
+                        && let Some(target) = ready_targets.pop_front()
+                    {
+                        // Re-push to front and release permit so step 2c handles
+                        // QUIC vs TCP selection uniformly.
+                        ready_targets.push_front(target);
+                        drop(permit);
                     }
                 }
             }
@@ -1114,7 +1722,14 @@ async fn dial_one_direct_target(
                 .await
                 .map_err(ConnectFailure::from_open_error)?,
         };
-        upgrade_stream_to_carrier(stream, tls, &attempt_dialer, upgrade_interest).await
+        upgrade_stream_to_carrier(
+            stream,
+            tls,
+            &attempt_dialer,
+            upgrade_interest,
+            crate::CarrierKind::Http2Tcp,
+        )
+        .await
     });
     tokio::select! {
         biased;
@@ -1131,7 +1746,7 @@ async fn dial_one_direct_target(
     }
 }
 
-async fn dial_relay_side(relay_ways: Vec<String>, ctx: &DialContext) -> Option<StagedDialWinner> {
+async fn dial_relay_side(relay_ways: Vec<String>, ctx: &DialContext) -> Option<StagedDialResult> {
     for relay in relay_ways {
         let interest = ctx.dial_interest.subscribe();
         let way = Way::Relay(relay.clone());
@@ -1140,13 +1755,25 @@ async fn dial_relay_side(relay_ways: Vec<String>, ctx: &DialContext) -> Option<S
             .map_err(ConnectFailure::from_open_error)
         {
             Ok(stream) => {
-                match upgrade_stream_to_carrier(stream, &ctx.tls, &ctx.dialer, interest).await {
+                match upgrade_stream_to_carrier(
+                    stream,
+                    &ctx.tls,
+                    &ctx.dialer,
+                    interest,
+                    crate::CarrierKind::Http2Relay,
+                )
+                .await
+                {
                     Ok(carrier) => {
-                        return Some(StagedDialWinner {
-                            way: StagedWay::Relay(relay),
-                            resolved_address: None,
-                            lan_candidate: None,
-                            carrier,
+                        return Some(StagedDialResult {
+                            winner: StagedDialWinner {
+                                way: StagedWay::Relay(relay),
+                                resolved_address: None,
+                                lan_candidate: None,
+                                carrier,
+                            },
+                            failed_udp_keys_for_winner: Vec::new(),
+                            late_upgrade: None,
                         });
                     }
                     Err(failure) => {

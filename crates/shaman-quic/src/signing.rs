@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::{Context, Poll},
 };
@@ -59,16 +59,30 @@ impl QuicSignFailureKind {
 /// Shared per-attempt failure latch recorded when signing fails so admission
 /// metrics distinguish signing timeout/cancellation from peer auth failures.
 #[derive(Clone, Default)]
-pub(crate) struct QuicSignFailureLatch(Arc<AtomicU8>);
+pub(crate) struct QuicSignFailureLatch {
+    kind: Arc<AtomicU8>,
+    started: Arc<AtomicBool>,
+}
 
 impl QuicSignFailureLatch {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(QuicSignFailureKind::None as u8)))
+        Self {
+            kind: Arc::new(AtomicU8::new(QuicSignFailureKind::None as u8)),
+            started: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn sign_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     pub(crate) fn record(&self, err: &SignError) {
         let kind = QuicSignFailureKind::classify(err) as u8;
-        let _ = self.0.compare_exchange(
+        let _ = self.kind.compare_exchange(
             QuicSignFailureKind::None as u8,
             kind,
             Ordering::AcqRel,
@@ -77,7 +91,7 @@ impl QuicSignFailureLatch {
     }
 
     pub(crate) fn get(&self) -> QuicSignFailureKind {
-        QuicSignFailureKind::from_u8(self.0.load(Ordering::Acquire))
+        QuicSignFailureKind::from_u8(self.kind.load(Ordering::Acquire))
     }
 }
 
@@ -171,6 +185,7 @@ impl rustls::sign::SigningKey for QuicPqSigningKey {
 
 impl rustls::sign::Signer for QuicPqSigningKey {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
+        self.failure_latch.mark_started();
         self.signer
             .sign_with_context(message, &self.context)
             .map_err(|err| {
@@ -180,6 +195,7 @@ impl rustls::sign::Signer for QuicPqSigningKey {
     }
 
     fn start_sign(&self, message: &[u8]) -> SignOperation {
+        self.failure_latch.mark_started();
         match self
             .signer
             .submit_with_context(message.to_vec(), &self.context)

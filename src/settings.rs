@@ -493,6 +493,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::ServingUdpPort { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |udp_port| {
+                    settings.serving.udp_port = udp_port;
+                })
+            },
+        },
         SettingMutation::ServingBindAddress { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
@@ -1494,6 +1502,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::ServingEnabled { value } => (SERVING_ENABLED, pinned(value)),
         SettingMutation::ServingListener { value } => (SERVING_LISTENER, pinned(value)),
         SettingMutation::ServingPort { value } => (SERVING_PORT, pinned(value)),
+        SettingMutation::ServingUdpPort { value } => (SERVING_UDP_PORT, pinned(value)),
         SettingMutation::ServingBindAddress { value } => (SERVING_BIND_ADDRESS, pinned(value)),
         SettingMutation::ServingRelays { value } => (SERVING_RELAYS, pinned(value)),
         SettingMutation::ServingHostnames { value } => (SERVING_HOSTNAMES, pinned(value)),
@@ -2434,6 +2443,7 @@ mod tests {
                 "one of false or true".to_owned(),
                 "one of true or false".to_owned(),
                 "a port from 0 to 65535".to_owned(),
+                "one of \"auto\" or a port from 1 to 65535".to_owned(),
                 "one of \"127.0.0.1\", \"::1\", \"0.0.0.0\", \"::\", or an IP address".to_owned(),
                 "a list of https:// addresses each naming a relay's host, or http:// ones on this \
                  machine's loopback"
@@ -2941,6 +2951,9 @@ mod tests {
                 enabled: !defaults.serving.enabled,
                 listener: !defaults.serving.listener,
                 port: defaults.serving.port.wrapping_add(1),
+                udp_port: crate::protocol::ServingUdpPort::Fixed(
+                    std::num::NonZeroU16::new(8443).expect("8443 is nonzero"),
+                ),
                 bind_address: if defaults.serving.bind_address.is_loopback() {
                     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
                 } else {
@@ -2970,6 +2983,7 @@ mod tests {
                 SERVING_ENABLED,
                 SERVING_LISTENER,
                 SERVING_PORT,
+                SERVING_UDP_PORT,
                 SERVING_BIND_ADDRESS,
                 SERVING_RELAYS,
                 SERVING_HOSTNAMES,
@@ -3207,6 +3221,7 @@ mod tests {
                 "serving.enabled",
                 "serving.listener",
                 "serving.port",
+                "serving.udpPort",
                 "serving.bindAddress",
                 "serving.relays",
                 "serving.hostnames",
@@ -3240,7 +3255,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 27
+            SCHEMA.len() - 28
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3858,5 +3873,85 @@ mod tests {
             "{}",
             diag.message
         );
+    }
+
+    #[test]
+    fn serving_udp_port_pins_resets_and_rejects_zero_or_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(PRIMARY_CONFIG_FILE);
+        let docs = ConfigDocuments::new(Some(dir.path()));
+
+        let initial = docs.load();
+        assert_eq!(
+            initial.settings.serving.udp_port,
+            crate::protocol::ServingUdpPort::Auto
+        );
+        assert_eq!(setting(SERVING_UDP_PORT).sidekick, SidekickAccess::Hidden);
+        assert_eq!(
+            setting(SERVING_UDP_PORT).outside_edit(),
+            OutsideEdit::AtNextStart
+        );
+
+        let fixed = std::num::NonZeroU16::new(9443).unwrap();
+        let pinned = docs
+            .mutate(
+                &SettingMutation::ServingUdpPort {
+                    value: Some(crate::protocol::ServingUdpPort::Fixed(fixed)),
+                },
+                &initial,
+            )
+            .expect("pin fixed serving.udpPort");
+        assert_eq!(
+            pinned.settings.serving.udp_port,
+            crate::protocol::ServingUdpPort::Fixed(fixed)
+        );
+        assert!(pinned.diagnostics.is_empty());
+
+        let auto = docs
+            .mutate(
+                &SettingMutation::ServingUdpPort {
+                    value: Some(crate::protocol::ServingUdpPort::Auto),
+                },
+                &pinned,
+            )
+            .expect("pin auto serving.udpPort");
+        assert_eq!(
+            auto.settings.serving.udp_port,
+            crate::protocol::ServingUdpPort::Auto
+        );
+
+        let reset = docs
+            .mutate(&SettingMutation::ServingUdpPort { value: None }, &auto)
+            .expect("reset serving.udpPort");
+        assert_eq!(
+            reset.settings.serving.udp_port,
+            crate::protocol::ServingUdpPort::Auto
+        );
+        assert!(!reset.pinned_keys().contains(&SERVING_UDP_PORT));
+
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(65_536),
+            serde_json::json!("bogus"),
+            serde_json::json!(false),
+        ] {
+            fs::write(
+                &file,
+                serde_json::json!({ "serving": { "udpPort": invalid } }).to_string(),
+            )
+            .unwrap();
+            let loaded = docs.load();
+            assert_eq!(
+                loaded.settings.serving.udp_port,
+                crate::protocol::ServingUdpPort::Auto
+            );
+            assert!(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.key.as_deref() == Some(SERVING_UDP_PORT)),
+                "expected diagnostic for invalid serving.udpPort={invalid}"
+            );
+        }
     }
 }

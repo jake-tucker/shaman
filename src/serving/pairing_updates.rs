@@ -19,8 +19,8 @@ use shaman_pairing::{
 use tokio::sync::watch;
 
 use super::{
-    DirectAddressSnapshot, PAIRING_PROTOCOL_HEADER, ServingConnectionInfo, ServingController,
-    ServingState, failure_response,
+    DirectAddressSnapshot, OpenUdpListener, PAIRING_PROTOCOL_HEADER, ServingConnectionInfo,
+    ServingController, ServingState, UdpListenerState, failure_response,
 };
 
 /// Validates persistent configured hostnames (`<= 16`, no duplicates by
@@ -46,26 +46,37 @@ pub(super) fn validate_configured_hostnames(
     Ok(())
 }
 
-/// Materializes persistent configured hostnames against an open Serving TCP
-/// listener's actual bound port (`listener.port()`), keeping explicit external
-/// TCP ports fixed, stripping any explicit UDP ports in Phase 1 (Spec #1168:
-/// *"Never emit dual-port offers in phase 1"*), and deduplicating after
-/// stripping within [`MAX_DIRECT_HOSTNAMES`].
+/// Materializes persistent configured hostnames against an open Serving
+/// listener's actual bound TCP port and optional advertised UDP port
+/// (`advertised_udp`), keeping explicit external TCP ports fixed without ever
+/// inferring UDP forwarding, stripping explicit UDP ports when UDP is not open
+/// or direct QUIC advertisement is disabled, and deduplicating by canonical key
+/// within [`MAX_DIRECT_HOSTNAMES`].
 pub(super) fn materialize_configured_hostnames(
     configured: &[HostnameSpec],
     listener: SocketAddr,
+    advertised_udp: Option<OpenUdpListener>,
 ) -> Vec<DirectHostnameOffer> {
-    let listener_ports = NonZeroU16::new(listener.port()).map(DirectPorts::tcp_only);
+    let udp_port = advertised_udp.and_then(OpenUdpListener::port);
+    let listener_ports =
+        NonZeroU16::new(listener.port()).map(|tcp| DirectPorts { tcp, udp: udp_port });
     let mut out = Vec::with_capacity(configured.len().min(MAX_DIRECT_HOSTNAMES));
     let mut seen = HashSet::with_capacity(configured.len());
     for spec in configured.iter().take(MAX_DIRECT_HOSTNAMES) {
         let Some(ports) = spec.resolve_effective(listener_ports) else {
             continue;
         };
-        // Phase 1 emits TCP-only direct ways even if a spec carried an explicit
-        // UDP port; deduplicate by canonical key after stripping UDP.
-        let phase1_ports = DirectPorts::tcp_only(ports.tcp);
-        let offer = DirectHostnameOffer::new(spec.host.clone(), phase1_ports);
+        // Only advertise UDP when local UDP is actually open AND direct QUIC
+        // advertisement is opted in; explicit external TCP ports keep `udp: None`
+        // (resolved by `HostnameSpec::resolve_effective`), while explicit
+        // external UDP ports are preserved when local UDP is open and stripped
+        // when UDP is closed/disabled.
+        let effective_ports = if udp_port.is_some() {
+            ports
+        } else {
+            DirectPorts::tcp_only(ports.tcp)
+        };
+        let offer = DirectHostnameOffer::new(spec.host.clone(), effective_ports);
         if seen.insert(offer.key()) {
             out.push(offer);
         }
@@ -74,7 +85,8 @@ pub(super) fn materialize_configured_hostnames(
 }
 
 /// Builds the [`DirectListenerOffer`] carried in a `PairingUpdate` from
-/// the current [`DirectAddressSnapshot`] and persistent `configured_hostnames`.
+/// the current [`DirectAddressSnapshot`], optional advertised UDP listener, and
+/// persistent `configured_hostnames`.
 ///
 /// Explicitly distinguishes:
 /// - `Closed` -> zero direct ways (suspends all direct ways on peers).
@@ -82,9 +94,11 @@ pub(super) fn materialize_configured_hostnames(
 ///   independently of the failed/overflowed IP scan, while peers preserve
 ///   previously learned automatic IPs.
 /// - `Open` -> authoritative automatic IP list (possibly empty to withdraw
-///   automatic IPs) plus authoritative configured hostnames.
+///   automatic IPs) plus authoritative configured hostnames, carrying the
+///   opened covered UDP port when direct QUIC advertisement is enabled.
 pub(super) fn build_direct_listener_offer(
     snapshot: &DirectAddressSnapshot,
+    advertised_udp: Option<OpenUdpListener>,
     configured_hostnames: &[HostnameSpec],
     policy: DirectAddressPolicy,
 ) -> DirectListenerOffer {
@@ -95,6 +109,7 @@ pub(super) fn build_direct_listener_offer(
                 hostnames: Some(materialize_configured_hostnames(
                     configured_hostnames,
                     *listener,
+                    advertised_udp,
                 )),
             }
         }
@@ -106,15 +121,24 @@ pub(super) fn build_direct_listener_offer(
             let mut seen_ips = HashSet::with_capacity(addresses.len());
             let mut ip_offers = Vec::with_capacity(addresses.len());
             for &addr in addresses {
-                if let Ok(offer) = DirectIpOffer::from_socket_addr(addr, policy)
-                    && seen_ips.insert(offer.key())
-                {
-                    ip_offers.push(offer);
+                if let Ok(mut offer) = DirectIpOffer::from_socket_addr(addr, policy) {
+                    if let Some(open_udp) = advertised_udp
+                        && open_udp.covers_address(offer.ip)
+                    {
+                        offer.ports.udp = open_udp.port();
+                    }
+                    if seen_ips.insert(offer.key()) {
+                        ip_offers.push(offer);
+                    }
                 }
             }
             DirectListenerOffer::Open {
                 addresses: ip_offers,
-                hostnames: materialize_configured_hostnames(configured_hostnames, *listener),
+                hostnames: materialize_configured_hostnames(
+                    configured_hostnames,
+                    *listener,
+                    advertised_udp,
+                ),
             }
         }
     }
@@ -128,9 +152,11 @@ pub(super) fn build_pairing_update(
 ) -> Option<(PairingUpdate, u64)> {
     let (grant, grant_edits, discovery_secret) = controller.enrolled_peer_update_state(peer_pin)?;
     let direct_snapshot = controller.direct_addresses.snapshot();
+    let advertised_udp = controller.advertised_udp_listener();
     let configured_hostnames = controller.configured_hostnames.borrow().clone();
     let direct = build_direct_listener_offer(
         &direct_snapshot,
+        advertised_udp,
         &configured_hostnames,
         controller.offered_direct_address_policy,
     );
@@ -154,6 +180,8 @@ pub(super) fn build_pairing_update(
 /// `GET /v1/pairing/updates` NDJSON stream.
 struct PairingUpdatesStreamState {
     direct: watch::Receiver<DirectAddressSnapshot>,
+    udp: watch::Receiver<UdpListenerState>,
+    advertise_direct_quic: watch::Receiver<bool>,
     hostnames: watch::Receiver<Vec<HostnameSpec>>,
     offered: watch::Receiver<Vec<String>>,
     offers: watch::Receiver<u64>,
@@ -192,6 +220,8 @@ pub(super) fn pairing_updates_stream_with_limit(
     // transition between subscribe and first emit can be missed.
     let initial = PairingUpdatesStreamState {
         direct: controller.direct_addresses.subscribe(),
+        udp: controller.subscribe_udp_listening(),
+        advertise_direct_quic: controller.subscribe_advertise_direct_quic(),
         hostnames: controller.configured_hostnames.subscribe(),
         offered: controller.offered_relays.subscribe(),
         offers: controller.pair_back.tellings(),
@@ -210,6 +240,8 @@ pub(super) fn pairing_updates_stream_with_limit(
             if state.polled_initial {
                 tokio::select! {
                     changed = state.direct.changed() => changed.ok()?,
+                    changed = state.udp.changed() => changed.ok()?,
+                    changed = state.advertise_direct_quic.changed() => changed.ok()?,
                     changed = state.hostnames.changed() => changed.ok()?,
                     changed = state.offered.changed() => changed.ok()?,
                     changed = state.offers.changed() => changed.ok()?,
@@ -224,6 +256,8 @@ pub(super) fn pairing_updates_stream_with_limit(
             // any concurrent mutation marks its receiver dirty for the next
             // iteration.
             state.direct.borrow_and_update();
+            state.udp.borrow_and_update();
+            state.advertise_direct_quic.borrow_and_update();
             state.hostnames.borrow_and_update();
             state.offered.borrow_and_update();
             state.offers.borrow_and_update();

@@ -465,6 +465,12 @@ pub struct Redeemer {
     /// Injectable bounds for concurrent direct attempts, stagger, per-attempt
     /// timeout, and DNS lookup limits.
     direct_dial_limits: DirectDialLimits,
+    /// Optional direct QUIC / HTTP/3 dialer (`None` in shipping builds until
+    /// #1190; attached in tests and release candidates).
+    direct_quic_dialer: Arc<StdMutex<Option<Arc<dyn crate::DirectQuicDialer>>>>,
+    /// Shared per-network and per-destination in-memory UDP suppression table
+    /// (Spec #1168, ADR-0121, #1189).
+    udp_suppression: Arc<crate::UdpSuppressionTable>,
     /// Whether what it carries to a Remote asks for its answer gzipped.
     asks_gzip: bool,
     /// The Relays a Relay way of a Remote is reached through, once given.
@@ -571,6 +577,8 @@ impl Redeemer {
             direct_proxies: DirectProxies::from_environment(),
             host_resolver: Arc::new(OsHostResolver::default()),
             direct_dial_limits,
+            direct_quic_dialer: Arc::new(StdMutex::new(None)),
+            udp_suppression: Arc::new(crate::UdpSuppressionTable::default()),
             asks_gzip: true,
             relays: GivenRelays::default(),
             wsl_transport: platform_wsl_transport(),
@@ -613,6 +621,34 @@ impl Redeemer {
     pub fn with_direct_dial_limits(mut self, limits: DirectDialLimits) -> Self {
         self.direct_dial_limits = limits;
         self
+    }
+
+    /// Attaches an optional direct QUIC / HTTP/3 dialer for release-candidate
+    /// testing before general direct HTTP/3 activation (#1189, #1190).
+    pub fn with_direct_quic_dialer(self, dialer: Arc<dyn crate::DirectQuicDialer>) -> Self {
+        self.set_direct_quic_dialer(Some(dialer));
+        self
+    }
+
+    /// Installs or clears the optional direct QUIC / HTTP/3 dialer on this
+    /// redeemer and every active remote client sharing it.
+    pub fn set_direct_quic_dialer(&self, dialer: Option<Arc<dyn crate::DirectQuicDialer>>) {
+        *self
+            .direct_quic_dialer
+            .lock()
+            .expect("direct QUIC dialer lock is not poisoned") = dialer;
+    }
+
+    /// Replaces the in-memory per-network / per-destination UDP suppression
+    /// table (for tests injecting short suppression windows).
+    pub fn with_udp_suppression(mut self, suppression: Arc<crate::UdpSuppressionTable>) -> Self {
+        self.udp_suppression = suppression;
+        self
+    }
+
+    /// Shared in-memory per-network / per-destination UDP suppression table.
+    pub fn udp_suppression(&self) -> &Arc<crate::UdpSuppressionTable> {
+        &self.udp_suppression
     }
 
     /// Replaces the memory-only [`LanDiscoveryCache`] (for tests injecting
@@ -742,6 +778,7 @@ impl Redeemer {
     /// requests, and returning the new network generation.
     pub fn note_network_change(&self) -> u64 {
         let next = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.udp_suppression.on_network_change(next);
         let _ = self.lan_discovery_cache.on_network_change();
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
@@ -755,6 +792,7 @@ impl Redeemer {
     /// generation to fence stale callbacks.
     pub fn note_system_wake(&self) -> (u64, u64) {
         let net_gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.udp_suppression.on_network_change(net_gen);
         let (browse_gen, _) = self.lan_discovery_cache.on_wake();
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
@@ -4067,6 +4105,11 @@ impl Redeemer {
             keepalive: self.timings.keepalive,
             direct_address_policy: self.timings.direct_address_policy,
             keepalive_pause: Some(Arc::clone(&self.backgrounded)),
+            direct_quic: crate::DirectQuicConfig::shared(
+                Arc::clone(&self.direct_quic_dialer),
+                Arc::clone(&self.udp_suppression),
+                Arc::clone(&self.network_generation),
+            ),
         }
     }
 
@@ -5223,6 +5266,7 @@ impl Redeemer {
                 .expect("Remote discovery store lock is not poisoned")
                 .remove_by_pin_and_name(pin, name);
             self.lan_discovery_cache.on_server_pin_removed(pin);
+            self.udp_suppression.clear_for_server(pin);
             self.recovered_lan_clients
                 .lock()
                 .expect("recovered LAN clients lock is not poisoned")
@@ -10362,6 +10406,7 @@ mod tests {
             max_concurrent_direct_attempts: 4,
             address_attempt_stagger: tokio::time::Duration::from_millis(500),
             direct_attempt_timeout: tokio::time::Duration::from_secs(2),
+            ..DirectDialLimits::default()
         };
         let started = tokio::time::Instant::now();
         let winner = crate::dial_staged_input(
@@ -11072,6 +11117,7 @@ mod tests {
             max_concurrent_direct_attempts: crate::MAX_CONCURRENT_DIRECT_ATTEMPTS,
             address_attempt_stagger: tokio::time::Duration::from_millis(2),
             direct_attempt_timeout: tokio::time::Duration::from_secs(5),
+            ..DirectDialLimits::default()
         };
         let mut dialer = client.dialer.clone();
         dialer.handshake_timeout = tokio::time::Duration::from_secs(5);

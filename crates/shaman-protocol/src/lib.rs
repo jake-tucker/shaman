@@ -2782,6 +2782,35 @@ pub struct ProviderSettings {
 /// Whether the Server is Serving, and how its opt-in second listener is
 /// exposed while it is. Keeping the bind address typed means malformed
 /// addresses are rejected by Settings loading before anything reaches the
+/// How the serving UDP listener chooses its local port (ADR-0124, #1189).
+///
+/// By default (`Auto`), Shaman tries UDP on the bound TCP listener's actual
+/// port and covered interfaces, then falls back to an OS-assigned port. A
+/// fixed local port (`Fixed`) binds only that port with no alternate on
+/// failure so router port-forwarding rules stay predictable.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum ServingUdpPort {
+    /// Try the bound TCP listener's actual port first, then an OS-selected port.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Bind strictly to this fixed local UDP port, with no alternate on failure.
+    #[serde(untagged)]
+    Fixed(std::num::NonZeroU16),
+}
+
+impl ServingUdpPort {
+    /// Returns the fixed local UDP port when explicitly configured, or `None`
+    /// for automatic port selection.
+    pub const fn fixed(self) -> Option<std::num::NonZeroU16> {
+        match self {
+            Self::Auto => None,
+            Self::Fixed(port) => Some(port),
+        }
+    }
+}
+
 /// network boundary.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -2794,6 +2823,10 @@ pub struct ServingSettings {
     /// Off, it opens no port and is reached through its Relays alone.
     pub listener: bool,
     pub port: u16,
+    /// Optional fixed local UDP port for direct HTTP/3 (`auto` by default:
+    /// tries the bound TCP port first, then an OS-assigned port; ADR-0124).
+    #[serde(default)]
+    pub udp_port: ServingUdpPort,
     pub bind_address: IpAddr,
     /// The Relays a Config Document pins, each address written the one way a
     /// Relay's is and held once. The Relay entries follow this, and the
@@ -3928,6 +3961,7 @@ impl Default for ServingSettings {
             enabled: false,
             listener: true,
             port: 7777,
+            udp_port: ServingUdpPort::Auto,
             // Unspecified dual-stack, because an Invite advertises the
             // machine's non-loopback addresses: a listener that cannot answer
             // on them would strand every Invite it issues.
@@ -4449,6 +4483,9 @@ pub enum SettingMutation {
     },
     ServingPort {
         value: Option<u16>,
+    },
+    ServingUdpPort {
+        value: Option<ServingUdpPort>,
     },
     ServingBindAddress {
         value: Option<IpAddr>,

@@ -1,0 +1,1605 @@
+//! Focused regression tests for Phase 2 direct QUIC-vs-TCP candidate racing,
+//! WSL preference, shared 4-attempt budget, single bounded late upgrade without
+//! request duplication, per-network/per-destination 2-failure 5-minute UDP
+//! suppression, proxy restrictions, attempt-local failure isolation, and route
+//! cuts (Spec #1168, ADR-0121, #1189).
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU16,
+    pin::Pin,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt as _, Full};
+use shaman_identity::{CanonicalIdentity, Fingerprint};
+use shaman_pairing::{
+    AttemptFailure, BoxAnswerBody, ByteStream, CarrierKind, CustomCarrier, CustomUnanswered,
+    DirectAddressPolicy, DirectDialLimits, DirectHostname, DirectHostnameEndpoint,
+    DirectIpEndpoint, DirectPorts, DirectProxies, DirectQuicConfig, DirectQuicDialRequest,
+    DirectQuicDialSuccess, DirectQuicDialer, GivenIdentity, GivenRelays, HostnameProvenance,
+    IdentityMaterial, IpProvenance, Keepalive, MULTIPLEXED, OsHostResolver,
+    PAIRING_PROTOCOL_HEADER, PairingHealth, PairingHttpClient, PairingProtocol, PinnedTls,
+    QuicDialError, Redeemer, RedeemerTimings, RelayJoin, RelayWays, RequestBody, StagedDialInput,
+    StagedDirectWay, StagedWay, UdpSuppressionDecision, UdpSuppressionKey, UdpSuppressionTable,
+    UnsupportedWslTransport, VmId, Wanted, WayDialer, WslDial, WslListener, WslTransport,
+    dial_staged_input_with_upgrade,
+    invite_v2::InviteToken,
+    pq::{
+        AuthenticatedServerConnection, ClientEligibility, pq_server_config,
+        pq_tls_accept_with_context,
+    },
+};
+use shaman_protocol::{PeerCapability, PeerGrant, PostureCeiling, StatedGrant};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, watch},
+};
+
+fn fresh_identity() -> IdentityMaterial {
+    IdentityMaterial::new(shaman_identity::testing::fresh_signer(
+        shaman_identity::IdentityKind::SoftwareMlDsa87,
+    ))
+}
+
+fn test_grant() -> PeerGrant {
+    PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask)
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic HTTP/2 TCP + Relay + WSL test server helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct AllowAllClients;
+
+impl ClientEligibility for AllowAllClients {
+    fn is_eligible(&self, _identity: &CanonicalIdentity, _token: Option<&InviteToken>) -> bool {
+        true
+    }
+}
+
+struct TestH2Server {
+    addr: SocketAddr,
+    requests_received: Arc<AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl TestH2Server {
+    async fn start(identity: IdentityMaterial, response_delay: Duration) -> Self {
+        Self::start_with_accept_delay(identity, Duration::ZERO, response_delay).await
+    }
+
+    async fn start_with_accept_delay(
+        identity: IdentityMaterial,
+        accept_delay: Duration,
+        response_delay: Duration,
+    ) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tls_cfg = pq_server_config(
+            &identity.signer,
+            Arc::new(AllowAllClients),
+            vec![MULTIPLEXED.to_vec()],
+            false,
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg.config);
+        let requests_received = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests_received);
+
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    if !accept_delay.is_zero() {
+                        tokio::time::sleep(accept_delay).await;
+                    }
+                    let Ok(tls) = pq_tls_accept_with_context(
+                        &acceptor,
+                        stream,
+                        shaman_identity::SignContext::inbound(),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let svc =
+                        hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let counter = Arc::clone(&counter);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                if path != "/health" {
+                                    counter.fetch_add(1, Ordering::AcqRel);
+                                }
+                                if !response_delay.is_zero() && path != "/health" {
+                                    tokio::time::sleep(response_delay).await;
+                                }
+                                let resp = if path == "/health" {
+                                    let health = PairingHealth {
+                                        protocol_version: PairingProtocol::CURRENT.version,
+                                        host: None,
+                                        grant: StatedGrant::from(test_grant()),
+                                        transport_support: Default::default(),
+                                    };
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .header(
+                                            PAIRING_PROTOCOL_HEADER,
+                                            PairingProtocol::CURRENT.header_value(),
+                                        )
+                                        .body(Full::new(Bytes::from(
+                                            serde_json::to_vec(&health).unwrap(),
+                                        )))
+                                        .unwrap()
+                                } else {
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(
+                                            PAIRING_PROTOCOL_HEADER,
+                                            PairingProtocol::CURRENT.header_value(),
+                                        )
+                                        .body(Full::new(Bytes::from("tcp-ok")))
+                                        .unwrap()
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        });
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                    .await;
+                });
+            }
+        });
+
+        Self {
+            addr,
+            requests_received,
+            _task: task,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic CustomCarrier + DirectQuicDialer
+// ---------------------------------------------------------------------------
+
+struct MockQuicCarrier {
+    closed: AtomicBool,
+    give_up_called: Arc<AtomicBool>,
+    requests_received: Arc<AtomicUsize>,
+    tag: &'static str,
+}
+
+impl MockQuicCarrier {
+    fn new(tag: &'static str) -> (Arc<Self>, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let give_up = Arc::new(AtomicBool::new(false));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                closed: AtomicBool::new(false),
+                give_up_called: Arc::clone(&give_up),
+                requests_received: Arc::clone(&reqs),
+                tag,
+            }),
+            give_up,
+            reqs,
+        )
+    }
+}
+
+impl CustomCarrier for MockQuicCarrier {
+    fn send(
+        &self,
+        request: Request<RequestBody>,
+    ) -> BoxFuture<'static, Result<Response<BoxAnswerBody>, CustomUnanswered>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Box::pin(async {
+                Err(CustomUnanswered {
+                    delivered: false,
+                    stale: true,
+                })
+            });
+        }
+        let path = request.uri().path().to_owned();
+        if path != "/health" {
+            self.requests_received.fetch_add(1, Ordering::AcqRel);
+        }
+        let tag = self.tag;
+        Box::pin(async move {
+            let resp = if path == "/health" {
+                let health = PairingHealth {
+                    protocol_version: PairingProtocol::CURRENT.version,
+                    host: None,
+                    grant: StatedGrant::from(test_grant()),
+                    transport_support: Default::default(),
+                };
+                let body: BoxAnswerBody = Box::pin(
+                    Full::new(Bytes::from(serde_json::to_vec(&health).unwrap()))
+                        .map_err(|never| match never {}),
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    )
+                    .body(body)
+                    .unwrap()
+            } else {
+                let body: BoxAnswerBody =
+                    Box::pin(Full::new(Bytes::from(tag)).map_err(|never| match never {}));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    )
+                    .body(body)
+                    .unwrap()
+            };
+            Ok(resp)
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn give_up(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.give_up_called.store(true, Ordering::Release);
+    }
+
+    fn kind(&self) -> CarrierKind {
+        CarrierKind::Http3DirectQuic
+    }
+}
+
+#[derive(Clone)]
+enum QuicBehavior {
+    SucceedAfter {
+        delay: Duration,
+        tag: &'static str,
+    },
+    WaitForGate {
+        gate: Arc<Notify>,
+        tag: &'static str,
+    },
+    FailAfter {
+        delay: Duration,
+        error: QuicDialError,
+    },
+    BlockUntilCancelledOrTimeout,
+}
+
+struct ScriptedQuicDialer {
+    server_identity: IdentityMaterial,
+    behavior_by_addr: StdMutex<HashMap<SocketAddr, QuicBehavior>>,
+    default_behavior: StdMutex<QuicBehavior>,
+    calls: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+    cancelled: AtomicUsize,
+    created_carriers: StdMutex<Vec<(Arc<AtomicBool>, Arc<AtomicUsize>)>>,
+    seen_addrs: StdMutex<Vec<SocketAddr>>,
+    call_timestamps: StdMutex<Vec<tokio::time::Instant>>,
+}
+
+impl ScriptedQuicDialer {
+    fn new(server_identity: IdentityMaterial, default_behavior: QuicBehavior) -> Arc<Self> {
+        Arc::new(Self {
+            server_identity,
+            behavior_by_addr: StdMutex::new(HashMap::new()),
+            default_behavior: StdMutex::new(default_behavior),
+            calls: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+            cancelled: AtomicUsize::new(0),
+            created_carriers: StdMutex::new(Vec::new()),
+            seen_addrs: StdMutex::new(Vec::new()),
+            call_timestamps: StdMutex::new(Vec::new()),
+        })
+    }
+
+    fn set_default(&self, behavior: QuicBehavior) {
+        *self.default_behavior.lock().unwrap() = behavior;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+
+    fn peak_in_flight(&self) -> usize {
+        self.peak_in_flight.load(Ordering::Acquire)
+    }
+
+    fn cancelled(&self) -> usize {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+struct InFlightGuard<'a> {
+    in_flight: &'a AtomicUsize,
+    cancelled: &'a AtomicUsize,
+    completed: bool,
+}
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if !self.completed {
+            self.cancelled.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct ScriptedQuicHarness {
+    inner: Arc<ScriptedQuicDialer>,
+}
+
+impl ScriptedQuicHarness {
+    fn new(server_identity: IdentityMaterial, default_behavior: QuicBehavior) -> Arc<Self> {
+        Arc::new(Self {
+            inner: ScriptedQuicDialer::new(server_identity, default_behavior),
+        })
+    }
+
+    fn set_default(&self, behavior: QuicBehavior) {
+        self.inner.set_default(behavior);
+    }
+
+    fn calls(&self) -> usize {
+        self.inner.calls()
+    }
+
+    fn peak_in_flight(&self) -> usize {
+        self.inner.peak_in_flight()
+    }
+
+    fn cancelled(&self) -> usize {
+        self.inner.cancelled()
+    }
+
+    fn created_carriers(&self) -> Vec<(Arc<AtomicBool>, Arc<AtomicUsize>)> {
+        self.inner.created_carriers.lock().unwrap().clone()
+    }
+}
+
+impl DirectQuicDialer for ScriptedQuicHarness {
+    fn dial(
+        &self,
+        request: DirectQuicDialRequest,
+    ) -> BoxFuture<'static, Result<DirectQuicDialSuccess, QuicDialError>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            inner.calls.fetch_add(1, Ordering::AcqRel);
+            inner.seen_addrs.lock().unwrap().push(request.address);
+            inner
+                .call_timestamps
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            let cur = inner.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            inner.peak_in_flight.fetch_max(cur, Ordering::AcqRel);
+            let mut guard = InFlightGuard {
+                in_flight: &inner.in_flight,
+                cancelled: &inner.cancelled,
+                completed: false,
+            };
+
+            let behavior = inner
+                .behavior_by_addr
+                .lock()
+                .unwrap()
+                .get(&request.address)
+                .cloned()
+                .unwrap_or_else(|| inner.default_behavior.lock().unwrap().clone());
+
+            let mut interest = request.wanted.0;
+            let make_ok = |tag: &'static str| {
+                let (carrier, give_up, reqs) = MockQuicCarrier::new(tag);
+                inner.created_carriers.lock().unwrap().push((give_up, reqs));
+                Ok(DirectQuicDialSuccess {
+                    carrier,
+                    server: AuthenticatedServerConnection::from_verified_identity(
+                        inner.server_identity.identity().clone(),
+                        &inner.server_identity.fingerprint(),
+                    )
+                    .unwrap(),
+                })
+            };
+
+            match behavior {
+                QuicBehavior::SucceedAfter { delay, tag } => {
+                    tokio::select! {
+                        biased;
+                        () = async { while interest.changed().await.is_ok() {} } => {
+                            Err(QuicDialError::cancelled("cancelled"))
+                        }
+                        () = tokio::time::sleep(delay) => {
+                            guard.completed = true;
+                            make_ok(tag)
+                        }
+                    }
+                }
+                QuicBehavior::WaitForGate { gate, tag } => {
+                    tokio::select! {
+                        biased;
+                        () = async { while interest.changed().await.is_ok() {} } => {
+                            Err(QuicDialError::cancelled("cancelled"))
+                        }
+                        () = gate.notified() => {
+                            guard.completed = true;
+                            make_ok(tag)
+                        }
+                    }
+                }
+                QuicBehavior::FailAfter { delay, error } => {
+                    tokio::select! {
+                        biased;
+                        () = async { while interest.changed().await.is_ok() {} } => {
+                            Err(QuicDialError::cancelled("cancelled"))
+                        }
+                        () = tokio::time::sleep(delay) => {
+                            guard.completed = true;
+                            Err(error)
+                        }
+                    }
+                }
+                QuicBehavior::BlockUntilCancelledOrTimeout => {
+                    tokio::select! {
+                        biased;
+                        () = async { while interest.changed().await.is_ok() {} } => {
+                            Err(QuicDialError::cancelled("cancelled"))
+                        }
+                        () = tokio::time::sleep(request.timeout) => {
+                            guard.completed = true;
+                            Err(QuicDialError::udp_reachability("UDP didn't answer"))
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic WSL and Relay helpers
+// ---------------------------------------------------------------------------
+
+struct FakeWslTransport {
+    target_addr: SocketAddr,
+    dials: AtomicUsize,
+}
+
+impl WslTransport for FakeWslTransport {
+    fn can_dial(&self) -> bool {
+        true
+    }
+
+    fn bind(&self, _vm_id: Option<VmId>, _port: u32) -> std::io::Result<Box<dyn WslListener>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "not needed",
+        ))
+    }
+
+    fn dial(&self, _vm_id: Option<VmId>, _port: u32, _wanted: Wanted) -> WslDial {
+        self.dials.fetch_add(1, Ordering::AcqRel);
+        let addr = self.target_addr;
+        Box::pin(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            Ok(Box::new(stream) as Box<dyn ByteStream>)
+        })
+    }
+
+    fn current_vm_id(&self) -> Option<VmId> {
+        None
+    }
+
+    fn set_vm_id(&self, _vm_id: Option<VmId>) {}
+}
+
+struct FakeRelayWays {
+    relay_url: String,
+    target_addr: SocketAddr,
+    joins: AtomicUsize,
+    join_timestamps: StdMutex<Vec<tokio::time::Instant>>,
+}
+
+impl RelayWays for FakeRelayWays {
+    fn served_through(&self, relay: &str) -> Option<String> {
+        (relay == self.relay_url).then(|| self.relay_url.clone())
+    }
+
+    fn chosen(&self, relay: &str) -> bool {
+        relay == self.relay_url
+    }
+
+    fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
+        self.joins.fetch_add(1, Ordering::AcqRel);
+        self.join_timestamps
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        let addr = self.target_addr;
+        Box::pin(async move {
+            let stream = tokio::net::TcpStream::connect(addr).await?;
+            Ok(Box::new(stream) as Box<dyn ByteStream>)
+        })
+    }
+}
+
+fn base_dialer(
+    server_pin: Fingerprint,
+    direct_quic: DirectQuicConfig,
+    proxies: DirectProxies,
+    relays: GivenRelays,
+    wsl: Arc<dyn WslTransport>,
+    direct_head_start: Duration,
+) -> WayDialer {
+    WayDialer {
+        proxies,
+        relays,
+        wsl,
+        server: server_pin,
+        handshake_timeout: Duration::from_secs(5),
+        direct_head_start,
+        direct_retry_interval: Duration::from_secs(60),
+        keepalive: Keepalive {
+            interval: Duration::from_secs(15),
+            timeout: Duration::from_secs(30),
+        },
+        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+        direct_quic,
+    }
+}
+
+fn dual_ip_way(addr: SocketAddr, udp_port: u16) -> StagedDirectWay {
+    StagedDirectWay::Ip(
+        DirectIpEndpoint::new(
+            addr,
+            NonZeroU16::new(udp_port),
+            IpProvenance::Automatic,
+            DirectAddressPolicy::ALLOWING_LOOPBACK,
+        )
+        .unwrap(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1. WSL preference over direct QUIC and TCP
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wsl_preference_beats_direct_quic_and_tcp() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::SucceedAfter {
+            delay: Duration::ZERO,
+            tag: "quic",
+        },
+    );
+    let wsl = Arc::new(FakeWslTransport {
+        target_addr: server.addr,
+        dials: AtomicUsize::new(0),
+    });
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        wsl.clone(),
+        Duration::from_millis(250),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let input = StagedDialInput {
+        wsl_ports: vec![5001],
+        unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+        ..Default::default()
+    };
+    let (wanted_tx, wanted_rx) = watch::channel(());
+    let result = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer,
+        Arc::new(OsHostResolver::default()),
+        DirectDialLimits::default(),
+        Wanted(wanted_rx),
+        None,
+    )
+    .await
+    .expect("WSL should win");
+    drop(wanted_tx);
+
+    assert_eq!(result.winner.way, StagedWay::Wsl { port: 5001 });
+    assert_eq!(result.winner.carrier.kind(), CarrierKind::Http2Wsl);
+    assert_eq!(wsl.dials.load(Ordering::Acquire), 1);
+    assert_eq!(
+        quic.calls(),
+        0,
+        "WSL preference must win before starting direct QUIC"
+    );
+    assert!(result.late_upgrade.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 2. QUIC at 0 ms, TCP at 100 ms (or earlier on QUIC fail), Relay at 250 ms
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn quic_starts_immediately_tcp_after_head_start_and_earlier_on_quic_failure() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    // Case A: QUIC responds quickly -> QUIC wins at t=0 before TCP head start elapses.
+    let quic_fast = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::SucceedAfter {
+            delay: Duration::from_millis(5),
+            tag: "quic-fast",
+        },
+    );
+    let dialer_a = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic_fast.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_millis(250),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(100),
+        direct_attempt_timeout: Duration::from_millis(400),
+        late_upgrade_timeout: Duration::from_millis(400),
+        ..DirectDialLimits::default()
+    };
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(());
+    let win_a = dial_staged_input_with_upgrade(
+        input.clone(),
+        tls.clone(),
+        dialer_a,
+        Arc::new(OsHostResolver::default()),
+        limits,
+        Wanted(rx),
+        None,
+    )
+    .await
+    .expect("QUIC should win");
+    assert_eq!(win_a.winner.carrier.kind(), CarrierKind::Http3DirectQuic);
+    assert!(win_a.late_upgrade.is_none());
+
+    // Case B: QUIC hangs (blocked UDP) -> TCP starts after `quic_tcp_head_start` (80ms) and wins!
+    let quic_blocked = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::BlockUntilCancelledOrTimeout,
+    );
+    let dialer_b = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic_blocked.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_millis(250),
+    );
+    let limits_b = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(80),
+        direct_attempt_timeout: Duration::from_millis(400),
+        late_upgrade_timeout: Duration::from_millis(400),
+        ..DirectDialLimits::default()
+    };
+    let start_b = tokio::time::Instant::now();
+    let (_tx, rx) = watch::channel(());
+    let win_b = dial_staged_input_with_upgrade(
+        input.clone(),
+        tls.clone(),
+        dialer_b,
+        Arc::new(OsHostResolver::default()),
+        limits_b,
+        Wanted(rx),
+        None,
+    )
+    .await
+    .expect("TCP fallback should win");
+    let elapsed_b = start_b.elapsed();
+    assert_eq!(win_b.winner.carrier.kind(), CarrierKind::Http2Tcp);
+    assert!(
+        elapsed_b >= Duration::from_millis(70),
+        "TCP should wait for QUIC head start (~80ms), elapsed={elapsed_b:?}"
+    );
+    assert!(
+        win_b.late_upgrade.is_some(),
+        "in-flight QUIC should attach as single bounded late upgrade"
+    );
+
+    // Case C: QUIC fails immediately (5ms) -> TCP launches IMMEDIATELY without waiting 200ms!
+    let quic_fail_fast = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(5),
+            error: QuicDialError::udp_reachability("ICMP port unreachable"),
+        },
+    );
+    let dialer_c = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic_fail_fast),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_millis(250),
+    );
+    let limits_c = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(250),
+        direct_attempt_timeout: Duration::from_millis(500),
+        ..DirectDialLimits::default()
+    };
+    let start_c = tokio::time::Instant::now();
+    let (_tx, rx) = watch::channel(());
+    let win_c = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer_c,
+        Arc::new(OsHostResolver::default()),
+        limits_c,
+        Wanted(rx),
+        None,
+    )
+    .await
+    .expect("TCP fallback should win early on fast QUIC failure");
+    let elapsed_c = start_c.elapsed();
+    assert_eq!(win_c.winner.carrier.kind(), CarrierKind::Http2Tcp);
+    assert!(
+        elapsed_c < Duration::from_millis(180),
+        "TCP should launch immediately on early QUIC failure instead of waiting 250ms, elapsed={elapsed_c:?}"
+    );
+    assert_eq!(win_c.failed_udp_keys_for_winner.len(), 1);
+}
+
+#[tokio::test]
+async fn relays_start_independently_at_250ms_when_direct_quic_and_tcp_stall() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let relay_backend = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+    // Direct TCP listener accepts sockets but never speaks TLS (simulates blackhole).
+    let blackhole = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    let _blackhole_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = blackhole.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::BlockUntilCancelledOrTimeout,
+    );
+    let relay_url = "https://relay.example.test".to_owned();
+    let relay = Arc::new(FakeRelayWays {
+        relay_url: relay_url.clone(),
+        target_addr: relay_backend.addr,
+        joins: AtomicUsize::new(0),
+        join_timestamps: StdMutex::new(Vec::new()),
+    });
+    let given = GivenRelays::default();
+    let _ = given.set(relay.clone());
+
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        given,
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_millis(90),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(30),
+        direct_attempt_timeout: Duration::from_secs(2),
+        ..DirectDialLimits::default()
+    };
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(blackhole_addr, blackhole_addr.port())],
+        relays: vec![relay_url.clone()],
+        ..Default::default()
+    };
+    let start = tokio::time::Instant::now();
+    let (_tx, rx) = watch::channel(());
+    let win = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer,
+        Arc::new(OsHostResolver::default()),
+        limits,
+        Wanted(rx),
+        None,
+    )
+    .await
+    .expect("Relay should win independently after direct head start");
+    let elapsed = start.elapsed();
+
+    assert_eq!(win.winner.way, StagedWay::Relay(relay_url));
+    assert_eq!(win.winner.carrier.kind(), CarrierKind::Http2Relay);
+    assert!(
+        elapsed >= Duration::from_millis(80) && elapsed < Duration::from_millis(1000),
+        "Relay should start at ~90ms head start without waiting for 2s direct timeout; elapsed={elapsed:?}"
+    );
+    assert_eq!(relay.joins.load(Ordering::Acquire), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared 4-attempt budget across QUIC + TCP never starves TCP fallback
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shared_4_attempt_budget_across_quic_and_tcp_never_starves_tcp_fallback() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let working_tcp = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    // 5 blocked-UDP targets (the 1st has working TCP; targets 2..=5 are blackholed).
+    let mut ways = vec![dual_ip_way(working_tcp.addr, 41001)];
+    let mut blackholes = Vec::new();
+    for i in 0..4u16 {
+        let bh = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = bh.local_addr().unwrap();
+        blackholes.push(bh);
+        ways.push(dual_ip_way(addr, 41002 + i));
+    }
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::BlockUntilCancelledOrTimeout,
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    // Stagger (5ms) is deliberately MUCH shorter than quic_tcp_head_start (40ms):
+    // without TCP-fallback reservation, 4 blocked QUIC attempts would occupy all 4 permits!
+    let limits = DirectDialLimits {
+        max_concurrent_direct_attempts: 4,
+        address_attempt_stagger: Duration::from_millis(5),
+        quic_tcp_head_start: Duration::from_millis(40),
+        direct_attempt_timeout: Duration::from_secs(2),
+        late_upgrade_timeout: Duration::from_millis(100),
+        ..DirectDialLimits::default()
+    };
+    let input = StagedDialInput {
+        unproven_direct: ways,
+        ..Default::default()
+    };
+    let start = tokio::time::Instant::now();
+    let (_tx, rx) = watch::channel(());
+    let win = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer,
+        Arc::new(OsHostResolver::default()),
+        limits,
+        Wanted(rx),
+        None,
+    )
+    .await
+    .expect("TCP fallback on target 1 must not be starved");
+    let elapsed = start.elapsed();
+
+    assert_eq!(win.winner.carrier.kind(), CarrierKind::Http2Tcp);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "TCP fallback must succeed promptly without waiting 2s direct_attempt_timeout; elapsed={elapsed:?}"
+    );
+    assert!(
+        quic.peak_in_flight() <= 4,
+        "peak concurrent QUIC attempts must respect shared 4-attempt budget: got {}",
+        quic.peak_in_flight()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Immediate winner use, ONE bounded late upgrade, ZERO request duplication
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn immediate_tcp_winner_one_bounded_late_upgrade_and_zero_request_duplication() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    // TCP handles requests with a small 60ms delay so an in-flight TCP request
+    // overlaps the late QUIC upgrade!
+    let server = TestH2Server::start(server_id.clone(), Duration::from_millis(60)).await;
+
+    let quic_gate = Arc::new(Notify::new());
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::WaitForGate {
+            gate: Arc::clone(&quic_gate),
+            tag: "quic-upgraded",
+        },
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(30),
+        direct_attempt_timeout: Duration::from_secs(2),
+        late_upgrade_timeout: Duration::from_secs(2),
+        allow_late_upgrade: true,
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // First dial: TCP wins after 30ms head start while QUIC is still gated!
+    let mut asked = Default::default();
+    let (_way1, _key1, carrier1, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+        .await
+        .unwrap()
+        .expect("TCP winner returned immediately");
+    assert_eq!(carrier1.kind(), CarrierKind::Http2Tcp);
+
+    // Send an in-flight request over TCP immediately; while it is in flight,
+    // release the QUIC gate so the single bounded late upgrade promotes!
+    let in_flight_req = tokio::spawn(async move {
+        let resp = carrier1
+            .send(
+                Request::post("/v1/action")
+                    .body(RequestBody::from("once"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("in-flight TCP request must finish where it started"));
+        resp.into_body().collect().await.unwrap().to_bytes()
+    });
+
+    // Release the single late QUIC upgrade while TCP request is still running.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    quic_gate.notify_one();
+
+    // Wait for in-flight TCP request to complete — must finish on TCP with ZERO duplication!
+    let body1 = in_flight_req.await.unwrap();
+    assert_eq!(&body1[..], b"tcp-ok");
+    assert_eq!(
+        server.requests_received.load(Ordering::Acquire),
+        1,
+        "TCP request must be delivered exactly once (no duplication)"
+    );
+
+    // Wait briefly for the single bounded late upgrade task to pass /health & install.
+    let mut upgraded_carrier = None;
+    for _ in 0..40 {
+        let mut asked2 = Default::default();
+        if let Ok(Some((_, _, c, _))) = client
+            .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+            .await
+            && c.kind() == CarrierKind::Http3DirectQuic
+        {
+            upgraded_carrier = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let carrier2 = upgraded_carrier.expect("standing carrier must promote to direct QUIC");
+    let resp2 = carrier2
+        .send(
+            Request::get("/v1/after-upgrade")
+                .body(RequestBody::default())
+                .unwrap(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("new request rides upgraded QUIC carrier"));
+    let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body2[..], b"quic-upgraded");
+
+    // Verify zero request duplication: TCP saw only request 1, QUIC saw only request 2!
+    assert_eq!(server.requests_received.load(Ordering::Acquire), 1);
+    let carriers = quic.created_carriers();
+    assert_eq!(carriers.len(), 1, "at most ONE late QUIC carrier created");
+    assert_eq!(carriers[0].1.load(Ordering::Acquire), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Per-network & per-destination UDP suppression (2 failures, 5 min, active
+//    retry, success reset, network reset, working-TCP requirement)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn udp_suppression_table_enforces_2_failures_5min_active_retry_success_and_network_reset() {
+    let table = UdpSuppressionTable::default();
+    assert_eq!(table.window(), Duration::from_secs(300));
+    assert_eq!(table.threshold(), 2);
+
+    let pin = fresh_identity().fingerprint();
+    let dest_a = UdpSuppressionKey {
+        network_generation: 1,
+        server_pin: pin,
+        udp_address: SocketAddr::from(([192, 0, 2, 10], 7777)),
+    };
+    let dest_b = UdpSuppressionKey {
+        network_generation: 1,
+        server_pin: pin,
+        udp_address: SocketAddr::from(([192, 0, 2, 20], 7777)),
+    };
+
+    // Initially unsuppressed.
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::TryQuicFirst
+    );
+
+    // 1st UDP reachability failure with working TCP does NOT suppress yet.
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    assert_eq!(table.consecutive_failures(dest_a), 1);
+    assert!(!table.is_suppressed(dest_a));
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::TryQuicFirst
+    );
+
+    // 2nd consecutive failure suppresses dest_a for 5 min, leaving dest_b untouched!
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    assert!(table.is_suppressed(dest_a));
+    assert!(!table.is_suppressed(dest_b));
+    assert_eq!(
+        table.take_dial_plan(dest_b, true),
+        UdpSuppressionDecision::TryQuicFirst
+    );
+
+    // During 5-min window: 1st active use gets PreferTcpWithOneActiveRetry;
+    // subsequent uses in the same interval get PreferTcpOnly!
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::PreferTcpWithOneActiveRetry
+    );
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::PreferTcpOnly
+    );
+    // Active retry failing keeps suppression active without granting a second retry.
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::PreferTcpOnly
+    );
+
+    // Still suppressed at 4m59s; expires at 5m00s!
+    tokio::time::advance(Duration::from_secs(299)).await;
+    assert!(table.is_suppressed(dest_a));
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::PreferTcpOnly
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(!table.is_suppressed(dest_a));
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::TryQuicFirst
+    );
+
+    // Suppress again, then verify QUIC success clears suppression immediately!
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    assert!(table.is_suppressed(dest_a));
+    table.record_quic_success(dest_a);
+    assert!(!table.is_suppressed(dest_a));
+    assert_eq!(table.consecutive_failures(dest_a), 0);
+    assert_eq!(
+        table.take_dial_plan(dest_a, true),
+        UdpSuppressionDecision::TryQuicFirst
+    );
+
+    // Suppress again, then verify network change resets suppression immediately!
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    table.record_udp_reachability_failure_with_working_tcp(dest_a);
+    assert!(table.is_suppressed(dest_a));
+    table.on_network_change(2);
+    assert!(!table.is_suppressed(dest_a));
+    let dest_a_net2 = UdpSuppressionKey {
+        network_generation: 2,
+        ..dest_a
+    };
+    assert!(!table.is_suppressed(dest_a_net2));
+    assert_eq!(
+        table.take_dial_plan(dest_a_net2, true),
+        UdpSuppressionDecision::TryQuicFirst
+    );
+}
+
+#[tokio::test]
+async fn live_dialler_triggers_suppression_only_after_two_udp_failures_with_working_tcp_and_resets_on_network_change()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let suppression = Arc::new(UdpSuppressionTable::new(Duration::from_secs(300), 2));
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(2),
+            error: QuicDialError::udp_reachability("UDP blocked"),
+        },
+    );
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(client_id.clone())),
+        RedeemerTimings {
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            ..RedeemerTimings::default()
+        },
+    )
+    .unwrap()
+    .with_direct_quic_dialer(quic.clone())
+    .with_udp_suppression(Arc::clone(&suppression));
+
+    let udp_addr = server.addr;
+    let key_net0 = UdpSuppressionKey {
+        network_generation: redeemer.network_generation(),
+        server_pin: server_id.fingerprint(),
+        udp_address: udp_addr,
+    };
+
+    let run_dial = |direct_quic: DirectQuicConfig, way_addr: SocketAddr| {
+        let server_pin = server_id.fingerprint();
+        let client_id = client_id.clone();
+        async move {
+            let dialer = base_dialer(
+                server_pin,
+                direct_quic,
+                DirectProxies::given("", ""),
+                GivenRelays::default(),
+                Arc::new(UnsupportedWslTransport),
+                Duration::from_secs(5),
+            );
+            let tls = PinnedTls::new(server_pin, &client_id, None).unwrap();
+            let input = StagedDialInput {
+                unproven_direct: vec![dual_ip_way(way_addr, way_addr.port())],
+                ..Default::default()
+            };
+            let limits = DirectDialLimits {
+                quic_tcp_head_start: Duration::from_millis(80),
+                direct_attempt_timeout: Duration::from_millis(200),
+                allow_late_upgrade: false,
+                ..DirectDialLimits::default()
+            };
+            let (_tx, rx) = watch::channel(());
+            let res = dial_staged_input_with_upgrade(
+                input,
+                tls,
+                dialer.clone(),
+                Arc::new(OsHostResolver::default()),
+                limits,
+                Wanted(rx),
+                None,
+            )
+            .await;
+            if let Ok(ref ok) = res {
+                for key in &ok.failed_udp_keys_for_winner {
+                    dialer
+                        .direct_quic
+                        .suppression
+                        .record_udp_reachability_failure_with_working_tcp(*key);
+                }
+            }
+            res
+        }
+    };
+
+    let make_quic_cfg = |net_gen: u64| {
+        DirectQuicConfig::shared(
+            Arc::new(StdMutex::new(Some(
+                quic.clone() as Arc<dyn DirectQuicDialer>
+            ))),
+            Arc::clone(&suppression),
+            Arc::new(std::sync::atomic::AtomicU64::new(net_gen)),
+        )
+    };
+
+    // First: 2 UDP failures when TCP ALSO fails (unreachable port) MUST NOT suppress!
+    let dead_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_key = UdpSuppressionKey {
+        network_generation: 0,
+        server_pin: server_id.fingerprint(),
+        udp_address: dead_addr,
+    };
+    assert!(run_dial(make_quic_cfg(0), dead_addr).await.is_err());
+    assert!(run_dial(make_quic_cfg(0), dead_addr).await.is_err());
+    assert_eq!(suppression.consecutive_failures(dead_key), 0);
+    assert!(!suppression.is_suppressed(dead_key));
+
+    let calls_before = quic.calls();
+    // Dial 1 & Dial 2 against working TCP -> 2 consecutive UDP failures -> suppressed!
+    assert!(run_dial(make_quic_cfg(0), server.addr).await.is_ok());
+    assert_eq!(suppression.consecutive_failures(key_net0), 1);
+    assert!(!suppression.is_suppressed(key_net0));
+
+    assert!(run_dial(make_quic_cfg(0), server.addr).await.is_ok());
+    assert!(suppression.is_suppressed(key_net0));
+    assert_eq!(quic.calls() - calls_before, 2);
+
+    // Dial 3 during suppression -> TCP wins immediately AND spends the 1 active QUIC retry!
+    assert!(run_dial(make_quic_cfg(0), server.addr).await.is_ok());
+    // Wait briefly so the parallel active retry registers its call if spawned.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let calls_after_active_retry = quic.calls();
+    assert!(calls_after_active_retry <= calls_before + 3);
+
+    // Dial 4 & Dial 5 during same suppression interval -> ZERO additional QUIC attempts!
+    assert!(run_dial(make_quic_cfg(0), server.addr).await.is_ok());
+    assert!(run_dial(make_quic_cfg(0), server.addr).await.is_ok());
+    assert_eq!(
+        quic.calls(),
+        calls_after_active_retry,
+        "suppressed dials after active retry must make zero QUIC attempts"
+    );
+
+    // Network change resets suppression immediately!
+    let net1 = redeemer.note_network_change();
+    assert!(!suppression.is_suppressed(key_net0));
+    quic.set_default(QuicBehavior::SucceedAfter {
+        delay: Duration::from_millis(2),
+        tag: "quic-after-net-reset",
+    });
+    let after_reset = run_dial(make_quic_cfg(net1), server.addr)
+        .await
+        .expect("QUIC succeeds immediately after network reset");
+    assert_eq!(
+        after_reset.winner.carrier.kind(),
+        CarrierKind::Http3DirectQuic
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Never count auth, overload, cancellation, lost race, policy, slow signing
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn never_counts_auth_overload_cancellation_lost_race_policy_or_slow_signing_as_udp_failure() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+    let suppression = Arc::new(UdpSuppressionTable::new(Duration::from_secs(300), 2));
+
+    let excluded_errors = [
+        QuicDialError::authentication(
+            AttemptFailure::WrongPin {
+                expected: server_id.fingerprint(),
+                actual: fresh_identity().fingerprint(),
+            },
+            "wrong pin",
+        ),
+        QuicDialError::authentication(AttemptFailure::FailedProof, "failed proof"),
+        QuicDialError::overload("admission full"),
+        QuicDialError::slow_signing("hardware signer busy"),
+        QuicDialError::policy("local policy denied"),
+        QuicDialError::cancelled("lost race"),
+    ];
+
+    let key = UdpSuppressionKey {
+        network_generation: 0,
+        server_pin: server_id.fingerprint(),
+        udp_address: server.addr,
+    };
+
+    for error in excluded_errors {
+        let quic = ScriptedQuicHarness::new(
+            server_id.clone(),
+            QuicBehavior::FailAfter {
+                delay: Duration::from_millis(2),
+                error,
+            },
+        );
+        let cfg = DirectQuicConfig::shared(
+            Arc::new(StdMutex::new(Some(quic as Arc<dyn DirectQuicDialer>))),
+            Arc::clone(&suppression),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        );
+        let dialer = base_dialer(
+            server_id.fingerprint(),
+            cfg,
+            DirectProxies::given("", ""),
+            GivenRelays::default(),
+            Arc::new(UnsupportedWslTransport),
+            Duration::from_secs(5),
+        );
+        let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+        let input = StagedDialInput {
+            unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+            ..Default::default()
+        };
+        let limits = DirectDialLimits {
+            quic_tcp_head_start: Duration::from_millis(100),
+            allow_late_upgrade: false,
+            ..DirectDialLimits::default()
+        };
+        // Repeat twice per error class — TCP succeeds every time, yet suppression MUST stay 0!
+        for _ in 0..2 {
+            let (_tx, rx) = watch::channel(());
+            let res = dial_staged_input_with_upgrade(
+                input.clone(),
+                tls.clone(),
+                dialer.clone(),
+                Arc::new(OsHostResolver::default()),
+                limits,
+                Wanted(rx),
+                None,
+            )
+            .await
+            .expect("TCP fallback succeeds despite QUIC attempt failure");
+            assert_eq!(res.winner.carrier.kind(), CarrierKind::Http2Tcp);
+            assert!(
+                res.failed_udp_keys_for_winner.is_empty(),
+                "non-reachability QUIC failure must never enter failed_udp_keys_for_winner"
+            );
+        }
+        assert_eq!(suppression.consecutive_failures(key), 0);
+        assert!(!suppression.is_suppressed(key));
+    }
+
+    // Also verify lost race (QUIC cancelled when TCP wins with allow_late_upgrade=false)
+    // NEVER increments UDP failure count!
+    let quic_slow = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::SucceedAfter {
+            delay: Duration::from_secs(2),
+            tag: "too-slow",
+        },
+    );
+    let cfg = DirectQuicConfig::shared(
+        Arc::new(StdMutex::new(Some(
+            quic_slow.clone() as Arc<dyn DirectQuicDialer>
+        ))),
+        Arc::clone(&suppression),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        cfg,
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(10),
+        allow_late_upgrade: false,
+        ..DirectDialLimits::default()
+    };
+    for _ in 0..3 {
+        let (_tx, rx) = watch::channel(());
+        let res = dial_staged_input_with_upgrade(
+            input.clone(),
+            tls.clone(),
+            dialer.clone(),
+            Arc::new(OsHostResolver::default()),
+            limits,
+            Wanted(rx),
+            None,
+        )
+        .await
+        .expect("TCP wins lost race");
+        assert!(res.failed_udp_keys_for_winner.is_empty());
+    }
+    assert_eq!(suppression.consecutive_failures(key), 0);
+    assert!(!suppression.is_suppressed(key));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Proxy restrictions prevent QUIC bypass; NO_PROXY exempts QUIC
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn proxy_restrictions_block_quic_bypass_and_no_proxy_allows_quic() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    // Case A: Unsupported SOCKS5 proxy intercepts target -> QUIC MUST NOT bypass it!
+    let quic_blocked_by_proxy = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::SucceedAfter {
+            delay: Duration::ZERO,
+            tag: "must-not-bypass",
+        },
+    );
+    let dialer_socks = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic_blocked_by_proxy.clone()),
+        DirectProxies::given("socks5://127.0.0.1:9", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(());
+    let res = dial_staged_input_with_upgrade(
+        input.clone(),
+        tls.clone(),
+        dialer_socks,
+        Arc::new(OsHostResolver::default()),
+        DirectDialLimits::default(),
+        Wanted(rx),
+        None,
+    )
+    .await;
+    assert!(res.is_err(), "SOCKS5 proxy refusal must not be bypassed");
+    assert_eq!(
+        quic_blocked_by_proxy.calls(),
+        0,
+        "QUIC must NEVER be attempted when a proxy intercepts the destination"
+    );
+
+    // Case B: NO_PROXY exempts 127.0.0.1 -> QUIC IS permitted and wins!
+    let quic_exempt = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::SucceedAfter {
+            delay: Duration::from_millis(2),
+            tag: "quic-no-proxy",
+        },
+    );
+    let dialer_exempt = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic_exempt.clone()),
+        DirectProxies::given("http://127.0.0.1:9", "127.0.0.1"),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let (_tx, rx) = watch::channel(());
+    let win = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer_exempt,
+        Arc::new(OsHostResolver::default()),
+        DirectDialLimits::default(),
+        Wanted(rx),
+        None,
+    )
+    .await
+    .expect("NO_PROXY exemption allows QUIC");
+    assert_eq!(win.winner.carrier.kind(), CarrierKind::Http3DirectQuic);
+    assert_eq!(quic_exempt.calls(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Route cuts cancel active QUIC carrier and in-flight bounded late upgrade
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn route_cuts_cancel_active_quic_and_in_flight_late_upgrade() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let quic_gate = Arc::new(Notify::new());
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::WaitForGate {
+            gate: Arc::clone(&quic_gate),
+            tag: "quic-gated",
+        },
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(server.addr, server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(20),
+        direct_attempt_timeout: Duration::from_secs(2),
+        late_upgrade_timeout: Duration::from_secs(2),
+        allow_late_upgrade: true,
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    let mut asked = Default::default();
+    let (_way, _key, carrier, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
+        .await
+        .unwrap()
+        .expect("TCP wins while QUIC late upgrade is pending");
+    assert_eq!(carrier.kind(), CarrierKind::Http2Tcp);
+
+    // Cut direct routes (e.g. listener Closed or network change) BEFORE QUIC finishes!
+    client.cancel_direct_retry(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        quic.cancelled() >= 1,
+        "route cut must immediately cancel in-flight bounded late QUIC upgrade"
+    );
+
+    // Verify give_up on a standing QUIC carrier cuts it immediately!
+    let (mock_carrier, give_up_flag, _) = MockQuicCarrier::new("active-quic");
+    let custom = shaman_pairing::Carrier::from_custom(
+        mock_carrier,
+        AuthenticatedServerConnection::from_verified_identity(
+            server_id.identity().clone(),
+            &server_id.fingerprint(),
+        )
+        .unwrap(),
+    );
+    assert!(!custom.is_closed());
+    custom.give_up();
+    assert!(give_up_flag.load(Ordering::Acquire));
+    assert!(custom.is_closed());
+
+    // Silence unused imports for hostname/ip/pin tests.
+    let _ = (
+        DirectHostname::parse("example.test").unwrap(),
+        DirectHostnameEndpoint {
+            host: DirectHostname::parse("example.test").unwrap(),
+            ports: DirectPorts::from_tcp(7777).unwrap(),
+            provenance: HostnameProvenance::Persistent,
+            follows_listener: true,
+        },
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Pin::new(&0u8),
+    );
+}

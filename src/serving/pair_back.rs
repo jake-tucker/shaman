@@ -44,7 +44,8 @@ use shaman_pairing::{
     StagedOfferInput,
     invite_v2::{
         InviteEncodeError, InviteToken, StagedInviteV2, WayLimitOverflow,
-        encode_live_invite_v2_with_policy, parse_staged_invite_v2,
+        encode_live_invite_v2_with_policy, encode_staged_invite_v2_with_policy,
+        parse_staged_invite_v2,
     },
 };
 use tokio::sync::watch;
@@ -226,6 +227,8 @@ pub(super) struct Offering {
     pub(super) peers: PeerRecords,
     pub(super) identity: IdentityKey,
     pub(super) listening: watch::Sender<ListenerState>,
+    pub(super) udp_listening: Arc<watch::Sender<super::UdpListenerState>>,
+    pub(super) advertise_direct_quic: Arc<watch::Sender<bool>>,
     pub(super) direct_addresses: Arc<DirectAddressMonitor>,
     pub(super) direct_address_policy: DirectAddressPolicy,
     pub(super) configured_hostnames: Arc<watch::Sender<Vec<HostnameSpec>>>,
@@ -639,6 +642,10 @@ impl PairBack {
             ));
         }
 
+        let advertised_udp = (*offering.advertise_direct_quic.borrow())
+            .then(|| offering.udp_listening.borrow().open())
+            .flatten();
+        let udp_port = advertised_udp.and_then(super::OpenUdpListener::port);
         let (listener_ports, automatic_ips) = match offering.direct_addresses.snapshot() {
             DirectAddressSnapshot::Closed => (None, Vec::new()),
             DirectAddressSnapshot::OpenUnavailable {
@@ -650,7 +657,7 @@ impl PairBack {
                 ));
             }
             DirectAddressSnapshot::OpenUnavailable { listener, .. } => (
-                NonZeroU16::new(listener.port()).map(DirectPorts::tcp_only),
+                NonZeroU16::new(listener.port()).map(|tcp| DirectPorts { tcp, udp: udp_port }),
                 Vec::new(),
             ),
             DirectAddressSnapshot::Open {
@@ -658,7 +665,7 @@ impl PairBack {
                 addresses,
                 ..
             } => (
-                NonZeroU16::new(listener.port()).map(DirectPorts::tcp_only),
+                NonZeroU16::new(listener.port()).map(|tcp| DirectPorts { tcp, udp: udp_port }),
                 addresses,
             ),
         };
@@ -676,14 +683,17 @@ impl PairBack {
             })
             .unwrap_or_default();
 
-        // Phase 1 never emits dual-port offers: force any explicit hostname
-        // ports to TCP-only here so the invariant is guaranteed by code.
-        let tcp_only_hostnames: Vec<HostnameSpec> = persistent_hostnames
+        // Keep explicit hostnames TCP-only unless local UDP is open AND direct
+        // QUIC advertisement is enabled.
+        let effective_hostnames: Vec<HostnameSpec> = persistent_hostnames
             .iter()
             .map(|spec| HostnameSpec {
                 host: spec.host.clone(),
                 port_mode: match spec.port_mode {
                     HostnamePortMode::FollowListener => HostnamePortMode::FollowListener,
+                    HostnamePortMode::Explicit(ports) if udp_port.is_some() => {
+                        HostnamePortMode::Explicit(ports)
+                    }
                     HostnamePortMode::Explicit(ports) => {
                         HostnamePortMode::Explicit(DirectPorts::tcp_only(ports.tcp))
                     }
@@ -692,7 +702,7 @@ impl PairBack {
             .collect();
 
         let has_direct_ways = listener_ports.is_some()
-            && (!automatic_ips.is_empty() || !tcp_only_hostnames.is_empty());
+            && (!automatic_ips.is_empty() || !effective_hostnames.is_empty());
         let wsl_only = !has_direct_ways && relays.is_empty();
         let wsl_port = if for_wsl_peer || wsl_only {
             match offering.wsl_listening.borrow().open_way() {
@@ -706,7 +716,7 @@ impl PairBack {
         let offer = StagedOffer::build(&StagedOfferInput {
             listener_ports,
             automatic_ips,
-            persistent_hostnames: tcp_only_hostnames,
+            persistent_hostnames: effective_hostnames,
             omit_automatic_direct: false,
             invite_only_hostnames: Vec::new(),
             manual_ips: Vec::new(),
@@ -720,12 +730,14 @@ impl PairBack {
             }
             other => StagedPairBackOfferError::Offer(other),
         })?;
+        let offer = super::filter_offer_udp_coverage(offer, advertised_udp);
         debug_assert!(
-            offer.ways.iter().all(|way| !matches!(
-                way,
-                shaman_pairing::StagedWay::Direct(direct) if direct.ports().has_udp()
-            )),
-            "Phase 1 staged pair-back offer must never emit dual-port ways"
+            advertised_udp.is_some()
+                || offer.ways.iter().all(|way| !matches!(
+                    way,
+                    shaman_pairing::StagedWay::Direct(direct) if direct.ports().has_udp()
+                )),
+            "TCP-only staged pair-back offer must never emit dual-port ways"
         );
         Ok(offer)
     }
@@ -1116,15 +1128,20 @@ impl PairBack {
             .await
             .map_err(super::identity_failure)?;
         let token = new_token();
-        let invite = encode_live_invite_v2_with_policy(
-            &StagedInviteV2 {
-                serving_pin: identity.fingerprint(),
-                token: token.clone(),
-                hostname: machine_hostname(),
-                ways: offer.ways.clone(),
-            },
-            self.offering.direct_address_policy,
-        )
+        let staged_invite = StagedInviteV2 {
+            serving_pin: identity.fingerprint(),
+            token: token.clone(),
+            hostname: machine_hostname(),
+            ways: offer.ways.clone(),
+        };
+        let advertised_udp = (*self.offering.advertise_direct_quic.borrow())
+            .then(|| self.offering.udp_listening.borrow().open())
+            .flatten();
+        let invite = if advertised_udp.is_some() {
+            encode_staged_invite_v2_with_policy(&staged_invite, self.offering.direct_address_policy)
+        } else {
+            encode_live_invite_v2_with_policy(&staged_invite, self.offering.direct_address_policy)
+        }
         .map_err(|err| match err {
             InviteEncodeError::TooManyWays(_) | InviteEncodeError::TooLarge { .. } => {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())

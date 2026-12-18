@@ -54,6 +54,7 @@ mod client;
 pub mod compression;
 pub mod direct_address;
 pub mod direct_hostname;
+pub mod direct_quic;
 pub mod direct_resolver;
 pub mod discovery;
 pub mod discovery_store;
@@ -77,8 +78,8 @@ pub use client::{
     AttemptFailure, AttemptFailures, Carrier, ChangedOfferRetryRequest, ConnectionHealthResult,
     ConnectionUpgradedHook, DeliveryDecision, DeliveryPolicy, DirectRetrySuccessHook, Following,
     PairingHttpClient, PinnedTls, PrimaryUnreached, RequestBody, SOCKET_KEEPALIVE,
-    SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer, dial_enrollment_staged,
-    enrollment_outcome_unknown, verify_connection_health,
+    SOCKET_KEEPALIVE_PROBES, StrongClient, WayAttempt, WayDialer, bind_udp_socket_on_interface,
+    dial_enrollment_staged, enrollment_outcome_unknown, verify_connection_health,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
@@ -90,12 +91,20 @@ pub use direct_hostname::{
     ManualIpEndpoint, StagedDirectWay, StagedInvitePreview, StagedOffer, StagedOfferError,
     StagedOfferInput, StagedWay, StagedWayDisplay, deduplicate_for_dialling,
 };
+pub use direct_quic::{
+    BoxAnswerBody, CarrierKind, CustomCarrier, CustomUnanswered, DEFAULT_LATE_UPGRADE_TIMEOUT,
+    DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_UDP_SUPPRESSION_THRESHOLD, DEFAULT_UDP_SUPPRESSION_WINDOW,
+    DirectQuicConfig, DirectQuicDialRequest, DirectQuicDialSuccess, DirectQuicDialer,
+    MAX_UDP_SUPPRESSION_ENTRIES, QuicDialError, QuicDialFailureKind, UdpSuppressionDecision,
+    UdpSuppressionKey, UdpSuppressionTable,
+};
 pub use direct_resolver::{
     DEFAULT_ADDRESS_ATTEMPT_STAGGER, DEFAULT_DIRECT_ATTEMPT_TIMEOUT, DEFAULT_DNS_LOOKUP_TIMEOUT,
     DirectDialLimits, HostResolver, MAX_CONCURRENT_DIRECT_ATTEMPTS, MAX_CONCURRENT_OS_DNS_LOOKUPS,
-    MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver, ResolveOutcome, StagedDialFailed,
-    StagedDialInput, StagedDialWinner, dial_staged_input, dial_staged_input_with_permits,
-    dial_staged_ways, filter_dedup_interleave_resolved, resolve_hostname_for_dial,
+    MAX_RESOLVED_ADDRESSES_PER_NAME, OsHostResolver, PendingLateUpgrade, ResolveOutcome,
+    StagedDialFailed, StagedDialInput, StagedDialResult, StagedDialWinner, dial_staged_input,
+    dial_staged_input_with_permits, dial_staged_input_with_upgrade, dial_staged_ways,
+    filter_dedup_interleave_resolved, resolve_hostname_for_dial,
 };
 pub use discovery_store::{
     DiscoveryApplyOutcome, DiscoveryFileWriter, MatchedRemoteDiscovery,

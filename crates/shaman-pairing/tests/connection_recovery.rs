@@ -1399,6 +1399,7 @@ async fn real_enrollment_commit_lost_reply_never_replays_across_ways() {
         },
         direct_address_policy: policy,
         keepalive_pause: None,
+        direct_quic: shaman_pairing::DirectQuicConfig::default(),
     };
 
     let ways = vec![
