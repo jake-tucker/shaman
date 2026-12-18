@@ -1803,6 +1803,36 @@ async fn dial_one_direct_target(
 async fn dial_relay_side(relay_ways: Vec<String>, ctx: &DialContext) -> Option<StagedDialResult> {
     for relay in relay_ways {
         let interest = ctx.dial_interest.subscribe();
+        // This runs inside the ordinary direct-first race. Never teach
+        // UDP suppression about WebSocket loss. Leave time for a byte join.
+        if let Some(quic) = ctx.dialer.direct_quic.dialer()
+            && let Some(relays) = ctx.dialer.relays.get()
+            && relays.chosen(&relay)
+        {
+            let wanted = Wanted(interest.clone());
+            let budget = ctx.dialer.handshake_timeout / 2;
+            let request = crate::direct_quic::PacketQuicDialRequest {
+                join: relays.join_packet(relay.clone(), ctx.dialer.server, wanted.clone()),
+                identity: ctx.tls.identity().clone(),
+                server_pin: ctx.dialer.server,
+                enrollment_token: ctx.tls.enrollment_token().cloned(),
+                timeout: budget,
+                wanted,
+            };
+            if let Ok(Some(success)) = tokio::time::timeout(budget, quic.dial_packet(request)).await
+            {
+                return Some(StagedDialResult {
+                    winner: StagedDialWinner {
+                        way: StagedWay::Relay(relay),
+                        resolved_address: None,
+                        lan_candidate: None,
+                        carrier: Carrier::from_custom(success.carrier, success.server),
+                    },
+                    failed_udp_keys_for_winner: Vec::new(),
+                    late_upgrade: None,
+                });
+            }
+        }
         let way = Way::Relay(relay.clone());
         match open_connection(&way, &ctx.dialer, Wanted(interest.clone()))
             .await

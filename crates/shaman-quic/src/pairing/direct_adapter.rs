@@ -66,6 +66,7 @@ pub struct DirectH3Carrier {
     /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
     /// long as this connection runs.
     _owned_endpoint: Option<Endpoint>,
+    packet: Option<crate::packet::PacketPath>,
 }
 
 impl DirectH3Carrier {
@@ -75,14 +76,20 @@ impl DirectH3Carrier {
             conn,
             closed: AtomicBool::new(false),
             _owned_endpoint: None,
+            packet: None,
         })
     }
 
-    fn with_owned_endpoint(conn: H3PairingConnection, endpoint: Option<Endpoint>) -> Arc<Self> {
+    fn with_owned_endpoint(
+        conn: H3PairingConnection,
+        endpoint: Option<Endpoint>,
+        packet: Option<crate::packet::PacketPath>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             conn,
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
+            packet,
         })
     }
 
@@ -137,8 +144,24 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.close(H3ErrorCode::H3_NO_ERROR, b"carrier closed");
     }
 
+    fn validate_packet(
+        &self,
+        leg: shaman_pairing::relay::PacketLeg,
+    ) -> BoxFuture<'static, Option<Box<dyn Send + Sync>>> {
+        let paths = self.conn.paths().cloned();
+        Box::pin(async move {
+            let paths = paths?;
+            let path = paths.install(leg).await.ok()?;
+            Some(Box::new(path) as Box<dyn Send + Sync>)
+        })
+    }
+
     fn kind(&self) -> CarrierKind {
-        CarrierKind::Http3DirectQuic
+        if self.packet.is_some() {
+            CarrierKind::Http3Relay
+        } else {
+            CarrierKind::Http3DirectQuic
+        }
     }
 }
 
@@ -199,6 +222,7 @@ impl DirectH3Dialer {
         &self,
         target: SocketAddr,
         lan_interface: Option<(u32, String)>,
+        config: &mut H3PairingClientConfig,
     ) -> Result<(Endpoint, Option<Endpoint>), QuicDialError> {
         if let Some((iface_index, iface_name)) = lan_interface {
             let std_socket = bind_udp_socket_on_interface(
@@ -211,12 +235,21 @@ impl DirectH3Dialer {
                     "LAN UDP interface confinement failed on {iface_name} (#{iface_index}): {err}"
                 ))
             })?;
-            let endpoint = Endpoint::new(
-                EndpointConfig::default(),
-                None,
-                std_socket,
-                Arc::new(TokioRuntime),
-            )
+            let endpoint = if let Some(routes) = &config.packet_routes {
+                routes
+                    .confined_client(std_socket)
+                    .map(|(endpoint, confined)| {
+                        config.packet_routes = Some(confined);
+                        endpoint
+                    })
+            } else {
+                Endpoint::new(
+                    EndpointConfig::default(),
+                    None,
+                    std_socket,
+                    Arc::new(TokioRuntime),
+                )
+            }
             .map_err(|err| {
                 QuicDialError::policy(format!(
                     "failed to initialize interface-confined QUIC endpoint: {err}"
@@ -256,12 +289,47 @@ impl DirectH3Dialer {
 }
 
 impl DirectQuicDialer for DirectH3Dialer {
+    fn dial_packet(
+        &self,
+        request: shaman_pairing::direct_quic::PacketQuicDialRequest,
+    ) -> BoxFuture<'static, Option<DirectQuicDialSuccess>> {
+        let routes = self.config.packet_routes.clone();
+        let config = self.config.clone();
+        let endpoint = self.custom_endpoint.clone();
+        Box::pin(async move {
+            let endpoint = endpoint?;
+            let path = routes?.install(request.join.await?).ok()?;
+            let request = DirectQuicDialRequest {
+                address: path.route().tuple.remote(),
+                lan_interface: None,
+                server_pin: request.server_pin,
+                identity: request.identity,
+                enrollment_token: request.enrollment_token,
+                timeout: request.timeout,
+                wanted: request.wanted,
+            };
+            Self::with_endpoint(endpoint, config)
+                .connect(request, Some(path))
+                .await
+                .ok()
+        })
+    }
     fn dial(
         &self,
         request: DirectQuicDialRequest,
     ) -> BoxFuture<'static, Result<DirectQuicDialSuccess, QuicDialError>> {
-        let config = self.config.clone();
-        let endpoint_result = self.endpoint_for(request.address, request.lan_interface.clone());
+        self.connect(request, None)
+    }
+}
+impl DirectH3Dialer {
+    fn connect(
+        &self,
+        request: DirectQuicDialRequest,
+        packet: Option<crate::packet::PacketPath>,
+    ) -> BoxFuture<'static, Result<DirectQuicDialSuccess, QuicDialError>> {
+        let mut config = self.config.clone();
+        let endpoint_result =
+            self.endpoint_for(request.address, request.lan_interface.clone(), &mut config);
         Box::pin(async move {
             let (endpoint, owned_endpoint) = endpoint_result?;
 
@@ -272,9 +340,12 @@ impl DirectQuicDialer for DirectH3Dialer {
                 ));
             }
 
-            let transport_config =
-                resolve_transport_config(&config.limits, config.transport_config.clone())
-                    .map_err(|err| QuicDialError::policy(err.to_string()))?;
+            let transport_config = resolve_transport_config(
+                &config.limits,
+                config.packet_routes.as_ref(),
+                config.transport_config.clone(),
+            )
+            .map_err(|err| QuicDialError::policy(err.to_string()))?;
 
             let pinned = QuicPinnedClient::new(
                 request.server_pin,
@@ -345,11 +416,22 @@ impl DirectQuicDialer for DirectH3Dialer {
             .await
             .map_err(|err| QuicDialError::policy(format!("HTTP/3 setup failed: {err}")))?;
 
+            let paths = config
+                .packet_routes
+                .as_ref()
+                .filter(|r| {
+                    established.connection.is_multipath_enabled()
+                        || r.owner(request.address) != Some(crate::RouteOwner::Direct)
+                })
+                .map(|r| r.client(&established.connection, request.address))
+                .transpose()
+                .map_err(|err| QuicDialError::policy(err.to_string()))?;
             let driver_task = tokio::spawn(async move {
                 let _ = driver.run().await;
             });
 
             let h3_conn = H3PairingConnection::from_established(
+                paths,
                 h3,
                 established.authenticated,
                 established.connection,
@@ -358,7 +440,7 @@ impl DirectQuicDialer for DirectH3Dialer {
             );
 
             Ok(DirectQuicDialSuccess {
-                carrier: DirectH3Carrier::with_owned_endpoint(h3_conn, owned_endpoint),
+                carrier: DirectH3Carrier::with_owned_endpoint(h3_conn, owned_endpoint, packet),
                 server,
             })
         })

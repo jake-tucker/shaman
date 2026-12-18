@@ -715,3 +715,6 @@ impl Shard {
         Ok(())
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+mod fixture;

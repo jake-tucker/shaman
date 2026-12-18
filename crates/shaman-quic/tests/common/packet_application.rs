@@ -1,0 +1,523 @@
+//! Real, isolated two-WebSocket relay and the ordinary pairing application.
+use super::*;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packet_pairing_enrolment_health_and_stream_handoff() {
+    timeout(Duration::from_secs(20), packet_application())
+        .await
+        .unwrap();
+}
+
+async fn packet_application() {
+    use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
+    use shaman_quic::{MultipathConfig, packet::PacketRoutes};
+    use shaman_relay::{Admission, AdmissionRule, RelayConfig, ScriptedProvider};
+    let harness = RealPairingHarness::start("h3-packets").await;
+    let signer = harness.seam.identity_signer().await.unwrap();
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [73; 32]);
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind(loopback_v4()).await.unwrap();
+    let saved = listener.into_std().unwrap();
+    let listener = tokio::net::TcpListener::from_std(saved.try_clone().unwrap()).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let relay = shaman_relay::start(
+        RelayConfig::new(loopback_v4(), dir.path().join("relay.db"), &address)
+            .with_connection_log(io::sink())
+            .with_admission(Admission::by([provider.clone() as Arc<dyn AdmissionRule>])),
+        provider,
+    )
+    .await
+    .unwrap();
+    let app = relay
+        .packet_fixture(&[signer.identity(), peer.identity()])
+        .await;
+    let listener = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dialer = PqDialer::new();
+    let packets = PacketDialer::new(&dialer, &address, TEST_TIMEOUT);
+    let mut wait = packets.wait(&signer).await.unwrap();
+    let tls = QuicTlsServerConfig::new(
+        &signer,
+        harness.seam.client_eligibility(),
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+    let mp = MultipathConfig::default().with_timings(
+        shaman_quic::MultipathTimings::default()
+            .with_suspect_silence_timeout(Duration::from_millis(160))
+            .with_probe_interval(Duration::from_millis(35))
+            .with_poll_tick(Duration::from_millis(15)),
+    );
+    let (server, serving) = PacketRoutes::bind(
+        std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+        Some(tls.clone().into_noq_server_config()),
+        mp.clone(),
+    )
+    .unwrap();
+    let handle = H3PairingServer::start(
+        server,
+        tls,
+        harness.admission.clone(),
+        Arc::new(RealServingBinder {
+            seam: harness.seam.clone(),
+        }),
+        H3PairingServerConfig::default().with_packet_routes(serving.clone()),
+    )
+    .unwrap();
+    let (client, calling) =
+        PacketRoutes::bind(std::net::UdpSocket::bind(loopback_v4()).unwrap(), None, mp).unwrap();
+    let config = H3PairingClientConfig::default()
+        .with_limits(H3Limits::default().with_stream_receive_window(1024))
+        .with_packet_routes(calling.clone());
+    let target = H3PairingDialTarget::new(
+        &client,
+        harness.server_pin,
+        &peer,
+        handle.local_addr().unwrap(),
+    )
+    .with_config(config);
+    let mut join = async || {
+        let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
+            packets.accept(&signer, wait.reach().await.unwrap()).await
+        })
+        .unwrap();
+        let incoming = serving.install(right).unwrap();
+        (incoming, left)
+    };
+    let (incoming, wrong_role) = join().await;
+    assert!(serving.install(wrong_role).is_err());
+    drop(incoming);
+    let (incoming, leg) = join().await;
+    let outgoing = calling.install(leg).unwrap();
+    let mut wrong = target.clone();
+    wrong.addr = outgoing.route().tuple.remote();
+    wrong.server_pin = peer.fingerprint();
+    assert!(matches!(
+        H3PairingClient::connect_authenticated(&wrong).await,
+        Err(H3PairingConnectError::AttemptFailed {
+            kind: AttemptFailure::WrongPin { .. },
+            ..
+        })
+    ));
+    drop((incoming, outgoing));
+    let (_, token) = harness.issue_invite(PeerGrantPreset::Full.grant()).await;
+    let request = EnrollmentRequest {
+        hostname: Some("fixture".into()),
+        protocol_version: PROTOCOL_VERSION,
+        offer: None,
+        phase: EnrollmentPhase::Prepare,
+    };
+    let (a, leg) = join().await;
+    let b = calling.install(leg).unwrap();
+    let old = b.route();
+    let mut relayed = target.clone();
+    relayed.addr = b.route().tuple.remote();
+    assert!(matches!(
+        H3PairingClient::prepare_enrolment(&relayed, token.clone(), &request)
+            .await
+            .unwrap(),
+        H3PrepareOutcome::Prepared { .. }
+    ));
+    assert!(harness.list_peers().await.is_empty());
+    drop((a, b));
+    let (a, leg) = join().await;
+    let b = calling.install(leg).unwrap();
+    assert_ne!(old.owner, b.route().owner);
+    assert_ne!(old.tuple, b.route().tuple);
+    relayed.addr = b.route().tuple.remote();
+    assert!(matches!(
+        H3PairingClient::commit_enrolment(
+            &relayed,
+            token,
+            &EnrollmentRequest {
+                phase: EnrollmentPhase::Commit,
+                ..request
+            }
+        )
+        .await
+        .unwrap(),
+        H3CommitOutcome::Committed { .. }
+    ));
+    assert_eq!(handle.snapshot().total_accepted, 2);
+    drop((a, b));
+    let (a, leg) = join().await;
+    let b = calling.install(leg).unwrap();
+    relayed.addr = b.route().tuple.remote();
+    let (conn, health) = H3PairingClient::connect_authenticated(&relayed)
+        .await
+        .unwrap();
+    assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+    // Keep a second, independently authenticated connection for the
+    // revocation check. Both share the same pair of noq endpoints.
+    let probe = conn;
+    let probe_leases = (a, b);
+    let (incoming, left) = join().await;
+    let joins = Arc::new(TestJoins {
+        peer: peer.clone(),
+        packets: Mutex::new(Some(left)),
+        attempts: AtomicUsize::new(0),
+    });
+    let tcp = fresh_dial(
+        &harness,
+        &client,
+        &target.config,
+        &address,
+        joins.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(tcp.kind(), shaman_pairing::CarrierKind::Http2Tcp);
+    assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
+    tcp.give_up();
+    let relay_h3 = fresh_dial(
+        &harness,
+        &client,
+        &target.config,
+        &address,
+        joins.clone(),
+        false,
+    )
+    .await;
+    assert_eq!(relay_h3.kind(), shaman_pairing::CarrierKind::Http3Relay);
+    drop(incoming);
+    relay_h3.give_up();
+    drop(relay_h3);
+    // Interrupt direct UDP silently after opening two real subscriptions.
+    let udp = tokio::net::UdpSocket::bind(loopback_v4()).await.unwrap();
+    let mut direct = target.clone();
+    direct.addr = udp.local_addr().unwrap();
+    let c = client.local_addr().unwrap();
+    let s = target.addr;
+    let forward = tokio::spawn(async move {
+        let mut buf = [0; 1500];
+        loop {
+            let (n, addr) = udp.recv_from(&mut buf).await.unwrap();
+            udp.send_to(&buf[..n], if addr == c { s } else { c })
+                .await
+                .unwrap();
+        }
+    });
+    let (conn, _) = H3PairingClient::connect_authenticated(&direct)
+        .await
+        .unwrap();
+    let id = conn.stable_id();
+    let mut updates = match conn.open_updates().await.unwrap() {
+        H3UpdatesOpenOutcome::Stream(stream) => stream,
+        _ => panic!("missing grant feed"),
+    };
+    updates.next().await.unwrap();
+    let payload = harness.create_session_body(ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::Default,
+    });
+    let (status, _, body) = h3_send_decoded(
+        &conn,
+        Method::POST,
+        "/v1/pairing/proxy/v1/sessions",
+        Bytes::from(serde_json::to_vec(&payload).unwrap()),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session: SessionSnapshot = serde_json::from_slice(&body).unwrap();
+    let event_path = format!(
+        "/v1/pairing/proxy/v1/sessions/{}/events",
+        session.session.id
+    );
+    let mut events = conn
+        .send_pairing_request(
+            Request::get(event_path.as_str())
+                .header(header::ACCEPT_ENCODING, "identity")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_body();
+    let stream = events.stream_id();
+    wait_for_sse_substring(&mut events, &session.session.id.to_string()).await;
+    let (a, leg) = join().await;
+    let mut b = calling.install(leg).unwrap();
+    let paths = conn.paths().unwrap();
+    let (_, path) = paths.validate(&b).await.unwrap();
+    assert_ne!(path, noq::PathId::ZERO);
+    assert!(paths.validate(&a).await.is_err());
+    let (unrelated, other_leg) = join().await;
+    assert!(b.replace(other_leg).is_err());
+    drop(unrelated);
+    let server = a.server().unwrap();
+    assert_eq!(
+        server.snapshot().await.unwrap().active_primary,
+        Some(noq::PathId::ZERO)
+    );
+    forward.abort();
+    let _ = forward.await;
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            if paths.handle.snapshot().await.unwrap().active_primary == Some(path)
+                && server.snapshot().await.unwrap().active_primary == Some(path)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for cut in [
+        paths
+            .handle
+            .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
+            .await
+            .unwrap(),
+        server
+            .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(cut.active_primary, Some(path));
+        assert!(cut.fresh_recovery.is_none());
+    }
+    let title_path = format!("/v1/pairing/proxy/v1/sessions/{}/title", session.session.id);
+    // Leave the event body unread while other streams use the backup.
+    for i in 0..8 {
+        let (status, _, _) = h3_send_decoded(
+            &conn,
+            Method::POST,
+            &title_path,
+            Bytes::from(format!(r#"{{"title":"handoff-{i}"}}"#)),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    wait_for_sse_substring(&mut events, "handoff-7").await;
+    assert_eq!(events.stream_id(), stream);
+    assert_eq!(conn.stable_id(), id);
+    assert_eq!(handle.snapshot().total_accepted, 5);
+    harness
+        .update_peer(
+            peer.fingerprint(),
+            UpdatePeerRequest::holding([PeerCapability::SessionsRead]),
+        )
+        .await;
+    assert_eq!(
+        updates.next().await.unwrap().grant.capabilities,
+        Some(vec![PeerCapability::SessionsRead])
+    );
+    // Fence the original subscription before restoring its snapshot by
+    // byte join. Only new TCP connections see the byte-only listener.
+    drop(events);
+    let loss = paths
+        .handle
+        .apply_policy_cut(shaman_quic::PolicyCut::DisableRelay)
+        .await
+        .unwrap();
+    assert!(loss.fresh_recovery.is_some());
+    assert!(updates.next().await.is_err());
+    drop((a, b));
+    listener.abort();
+    let _ = listener.await;
+    byte_recovery(
+        &event_path,
+        saved,
+        relay.address(),
+        &target,
+        &harness,
+        joins,
+    )
+    .await;
+    assert!(matches!(
+        probe.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+    harness.remove_peer(peer.fingerprint()).await;
+    probe.quic_connection().closed().await;
+    drop(probe_leases);
+    handle.shutdown_abrupt().await;
+    drop(wait);
+    relay.shutdown().await.unwrap();
+    harness.shutdown().await;
+}
+
+struct TestJoins {
+    packets: Mutex<Option<shaman_pairing::relay::PacketLeg>>,
+    peer: IdentitySigner,
+    attempts: AtomicUsize,
+}
+impl shaman_pairing::RelayWays for TestJoins {
+    fn served_through(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn chosen(&self, _: &str) -> bool {
+        true
+    }
+    fn join_packet(
+        &self,
+        address: String,
+        server: Fingerprint,
+        _: shaman_pairing::Wanted,
+    ) -> shaman_pairing::PacketJoin {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let leg = self.packets.lock().unwrap().take();
+        let peer = self.peer.clone();
+        Box::pin(async move {
+            if leg.is_some() {
+                return leg;
+            }
+            let dialer = shaman_pairing::relay::v2::PqDialer::new();
+            shaman_pairing::relay::PacketDialer::new(&dialer, &address, TEST_TIMEOUT)
+                .join(&peer, server)
+                .await
+                .ok()
+        })
+    }
+    fn join(
+        &self,
+        relay: String,
+        server: Fingerprint,
+        _: shaman_pairing::Wanted,
+    ) -> shaman_pairing::RelayJoin {
+        let peer = self.peer.clone();
+        Box::pin(async move {
+            let stream = shaman_pairing::relay::v2::PqDialer::new()
+                .join(&relay, &peer, server, TEST_TIMEOUT, Default::default())
+                .await
+                .map_err(|_| io::Error::other("byte join failed"))?;
+            Ok(Box::new(stream) as Box<dyn shaman_pairing::ByteStream>)
+        })
+    }
+}
+
+async fn fresh_dial(
+    harness: &RealPairingHarness,
+    client: &Endpoint,
+    config: &H3PairingClientConfig,
+    address: &str,
+    joins: Arc<TestJoins>,
+    direct: bool,
+) -> shaman_pairing::Carrier {
+    use shaman_pairing::{
+        ConnectionHealthResult, DirectAddressPolicy, DirectIpEndpoint, DirectProxies,
+        DirectQuicConfig, GivenRelays, IdentityMaterial, IpProvenance, Keepalive, OsHostResolver,
+        PinnedTls, StagedDialInput, StagedDirectWay, UnsupportedWslTransport, Wanted, WayDialer,
+        dial_staged_input, verify_connection_health,
+    };
+    let relays = GivenRelays::default();
+    let tls = PinnedTls::new(
+        harness.server_pin,
+        &IdentityMaterial::new(joins.peer.clone()),
+        None,
+    )
+    .unwrap();
+    assert!(relays.set(joins).is_ok());
+    let dialer = WayDialer {
+        proxies: DirectProxies::given("", ""),
+        relays,
+        wsl: Arc::new(UnsupportedWslTransport),
+        server: harness.server_pin,
+        direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+        handshake_timeout: TEST_TIMEOUT,
+        direct_head_start: Duration::from_millis(500),
+        direct_retry_interval: TEST_TIMEOUT,
+        keepalive: Keepalive {
+            interval: TEST_TIMEOUT,
+            timeout: TEST_TIMEOUT,
+        },
+        keepalive_pause: None,
+        direct_quic: DirectQuicConfig::with_dialer(Arc::new(
+            shaman_quic::DirectH3Dialer::with_endpoint(client.clone(), config.clone()),
+        )),
+    };
+    let mut input = StagedDialInput {
+        relays: vec![address.to_string()],
+        ..Default::default()
+    };
+    if direct {
+        input.recent_direct.push(StagedDirectWay::Ip(
+            DirectIpEndpoint::new(
+                harness.h2_addr,
+                None,
+                IpProvenance::Automatic,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        ));
+    }
+    let (_interest, wanted) = tokio::sync::watch::channel(());
+    let carrier = dial_staged_input(
+        input,
+        tls,
+        dialer,
+        Arc::new(OsHostResolver::default()),
+        Default::default(),
+        Wanted(wanted),
+    )
+    .await
+    .expect("fresh dial")
+    .carrier;
+    assert!(matches!(
+        verify_connection_health(&carrier, PairingProtocol::CURRENT, TEST_TIMEOUT).await,
+        ConnectionHealthResult::Compatible(_)
+    ));
+    carrier
+}
+
+async fn byte_recovery(
+    event_path: &str,
+    listener: std::net::TcpListener,
+    live: SocketAddr,
+    target: &H3PairingDialTarget<'_>,
+    harness: &RealPairingHarness,
+    joins: Arc<TestJoins>,
+) {
+    use shaman_relay_protocol::v2::{RelayMessage, ServerMessage};
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let proxy = tokio::spawn(async move {
+        let mut tunnels = tokio::task::JoinSet::new();
+        loop {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            tunnels.spawn(async move {
+                let mut outbound = TcpStream::connect(live).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    let signer = harness.seam.identity_signer().await.unwrap();
+    let dialer = shaman_pairing::relay::v2::PqDialer::new();
+    let (mut wait, _) = dialer.open(&address, &signer, TEST_TIMEOUT).await.unwrap();
+    wait.say(&ServerMessage::Wait).await.unwrap();
+    assert!(matches!(wait.hear().await, Some(RelayMessage::Waiting)));
+    let tcp = harness.h2_addr;
+    let relay = address.clone();
+    let serving = tokio::spawn(async move {
+        let Some(RelayMessage::Reach { join }) = wait.hear().await else {
+            panic!("missing byte reach")
+        };
+        let mut joined = dialer
+            .accept(&relay, &signer, join.0, TEST_TIMEOUT, Default::default())
+            .await
+            .unwrap();
+        let mut service = TcpStream::connect(tcp).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut joined, &mut service).await;
+    });
+    let carrier = fresh_dial(
+        harness,
+        target.endpoint,
+        &target.config,
+        &address,
+        joins,
+        false,
+    )
+    .await;
+    assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http2Relay);
+    let mut req = Request::get(event_path)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    req.headers_mut().extend(PairingProtocol::CURRENT.stated());
+    let response = carrier.clone().send(req).await.ok().unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_for_sse_substring(&mut decoded(response).into_body(), "handoff-7").await;
+    carrier.give_up();
+    serving.abort();
+    proxy.abort();
+}

@@ -917,6 +917,49 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             Box::new(activity),
         )
     }
+
+    fn bind_multipath_peer(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        owner: shaman_quic::RouteOwner,
+        paths: shaman_quic::ServerMultipathHandle,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let verified = VerifiedPeerFacts::new(
+            facts.peer_identity().clone(),
+            facts.enrollment_token().cloned(),
+            false,
+        );
+        let kind = if owner.is_relay() {
+            crate::protocol::ServingPathKind::RelayQuic
+        } else {
+            crate::protocol::ServingPathKind::DirectQuic
+        };
+        let (router, cut, activity) = self
+            .seam
+            .bind_connection_with_cut(verified, None, kind)
+            .into_parts();
+        let direct = self.listener_cut.clone();
+        shaman_quic::H3BoundPeerService::new(
+            shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
+            Box::pin(async move {
+                let direct_cut = async {
+                    direct.revoked().await;
+                    paths
+                        .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
+                        .await
+                };
+                tokio::select! {
+                    () = cut.revoked() => {},
+                    outcome = direct_cut => {
+                        if outcome.is_ok_and(|cut|cut.fresh_recovery.is_none()){
+                            cut.revoked().await;
+                        }
+                    }
+                }
+            }),
+            Box::new(activity),
+        )
+    }
 }
 
 struct DirectH3Guard {

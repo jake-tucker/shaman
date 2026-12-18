@@ -315,6 +315,11 @@ pub type GivenRelays = Arc<OnceLock<Arc<dyn RelayWays>>>;
 /// joins it asks at those it holds a Login at, so a Relay way reaches the
 /// Serving Server it names.
 pub trait RelayWays: Send + Sync {
+    /// Only used by a packet-capable transport. Byte-only relays skip this step.
+    fn join_packet(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> PacketJoin {
+        Box::pin(async { None })
+    }
+
     /// The address of the Relay `relay` names, written the one way a Relay's
     /// address is, where this Server Serves through it and holds a Login
     /// there not known to need renewing.
@@ -359,6 +364,8 @@ pub fn no_longer_wanted() -> std::io::Error {
         "nothing is asked of the Serving Server any longer",
     )
 }
+
+pub type PacketJoin = Pin<Box<dyn Future<Output = Option<relay::PacketLeg>> + Send>>;
 
 /// A join a Server asks at a Relay, as it comes to be made or not.
 pub type RelayJoin = Pin<Box<dyn Future<Output = std::io::Result<Box<dyn ByteStream>>> + Send>>;

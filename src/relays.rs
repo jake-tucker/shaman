@@ -937,6 +937,15 @@ struct Joining {
 }
 
 impl RelayWays for Joining {
+    fn join_packet(
+        &self,
+        relay: String,
+        server: shaman_identity::Fingerprint,
+        wanted: Wanted,
+    ) -> shaman_pairing::PacketJoin {
+        self.joiner.join_packet(relay, server, wanted)
+    }
+
     fn served_through(&self, relay: &str) -> Option<String> {
         let address = relay_protocol::canonical_address(relay)?;
         self.joiner

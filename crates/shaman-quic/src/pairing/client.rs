@@ -51,7 +51,9 @@ pub struct H3PairingClientConfig {
     pub cipher_policy: QuicCipherSuitePolicy,
     /// Bounded HTTP/3 and QUIC flow-control / stream limits.
     pub limits: H3Limits,
-    /// Optional explicit `noq::TransportConfig` (overrides default built from `limits`).
+    /// Staged shared UDP and packet endpoint. Owns the fixed MTU and path budget.
+    pub packet_routes: Option<crate::packet::PacketRoutes>,
+    /// Optional explicit transport for a direct-only endpoint.
     pub transport_config: Option<Arc<noq::TransportConfig>>,
     /// Optional bounded stream lifecycle observer.
     pub stream_observer: Option<mpsc::Sender<H3StreamEvent>>,
@@ -69,6 +71,7 @@ impl Default for H3PairingClientConfig {
             protocol: PairingProtocol::CURRENT,
             cipher_policy: QuicCipherSuitePolicy::Standard,
             limits: H3Limits::default(),
+            packet_routes: None,
             transport_config: None,
             stream_observer: None,
             clock: None,
@@ -91,6 +94,11 @@ impl H3PairingClientConfig {
 
     pub fn with_limits(mut self, limits: H3Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    pub fn with_packet_routes(mut self, routes: crate::packet::PacketRoutes) -> Self {
+        self.packet_routes = Some(routes);
         self
     }
 
@@ -503,6 +511,7 @@ impl Drop for DriverLifecycleGuard {
 /// Cloneable handle to one freshly authenticated HTTP/3 pairing connection.
 #[derive(Clone)]
 pub struct H3PairingConnection {
+    paths: Option<crate::packet::ClientPaths>,
     h3: H3Client,
     server_facts: CompletedQuicServerFacts,
     places: Arc<Semaphore>,
@@ -523,7 +532,12 @@ impl fmt::Debug for H3PairingConnection {
 }
 
 impl H3PairingConnection {
+    pub fn paths(&self) -> Option<&crate::packet::ClientPaths> {
+        self.paths.as_ref()
+    }
+
     pub(crate) fn from_established(
+        paths: Option<crate::packet::ClientPaths>,
         h3: H3Client,
         server_facts: CompletedQuicServerFacts,
         connection: noq::Connection,
@@ -531,6 +545,7 @@ impl H3PairingConnection {
         config: &H3PairingClientConfig,
     ) -> Self {
         Self {
+            paths,
             h3,
             server_facts,
             places: Arc::new(Semaphore::new(STREAMS_AT_ONCE as usize)),
@@ -784,6 +799,7 @@ impl H3PairingClient {
     ) -> Result<H3PairingConnection, H3PairingConnectError> {
         let transport_config = resolve_transport_config(
             &target.config.limits,
+            target.config.packet_routes.as_ref(),
             target.config.transport_config.clone(),
         )
         .map_err(H3PairingConnectError::Config)?;
@@ -824,22 +840,32 @@ impl H3PairingClient {
         .await
         .map_err(H3PairingConnectError::Http3)?;
 
+        let paths = target
+            .config
+            .packet_routes
+            .as_ref()
+            .filter(|r| {
+                established.connection.is_multipath_enabled()
+                    || r.owner(target.addr) != Some(crate::RouteOwner::Direct)
+            })
+            .map(|r| r.client(&established.connection, target.addr))
+            .transpose()
+            .map_err(|err| H3PairingConnectError::AttemptFailed {
+                kind: AttemptFailure::ConnectionFailed,
+                detail: err.to_string(),
+            })?;
         let driver_task = tokio::spawn(async move {
             let _ = driver.run().await;
         });
 
-        Ok(H3PairingConnection {
+        Ok(H3PairingConnection::from_established(
+            paths,
             h3,
-            server_facts: established.authenticated,
-            places: Arc::new(Semaphore::new(STREAMS_AT_ONCE as usize)),
-            protocol: target.config.protocol,
-            request_gzip: target.config.request_gzip,
-            max_answer_bytes: target.config.max_answer_bytes,
-            driver: Arc::new(DriverLifecycleGuard {
-                quic: established.connection,
-                driver_abort: driver_task.abort_handle(),
-            }),
-        })
+            established.authenticated,
+            established.connection,
+            driver_task.abort_handle(),
+            &target.config,
+        ))
     }
 
     /// Opens an ordinary paired HTTP/3 connection requiring BOTH fresh mutual

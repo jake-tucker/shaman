@@ -62,6 +62,7 @@ pub enum CarrierKind {
     Http2Wsl,
     Http2Relay,
     Http3DirectQuic,
+    Http3Relay,
 }
 
 impl CarrierKind {
@@ -69,6 +70,7 @@ impl CarrierKind {
     /// [`shaman_protocol::ServingPathKind`].
     pub const fn to_serving_path_kind(self) -> shaman_protocol::ServingPathKind {
         match self {
+            Self::Http3Relay => shaman_protocol::ServingPathKind::RelayQuic,
             Self::Http3DirectQuic => shaman_protocol::ServingPathKind::DirectQuic,
             Self::Http2Tcp => shaman_protocol::ServingPathKind::DirectTcp,
             Self::Http2Wsl => shaman_protocol::ServingPathKind::DirectWsl,
@@ -102,8 +104,27 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// route cuts, peer revocation, listener closure, and network changes).
     fn give_up(&self);
 
+    /// Keep the returned lease for as long as the validated route is wanted.
+    fn validate_packet(
+        &self,
+        _leg: crate::relay::PacketLeg,
+    ) -> BoxFuture<'static, Option<Box<dyn Send + Sync>>> {
+        Box::pin(async { None })
+    }
+
     /// Identifies the transport carried by this connection.
     fn kind(&self) -> CarrierKind;
+}
+
+/// Only a packet-enabled dialer polls the join. A failed packet attempt
+/// leaves the byte join free to make a separate authenticated connection.
+pub struct PacketQuicDialRequest {
+    pub join: crate::PacketJoin,
+    pub server_pin: Fingerprint,
+    pub identity: IdentityMaterial,
+    pub enrollment_token: Option<crate::invite_v2::InviteToken>,
+    pub timeout: Duration,
+    pub wanted: Wanted,
 }
 
 /// Parameters for one direct QUIC / HTTP/3 dial attempt.
@@ -254,6 +275,13 @@ impl std::error::Error for QuicDialError {}
 /// HTTP/3 connection (implemented by `crates/shaman-quic` for real QUIC and
 /// synthetic harnesses in unit tests).
 pub trait DirectQuicDialer: Send + Sync + 'static {
+    fn dial_packet(
+        &self,
+        _request: PacketQuicDialRequest,
+    ) -> BoxFuture<'static, Option<DirectQuicDialSuccess>> {
+        Box::pin(async { None })
+    }
+
     fn dial(
         &self,
         request: DirectQuicDialRequest,

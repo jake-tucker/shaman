@@ -127,6 +127,16 @@ pub trait H3PairingBinder: Send + Sync + 'static {
     /// Binds one freshly authenticated peer connection's immutable facts to the
     /// pairing application service.
     fn bind_peer(&self, facts: CompletedQuicPeerFacts) -> H3BoundPeerService<Self::Service>;
+
+    /// Bind the same service with path-specific policy cuts available.
+    fn bind_multipath_peer(
+        &self,
+        facts: CompletedQuicPeerFacts,
+        _owner: crate::RouteOwner,
+        _paths: crate::ServerMultipathHandle,
+    ) -> H3BoundPeerService<Self::Service> {
+        self.bind_peer(facts)
+    }
 }
 
 /// Configuration for an isolated [`H3PairingServer`].
@@ -141,7 +151,9 @@ pub struct H3PairingServerConfig {
     pub limits: H3Limits,
     /// Maximum concurrent established HTTP/3 connections served simultaneously.
     pub max_active_connections: usize,
-    /// Optional explicit `noq::TransportConfig` (overrides default built from `limits`).
+    /// Staged shared UDP and packet endpoint. Owns the fixed MTU and path budget.
+    pub packet_routes: Option<crate::packet::PacketRoutes>,
+    /// Optional explicit transport for a direct-only endpoint.
     pub transport_config: Option<Arc<noq::TransportConfig>>,
     /// Optional bounded stream lifecycle observer forwarded to every connection.
     pub stream_observer: Option<mpsc::Sender<H3StreamEvent>>,
@@ -154,6 +166,7 @@ impl Default for H3PairingServerConfig {
             address_validation: QuicAddressValidationPolicy::AllowUnvalidated,
             limits: H3Limits::default(),
             max_active_connections: DEFAULT_MAX_ACTIVE_CONNECTIONS,
+            packet_routes: None,
             transport_config: None,
             stream_observer: None,
         }
@@ -178,6 +191,11 @@ impl H3PairingServerConfig {
 
     pub fn with_max_active_connections(mut self, max: usize) -> Self {
         self.max_active_connections = max;
+        self
+    }
+
+    pub fn with_packet_routes(mut self, routes: crate::packet::PacketRoutes) -> Self {
+        self.packet_routes = Some(routes);
         self
     }
 
@@ -463,8 +481,11 @@ impl H3PairingServer {
                 field: "max_active_connections",
             });
         }
-        let transport_config =
-            resolve_transport_config(&config.limits, config.transport_config.clone())?;
+        let transport_config = resolve_transport_config(
+            &config.limits,
+            config.packet_routes.as_ref(),
+            config.transport_config.clone(),
+        )?;
         let counters = Arc::new(ServerCounters::default());
         let active_handles: ActiveHandleMap = Arc::new(StdMutex::new(HashMap::new()));
         let (command_tx, command_rx) = mpsc::channel(4);
@@ -533,7 +554,19 @@ async fn run_server_supervisor<B>(
                 };
                 // Acquire shared serving admission slot synchronously so excess
                 // arrivals are shed without spawning tasks.
-                let slot = match ctx.admission.try_acquire_slot(ctx.config.arrival_kind, None) {
+                let owner = match &ctx.config.packet_routes {
+                    Some(routes) => routes.owner(incoming.remote_address()),
+                    None => Some(crate::RouteOwner::Direct),
+                };
+                let arrival = match owner {
+                    None => {
+                        incoming.ignore();
+                        continue;
+                    }
+                    Some(crate::RouteOwner::Relay { .. }) => ArrivalKind::Relay,
+                    Some(_) => ctx.config.arrival_kind,
+                };
+                let slot = match ctx.admission.try_acquire_slot(arrival, None) {
                     Ok(slot) => slot,
                     Err(_shed) => {
                         incoming.refuse();
@@ -619,6 +652,7 @@ async fn serve_admitted_incoming<B>(
     <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
     <B::ResBody as http_body::Body>::Error: Send + 'static,
 {
+    let remote = incoming.remote_address();
     let hs_guard = AtomicCounterGuard::new(&ctx.counters.active_handshakes);
     let opts = QuicAcceptOptions::default()
         .with_transport_config(Arc::clone(&ctx.transport_config))
@@ -661,10 +695,30 @@ async fn serve_admitted_incoming<B>(
         return;
     };
 
+    let paths = if let Some(routes) = &ctx.config.packet_routes
+        && (established.connection.is_multipath_enabled()
+            || routes.owner(remote) != Some(crate::RouteOwner::Direct))
+    {
+        let Some(handle) = routes.server(&established.connection, remote) else {
+            established
+                .connection
+                .close(noq::VarInt::from_u32(0), b"route unavailable");
+            return;
+        };
+        Some(handle)
+    } else {
+        None
+    };
     let _conn_guard = AtomicCounterGuard::new(&ctx.counters.active_connections);
     ctx.counters.total_accepted.fetch_add(1, Ordering::AcqRel);
 
-    let bound = ctx.binder.bind_peer(established.authenticated);
+    let bound = match paths {
+        Some((owner, handle)) => {
+            ctx.binder
+                .bind_multipath_peer(established.authenticated, owner, handle)
+        }
+        None => ctx.binder.bind_peer(established.authenticated),
+    };
     let (h3_server, h3_handle) = match H3ServerConnection::accept_with_observer(
         established.connection.clone(),
         ctx.config.limits,
