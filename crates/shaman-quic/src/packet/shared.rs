@@ -160,7 +160,12 @@ impl Binding {
         if meta.dst_ip.is_some_and(|ip| ip != self.local)
             || self
                 .interface
-                .is_some_and(|i| Some(i) != meta.interface_index)
+                .is_some_and(|expected| match meta.interface_index {
+                    Some(actual) => actual != expected,
+                    // Apple IPv4 IP_RECVDSTADDR supplies the destination only.
+                    // The socket is already bound to this concrete local IP.
+                    None => self.local.is_ipv6(),
+                })
         {
             meta.len = 0;
             return;
@@ -218,7 +223,18 @@ impl Port {
         relay: SocketAddr,
         now: u64,
     ) -> Option<io::Result<usize>> {
-        control.begin_echo(relay, self.epoch, now, |wire| self.send(relay, wire))
+        // Hold the socket fence through both the grant transition and
+        // the nonblocking write. Denial must leave any live attempt intact.
+        let access = self.binding.access.lock().unwrap();
+        if !access
+            .as_ref()
+            .is_some_and(|a| self.binding.permitted(a, Kind::Relay, relay))
+        {
+            return Some(Err(io::ErrorKind::PermissionDenied.into()));
+        }
+        control.begin_echo(relay, self.epoch, now, |wire| {
+            self.socket.send_to(wire, relay)
+        })
     }
 
     pub fn receive_echo(
@@ -328,6 +344,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn scoped_bindings_only_overlap_on_the_same_interface_or_an_unscoped_address() {
+        let mut sockets = SharedSockets::default();
+        let mut open = |index| {
+            sockets.open(
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+                index,
+                None,
+                |_, _| true,
+            )
+        };
+        let first = open(Some(7)).unwrap();
+        let second = open(Some(8)).unwrap();
+        for index in [Some(7), Some(8), None] {
+            assert_eq!(open(index).err().unwrap().kind(), io::ErrorKind::AddrInUse);
+        }
+        drop((first, second));
+        let _unscoped = open(None).unwrap();
+        assert_eq!(
+            open(Some(7)).err().unwrap().kind(),
+            io::ErrorKind::AddrInUse
+        );
+    }
+
     #[test]
     fn wrong_interface_and_malformed_prefixes_never_reach_another_parser() {
         let (tx, mut rx) = mpsc::channel(1);
@@ -347,7 +387,6 @@ mod tests {
         let mut buf = [0; 72];
         buf[15] = 1;
         for (index, prefix) in [
-            (None, 0x11),
             (Some(6), 0x11),
             (Some(7), 0x20),
             (Some(7), 0x15),
@@ -365,9 +404,12 @@ mod tests {
         binding.receive(&mut buf, &mut meta);
         assert_eq!(meta.len, 0);
         assert!(rx.try_recv().is_err());
-        meta.len = 72;
-        binding.receive(&mut buf, &mut meta);
-        assert_eq!(rx.try_recv().unwrap().kind, Kind::Relay);
+        for index in [Some(7), None] {
+            meta.interface_index = index;
+            meta.len = 72;
+            binding.receive(&mut buf, &mut meta);
+            assert_eq!(rx.try_recv().unwrap().kind, Kind::Relay);
+        }
     }
 
     #[test]

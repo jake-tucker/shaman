@@ -1263,8 +1263,35 @@ async fn revocation_cuts_a_lost_leg_immediately_even_if_the_identity_logs_in_aga
     connect(&relay, &caller, &server, &mut wait).await;
 }
 
+enum EndOfGrant {
+    Cut,
+    Loss,
+    Lapse,
+}
+
 #[tokio::test]
 async fn udp_listener_replies_only_from_the_configured_port_until_cut() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::Cut).await;
+}
+
+#[tokio::test]
+async fn udp_listener_stops_on_owner_loss() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::Loss).await;
+}
+
+#[tokio::test]
+async fn udp_listener_stops_on_lapsed_standing() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::Lapse).await;
+}
+
+#[tokio::test]
+async fn udp_listener_reflects_ipv6_when_available() {
+    if std::net::UdpSocket::bind("[::1]:0").is_ok() {
+        exercise_listener("[::1]:0", EndOfGrant::Cut).await;
+    }
+}
+
+async fn exercise_listener(bind: &str, end: EndOfGrant) {
     use tokio::{net::UdpSocket, time::timeout};
     let dir = tempfile::tempdir().unwrap();
     let running = run(&dir, 1, 2).await;
@@ -1286,10 +1313,10 @@ async fn udp_listener_replies_only_from_the_configured_port_until_cut() {
     joined(&mut serving).await;
     let recovery = joined(&mut call).await;
     endpoint.relay(&R::PacketJoined { recovery }).unwrap();
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind(bind).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let mut listener = udp::Listener::new(socket);
-    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind(bind).await.unwrap();
     let now = relay
         .clock
         .now()
@@ -1331,6 +1358,30 @@ async fn udp_listener_replies_only_from_the_configured_port_until_cut() {
         endpoint.relay(&grant).unwrap();
     }
     let request = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
+    let silent = async |listener: &mut udp::Listener, wire: &[u8]| {
+        client.send_to(wire, addr).await.unwrap();
+        timeout(Duration::from_secs(2), listener.receive(&relay))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = [0; 128];
+        assert!(
+            timeout(Duration::from_millis(20), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+    };
+    let mut unknown = request.clone();
+    unknown[0] = 0x1f;
+    let mut wrong_route = request.clone();
+    wrong_route[1] ^= 1;
+    let mut forged = request.clone();
+    forged[71] ^= 1;
+    for wire in [&request[..71], &unknown, &wrong_route, &forged, &[0; 1500]] {
+        silent(&mut listener, wire).await;
+    }
+    // The damaged copies must neither elicit a challenge nor spend the
+    // authentic request's sequence.
     let mut buf = [0; 128];
     let mut outgoing = request.clone();
     for step in 0..2 {
@@ -1349,7 +1400,18 @@ async fn udp_listener_replies_only_from_the_configured_port_until_cut() {
             endpoint.receive_echo(from, 1, &buf[..n], now, |proof| outgoing = proof.to_vec());
         assert_eq!(result, (step == 1).then(|| client.local_addr().unwrap()));
     }
-    assert!(listener.routes.lookup(&request).is_some());
-    relay.packets.cut_account(caller.account);
-    assert!(listener.routes.lookup(&request).is_none());
+    silent(&mut listener, &request).await;
+    let fresh = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
+    assert!(listener.routes.lookup(&fresh).is_some());
+    match end {
+        EndOfGrant::Cut => relay.packets.cut_account(caller.account),
+        EndOfGrant::Loss => call.lost().unwrap(),
+        EndOfGrant::Lapse => {
+            crate::admission::refuse(&relay, &relay.checks.begin("fixture", "one"))
+                .await
+                .unwrap()
+        }
+    }
+    assert!(listener.routes.lookup(&fresh).is_none());
+    silent(&mut listener, &fresh).await;
 }

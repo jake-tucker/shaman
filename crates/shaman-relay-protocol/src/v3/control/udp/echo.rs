@@ -127,7 +127,7 @@ impl Control {
             6 if data[35..] == [0; 5] => IpAddr::from(<[u8; 16]>::try_from(&data[19..35]).ok()?),
             _ => return None,
         };
-        let observed = SocketAddr::new(ip, port);
+        let observed = SocketAddr::new(ip.to_canonical(), port);
         state.attempt = None;
         usable(observed).then_some(observed)
     }
