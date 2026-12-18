@@ -425,6 +425,9 @@ pub struct Redeemer {
     /// wake, path transition) so stale callbacks and superseded update streams
     /// from an earlier network generation are fenced (Spec #1168, #507).
     network_generation: Arc<AtomicU64>,
+    // The viewing task can probe a standby as soon as this generation is
+    // published, before recovery starts polling its health request.
+    network_change: Arc<StdMutex<Option<(u64, std::time::Instant)>>>,
     /// Monotonic per-pairing stream generation for staged `PairingUpdate`
     /// streams: once a newer stream opens for a pairing, delayed lines from an
     /// earlier stream cannot overwrite ways, suspension, grant, or discovery.
@@ -583,6 +586,7 @@ impl Redeemer {
             pairings_made: Arc::default(),
             identity_epoch: Arc::default(),
             network_generation: Arc::default(),
+            network_change: Arc::default(),
             update_stream_generations: Arc::default(),
             connection_changes: Arc::default(),
             latest_transport_support: Arc::default(),
@@ -828,13 +832,21 @@ impl Redeemer {
         self.network_generation.load(Ordering::Acquire)
     }
 
+    fn advance_network_generation(&self) -> u64 {
+        let mut change = self.network_change.lock().unwrap();
+        let now = std::time::Instant::now();
+        let next = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *change = Some((next, now));
+        next
+    }
+
     /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
     /// wake), advancing the network generation fence, cancelling in-flight
     /// background direct upgrade dials, evicting all memory-only LAN discovery
     /// candidates, clearing ephemeral standing LAN carriers for future
     /// requests, and returning the new network generation.
     pub fn note_network_change(&self) -> u64 {
-        let next = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let next = self.advance_network_generation();
         self.udp_suppression.on_network_change(next);
         let _ = self.lan_discovery_cache.on_network_change();
         self.clear_all_standing_lan_carriers();
@@ -857,7 +869,7 @@ impl Redeemer {
     /// same), clearing ephemeral standing LAN carriers, and bumping the browse
     /// generation to fence stale callbacks.
     pub fn note_system_wake(&self) -> (u64, u64) {
-        let net_gen = self.network_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let net_gen = self.advance_network_generation();
         self.udp_suppression.on_network_change(net_gen);
         let (browse_gen, _) = self.lan_discovery_cache.on_wake();
         self.clear_all_standing_lan_carriers();
@@ -2154,6 +2166,18 @@ impl Redeemer {
         let mut client_interest = client.interest.subscribe();
 
         let check_started = std::time::Instant::now();
+        // Include a challenge sent in response to this same change while
+        // the check was being scheduled. Later retries must require fresh
+        // progress again, even if the network generation hasn't changed.
+        let probe_since = self
+            .network_change
+            .lock()
+            .unwrap()
+            .filter(|(generation, at)| {
+                Some(*generation) == expected_network_generation
+                    && check_started.saturating_duration_since(*at) < promote_after
+            })
+            .map_or(check_started, |(_, at)| at);
         let validate_fut = client.validate_standing_connections(self.protocol, check_deadline);
         let prepare_fut = {
             let tls = client.tls.clone();
@@ -2306,7 +2330,7 @@ impl Redeemer {
             // Only fresh end-to-end progress earns the original health request
             // the remainder of its bounded check. Keep polling both attempts.
             if (survivors_confirmed_failed
-                || (promote_due && !client.backup_answered_since(check_started)))
+                || (promote_due && !client.backup_answered_since(probe_since)))
                 && let Some(mut outcome) = prepared.take()
             {
                 drop(cancel_prepare_tx.take());
