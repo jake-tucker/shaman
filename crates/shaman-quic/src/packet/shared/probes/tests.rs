@@ -297,23 +297,23 @@ async fn no_shared_family_preserves_reflections_and_only_a_live_attempt_arms_ret
             .accept(v6.session.begin(start).unwrap(), start, || true)
             .is_none()
     );
-    assert!(
-        b.session
-            .accept(v4.session.begin(start).unwrap(), start, || true)
-            .is_some()
-    );
-    b.session.cancel();
+    let answer = b
+        .session
+        .accept(v4.session.begin(start).unwrap(), start, || true)
+        .unwrap();
+    assert!(v4.session.finish(answer, start));
+    v4.session.cancel();
     let retry = start + timings.retry_cooldown;
     let early = retry - Duration::from_nanos(1);
     assert!(
-        !b.session
-            .stage(b.port.reflected(b.addr, early).unwrap(), early)
+        !v4.session
+            .stage(v4.port.reflected(v4.addr, early).unwrap(), early)
     );
     assert!(
-        b.session
-            .stage(b.port.reflected(b.addr, retry).unwrap(), retry)
+        v4.session
+            .stage(v4.port.reflected(v4.addr, retry).unwrap(), retry)
     );
-    assert!(b.session.begin(retry + timings.reflection_ttl).is_none());
+    assert!(v4.session.begin(retry + timings.reflection_ttl).is_none());
 }
 
 #[tokio::test]
@@ -399,5 +399,33 @@ async fn authenticated_hint_cannot_cross_a_socket_or_outlive_admission() {
             .session
             .candidate(&client._routes, &reply, now)
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn responder_paces_fresh_offers_without_imposing_the_callers_retry_interval() {
+    let now = Instant::now();
+    let timings = short_timings();
+    let mut server = Fixture::with_timings("127.0.0.1:0", timings, now);
+    server.session.bind_responder(&server._routes).unwrap();
+    let mut first = Fixture::with_timings("127.0.0.1:0", timings, now);
+    let mut second = Fixture::with_timings("127.0.0.1:0", timings, now);
+    server
+        .session
+        .accept(first.session.begin(now).unwrap(), now, || true)
+        .unwrap();
+    server.session.cancel();
+    let fresh = second.session.begin(now).unwrap();
+    assert!(
+        server
+            .session
+            .stage(server.port.reflected(server.addr, now).unwrap(), now)
+    );
+    assert!(server.session.accept(fresh.clone(), now, || true).is_none());
+    assert!(
+        server
+            .session
+            .accept(fresh, now + timings.pace, || true)
+            .is_some()
     );
 }

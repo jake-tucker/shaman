@@ -121,6 +121,7 @@ pub struct Probes {
     network: Weak<()>,
     live: Box<dyn Fn() -> bool + Send + Sync>,
     retry: Option<Instant>,
+    next_offer: Option<Instant>,
     sockets: Vec<Reflection>,
     timings: ProbeTimings,
     pending: Option<(ProbeOffer, Instant)>,
@@ -168,6 +169,7 @@ impl SharedSockets {
             network: Arc::downgrade(&self.network),
             live: Box::new(live),
             retry: None,
+            next_offer: None,
             sockets: vec![],
             pending: None,
             running: None,
@@ -352,7 +354,7 @@ impl Probes {
         now: Instant,
         permitted: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Option<ProbeAnswer> {
-        if !permitted() || !self.valid(&request) {
+        if !permitted() || self.next_offer.is_some_and(|at| now < at) || !self.valid(&request) {
             return None;
         }
         let mut answer = ProbeAnswer::default();
@@ -456,10 +458,17 @@ impl Probes {
             }
             hmac::Key::new(hmac::HMAC_SHA256, context.sign().as_ref())
         };
-        let Some(retry) = now.checked_add(self.timings.retry_cooldown) else {
-            return false;
-        };
-        self.retry = Some(retry);
+        // Only the caller knows whether its network has changed. The
+        // responder accepts one live attempt at a time and spaces fresh
+        // starts by at least one round, even across cancellation.
+        if client {
+            let Some(retry) = now.checked_add(self.timings.retry_cooldown) else {
+                return false;
+            };
+            self.retry = Some(retry);
+        } else {
+            self.next_offer = Some(now + self.timings.pace);
+        }
         self.ready.notify_one();
         self.running = Some(Attempt {
             deadline,

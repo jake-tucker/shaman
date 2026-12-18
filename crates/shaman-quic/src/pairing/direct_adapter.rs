@@ -67,22 +67,23 @@ pub struct DirectH3Carrier {
     /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
     /// long as this connection runs.
     _owned_endpoint: Option<Endpoint>,
-    packet: Option<tokio::task::JoinSet<()>>,
+    _viewing: tokio::task::JoinSet<()>,
     traversal: std::sync::OnceLock<()>,
-    demand: std::sync::OnceLock<tokio::sync::watch::Sender<shaman_pairing::PacketDemand>>,
+    demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
 }
 
 impl DirectH3Carrier {
     /// Wraps an already established [`H3PairingConnection`].
     pub fn new(conn: H3PairingConnection) -> Arc<Self> {
-        Arc::new(Self {
-            conn,
-            closed: AtomicBool::new(false),
-            _owned_endpoint: None,
-            packet: None,
-            traversal: Default::default(),
-            demand: Default::default(),
-        })
+        Self::with_owned_endpoint(conn, None, None)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn with_test_packet(
+        conn: H3PairingConnection,
+        path: crate::packet::PacketPath,
+    ) -> Arc<Self> {
+        Self::with_owned_endpoint(conn, None, Some(path))
     }
 
     fn with_owned_endpoint(
@@ -90,22 +91,18 @@ impl DirectH3Carrier {
         endpoint: Option<Endpoint>,
         packet: Option<crate::packet::PacketPath>,
     ) -> Arc<Self> {
-        let packet = packet.map(|path| {
-            let paths = conn
-                .paths()
-                .expect("packet dials have a route table")
-                .clone();
-            let mut tasks = tokio::task::JoinSet::new();
-            tasks.spawn(path.maintain_primary(paths));
-            tasks
-        });
+        let (demand, rx) = tokio::sync::watch::channel(None);
+        let mut viewing = tokio::task::JoinSet::new();
+        if let Some(paths) = conn.paths() {
+            viewing.spawn(crate::packet::follow_viewing(paths.clone(), rx, packet));
+        }
         Arc::new(Self {
             conn,
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
-            packet,
+            _viewing: viewing,
             traversal: Default::default(),
-            demand: Default::default(),
+            demand,
         })
     }
 
@@ -126,10 +123,8 @@ impl DirectH3Carrier {
             > + Send
             + 'static,
     {
-        let Some(demand) = self.demand.get() else {
-            return false;
-        };
-        if timings.retry_cooldown.is_zero()
+        if self.demand.borrow().is_none()
+            || timings.retry_cooldown.is_zero()
             || timings.window.is_zero()
             || self.traversal.set(()).is_err()
         {
@@ -137,7 +132,7 @@ impl DirectH3Carrier {
         }
         tokio::spawn(crate::packet::traversal::follow(
             self.conn.clone(),
-            demand.subscribe(),
+            self.demand.subscribe(),
             timings,
             prepare,
         ));
@@ -203,22 +198,16 @@ impl CustomCarrier for DirectH3Carrier {
             .handle
             .paused
             .store(!demand.foreground, Ordering::Release);
-        let tx = self.demand.get_or_init(|| {
-            let (tx, rx) = tokio::sync::watch::channel(demand.clone());
-            if self.packet.is_none() {
-                tokio::spawn(crate::packet::follow_viewing(paths.clone(), rx));
-            }
-            tx
-        });
-        tx.send_if_modified(|old| {
-            if old.network == demand.network
+        self.demand.send_if_modified(|current| {
+            if let Some(old) = current
+                && old.network == demand.network
                 && old.relay == demand.relay
                 && old.foreground == demand.foreground
                 && old.viewing == demand.viewing
             {
                 return false;
             }
-            *old = demand;
+            *current = Some(demand);
             true
         });
     }
@@ -235,7 +224,7 @@ impl CustomCarrier for DirectH3Carrier {
 
     fn retire_direct(&self) -> Option<String> {
         let paths = self.conn.paths()?;
-        let demand = self.demand.get()?.borrow().clone();
+        let demand = self.demand.borrow().clone()?;
         let relay = demand.relay?;
         if !demand.ways.packet_login(&relay)
             || !(paths.has_validated_backup() || paths.handle.observed.borrow().relay_primary)
@@ -246,9 +235,11 @@ impl CustomCarrier for DirectH3Carrier {
     }
 
     fn kind(&self) -> CarrierKind {
-        if self.conn.paths().map_or(self.packet.is_some(), |p| {
-            p.handle.observed.borrow().relay_primary
-        }) {
+        if self
+            .conn
+            .paths()
+            .is_some_and(|p| p.handle.observed.borrow().relay_primary)
+        {
             CarrierKind::Http3Relay
         } else {
             CarrierKind::Http3DirectQuic

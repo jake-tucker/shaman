@@ -155,15 +155,18 @@ impl ServerMultipathHandle {
         &self,
         cut: PolicyCut,
     ) -> Result<PolicyCutOutcome, MultipathError> {
-        if let Some(owner) = self.probe_owner() {
-            let mut probes = owner.lock().unwrap();
-            match cut {
-                PolicyCut::DisableDirect
+        if matches!(
+            cut,
+            PolicyCut::DisableDirect
                 | PolicyCut::DisablePunchedDirect
                 | PolicyCut::PeerRemoved
-                | PolicyCut::ServingShutdown => probes.withdraw(),
-                _ => probes.cancel(),
+                | PolicyCut::ServingShutdown
+        ) {
+            if let Some(slot) = &self.probes {
+                slot.close();
             }
+        } else if let Some(owner) = self.probe_owner() {
+            owner.lock().unwrap().cancel();
         }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
