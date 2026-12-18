@@ -16,12 +16,33 @@ use std::time::{Duration, Instant};
 const WINDOW: Duration = Duration::from_millis(LIFETIME_MS as u64);
 const PACE: Duration = Duration::from_millis(250);
 const ROUNDS: usize = 12;
-const RETRY: Duration = Duration::from_secs(300);
+
+/// The wire bounds remain fixed even when a test shortens the timers.
+#[derive(Clone, Copy)]
+pub struct ProbeTimings {
+    pub window: Duration,
+    pub pace: Duration,
+    pub rounds: usize,
+    pub retry_cooldown: Duration,
+    pub reflection_ttl: Duration,
+}
+
+impl Default for ProbeTimings {
+    fn default() -> Self {
+        Self {
+            window: WINDOW,
+            pace: PACE,
+            rounds: ROUNDS,
+            retry_cooldown: Duration::from_secs(300),
+            reflection_ttl: Duration::from_secs(10),
+        }
+    }
+}
 
 /// Linear proof of reflection. Does not keep a port or admission alive.
 pub struct Reflection {
     observed: SocketAddr,
-    expires: Instant,
+    recorded_at: Instant,
     binding: Weak<Binding>,
     socket: Weak<UdpSocket>,
     admission: Weak<()>,
@@ -33,30 +54,31 @@ impl Port {
         &self,
         control: &mut Control,
         packet: &Received,
-        now: u64,
+        relay_time: u64,
+        now: Instant,
     ) -> Option<Reflection> {
-        let observed = self.receive_echo(control, packet, now)?;
+        let observed = self.receive_echo(control, packet, relay_time)?;
         if !eligible(observed) {
             return None;
         }
-        self.reflected(observed)
+        self.reflected(observed, now)
     }
 
     /// Synthetic reflector for cross-crate listener tests.
     #[cfg(feature = "test-support")]
-    pub fn test_reflection(&self, observed: SocketAddr) -> Option<Reflection> {
+    pub fn test_reflection(&self, observed: SocketAddr, now: Instant) -> Option<Reflection> {
         if !eligible(observed) {
             return None;
         }
-        self.reflected(observed)
+        self.reflected(observed, now)
     }
 
-    fn reflected(&self, observed: SocketAddr) -> Option<Reflection> {
+    fn reflected(&self, observed: SocketAddr, now: Instant) -> Option<Reflection> {
         let access = self.binding.access.lock().unwrap();
         let admission = access.as_ref()?.direct.as_ref()?;
         (observed.is_ipv4() == self.binding.local.is_ipv4()).then(|| Reflection {
             observed,
-            expires: Instant::now() + Duration::from_secs(10),
+            recorded_at: now,
             binding: Arc::downgrade(&self.binding),
             socket: Arc::downgrade(&self.socket),
             admission: Arc::downgrade(admission),
@@ -70,6 +92,12 @@ fn eligible(addr: SocketAddr) -> bool {
 }
 
 impl Reflection {
+    fn fresh(&self, now: Instant, ttl: Duration) -> bool {
+        now.checked_duration_since(self.recorded_at)
+            .is_some_and(|age| age < ttl)
+            && self.admission.upgrade().is_some()
+    }
+
     // Keep the same lock as network and listener cuts through the write.
     fn permitted(&self, target: SocketAddr, send: Option<&[u8]>) -> Option<()> {
         let binding = self.binding.upgrade()?;
@@ -92,14 +120,16 @@ pub struct Probes {
     live: Box<dyn Fn() -> bool + Send + Sync>,
     retry: Option<Instant>,
     sockets: Vec<Reflection>,
-    pending: Option<ProbeOffer>,
+    timings: ProbeTimings,
+    pending: Option<(ProbeOffer, Instant)>,
     running: Option<Attempt>,
-    deadline: Option<Instant>,
-    #[cfg(test)]
+
+    #[cfg(any(test, feature = "test-support"))]
     loopback: bool,
 }
 
 struct Attempt {
+    deadline: Instant,
     permitted: Box<dyn Fn() -> bool + Send + Sync>,
     tx: hmac::Key,
     rx: hmac::Key,
@@ -135,14 +165,55 @@ impl SharedSockets {
             sockets: vec![],
             pending: None,
             running: None,
-            deadline: None,
-            #[cfg(test)]
+            timings: ProbeTimings::default(),
+            #[cfg(any(test, feature = "test-support"))]
             loopback: false,
         }
     }
 }
 
 impl Probes {
+    /// Configure before staging. Windows must be representable on the wire.
+    pub fn with_timings(mut self, timings: ProbeTimings) -> Option<Self> {
+        if !self.sockets.is_empty()
+            || self.retry.is_some()
+            || timings.window.is_zero()
+            || timings.window > WINDOW
+            || !timings.window.subsec_nanos().is_multiple_of(1_000_000)
+            || timings.pace.is_zero()
+            || timings.pace > WINDOW
+            || !(1..=ROUNDS).contains(&timings.rounds)
+            || timings.reflection_ttl.is_zero()
+        {
+            return None;
+        }
+        self.timings = timings;
+        Some(self)
+    }
+
+    pub fn window(&self) -> Duration {
+        self.timings.window
+    }
+
+    /// Use the actual bound loopback address as a synthetic observation.
+    #[cfg(feature = "test-support")]
+    pub fn stage_test_loopback(&mut self, port: &Port, now: Instant) -> bool {
+        let Ok(addr) = port.socket.local_addr() else {
+            return false;
+        };
+        if !addr.ip().is_loopback() {
+            return false;
+        }
+        let Some(socket) = port.reflected(addr, now) else {
+            return false;
+        };
+        if !self.stage(socket, now) {
+            return false;
+        }
+        self.loopback = true;
+        true
+    }
+
     pub fn matches(&self, client: Fingerprint, server: Fingerprint) -> bool {
         self.client == client && self.server == server
     }
@@ -151,19 +222,22 @@ impl Probes {
         self.sockets.clear();
         self.pending = None;
         self.running = None;
-        self.deadline = None;
     }
 
     fn current(&mut self, now: Instant) -> bool {
         if !(self.live)()
             || self.network.upgrade().is_none()
-            || self.deadline.is_some_and(|end| now >= end)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, started)| now >= *started + self.timings.window)
             || self
                 .sockets
                 .iter()
-                .any(|s| now >= s.expires || s.admission.upgrade().is_none())
+                .any(|s| !s.fresh(now, self.timings.reflection_ttl))
             || self.running.as_ref().is_some_and(|a| {
-                !(a.permitted)()
+                now >= a.deadline
+                    || !(a.permitted)()
                     || a.paths
                         .iter()
                         .any(|p| self.sockets[p.index].permitted(p.remote, None).is_none())
@@ -180,10 +254,10 @@ impl Probes {
         if !(self.live)()
             || self.network.upgrade().is_none()
             || !socket.network.ptr_eq(&self.network)
-            || socket.admission.upgrade().is_none()
-            || socket.expires <= now
+            || !socket.fresh(now, self.timings.reflection_ttl)
             || self.retry.is_some_and(|at| now < at)
-            || self.deadline.is_some()
+            || self.pending.is_some()
+            || self.running.is_some()
             || self
                 .sockets
                 .iter()
@@ -198,7 +272,8 @@ impl Probes {
     fn offer(&mut self, attempt: [u8; 16], now: Instant) -> Option<ProbeOffer> {
         if !self.current(now)
             || self.sockets.is_empty()
-            || self.deadline.is_some()
+            || self.pending.is_some()
+            || self.running.is_some()
             || self.retry.is_some_and(|at| now < at)
             || attempt == [0; 16]
         {
@@ -207,7 +282,7 @@ impl Probes {
         let mut offer = ProbeOffer {
             attempt,
             ready: true,
-            lifetime_ms: LIFETIME_MS,
+            lifetime_ms: self.timings.window.as_millis() as u16,
             ..Default::default()
         };
         for s in &self.sockets {
@@ -216,8 +291,6 @@ impl Probes {
                 SocketAddr::V6(ip) => offer.ipv6 = Some(ip),
             }
         }
-        self.deadline = Some(now + WINDOW);
-        self.retry = Some(now + RETRY);
         Some(offer)
     }
 
@@ -225,7 +298,7 @@ impl Probes {
         let mut attempt = [0; 16];
         SystemRandom::new().fill(&mut attempt).ok()?;
         let offer = self.offer(attempt, now)?;
-        self.pending = Some(offer.clone());
+        self.pending = Some((offer.clone(), now));
         Some(offer)
     }
 
@@ -242,7 +315,7 @@ impl Probes {
         let mut answer = ProbeAnswer::default();
         SystemRandom::new().fill(&mut answer.secret).ok()?;
         answer.offer = self.offer(request.attempt, now)?;
-        self.start(&request, &answer, false, now, permitted)
+        self.start(&request, &answer, None, now, permitted)
             .then_some(answer)
     }
 
@@ -252,24 +325,24 @@ impl Probes {
             || self
                 .pending
                 .as_ref()
-                .is_none_or(|o| o.attempt != answer.offer.attempt)
+                .is_none_or(|(o, _)| o.attempt != answer.offer.attempt)
         {
             return false;
         }
-        let request = self.pending.take().unwrap();
-        self.start(&request, &answer, true, now, || true)
+        let (request, started) = self.pending.take().unwrap();
+        self.start(&request, &answer, Some(started), now, || true)
     }
 
     fn valid(&self, o: &ProbeOffer) -> bool {
         o.ready
-            && o.lifetime_ms == LIFETIME_MS
+            && (1..=LIFETIME_MS).contains(&o.lifetime_ms)
             && o.attempt != [0; 16]
             && (o.ipv4.is_some() || o.ipv6.is_some())
             && [o.ipv4.map(SocketAddr::V4), o.ipv6.map(SocketAddr::V6)]
                 .into_iter()
                 .flatten()
                 .all(|addr| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     if self.loopback && addr.ip().is_loopback() {
                         return true;
                     }
@@ -281,10 +354,14 @@ impl Probes {
         &mut self,
         request: &ProbeOffer,
         answer: &ProbeAnswer,
-        client: bool,
+        initiated_at: Option<Instant>,
         now: Instant,
         permitted: impl Fn() -> bool + Send + Sync + 'static,
     ) -> bool {
+        // Time spent awaiting the answer counts against the shorter window.
+        let client = initiated_at.is_some();
+        let lifetime = request.lifetime_ms.min(answer.offer.lifetime_ms);
+        let deadline = initiated_at.unwrap_or(now) + Duration::from_millis(lifetime.into());
         let remote = if client { &answer.offer } else { request };
         let mut paths = vec![];
         for (index, s) in self.sockets.iter().enumerate() {
@@ -305,8 +382,11 @@ impl Probes {
                 });
             }
         }
-        if paths.is_empty() || answer.secret == [0; 32] {
-            self.cancel();
+        if now >= deadline || paths.is_empty() || answer.secret == [0; 32] {
+            if client {
+                // Only the initiator has disclosed its candidates so far.
+                self.cancel();
+            }
             return false;
         }
         let key = |from_client: bool| {
@@ -317,10 +397,10 @@ impl Probes {
             context.update(self.client.as_bytes());
             context.update(self.server.as_bytes());
             context.update(&request.attempt);
-            context.update(&LIFETIME_MS.to_be_bytes());
             // Canonical client then server order, v4 then v6. Absent
             // candidates use the impossible all-zero address and port.
             for o in [request, &answer.offer] {
+                context.update(&o.lifetime_ms.to_be_bytes());
                 context.update(&o.ipv4.map_or([0; 4], |a| a.ip().octets()));
                 context.update(&o.ipv4.map_or(0, |a| a.port()).to_be_bytes());
                 context.update(&o.ipv6.map_or([0; 16], |a| a.ip().octets()));
@@ -328,7 +408,12 @@ impl Probes {
             }
             hmac::Key::new(hmac::HMAC_SHA256, context.sign().as_ref())
         };
+        let Some(retry) = now.checked_add(self.timings.retry_cooldown) else {
+            return false;
+        };
+        self.retry = Some(retry);
         self.running = Some(Attempt {
+            deadline,
             permitted: Box::new(permitted),
             tx: key(client),
             rx: key(!client),
@@ -346,8 +431,7 @@ impl Probes {
             return None;
         }
         let a = self.running.as_mut()?;
-        let deadline = self.deadline?;
-        if now >= a.next && a.round < ROUNDS {
+        if now >= a.next && a.round < self.timings.rounds {
             for path in &mut a.paths {
                 let mut nonce = [0; 16];
                 if SystemRandom::new().fill(&mut nonce).is_err() {
@@ -362,9 +446,13 @@ impl Probes {
                 }
             }
             a.round += 1;
-            a.next = now + PACE;
+            a.next = now + self.timings.pace;
         }
-        Some(a.next.min(deadline))
+        Some(if a.round == self.timings.rounds {
+            a.deadline
+        } else {
+            a.next.min(a.deadline)
+        })
     }
 
     /// A successful return is only a hint for independent bilateral QUIC
@@ -391,7 +479,7 @@ impl Probes {
         if b[1] == 0 {
             if !path.answered[round] && now >= path.next_reply {
                 path.answered[round] = true;
-                path.next_reply = now + PACE;
+                path.next_reply = now + self.timings.pace;
                 let reply = packet(&a.tx, path.remote, true, round, nonce);
                 socket.permitted(path.remote, Some(&reply))?;
             }

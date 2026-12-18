@@ -186,13 +186,14 @@ async fn only_a_completed_reflection_can_stage_the_port_on_the_same_network() {
                 .unwrap();
             reflector.send_to(&reply, from).await.unwrap();
             let packet = port.recv().await.unwrap();
-            let observed = port.receive_reflection(&mut control, &packet, NOW);
+            let now = std::time::Instant::now();
+            let observed = port.receive_reflection(&mut control, &packet, NOW, now);
             if step == 0 {
                 assert!(observed.is_none());
             } else {
-                assert!(owner.stage(observed.unwrap(), std::time::Instant::now()));
+                assert!(owner.stage(observed.unwrap(), now));
                 assert!(
-                    port.receive_reflection(&mut control, &packet, NOW)
+                    port.receive_reflection(&mut control, &packet, NOW, now)
                         .is_none()
                 );
             }

@@ -710,22 +710,32 @@ impl H3PairingConnection {
         &self,
         probes: &mut crate::packet::shared::probes::Probes,
     ) -> bool {
-        use shaman_pairing::probes::{LIFETIME_MS, MAX_BYTES, PATH, VERSION, supported};
-        use std::time::{Duration, Instant};
+        use shaman_pairing::probes::{MAX_BYTES, PATH, VERSION, supported};
+        use tokio::time::{Instant, timeout_at};
 
+        // A failed preflight has not disclosed or consumed any candidates.
+        if self.protocol.version < VERSION
+            || !self
+                .enrolled_client
+                .is_some_and(|pin| probes.matches(pin, self.server_facts.peer_fingerprint()))
+        {
+            return false;
+        }
+        let deadline = Instant::now() + probes.window();
+        let Ok(Ok(H3HealthCheckOutcome::Compatible(health))) =
+            timeout_at(deadline, self.check_health()).await
+        else {
+            return false;
+        };
+        if !supported(health.protocol_version, &health.transport_support)
+            || Instant::now() >= deadline
+        {
+            return false;
+        }
+        let Some(offer) = probes.begin(Instant::now().into_std()) else {
+            return false;
+        };
         let exchange = async {
-            if self.protocol.version < VERSION
-                || !probes.matches(self.enrolled_client?, self.server_facts.peer_fingerprint())
-            {
-                return None;
-            }
-            let H3HealthCheckOutcome::Compatible(health) = self.check_health().await.ok()? else {
-                return None;
-            };
-            if !supported(health.protocol_version, &health.transport_support) {
-                return None;
-            }
-            let offer = probes.begin(Instant::now())?;
             let request = Request::post(PATH)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(serde_json::to_vec(&offer).ok()?)))
@@ -740,12 +750,11 @@ impl H3PairingConnection {
                 .await
                 .ok()?;
             let answer = serde_json::from_slice(&bytes).ok()?;
-            probes.finish(answer, Instant::now()).then_some(())
+            probes
+                .finish(answer, Instant::now().into_std())
+                .then_some(())
         };
-        if matches!(
-            tokio::time::timeout(Duration::from_millis(LIFETIME_MS.into()), exchange).await,
-            Ok(Some(()))
-        ) {
+        if matches!(timeout_at(deadline, exchange).await, Ok(Some(()))) {
             true
         } else {
             probes.cancel();
