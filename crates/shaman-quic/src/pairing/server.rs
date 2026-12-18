@@ -582,7 +582,9 @@ async fn run_server_supervisor<B>(
         }
     };
 
-    ctx.endpoint.set_server_config(None);
+    // Leaving the accept loop stops admission. Keep the config until the endpoint
+    // closes because noq still uses its buffer limits for late packets belonging
+    // to pending handshakes while existing connections drain.
     ctx.server_cancel.cancel();
 
     let (graceful, ack) = match shutdown_cmd {
