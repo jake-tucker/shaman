@@ -86,6 +86,23 @@ impl SharedSockets {
         server: Option<noq::ServerConfig>,
         policy: impl Fn(Kind, SocketAddr) -> bool + Send + Sync + 'static,
     ) -> io::Result<(Endpoint, PacketRoutes, Port)> {
+        self.open_with_config(
+            socket,
+            interface,
+            server,
+            policy,
+            MultipathConfig::default(),
+        )
+    }
+
+    pub fn open_with_config(
+        &mut self,
+        socket: UdpSocket,
+        interface: Option<u32>,
+        server: Option<noq::ServerConfig>,
+        policy: impl Fn(Kind, SocketAddr) -> bool + Send + Sync + 'static,
+        config: MultipathConfig,
+    ) -> io::Result<(Endpoint, PacketRoutes, Port)> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let epoch = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
@@ -119,13 +136,8 @@ impl SharedSockets {
             })),
         });
         let direct = TokioRuntime.wrap_udp_socket(socket.try_clone()?)?;
-        let (endpoint, routes) = PacketRoutes::open(
-            direct,
-            server,
-            MultipathConfig::default(),
-            None,
-            Some(binding.clone()),
-        )?;
+        let (endpoint, routes) =
+            PacketRoutes::open(direct, server, config, None, Some(binding.clone()))?;
         self.ports.insert(key, Arc::downgrade(&binding));
         Ok((
             endpoint,

@@ -341,3 +341,63 @@ async fn changing_either_exchanged_lifetime_breaks_authentication() {
         );
     }
 }
+
+#[tokio::test]
+async fn responder_requires_its_own_authenticated_return_before_releasing_the_client() {
+    let mut client = Fixture::new("127.0.0.1:0");
+    let mut server = Fixture::new("127.0.0.1:0");
+    let now = Instant::now();
+    server.session.bind_responder(&server._routes).unwrap();
+    let offer = client.session.begin(now).unwrap();
+    let answer = server.session.accept(offer, now, || true).unwrap();
+    assert!(client.session.finish(answer, now));
+    client.session.tick(now).unwrap();
+    let challenge = server.recv().await;
+    server.session.receive(&challenge, now);
+    assert!(!server.session.claim(client.addr, now));
+    server.session.tick(now).unwrap();
+    let challenge = client.recv().await;
+    assert!(client.session.receive(&challenge, now).is_none());
+    let response = server.recv().await;
+    server.session.receive(&response, now);
+    let response = client.recv().await;
+    assert_eq!(client.session.receive(&response, now), Some(server.addr));
+    assert!(server.session.claim(client.addr, now));
+    assert!(!server.session.claim(client.addr, now));
+    assert!(server.session.tick(now).is_none());
+}
+
+#[tokio::test]
+async fn authenticated_hint_cannot_cross_a_socket_or_outlive_admission() {
+    let mut client = Fixture::new("127.0.0.1:0");
+    let mut server = Fixture::new("127.0.0.1:0");
+    let now = Instant::now();
+    let offer = client.session.begin(now).unwrap();
+    let answer = server.session.accept(offer, now, || true).unwrap();
+    assert!(client.session.finish(answer, now));
+    client.session.tick(now).unwrap();
+    let challenge = server.recv().await;
+    server.session.receive(&challenge, now);
+    let reply = client.recv().await;
+    assert!(
+        client
+            .session
+            .candidate(&server._routes, &reply, now)
+            .is_none()
+    );
+    let (remote, permitted) = client
+        .session
+        .candidate(&client._routes, &reply, now)
+        .unwrap();
+    assert_eq!(remote, server.addr);
+    assert!(permitted());
+    client.port.set_direct(false);
+    client.port.set_direct(true);
+    assert!(!permitted());
+    assert!(
+        client
+            .session
+            .candidate(&client._routes, &reply, now)
+            .is_none()
+    );
+}

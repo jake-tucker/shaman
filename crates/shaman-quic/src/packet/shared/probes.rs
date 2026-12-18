@@ -103,7 +103,9 @@ impl Reflection {
         let binding = self.binding.upgrade()?;
         let access = binding.access.lock().unwrap();
         self.admission.upgrade()?;
-        if !binding.permitted(access.as_ref()?, Kind::Probe, target) {
+        if !binding.permitted(access.as_ref()?, Kind::Probe, target)
+            || !binding.permitted(access.as_ref()?, Kind::Quic, target)
+        {
             return None;
         }
         if let Some(bytes) = send {
@@ -123,6 +125,8 @@ pub struct Probes {
     timings: ProbeTimings,
     pending: Option<(ProbeOffer, Instant)>,
     running: Option<Attempt>,
+    responder: Option<u64>,
+    pub(crate) ready: Arc<tokio::sync::Notify>,
 
     #[cfg(any(test, feature = "test-support"))]
     loopback: bool,
@@ -144,6 +148,8 @@ struct Path {
     sent: [Option<[u8; 16]>; ROUNDS],
     answered: [bool; ROUNDS],
     next_reply: Instant,
+    deferred: Option<(usize, [u8; 16])>,
+    verified: bool,
 }
 
 impl SharedSockets {
@@ -165,6 +171,8 @@ impl SharedSockets {
             sockets: vec![],
             pending: None,
             running: None,
+            responder: None,
+            ready: Arc::default(),
             timings: ProbeTimings::default(),
             #[cfg(any(test, feature = "test-support"))]
             loopback: false,
@@ -189,6 +197,13 @@ impl Probes {
         }
         self.timings = timings;
         Some(self)
+    }
+
+    pub(crate) fn expires(&self) -> Option<Instant> {
+        self.sockets
+            .iter()
+            .filter_map(|s| s.recorded_at.checked_add(self.timings.reflection_ttl))
+            .min()
     }
 
     pub fn window(&self) -> Duration {
@@ -218,6 +233,35 @@ impl Probes {
         self.client == client && self.server == server
     }
 
+    pub(crate) fn bind_responder(&mut self, routes: &PacketRoutes) -> Option<()> {
+        if self.responder.is_some() || self.running.is_some() {
+            return None;
+        }
+        self.responder = Some(routes.0.shared.as_ref()?.epoch);
+        Some(())
+    }
+
+    /// Consume one matching response only on the endpoint that received it.
+    pub(crate) fn claim(&mut self, remote: SocketAddr, now: Instant) -> bool {
+        if self.current(now)
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|a| a.paths.iter().any(|p| p.remote == remote && p.verified))
+        {
+            self.cancel();
+            self.retry = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn withdraw(&mut self) {
+        self.cancel();
+        self.live = Box::new(|| false);
+        self.ready.notify_one();
+    }
+
     pub fn cancel(&mut self) {
         self.sockets.clear();
         self.pending = None;
@@ -225,8 +269,7 @@ impl Probes {
     }
 
     fn current(&mut self, now: Instant) -> bool {
-        if !(self.live)()
-            || self.network.upgrade().is_none()
+        if !self.live()
             || self
                 .pending
                 .as_ref()
@@ -251,8 +294,7 @@ impl Probes {
 
     pub fn stage(&mut self, socket: Reflection, now: Instant) -> bool {
         self.current(now);
-        if !(self.live)()
-            || self.network.upgrade().is_none()
+        if !self.live()
             || !socket.network.ptr_eq(&self.network)
             || !socket.fresh(now, self.timings.reflection_ttl)
             || self.retry.is_some_and(|at| now < at)
@@ -266,6 +308,7 @@ impl Probes {
             return false;
         }
         self.sockets.push(socket);
+        self.ready.notify_one();
         true
     }
 
@@ -371,6 +414,9 @@ impl Probes {
                 remote.ipv6.map(SocketAddr::V6)
             };
             if let Some(remote) = target
+                && self
+                    .responder
+                    .is_none_or(|epoch| s.binding.upgrade().is_some_and(|b| b.epoch == epoch))
                 && s.permitted(remote, None).is_some()
             {
                 paths.push(Path {
@@ -379,6 +425,8 @@ impl Probes {
                     sent: [None; ROUNDS],
                     answered: [false; ROUNDS],
                     next_reply: now,
+                    deferred: None,
+                    verified: false,
                 });
             }
         }
@@ -412,6 +460,7 @@ impl Probes {
             return false;
         };
         self.retry = Some(retry);
+        self.ready.notify_one();
         self.running = Some(Attempt {
             deadline,
             permitted: Box::new(permitted),
@@ -455,6 +504,39 @@ impl Probes {
         })
     }
 
+    /// Bind the validation to the same socket, listener generation and
+    /// network even after receive discards the candidate set and keys.
+    pub(crate) fn candidate(
+        &mut self,
+        routes: &PacketRoutes,
+        input: &Received,
+        now: Instant,
+    ) -> Option<(SocketAddr, impl Fn() -> bool + use<>)> {
+        let binding = routes.0.shared.as_ref()?;
+        if input.epoch != binding.epoch {
+            return None;
+        }
+        let deadline = self.running.as_ref()?.deadline;
+        let admission = binding.access.lock().unwrap().as_ref()?.direct.clone()?;
+        let admission = Arc::downgrade(&admission);
+        let remote = self.receive(input, now)?;
+        let binding = Arc::downgrade(binding);
+        Some((remote, move || {
+            tokio::time::Instant::now().into_std() < deadline
+                && binding.upgrade().is_some_and(|b| {
+                    b.access.lock().unwrap().as_ref().is_some_and(|a| {
+                        admission.upgrade().is_some()
+                            && b.permitted(a, Kind::Probe, remote)
+                            && b.permitted(a, Kind::Quic, remote)
+                    })
+                })
+        }))
+    }
+
+    pub(crate) fn live(&self) -> bool {
+        (self.live)() && self.network.upgrade().is_some()
+    }
+
     /// A successful return is only a hint for independent bilateral QUIC
     /// validation. No packet can redirect traffic or grant access.
     pub fn receive(&mut self, input: &Received, now: Instant) -> Option<SocketAddr> {
@@ -479,11 +561,27 @@ impl Probes {
         if b[1] == 0 {
             if !path.answered[round] && now >= path.next_reply {
                 path.answered[round] = true;
+                // The initiator stops probing on its first answer. Hold one
+                // challenge until we have authenticated our own return too.
+                if self.responder.is_some() && !path.verified {
+                    path.deferred = Some((round, nonce));
+                    return None;
+                }
                 path.next_reply = now + self.timings.pace;
                 let reply = packet(&a.tx, path.remote, true, round, nonce);
                 socket.permitted(path.remote, Some(&reply))?;
             }
         } else if path.sent[round] == Some(nonce) {
+            if self.responder.is_some() {
+                path.verified = true;
+                path.sent[round] = None;
+                if let Some((round, nonce)) = path.deferred.take() {
+                    path.next_reply = now + self.timings.pace;
+                    let reply = packet(&a.tx, path.remote, true, round, nonce);
+                    socket.permitted(path.remote, Some(&reply))?;
+                }
+                return None;
+            }
             self.cancel();
             return Some(input.source);
         }

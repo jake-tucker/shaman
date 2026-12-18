@@ -10,7 +10,7 @@ async fn packet_pairing_enrolment_health_and_stream_handoff() {
 async fn packet_application() {
     use super::packet_fixture::PacketFixture;
     use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
-    use shaman_quic::{MultipathConfig, packet::PacketRoutes};
+    use shaman_quic::{MultipathConfig, packet::shared::SharedSockets};
     let harness = RealPairingHarness::start("h3-packets").await;
     let signer = harness.seam.identity_signer().await.unwrap();
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [73; 32]);
@@ -37,12 +37,18 @@ async fn packet_application() {
             .with_probe_interval(Duration::from_millis(35))
             .with_poll_tick(Duration::from_millis(15)),
     );
-    let (server, serving) = PacketRoutes::bind(
-        std::net::UdpSocket::bind(loopback_v4()).unwrap(),
-        Some(tls.clone().into_noq_server_config()),
-        mp.clone(),
-    )
-    .unwrap();
+    let mut servers = SharedSockets::default();
+    let mut clients = SharedSockets::default();
+    let (server, serving, mut server_port) = servers
+        .open_with_config(
+            std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+            None,
+            Some(tls.clone().into_noq_server_config()),
+            |_, addr| addr.ip().is_loopback(),
+            mp.clone(),
+        )
+        .unwrap();
+    server_port.set_direct(true);
     let (binder, cut_listener) = harness.seam.multipath_h3_binder();
     let admission = harness.seam.handshake_admission();
     let handle = H3PairingServer::start(
@@ -53,8 +59,15 @@ async fn packet_application() {
         H3PairingServerConfig::default().with_packet_routes(serving.clone()),
     )
     .unwrap();
-    let (client, calling) =
-        PacketRoutes::bind(std::net::UdpSocket::bind(loopback_v4()).unwrap(), None, mp).unwrap();
+    let (client, calling, _client_port) = clients
+        .open_with_config(
+            std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+            None,
+            None,
+            |_, addr| addr.ip().is_loopback(),
+            mp,
+        )
+        .unwrap();
     let config = H3PairingClientConfig::default()
         .with_limits(H3Limits::default().with_stream_receive_window(1024))
         .with_packet_routes(calling.clone());
@@ -321,6 +334,7 @@ async fn packet_application() {
         network: 1,
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     };
+    check_traversal_demand(&probe, &demand).await;
     let before = joins.attempts.load(Ordering::Relaxed);
     carrier.set_packet_demand(PacketDemand {
         viewing: false,
@@ -446,6 +460,93 @@ async fn packet_application() {
     }
     assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
     checkpoint("returned-direct", available).await;
+
+    #[cfg(feature = "test-support")]
+    let _dispatch = {
+        use shaman_pairing::{TransportFeature, TransportSupport};
+        use shaman_quic::packet::shared::{Port, probes::ProbeTimings};
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut dispatch = |mut port: Port| {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tasks.spawn(async move {
+                while let Some(packet) = port.recv().await {
+                    let _ = tx.try_send(packet);
+                }
+            });
+            rx
+        };
+        let now = std::time::Instant::now();
+        let mut responder = servers.probes(peer.fingerprint(), harness.server_pin, || true);
+        assert!(responder.stage_test_loopback(&server_port, now));
+        let owner = Arc::new(Mutex::new(responder));
+        server.attach_probes(&owner).unwrap();
+        let input = dispatch(server_port);
+        let mut caller = clients.probes(peer.fingerprint(), harness.server_pin, || true);
+        assert!(caller.stage_test_loopback(&_client_port, now));
+        let mut prepared = Some((caller, dispatch(_client_port)));
+        let scheduler = server.clone();
+        tasks.spawn(async move {
+            let _keep = owner;
+            scheduler.respond(input).await;
+        });
+        harness
+            .seam
+            .set_staged_transport_support(TransportSupport::from_features([
+                TransportFeature::DirectProbes,
+            ]));
+        assert!(
+            updates
+                .next()
+                .await
+                .unwrap()
+                .transport_support
+                .contains(TransportFeature::DirectProbes)
+        );
+        forwarding.send_replace(false);
+        while !matches!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        checkpoint("relay-before-punch", now).await;
+        let started = std::time::Instant::now();
+        assert!(
+            carrier.start_traversal(ProbeTimings::default(), move |_| std::future::ready(
+                prepared.take()
+            ))
+        );
+        loop {
+            let snapshot = paths.handle.snapshot().await.unwrap();
+            let serving = server.snapshot().await.unwrap();
+            let punched = |snapshot: &shaman_quic::MultipathSnapshot| {
+                snapshot.routes.iter().any(|r| {
+                    Some(r.path_id) == snapshot.active_primary
+                        && r.owner.is_punched_direct()
+                        && r.is_validated_permitted_survivor()
+                })
+            };
+            if punched(&snapshot) && punched(&serving) && carrier.has_validated_backup() {
+                assert_eq!(snapshot.active_primary, serving.active_primary);
+                assert!(snapshot.capacity.unwrap().usable_replacement_paths >= 1);
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
+        checkpoint("punched-direct", started).await;
+        let descriptor = harness.server.descriptor();
+        let response = harness
+            .http
+            .post(format!("{}/v1/settings", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .json(&SettingMutation::ServingDiscovery { value: Some(false) })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        checkpoint("advertising-off", std::time::Instant::now()).await;
+        assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
+        assert!(carrier.has_validated_backup());
+        tasks
+    };
     carrier.set_packet_demand(PacketDemand {
         viewing: false,
         ..demand.clone()
@@ -472,6 +573,7 @@ async fn packet_application() {
         sleep(Duration::from_millis(5)).await;
     }
     drop(temporary);
+    checkpoint("login-withdrawn", std::time::Instant::now()).await;
     assert!(matches!(
         conn.check_health().await.unwrap(),
         H3HealthCheckOutcome::Compatible(_)
@@ -577,6 +679,65 @@ async fn packet_application() {
     drop(wait);
     relay.shutdown().await.unwrap();
     harness.shutdown().await;
+}
+
+// A second connection starts on the relay. No reflected candidates are
+// available. Failed preparation must leave the authenticated pairing useful.
+async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pairing::PacketDemand) {
+    use shaman_pairing::CustomCarrier;
+    use shaman_quic::packet::shared::probes::ProbeTimings;
+    use shaman_thin_client::{AppSceneState, DeviceVisibility};
+    let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
+    let device = DeviceVisibility::new();
+    let report = |network| {
+        carrier.set_packet_demand(shaman_pairing::PacketDemand {
+            viewing: device.wants_backup("desk", true),
+            foreground: !device.is_backgrounded(),
+            network,
+            ..demand.clone()
+        })
+    };
+    device.report_scene_state("scene", AppSceneState::ForegroundActive);
+    device.bind_window_scene(1, "scene".into());
+    report(1);
+    let (tx, mut attempts) = tokio::sync::mpsc::channel(4);
+    let cooldown = Duration::from_millis(100);
+    assert_eq!(
+        ProbeTimings::default().retry_cooldown,
+        Duration::from_secs(300)
+    );
+    assert!(carrier.start_traversal(
+        ProbeTimings {
+            retry_cooldown: cooldown,
+            ..Default::default()
+        },
+        move |network| {
+            tx.try_send(network).unwrap();
+            std::future::ready(None)
+        }
+    ));
+    let quiet = Duration::from_millis(15);
+    assert!(timeout(quiet, attempts.recv()).await.is_err());
+    device.set_low_data_mode(true);
+    device.set_window_visible_session(1, Some("desk/1".into()));
+    report(1);
+    assert!(timeout(quiet, attempts.recv()).await.is_err());
+    device.set_low_data_mode(false);
+    report(1);
+    assert_eq!(attempts.recv().await, Some(1));
+    device.report_scene_state("scene", AppSceneState::Background);
+    report(1);
+    assert!(timeout(cooldown + quiet, attempts.recv()).await.is_err());
+    device.report_scene_state("scene", AppSceneState::ForegroundActive);
+    report(1);
+    assert!(timeout(quiet, attempts.recv()).await.is_err());
+    assert_eq!(attempts.recv().await, Some(1));
+    report(2);
+    assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(2));
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
 }
 
 struct TestJoins {
