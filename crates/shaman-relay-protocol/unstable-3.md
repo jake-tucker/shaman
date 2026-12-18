@@ -133,6 +133,15 @@ The old owner is consumed before the new reply. Rotate the credential,
 increment generation without wrapping and start on WebSocket. Revalidate
 changed addresses and the end-to-end path. Never replay work.
 
+In the staged pairing adapter, pass the closed leg to `PacketDialer::recover`.
+It starts the connection owner's alternatives before dialing. The owner can
+cancel recovery when another way wins. The new upgrade verifies the same
+relay afresh. Its only carrier is WebSocket. The validation callback must
+check the new path with the existing QUIC connection before publishing it.
+Failed validation releases the candidate. The shard retains the original
+capacity and log reservation until the first outstanding deadline expires
+or either side explicitly cuts the association.
+
 The shard, timers, transport security, pump and UDP validation are caller
 responsibilities in #1194–1196, #1200 and #1203. This module opens no
 sockets and grants no pairing access.

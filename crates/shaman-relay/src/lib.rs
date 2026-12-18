@@ -655,6 +655,10 @@ impl RunningRelay {
         // has yet to, which would otherwise be lost with it.
         let relay = self.relay.upgrade();
         self.stopping.send_replace(true);
+        if let Some(relay) = &relay {
+            // Lost packet legs have no pump left to observe shutdown.
+            relay.packets.shutdown();
+        }
         let served = self.task.await.context("the Relay's task panicked")?;
         if let Some(relay) = relay {
             admission::record_lapses_as_it_stops(&relay).await;
