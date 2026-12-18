@@ -96,6 +96,15 @@ pub(in crate::packet) fn eligible(addr: SocketAddr) -> bool {
 }
 
 impl Reflection {
+    pub(in crate::packet) fn accepts(&self, offer: &ProbeOffer) -> bool {
+        let target = if self.observed.is_ipv4() {
+            offer.ipv4.map(SocketAddr::V4)
+        } else {
+            offer.ipv6.map(SocketAddr::V6)
+        };
+        target.is_some_and(|addr| self.permitted(addr, None).is_some())
+    }
+
     fn fresh(&self, now: Instant, ttl: Duration) -> bool {
         now.checked_duration_since(self.recorded_at)
             .is_some_and(|age| age < ttl)
@@ -384,7 +393,20 @@ impl Probes {
         self.start(&request, &answer, Some(started), now, || true)
     }
 
+    pub(in crate::packet) fn occupied(&mut self, now: Instant) -> bool {
+        self.current(now);
+        !self.sockets.is_empty() || self.next_offer.is_some_and(|until| now < until)
+    }
+
     fn valid(&self, o: &ProbeOffer) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let loopback = self.loopback;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let loopback = false;
+        Self::valid_offer(o, loopback)
+    }
+
+    pub(in crate::packet) fn valid_offer(o: &ProbeOffer, loopback: bool) -> bool {
         o.ready
             && (1..=LIFETIME_MS).contains(&o.lifetime_ms)
             && o.attempt != [0; 16]
@@ -392,13 +414,7 @@ impl Probes {
             && [o.ipv4.map(SocketAddr::V4), o.ipv6.map(SocketAddr::V6)]
                 .into_iter()
                 .flatten()
-                .all(|addr| {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if self.loopback && addr.ip().is_loopback() {
-                        return true;
-                    }
-                    eligible(addr)
-                })
+                .all(|addr| (loopback && addr.ip().is_loopback()) || eligible(addr))
     }
 
     fn start(

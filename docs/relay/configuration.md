@@ -38,6 +38,8 @@ Relay does not know.
 | `public_address` | `--public-address` | address | none: required |
 | `listen_http` | `--listen-http` | socket address | none: this or `listen_https` is required |
 | `listen_https` | `--listen-https` | socket address | none: this or `listen_http` is required |
+| `listen_udp` | `--listen-udp` | local IP and port | off, required with `public_udp_address` |
+| `public_udp_address` | `--public-udp-address` | hostname or IP and nonzero port | off, required with `listen_udp` |
 | `tls_certificate_chain_file` | `--tls-certificate-chain-file` | path | none: required with `listen_https` |
 | `tls_private_key_file` | `--tls-private-key-file` | path | none: required with `listen_https` |
 | `connection_log` | `--connection-log` | `anonymous` or `identified` | `anonymous` |
@@ -80,12 +82,17 @@ each user adding it again and logging in again.
 
 Byte and packet joins share this address and the same WebSocket upgrade.
 Forward the complete `Shaman-Server-Fingerprint` header to the selected shard.
+
+### `listen_udp`, `public_udp_address`
+
 For TCP only, omit both UDP settings. To enable packet forwarding and reflection,
 set both `listen_udp` (`--listen-udp`, local IP and port) and `public_udp_address`
-(`--public-udp-address`, external unicast IP and nonzero port) with an HTTPS
+(`--public-udp-address`, external hostname or unicast IP and nonzero port) with an HTTPS
 `public_address`. For example, bind `0.0.0.0:9000` and advertise `192.0.2.1:9443`
 after replacing the documentation address. IPv6 uses brackets, such as
-`[2001:db8::1]:9443`. DNS names and URLs are unsupported here. Flags override
+`[2001:db8::1]:9443`. Use a bare host and port. Each machine resolves a name such as
+`relay.example.com:443` when it receives the grant. A failed lookup leaves the leg
+on WebSocket. Only publish addresses that forward UDP to this shard. Flags override
 individual keys. Startup fails if a requested bind fails. See the
 [deployment checks](README.md#optional-udp) before enabling forwarding.
 

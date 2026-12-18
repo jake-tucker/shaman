@@ -91,8 +91,8 @@ pub struct RunArguments {
     #[arg(long, value_name = "IP:PORT")]
     pub listen_udp: Option<std::net::SocketAddr>,
     /// External UDP socket advertised on secure connections. Requires --listen-udp or its file key.
-    #[arg(long, value_name = "IP:PORT")]
-    pub public_udp_address: Option<std::net::SocketAddr>,
+    #[arg(long, value_name = "HOST:PORT")]
+    pub public_udp_address: Option<String>,
     /// The PEM file holding the certificate the Relay serves HTTPS with,
     /// followed by the certificates that issued it, as a certificate
     /// authority issues them. The Relay obtains no certificate itself: it
@@ -236,7 +236,7 @@ struct ConfigFile {
     listen_http: Option<std::net::SocketAddr>,
     listen_https: Option<std::net::SocketAddr>,
     listen_udp: Option<std::net::SocketAddr>,
-    public_udp_address: Option<std::net::SocketAddr>,
+    public_udp_address: Option<String>,
     tls_certificate_chain_file: Option<PathBuf>,
     tls_private_key_file: Option<PathBuf>,
     trusted_proxies: Option<Vec<TrustedProxy>>,
@@ -443,7 +443,7 @@ pub struct Settings {
     pub connection_log: ConnectionLogMode,
     pub database: PathBuf,
     pub listen: Listen,
-    pub udp: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    pub udp: Option<(std::net::SocketAddr, String)>,
     pub public_address: String,
     pub trusted_proxies: Vec<TrustedProxy>,
     pub github_client_id: Option<String>,
@@ -585,11 +585,11 @@ pub fn settle(
             .or_else(|| file.and_then(|config| config.listen_udp)),
         arguments
             .public_udp_address
-            .or_else(|| file.and_then(|config| config.public_udp_address)),
+            .or_else(|| file.and_then(|config| config.public_udp_address.clone())),
     ) {
         (None, None) => None,
         (Some(bind), Some(public)) => {
-            crate::validate_udp(&public_address.value, public)?;
+            crate::validate_udp(&public_address.value, &public)?;
             Some((bind, public))
         }
         _ => bail!(
@@ -738,8 +738,8 @@ impl Settings {
                     .with_named_users(self.admit_users.clone())
                     .with_organizations(self.admit_organizations.clone()),
             );
-        if let Some((bind, public)) = self.udp {
-            config = config.with_udp(bind, public);
+        if let Some((bind, public)) = &self.udp {
+            config = config.with_udp(*bind, public);
         }
         if let Some(files) = tls {
             config = config.with_tls(files);
@@ -866,8 +866,20 @@ mod tests {
         }
         let mixed = format!("{MINIMAL}{bind}{public}");
         settled(&mixed, RunArguments::default()).unwrap();
+        settled(
+            &mixed.replace("192.0.2.1:9443", "relay.example.com:443"),
+            RunArguments::default(),
+        )
+        .unwrap();
         for invalid in [
             "udp.example.com",
+            ":443",
+            "host:0",
+            "host:65536",
+            "bad..host:443",
+            "-host:443",
+            "host:+1",
+            "999.0.0.1:443",
             "192.0.2.1:0",
             "0.0.0.0:9000",
             "[::]:9000",
@@ -891,18 +903,18 @@ mod tests {
         let mixed = EXAMPLE
             .replace("# listen_udp =", "listen_udp =")
             .replace("# public_udp_address =", "public_udp_address =");
-        let bind = "0.0.0.0:9000".parse().unwrap();
-        let public = "192.0.2.1:9443".parse().unwrap();
+        let bind = "0.0.0.0:443".parse().unwrap();
+        let public = "relay.example.com:443".to_owned();
         assert_eq!(settled(EXAMPLE, RunArguments::default()).unwrap().udp, None);
         assert_eq!(
             settled(&mixed, RunArguments::default()).unwrap().udp,
             Some((bind, public))
         );
-        let v6 = "[2001:db8::1]:9000".parse().unwrap();
+        let v6 = "[2001:db8::1]:9000".to_owned();
         let local = "[::]:9000".parse().unwrap();
         let args = RunArguments {
             listen_udp: Some(local),
-            public_udp_address: Some(v6),
+            public_udp_address: Some(v6.clone()),
             ..Default::default()
         };
         assert_eq!(settled(&mixed, args).unwrap().udp, Some((local, v6)));

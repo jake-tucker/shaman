@@ -5202,23 +5202,12 @@ async fn serving_health(
     if let Err(refusal) = state.controller.peer_speaks(&peer.fingerprint, &headers) {
         return failure_response(refusal);
     }
-    let mut transport_support = state.controller.transport_support.borrow().clone();
-    if state.protocol.version >= shaman_pairing::probes::VERSION
-        && shaman_pairing::stated_version(&headers)
-            .is_some_and(|v| v >= shaman_pairing::probes::VERSION)
-        && connection.enrollment_token.is_none()
-        && !connection.arrived_via_wsl
-        && state.controller.address().is_some()
-        && state.controller.advertised_udp_listener().is_some()
-        && peer_access::lacking(&peer.grant, peer_access::DIRECT_PROBES, false).is_none()
-        && paths.is_some_and(|paths| paths.can_respond())
-    {
-        transport_support = shaman_pairing::TransportSupport::from_features(
-            transport_support
-                .iter()
-                .chain([shaman_pairing::TransportFeature::DirectProbes]),
-        );
-    }
+    let transport_support = probes::transport_support(
+        &state.controller,
+        &peer.grant,
+        probes::eligible(&state, &connection, &headers)
+            && paths.is_some_and(|paths| paths.can_respond()),
+    );
     Json(PairingHealth {
         protocol_version: state.protocol.version,
         host: Some(state.controller.host_info()),
@@ -8342,6 +8331,7 @@ mod tests {
             PairingProtocol::CURRENT.header_value(),
         );
         let telling = pairing_updates::tell_pairing_updates(
+            None,
             State(ServingState {
                 controller: controller.clone(),
                 hostname: "workstation".to_owned(),

@@ -16,6 +16,7 @@ use shaman_pairing::{
     HostnameSpec, MAX_DIRECT_HOSTNAMES, MAX_PAIRING_UPDATE_LINE_BYTES, PairingUpdate,
     StagedOfferError, TransportSupport, encode_pairing_update_line_with_limit,
 };
+use shaman_quic::ServerMultipathHandle;
 use tokio::sync::watch;
 
 use super::{
@@ -150,6 +151,14 @@ pub(super) fn build_pairing_update(
     controller: &ServingController,
     peer_pin: Fingerprint,
 ) -> Option<(PairingUpdate, u64)> {
+    snapshot(controller, peer_pin, false)
+}
+
+fn snapshot(
+    controller: &ServingController,
+    peer_pin: Fingerprint,
+    probes_ready: bool,
+) -> Option<(PairingUpdate, u64)> {
     let (grant, grant_edits, discovery_secret) = controller.enrolled_peer_update_state(peer_pin)?;
     let direct_snapshot = controller.direct_addresses.snapshot();
     let advertised_udp = controller.advertised_udp_listener();
@@ -162,7 +171,7 @@ pub(super) fn build_pairing_update(
     );
     let relays = controller.offered_relays.borrow().clone();
     let offer = controller.pair_back.told_offer(peer_pin);
-    let transport_support = controller.transport_support.borrow().clone();
+    let transport_support = super::probes::transport_support(controller, &grant, probes_ready);
     Some((
         PairingUpdate {
             direct,
@@ -179,6 +188,8 @@ pub(super) fn build_pairing_update(
 /// Watch subscriptions and deduplication cursor for one enrolled peer's
 /// `GET /v1/pairing/updates` NDJSON stream.
 struct PairingUpdatesStreamState {
+    paths: Option<ServerMultipathHandle>,
+    probes_ready: bool,
     direct: watch::Receiver<DirectAddressSnapshot>,
     udp: watch::Receiver<UdpListenerState>,
     advertise_direct_quic: watch::Receiver<bool>,
@@ -198,27 +209,18 @@ struct PairingUpdatesStreamState {
     last: Option<(Bytes, u64)>,
 }
 
-/// Produces the authenticated NDJSON stream of full [`PairingUpdate`]
-/// snapshots for enrolled `peer_pin` (including paused and relay-only peers)
-/// using the standard 64 KiB line limit.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn pairing_updates_stream(
+/// Subscribe to connection-local probe readiness alongside the persistent inputs.
+fn pairing_updates_stream(
     controller: ServingController,
     peer_pin: Fingerprint,
-) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
-    pairing_updates_stream_with_limit(controller, peer_pin, MAX_PAIRING_UPDATE_LINE_BYTES)
-}
-
-/// Like [`pairing_updates_stream`], with an injectable byte limit for
-/// deterministic 64 KiB boundary and overflow tests.
-pub(super) fn pairing_updates_stream_with_limit(
-    controller: ServingController,
-    peer_pin: Fingerprint,
+    paths: Option<ServerMultipathHandle>,
     line_limit: usize,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     // Subscribe to every live input BEFORE reading the initial snapshot so no
     // transition between subscribe and first emit can be missed.
     let initial = PairingUpdatesStreamState {
+        paths,
+        probes_ready: false,
         direct: controller.direct_addresses.subscribe(),
         udp: controller.subscribe_udp_listening(),
         advertise_direct_quic: controller.subscribe_advertise_direct_quic(),
@@ -239,6 +241,7 @@ pub(super) fn pairing_updates_stream_with_limit(
         loop {
             if state.polled_initial {
                 tokio::select! {
+                    _ = async { state.paths.as_ref().unwrap().probe_readiness_changed(state.probes_ready).await }, if state.paths.is_some() => {},
                     changed = state.direct.changed() => changed.ok()?,
                     changed = state.udp.changed() => changed.ok()?,
                     changed = state.advertise_direct_quic.changed() => changed.ok()?,
@@ -267,7 +270,12 @@ pub(super) fn pairing_updates_stream_with_limit(
 
             // A Peer removed or withdrawn since is told nothing more and
             // NEVER receives a rotated discovery secret.
-            let (update, grant_edits) = build_pairing_update(&state.controller, state.peer_pin)?;
+            state.probes_ready = state
+                .paths
+                .as_ref()
+                .is_some_and(ServerMultipathHandle::can_respond);
+            let (update, grant_edits) =
+                snapshot(&state.controller, state.peer_pin, state.probes_ready)?;
             let encoded = match encode_pairing_update_line_with_limit(&update, state.line_limit) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -298,17 +306,25 @@ pub(super) fn pairing_updates_stream_with_limit(
 /// streams complete `application/x-ndjson` `PairingUpdate` lines bounded
 /// to 64 KiB.
 pub(super) async fn tell_pairing_updates(
+    paths: Option<axum::Extension<ServerMultipathHandle>>,
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
     headers: HeaderMap,
 ) -> Response {
-    tell_pairing_updates_inner(state, connection, headers, MAX_PAIRING_UPDATE_LINE_BYTES)
+    tell_pairing_updates_inner(
+        state,
+        connection,
+        headers,
+        paths.map(|p| p.0),
+        MAX_PAIRING_UPDATE_LINE_BYTES,
+    )
 }
 
 fn tell_pairing_updates_inner(
     state: ServingState,
     connection: ServingConnectionInfo,
     headers: HeaderMap,
+    paths: Option<ServerMultipathHandle>,
     max_line_bytes: usize,
 ) -> Response {
     let Some((peer_pin, id)) = connection.peer_pin.and_then(|pin| {
@@ -320,15 +336,13 @@ fn tell_pairing_updates_inner(
     if let Err(refusal) = state.controller.peer_speaks(&id, &headers) {
         return failure_response(refusal);
     }
-    let body = if max_line_bytes == MAX_PAIRING_UPDATE_LINE_BYTES {
-        Body::from_stream(pairing_updates_stream(state.controller, peer_pin))
-    } else {
-        Body::from_stream(pairing_updates_stream_with_limit(
-            state.controller,
-            peer_pin,
-            max_line_bytes,
-        ))
-    };
+    let paths = paths.filter(|_| super::probes::eligible(&state, &connection, &headers));
+    let body = Body::from_stream(pairing_updates_stream(
+        state.controller,
+        peer_pin,
+        paths,
+        max_line_bytes,
+    ));
     let mut response = ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
     response.headers_mut().insert(
         PAIRING_PROTOCOL_HEADER,
@@ -458,7 +472,7 @@ mod tests {
                         move |State(state): State<ServingState>,
                               ConnectInfo(conn): ConnectInfo<ServingConnectionInfo>,
                               headers: HeaderMap| async move {
-                            tell_pairing_updates_inner(state, conn, headers, line_limit)
+                            tell_pairing_updates_inner(state, conn, headers, None, line_limit)
                         },
                     ),
                 )

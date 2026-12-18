@@ -233,15 +233,17 @@ either order on `unstable-3`. An older machine offering no formats keeps using W
 | Deployment | Relay settings in addition to HTTPS or the protected proxy backend | Incoming traffic |
 | --- | --- | --- |
 | TCP only | Omit both UDP settings | TCP 443 to the TLS terminator |
+| Mixed, DNS example | `listen_udp = "0.0.0.0:443"` and `public_udp_address = "relay.example.com:443"` | Also permit UDP 443 to the relay |
 | Mixed, IPv4 example | `listen_udp = "0.0.0.0:9000"` and `public_udp_address = "192.0.2.1:9443"` | Also forward UDP 9443 to relay UDP 9000 |
 | Mixed, IPv6 example | `listen_udp = "[::]:9000"` and `public_udp_address = "[2001:db8::1]:9000"` | Also permit UDP 9000 to the relay |
 
-Replace the example IP with the externally reachable address. Use the same settings behind
+Replace the example host or IP with the externally reachable address. Use the same settings behind
 a [WebSocket proxy](#behind-a-reverse-proxy). Route UDP separately, preserving source
 addresses and the return mapping. An HTTP/3 proxy listener cannot share that UDP socket.
-With the sample configuration the IPv4 flags are
+With the sample configuration the DNS and IPv4 examples use these flags respectively
 
 ```sh
+shaman-relay --config shaman-relay.toml run --listen-udp 0.0.0.0:443 --public-udp-address relay.example.com:443
 shaman-relay --config shaman-relay.toml run --listen-udp 0.0.0.0:9000 --public-udp-address 192.0.2.1:9443
 ```
 
@@ -250,7 +252,7 @@ the mounted file and add `--publish 9443:9000/udp` before the image name, or
 `- "9443:9000/udp"` under Compose `ports`. Keep the TCP backend private. Check the host
 firewall, cloud rules, container network and return route separately. Permit 1,232 bytes of
 UDP payload in each direction. A smaller path falls back independently on that leg.
-On a dual-stack host check HTTPS over both A and AAAA. One UDP address is advertised.
+On a dual-stack host check HTTPS over both A and AAAA. One UDP destination is advertised. For a dual-stack name, forward both families to the same shard.
 Test from each family separately. A machine without a route to that address keeps WebSocket.
 Do not assume an IPv6 wildcard also receives IPv4 or that TCP forwarding includes UDP.
 

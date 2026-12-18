@@ -1263,12 +1263,18 @@ async fn revocation_cuts_a_lost_leg_immediately_even_if_the_identity_logs_in_aga
 }
 
 enum EndOfGrant {
+    Standby,
     ReplaceListener,
     Status,
     Rotate,
     Cut,
     Loss,
     Lapse,
+}
+
+#[tokio::test]
+async fn udp_standby_echoes_leave_only_an_anonymous_summary() {
+    exercise_listener("127.0.0.1:0", EndOfGrant::Standby).await;
 }
 
 #[tokio::test]
@@ -1310,6 +1316,14 @@ async fn udp_listener_reflects_ipv6_when_available() {
 
 async fn exercise_listener(bind: &str, end: EndOfGrant) {
     use tokio::{net::UdpSocket, time::timeout};
+    let mut diagnostics = tempfile::tempfile().unwrap();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("shaman_relay=trace")
+            .with_writer(std::sync::Mutex::new(diagnostics.try_clone().unwrap()))
+            .finish(),
+    );
+    tracing::trace!("capturing relay diagnostics");
     let dir = tempfile::tempdir().unwrap();
     let log = tempfile::tempfile().unwrap();
     let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
@@ -1339,7 +1353,10 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     let socket = UdpSocket::bind(bind).await.unwrap();
     let addr = socket.local_addr().unwrap();
     let mut listener = udp::Listener::new(socket);
-    let _gateway = listener.install(&relay, addr);
+    let _gateway = listener.install(
+        &relay,
+        crate::validate_udp("https://relay.example.com", &addr.to_string()).unwrap(),
+    );
     let client = UdpSocket::bind(bind).await.unwrap();
     let now = relay
         .clock
@@ -1347,6 +1364,15 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let mut private = vec![
+        client.local_addr().unwrap().to_string(),
+        caller.signer.fingerprint().to_hex(),
+        server.signer.fingerprint().to_hex(),
+        "192.0.2.5:4001".to_owned(),
+        "synthetic candidate".to_owned(),
+        "survivor".to_owned(),
+        "udp.example".to_owned(),
+    ];
     endpoint.stage_udp(true).unwrap();
     let formats = endpoint.formats();
     let offer = S::Offer {
@@ -1380,6 +1406,18 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
             )
             .unwrap();
         endpoint.relay(&grant).unwrap();
+        let R::Credentials { grant } = grant else {
+            panic!()
+        };
+        for token in [
+            serde_json::to_value(grant.route).unwrap(),
+            serde_json::to_value(grant.to_relay).unwrap(),
+            serde_json::to_value(grant.to_endpoint).unwrap(),
+            serde_json::to_value(recovery.credential).unwrap(),
+            serde_json::to_value(recovery.association).unwrap(),
+        ] {
+            private.push(token.as_str().unwrap().to_owned());
+        }
     }
     let request = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
     let silent = async |listener: &mut udp::Listener, wire: &[u8]| {
@@ -1441,25 +1479,48 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     // Wrong tuple cannot spend the packet. Exact queue capacity applies
     // to both ingress carriers and neither framing nor echo reaches QUIC.
     assert_eq!(relay.packets.status().last_udp, [0, 0]);
-    for i in 0..33 {
-        let pending = endpoint.queue_udp(&[i; 1200], now).unwrap();
-        let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
-        if i == 0 {
-            wrong.send_to(&wire, addr).await.unwrap();
-            listener.receive(&relay).await.unwrap();
-            assert!(peer.take(Duration::MAX).unwrap().is_none());
+    let check_private = |evidence: &str| {
+        for value in &private {
+            assert!(
+                !evidence.contains(value),
+                "private packet detail in operator output"
+            );
         }
+    };
+    let check_status = || {
+        let status = crate::status::snapshot(&relay, running.address());
+        check_private(&status.to_string());
+        assert!(status["udp"].get("standby").is_none());
+    };
+    check_status();
+    if !matches!(end, EndOfGrant::Standby) {
+        let payload = b"synthetic candidate 192.0.2.5:4001";
+        let pending = endpoint.queue_udp(payload, now).unwrap();
+        let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
         client.send_to(&wire, addr).await.unwrap();
         listener.receive(&relay).await.unwrap();
+        assert_eq!(peer.take(Duration::MAX).unwrap().unwrap().as_ref(), payload);
+        for i in 0..33 {
+            let pending = endpoint.queue_udp(&[i; 1200], now).unwrap();
+            let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
+            if i == 0 {
+                wrong.send_to(&wire, addr).await.unwrap();
+                listener.receive(&relay).await.unwrap();
+                assert!(peer.take(Duration::MAX).unwrap().is_none());
+            }
+            client.send_to(&wire, addr).await.unwrap();
+            listener.receive(&relay).await.unwrap();
+        }
+        assert_eq!(relay.packets.status().last_udp, [1, 0]);
+        for i in 0..32 {
+            assert_eq!(
+                peer.take(Duration::MAX).unwrap().unwrap().as_ref(),
+                &[i; 1200]
+            );
+        }
+        assert!(peer.take(Duration::MAX).unwrap().is_none());
+        check_status();
     }
-    assert_eq!(relay.packets.status().last_udp, [1, 0]);
-    for i in 0..32 {
-        assert_eq!(
-            peer.take(Duration::MAX).unwrap().unwrap().as_ref(),
-            &[i; 1200]
-        );
-    }
-    assert!(peer.take(Duration::MAX).unwrap().is_none());
     silent(&mut listener, &request).await;
     let fresh = endpoint.begin_echo(addr, 1, now, <[u8]>::to_vec).unwrap();
     assert!(listener.routes.lookup(&fresh).is_some());
@@ -1501,7 +1562,10 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
             let socket = UdpSocket::bind(bind).await.unwrap();
             let next = socket.local_addr().unwrap();
             let replacement = udp::Listener::new(socket);
-            let _installed = replacement.install(&relay, next);
+            let _installed = replacement.install(
+                &relay,
+                crate::validate_udp("https://relay.example.com", &next.to_string()).unwrap(),
+            );
             // The old listener still exists, but can no longer answer or send.
             silent(&mut listener, &fresh).await;
             assert!(peer.websocket(b"survivor", &relay).unwrap());
@@ -1590,12 +1654,13 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
             .await
             .unwrap();
         }
-        EndOfGrant::Cut => relay.packets.cut_account(caller.account),
+        EndOfGrant::Standby | EndOfGrant::Cut => relay.packets.cut_account(caller.account),
         EndOfGrant::Loss => {
             let old = call.owner(recovery);
             let pending = endpoint.queue_udp(b"stale", now).unwrap();
             let wire = endpoint.send_udp(pending, now, <[u8]>::to_vec).unwrap();
             call.lost().unwrap();
+            check_status();
             let mut recovered = caller
                 .request(&relay, S::PacketRecover { recovery })
                 .await
@@ -1687,12 +1752,23 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
     }
     assert!(listener.routes.lookup(&fresh).is_none());
     silent(&mut listener, &fresh).await;
-    if matches!(end, EndOfGrant::Status | EndOfGrant::Loss) {
-        use std::io::Seek;
+    if matches!(
+        end,
+        EndOfGrant::Status | EndOfGrant::Loss | EndOfGrant::ReplaceListener | EndOfGrant::Standby
+    ) {
+        use std::io::{Read, Seek};
+        check_status();
+        relay.packets.cut_account(caller.account);
         drop(relay);
         running.shutdown().await.unwrap();
         (&log).rewind().unwrap();
         let summary: serde_json::Value = serde_json::from_reader(log).unwrap();
+        check_private(&summary.to_string());
+        diagnostics.rewind().unwrap();
+        let mut text = String::new();
+        diagnostics.read_to_string(&mut text).unwrap();
+        assert!(text.contains("capturing relay diagnostics"));
+        check_private(&text);
         assert_eq!(summary.as_object().unwrap().len(), 8);
         assert!(summary.get("account").is_none());
         for side in ["joining", "serving"] {
@@ -1703,12 +1779,23 @@ async fn exercise_listener(bind: &str, end: EndOfGrant) {
             assert!(leg["carrier"].is_string());
         }
         assert!(!summary.to_string().contains(&addr.ip().to_string()));
-        let (carrier, changes) = if matches!(end, EndOfGrant::Status) {
-            ("udp", 1)
-        } else {
-            ("websocket", 3)
-        };
-        assert_eq!(summary["joining"]["carrier"], carrier);
-        assert_eq!(summary["joining"]["carrier_changes"], changes);
+        match end {
+            EndOfGrant::Status => {
+                assert_eq!(summary["joining"]["carrier"], "udp");
+                assert_eq!(summary["joining"]["carrier_changes"], 1);
+            }
+            EndOfGrant::Loss => {
+                assert_eq!(summary["joining"]["carrier"], "websocket");
+                assert_eq!(summary["joining"]["carrier_changes"], 3);
+            }
+            EndOfGrant::Standby => {
+                assert_eq!(summary["joining"]["carrier_changes"], 0);
+                assert_eq!(summary["joining"]["bytes_sent"], 0);
+            }
+            EndOfGrant::ReplaceListener => {
+                assert!(summary["joining"]["carrier_changes"].as_u64().unwrap() >= 1)
+            }
+            _ => unreachable!(),
+        }
     }
 }

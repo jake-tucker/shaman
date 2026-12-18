@@ -13,6 +13,7 @@ impl crate::RunningRelay {
         tls: Arc<rustls::ServerConfig>,
         app: Router,
         socket: tokio::net::UdpSocket,
+        use_hostname: bool,
     ) -> tokio::task::JoinHandle<()> {
         let relay = self.relay.upgrade().unwrap();
         let addr = socket.local_addr().unwrap();
@@ -20,7 +21,15 @@ impl crate::RunningRelay {
         let listener =
             crate::tls::TlsListener::new(listener, tls, Duration::from_secs(5), 4).unwrap();
         let mut udp = udp::Listener::new(socket);
-        let gateway = udp.install(&relay, addr);
+        let public = if use_hostname {
+            format!("localhost:{}", addr.port())
+        } else {
+            addr.to_string()
+        };
+        let gateway = udp.install(
+            &relay,
+            crate::validate_udp("https://relay.example.com", &public).unwrap(),
+        );
         tokio::spawn(async move {
             let _gateway = gateway;
             tokio::select! {
