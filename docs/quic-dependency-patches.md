@@ -268,7 +268,7 @@ Measured via `cargo tree --manifest-path crates/shaman-quic/Cargo.toml -e normal
 
 | Dimension | Measurement | Notes |
 | --- | --- | --- |
-| Net new crates in `crates/shaman-quic/Cargo.lock` | **+1** (`h3 v0.0.9`) | Normal dependency graph grew from **236 → 237** unique crates (`http-body-util` stays dev-only). |
+| Net new crates in `crates/shaman-quic/Cargo.lock` | **+1** (`h3 v0.0.9`) | Normal dependency graph grew from **236 → 237** unique crates (#1184); in #1185 `http-body-util`, `serde_json`, and `shaman-protocol` (all already transitive via `shaman-pairing`) became direct `[dependencies]` for `pairing` with **0** net new crates, while `shaman` stays strictly under `[dev-dependencies]`. |
 | Enabled features on `h3` | `[]` (`default-features = false`) | `tracing` and `i-implement-a-third-party-backend-and-opt-into-breaking-changes` remain off. |
 | Enabled features on `noq` / `noq-proto` | `noq`: `[bloom, ring, runtime-tokio]`; `noq-proto`: `[bloom, ring]` | Unchanged; `noq/futures-io` is **not** enabled. |
 | Newly activated transitive feature | `futures-util/io` (`futures-io v0.3.34`) | Required unconditionally by `h3 v0.0.9`; `memchr`, `fastrand`, `bytes`, `http`, `http-body`, `pin-project-lite`, `tokio`, and `tower-service` were already in `shaman-pairing`. |

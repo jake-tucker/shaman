@@ -36,10 +36,11 @@ use rustls::pki_types::ServerName;
 use serde_json::Value;
 use shaman::{
     protocol::{
-        AgentSelection, ApprovalPosture, ClaudePermissionMode, EffectiveSettings,
-        IssueInviteRequest, IssuedInvite, ModelAvailability, ModelDescriptor, ModelId,
-        PROTOCOL_FLOOR, PROTOCOL_VERSION, Peer, PeerCapability, PeerGrant, PeerGrantPreset,
-        PostureCeiling, PromptId, ProviderId, SessionError, SessionErrorCode, SessionSnapshot,
+        ACT_HEADER, AUTHOR_HEADER, ActId, AgentSelection, ApprovalPosture, Author,
+        ClaudePermissionMode, EffectiveSettings, FOR_AGENT_HEADER, IssueInviteRequest,
+        IssuedInvite, ModelAvailability, ModelDescriptor, ModelId, PROTOCOL_FLOOR,
+        PROTOCOL_VERSION, Peer, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling,
+        PromptId, ProviderId, SessionError, SessionErrorCode, SessionId, SessionSnapshot,
         SettingMutation, UpdatePeerRequest, Way,
     },
     provider::{
@@ -52,13 +53,14 @@ use shaman::{
 };
 use shaman_identity::{
     AttemptGuard, CanonicalIdentity, Fingerprint, IdentityKind, IdentitySigner, JobFailure,
-    ScheduledSigner, SignContext, Signer, SigningSchedulerConfig, SoftwareMlDsa87Signer,
-    SoftwareSigningJob, testing::deterministic_signer,
+    ScheduledSigner, Signer, SigningSchedulerConfig, SoftwareMlDsa87Signer, SoftwareSigningJob,
+    testing::deterministic_signer,
 };
 use shaman_pairing::{
-    AttemptFailure, Behind, EnrollmentPhase, EnrollmentRequest, PAIRING_PROTOCOL_HEADER,
-    PairingProtocol, PairingUpdateStreamError, RequestBody, SERVING_IDENTITY_NAME, STREAMS_AT_ONCE,
-    compression::{GZIP, decoded},
+    AttemptFailure, Behind, EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER,
+    FORWARDED_PEER_HEADER, ForwardedPeer, PAIRING_PROTOCOL_HEADER, PairingProtocol,
+    PairingUpdateStreamError, RequestBody, SERVING_IDENTITY_NAME, STREAMS_AT_ONCE, author_header,
+    compression::{Compressing, GZIP, asks_for_gzip, compressed, decoded},
     invite_v2::{InviteToken, parse_invite_v2},
     pq::{
         admission::{ServingAdmissionConfig, ServingHandshakeAdmission},
@@ -69,9 +71,9 @@ use shaman_pairing::{
 use shaman_quic::{
     CompletedQuicPeerFacts, H3BoundPeerService, H3CommitOutcome, H3ErrorCode, H3HealthCheckOutcome,
     H3Limits, H3PairingBinder, H3PairingClient, H3PairingClientConfig, H3PairingConnectError,
-    H3PairingConnection, H3PairingServer, H3PairingServerConfig, H3PairingServerHandle,
-    H3PrepareOutcome, H3RequestBody, H3StreamEvent, H3UpdatesOpenOutcome, MapRequestBody,
-    QuicAddressValidationPolicy, QuicCipherSuitePolicy, QuicTlsServerConfig,
+    H3PairingConnection, H3PairingDialTarget, H3PairingServer, H3PairingServerConfig,
+    H3PairingServerHandle, H3PrepareOutcome, H3RequestBody, H3StreamEvent, H3UpdatesOpenOutcome,
+    MapRequestBody, QuicAddressValidationPolicy, QuicCipherSuitePolicy, QuicTlsServerConfig,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -377,27 +379,21 @@ impl RealPairingHarness {
         hostname: &str,
     ) {
         let (_text, token) = self.issue_invite(grant).await;
-        let outcome = match H3PairingClient::enrol_two_phase(
-            client_ep,
-            self.server_pin,
-            client_signer,
-            self.h3_addr,
-            token,
-            Some(hostname.to_owned()),
-            SignContext::local(),
-            H3PairingClientConfig::default(),
-        )
-        .await
-        .expect("two-phase enrolment transport succeeded")
-        {
-            Ok(outcome) => outcome,
-            Err((status, failure)) => {
-                panic!(
-                    "two-phase enrolment rejected ({status}): {}",
-                    failure.message
-                )
-            }
-        };
+        let target =
+            H3PairingDialTarget::new(client_ep, self.server_pin, client_signer, self.h3_addr);
+        let outcome =
+            match H3PairingClient::enrol_two_phase(&target, token, Some(hostname.to_owned()))
+                .await
+                .expect("two-phase enrolment transport succeeded")
+            {
+                Ok(outcome) => outcome,
+                Err((status, failure)) => {
+                    panic!(
+                        "two-phase enrolment rejected ({status}): {}",
+                        failure.message
+                    )
+                }
+            };
         assert_ne!(
             outcome.prepare_connection_id, outcome.commit_connection_id,
             "Prepare and Commit must use distinct QUIC connections"
@@ -479,6 +475,18 @@ impl H2ParityClient {
         body: Bytes,
         gzip: bool,
     ) -> Response<hyper::body::Incoming> {
+        self.send_raw_with_headers(method, path, body, gzip, &[])
+            .await
+    }
+
+    async fn send_raw_with_headers(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        gzip: bool,
+        extra_headers: &[(&str, HeaderValue)],
+    ) -> Response<hyper::body::Incoming> {
         let path_and_query: PathAndQuery = path.parse().expect("valid path");
         let uri = Uri::builder()
             .scheme("https")
@@ -498,6 +506,9 @@ impl H2ParityClient {
         if gzip {
             builder = builder.header(header::ACCEPT_ENCODING, GZIP);
         }
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, value.clone());
+        }
         let req = builder.body(Full::new(body)).expect("build H2 request");
         self.sender
             .send_request(req)
@@ -512,7 +523,21 @@ impl H2ParityClient {
         body: Bytes,
         gzip: bool,
     ) -> (StatusCode, http::HeaderMap, Bytes) {
-        let resp = self.send_raw(method, path, body, gzip).await;
+        self.send_decoded_with_headers(method, path, body, gzip, &[])
+            .await
+    }
+
+    async fn send_decoded_with_headers(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        gzip: bool,
+        extra_headers: &[(&str, HeaderValue)],
+    ) -> (StatusCode, http::HeaderMap, Bytes) {
+        let resp = self
+            .send_raw_with_headers(method, path, body, gzip, extra_headers)
+            .await;
         let resp = decoded(resp);
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -537,6 +562,17 @@ async fn h3_send_decoded(
     body: Bytes,
     gzip: bool,
 ) -> (StatusCode, http::HeaderMap, Bytes) {
+    h3_send_decoded_with_headers(conn, method, path, body, gzip, &[]).await
+}
+
+async fn h3_send_decoded_with_headers(
+    conn: &H3PairingConnection,
+    method: Method,
+    path: &str,
+    body: Bytes,
+    gzip: bool,
+    extra_headers: &[(&str, HeaderValue)],
+) -> (StatusCode, http::HeaderMap, Bytes) {
     let mut builder = Request::builder().method(method).uri(path);
     if !body.is_empty() {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -546,6 +582,9 @@ async fn h3_send_decoded(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
         );
+    }
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, value.clone());
     }
     let req = builder.body(Full::new(body)).expect("build H3 request");
     let resp = conn
@@ -663,11 +702,14 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
         }
     });
 
-    let wrong_pin_err = H3PairingClient::prepare_enrolment(
+    let impostor_target = H3PairingDialTarget::new(
         &client_ep,
         harness.server_pin, // pinned to the REAL server
         &client_signer,
         impostor_addr, // dialling the impostor
+    );
+    let wrong_pin_err = H3PairingClient::prepare_enrolment(
+        &impostor_target,
         token.clone(),
         &EnrollmentRequest {
             hostname: Some("laptop-h3".to_owned()),
@@ -675,8 +717,6 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
             offer: None,
             phase: EnrollmentPhase::Prepare,
         },
-        SignContext::local(),
-        H3PairingClientConfig::default(),
     )
     .await
     .expect_err("wrong-pin impostor must fail before client disclosure");
@@ -710,18 +750,15 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
         "token must never appear in HTTP enrolment request body"
     );
 
-    let prep1 = H3PairingClient::prepare_enrolment(
+    let real_target = H3PairingDialTarget::new(
         &client_ep,
         harness.server_pin,
         &client_signer,
         harness.h3_addr,
-        token.clone(),
-        &prepare_req,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("Prepare 1 transport ok");
+    );
+    let prep1 = H3PairingClient::prepare_enrolment(&real_target, token.clone(), &prepare_req)
+        .await
+        .expect("Prepare 1 transport ok");
     let prep1_conn_id = match prep1 {
         H3PrepareOutcome::Prepared {
             response,
@@ -741,18 +778,9 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
     );
 
     // Repeating Prepare still succeeds because Prepare never spends the token.
-    let prep2 = H3PairingClient::prepare_enrolment(
-        &client_ep,
-        harness.server_pin,
-        &client_signer,
-        harness.h3_addr,
-        token.clone(),
-        &prepare_req,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("Prepare 2 transport ok");
+    let prep2 = H3PairingClient::prepare_enrolment(&real_target, token.clone(), &prepare_req)
+        .await
+        .expect("Prepare 2 transport ok");
     let prep2_conn_id = match prep2 {
         H3PrepareOutcome::Prepared { connection_id, .. } => connection_id,
         other => panic!("expected second Prepare to succeed, got {other:?}"),
@@ -766,18 +794,9 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
         offer: None,
         phase: EnrollmentPhase::Commit,
     };
-    let commit1 = H3PairingClient::commit_enrolment(
-        &client_ep,
-        harness.server_pin,
-        &client_signer,
-        harness.h3_addr,
-        token.clone(),
-        &commit_req,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("Commit 1 transport ok");
+    let commit1 = H3PairingClient::commit_enrolment(&real_target, token.clone(), &commit_req)
+        .await
+        .expect("Commit 1 transport ok");
     let commit1_conn_id = match commit1 {
         H3CommitOutcome::Committed {
             response,
@@ -802,18 +821,9 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
     assert_eq!(peers[0].name, "laptop-h3");
 
     // Replaying Commit with the already-spent token is rejected (410 Gone / InviteSpent).
-    let replay = H3PairingClient::commit_enrolment(
-        &client_ep,
-        harness.server_pin,
-        &client_signer,
-        harness.h3_addr,
-        token,
-        &commit_req,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("replay Commit transport ok (enrolled peer stays eligible for TLS)");
+    let replay = H3PairingClient::commit_enrolment(&real_target, token, &commit_req)
+        .await
+        .expect("replay Commit transport ok (enrolled peer stays eligible for TLS)");
     match replay {
         H3CommitOutcome::Rejected {
             status, failure, ..
@@ -825,19 +835,18 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
     }
 
     // 5. Protocol incompatibility checks on ordinary connections: never mark removal!
-    let peer_behind_err = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &client_signer,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default().with_protocol(PairingProtocol {
-            version: PROTOCOL_FLOOR.saturating_sub(1),
-            floor: PROTOCOL_FLOOR.saturating_sub(1),
-        }),
-    )
-    .await
-    .expect_err("peer below server floor must be refused");
+    let peer_behind_target =
+        real_target
+            .clone()
+            .with_config(
+                H3PairingClientConfig::default().with_protocol(PairingProtocol {
+                    version: PROTOCOL_FLOOR.saturating_sub(1),
+                    floor: PROTOCOL_FLOOR.saturating_sub(1),
+                }),
+            );
+    let peer_behind_err = H3PairingClient::connect_authenticated(&peer_behind_target)
+        .await
+        .expect_err("peer below server floor must be refused");
     assert!(
         matches!(
             peer_behind_err,
@@ -846,19 +855,18 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
         "expected Incompatible(Peer), got {peer_behind_err:?}"
     );
 
-    let server_behind_err = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &client_signer,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default().with_protocol(PairingProtocol {
-            version: PROTOCOL_VERSION + 10,
-            floor: PROTOCOL_VERSION + 5,
-        }),
-    )
-    .await
-    .expect_err("server below peer floor must be refused");
+    let server_behind_target =
+        real_target
+            .clone()
+            .with_config(
+                H3PairingClientConfig::default().with_protocol(PairingProtocol {
+                    version: PROTOCOL_VERSION + 10,
+                    floor: PROTOCOL_VERSION + 5,
+                }),
+            );
+    let server_behind_err = H3PairingClient::connect_authenticated(&server_behind_target)
+        .await
+        .expect_err("server below peer floor must be refused");
     assert!(
         matches!(
             server_behind_err,
@@ -868,16 +876,9 @@ async fn verified_facts_health_two_phase_enrolment_update_feed_and_no_disclosure
     );
 
     // 6. Compatible authenticated connection + GET /health + live GET /v1/pairing/updates!
-    let (conn, health) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &client_signer,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("compatible authenticated HTTP/3 connection succeeds");
+    let (conn, health) = H3PairingClient::connect_authenticated(&real_target)
+        .await
+        .expect("compatible authenticated HTTP/3 connection succeeds");
     assert_eq!(health.protocol_version, PROTOCOL_VERSION);
     assert!(harness.seam.is_peer_connected(client_pin));
 
@@ -1119,18 +1120,14 @@ async fn lost_commit_reply_submits_once_reports_outcome_unknown_and_preserves_ex
 
     let client_ep = Endpoint::client(loopback_v4()).unwrap();
     let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x22; 32]);
+    let target = H3PairingDialTarget::new(&client_ep, server_pin, &client_signer, h3_addr);
 
     // First establish an existing pairing cleanly.
     let token1 = issue_token(PeerGrantPreset::Full.grant()).await;
     let first = match H3PairingClient::enrol_two_phase(
-        &client_ep,
-        server_pin,
-        &client_signer,
-        h3_addr,
+        &target,
         token1,
         Some("existing-pairing".to_owned()),
-        SignContext::local(),
-        H3PairingClientConfig::default(),
     )
     .await
     .unwrap()
@@ -1150,14 +1147,9 @@ async fn lost_commit_reply_submits_once_reports_outcome_unknown_and_preserves_ex
     arm_drop.store(true, Ordering::Release);
 
     let second = match H3PairingClient::enrol_two_phase(
-        &client_ep,
-        server_pin,
-        &client_signer,
-        h3_addr,
+        &target,
         token2.clone(),
         Some(provisional_label.clone()),
-        SignContext::local(),
-        H3PairingClientConfig::default(),
     )
     .await
     .expect("enrol_two_phase returns structured OutcomeUnknown rather than retrying")
@@ -1192,24 +1184,14 @@ async fn lost_commit_reply_submits_once_reports_outcome_unknown_and_preserves_ex
     // Existing pairing remains usable on a fresh authenticated HTTP/3 connection
     // and token2 was atomically spent (reusing it fails with InviteSpent).
     arm_drop.store(false, Ordering::Release);
-    let (conn, health) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        server_pin,
-        &client_signer,
-        h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("existing pairing stays usable after uncertain Commit");
+    let (conn, health) = H3PairingClient::connect_authenticated(&target)
+        .await
+        .expect("existing pairing stays usable after uncertain Commit");
     assert_eq!(health.protocol_version, PROTOCOL_VERSION);
     conn.close(H3ErrorCode::H3_NO_ERROR, b"done");
 
     let second_attempt = H3PairingClient::commit_enrolment(
-        &client_ep,
-        server_pin,
-        &client_signer,
-        h3_addr,
+        &target,
         token2,
         &EnrollmentRequest {
             hostname: Some("retry-forbidden".to_owned()),
@@ -1217,8 +1199,6 @@ async fn lost_commit_reply_submits_once_reports_outcome_unknown_and_preserves_ex
             offer: None,
             phase: EnrollmentPhase::Commit,
         },
-        SignContext::local(),
-        H3PairingClientConfig::default(),
     )
     .await
     .unwrap();
@@ -1267,16 +1247,15 @@ async fn http2_and_http3_application_parity_compression_and_stream_cancellation(
         .await;
 
     let mut h2 = H2ParityClient::connect(harness.h2_addr, harness.server_pin, &client_signer).await;
-    let (h3, h3_health) = H3PairingClient::connect_authenticated(
+    let h3_target = H3PairingDialTarget::new(
         &client_ep,
         harness.server_pin,
         &client_signer,
         harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect("H3 authenticated connection");
+    );
+    let (h3, h3_health) = H3PairingClient::connect_authenticated(&h3_target)
+        .await
+        .expect("H3 authenticated connection");
 
     // 1. `/health` parity.
     let (h2_status, h2_headers, h2_body) = h2
@@ -1598,16 +1577,15 @@ async fn http2_and_http3_paused_and_narrowed_grants_posture_ceilings_blocked_adm
         .await;
 
     let mut h2 = H2ParityClient::connect(harness.h2_addr, harness.server_pin, &client_signer).await;
-    let (h3, _) = H3PairingClient::connect_authenticated(
+    let h3_target = H3PairingDialTarget::new(
         &client_ep,
         harness.server_pin,
         &client_signer,
         harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap();
+    );
+    let (h3, _) = H3PairingClient::connect_authenticated(&h3_target)
+        .await
+        .unwrap();
 
     // 1. Blocked administration routes, percent-encoded smuggling, loopback-only
     //    broker routes, and peer-to-remote hops MUST match across HTTP/2 and HTTP/3.
@@ -1963,16 +1941,11 @@ async fn removal_during_streaming_tombstone_401_and_serving_shutdown() {
 
     // 1. Open active HTTP/2 and HTTP/3 SSE + NDJSON update streams for peer_a.
     let mut h2_a = H2ParityClient::connect(harness.h2_addr, harness.server_pin, &peer_a).await;
-    let (h3_a, _) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &peer_a,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap();
+    let target_a =
+        H3PairingDialTarget::new(&client_ep, harness.server_pin, &peer_a, harness.h3_addr);
+    let (h3_a, _) = H3PairingClient::connect_authenticated(&target_a)
+        .await
+        .unwrap();
 
     let mut h2_sse = decoded(
         h2_a.send_raw(
@@ -2045,16 +2018,9 @@ async fn removal_during_streaming_tombstone_401_and_serving_shutdown() {
     h2_a.close();
 
     // 3. Removed peer reconnects under tombstone -> receives authenticated 401!
-    let revoked_err = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &peer_a,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect_err("removed peer must receive authenticated 401 Revoked");
+    let revoked_err = H3PairingClient::connect_authenticated(&target_a)
+        .await
+        .expect_err("removed peer must receive authenticated 401 Revoked");
     assert!(
         matches!(revoked_err, H3PairingConnectError::Revoked),
         "expected authenticated Revoked (401), got {revoked_err:?}"
@@ -2065,16 +2031,11 @@ async fn removal_during_streaming_tombstone_401_and_serving_shutdown() {
     // client never misclassifies it as authenticated 401 Revoked).
     let accepted_before_stranger = harness.h3_handle.snapshot().total_accepted;
     let failed_before_stranger = harness.h3_handle.snapshot().total_handshake_failed;
-    let stranger_err = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &stranger,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .expect_err("stranger must fail during mTLS handshake");
+    let stranger_target =
+        H3PairingDialTarget::new(&client_ep, harness.server_pin, &stranger, harness.h3_addr);
+    let stranger_err = H3PairingClient::connect_authenticated(&stranger_target)
+        .await
+        .expect_err("stranger must fail during mTLS handshake");
     assert!(
         !matches!(stranger_err, H3PairingConnectError::Revoked),
         "stranger rejection must never be classified as authenticated 401 Revoked: {stranger_err:?}"
@@ -2094,16 +2055,11 @@ async fn removal_during_streaming_tombstone_401_and_serving_shutdown() {
     harness
         .enroll_peer_over_h3(&client_ep, &peer_b, PeerGrantPreset::Full.grant(), "peer-b")
         .await;
-    let (h3_b, _) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &peer_b,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap();
+    let target_b =
+        H3PairingDialTarget::new(&client_ep, harness.server_pin, &peer_b, harness.h3_addr);
+    let (h3_b, _) = H3PairingClient::connect_authenticated(&target_b)
+        .await
+        .unwrap();
     let mut b_updates = match h3_b.open_updates().await.unwrap() {
         H3UpdatesOpenOutcome::Stream(s) => s,
         _ => panic!("expected updates stream for peer_b"),
@@ -2136,16 +2092,9 @@ async fn removal_during_streaming_tombstone_401_and_serving_shutdown() {
     harness
         .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
         .await;
-    let (h3_b2, _) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &peer_b,
-        harness.h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap();
+    let (h3_b2, _) = H3PairingClient::connect_authenticated(&target_b)
+        .await
+        .unwrap();
     let mut b2_sse = decoded(
         h3_b2
             .send_pairing_request(
@@ -2203,16 +2152,10 @@ async fn removal_during_streaming_tombstone_401_and_serving_shutdown() {
         ),
     )
     .unwrap();
-    let (h3_b_withdraw, _) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        harness.server_pin,
-        &peer_b,
-        addr_w,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap();
+    let target_w = H3PairingDialTarget::new(&client_ep, harness.server_pin, &peer_b, addr_w);
+    let (h3_b_withdraw, _) = H3PairingClient::connect_authenticated(&target_w)
+        .await
+        .unwrap();
     assert_eq!(
         h3_b_withdraw.withdraw().await.unwrap(),
         StatusCode::NO_CONTENT
@@ -2412,34 +2355,22 @@ async fn gated_signer_and_shared_admission_through_real_pairing_application() {
         .unwrap();
     let token = parse_invite_v2(&issued.invite.0).unwrap().token;
 
-    let enrolled = match H3PairingClient::enrol_two_phase(
-        &client_ep,
-        server_pin,
-        &peer,
-        h3_addr,
-        token,
-        Some("gated-peer".to_owned()),
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap()
-    {
-        Ok(outcome) => outcome,
-        Err((status, failure)) => panic!("gated enrol rejected ({status}): {}", failure.message),
-    };
+    let gated_target = H3PairingDialTarget::new(&client_ep, server_pin, &peer, h3_addr);
+    let enrolled =
+        match H3PairingClient::enrol_two_phase(&gated_target, token, Some("gated-peer".to_owned()))
+            .await
+            .unwrap()
+        {
+            Ok(outcome) => outcome,
+            Err((status, failure)) => {
+                panic!("gated enrol rejected ({status}): {}", failure.message)
+            }
+        };
     assert!(matches!(enrolled.commit, H3CommitOutcome::Committed { .. }));
 
-    let (established_conn, _) = H3PairingClient::connect_authenticated(
-        &client_ep,
-        server_pin,
-        &peer,
-        h3_addr,
-        SignContext::local(),
-        H3PairingClientConfig::default(),
-    )
-    .await
-    .unwrap();
+    let (established_conn, _) = H3PairingClient::connect_authenticated(&gated_target)
+        .await
+        .unwrap();
     // Established connections hold ZERO handshake admission slots!
     assert_eq!(admission.metrics_snapshot().active_handshakes, 0);
 
@@ -2454,28 +2385,14 @@ async fn gated_signer_and_shared_admission_through_real_pairing_application() {
     let ep1 = client_ep.clone();
     let peer1 = peer.clone();
     let hs1 = tokio::spawn(async move {
-        H3PairingClient::connect_authenticated(
-            &ep1,
-            server_pin,
-            &peer1,
-            h3_addr,
-            SignContext::local(),
-            H3PairingClientConfig::default(),
-        )
-        .await
+        let target = H3PairingDialTarget::new(&ep1, server_pin, &peer1, h3_addr);
+        H3PairingClient::connect_authenticated(&target).await
     });
     let ep2 = client_ep.clone();
     let peer2 = peer.clone();
     let hs2 = tokio::spawn(async move {
-        H3PairingClient::connect_authenticated(
-            &ep2,
-            server_pin,
-            &peer2,
-            h3_addr,
-            SignContext::local(),
-            H3PairingClientConfig::default(),
-        )
-        .await
+        let target = H3PairingDialTarget::new(&ep2, server_pin, &peer2, h3_addr);
+        H3PairingClient::connect_authenticated(&target).await
     });
 
     timeout(TEST_TIMEOUT, gate.wait_entered(entered_before + 2))
@@ -2486,14 +2403,7 @@ async fn gated_signer_and_shared_admission_through_real_pairing_application() {
     // A 3rd concurrent arrival past max_handshakes=2 is shed transiently!
     let shed_res = timeout(
         TEST_TIMEOUT,
-        H3PairingClient::connect_authenticated(
-            &client_ep,
-            server_pin,
-            &peer,
-            h3_addr,
-            SignContext::local(),
-            H3PairingClientConfig::default(),
-        ),
+        H3PairingClient::connect_authenticated(&gated_target),
     )
     .await
     .expect("shed attempt resolved promptly");
@@ -2850,22 +2760,16 @@ async fn pre_validation_amplification_and_retry_through_real_pairing_application
         .unwrap();
     let token = parse_invite_v2(&issued.invite.0).unwrap().token;
 
-    let enrolled = match H3PairingClient::enrol_two_phase(
-        &cli_ep_a,
-        srv_pin,
-        &peer,
-        SIM_SERVER_ADDR,
-        token,
-        Some("amp-peer".to_owned()),
-        SignContext::local(),
-        H3PairingClientConfig::default().with_transport_config(make_transport_1200()),
-    )
-    .await
-    .unwrap()
-    {
-        Ok(outcome) => outcome,
-        Err((status, failure)) => panic!("amp enrol rejected ({status}): {}", failure.message),
-    };
+    let target_a = H3PairingDialTarget::new(&cli_ep_a, srv_pin, &peer, SIM_SERVER_ADDR)
+        .with_config(H3PairingClientConfig::default().with_transport_config(make_transport_1200()));
+    let enrolled =
+        match H3PairingClient::enrol_two_phase(&target_a, token, Some("amp-peer".to_owned()))
+            .await
+            .unwrap()
+        {
+            Ok(outcome) => outcome,
+            Err((status, failure)) => panic!("amp enrol rejected ({status}): {}", failure.message),
+        };
     assert!(matches!(enrolled.commit, H3CommitOutcome::Committed { .. }));
 
     // Verify strict 3x pre-validation anti-amplification budget was NEVER violated!
@@ -2878,16 +2782,9 @@ async fn pre_validation_amplification_and_retry_through_real_pairing_application
         assert!(g.server_pre_validation_datagrams > 0);
     }
 
-    let (conn_a, _) = H3PairingClient::connect_authenticated(
-        &cli_ep_a,
-        srv_pin,
-        &peer,
-        SIM_SERVER_ADDR,
-        SignContext::local(),
-        H3PairingClientConfig::default().with_transport_config(make_transport_1200()),
-    )
-    .await
-    .unwrap();
+    let (conn_a, _) = H3PairingClient::connect_authenticated(&target_a)
+        .await
+        .unwrap();
     let (models_status, _, _) = h3_send_decoded(
         &conn_a,
         Method::GET,
@@ -2947,16 +2844,11 @@ async fn pre_validation_amplification_and_retry_through_real_pairing_application
     )
     .unwrap();
 
-    let (conn_b, health_b) = H3PairingClient::connect_authenticated(
-        &cli_ep_b,
-        srv_pin,
-        &peer,
-        SIM_SERVER_ADDR,
-        SignContext::local(),
-        H3PairingClientConfig::default().with_transport_config(make_transport_1200()),
-    )
-    .await
-    .expect("Retry-validated connection completes /health through real pairing app");
+    let target_b = H3PairingDialTarget::new(&cli_ep_b, srv_pin, &peer, SIM_SERVER_ADDR)
+        .with_config(H3PairingClientConfig::default().with_transport_config(make_transport_1200()));
+    let (conn_b, health_b) = H3PairingClient::connect_authenticated(&target_b)
+        .await
+        .expect("Retry-validated connection completes /health through real pairing app");
     assert_eq!(health_b.protocol_version, PROTOCOL_VERSION);
     let snap_b = h3_b.snapshot();
     assert!(
@@ -3033,16 +2925,10 @@ async fn repeated_load_cancellation_bounded_memory_and_complete_cleanup() {
     const CONCURRENT_PER_WAVE: usize = 4;
 
     let run_cycle = |ep: Endpoint, pin: Fingerprint, signer: IdentitySigner, addr: SocketAddr| async move {
-        let (conn, health) = H3PairingClient::connect_authenticated(
-            &ep,
-            pin,
-            &signer,
-            addr,
-            SignContext::local(),
-            H3PairingClientConfig::default(),
-        )
-        .await
-        .expect("load connect_authenticated");
+        let target = H3PairingDialTarget::new(&ep, pin, &signer, addr);
+        let (conn, health) = H3PairingClient::connect_authenticated(&target)
+            .await
+            .expect("load connect_authenticated");
         assert_eq!(health.protocol_version, PROTOCOL_VERSION);
 
         // 1. Gzipped JSON proxy call.
@@ -3171,6 +3057,675 @@ async fn repeated_load_cancellation_bounded_memory_and_complete_cleanup() {
         );
     }
 
+    client_ep.wait_idle().await;
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Out-of-floor server is refused on Prepare BEFORE Commit so the
+//         invite token stays unspent (#1185 spec review finding)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn enrolment_refuses_out_of_floor_server_on_prepare_without_spending_token() {
+    let harness = RealPairingHarness::start("h3-prepare-floor").await;
+    let client_ep = Endpoint::client(loopback_v4()).unwrap();
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x91; 32]);
+    let peer_pin = peer.fingerprint();
+
+    let (_text, token) = harness.issue_invite(PeerGrantPreset::Full.grant()).await;
+    let accepted_before = harness.h3_handle.snapshot().total_accepted;
+
+    // Peer requires a higher protocol floor than this Serving Server speaks.
+    let future_target =
+        H3PairingDialTarget::new(&client_ep, harness.server_pin, &peer, harness.h3_addr)
+            .with_config(
+                H3PairingClientConfig::default().with_protocol(PairingProtocol {
+                    version: PROTOCOL_VERSION + 10,
+                    floor: PROTOCOL_VERSION + 5,
+                }),
+            );
+
+    let refused = H3PairingClient::enrol_two_phase(
+        &future_target,
+        token.clone(),
+        Some("future-peer".to_owned()),
+    )
+    .await
+    .expect("out-of-floor Prepare returns structured refusal");
+    match refused {
+        Err((status, failure)) => {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(failure.code, SessionErrorCode::PairingServerBehind);
+        }
+        Ok(enrolled) => {
+            panic!("enrol_two_phase must refuse out-of-floor server before Commit: {enrolled:?}")
+        }
+    }
+
+    // Only ONE connection (Prepare) was opened — Commit was never attempted!
+    assert_eq!(
+        harness.h3_handle.snapshot().total_accepted,
+        accepted_before + 1,
+        "Commit connection must never open when Prepare fails the peer's protocol floor"
+    );
+    assert!(
+        harness.list_peers().await.is_empty(),
+        "out-of-floor refusal must not enrol the peer"
+    );
+
+    // Proof the invite token was NOT spent: a compatible peer redeems the EXACT
+    // SAME token cleanly through Prepare + Commit!
+    let compatible_target =
+        H3PairingDialTarget::new(&client_ep, harness.server_pin, &peer, harness.h3_addr);
+    let enrolled = match H3PairingClient::enrol_two_phase(
+        &compatible_target,
+        token,
+        Some("compatible-peer".to_owned()),
+    )
+    .await
+    .expect("compatible enrolment transport ok")
+    {
+        Ok(outcome) => outcome,
+        Err((status, failure)) => {
+            panic!(
+                "invite token should still be unspent ({status}): {}",
+                failure.message
+            )
+        }
+    };
+    assert_ne!(
+        enrolled.prepare_connection_id,
+        enrolled.commit_connection_id
+    );
+    assert!(matches!(enrolled.commit, H3CommitOutcome::Committed { .. }));
+
+    let peers = harness.list_peers().await;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].id, peer_pin.to_hex());
+
+    client_ep.wait_idle().await;
+    harness.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Gzipped control endpoints (/health, /v1/pairing/enroll Prepare &
+//          Commit, /v1/pairing/updates, /v1/pairing/withdrawal) decode cleanly
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gzipped_control_endpoints_health_enrolment_updates_and_withdrawal_decode_cleanly() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+
+    let config = ServerConfig::new(state_dir.path(), "h3-gzip-control".to_owned())
+        .unwrap()
+        .with_config_dir(config_dir.path())
+        .with_data_dir(data_dir.path());
+    let timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(20),
+        ..ServerTimings::default()
+    }
+    .with_loopback_direct_ways();
+
+    let server = server::spawn_with_provider_and_timings(
+        config,
+        Arc::new(SyntheticProvider("claude")),
+        timings,
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for mutation in [
+        SettingMutation::ServingPort { value: Some(0) },
+        SettingMutation::ServingBindAddress {
+            value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        },
+        SettingMutation::ServingEnabled { value: Some(true) },
+    ] {
+        assert_eq!(
+            http.post(format!("{}/v1/settings", server.descriptor().base_url))
+                .bearer_auth(&server.descriptor().token)
+                .json(&mutation)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let h2_addr = server.serving_address().unwrap();
+    let seam = server.serving_transport_seam();
+    let server_signer = seam.identity_signer().await.unwrap();
+    let server_pin = server_signer.fingerprint();
+
+    /// Wraps the real Axum pairing router and gzips JSON and NDJSON control
+    /// responses whenever the client sends `Accept-Encoding: gzip`, verifying
+    /// `H3PairingClient` decodes gzip across every control endpoint.
+    #[derive(Clone)]
+    struct GzipControlService {
+        router: axum::Router,
+        gzipped_responses: Arc<AtomicUsize>,
+    }
+
+    impl Service<Request<H3RequestBody>> for GzipControlService {
+        type Response = Response<AxumBody>;
+        type Error = std::convert::Infallible;
+        type Future =
+            Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            <axum::Router as Service<Request<AxumBody>>>::poll_ready(&mut self.router, cx)
+        }
+
+        fn call(&mut self, req: Request<H3RequestBody>) -> Self::Future {
+            let wants_gzip = asks_for_gzip(req.headers());
+            let mut router = self.router.clone();
+            let gzipped_responses = Arc::clone(&self.gzipped_responses);
+            Box::pin(async move {
+                let resp = router.call(req.map(AxumBody::new)).await?;
+                if !wants_gzip || resp.status() == StatusCode::NO_CONTENT {
+                    return Ok(resp);
+                }
+                let content_type = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mode = if content_type.starts_with("application/x-ndjson") {
+                    Some(Compressing::Live)
+                } else if content_type.starts_with("application/json") {
+                    Some(Compressing::Whole)
+                } else {
+                    None
+                };
+                let Some(mode) = mode else {
+                    return Ok(resp);
+                };
+                gzipped_responses.fetch_add(1, Ordering::SeqCst);
+                let (mut parts, body) = resp.into_parts();
+                let gz_stream = compressed(mode, &mut parts.headers, body.into_data_stream());
+                Ok(Response::from_parts(
+                    parts,
+                    AxumBody::from_stream(gz_stream),
+                ))
+            })
+        }
+    }
+
+    struct GzipControlBinder {
+        seam: ServingTransportSeam,
+        gzipped_responses: Arc<AtomicUsize>,
+    }
+
+    impl H3PairingBinder for GzipControlBinder {
+        type Service = GzipControlService;
+        type ResBody = AxumBody;
+
+        fn bind_peer(&self, facts: CompletedQuicPeerFacts) -> H3BoundPeerService<Self::Service> {
+            let verified = VerifiedPeerFacts::new(
+                facts.peer_identity().clone(),
+                facts.enrollment_token().cloned(),
+                facts.arrived_via_wsl(),
+            );
+            let (router, cut, activity) = self.seam.bind_connection(verified).into_parts();
+            H3BoundPeerService::new(
+                GzipControlService {
+                    router,
+                    gzipped_responses: Arc::clone(&self.gzipped_responses),
+                },
+                Box::pin(async move { cut.revoked().await }),
+                Box::new(activity),
+            )
+        }
+    }
+
+    let gzipped_responses = Arc::new(AtomicUsize::new(0));
+    let tls_config = QuicTlsServerConfig::new(
+        &server_signer,
+        seam.client_eligibility(),
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+    let endpoint =
+        Endpoint::server(tls_config.clone().into_noq_server_config(), loopback_v4()).unwrap();
+    let h3_addr = endpoint.local_addr().unwrap();
+    let h3_handle = H3PairingServer::start(
+        endpoint,
+        tls_config,
+        ServingHandshakeAdmission::new(ServingAdmissionConfig::default()),
+        Arc::new(GzipControlBinder {
+            seam: seam.clone(),
+            gzipped_responses: Arc::clone(&gzipped_responses),
+        }),
+        H3PairingServerConfig::default().with_limits(
+            H3Limits::default().with_graceful_shutdown_timeout(Duration::from_millis(50)),
+        ),
+    )
+    .unwrap();
+
+    let issued: IssuedInvite = http
+        .post(format!(
+            "{}/v1/pairing/invites",
+            server.descriptor().base_url
+        ))
+        .bearer_auth(&server.descriptor().token)
+        .json(
+            &IssueInviteRequest::offering(vec![Way::Direct(h2_addr)])
+                .granting(PeerGrantPreset::Full.grant()),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = parse_invite_v2(&issued.invite.0).unwrap().token;
+
+    let client_ep = Endpoint::client(loopback_v4()).unwrap();
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x92; 32]);
+    let peer_pin = peer.fingerprint();
+    let target = H3PairingDialTarget::new(&client_ep, server_pin, &peer, h3_addr);
+
+    // 1. Gzipped Prepare + Commit both decode cleanly!
+    let enrolled =
+        match H3PairingClient::enrol_two_phase(&target, token, Some("gzip-ctrl-peer".to_owned()))
+            .await
+            .expect("gzipped two-phase enrolment transport ok")
+        {
+            Ok(outcome) => outcome,
+            Err((status, failure)) => {
+                panic!("gzipped enrolment rejected ({status}): {}", failure.message)
+            }
+        };
+    assert!(matches!(enrolled.commit, H3CommitOutcome::Committed { .. }));
+    assert_eq!(
+        gzipped_responses.load(Ordering::SeqCst),
+        2,
+        "both Prepare and Commit answers were gzipped on the wire"
+    );
+
+    // 2. Gzipped /health decodes cleanly!
+    let (conn, health) = H3PairingClient::connect_authenticated(&target)
+        .await
+        .expect("gzipped /health decodes cleanly");
+    assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(gzipped_responses.load(Ordering::SeqCst), 3);
+
+    // 3. Gzipped live /v1/pairing/updates NDJSON stream decodes cleanly across
+    //    initial snapshot and live grant mutation!
+    let mut updates = match conn.open_updates().await.expect("open gzipped updates") {
+        H3UpdatesOpenOutcome::Stream(s) => s,
+        _ => panic!("expected gzipped updates stream"),
+    };
+    let initial = timeout(TEST_TIMEOUT, updates.next())
+        .await
+        .expect("initial gzipped update arrived")
+        .expect("valid gzipped PairingUpdate");
+    assert!(
+        initial
+            .grant
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.contains(&PeerCapability::SessionsOperate))
+    );
+    assert_eq!(gzipped_responses.load(Ordering::SeqCst), 4);
+
+    assert_eq!(
+        http.patch(format!(
+            "{}/v1/pairing/peers/{}",
+            server.descriptor().base_url,
+            peer_pin.to_hex()
+        ))
+        .bearer_auth(&server.descriptor().token)
+        .json(&UpdatePeerRequest::holding([PeerCapability::SessionsRead]))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+    let updated = timeout(TEST_TIMEOUT, updates.next())
+        .await
+        .expect("live gzipped update arrived")
+        .expect("valid live gzipped PairingUpdate");
+    assert_eq!(
+        updated.grant.capabilities,
+        Some(vec![PeerCapability::SessionsRead])
+    );
+    drop(updates);
+
+    // 4. Withdrawal (204 No Content) succeeds cleanly!
+    assert_eq!(conn.withdraw().await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Revoked
+    );
+
+    conn.close(H3ErrorCode::H3_NO_ERROR, b"done");
+    client_ep.wait_idle().await;
+    h3_handle.shutdown_graceful().await;
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: HTTP/2 vs HTTP/3 attribution parity (forged proof/peer stripping,
+//          sidekick agents:remote gating, PeerSidekick server vouching, and
+//          non-author route refusal)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn http2_and_http3_attribution_parity_forged_headers_and_sidekick_gating() {
+    let harness = RealPairingHarness::start("h3-attribution").await;
+    let client_ep = Endpoint::client(loopback_v4()).unwrap();
+    let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x93; 32]);
+    let client_pin = client_signer.fingerprint();
+
+    // Start with Operate (has SessionsOperate, lacks AgentsRemote, ceiling Routine).
+    harness
+        .enroll_peer_over_h3(
+            &client_ep,
+            &client_signer,
+            PeerGrantPreset::Operate.grant(),
+            "attrib-peer",
+        )
+        .await;
+
+    let mut h2 = H2ParityClient::connect(harness.h2_addr, harness.server_pin, &client_signer).await;
+    let h3_target = H3PairingDialTarget::new(
+        &client_ep,
+        harness.server_pin,
+        &client_signer,
+        harness.h3_addr,
+    );
+    let (h3, _) = H3PairingClient::connect_authenticated(&h3_target)
+        .await
+        .unwrap();
+
+    // Create a Session as the user (no author header).
+    let create_body = Bytes::from(
+        serde_json::to_vec(&harness.create_session_body(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }))
+        .unwrap(),
+    );
+    let (create_st, _, create_resp) = h3_send_decoded(
+        &h3,
+        Method::POST,
+        "/v1/pairing/proxy/v1/sessions",
+        create_body,
+        true,
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::CREATED);
+    let session: SessionSnapshot = serde_json::from_slice(&create_resp).unwrap();
+    let prompts_path = format!(
+        "/v1/pairing/proxy/v1/sessions/{}/prompts",
+        session.session.id
+    );
+    let title_path = format!("/v1/pairing/proxy/v1/sessions/{}/title", session.session.id);
+
+    // Construct forged attribution + forged forwarded-peer/proof headers.
+    let forged_author = author_header(&Author::Sidekick {
+        session_id: SessionId::new(),
+        title: "forged-local-sidekick".to_owned(),
+    });
+    let forged_peer = ForwardedPeer {
+        fingerprint: "ff".repeat(32),
+        name: "forged-unrestricted-peer".to_owned(),
+        grant: PeerGrantPreset::Full.grant(),
+    };
+    let forged_proof = HeaderValue::from_static("forged-author-proof-token");
+
+    // 1. Forged FORWARDED_PEER_HEADER / FORWARDED_AUTHOR_PROOF_HEADER cannot
+    //    bypass this peer's real Contained ceiling on either HTTP/2 or HTTP/3!
+    harness
+        .update_peer(
+            client_pin,
+            UpdatePeerRequest::reaching(PostureCeiling::Contained),
+        )
+        .await;
+    let bypass_payload = Bytes::from(
+        serde_json::to_vec(&harness.create_session_body(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::BypassPermissions,
+        }))
+        .unwrap(),
+    );
+    let forged_peer_headers = [
+        (FORWARDED_PEER_HEADER, forged_peer.header()),
+        (FORWARDED_AUTHOR_PROOF_HEADER, forged_proof.clone()),
+    ];
+    let (h2_forged_st, _, h2_forged_body) = h2
+        .send_decoded_with_headers(
+            Method::POST,
+            "/v1/pairing/proxy/v1/sessions",
+            bypass_payload.clone(),
+            true,
+            &forged_peer_headers,
+        )
+        .await;
+    let (h3_forged_st, _, h3_forged_body) = h3_send_decoded_with_headers(
+        &h3,
+        Method::POST,
+        "/v1/pairing/proxy/v1/sessions",
+        bypass_payload,
+        true,
+        &forged_peer_headers,
+    )
+    .await;
+    assert_eq!(h2_forged_st, StatusCode::FORBIDDEN);
+    assert_eq!(h3_forged_st, StatusCode::FORBIDDEN);
+    let h2_forged_err: SessionError = serde_json::from_slice(&h2_forged_body).unwrap();
+    let h3_forged_err: SessionError = serde_json::from_slice(&h3_forged_body).unwrap();
+    assert_eq!(
+        h2_forged_err.code,
+        SessionErrorCode::PeerPostureCeilingExceeded
+    );
+    assert_eq!(
+        h3_forged_err.code,
+        SessionErrorCode::PeerPostureCeilingExceeded
+    );
+    assert_eq!(
+        h2_forged_err.posture_ceiling,
+        Some(PostureCeiling::Contained)
+    );
+    assert_eq!(
+        h3_forged_err.posture_ceiling,
+        Some(PostureCeiling::Contained)
+    );
+
+    // 2. Without `agents:remote`, both AUTHOR_HEADER on a sidekick act AND
+    //    FOR_AGENT_HEADER on a mutating route are refused with 403
+    //    PeerCapabilityRequired(AgentsRemote) identically on HTTP/2 and HTTP/3!
+    let make_prompt_body = |text: &str| {
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "prompt": {
+                    "id": PromptId::new(),
+                    "text": text,
+                    "skill_invocations": [],
+                    "attachments": [],
+                },
+                "delivery": "queue",
+            }))
+            .unwrap(),
+        )
+    };
+    let sidekick_headers = [
+        (AUTHOR_HEADER, forged_author.clone()),
+        (FORWARDED_AUTHOR_PROOF_HEADER, forged_proof.clone()),
+        (FORWARDED_PEER_HEADER, forged_peer.header()),
+    ];
+    let (h2_no_agent_st, _, h2_no_agent_body) = h2
+        .send_decoded_with_headers(
+            Method::POST,
+            &prompts_path,
+            make_prompt_body("h2-denied"),
+            true,
+            &sidekick_headers,
+        )
+        .await;
+    let (h3_no_agent_st, _, h3_no_agent_body) = h3_send_decoded_with_headers(
+        &h3,
+        Method::POST,
+        &prompts_path,
+        make_prompt_body("h3-denied"),
+        true,
+        &sidekick_headers,
+    )
+    .await;
+    assert_eq!(h2_no_agent_st, StatusCode::FORBIDDEN);
+    assert_eq!(h3_no_agent_st, StatusCode::FORBIDDEN);
+    for body in [&h2_no_agent_body, &h3_no_agent_body] {
+        let err: SessionError = serde_json::from_slice(body).unwrap();
+        assert_eq!(err.code, SessionErrorCode::PeerCapabilityRequired);
+        assert_eq!(err.required_capability, Some(PeerCapability::AgentsRemote));
+    }
+
+    let for_agent_headers = [(FOR_AGENT_HEADER, HeaderValue::from_static("1"))];
+    let title_body = Bytes::from(r#"{"title":"for-agent-denied"}"#);
+    let (h2_fa_st, _, h2_fa_body) = h2
+        .send_decoded_with_headers(
+            Method::POST,
+            &title_path,
+            title_body.clone(),
+            true,
+            &for_agent_headers,
+        )
+        .await;
+    let (h3_fa_st, _, h3_fa_body) = h3_send_decoded_with_headers(
+        &h3,
+        Method::POST,
+        &title_path,
+        title_body,
+        true,
+        &for_agent_headers,
+    )
+    .await;
+    assert_eq!(h2_fa_st, StatusCode::FORBIDDEN);
+    assert_eq!(h3_fa_st, StatusCode::FORBIDDEN);
+    for body in [&h2_fa_body, &h3_fa_body] {
+        let err: SessionError = serde_json::from_slice(body).unwrap();
+        assert_eq!(err.code, SessionErrorCode::PeerCapabilityRequired);
+        assert_eq!(err.required_capability, Some(PeerCapability::AgentsRemote));
+    }
+
+    // 3. Grant `AgentsRemote` (Full):
+    //    - Forged AUTHOR_HEADER + forged proof on `/prompts` is rewritten by
+    //      the server to `Author::PeerSidekick { peer: "attrib-peer",
+    //      fingerprint: client_pin, act: Some(act_id) }` on BOTH HTTP/2 and HTTP/3!
+    //    - AUTHOR_HEADER on a route that does NOT take an author (`/title`) is
+    //      refused with 400 InvalidCommand identically on BOTH HTTP/2 and HTTP/3!
+    harness
+        .update_peer(client_pin, UpdatePeerRequest::holding(PeerCapability::ALL))
+        .await;
+
+    let act_h2 = ActId::from_uuid(uuid::Uuid::new_v4());
+    let act_h3 = ActId::from_uuid(uuid::Uuid::new_v4());
+    let h2_headers = [
+        (AUTHOR_HEADER, forged_author.clone()),
+        (
+            ACT_HEADER,
+            HeaderValue::from_str(&act_h2.to_string()).unwrap(),
+        ),
+        (FORWARDED_AUTHOR_PROOF_HEADER, forged_proof.clone()),
+        (FORWARDED_PEER_HEADER, forged_peer.header()),
+    ];
+    let h3_headers = [
+        (AUTHOR_HEADER, forged_author.clone()),
+        (
+            ACT_HEADER,
+            HeaderValue::from_str(&act_h3.to_string()).unwrap(),
+        ),
+        (FORWARDED_AUTHOR_PROOF_HEADER, forged_proof.clone()),
+        (FORWARDED_PEER_HEADER, forged_peer.header()),
+    ];
+
+    let (h2_admit_st, _, _) = h2
+        .send_decoded_with_headers(
+            Method::POST,
+            &prompts_path,
+            make_prompt_body("h2-attributed-prompt"),
+            true,
+            &h2_headers,
+        )
+        .await;
+    let (h3_admit_st, _, _) = h3_send_decoded_with_headers(
+        &h3,
+        Method::POST,
+        &prompts_path,
+        make_prompt_body("h3-attributed-prompt"),
+        true,
+        &h3_headers,
+    )
+    .await;
+    assert_eq!(h2_admit_st, StatusCode::CREATED);
+    assert_eq!(h3_admit_st, StatusCode::CREATED);
+
+    // Read the Session back and verify BOTH prompts carry server-vouched
+    // `Author::PeerSidekick` naming the authenticated TLS peer (never the
+    // forged Author::Sidekick or forged ForwardedPeer)!
+    let session_path = format!("/v1/pairing/proxy/v1/sessions/{}", session.session.id);
+    let (get_st, _, get_body) =
+        h3_send_decoded(&h3, Method::GET, &session_path, Bytes::new(), true).await;
+    assert_eq!(get_st, StatusCode::OK);
+    let updated_session: SessionSnapshot = serde_json::from_slice(&get_body).unwrap();
+    let expected_h2_author = Author::PeerSidekick {
+        peer: "attrib-peer".to_owned(),
+        fingerprint: client_pin.to_hex(),
+        act: Some(act_h2),
+    };
+    let expected_h3_author = Author::PeerSidekick {
+        peer: "attrib-peer".to_owned(),
+        fingerprint: client_pin.to_hex(),
+        act: Some(act_h3),
+    };
+    let h2_prompt = updated_session
+        .prompts
+        .iter()
+        .find(|p| p.text == "h2-attributed-prompt")
+        .expect("H2 attributed prompt recorded");
+    let h3_prompt = updated_session
+        .prompts
+        .iter()
+        .find(|p| p.text == "h3-attributed-prompt")
+        .expect("H3 attributed prompt recorded");
+    assert_eq!(h2_prompt.author.as_ref(), Some(&expected_h2_author));
+    assert_eq!(h3_prompt.author.as_ref(), Some(&expected_h3_author));
+
+    // AUTHOR_HEADER on a route that does not take an author (/title) is refused
+    // with 400 InvalidCommand identically on HTTP/2 and HTTP/3.
+    let bad_author_headers = [(AUTHOR_HEADER, forged_author)];
+    let title_body2 = Bytes::from(r#"{"title":"bad-author-route"}"#);
+    let (h2_bad_st, _, h2_bad_body) = h2
+        .send_decoded_with_headers(
+            Method::POST,
+            &title_path,
+            title_body2.clone(),
+            true,
+            &bad_author_headers,
+        )
+        .await;
+    let (h3_bad_st, _, h3_bad_body) = h3_send_decoded_with_headers(
+        &h3,
+        Method::POST,
+        &title_path,
+        title_body2,
+        true,
+        &bad_author_headers,
+    )
+    .await;
+    assert_eq!(h2_bad_st, StatusCode::BAD_REQUEST);
+    assert_eq!(h3_bad_st, StatusCode::BAD_REQUEST);
+    for body in [&h2_bad_body, &h3_bad_body] {
+        let err: SessionError = serde_json::from_slice(body).unwrap();
+        assert_eq!(err.code, SessionErrorCode::InvalidCommand);
+    }
+
+    h3.close(H3ErrorCode::H3_NO_ERROR, b"done");
+    h2.close();
     client_ep.wait_idle().await;
     harness.shutdown().await;
 }

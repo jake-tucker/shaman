@@ -47,9 +47,9 @@ pub use multipath::{
 pub use pairing::{
     H3BoundPeerService, H3CommitOutcome, H3EnrollmentError, H3HealthCheckOutcome,
     H3PairingAnswerBody, H3PairingBinder, H3PairingClient, H3PairingClientConfig,
-    H3PairingClientError, H3PairingConnectError, H3PairingConnection, H3PairingServer,
-    H3PairingServerConfig, H3PairingServerHandle, H3PairingServerSnapshot, H3PrepareOutcome,
-    H3TwoPhaseEnrollment, H3Unanswered, H3UpdatesOpenOutcome, MapRequestBody,
+    H3PairingClientError, H3PairingConnectError, H3PairingConnection, H3PairingDialTarget,
+    H3PairingServer, H3PairingServerConfig, H3PairingServerHandle, H3PairingServerSnapshot,
+    H3PrepareOutcome, H3TwoPhaseEnrollment, H3Unanswered, H3UpdatesOpenOutcome, MapRequestBody,
 };
 pub use tls::{
     QuicCipherSuitePolicy, QuicHandshakeData, QuicOpeningFlightPadding, QuicPinnedClient,

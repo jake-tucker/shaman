@@ -8,12 +8,32 @@
 mod client;
 mod server;
 
+use std::sync::Arc;
+
+use crate::http3::{H3ConfigError, H3Limits};
+
 pub use client::{
     H3CommitOutcome, H3EnrollmentError, H3HealthCheckOutcome, H3PairingAnswerBody, H3PairingClient,
     H3PairingClientConfig, H3PairingClientError, H3PairingConnectError, H3PairingConnection,
-    H3PrepareOutcome, H3TwoPhaseEnrollment, H3Unanswered, H3UpdatesOpenOutcome,
+    H3PairingDialTarget, H3PrepareOutcome, H3TwoPhaseEnrollment, H3Unanswered,
+    H3UpdatesOpenOutcome,
 };
 pub use server::{
     H3BoundPeerService, H3PairingBinder, H3PairingServer, H3PairingServerConfig,
     H3PairingServerHandle, H3PairingServerSnapshot, MapRequestBody,
 };
+
+pub(crate) fn resolve_transport_config(
+    limits: &H3Limits,
+    custom: Option<Arc<noq::TransportConfig>>,
+) -> Result<Arc<noq::TransportConfig>, H3ConfigError> {
+    limits.validate()?;
+    match custom {
+        Some(custom) => Ok(custom),
+        None => {
+            let mut tc = noq::TransportConfig::default();
+            limits.apply_to_transport_config(&mut tc)?;
+            Ok(Arc::new(tc))
+        }
+    }
+}
