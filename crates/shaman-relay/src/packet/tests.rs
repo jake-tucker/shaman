@@ -77,8 +77,12 @@ impl Device {
         role: Role,
     ) -> Result<Proven<'a>, Refusal> {
         let (opening, hello) = Opening::start(&self.signer, ADDRESS, true);
-        let (challenge, reply) =
-            relay.packet_challenge(hint, Some(&self.signer.fingerprint().to_hex()), &hello)?;
+        let (challenge, reply) = relay.packet_challenge(
+            "192.0.2.1".parse().unwrap(),
+            hint,
+            Some(&self.signer.fingerprint().to_hex()),
+            &hello,
+        )?;
         let (pending, proof) = opening.answer(&reply, &SignContext::local()).await.unwrap();
         let (socket, reply) = challenge.prove(proof, role).await?;
         assert!(pending.finish(&reply).unwrap().packets());
@@ -363,6 +367,48 @@ async fn a_lapsed_shard_cuts_even_queued_replies_without_disturbing_another_acco
 }
 
 #[tokio::test]
+async fn account_lapse_records_a_cut_for_each_active_or_recovering_association() {
+    use std::io::{BufRead, BufReader, Seek};
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = tempfile::tempfile().unwrap();
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let running = start_with(&dir, 2, 2, provider, |config| {
+        config.with_connection_log(log.try_clone().unwrap())
+    })
+    .await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let _active = connect(&relay, &caller, &server, &mut wait).await;
+    let (call, _serving, _) = connect(&relay, &caller, &server, &mut wait).await;
+    call.lost().unwrap();
+    crate::admission::refuse(&relay, &relay.checks.begin("fixture", "one"))
+        .await
+        .unwrap();
+    let status = crate::status::snapshot(&relay, running.address());
+    drop(relay);
+    running.shutdown().await.unwrap();
+
+    (&log).rewind().unwrap();
+    let lines = BufReader::new(log)
+        .lines()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        let summary: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(summary["outcome"], "cut");
+    }
+    assert_eq!(status["packet_associations"], 0);
+    assert_eq!(
+        status["traffic"]["completed"],
+        serde_json::json!({"cut": 2})
+    );
+}
+
+#[tokio::test]
 async fn removal_between_proof_and_acceptance_or_recovery_rechecks_the_other_login() {
     for recovering in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -442,8 +488,11 @@ async fn lost_owners_expire_even_without_another_request() {
     let dir = tempfile::tempdir().unwrap();
     let grace = Duration::from_millis(37);
     let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let log = tempfile::tempfile().unwrap();
     let running = start_with(&dir, 1, 1, provider, |config| {
-        config.with_packet_recovery_grace(grace)
+        config
+            .with_connection_log(log.try_clone().unwrap())
+            .with_packet_recovery_grace(grace)
     })
     .await;
     let relay = running.relay.upgrade().unwrap();
@@ -458,7 +507,32 @@ async fn lost_owners_expire_even_without_another_request() {
     assert!(serving.next().now_or_never().is_none());
     assert!(serving.next().await.is_none());
     assert!(start.elapsed() >= grace && start.elapsed() <= grace + Duration::from_millis(2));
-    assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+    tokio::time::resume();
+    drop(relay);
+    let metrics = running.workload_metrics().unwrap();
+    let status: serde_json::Value = serde_json::from_str(
+        &crate::status(&dir.path().join("relay.db"), true)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status["traffic"]["completed"]["recovery_expired"], 1);
+    running.shutdown().await.unwrap();
+    use std::io::Seek;
+    (&log).rewind().unwrap();
+    let summary: serde_json::Value = serde_json::from_reader(log).unwrap();
+    assert_eq!(summary["kind"], "packet");
+    assert_eq!(summary["outcome"], "recovery_expired");
+    assert_eq!(summary.as_object().unwrap().len(), 8);
+    assert_eq!(
+        summary["joining"],
+        serde_json::json!({"bytes_sent":0,"carrier":"disconnected","carrier_changes":1})
+    );
+    assert_eq!(
+        summary["serving"],
+        serde_json::json!({"bytes_sent":0,"carrier":"websocket","carrier_changes":0})
+    );
+    assert_eq!(metrics.active_joins, 0);
 }
 
 #[tokio::test]
@@ -524,7 +598,12 @@ async fn wrong_routing_headers_cost_no_verification_and_full_workers_shed_packet
     let (_, hello) = Opening::start(&caller.signer, ADDRESS, true);
     assert_eq!(
         relay
-            .packet_challenge(caller.account, Some(&"0".repeat(64)), &hello)
+            .packet_challenge(
+                "192.0.2.1".parse().unwrap(),
+                caller.account,
+                Some(&"0".repeat(64)),
+                &hello
+            )
             .err(),
         Some(Refusal::Unexpected)
     );
@@ -676,6 +755,7 @@ async fn malformed_proofs_never_reach_the_verification_queue() {
     ] {
         let (challenge, _) = relay
             .packet_challenge(
+                "192.0.2.1".parse().unwrap(),
                 device.account,
                 Some(&device.signer.fingerprint().to_hex()),
                 &hello,
@@ -803,4 +883,57 @@ async fn losing_a_leg_discards_both_backlogs_and_fences_the_old_writer() {
     drop(accepted);
     assert!(fresh.forward(&[6]).is_err());
     assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+}
+
+#[tokio::test]
+async fn packet_accounting_survives_recovery_without_logging_the_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = tempfile::tempfile().unwrap();
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let running = start_with(&dir, 1, 1, provider, |config| {
+        config
+            .with_connection_log(log.try_clone().unwrap())
+            .with_connection_log_mode(crate::config::ConnectionLogMode::Identified)
+    })
+    .await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "fixture-user").await;
+    let server = Device::login(&relay, 2, "fixture-user").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, serving, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+    call.forwarded(recovery.association, 1200);
+    call.lost().unwrap();
+    let status = crate::status::snapshot(&relay, running.address());
+    assert_eq!(status["packet_associations"], 1);
+    assert_eq!(status["websocket_legs"]["joining"], 0);
+    assert_eq!(status["websocket_legs"]["serving"], 1);
+    assert_eq!(status["traffic"]["log_available"], 0);
+    assert_eq!(status["traffic"]["joining_bytes"], 1200);
+    assert!(!status.to_string().contains("fixture-user"));
+    let replacement = caller
+        .request(&relay, S::PacketRecover { recovery })
+        .await
+        .unwrap();
+    replacement.forwarded(recovery.association, 20);
+    serving.forwarded(recovery.association, 37);
+    assert_eq!(
+        crate::status::snapshot(&relay, running.address())["recoveries"],
+        1
+    );
+    drop(replacement);
+    drop(relay);
+    running.shutdown().await.unwrap();
+    use std::io::Seek;
+    (&log).rewind().unwrap();
+    let summary: serde_json::Value = serde_json::from_reader(log).unwrap();
+    assert_eq!(summary.as_object().unwrap().len(), 9);
+    assert_eq!(summary["account"]["username"], "fixture-user");
+    for (leg, count, changes) in [("joining", 1220, 2), ("serving", 37, 0)] {
+        let party = &summary[leg];
+        assert_eq!(party.as_object().unwrap().len(), 6);
+        assert_eq!(party["address"], "192.0.2.1");
+        assert_eq!(party["bytes_sent"], count);
+        assert_eq!(party["carrier_changes"], changes);
+        assert_eq!(party["carrier"], "websocket");
+    }
 }

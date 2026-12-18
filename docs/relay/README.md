@@ -24,6 +24,7 @@ commented example.
 - [Running it as a service](#running-it-as-a-service)
 - [Running it in a container](#running-it-in-a-container)
 - [The operator's commands](#the-operators-commands)
+- [Local status](#local-status)
 - [The connection log](#the-connection-log)
 - [Caps](#caps)
 - [Requiring a fresh login](#requiring-a-fresh-login)
@@ -244,7 +245,7 @@ upgrades and leave the connection open for as long as it lasts:
   `Shaman-Server-Fingerprint`, by which each Server names its identity key's fingerprint. The Relay refuses a
   connection that does not name it. nginx and Caddy pass on request headers unless told not to.
 - **The client's address**: the proxy names the address it forwards for in `X-Forwarded-For`, and you name the
-  proxy in `trusted_proxies`, so [the connection log](#the-connection-log) names each Server's own address. The
+  proxy in `trusted_proxies`, so [the identified connection log](#the-connection-log) names each Server's own address. The
   Relay believes the header from the proxies you name and from nothing else, so a Server cannot forge it.
 
 **nginx** (built against OpenSSL 3.5+ or BoringSSL for `X25519MLKEM768` on `unstable-2`):
@@ -509,21 +510,58 @@ To keep someone out, take them out of the rules — or out of the organization.
 Exit status: 0 when the command did as asked; 1 when it could not, saying why on standard error; 2 when its command
 line cannot be read; 3 when a removal was made but the running Relay did not confirm the cut in time.
 
-## The connection log
+## Local status
 
-The Relay writes one JSON line to standard output for each connection it joins, once the connection ends:
+Run these commands as the user running the relay, with the same database path or configuration.
 
-```json
-{"event":"joined_connection","start":"2026-10-04T09:30:00.000Z","end":"2026-10-04T09:41:12.345Z","account":{"id":1,"provider":"github","subject":"583231","username":"octocat"},"joining":{"fingerprint":"9f86…","hostname":"laptop","address":"203.0.113.7","bytes_sent":1832},"serving":{"fingerprint":"60303…","hostname":"workstation","address":"198.51.100.2","bytes_sent":90211}}
+```sh
+shaman-relay --config shaman-relay.toml status
+shaman-relay --config shaman-relay.toml status --json
 ```
 
-It names the Account, and for each Server — `joining` asked to be joined, `serving` Serves through the Relay — its
-identity key's fingerprint, the hostname it reported as it logged in, its network address, and the bytes it sent
-that the Relay passed on. It never holds anything a connection carried, which the Relay cannot read. The Relay keeps no history of connections in its database: ship standard output wherever you keep
-logs. Its own diagnostics go to standard error; `RUST_LOG` sets how much it says there (`info` unless set).
+Each request reads one process. Run it on each shard to see that shard's load. The command uses a
+local Windows named pipe restricted to the relay user, or a mode 0600 Unix socket beside the database with
+peer user checks. For long Unix paths the socket falls back to `/tmp` which must then be shared. Both processes must share the local IPC namespace. There is no HTTP metrics
+route. A stopped or inaccessible relay returns exit code 1. Status reads no account rows and keeps
+no snapshots.
 
-The address is the Server's own only where [`trusted_proxies`](configuration.md#trusted_proxies) names the reverse
-proxy in front of the Relay; otherwise it is the proxy's.
+The listener and public address describe this relay. Byte joins, packet associations, pending packet
+requests, recovering legs and WebSocket legs are current counts. A recovering leg keeps its place
+but has no usable carrier. Recoveries, forwarded bytes by sender,
+completed joins by outcome and refusals accumulate since startup.
+Log slots cover reservations and queued lines. JSON also includes capacity limits, peak counts,
+proof verification and queue timings under `pressure`. Counters can change during a read.
+UDP validation and fallback are disabled while only WebSocket is available. The live
+`unstable-2` listener accepts byte joins only. The relay cannot tell whether a quiet association
+is a validated backup or whether an end-to-end path works.
+
+## The connection log
+
+**Upgrade change.** Existing configurations now default to `connection_log = "anonymous"`.
+If your audit tooling requires attribution, explicitly set `connection_log = "identified"`
+or pass `--connection-log identified` to `run`. Check your log parser before upgrading.
+
+Each completed join, even an idle one, produces one JSON line on standard output.
+
+```json
+{"event":"joined_connection","start":"2026-10-04T09:30:00.000Z","end":"2026-10-04T09:30:01.345Z","duration_ms":1345,"kind":"byte","outcome":"closed","joining":{"carrier":"websocket","carrier_changes":0,"bytes_sent":1832},"serving":{"carrier":"websocket","carrier_changes":0,"bytes_sent":90211}}
+```
+
+Times are UTC and duration uses a monotonic clock. Counts cover whole frames passed on from each
+side. Byte and packet joins share the summary. Each leg reports its last carrier and a count of
+changes, including loss and recovery. Outcomes distinguish closure, access cuts, interruption,
+transport errors, protocol errors, send timeouts and recovery expiry.
+
+Identified mode adds the previous account fields (id, provider, subject and username) and each
+server's fingerprint, hostname and initial WebSocket source address. Only a proxy named in
+[`trusted_proxies`](configuration.md#trusted_proxies) can supply the original address.
+Audit strings are limited to 512 UTF-8 bytes each. Neither mode records candidates, reflected
+addresses, credentials or what a join carried.
+
+Even anonymous timing, volume and carrier changes can correlate activity with proxy logs and other
+observations. Limit access and set retention and rotation for both output streams, including
+journals, container logs and exported copies. Diagnostics go to standard error (`RUST_LOG` defaults
+to `info`). The account database stores neither live state nor connection history.
 
 Whatever reads standard output must keep up. If it stops taking lines in, the Relay goes on carrying the connections
 it has but refuses new joins once the log has fallen far behind, until it catches up. If writing to standard output
