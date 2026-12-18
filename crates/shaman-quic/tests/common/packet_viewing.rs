@@ -1,8 +1,8 @@
 //! Phone viewing through the real redeemer, QUIC scheduler and two WebSockets.
 use super::{packet_fixture::PacketFixture, *};
 use shaman_pairing::{
-    Carrier, ConnectionCheckOrReplaceOutcome, DirectAddressPolicy, GivenIdentity, IdentityMaterial,
-    Redeemer, RedeemerTimings, StoredRemote,
+    Carrier, ConnectionCheckOrReplaceOutcome, CustomCarrier, DirectAddressPolicy, GivenIdentity,
+    IdentityMaterial, Redeemer, RedeemerTimings, StoredRemote,
     pq::AuthenticatedServerConnection,
     relay::{PacketDialer, v2::PqDialer},
 };
@@ -208,7 +208,8 @@ async fn phone(scenario: Scenario) {
         &harness.server_pin,
     )
     .unwrap();
-    let mut standing = Carrier::from_custom(DirectH3Carrier::new(conn.clone()), facts);
+    let carrier = DirectH3Carrier::new(conn.clone());
+    let mut standing = Carrier::from_custom(carrier.clone(), facts);
     standing.verified_health = Some(Arc::new(health));
     pairing.over(&way).install_standing(standing);
     let device = Arc::new(DeviceVisibility::new());
@@ -273,8 +274,16 @@ async fn phone(scenario: Scenario) {
         }
         assert!(!action.is_finished());
         wifi.send_replace(false);
+        let changed = std::time::Instant::now();
         let generation = redeemer.note_network_change();
         assert!(backup().is_some());
+        if !lose_both {
+            // Force the viewing task to prove the survivor before the
+            // recovery task starts. This response belongs to the new network.
+            while !carrier.backup_answered_since(changed) {
+                sleep(Duration::from_millis(2)).await;
+            }
+        }
         let started = Instant::now();
         let promote_after = if lose_both {
             // Force the fresh-dial decision before the scheduler can
