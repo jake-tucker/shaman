@@ -98,10 +98,12 @@ impl Listener {
     }
 
     pub(super) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        self.next.connect().await?;
-        // Keep the pipe name claimed across connections.
+        let connected = self.next.connect().await;
+        // A client may close before ConnectNamedPipe completes. Replace
+        // even a broken instance while keeping the pipe name claimed.
         let next = pipe(&self.path, &self.user, false)?;
-        Ok(std::mem::replace(&mut self.next, next))
+        let client = std::mem::replace(&mut self.next, next);
+        connected.map(|()| client)
     }
 }
 

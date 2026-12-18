@@ -365,6 +365,48 @@ async fn a_lapsed_shard_cuts_even_queued_replies_without_disturbing_another_acco
 }
 
 #[tokio::test]
+async fn account_lapse_records_a_cut_for_each_active_or_recovering_association() {
+    use std::io::{BufRead, BufReader, Seek};
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = tempfile::tempfile().unwrap();
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let running = start_with(&dir, 2, 2, provider, |config| {
+        config.with_connection_log(log.try_clone().unwrap())
+    })
+    .await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let _active = connect(&relay, &caller, &server, &mut wait).await;
+    let (call, _serving, _) = connect(&relay, &caller, &server, &mut wait).await;
+    call.lost().unwrap();
+    crate::admission::refuse(&relay, &relay.checks.begin("fixture", "one"))
+        .await
+        .unwrap();
+    let status = crate::status::snapshot(&relay, running.address());
+    drop(relay);
+    running.shutdown().await.unwrap();
+
+    (&log).rewind().unwrap();
+    let lines = BufReader::new(log)
+        .lines()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        let summary: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(summary["outcome"], "cut");
+    }
+    assert_eq!(status["packet_associations"], 0);
+    assert_eq!(
+        status["traffic"]["completed"],
+        serde_json::json!({"cut": 2})
+    );
+}
+
+#[tokio::test]
 async fn removal_between_proof_and_acceptance_or_recovery_rechecks_the_other_login() {
     for recovering in [false, true] {
         let dir = tempfile::tempdir().unwrap();

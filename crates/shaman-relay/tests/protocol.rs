@@ -5810,11 +5810,13 @@ async fn local_status_reports_live_traffic_without_attribution_and_disappears_on
     assert_eq!(snapshot["listen"], relay.running.address().to_string());
     let output = status(false).output().await.unwrap();
     assert!(output.status.success());
-    assert!(
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .contains("Byte joins")
+    let text = String::from_utf8(output.stdout).unwrap();
+    let heading = format!(
+        "Relay process at {} ({PUBLIC_ADDRESS})",
+        relay.running.address()
     );
+    assert_eq!(text.lines().next(), Some(heading.as_str()));
+    assert!(text.contains("Byte joins"));
     relay.running.shutdown().await.unwrap();
     assert_eq!(status(true).output().await.unwrap().status.code(), Some(1));
 }

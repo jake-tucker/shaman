@@ -599,9 +599,10 @@ pub struct RunningRelay {
     store: Store,
     /// What every connection to the Relay shares, while anything holds it.
     relay: Weak<connection::Relay>,
+    /// The local status listener, stopped before releasing the database lock.
+    status: JoinHandle<()>,
     /// The lock beside the Relay's records that says it runs on them, held
     /// until it has stopped.
-    status: JoinHandle<()>,
     _running: std::fs::File,
     /// The connection log's writer, until it has written what it owes.
     writing: connection_log::Writing,

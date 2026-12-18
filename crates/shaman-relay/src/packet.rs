@@ -228,7 +228,10 @@ impl Shards {
     }
 
     pub(crate) fn cut_account(&self, account: i64) {
-        self.0.lock().unwrap().accounts.remove(&account);
+        self.0
+            .lock()
+            .unwrap()
+            .edit(account, |shard| shard.cut(|_| true));
     }
 }
 
