@@ -101,10 +101,11 @@ Retire `patches/rustls` and remove the `rustls` line from `crates/shaman-quic/Ca
    - Stock `Connection::handle_event` and `handle_coalesced` credit `total_recvd` unconditionally—even for unauthenticated, duplicate, malformed coalesced-tail, or mismatched-remote packets—and `send_off_path_path_response` / `send_prev_path_challenge` pad to 1,200 bytes without checking unvalidated budgets.
    - Stock `pto_time_and_space` and `was_anti_amplification_blocked` test a 1-byte threshold instead of the actual minimum datagram size, and when a multi-packet post-quantum `ServerHello` loses Initial PN 0 while PN 1 is ACKed, `loss_time` shrinks `cwnd` below the in-flight ML-DSA-87 Handshake packets, starving the lost Initial retransmission because `Initial` has no remaining in-flight packets for PTO.
    - Stock `Connection` offers no way to release pre-validation send reservations when a `Transmit` fails before leaving the local sender.
+5. **Local send-stream reset cleanup for `stopped()` watchers (#1184):** In stock `noq-proto 1.7.0`, `SendStream::stopped()` returns `Ok(None)` while a locally reset stream sits in `SendState::ResetSent` awaiting `RESET_STREAM` acknowledgement, and `noq-proto` emits no `StreamEvent::Finished` when that acknowledgement arrives, preventing `noq` from clearing `State::stopped` watchers on locally reset streams.
 
 ### Exact narrow diff
 
-Only nine files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `lib.rs`, `connection/mod.rs`, `connection/paths.rs`, `connection/packet_builder.rs`, `connection/transmit_buf.rs`, `tests/util.rs`):
+Only ten files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `lib.rs`, `connection/mod.rs`, `connection/paths.rs`, `connection/packet_builder.rs`, `connection/streams/mod.rs`, `connection/transmit_buf.rs`, `tests/util.rs`):
 
 1. `patches/noq-proto/src/crypto.rs`:
    - Added `pub enum EncryptionLevel { Initial, Handshake, ApplicationData }`.
@@ -130,6 +131,8 @@ Only nine files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `l
    - Updated `handle_first_packet` to record exact pre-decrypt `wire_len` and insert Initial PN 0 into `dedup`; updated `handle_event`, `handle_coalesced`, `handle_decode`, `handle_packet`, and `process_decrypted_packet` to credit `total_recvd` only for authenticated, non-duplicate, accepted (not discarded for mismatched `remote_cid` or rejected with a `TransportError`) active-path packets matching `path.network_path`.
    - Updated `pto_time_and_space` and `was_anti_amplification_blocked` to use real minimum datagram thresholds, and updated `on_loss_detection_timeout` so a Handshake PTO probe prioritizes pending `Initial` CRYPTO frames when Initial keys and anti-amplification budget allow.
    - Added `Transmit::pre_validation_reservation` (internal `Option<NonZeroU64>` tied to `(PathId, PathData::generation)`) and re-exported `PreValidationBudget`, `Connection::pre_validation_budget`, and `Connection::on_transmit_failed` so only transmits that actually debited a specific unvalidated `PathData` generation can release that reservation (idempotently, never over-releasing uncharged off-path transmits) and re-arm loss detection after failed sends.
+7. `patches/noq-proto/src/connection/streams/mod.rs`:
+   - Updated `SendStream::stopped` to return `Err(ClosedStream)` when `SendState::ResetSent` has no peer `stop_reason`, matching the terminal state after `RESET_STREAM` is acknowledged while preserving `Ok(Some(stop_reason))` when the peer previously sent `STOP_SENDING`.
 
 ### Regression coverage
 
@@ -143,6 +146,7 @@ Covered in `crates/shaman-quic/tests/`:
 - `strategy_suite_matrix::all_16_ordered_strategy_pairs_times_both_256bit_suites_on_real_isolated_sockets`
 - All 10 tests in `suspended_signing_and_admission.rs`
 - All 14 tests in `pre_validation_budget_and_loss.rs` (3×1,200 opening target with/without Retry, 7,248-byte regression / 7,200 & 10,800 caps, eligible inner byte counting excluding relay framing/login/echo/corrupt/duplicate/spoofed, discarded mismatched-SCID & rejected `TransportError` packets, multi-`PATH_CHALLENGE` single-packet off-path credit, smaller eligible counts and changed-address migration, Retry per-arrival screening before expensive work, individual flight loss + 24-seed loss/delay/reordering + deadlock recovery, failed-send reservation release including uncharged off-path non-release on same 4-tuple and idempotency, cancellation, and real UDP loopback)
+- `h3_streams_and_cancellation::locally_reset_streams_do_not_leak_noq_stopped_watchers`
 
 ### Conditions for retiring this patch
 
@@ -169,22 +173,27 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from `crates/shaman-q
 
 1. **Async crypto polling (#1182):** In stock `noq 1.7.0`, `ConnectionDriver::poll` drives `process_conn_events`, `drive_transmit`, `drive_timer`, `forward_endpoint_events`, and `forward_app_events`, but never polls `proto::Connection` for asynchronous crypto handshake progress with the driver task's `Context`. Without polling `conn.inner.poll_crypto(now, cx)` in `ConnectionDriver::poll`, a suspended TLS signing job cannot register the connection driver's waker or advance handshake transmission/completion upon scheduler wakeup.
 2. **Failed-send reservation release and cancellation cleanup (#1183):** In stock `noq 1.7.0`, when a custom `UdpSender::poll_send` (such as a simulated or relayed packet route) returns `Poll::Ready(Err(_))`, `State::drive_transmit` propagates the error out of `ConnectionDriver`, killing the driver permanently without releasing the failed transmit's pre-validation anti-amplification reservation. Likewise, closing a connection while `buffered_transmit` is held retains an obsolete pre-close reservation instead of freeing budget for `CONNECTION_CLOSE`.
+3. **Bounded `State::stopped` watcher cleanup on locally reset streams (#1184):** In stock `noq 1.7.0`, `SendStream::stopped()` inserts an `Arc<Notify>` into `State::stopped` that is only removed on `StreamEvent::Finished`/`Stopped` or connection close, never on local `SendStream::reset()`. Locally reset streams (handler errors, header timeouts, `GOAWAY` rejections, cancelled uploads) therefore leak entries in `State::stopped` for the connection lifetime, and calling `stopped()` on an already-terminal stream inserts an orphan entry.
 
 ### Exact narrow diff
 
-Only two files are modified:
+Only three files are modified:
 
 1. `patches/noq/src/connection.rs`:
    - In `ConnectionDriver::poll`, added `let now = conn.runtime.now(); let mut keep_going = conn.inner.poll_crypto(now, cx);` immediately after `process_conn_events` and before `drive_transmit(cx)`.
    - In `State::drive_transmit`, handled `Poll::Ready(Err(e))` by calling `self.inner.on_transmit_failed(now, &t)`, logging the transient send failure, and returning `Ok(false)` so the connection driver stays alive and retransmissions progress within the restored pre-validation budget.
    - In `State::close`, released any unsent `self.buffered_transmit` via `self.inner.on_transmit_failed(now, &t)` before closing.
-   - Added `Connecting::pre_validation_budget` and `Connection::pre_validation_budget` forwarding to `proto::Connection::pre_validation_budget`.
-2. `patches/noq/src/lib.rs`:
+   - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, and `Connection::stopped_watcher_count`.
+2. `patches/noq/src/send_stream.rs`:
+   - In `SendStream::reset`, removed `self.stream` from `conn.blocked_writers` and `conn.stopped` and woke any awaiting `Stopped` futures via `notify_waiters()`.
+   - In `SendStream::stopped`, skipped inserting into `conn.stopped` when `send_stream_stopped` already reports a terminal state (`ClosedStream`, peer `Stopped`, or connection error).
+   - In `SendStream::drop`, cleaned up any residual `conn.stopped` entry on `FinishError::Stopped` or `FinishError::ClosedStream`.
+3. `patches/noq/src/lib.rs`:
    - Re-exported `proto::PreValidationBudget`.
 
 ### Regression coverage
 
-Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs` and `crates/shaman-quic/tests/pre_validation_budget_and_loss.rs`:
+Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crates/shaman-quic/tests/pre_validation_budget_and_loss.rs`, and `crates/shaman-quic/tests/h3_streams_and_cancellation.rs`:
 
 - `dependency_regression_sync_callback_stalls_endpoint_while_suspended_signing_advances`
 - `client_side_suspended_signing_preserves_established_streams_timers_and_cancellation`
@@ -200,10 +209,11 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs` and `cr
 - `live_noq_simulated_route_recovers_from_failed_sends_and_pending_backpressure`
 - `cancellation_while_unvalidated_and_backpressured_releases_reservations_and_slots`
 - `direct_udp_loopback_completes_with_3_datagram_target_2_datagram_extra_rtt_and_retry`
+- `locally_reset_streams_do_not_leak_noq_stopped_watchers`
 
 ### Conditions for retiring this patch
 
-Retire `patches/noq` and remove the `noq` line from `crates/shaman-quic/Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq` version polls asynchronous `noq-proto` crypto handshakes in `ConnectionDriver`, releases failed/cancelled pre-validation transmit reservations without terminating `ConnectionDriver`, and passes the full `shaman-quic` and Phase 2 regression suites.
+Retire `patches/noq` and remove the `noq` line from `crates/shaman-quic/Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq` version polls asynchronous `noq-proto` crypto handshakes in `ConnectionDriver`, releases failed/cancelled pre-validation transmit reservations without terminating `ConnectionDriver`, cleans up `State::stopped` entries on local `SendStream::reset` / terminal streams, and passes the full `shaman-quic` and Phase 2 regression suites.
 
 ---
 
@@ -229,7 +239,7 @@ Retire `patches/noq` and remove the `noq` line from `crates/shaman-quic/Cargo.to
 1. Replaced `quinn 0.11.7` (`features = ["futures-io"]`) and `tokio-util` (`ReusableBoxFuture`) with `noq 1.7.0` (`default-features = false`, using inherent `noq::SendStream::poll_write` and cancel-safe `noq::RecvStream::read_chunk(usize::MAX)` returning `Option<Bytes>`).
 2. Removed the unreachable `ReadError::IllegalOrderedRead` branch (ordered and unordered receive streams are distinct types in `noq`) and replaced `VarInt::from_u64(...).expect(...)` / `poll_send` panics with saturating `VarInt` conversion and `ConnectionErrorIncoming::InternalError`.
 3. Kept `noq::RecvStream` directly owned in `h3_noq::RecvStream` and polled `pin!(self.stream.read_chunk(usize::MAX)).poll(cx)` under a single-poll mutable borrow so `stop_sending(code)` transmits `STOP_SENDING(code)` immediately during pending reads.
-4. Added bidirectional unfinished-drop guards: dropping an unfinished bidirectional `h3_noq::RecvStream` emits `STOP_SENDING(H3_REQUEST_CANCELLED)` (`0x10c`) instead of code zero; dropping an unwritten bidirectional `h3_noq::SendStream` emits `RESET_STREAM(H3_REQUEST_CANCELLED)` instead of an empty `FIN`; and `http3`'s `ClientSendGuard` / `ServerSendGuard` reset any unfinished send half with `H3_REQUEST_CANCELLED` on cancellation or error.
+4. Added bidirectional unfinished-drop guards: dropping an unfinished bidirectional `h3_noq::RecvStream` emits `STOP_SENDING(H3_REQUEST_CANCELLED)` (`0x10c`) instead of code zero; dropping an unwritten or mid-frame (`!wrote_any_bytes || writing.is_some()`) bidirectional `h3_noq::SendStream` emits `RESET_STREAM(H3_REQUEST_CANCELLED)` instead of an empty or truncated-frame `FIN` (`H3_FRAME_UNEXPECTED` / `H3_FRAME_ERROR`); and `http3`'s `ClientSendGuard` / `ServerSendGuard` reset any unfinished send half with `H3_REQUEST_CANCELLED` on cancellation or error.
 5. Added a leak-free, drop-cleaned `StreamStopRegistry` recording `noq::SendStream::stopped()` per bidirectional `StreamId` so server response pumps and client upload pumps wake immediately on peer `STOP_SENDING` even while idle, and so graceful `GOAWAY` server drains wait for QUIC acknowledgement of the final response before closing.
 
 ### Measured dependency and feature costs
@@ -261,6 +271,9 @@ Covered in `crates/shaman-quic/src/h3_noq.rs`, `crates/shaman-quic/src/http3/lim
 - `h3_streams_and_cancellation::graceful_server_goaway_shutdown_drains_inflight_and_rejects_new_streams`.
 - `h3_streams_and_cancellation::abrupt_connection_close_terminates_active_streams_and_producers_promptly`.
 - `h3_streams_and_cancellation::independent_control_driver_advances_while_all_streams_stalled_and_stop_registry_cleans_up`.
+- `h3_streams_and_cancellation::graceful_goaway_drain_exits_promptly_without_lost_wakeup`.
+- `h3_streams_and_cancellation::mid_write_send_stream_drop_under_flow_control_resets_without_h3_frame_error`.
+- `h3_streams_and_cancellation::locally_reset_streams_do_not_leak_noq_stopped_watchers`.
 
 ### Conditions for retiring this maintained adaptation
 

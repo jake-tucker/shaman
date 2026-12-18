@@ -811,6 +811,14 @@ impl Connection {
             .pre_validation_budget(path_id)
     }
 
+    /// Number of send streams currently tracked in `State::stopped`.
+    pub fn stopped_watcher_count(&self) -> usize {
+        self.0
+            .lock_without_waking("stopped_watcher_count")
+            .stopped
+            .len()
+    }
+
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         self.0.lock_without_waking("stats").inner.stats()

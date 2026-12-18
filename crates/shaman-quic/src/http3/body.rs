@@ -124,6 +124,101 @@ enum RecvPhase {
     Done,
 }
 
+trait H3RecvStreamOps {
+    fn poll_recv_data_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Bytes>, h3::error::StreamError>>;
+
+    fn poll_recv_trailers_map(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<HeaderMap>, h3::error::StreamError>>;
+}
+
+impl H3RecvStreamOps for h3::client::RequestStream<h3_noq::RecvStream, Bytes> {
+    fn poll_recv_data_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Bytes>, h3::error::StreamError>> {
+        self.poll_recv_data(cx).map_ok(|opt| {
+            opt.map(|mut buf| {
+                let remaining = buf.remaining();
+                buf.copy_to_bytes(remaining)
+            })
+        })
+    }
+
+    fn poll_recv_trailers_map(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<HeaderMap>, h3::error::StreamError>> {
+        self.poll_recv_trailers(cx)
+    }
+}
+
+impl H3RecvStreamOps for h3::server::RequestStream<h3_noq::RecvStream, Bytes> {
+    fn poll_recv_data_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Bytes>, h3::error::StreamError>> {
+        self.poll_recv_data(cx).map_ok(|opt| {
+            opt.map(|mut buf| {
+                let remaining = buf.remaining();
+                buf.copy_to_bytes(remaining)
+            })
+        })
+    }
+
+    fn poll_recv_trailers_map(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<HeaderMap>, h3::error::StreamError>> {
+        self.poll_recv_trailers(cx)
+    }
+}
+
+fn poll_h3_body_frame<R: H3RecvStreamOps>(
+    recv: &mut R,
+    phase: &mut RecvPhase,
+    cx: &mut Context<'_>,
+) -> Poll<Option<Result<Frame<Bytes>, H3BodyError>>> {
+    loop {
+        match *phase {
+            RecvPhase::Data => match ready!(recv.poll_recv_data_bytes(cx)) {
+                Ok(Some(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(bytes))));
+                }
+                Ok(None) => {
+                    *phase = RecvPhase::Trailers;
+                }
+                Err(err) => {
+                    *phase = RecvPhase::Done;
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+            },
+            RecvPhase::Trailers => match ready!(recv.poll_recv_trailers_map(cx)) {
+                Ok(Some(trailers)) => {
+                    *phase = RecvPhase::Done;
+                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                }
+                Ok(None) => {
+                    *phase = RecvPhase::Done;
+                    return Poll::Ready(None);
+                }
+                Err(err) => {
+                    *phase = RecvPhase::Done;
+                    return Poll::Ready(Some(Err(err.into())));
+                }
+            },
+            RecvPhase::Done => return Poll::Ready(None),
+        }
+    }
+}
+
 /// Streaming HTTP/3 response body implementing [`http_body::Body`].
 ///
 /// Streams `DATA` chunks and trailing `HEADERS` without buffering whole bodies.
@@ -198,48 +293,13 @@ impl http_body::Body for H3ResponseBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        loop {
-            match this.phase {
-                RecvPhase::Data => match ready!(this.recv.poll_recv_data(cx)) {
-                    Ok(Some(mut buf)) => {
-                        let remaining = buf.remaining();
-                        if remaining == 0 {
-                            continue;
-                        }
-                        let bytes = buf.copy_to_bytes(remaining);
-                        return Poll::Ready(Some(Ok(Frame::data(bytes))));
-                    }
-                    Ok(None) => {
-                        this.phase = RecvPhase::Trailers;
-                    }
-                    Err(err) => {
-                        this.phase = RecvPhase::Done;
-                        if let Some(cancel) = this.upload_cancel.take() {
-                            cancel.cancel(Code::H3_REQUEST_CANCELLED);
-                        }
-                        return Poll::Ready(Some(Err(err.into())));
-                    }
-                },
-                RecvPhase::Trailers => match ready!(this.recv.poll_recv_trailers(cx)) {
-                    Ok(Some(trailers)) => {
-                        this.phase = RecvPhase::Done;
-                        return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-                    }
-                    Ok(None) => {
-                        this.phase = RecvPhase::Done;
-                        return Poll::Ready(None);
-                    }
-                    Err(err) => {
-                        this.phase = RecvPhase::Done;
-                        if let Some(cancel) = this.upload_cancel.take() {
-                            cancel.cancel(Code::H3_REQUEST_CANCELLED);
-                        }
-                        return Poll::Ready(Some(Err(err.into())));
-                    }
-                },
-                RecvPhase::Done => return Poll::Ready(None),
-            }
+        let poll = poll_h3_body_frame(&mut this.recv, &mut this.phase, cx);
+        if matches!(poll, Poll::Ready(Some(Err(_))))
+            && let Some(cancel) = this.upload_cancel.take()
+        {
+            cancel.cancel(Code::H3_REQUEST_CANCELLED);
         }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {
@@ -310,42 +370,7 @@ impl http_body::Body for H3RequestBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        loop {
-            match this.phase {
-                RecvPhase::Data => match ready!(this.recv.poll_recv_data(cx)) {
-                    Ok(Some(mut buf)) => {
-                        let remaining = buf.remaining();
-                        if remaining == 0 {
-                            continue;
-                        }
-                        let bytes = buf.copy_to_bytes(remaining);
-                        return Poll::Ready(Some(Ok(Frame::data(bytes))));
-                    }
-                    Ok(None) => {
-                        this.phase = RecvPhase::Trailers;
-                    }
-                    Err(err) => {
-                        this.phase = RecvPhase::Done;
-                        return Poll::Ready(Some(Err(err.into())));
-                    }
-                },
-                RecvPhase::Trailers => match ready!(this.recv.poll_recv_trailers(cx)) {
-                    Ok(Some(trailers)) => {
-                        this.phase = RecvPhase::Done;
-                        return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-                    }
-                    Ok(None) => {
-                        this.phase = RecvPhase::Done;
-                        return Poll::Ready(None);
-                    }
-                    Err(err) => {
-                        this.phase = RecvPhase::Done;
-                        return Poll::Ready(Some(Err(err.into())));
-                    }
-                },
-                RecvPhase::Done => return Poll::Ready(None),
-            }
-        }
+        poll_h3_body_frame(&mut this.recv, &mut this.phase, cx)
     }
 
     fn is_end_stream(&self) -> bool {

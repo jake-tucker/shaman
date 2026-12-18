@@ -217,6 +217,10 @@ impl SendStream {
             return Ok(());
         }
         conn.inner.send_stream(self.stream).reset(error_code)?;
+        conn.blocked_writers.remove(&self.stream);
+        if let Some(notify) = conn.stopped.remove(&self.stream) {
+            notify.notify_waiters();
+        }
         Ok(())
     }
 
@@ -321,13 +325,19 @@ impl SendStream {
     pub fn stopped(&self) -> Stopped {
         let notified = {
             // Create an `OwnedNotified` to move into the future. By creating it before the first
-            // poll, we make sure that we don't miss any notifications.
+            // poll, we make sure that we don't miss any notifications. Skip inserting into
+            // `conn.stopped` if the stream is already stopped, closed, or locally reset so
+            // terminal streams never leave orphan entries in `State::stopped`.
             let mut conn = self.conn.lock_without_waking("SendStream::stopped");
-            conn.stopped
-                .entry(self.stream)
-                .or_default()
-                .clone()
-                .notified_owned()
+            if send_stream_stopped(&mut conn, self.stream, self.is_0rtt).is_some() {
+                std::sync::Arc::new(tokio::sync::Notify::new()).notified_owned()
+            } else {
+                conn.stopped
+                    .entry(self.stream)
+                    .or_default()
+                    .clone()
+                    .notified_owned()
+            }
         };
         Stopped {
             conn: self.conn.clone(),
@@ -431,9 +441,15 @@ impl Drop for SendStream {
                 if conn.inner.send_stream(self.stream).reset(reason).is_err() {
                     conn.skip_waking()
                 }
+                if let Some(notify) = conn.stopped.remove(&self.stream) {
+                    notify.notify_waiters();
+                }
             }
             // Already finished or reset, which is fine.
             Err(FinishError::ClosedStream) => {
+                if let Some(notify) = conn.stopped.remove(&self.stream) {
+                    notify.notify_waiters();
+                }
                 conn.skip_waking();
             }
         }

@@ -576,11 +576,16 @@ where
 
 impl<B: Buf> Drop for SendStream<B> {
     fn drop(&mut self) {
-        // Sending an empty FIN on an HTTP/3 bidirectional stream (zero frames written) is a
-        // protocol error (`H3_FRAME_UNEXPECTED` / `H3_REQUEST_INCOMPLETE`). Reset unwritten
-        // bidirectional streams with `H3_REQUEST_CANCELLED` instead of letting `noq::SendStream`
-        // emit an implicit FIN on drop.
-        if self.is_bidi && !self.finished_or_reset && !self.wrote_any_bytes {
+        // Sending FIN on an HTTP/3 bidirectional stream that has either written zero frames
+        // (`H3_FRAME_UNEXPECTED` / `H3_REQUEST_INCOMPLETE`) or still has an unfinished frame
+        // buffered in `self.writing` (truncated frame -> connection-fatal `H3_FRAME_ERROR`,
+        // RFC 9114 §7.1) is a protocol violation. Reset with `H3_REQUEST_CANCELLED` instead of
+        // letting `noq::SendStream::drop` emit an implicit FIN.
+        if self.is_bidi
+            && !self.finished_or_reset
+            && (!self.wrote_any_bytes || self.writing.is_some())
+        {
+            self.writing = None;
             self.finished_or_reset = true;
             let code = VarInt::from_u64(Code::H3_REQUEST_CANCELLED.value())
                 .expect("H3_REQUEST_CANCELLED fits in QUIC VarInt");

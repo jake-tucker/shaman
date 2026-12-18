@@ -13,6 +13,7 @@ use crate::{
         H3StreamEvent,
         body::{H3ResponseBody, UploadCancelSignal, strip_connection_specific_headers},
         limits::{H3ConfigError, H3Limits},
+        pump::{H3SendHalf, OptionalCancel, pump_body_frames},
     },
 };
 
@@ -323,6 +324,16 @@ impl ClientSendGuard {
             observer,
         }
     }
+}
+
+impl H3SendHalf for ClientSendGuard {
+    fn stream_id(&self) -> StreamId {
+        self.stream_id
+    }
+
+    fn observer(&self) -> Option<&mpsc::Sender<H3StreamEvent>> {
+        self.observer.as_ref()
+    }
 
     async fn send_data(&mut self, chunk: Bytes) -> Result<(), h3::error::StreamError> {
         self.stream.send_data(chunk).await
@@ -376,173 +387,21 @@ async fn drive_client_upload<B>(
 ) where
     B: http_body::Body<Data = Bytes>,
 {
-    let mut send_guard = ClientSendGuard::new(send_half, stream_id, observer.clone());
-    let mut body = pin!(body);
+    let mut send_guard = ClientSendGuard::new(send_half, stream_id, observer);
     let mut stopped_fut = pin!(async move {
         match send_stopped {
             Some(stopped) => stopped.await,
             None => std::future::pending().await,
         }
     });
-
-    let emit_peer_stop = |code: Code| {
-        if let Some(obs) = &observer {
-            let _ = obs.try_send(H3StreamEvent::PeerStoppedSending { stream_id, code });
-        }
-    };
-
-    let mut trailers_sent = false;
-    loop {
-        if let Some(code) = *cancel_rx.borrow() {
-            send_guard.reset(code);
-            return;
-        }
-
-        let next_frame = tokio::select! {
-            biased;
-            changed = cancel_rx.changed() => {
-                let code = match changed {
-                    Ok(()) => (*cancel_rx.borrow()).unwrap_or(Code::H3_REQUEST_CANCELLED),
-                    Err(_) => Code::H3_REQUEST_CANCELLED,
-                };
-                send_guard.reset(code);
-                return;
-            }
-            stopped = &mut stopped_fut => {
-                if let Ok(Some(var_int)) = stopped {
-                    let code = Code::from(var_int.into_inner());
-                    emit_peer_stop(code);
-                    send_guard.reset(code);
-                } else {
-                    send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                }
-                return;
-            }
-            frame = poll_fn(|cx| body.as_mut().poll_frame(cx)) => frame,
-        };
-
-        match next_frame {
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(mut data) => {
-                    while !data.is_empty() {
-                        let piece = data.split_to(data.len().min(max_chunk_bytes));
-                        let send_res = tokio::select! {
-                            biased;
-                            changed = cancel_rx.changed() => {
-                                let code = match changed {
-                                    Ok(()) => (*cancel_rx.borrow()).unwrap_or(Code::H3_REQUEST_CANCELLED),
-                                    Err(_) => Code::H3_REQUEST_CANCELLED,
-                                };
-                                send_guard.reset(code);
-                                return;
-                            }
-                            stopped = &mut stopped_fut => {
-                                if let Ok(Some(var_int)) = stopped {
-                                    let code = Code::from(var_int.into_inner());
-                                    emit_peer_stop(code);
-                                    send_guard.reset(code);
-                                } else {
-                                    send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                                }
-                                return;
-                            }
-                            res = send_guard.send_data(piece) => res,
-                        };
-                        if let Err(err) = send_res {
-                            let code = match err {
-                                h3::error::StreamError::RemoteTerminate { code, .. } => {
-                                    emit_peer_stop(code);
-                                    code
-                                }
-                                _ => Code::H3_REQUEST_CANCELLED,
-                            };
-                            send_guard.reset(code);
-                            return;
-                        }
-                    }
-                }
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        if trailers_sent {
-                            send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                            return;
-                        }
-                        trailers_sent = true;
-                        let trailer_res = tokio::select! {
-                            biased;
-                            changed = cancel_rx.changed() => {
-                                let code = match changed {
-                                    Ok(()) => (*cancel_rx.borrow()).unwrap_or(Code::H3_REQUEST_CANCELLED),
-                                    Err(_) => Code::H3_REQUEST_CANCELLED,
-                                };
-                                send_guard.reset(code);
-                                return;
-                            }
-                            stopped = &mut stopped_fut => {
-                                if let Ok(Some(var_int)) = stopped {
-                                    let code = Code::from(var_int.into_inner());
-                                    emit_peer_stop(code);
-                                    send_guard.reset(code);
-                                } else {
-                                    send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                                }
-                                return;
-                            }
-                            res = send_guard.send_trailers(trailers) => res,
-                        };
-                        if let Err(err) = trailer_res {
-                            let code = match err {
-                                h3::error::StreamError::RemoteTerminate { code, .. } => {
-                                    emit_peer_stop(code);
-                                    code
-                                }
-                                _ => Code::H3_REQUEST_CANCELLED,
-                            };
-                            send_guard.reset(code);
-                            return;
-                        }
-                    }
-                }
-            },
-            Some(Err(_body_err)) => {
-                send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                return;
-            }
-            None => {
-                let finish_res = tokio::select! {
-                    biased;
-                    changed = cancel_rx.changed() => {
-                        let code = match changed {
-                            Ok(()) => (*cancel_rx.borrow()).unwrap_or(Code::H3_REQUEST_CANCELLED),
-                            Err(_) => Code::H3_REQUEST_CANCELLED,
-                        };
-                        send_guard.reset(code);
-                        return;
-                    }
-                    stopped = &mut stopped_fut => {
-                        if let Ok(Some(var_int)) = stopped {
-                            let code = Code::from(var_int.into_inner());
-                            emit_peer_stop(code);
-                            send_guard.reset(code);
-                        } else {
-                            send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                        }
-                        return;
-                    }
-                    res = send_guard.finish() => res,
-                };
-                if let Err(err) = finish_res {
-                    let code = match err {
-                        h3::error::StreamError::RemoteTerminate { code, .. } => {
-                            emit_peer_stop(code);
-                            code
-                        }
-                        _ => Code::H3_REQUEST_CANCELLED,
-                    };
-                    send_guard.reset(code);
-                }
-                return;
-            }
-        }
-    }
+    let mut cancel = OptionalCancel(Some(&mut cancel_rx));
+    let _ = pump_body_frames(
+        &mut send_guard,
+        body,
+        &mut cancel,
+        &mut stopped_fut,
+        max_chunk_bytes,
+        Code::H3_REQUEST_CANCELLED,
+    )
+    .await;
 }

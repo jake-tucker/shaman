@@ -1873,3 +1873,455 @@ async fn independent_control_driver_advances_while_all_streams_stalled_and_stop_
     drop(client);
     let _ = timeout(TEST_TIMEOUT, client_driver).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_goaway_drain_exits_promptly_without_lost_wakeup() {
+    // Use a long graceful_shutdown_timeout (30s) paired with a tight 500ms assertion bound across
+    // repeated shutdowns where the final in-flight request completes right around `shutdown()`,
+    // catching any lost-wakeup race between task completion and drain polling.
+    let limits = H3Limits::default().with_graceful_shutdown_timeout(Duration::from_secs(30));
+
+    for round in 0..15u8 {
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let release_srv = Arc::clone(&release);
+        let entered_srv = Arc::clone(&entered);
+
+        let (_client_ep, _server_ep, client, client_driver, server_handle, server_task) =
+            start_h3_pair(
+                limits,
+                limits,
+                40u8.wrapping_add(round),
+                None,
+                None,
+                move |_req| {
+                    let release = Arc::clone(&release_srv);
+                    let entered = Arc::clone(&entered_srv);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(full_body("drained"))
+                            .unwrap())
+                    }
+                },
+            )
+            .await;
+
+        let req_task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let resp = client
+                    .send_request(h3_request(Method::GET, "/race", Empty::<Bytes>::new()))
+                    .await
+                    .expect("in-flight request completes across GOAWAY");
+                let (bytes, _) = collect_response_parts(resp.into_body())
+                    .await
+                    .expect("body ok");
+                assert_eq!(bytes, b"drained");
+            }
+        });
+
+        timeout(TEST_TIMEOUT, entered.notified())
+            .await
+            .expect("handler entered");
+
+        // Race releasing the last request with initiating graceful GOAWAY shutdown.
+        let shutdown_fut = server_handle.shutdown();
+        if round % 2 == 0 {
+            release.notify_one();
+            timeout(TEST_TIMEOUT, shutdown_fut)
+                .await
+                .expect("shutdown sent")
+                .expect("shutdown ok");
+        } else {
+            let (shutdown_res, ()) = tokio::join!(shutdown_fut, async {
+                tokio::task::yield_now().await;
+                release.notify_one();
+            });
+            shutdown_res.expect("shutdown ok");
+        }
+
+        timeout(Duration::from_millis(500), req_task)
+            .await
+            .expect("in-flight request finished promptly")
+            .unwrap();
+
+        // Any lost wakeup here would hang for the full 30s graceful_shutdown_timeout.
+        timeout(Duration::from_millis(500), server_task)
+            .await
+            .expect("server exited immediately upon final task completion (no lost wakeup)")
+            .unwrap()
+            .expect("server clean shutdown");
+        assert_eq!(server_handle.in_flight_requests(), 0);
+
+        drop(client);
+        let _ = timeout(TEST_TIMEOUT, client_driver).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_write_send_stream_drop_under_flow_control_resets_without_h3_frame_error() {
+    // 1. Direct `h3_noq` mid-frame drop check: queue a 12 KiB HTTP/3 HEADERS frame into a 2 KiB
+    //    QUIC stream receive window (with the peer not draining the stream) so `SendStream::poll_ready`
+    //    writes a partial prefix and stalls with `writing.is_some()`. Dropping the in-flight
+    //    `send_request` future MUST emit `RESET_STREAM(H3_REQUEST_CANCELLED)`, never a truncated
+    //    `FIN`.
+    let tiny_window = H3Limits::default()
+        .with_max_field_section_size(16 * 1024)
+        .with_stream_receive_window(2048)
+        .with_connection_receive_window(8192)
+        .with_send_window(8192);
+    let (_c_ep, c_quic, _s_ep, s_quic) = establish_quic_pair(tiny_window, tiny_window, 70).await;
+    let c_h3 = h3_noq::Connection::new(c_quic.clone());
+    let (mut c_driver, mut c_send_req) = h3::client::builder()
+        .max_field_section_size(16 * 1024)
+        .send_grease(false)
+        .build::<_, _, Bytes>(c_h3)
+        .await
+        .expect("h3 client build");
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| c_driver.poll_close(cx)).await;
+    });
+
+    let huge_head = Request::builder()
+        .method(Method::GET)
+        .uri(format!("https://{SERVING_IDENTITY_NAME}/mid-write"))
+        .header("x-pad", "M".repeat(12 * 1024))
+        .body(())
+        .unwrap();
+    // Poll `send_request` until it stalls mid-HEADERS write (2 KiB window < 12 KiB HEADERS frame),
+    // then drop the future so `h3_noq::SendStream::drop` runs with `wrote_any_bytes && writing.is_some()`.
+    assert!(
+        timeout(
+            Duration::from_millis(30),
+            c_send_req.send_request(huge_head)
+        )
+        .await
+        .is_err(),
+        "12 KiB HEADERS write must stall mid-frame under 2 KiB stream window"
+    );
+
+    // Server accepts the raw QUIC bidi stream and reads all delivered bytes; it MUST end with
+    // `ReadError::Reset(H3_REQUEST_CANCELLED)`, NEVER `Ok(None)` (truncated FIN).
+    let (mut s_send, mut s_recv) = timeout(TEST_TIMEOUT, s_quic.accept_bi())
+        .await
+        .expect("server accepted aborted stream")
+        .expect("accept_bi ok");
+    let mut partial_bytes = 0usize;
+    let mut saw_reset = false;
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            match s_recv.read_chunk(usize::MAX).await {
+                Ok(Some(chunk)) => partial_bytes += chunk.len(),
+                Ok(None) => panic!("truncated mid-write drop must NOT send clean FIN"),
+                Err(noq::ReadError::Reset(code)) => {
+                    assert_eq!(code.into_inner(), Code::H3_REQUEST_CANCELLED.value());
+                    saw_reset = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected peer read error: {other}"),
+            }
+        }
+    })
+    .await
+    .expect("peer observed RESET_STREAM(H3_REQUEST_CANCELLED) on mid-write drop");
+    assert!(saw_reset);
+    assert!(
+        partial_bytes < 12 * 1024,
+        "reset must occur mid-frame before all 12 KiB were delivered (got {partial_bytes} bytes)"
+    );
+    let _ = s_send.reset(noq::VarInt::from_u32(0));
+    drop(c_send_req);
+    c_quic.close(noq::VarInt::from_u32(0), b"done");
+    let _ = timeout(TEST_TIMEOUT, driver_task).await;
+
+    // 2. End-to-end HTTP/3 check: cancel `H3Client::send_request` mid-HEADERS write under a 2 KiB
+    //    stream window while the server's single resolution slot is held. The aborted request must
+    //    reset with `H3_REQUEST_CANCELLED` rather than sending a truncated HEADERS + FIN (which
+    //    would kill the connection with `H3_FRAME_ERROR`), so an open sibling stream and subsequent
+    //    health check both remain healthy.
+    let h3_limits = H3Limits::default()
+        .with_max_field_section_size(16 * 1024)
+        .with_stream_receive_window(2048)
+        .with_connection_receive_window(8192)
+        .with_send_window(8192)
+        .with_max_pending_request_resolutions(1)
+        .with_header_read_timeout(Some(Duration::from_millis(120)));
+
+    let (sibling_tx, sibling_rx) = mpsc::channel::<Result<Frame<Bytes>, TestBodyError>>(8);
+    let sibling_rx = Arc::new(std::sync::Mutex::new(Some(sibling_rx)));
+
+    let (_client_ep, _server_ep, client, client_driver, server_handle, server_task) =
+        start_h3_pair(h3_limits, h3_limits, 71, None, None, move |req| {
+            let sibling_rx = Arc::clone(&sibling_rx);
+            async move {
+                match req.uri().path() {
+                    "/sibling" => {
+                        let rx = sibling_rx.lock().unwrap().take().expect("sibling rx once");
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(ChannelBody::boxed(rx, None))
+                            .unwrap())
+                    }
+                    "/health" => Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(full_body("healthy"))
+                        .unwrap()),
+                    _ => Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(empty_body())
+                        .unwrap()),
+                }
+            }
+        })
+        .await;
+
+    // Open a live sibling stream and confirm it flows.
+    let mut sibling_body = timeout(
+        TEST_TIMEOUT,
+        client.send_request(h3_request(Method::GET, "/sibling", Empty::<Bytes>::new())),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .into_body();
+    sibling_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"tick-1"))))
+        .await
+        .unwrap();
+    let tick1 = timeout(TEST_TIMEOUT, sibling_body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(tick1, Bytes::from_static(b"tick-1"));
+
+    // Hold the server's sole header-resolution slot with a raw bidi stream carrying a single
+    // incomplete frame-type byte so QUIC delivers it immediately and `resolve_request()` holds
+    // the permit for 120ms; the next HTTP/3 request's 10 KiB HEADERS frame then stalls mid-write
+    // in the 2 KiB QUIC stream window.
+    let (mut hold_send, _hold_recv) = client
+        .quic_connection()
+        .open_bi()
+        .await
+        .expect("hold bidi stream");
+    hold_send
+        .write_all(&[0x01])
+        .await
+        .expect("write partial frame byte");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let large_header_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("https://{SERVING_IDENTITY_NAME}/aborted-headers"))
+        .header("x-pad", "P".repeat(10 * 1024))
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let aborted_send = tokio::spawn({
+        let client = client.clone();
+        async move { client.send_request(large_header_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !aborted_send.is_finished(),
+        "large HEADERS send must be stalled mid-write under 2 KiB window"
+    );
+    aborted_send.abort();
+    let _ = aborted_send.await;
+
+    // Verify the HTTP/3 connection was NOT killed with H3_FRAME_ERROR: sibling continues and
+    // `/health` succeeds once the held raw stream's 80ms header timeout clears.
+    sibling_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"tick-2"))))
+        .await
+        .unwrap();
+    let tick2 = timeout(TEST_TIMEOUT, sibling_body.frame())
+        .await
+        .expect("sibling survived mid-write header cancellation")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert_eq!(tick2, Bytes::from_static(b"tick-2"));
+    drop(sibling_tx);
+    assert!(
+        timeout(TEST_TIMEOUT, sibling_body.frame())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let health = timeout(
+        TEST_TIMEOUT,
+        client.send_request(h3_request(Method::GET, "/health", Empty::<Bytes>::new())),
+    )
+    .await
+    .expect("connection healthy after mid-write cancellation")
+    .expect("health 200 OK");
+    let (hb, _) = collect_response_parts(health.into_body()).await.unwrap();
+    assert_eq!(hb, b"healthy");
+
+    server_handle.shutdown().await.unwrap();
+    drop(client);
+    let _ = timeout(TEST_TIMEOUT, server_task).await.unwrap();
+    let _ = timeout(TEST_TIMEOUT, client_driver).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locally_reset_streams_do_not_leak_noq_stopped_watchers() {
+    let limits = H3Limits::default()
+        .with_header_read_timeout(Some(Duration::from_millis(40)))
+        .with_graceful_shutdown_timeout(Duration::from_secs(2));
+
+    let (server_obs_tx, mut server_obs_rx) = mpsc::channel(128);
+
+    let (_client_ep, _server_ep, client, client_driver, server_handle, server_task) =
+        start_h3_pair(
+            limits,
+            limits,
+            80,
+            None,
+            Some(server_obs_tx),
+            move |req| async move {
+                match req.uri().path() {
+                    "/err" => Err(TestBodyError("forced handler error")),
+                    "/sink-upload" => {
+                        let mut body = req.into_body();
+                        tokio::spawn(async move { while let Some(Ok(_)) = body.frame().await {} });
+                        let (_never_tx, rx) = mpsc::channel(1);
+                        tokio::spawn(async move {
+                            _never_tx.closed().await;
+                        });
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(ChannelBody::boxed(rx, None))
+                            .unwrap())
+                    }
+                    _ => Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(full_body("ok"))
+                        .unwrap()),
+                }
+            },
+        )
+        .await;
+
+    // 1. 15 server-side handler errors -> server locally calls `reset(H3_INTERNAL_ERROR)`.
+    for _ in 0..15 {
+        let err = timeout(
+            TEST_TIMEOUT,
+            client.send_request(h3_request(Method::GET, "/err", Empty::<Bytes>::new())),
+        )
+        .await
+        .unwrap()
+        .expect_err("handler error resets stream");
+        assert_eq!(err.remote_error_code(), Some(Code::H3_INTERNAL_ERROR));
+    }
+
+    // 2. 8 stalled raw bidi streams -> server hits `header_read_timeout` and locally resets.
+    let mut raw_streams = Vec::new();
+    for _ in 0..8 {
+        raw_streams.push(client.quic_connection().open_bi().await.expect("raw bidi"));
+    }
+    // Trigger one normal request so QUIC notifies the server of all raw stream IDs immediately.
+    let ok = timeout(
+        TEST_TIMEOUT,
+        client.send_request(h3_request(Method::GET, "/health", Empty::<Bytes>::new())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = collect_response_parts(ok.into_body()).await.unwrap();
+
+    let mut header_timeouts = 0usize;
+    timeout(TEST_TIMEOUT, async {
+        while header_timeouts < 8 {
+            if let Some(H3StreamEvent::HeaderResolutionFailed { .. }) = server_obs_rx.recv().await {
+                header_timeouts += 1;
+            }
+        }
+    })
+    .await
+    .expect("all 8 raw streams timed out");
+    drop(raw_streams);
+
+    // 3. 10 client-cancelled unfinished uploads -> client locally resets send half.
+    for _ in 0..10 {
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, TestBodyError>>(2);
+        tx.send(Ok(Frame::data(Bytes::from_static(b"partial"))))
+            .await
+            .unwrap();
+        let mut resp_body = timeout(
+            TEST_TIMEOUT,
+            client.send_request(h3_request(
+                Method::POST,
+                "/sink-upload",
+                ChannelBody::boxed(rx, None),
+            )),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_body();
+        resp_body.cancel();
+        drop(resp_body);
+        drop(tx);
+    }
+
+    // Wait briefly for in-flight server tasks and FIN ACKs to settle, then assert ZERO leaked
+    // entries in both `noq`'s internal `State::stopped` map and `StreamStopRegistry`.
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let client_stopped = client.quic_connection().stopped_watcher_count();
+            let server_stopped = server_handle.quic_connection().stopped_watcher_count();
+            if client_stopped == 0
+                && server_stopped == 0
+                && server_handle.in_flight_requests() == 0
+                && client.unclaimed_stop_watchers() == 0
+                && server_handle.unclaimed_stop_watchers() == 0
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both endpoints must drop all State::stopped watchers to 0 after local resets");
+
+    // 4. Also directly verify calling `noq::SendStream::stopped()` AFTER local `reset()` resolves
+    //    immediately with `Ok(None)` and does not insert an orphan entry into `State::stopped`.
+    let (mut direct_send, _direct_recv) = client.quic_connection().open_bi().await.unwrap();
+    let watched_before_reset = direct_send.stopped();
+    assert_eq!(client.quic_connection().stopped_watcher_count(), 1);
+    direct_send
+        .reset(noq::VarInt::from_u64(Code::H3_REQUEST_CANCELLED.value()).unwrap())
+        .unwrap();
+    assert_eq!(
+        timeout(TEST_TIMEOUT, watched_before_reset)
+            .await
+            .expect("stopped() woke immediately on local reset")
+            .unwrap(),
+        None
+    );
+    assert_eq!(client.quic_connection().stopped_watcher_count(), 0);
+
+    let watched_after_reset = direct_send.stopped();
+    assert_eq!(client.quic_connection().stopped_watcher_count(), 0);
+    assert_eq!(
+        timeout(TEST_TIMEOUT, watched_after_reset)
+            .await
+            .expect("stopped() after local reset resolves immediately")
+            .unwrap(),
+        None
+    );
+    assert_eq!(client.quic_connection().stopped_watcher_count(), 0);
+
+    server_handle.shutdown().await.unwrap();
+    drop(client);
+    let _ = timeout(TEST_TIMEOUT, server_task).await.unwrap();
+    let _ = timeout(TEST_TIMEOUT, client_driver).await.unwrap();
+}

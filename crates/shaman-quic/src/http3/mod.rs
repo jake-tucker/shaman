@@ -5,6 +5,7 @@
 mod body;
 mod client;
 mod limits;
+mod pump;
 mod server;
 
 use h3::{error::Code, quic::StreamId};

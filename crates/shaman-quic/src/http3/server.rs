@@ -17,7 +17,7 @@ use h3::{
 };
 use http::{Request, Response};
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
 use tower_service::Service;
@@ -28,6 +28,7 @@ use crate::{
         H3StreamEvent,
         body::{H3RequestBody, strip_connection_specific_headers},
         limits::{H3ConfigError, H3Limits},
+        pump::{H3SendHalf, OptionalCancel, RaceOutcome, pump_body_frames, race_stop},
     },
 };
 
@@ -70,6 +71,16 @@ impl From<h3::error::ConnectionError> for H3ServerError {
     }
 }
 
+/// Shared connection-scoped state passed to every per-stream server task.
+struct ServerStreamContext {
+    stop_registry: Arc<StreamStopRegistry>,
+    resolution_permits: Arc<Semaphore>,
+    limits: H3Limits,
+    observer: Option<mpsc::Sender<H3StreamEvent>>,
+    in_flight: Arc<AtomicUsize>,
+    draining: AtomicBool,
+}
+
 /// Control handle for an active [`H3ServerConnection`].
 #[derive(Clone)]
 pub struct H3ServerHandle {
@@ -103,6 +114,11 @@ impl H3ServerHandle {
         );
     }
 
+    /// Returns a reference to the underlying [`noq::Connection`].
+    pub fn quic_connection(&self) -> &noq::Connection {
+        &self.quic
+    }
+
     /// Returns the current number of active in-flight HTTP/3 request tasks on this connection.
     pub fn in_flight_requests(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
@@ -120,12 +136,8 @@ impl H3ServerHandle {
 /// handler execution, and backpressured response streaming.
 pub struct H3ServerConnection {
     conn: h3::server::Connection<h3_noq::Connection, Bytes>,
-    stop_registry: Arc<StreamStopRegistry>,
-    limits: H3Limits,
+    ctx: Arc<ServerStreamContext>,
     shutdown_rx: mpsc::Receiver<oneshot::Sender<Result<(), h3::error::ConnectionError>>>,
-    in_flight: Arc<AtomicUsize>,
-    in_flight_notify: Arc<Notify>,
-    observer: Option<mpsc::Sender<H3StreamEvent>>,
 }
 
 impl H3ServerConnection {
@@ -155,22 +167,25 @@ impl H3ServerConnection {
         let server_conn = builder.build(h3_conn).await?;
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
         let in_flight = Arc::new(AtomicUsize::new(0));
-        let in_flight_notify = Arc::new(Notify::new());
         let handle = H3ServerHandle {
             quic: conn,
             shutdown_tx,
             in_flight: Arc::clone(&in_flight),
             stop_registry: Arc::clone(&stop_registry),
         };
+        let ctx = Arc::new(ServerStreamContext {
+            stop_registry,
+            resolution_permits: Arc::new(Semaphore::new(limits.max_pending_request_resolutions)),
+            limits,
+            observer,
+            in_flight,
+            draining: AtomicBool::new(false),
+        });
         Ok((
             Self {
                 conn: server_conn,
-                stop_registry,
-                limits,
+                ctx,
                 shutdown_rx,
-                in_flight,
-                in_flight_notify,
-                observer,
             },
             handle,
         ))
@@ -181,6 +196,8 @@ impl H3ServerConnection {
     ///
     /// Each accepted stream is dispatched onto its own task so the control driver (`accept()`)
     /// never blocks on header resolution, handler execution, or response backpressure.
+    /// Completed stream tasks are reaped immediately via `tasks.join_next()`, avoiding
+    /// both task-handle accumulation on idle connections and lost wakeups during `GOAWAY` drain.
     pub async fn serve<S, ResBody>(mut self, service: S) -> Result<(), H3ServerError>
     where
         S: Service<Request<H3RequestBody>, Response = Response<ResBody>> + Clone + Send + 'static,
@@ -189,27 +206,21 @@ impl H3ServerConnection {
         ResBody: http_body::Body<Data = Bytes> + Send + 'static,
         ResBody::Error: Send + 'static,
     {
-        let resolution_permits =
-            Arc::new(Semaphore::new(self.limits.max_pending_request_resolutions));
         let mut tasks = JoinSet::new();
-        let draining_flag = Arc::new(AtomicBool::new(false));
         let mut draining = false;
-        let drain_deadline = pin!(tokio::time::sleep(self.limits.graceful_shutdown_timeout));
-        let mut drain_deadline = drain_deadline;
+        let mut drain_deadline = pin!(tokio::time::sleep(
+            self.ctx.limits.graceful_shutdown_timeout
+        ));
 
         let result: Result<(), H3ServerError> = loop {
-            // Reap finished per-stream tasks without blocking the control/accept loop.
-            while tasks.try_join_next().is_some() {}
-
-            if draining && self.in_flight.load(Ordering::Acquire) == 0 {
+            if draining && tasks.is_empty() {
                 break Ok(());
             }
 
-            let drained_notified = self.in_flight_notify.notified();
             tokio::select! {
                 biased;
-                () = drained_notified, if draining => {
-                    if self.in_flight.load(Ordering::Acquire) == 0 {
+                Some(_joined) = tasks.join_next(), if !tasks.is_empty() => {
+                    if draining && tasks.is_empty() {
                         break Ok(());
                     }
                 }
@@ -219,13 +230,13 @@ impl H3ServerConnection {
                 maybe_ack = self.shutdown_rx.recv(), if !draining => {
                     if let Some(ack) = maybe_ack {
                         draining = true;
-                        draining_flag.store(true, Ordering::Release);
+                        self.ctx.draining.store(true, Ordering::Release);
                         drain_deadline
                             .as_mut()
-                            .reset(tokio::time::Instant::now() + self.limits.graceful_shutdown_timeout);
+                            .reset(tokio::time::Instant::now() + self.ctx.limits.graceful_shutdown_timeout);
                         let res = self.conn.shutdown(0).await;
                         let _ = ack.send(res);
-                        if self.in_flight.load(Ordering::Acquire) == 0 {
+                        if tasks.is_empty() {
                             break Ok(());
                         }
                     }
@@ -234,27 +245,11 @@ impl H3ServerConnection {
                     match accept_res {
                         Ok(Some(resolver)) => {
                             let service = service.clone();
-                            let stop_registry = Arc::clone(&self.stop_registry);
-                            let permits = Arc::clone(&resolution_permits);
-                            let limits = self.limits;
-                            let observer = self.observer.clone();
-                            let draining_flag = Arc::clone(&draining_flag);
-                            let in_flight_guard = InFlightGuard::new(
-                                Arc::clone(&self.in_flight),
-                                Arc::clone(&self.in_flight_notify),
-                            );
+                            let ctx = Arc::clone(&self.ctx);
+                            let in_flight_guard = InFlightGuard::new(Arc::clone(&ctx.in_flight));
                             tasks.spawn(async move {
                                 let _guard = in_flight_guard;
-                                handle_server_stream(
-                                    resolver,
-                                    service,
-                                    stop_registry,
-                                    permits,
-                                    limits,
-                                    observer,
-                                    draining_flag,
-                                )
-                                .await;
+                                handle_server_stream(resolver, service, ctx).await;
                             });
                         }
                         Ok(None) => {
@@ -282,21 +277,18 @@ impl H3ServerConnection {
 
 struct InFlightGuard {
     in_flight: Arc<AtomicUsize>,
-    notify: Arc<Notify>,
 }
 
 impl InFlightGuard {
-    fn new(in_flight: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+    fn new(in_flight: Arc<AtomicUsize>) -> Self {
         in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { in_flight, notify }
+        Self { in_flight }
     }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.notify.notify_waiters();
-        }
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -326,6 +318,16 @@ impl ServerSendGuard {
         response: Response<()>,
     ) -> Result<(), h3::error::StreamError> {
         self.stream.send_response(response).await
+    }
+}
+
+impl H3SendHalf for ServerSendGuard {
+    fn stream_id(&self) -> StreamId {
+        self.stream_id
+    }
+
+    fn observer(&self) -> Option<&mpsc::Sender<H3StreamEvent>> {
+        self.observer.as_ref()
     }
 
     async fn send_data(&mut self, chunk: Bytes) -> Result<(), h3::error::StreamError> {
@@ -369,47 +371,64 @@ impl Drop for ServerSendGuard {
     }
 }
 
+fn reset_for_race_outcome(send_guard: &mut ServerSendGuard, outcome: RaceOutcome<()>) {
+    match outcome {
+        RaceOutcome::PeerStopped(code) => {
+            if let Some(obs) = send_guard.observer() {
+                let _ = obs.try_send(H3StreamEvent::PeerStoppedSending {
+                    stream_id: send_guard.stream_id(),
+                    code,
+                });
+            }
+            send_guard.reset(code);
+        }
+        RaceOutcome::Cancelled(code) => send_guard.reset(code),
+        RaceOutcome::Completed(()) => {}
+    }
+}
+
 async fn handle_server_stream<S, ResBody>(
     mut resolver: h3::server::RequestResolver<h3_noq::Connection, Bytes>,
     mut service: S,
-    stop_registry: Arc<StreamStopRegistry>,
-    resolution_permits: Arc<Semaphore>,
-    limits: H3Limits,
-    observer: Option<mpsc::Sender<H3StreamEvent>>,
-    draining: Arc<AtomicBool>,
+    ctx: Arc<ServerStreamContext>,
 ) where
     S: Service<Request<H3RequestBody>, Response = Response<ResBody>>,
     ResBody: http_body::Body<Data = Bytes>,
 {
     let resolved = {
-        let _permit = match limits.header_read_timeout {
-            Some(timeout) => {
-                match tokio::time::timeout(timeout, resolution_permits.acquire_owned()).await {
-                    Ok(Ok(permit)) => Some(permit),
-                    _ => {
-                        resolver
-                            .frame_stream
-                            .reset(Code::H3_REQUEST_CANCELLED.value());
-                        if let Some(obs) = &observer {
-                            let _ = obs.try_send(H3StreamEvent::HeaderResolutionFailed {
-                                stream_id: None,
-                                reason: "timed out waiting for request header resolution slot"
-                                    .into(),
-                            });
-                        }
-                        return;
+        let _permit = match ctx.limits.header_read_timeout {
+            Some(timeout) => match tokio::time::timeout(
+                timeout,
+                Arc::clone(&ctx.resolution_permits).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => Some(permit),
+                _ => {
+                    resolver
+                        .frame_stream
+                        .reset(Code::H3_REQUEST_CANCELLED.value());
+                    if let Some(obs) = &ctx.observer {
+                        let _ = obs.try_send(H3StreamEvent::HeaderResolutionFailed {
+                            stream_id: None,
+                            reason: "timed out waiting for request header resolution slot".into(),
+                        });
                     }
+                    return;
                 }
-            }
-            None => resolution_permits.acquire_owned().await.ok(),
+            },
+            None => Arc::clone(&ctx.resolution_permits)
+                .acquire_owned()
+                .await
+                .ok(),
         };
 
-        match limits.header_read_timeout {
+        match ctx.limits.header_read_timeout {
             Some(timeout) => {
                 match tokio::time::timeout(timeout, resolver.resolve_request()).await {
                     Ok(res) => res,
                     Err(_) => {
-                        if let Some(obs) = &observer {
+                        if let Some(obs) = &ctx.observer {
                             let _ = obs.try_send(H3StreamEvent::HeaderResolutionFailed {
                                 stream_id: None,
                                 reason: "timed out reading HTTP/3 request headers".into(),
@@ -426,7 +445,7 @@ async fn handle_server_stream<S, ResBody>(
     let (req_head, req_stream) = match resolved {
         Ok(pair) => pair,
         Err(err) => {
-            if let Some(obs) = &observer {
+            if let Some(obs) = &ctx.observer {
                 let _ = obs.try_send(H3StreamEvent::HeaderResolutionFailed {
                     stream_id: None,
                     reason: err.to_string(),
@@ -437,9 +456,9 @@ async fn handle_server_stream<S, ResBody>(
     };
 
     let stream_id = req_stream.send_id();
-    let send_stopped = stop_registry.take(stream_id);
+    let send_stopped = ctx.stop_registry.take(stream_id);
     let (send_half, recv_half) = req_stream.split();
-    let mut send_guard = ServerSendGuard::new(send_half, stream_id, observer.clone());
+    let mut send_guard = ServerSendGuard::new(send_half, stream_id, ctx.observer.clone());
 
     let mut stopped_fut = pin!(async move {
         match send_stopped {
@@ -447,59 +466,45 @@ async fn handle_server_stream<S, ResBody>(
             None => std::future::pending().await,
         }
     });
-
-    let emit_peer_stop = |code: Code| {
-        if let Some(obs) = &observer {
-            let _ = obs.try_send(H3StreamEvent::PeerStoppedSending { stream_id, code });
-        }
-    };
+    let mut no_cancel = OptionalCancel(None);
 
     let (req_parts, ()) = req_head.into_parts();
     let request = Request::from_parts(req_parts, H3RequestBody::new(recv_half));
 
-    let ready_res = tokio::select! {
-        biased;
-        stopped = &mut stopped_fut => {
-            let code = match stopped {
-                Ok(Some(var_int)) => {
-                    let code = Code::from(var_int.into_inner());
-                    emit_peer_stop(code);
-                    code
-                }
-                _ => Code::H3_REQUEST_CANCELLED,
-            };
-            send_guard.reset(code);
+    match race_stop(
+        &mut no_cancel,
+        &mut stopped_fut,
+        poll_fn(|cx| service.poll_ready(cx)),
+    )
+    .await
+    {
+        RaceOutcome::Completed(Ok(())) => {}
+        RaceOutcome::Completed(Err(_)) => {
+            send_guard.reset(Code::H3_INTERNAL_ERROR);
             return;
         }
-        res = poll_fn(|cx| service.poll_ready(cx)) => res,
-    };
-
-    if ready_res.is_err() {
-        send_guard.reset(Code::H3_INTERNAL_ERROR);
-        return;
+        RaceOutcome::PeerStopped(code) => {
+            reset_for_race_outcome(&mut send_guard, RaceOutcome::PeerStopped(code));
+            return;
+        }
+        RaceOutcome::Cancelled(code) => {
+            reset_for_race_outcome(&mut send_guard, RaceOutcome::Cancelled(code));
+            return;
+        }
     }
 
-    let response_res = tokio::select! {
-        biased;
-        stopped = &mut stopped_fut => {
-            let code = match stopped {
-                Ok(Some(var_int)) => {
-                    let code = Code::from(var_int.into_inner());
-                    emit_peer_stop(code);
-                    code
-                }
-                _ => Code::H3_REQUEST_CANCELLED,
-            };
-            send_guard.reset(code);
+    let response = match race_stop(&mut no_cancel, &mut stopped_fut, service.call(request)).await {
+        RaceOutcome::Completed(Ok(resp)) => resp,
+        RaceOutcome::Completed(Err(_)) => {
+            send_guard.reset(Code::H3_INTERNAL_ERROR);
             return;
         }
-        res = service.call(request) => res,
-    };
-
-    let response = match response_res {
-        Ok(resp) => resp,
-        Err(_) => {
-            send_guard.reset(Code::H3_INTERNAL_ERROR);
+        RaceOutcome::PeerStopped(code) => {
+            reset_for_race_outcome(&mut send_guard, RaceOutcome::PeerStopped(code));
+            return;
+        }
+        RaceOutcome::Cancelled(code) => {
+            reset_for_race_outcome(&mut send_guard, RaceOutcome::Cancelled(code));
             return;
         }
     };
@@ -508,13 +513,20 @@ async fn handle_server_stream<S, ResBody>(
     strip_connection_specific_headers(&mut resp_parts.headers);
     let resp_head = Response::from_parts(resp_parts, ());
 
-    let send_head_res = tokio::select! {
-        biased;
-        stopped = &mut stopped_fut => {
-            let code = match stopped {
-                Ok(Some(var_int)) => {
-                    let code = Code::from(var_int.into_inner());
-                    emit_peer_stop(code);
+    match race_stop(
+        &mut no_cancel,
+        &mut stopped_fut,
+        send_guard.send_response(resp_head),
+    )
+    .await
+    {
+        RaceOutcome::Completed(Ok(())) => {}
+        RaceOutcome::Completed(Err(err)) => {
+            let code = match err {
+                h3::error::StreamError::RemoteTerminate { code, .. } => {
+                    if let Some(obs) = send_guard.observer() {
+                        let _ = obs.try_send(H3StreamEvent::PeerStoppedSending { stream_id, code });
+                    }
                     code
                 }
                 _ => Code::H3_REQUEST_CANCELLED,
@@ -522,158 +534,34 @@ async fn handle_server_stream<S, ResBody>(
             send_guard.reset(code);
             return;
         }
-        res = send_guard.send_response(resp_head) => res,
-    };
-
-    if let Err(err) = send_head_res {
-        let code = match err {
-            h3::error::StreamError::RemoteTerminate { code, .. } => {
-                emit_peer_stop(code);
-                code
-            }
-            _ => Code::H3_REQUEST_CANCELLED,
-        };
-        send_guard.reset(code);
-        return;
+        RaceOutcome::PeerStopped(code) => {
+            reset_for_race_outcome(&mut send_guard, RaceOutcome::PeerStopped(code));
+            return;
+        }
+        RaceOutcome::Cancelled(code) => {
+            reset_for_race_outcome(&mut send_guard, RaceOutcome::Cancelled(code));
+            return;
+        }
     }
 
-    let mut resp_body = pin!(resp_body);
-    let mut trailers_sent = false;
-    loop {
-        let next_frame = tokio::select! {
-            biased;
-            stopped = &mut stopped_fut => {
-                let code = match stopped {
-                    Ok(Some(var_int)) => {
-                        let code = Code::from(var_int.into_inner());
-                        emit_peer_stop(code);
-                        code
-                    }
-                    _ => Code::H3_REQUEST_CANCELLED,
-                };
-                send_guard.reset(code);
-                return;
-            }
-            frame = poll_fn(|cx| resp_body.as_mut().poll_frame(cx)) => frame,
-        };
-
-        match next_frame {
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(mut data) => {
-                    while !data.is_empty() {
-                        let piece = data.split_to(data.len().min(limits.max_frame_chunk_bytes));
-                        let send_res = tokio::select! {
-                            biased;
-                            stopped = &mut stopped_fut => {
-                                let code = match stopped {
-                                    Ok(Some(var_int)) => {
-                                        let code = Code::from(var_int.into_inner());
-                                        emit_peer_stop(code);
-                                        code
-                                    }
-                                    _ => Code::H3_REQUEST_CANCELLED,
-                                };
-                                send_guard.reset(code);
-                                return;
-                            }
-                            res = send_guard.send_data(piece) => res,
-                        };
-                        if let Err(err) = send_res {
-                            let code = match err {
-                                h3::error::StreamError::RemoteTerminate { code, .. } => {
-                                    emit_peer_stop(code);
-                                    code
-                                }
-                                _ => Code::H3_REQUEST_CANCELLED,
-                            };
-                            send_guard.reset(code);
-                            return;
-                        }
-                    }
-                }
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        if trailers_sent {
-                            send_guard.reset(Code::H3_INTERNAL_ERROR);
-                            return;
-                        }
-                        trailers_sent = true;
-                        let trailer_res = tokio::select! {
-                            biased;
-                            stopped = &mut stopped_fut => {
-                                let code = match stopped {
-                                    Ok(Some(var_int)) => {
-                                        let code = Code::from(var_int.into_inner());
-                                        emit_peer_stop(code);
-                                        code
-                                    }
-                                    _ => Code::H3_REQUEST_CANCELLED,
-                                };
-                                send_guard.reset(code);
-                                return;
-                            }
-                            res = send_guard.send_trailers(trailers) => res,
-                        };
-                        if let Err(err) = trailer_res {
-                            let code = match err {
-                                h3::error::StreamError::RemoteTerminate { code, .. } => {
-                                    emit_peer_stop(code);
-                                    code
-                                }
-                                _ => Code::H3_REQUEST_CANCELLED,
-                            };
-                            send_guard.reset(code);
-                            return;
-                        }
-                    }
-                }
-            },
-            Some(Err(_body_err)) => {
-                send_guard.reset(Code::H3_REQUEST_CANCELLED);
-                return;
-            }
-            None => {
-                let finish_res = tokio::select! {
-                    biased;
-                    stopped = &mut stopped_fut => {
-                        let code = match stopped {
-                            Ok(Some(var_int)) => {
-                                let code = Code::from(var_int.into_inner());
-                                emit_peer_stop(code);
-                                code
-                            }
-                            _ => Code::H3_REQUEST_CANCELLED,
-                        };
-                        send_guard.reset(code);
-                        return;
-                    }
-                    res = send_guard.finish() => res,
-                };
-                match finish_res {
-                    Ok(()) => {
-                        if let Some(obs) = &observer {
-                            let _ = obs.try_send(H3StreamEvent::Completed { stream_id });
-                        }
-                        // During graceful GOAWAY drain, wait for QUIC to confirm the peer
-                        // acknowledged the finished response before dropping the H3 connection
-                        // (which emits CONNECTION_CLOSE(H3_NO_ERROR)).
-                        if draining.load(Ordering::Acquire) {
-                            let _ = (&mut stopped_fut).await;
-                        }
-                    }
-                    Err(err) => {
-                        let code = match err {
-                            h3::error::StreamError::RemoteTerminate { code, .. } => {
-                                emit_peer_stop(code);
-                                code
-                            }
-                            _ => Code::H3_REQUEST_CANCELLED,
-                        };
-                        send_guard.reset(code);
-                    }
-                }
-                return;
-            }
+    if pump_body_frames(
+        &mut send_guard,
+        resp_body,
+        &mut no_cancel,
+        &mut stopped_fut,
+        ctx.limits.max_frame_chunk_bytes,
+        Code::H3_INTERNAL_ERROR,
+    )
+    .await
+    {
+        if let Some(obs) = &ctx.observer {
+            let _ = obs.try_send(H3StreamEvent::Completed { stream_id });
+        }
+        // During graceful GOAWAY drain, wait for QUIC to confirm the peer
+        // acknowledged the finished response before dropping the H3 connection
+        // (which emits CONNECTION_CLOSE(H3_NO_ERROR)).
+        if ctx.draining.load(Ordering::Acquire) {
+            let _ = (&mut stopped_fut).await;
         }
     }
 }
