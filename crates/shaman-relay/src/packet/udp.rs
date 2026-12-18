@@ -5,8 +5,54 @@ use shaman_relay_protocol::v3::UdpRoutes;
 use std::{io, time::UNIX_EPOCH};
 use tokio::net::UdpSocket;
 
+pub(super) struct Gateway {
+    socket: Arc<UdpSocket>,
+    host: String,
+    port: std::num::NonZeroU16,
+    pub(super) routes: UdpRoutes,
+}
+
+pub(super) fn now(relay: &Relay) -> Option<u64> {
+    Some(relay.clock.now().duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+impl Gateway {
+    pub(super) fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.socket.local_addr().ok()
+    }
+    pub(super) fn issue(
+        &self,
+        owner: &mut Endpoint,
+        account: i64,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        match self
+            .routes
+            .issue(&mut owner.control, account, &self.host, self.port, now)
+        {
+            Ok(frame) => owner
+                .replies
+                .try_send(frame)
+                .map_err(|_| Refusal::Unavailable),
+            Err(_) => owner.send(R::Withdraw {
+                format: shaman_relay_protocol::v3::UDP_FORMAT,
+            }),
+        }
+    }
+
+    pub(super) fn send(&self, control: &mut Control, bytes: &[u8], now: u64) -> Option<()> {
+        if !self.routes.issued_to(control) {
+            return None;
+        }
+        let to = control.data_path(now)?;
+        let pending = control.queue_udp(bytes, now)?;
+        control.send_udp(pending, now, |wire| self.socket.try_send_to(wire, to).ok())??;
+        Some(())
+    }
+}
+
 pub(super) struct Listener {
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
     buffer: Box<[u8]>,
     pub(super) routes: UdpRoutes,
     second: u64,
@@ -16,7 +62,7 @@ pub(super) struct Listener {
 impl Listener {
     pub(super) fn new(socket: UdpSocket) -> Self {
         Self {
-            socket,
+            socket: Arc::new(socket),
             // Read even oversized datagrams whole. Windows can otherwise
             // surface WSAEMSGSIZE as a listener error on untrusted input.
             buffer: vec![0; 65536].into_boxed_slice(),
@@ -24,6 +70,24 @@ impl Listener {
             second: 0,
             remaining: 0,
         }
+    }
+
+    /// Install before accepting joins. Only this listener holds the strong
+    /// reference between operations. Losing it restores framed delivery.
+    pub(super) fn install(
+        &self,
+        relay: &Relay,
+        host: String,
+        port: std::num::NonZeroU16,
+    ) -> Arc<Gateway> {
+        let gateway = Arc::new(Gateway {
+            socket: self.socket.clone(),
+            routes: self.routes.clone(),
+            host,
+            port,
+        });
+        relay.packets.0.lock().unwrap().udp = Arc::downgrade(&gateway);
+        gateway
     }
 
     /// No per-source allocations, background tasks or waiting for a busy
@@ -56,6 +120,13 @@ impl Listener {
         let Ok(mut state) = relay.packets.0.try_lock() else {
             return Ok(());
         };
+        let Some(gateway) = state
+            .udp
+            .upgrade()
+            .filter(|g| Arc::ptr_eq(&g.socket, &self.socket))
+        else {
+            return Ok(());
+        };
         let Some(pair) = state
             .accounts
             .get_mut(&target.account)
@@ -68,10 +139,17 @@ impl Listener {
         if owner.lost.is_some() || !owner.control.owns_udp(target) {
             return Ok(());
         }
-        // Data stays on WebSocket until the bidirectional size gate (#1205).
-        owner.control.relay_echo(source, packet, now, |reply| {
-            let _ = self.socket.try_send_to(reply, source);
-        });
+        if packet[0] == 0x10 {
+            if owner.control.data_path(now) == Some(source)
+                && let Some(inner) = owner.control.open_validated_udp(source, packet, now)
+            {
+                let _ = pair.forward(target.leg, Carrier::Udp, &inner, Some((&gateway, now)));
+            }
+        } else {
+            owner.control.relay_echo(source, packet, now, |reply| {
+                let _ = self.socket.try_send_to(reply, source);
+            });
+        }
         Ok(())
     }
 }

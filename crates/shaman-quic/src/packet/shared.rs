@@ -54,6 +54,7 @@ pub struct Received {
 struct Access {
     direct: bool,
     inbox: mpsc::Sender<Received>,
+    routes: HashMap<[u8; 11], mpsc::Sender<Received>>,
 }
 
 pub(super) struct Binding {
@@ -108,6 +109,7 @@ impl SharedSockets {
             policy: Box::new(policy),
             access: Mutex::new(Some(Access {
                 direct: server.is_none(),
+                routes: HashMap::new(),
                 inbox: tx,
             })),
         });
@@ -177,7 +179,12 @@ impl Binding {
             if kind == Kind::Quic {
                 return true;
             }
-            if let Ok(slot) = access.inbox.try_reserve() {
+            let inbox = if kind == Kind::Relay {
+                access.routes.get(&packet[1..12]).unwrap_or(&access.inbox)
+            } else {
+                &access.inbox
+            };
+            if let Ok(slot) = inbox.try_reserve() {
                 slot.send(Received {
                     kind,
                     source,
@@ -285,6 +292,81 @@ impl Port {
     }
 }
 
+/// A bounded subscription for one route on this binding. The original
+/// Port remains available for probes and other independent associations.
+pub struct RelayPort {
+    binding: Arc<Binding>,
+    socket: UdpSocket,
+    inbox: mpsc::Receiver<Received>,
+    route: Option<[u8; 11]>,
+}
+
+impl Port {
+    pub fn relay_port(&self) -> io::Result<RelayPort> {
+        Ok(RelayPort {
+            binding: self.binding.clone(),
+            socket: self.socket.try_clone()?,
+            inbox: mpsc::channel(1).1,
+            route: None,
+        })
+    }
+}
+
+impl Drop for RelayPort {
+    fn drop(&mut self) {
+        if let Some(route) = self.route
+            && let Some(access) = self.binding.access.lock().unwrap().as_mut()
+        {
+            access.routes.remove(&route);
+        }
+    }
+}
+
+impl shaman_pairing::relay::PacketPort for RelayPort {
+    fn bind_route(&mut self, route: [u8; 11]) -> bool {
+        let mut guard = self.binding.access.lock().unwrap();
+        let Some(access) = guard.as_mut() else {
+            return false;
+        };
+        if let Some(old) = self.route.take() {
+            access.routes.remove(&old);
+        }
+        if access.routes.contains_key(&route) {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel(32);
+        access.routes.insert(route, tx);
+        self.inbox = rx;
+        self.route = Some(route);
+        true
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
+        loop {
+            let Some(packet) = std::task::ready!(self.inbox.poll_recv(cx)) else {
+                return Poll::Ready(None);
+            };
+            let access = self.binding.access.lock().unwrap();
+            if packet.kind == Kind::Relay
+                && access
+                    .as_ref()
+                    .is_some_and(|a| self.binding.permitted(a, packet.kind, packet.source))
+            {
+                return Poll::Ready(Some((packet.source, packet.bytes)));
+            }
+        }
+    }
+    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        let access = self.binding.access.lock().unwrap();
+        self.route
+            .is_some_and(|route| wire.get(1..12) == Some(&route[..]))
+            && access
+                .as_ref()
+                .is_some_and(|a| self.binding.permitted(a, Kind::Relay, to))
+            && self.socket.send_to(wire, to).is_ok_and(|n| n == wire.len())
+    }
+}
+
 impl Drop for Port {
     fn drop(&mut self) {
         self.binding.access.lock().unwrap().take();
@@ -377,6 +459,7 @@ mod tests {
             policy: Box::new(|kind, _| kind != Kind::Probe),
             access: Mutex::new(Some(Access {
                 direct: true,
+                routes: HashMap::new(),
                 inbox: tx,
             })),
         };

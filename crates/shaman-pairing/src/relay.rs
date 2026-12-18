@@ -56,7 +56,7 @@ mod dial;
 mod intake;
 // Packet waits and joins use independent proven sockets.
 mod packet;
-pub use packet::{PacketDialer, PacketLeg, PacketWait};
+pub use packet::{PacketCarrier, PacketDialer, PacketLeg, PacketPort, PacketWait};
 pub mod v2;
 
 pub use carried::CarriedStream;

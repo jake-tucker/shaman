@@ -512,3 +512,49 @@ fn malformed_and_excess_echoes_do_not_elicit_replies() {
             .is_none()
     );
 }
+
+#[test]
+fn full_size_path_requires_both_directions_and_expires_on_silence() {
+    let [a, ..] = all_deterministic_signers([21; 32]);
+    let source = "192.0.2.1:4040".parse().unwrap();
+    let server = "192.0.2.2:443".parse().unwrap();
+    let (mut endpoint, mut relay, _) = joined(&a);
+    let routes = UdpRoutes::default();
+    negotiate(&mut endpoint, &mut relay);
+    rotate(&routes, &mut endpoint, &mut relay);
+    let request = endpoint
+        .begin_size_check(server, 1, NOW, <[u8]>::to_vec)
+        .unwrap();
+    assert_eq!(request.len(), 1232);
+    assert!(
+        relay
+            .relay_echo(source, &request[..1231], NOW, |_| panic!())
+            .is_none()
+    );
+    let challenge = relay
+        .relay_echo(source, &request, NOW, <[u8]>::to_vec)
+        .unwrap();
+    assert_eq!(challenge.len(), 1232);
+    endpoint.receive_echo(server, 1, &challenge[..1231], NOW, |_| panic!());
+    assert_eq!(relay.data_path(NOW), None);
+    assert_eq!(endpoint.data_path(NOW), None);
+    let mut proof = vec![];
+    endpoint.receive_echo(server, 1, &challenge, NOW, |w| proof = w.to_vec());
+    assert_eq!(proof.len(), 1232);
+    let reply = relay
+        .relay_echo(source, &proof, NOW, <[u8]>::to_vec)
+        .unwrap();
+    assert_eq!(reply.len(), 1232);
+    assert_eq!(endpoint.data_path(NOW), None);
+    endpoint.receive_echo(server, 1, &reply, NOW, |_| panic!());
+    assert_eq!(endpoint.data_path(NOW), Some(server));
+    assert_eq!(relay.data_path(NOW), Some(source));
+    assert_eq!(relay.data_path(NOW + 4), Some(source));
+    assert_eq!(endpoint.data_path(NOW + 4), Some(server));
+    assert!(routes.issued_to(&relay));
+    assert!(!UdpRoutes::default().issued_to(&relay));
+    endpoint.begin_echo(server, 2, NOW + 4, |_| ()).unwrap();
+    assert_eq!(endpoint.data_path(NOW + 4), None);
+    assert_eq!(relay.data_path(NOW + 5), None);
+    assert_eq!(endpoint.data_path(NOW + 5), None);
+}

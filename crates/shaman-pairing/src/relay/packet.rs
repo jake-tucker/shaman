@@ -1,6 +1,7 @@
-//! WebSocket packet transport. Each leg owns its proven HTTPS upgrade for
+//! Packet transport over framed WebSocket or validated UDP. Each leg owns its proven HTTPS upgrade for
 //! its entire lifetime. Only encrypted datagrams belong at this boundary.
 use super::v2::PqDialer;
+mod udp;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use shaman_identity::{IdentitySigner, SignContext};
@@ -21,6 +22,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
+pub use udp::{PacketCarrier, PacketPort};
 
 type Ws = WebSocketStream<reqwest::Upgraded>;
 type Result<T> = std::result::Result<T, Refusal>;
@@ -33,6 +35,7 @@ pub struct PacketDialer<'a> {
     budget: Duration,
     age: Duration,
     recovery_grace: Duration,
+    udp_interval: Duration,
 }
 
 impl<'a> PacketDialer<'a> {
@@ -43,7 +46,13 @@ impl<'a> PacketDialer<'a> {
             budget,
             age: Duration::from_millis(250),
             recovery_grace: Duration::from_secs(15),
+            udp_interval: Duration::from_millis(250),
         }
+    }
+
+    pub fn with_udp_check_interval(mut self, interval: Duration) -> Self {
+        self.udp_interval = interval.clamp(Duration::from_millis(1), Duration::from_secs(1));
+        self
     }
 
     pub fn with_max_age(mut self, age: Duration) -> Self {
@@ -202,7 +211,10 @@ impl<'a> PacketDialer<'a> {
             let (stop, release) = oneshot::channel();
             let (selected, ready) = oneshot::channel();
             let terminated = Arc::new(AtomicBool::new(false));
+            let (carrier, changes) = udp::channel(self.address);
             let driver = Driver {
+                changes,
+                udp_interval: self.udp_interval,
                 terminated: terminated.clone(),
                 connection,
                 incoming,
@@ -213,6 +225,7 @@ impl<'a> PacketDialer<'a> {
             };
             let task = tokio::spawn(async move { (driver.run(selected).await, Instant::now()) });
             let leg = PacketLeg {
+                carrier,
                 terminated,
                 validating,
                 signer: signer.clone(),
@@ -299,6 +312,7 @@ impl PacketWait {
 /// Lossy, bounded queues on both sides of the WebSocket. Neither a slow
 /// consumer nor a full transmit queue can block a control reply.
 pub struct PacketLeg {
+    carrier: PacketCarrier,
     terminated: Arc<AtomicBool>,
     validating: bool,
     address: String,
@@ -315,6 +329,12 @@ pub struct PacketLeg {
 }
 
 impl PacketLeg {
+    /// Independent control of this socket only. A recovered socket starts
+    /// on WebSocket and has its own handle and fresh grant.
+    pub fn carrier(&self) -> PacketCarrier {
+        self.carrier.clone()
+    }
+
     /// Re-prove only to the original relay, under the original identity.
     /// This is still a candidate. The packet adapter must exchange the
     /// exact previous lease and validate the new path before using it.
@@ -415,6 +435,8 @@ impl Drop for PacketLeg {
 }
 
 struct Driver {
+    changes: udp::Changes,
+    udp_interval: Duration,
     terminated: Arc<AtomicBool>,
     connection: Connection,
     incoming: mpsc::Sender<Packet>,
@@ -428,7 +450,13 @@ impl Driver {
     async fn run(self, selected: oneshot::Sender<()>) -> Result<()> {
         let Connection { ws, mut control } = self.connection;
         let (mut sink, mut source) = ws.split();
-        let (replies, mut priority) = mpsc::channel(2);
+        let (replies, mut priority) = mpsc::channel(8);
+        let (frames, mut websocket) = mpsc::channel(CAPACITY);
+        let mut changes = self.changes;
+        let mut udp = udp::Path::default();
+        let mut negotiating = true;
+        let mut refresh = tokio::time::interval(self.udp_interval);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut outgoing = self.outgoing;
         let mut release = self.release;
         // Continue reading even while a write is blocked. A close cancels
@@ -437,14 +465,65 @@ impl Driver {
             let mut selected = Some(selected);
             let mut releasing = false;
             loop {
-                let frame = tokio::select! {
+                if !releasing
+                    && udp.enabled()
+                    && let Some(serial) = control.udp_rekey_due(udp::now())
+                {
+                    queue_control(&mut control, &replies, S::Rekey { serial })?;
+                }
+                enum Input {
+                    WebSocket(Message),
+                    Datagram(Option<(std::net::SocketAddr, Vec<u8>)>),
+                    Outbound(Packet),
+                }
+                // Release and retirement preempt queued packets. Within the
+                // data branch, poll both readers and the producer fairly.
+                let input = tokio::select! {
                     biased;
                     _ = &mut release, if !releasing => {
                         releasing = true;
+                        udp.clear();
                         queue_control(&mut control, &replies, S::PacketRelease)?;
                         continue;
                     }
-                    frame = source.next() => frame.ok_or(Refusal::Unavailable)?.map_err(transport_error)?,
+                    Some(change) = changes.recv(), if !negotiating && !releasing => {
+                        udp.replace(change, &mut control, &replies)?;
+                        negotiating = true;
+                        continue;
+                    }
+                    _ = refresh.tick(), if udp.enabled() && !releasing => {
+                        udp.check(&mut control, &replies)?;
+                        continue;
+                    }
+                    input = async {
+                        tokio::select! {
+                            packet = udp.recv(), if udp.enabled() && !releasing => Ok(Input::Datagram(packet)),
+                            Some(packet) = outgoing.recv(), if !releasing => Ok(Input::Outbound(packet)),
+                            frame = source.next() => frame.ok_or(Refusal::Unavailable)?
+                                .map(Input::WebSocket).map_err(transport_error),
+                        }
+                    } => input?,
+                };
+                let frame = match input {
+                    Input::WebSocket(frame) => frame,
+                    Input::Datagram(None) => {
+                        udp.retire(&mut control, &replies)?;
+                        continue;
+                    }
+                    Input::Datagram(Some(packet)) => {
+                        if let Some(bytes) = udp.receive(&mut control, packet) {
+                            let _ = self.incoming.try_send((Instant::now(), bytes));
+                        }
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    Input::Outbound((at, bytes)) => {
+                        if at.elapsed() < self.age && !udp.send(&mut control, &bytes) {
+                            let _ = frames.try_send((at, bytes));
+                        }
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 };
                 match frame {
                     Message::Text(text) => {
@@ -453,11 +532,26 @@ impl Driver {
                             continue;
                         }
                         match reply {
-                            R::Select { selected: None, .. } => selected
-                                .take()
-                                .ok_or(Refusal::Unexpected)?
-                                .send(())
-                                .map_err(|_| Refusal::Unavailable)?,
+                            R::Select {
+                                selected: format, ..
+                            } => {
+                                negotiating = false;
+                                if format.is_none() {
+                                    udp.clear();
+                                }
+                                if let Some(ready) = selected.take() {
+                                    ready.send(()).map_err(|_| Refusal::Unavailable)?;
+                                }
+                            }
+                            R::Withdraw { .. } => udp.clear(),
+                            R::Credentials { grant } => {
+                                refresh.reset();
+                                udp.grant(grant, &mut control, &replies)?;
+                            }
+                            R::Pong { .. } => {
+                                negotiating = false;
+                                udp.acknowledge();
+                            }
                             R::Ping { id } => {
                                 queue_control(&mut control, &replies, S::Pong { id })?
                             }
@@ -493,7 +587,7 @@ impl Driver {
                         released = matches!(message, S::PacketRelease);
                         Message::Text(message.encode()?.into())
                     }
-                    Some((at, bytes)) = outgoing.recv(), if !released => {
+                    Some((at, bytes)) = websocket.recv(), if !released => {
                         if at.elapsed() >= self.age {
                             continue;
                         }

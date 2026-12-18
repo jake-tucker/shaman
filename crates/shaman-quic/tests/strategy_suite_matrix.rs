@@ -1,6 +1,6 @@
 //! Full 16 ordered strategy pairs × both 256-bit TLS 1.3 cipher suites
 //! (`TLS13_AES_256_GCM_SHA384` and `TLS13_CHACHA20_POLY1305_SHA256`) on real
-//! isolated loopback UDP sockets and two-WebSocket packet joins, asserting all immutable completed connection
+//! isolated loopback sockets, framed, mixed and UDP packet joins. Check completed connection
 //! facts, bidirectional 1-RTT data, and distinct matching TLS exporters.
 
 mod common;
@@ -27,6 +27,7 @@ use shaman_tls::rustls_signature_scheme;
 enum Carrier {
     Direct,
     WebSocket,
+    RelayUdp { caller: bool, serving: bool },
     Shared,
 }
 
@@ -58,83 +59,113 @@ async fn run_isolated_pair(
         .into_noq_client_config();
 
     let mut shared_ports = Vec::new();
-    let (server_ep, client_ep, server_addr, packet_join) = if matches!(carrier, Carrier::WebSocket)
-    {
-        use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
-        use shaman_quic::{MultipathConfig, packet::PacketRoutes};
-        let fixture = packet_fixture::PacketFixture::start(
-            server_signer.identity(),
-            client_signer.identity(),
-        )
-        .await;
-        let dialer = PqDialer::new();
-        let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(5));
-        let mut wait = packets.wait(&server_signer).await.unwrap();
-        let (outgoing, incoming) = tokio::try_join!(
-            packets.join(&client_signer, server_signer.fingerprint()),
-            async {
-                packets
-                    .accept(&server_signer, wait.reach().await.unwrap())
-                    .await
-            }
-        )
-        .unwrap();
-        let mp = MultipathConfig::default();
-        let packet_transport = |mut config: noq::TransportConfig| {
-            config
-                .mtu_discovery_config(None)
-                .enable_segmentation_offload(false);
-            Arc::new(config)
-        };
-        server_cfg.transport_config(packet_transport(mp.build_server_transport()));
-        client_cfg.transport_config(packet_transport(mp.build_client_transport()));
-        let bind = |cfg| {
-            PacketRoutes::bind(
-                std::net::UdpSocket::bind(loopback_v4()).unwrap(),
-                cfg,
-                mp.clone(),
-            )
-            .unwrap()
-        };
-        let (server, serving) = bind(Some(server_cfg));
-        let (client, calling) = bind(None);
-        let left = calling.install(outgoing).unwrap();
-        let right = serving.install(incoming).unwrap();
-        (
-            server,
-            client,
-            left.route().tuple.remote(),
-            Some((fixture, left, right)),
-        )
-    } else if matches!(carrier, Carrier::Shared) {
-        // One registry per machine. Only allow the isolated test network.
-        let mut bind = |cfg| {
-            let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
-            let (endpoint, _, mut port) = sockets
-                .open(
-                    std::net::UdpSocket::bind(loopback_v4()).unwrap(),
-                    None,
-                    cfg,
-                    |_, addr| addr.ip().is_loopback(),
+    let (server_ep, client_ep, server_addr, packet_join) =
+        if matches!(carrier, Carrier::WebSocket | Carrier::RelayUdp { .. }) {
+            use packet_fixture::PacketFixture;
+            use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
+            use shaman_quic::{MultipathConfig, packet::PacketRoutes};
+            let (fixture, dialer) = if matches!(carrier, Carrier::WebSocket) {
+                (
+                    PacketFixture::start(server_signer.identity(), client_signer.identity()).await,
+                    PqDialer::new(),
                 )
-                .unwrap();
-            port.set_direct(true);
-            shared_ports.push((sockets, port));
-            endpoint
+            } else {
+                PacketFixture::secure(server_signer.identity(), client_signer.identity()).await
+            };
+            let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(5));
+            let mut wait = packets.wait(&server_signer).await.unwrap();
+            let (outgoing, incoming) = tokio::try_join!(
+                packets.join(&client_signer, server_signer.fingerprint()),
+                async {
+                    packets
+                        .accept(&server_signer, wait.reach().await.unwrap())
+                        .await
+                }
+            )
+            .unwrap();
+            let mp = MultipathConfig::default();
+            let packet_transport = |mut config: noq::TransportConfig| {
+                config
+                    .mtu_discovery_config(None)
+                    .enable_segmentation_offload(false);
+                Arc::new(config)
+            };
+            server_cfg.transport_config(packet_transport(mp.build_server_transport()));
+            client_cfg.transport_config(packet_transport(mp.build_client_transport()));
+            let bind = |cfg| {
+                PacketRoutes::bind(
+                    std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+                    cfg,
+                    mp.clone(),
+                )
+                .unwrap()
+            };
+            let ((server, serving), (client, calling)) =
+                if let Carrier::RelayUdp { caller, serving } = carrier {
+                    let addr = fixture.udp.unwrap();
+                    let mut open = |cfg| {
+                        let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
+                        let (ep, routes, port) = sockets
+                            .open(
+                                std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+                                None,
+                                cfg,
+                                move |_, to| to == addr,
+                            )
+                            .unwrap();
+                        let leg = port.relay_port().unwrap();
+                        shared_ports.push((sockets, port));
+                        ((ep, routes), leg)
+                    };
+                    let (server, down) = open(Some(server_cfg));
+                    let (client, up) = open(None);
+                    if caller {
+                        assert!(outgoing.carrier().replace(Some(Box::new(up))).await);
+                    }
+                    if serving {
+                        assert!(incoming.carrier().replace(Some(Box::new(down))).await);
+                    }
+                    (server, client)
+                } else {
+                    (bind(Some(server_cfg)), bind(None))
+                };
+            let left = calling.install(outgoing).unwrap();
+            let right = serving.install(incoming).unwrap();
+            (
+                server,
+                client,
+                left.route().tuple.remote(),
+                Some((fixture, left, right)),
+            )
+        } else if matches!(carrier, Carrier::Shared) {
+            // One registry per machine. Only allow the isolated test network.
+            let mut bind = |cfg| {
+                let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
+                let (endpoint, _, mut port) = sockets
+                    .open(
+                        std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+                        None,
+                        cfg,
+                        |_, addr| addr.ip().is_loopback(),
+                    )
+                    .unwrap();
+                port.set_direct(true);
+                shared_ports.push((sockets, port));
+                endpoint
+            };
+            let server = bind(Some(server_cfg));
+            let addr = server.local_addr().unwrap();
+            (server, bind(None), addr, None)
+        } else {
+            let server = noq::Endpoint::server(server_cfg, loopback_v4()).unwrap();
+            let addr = server.local_addr().unwrap();
+            (
+                server,
+                noq::Endpoint::client(loopback_v4()).unwrap(),
+                addr,
+                None,
+            )
         };
-        let server = bind(Some(server_cfg));
-        let addr = server.local_addr().unwrap();
-        (server, bind(None), addr, None)
-    } else {
-        let server = noq::Endpoint::server(server_cfg, loopback_v4()).unwrap();
-        let addr = server.local_addr().unwrap();
-        (
-            server,
-            noq::Endpoint::client(loopback_v4()).unwrap(),
-            addr,
-            None,
-        )
-    };
 
     let expected_client_identity = client_signer.identity().clone();
     let expected_client_leaf =
@@ -265,6 +296,13 @@ async fn all_16_ordered_strategy_pairs_times_both_suites_over_two_websockets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_16_ordered_strategy_pairs_times_both_suites_on_shared_sockets() {
     run_matrix(Carrier::Shared).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_ordered_pairs_and_both_suites_over_udp_and_mixed_legs() {
+    for (caller, serving) in [(true, true), (false, true), (true, false)] {
+        run_matrix(Carrier::RelayUdp { caller, serving }).await;
+    }
 }
 
 async fn run_matrix(carrier: Carrier) {

@@ -84,44 +84,54 @@ impl Owner {
         }
     }
 
-    fn with_pair<T>(
+    fn with_association<T>(
         &self,
-        f: impl FnOnce(&mut Endpoint, &mut Endpoint) -> Result<T, Refusal>,
+        f: impl FnOnce(&mut Association, Option<Arc<udp::Gateway>>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let state = self.state.upgrade().ok_or(Refusal::NotWaiting)?;
         let mut locked = state.lock().unwrap();
+        let gateway = locked.udp.upgrade();
         let pair = locked
             .accounts
             .get_mut(&self.account)
             .and_then(|s| s.associations.get_mut(&self.key))
             .filter(|a| !a.expired(Instant::now()))
             .ok_or(Refusal::NotWaiting)?;
-        let (owner, peer) = match self.leg {
-            Leg::Caller => (&mut pair.caller, &mut pair.server),
-            Leg::Serving => (&mut pair.server, &mut pair.caller),
-        };
+        let owner = pair.owner(self.leg);
         if owner.id != self.id || owner.lost.is_some() {
             return Err(Refusal::NotWaiting);
         }
-        f(owner, peer)
+        f(pair, gateway)
     }
 
-    pub(super) fn forward(&self, bytes: &[u8]) -> Result<bool, Refusal> {
-        self.with_pair(|owner, peer| {
-            if !owner.control.permits_binary(bytes.len()) {
-                return Err(Refusal::Unexpected);
-            }
-            let queue = &mut peer.outbound;
-            if peer.lost.is_some() || queue.packets.len() == CAPACITY {
-                return Ok(false);
-            }
-            // A slice from the WebSocket reader could retain its entire buffer.
-            queue
-                .packets
-                .push_back((Instant::now(), Bytes::copy_from_slice(bytes)));
-            queue.ready.notify_one();
-            Ok(true)
+    fn with_pair<T>(
+        &self,
+        f: impl FnOnce(&mut Endpoint, &mut Endpoint) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        self.with_association(|pair, _| {
+            let (owner, peer) = match self.leg {
+                Leg::Caller => (&mut pair.caller, &mut pair.server),
+                Leg::Serving => (&mut pair.server, &mut pair.caller),
+            };
+            f(owner, peer)
         })
+    }
+
+    fn websocket(&self, bytes: &[u8], relay: &Relay) -> Result<bool, Refusal> {
+        let standing = relay.standing.try_lock().ok();
+        self.with_association(|pair, gateway| {
+            let udp = gateway.as_deref().zip(udp::now(relay)).filter(|_| {
+                standing
+                    .as_ref()
+                    .is_some_and(|s| check_standing(relay, s, self.account).is_ok())
+            });
+            pair.forward(self.leg, Carrier::Websocket, bytes, udp)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn forward(&self, bytes: &[u8]) -> Result<bool, Refusal> {
+        self.with_association(|pair, _| pair.forward(self.leg, Carrier::Websocket, bytes, None))
     }
 
     pub(super) fn take(&self, age: Duration) -> Result<Option<Bytes>, Refusal> {
@@ -163,7 +173,7 @@ async fn write(ws: &mut WebSocket, reply: R, budget: Duration) -> Result<(), Ref
 
 pub(crate) async fn run(ws: &mut WebSocket, mut socket: Socket, relay: &Relay, timings: Timings) {
     if let Ok(recovery) = await_join(ws, &mut socket, relay).await {
-        joined(ws.split(), socket, recovery, relay.send_timeout, timings).await;
+        joined(ws.split(), socket, recovery, relay, timings).await;
     }
 }
 
@@ -242,22 +252,83 @@ impl End {
 }
 
 impl Owner {
-    fn control(&self, message: S) -> Result<(), End> {
+    async fn control(&self, message: S, relay: &Relay) -> Result<(), End> {
         if matches!(message, S::PacketRelease) {
             return self.release();
         }
-        self.with_pair(|owner, _| {
+        // Negotiation is reliable control. A concurrent packet holding
+        // standing must not look like a refusal to support the format.
+        // Wait before taking the shard lock, then recheck the owner.
+        let needs_grant = match &message {
+            S::Offer { formats } => formats != &Default::default(),
+            S::Rekey { .. } => true,
+            _ => false,
+        };
+        let standing = if needs_grant {
+            Some(relay.standing.lock().await)
+        } else {
+            None
+        };
+        self.with_association(|pair, gateway| {
+            let owner = pair.owner(self.leg);
+            let gateway = gateway.filter(|_| {
+                standing
+                    .as_ref()
+                    .is_some_and(|s| check_standing(relay, s, self.account).is_ok())
+            });
+            if matches!(message, S::Offer { .. }) {
+                owner
+                    .control
+                    .stage_udp(gateway.is_some() && relay.public_address.starts_with("https://"))?;
+            }
             if owner.control.server(&message)? == Disposition::Ignore {
                 return Ok(());
             }
             match message {
-                S::Offer { formats } => owner.send(owner.control.selection(&formats)),
-                S::Ping { id } => owner.send(R::Pong { id }),
-                S::Pong { .. } => Ok(()),
-                _ => Err(Refusal::Unexpected),
+                S::Offer { formats } => {
+                    owner.send(owner.control.selection(&formats))?;
+                    if owner.control.selected().is_none() {
+                        return Ok(());
+                    }
+                }
+                S::Rekey { .. } => {}
+                S::Withdraw { .. } => return Ok(()),
+                S::Ping { id } => return owner.send(R::Pong { id }),
+                S::Pong { .. } => return Ok(()),
+                _ => return Err(Refusal::Unexpected),
+            }
+            match gateway.zip(udp::now(relay)) {
+                Some((gateway, now)) => gateway.issue(owner, self.account, now),
+                None => owner.send(R::Withdraw {
+                    format: shaman_relay_protocol::v3::UDP_FORMAT,
+                }),
             }
         })
         .map_err(|_| End::Invalid)
+    }
+
+    fn maintain(&self, relay: &Relay) -> Result<(), Refusal> {
+        let Ok(standing) = relay.standing.try_lock() else {
+            return Ok(());
+        };
+        self.with_association(|pair, gateway| {
+            let owner = pair.owner(self.leg);
+            let Some(format) = owner.control.selected() else {
+                return Ok(());
+            };
+            let Some((gateway, now)) = gateway
+                .zip(udp::now(relay))
+                .filter(|_| check_standing(relay, &standing, self.account).is_ok())
+            else {
+                return owner.send(R::Withdraw { format });
+            };
+            if owner.control.udp_rekey_due(now).is_some() {
+                gateway.issue(owner, self.account, now)?;
+            } else if !gateway.routes.issued_to(&owner.control) {
+                owner.send(R::Withdraw { format })?;
+            }
+            Ok(())
+        })
     }
 
     // Consume the release and remove both queues in one critical section.
@@ -305,12 +376,25 @@ pub(super) async fn joined(
     ),
     mut socket: Socket,
     recovery: Recovery,
-    budget: Duration,
+    relay: &Relay,
     timings: Timings,
 ) {
+    let budget = relay.send_timeout;
     let owner = socket.owner(recovery);
     let receive = async {
-        while let Some(result) = source.next().await {
+        let mut maintenance = tokio::time::interval(Duration::from_secs(1));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let result = tokio::select! {
+                result = source.next() => result,
+                _ = maintenance.tick() => {
+                    if owner.maintain(relay).is_err() { return End::Lost; }
+                    continue;
+                }
+            };
+            let Some(result) = result else {
+                return End::Lost;
+            };
             let frame = match result {
                 Ok(frame) => frame,
                 Err(error) => return End::websocket(error),
@@ -320,12 +404,12 @@ pub(super) async fn joined(
                     let Ok(message) = S::decode(&text) else {
                         return End::Invalid;
                     };
-                    if let Err(end) = owner.control(message) {
+                    if let Err(end) = owner.control(message, relay).await {
                         return end;
                     }
                 }
                 Message::Binary(bytes) => {
-                    if owner.forward(&bytes).is_err() {
+                    if owner.websocket(&bytes, relay).is_err() {
                         return End::Invalid;
                     }
                 }
@@ -334,7 +418,6 @@ pub(super) async fn joined(
             }
             tokio::task::yield_now().await;
         }
-        End::Lost
     };
     let Signals { ready, closed } = &mut socket.signals;
     let mut sending = false;
@@ -397,5 +480,44 @@ pub(super) async fn joined(
     // Never resume a partially written frame after a cut.
     if !sending && let Ok(frame) = text(R::PacketClosed { reason }) {
         let _ = timeout(budget, sink.send(frame)).await;
+    }
+}
+
+impl Association {
+    // Both readers feed the same bounded queue. UDP writes happen inline
+    // under the owner lock, so no ciphertext survives a control transition.
+    pub(super) fn forward(
+        &mut self,
+        leg: Leg,
+        carrier: Carrier,
+        bytes: &[u8],
+        udp: Option<(&udp::Gateway, u64)>,
+    ) -> Result<bool, Refusal> {
+        let (owner, peer, sender) = match leg {
+            Leg::Caller => (&self.caller, &mut self.server, &mut self.entry.joining),
+            Leg::Serving => (&self.server, &mut self.caller, &mut self.entry.serving),
+        };
+        if !owner.control.permits_binary(bytes.len()) {
+            return Err(Refusal::Unexpected);
+        }
+        sender.carrier(carrier);
+        if peer.lost.is_some() {
+            return Ok(false);
+        }
+        if let Some((gateway, now)) = udp
+            && gateway.send(&mut peer.control, bytes, now).is_some()
+        {
+            sender.forwarded(bytes.len() as u64);
+            return Ok(true);
+        }
+        let queue = &mut peer.outbound;
+        if queue.packets.len() == CAPACITY {
+            return Ok(false);
+        }
+        queue
+            .packets
+            .push_back((Instant::now(), Bytes::copy_from_slice(bytes)));
+        queue.ready.notify_one();
+        Ok(true)
     }
 }
