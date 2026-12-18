@@ -1,0 +1,23 @@
+{"type":"challenge","version":"unstable-3","nonce":"QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI","relay":"https://relay.example"}
+{"type":"proven","login":{"provider":"test","username":"fixture"},"packets":true}
+{"type":"login_started","verification_uri":"https://login.example","user_code":"fixture","expires_in_seconds":60}
+{"type":"login_done","account":{"provider":"test","username":"fixture"}}
+{"type":"forgotten"}
+{"type":"logins","logins":[{"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hostname":"fixture","waiting":true}],"cut_short":false}
+{"type":"waiting"}
+{"type":"reach","join":"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"}
+{"type":"joined"}
+{"type":"packet_waiting"}
+{"type":"packet_reach","join":"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"}
+{"type":"packet_joined","recovery":{"association":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","leg":"caller","generation":1,"credential":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"}}
+{"type":"packet_recovered","recovery":{"association":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","leg":"caller","generation":2,"credential":"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"}}
+{"type":"packet_refused","reason":"invalid_handle"}
+{"type":"select","formats":[],"selected":null}
+{"type":"select","formats":[254],"selected":254}
+{"type":"withdraw","format":254}
+{"type":"credentials","grant":{"format":254,"serial":1,"host":"relay.example","port":443,"route":"BwcHBwcHBwcHBwc","to_relay":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg","to_endpoint":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk","expires_unix_seconds":2100000000}}
+{"type":"ping","id":8}
+{"type":"pong","id":7}
+{"type":"packet_closed","reason":"released"}
+{"type":"refused","refusal":{"reason":"version_not_supported","versions":["unstable-3"],"behind":"server"},"message":"Update Shaman."}
+{"type":"refused","refusal":{"reason":"version_not_supported","versions":["unstable-2"],"behind":"relay"},"message":"Update the relay."}

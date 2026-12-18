@@ -6859,11 +6859,14 @@ name = "shaman-relay-protocol"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-executor",
  "rcgen",
+ "ring",
  "serde",
  "serde_json",
  "shaman-identity",
  "shaman-relay-address",
+ "subtle",
 ]
 
 [[package]]
