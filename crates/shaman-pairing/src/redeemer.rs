@@ -771,8 +771,7 @@ impl Redeemer {
 
     /// Returns whether standby backup preparation is permitted for Remote
     /// `name` under current ADR-0123 viewing, foreground, and Low Data Mode
-    /// policy. Real standby execution arrives in Phase 3; this enforces the
-    /// shared eligibility gate immediately across all clients.
+    /// policy. The QUIC endpoint also requires a live direct connection.
     pub fn is_standby_eligible(&self, name: &str, actively_viewing: bool) -> bool {
         if !actively_viewing || self.is_backgrounded() || self.is_low_data_mode() {
             return false;
@@ -785,8 +784,42 @@ impl Redeemer {
         }
         let relays = self.relays.get();
         remote.remote.ways.iter().any(|way| {
-            matches!(way, Way::Relay(addr) if relays.as_ref().is_some_and(|r| r.chosen(addr)))
+            matches!(way, Way::Relay(addr) if relays.as_ref().is_some_and(|r| r.packet_login(addr)))
         })
+    }
+
+    /// Report device facts to existing connections only. Never acquire a
+    /// pairing client, open a listing, or wake an idle remote to do this.
+    pub fn update_packet_viewing(&self, name: &str, origin: &str, foreground: bool, viewing: bool) {
+        let (Some(client), Ok(remote), Some(ways)) = (
+            self.client_of(name),
+            self.stored_remote(name),
+            self.relays.get(),
+        ) else {
+            return;
+        };
+        if origin != remote.remote.fingerprint || !client.pins(remote.server_pin, remote.generation)
+        {
+            return;
+        }
+        let relay = if self.is_withdrawing(&remote) || remote.remote.status == RemoteStatus::Revoked
+        {
+            None
+        } else {
+            remote.remote.ways.iter().find_map(|way| match way {
+                Way::Relay(addr) if ways.packet_login(addr) => Some(addr.clone()),
+                _ => None,
+            })
+        };
+        client.set_packet_demand(crate::PacketDemand {
+            relay,
+            ways: ways.clone(),
+            server: remote.server_pin,
+            viewing: viewing && !self.is_low_data_mode(),
+            foreground: foreground && !self.is_backgrounded(),
+            network: self.network_generation(),
+            changes: self.connectivity_changes.clone(),
+        });
     }
 
     /// Current network generation, incremented on meaningful network changes
@@ -996,9 +1029,10 @@ impl Redeemer {
             remote: remote_name.to_owned(),
             selected_work_path,
             connections,
-            // Phase 2 direct HTTP/3 has no relayed standby backup yet; never
-            // infer backup readiness from a relay login or open association.
-            validated_backup: None,
+            validated_backup: client
+                .as_ref()
+                .is_some_and(|c| c.has_validated_backup())
+                .then_some(shaman_protocol::ServingPathKind::RelayQuic),
             attempts,
             last_check_age_ms,
             udp_suppressed,
@@ -2143,6 +2177,14 @@ impl Redeemer {
                     ) => outcome,
                 }
             }
+        };
+        // A scheduler may need the entire silence interval to promote the
+        // survivor. Give its in-flight health request the bounded check
+        // deadline to return before replacing the stream with another dial.
+        let promote_after = if client.has_validated_backup() {
+            check_deadline
+        } else {
+            promote_after
         };
         let promote_sleep = tokio::time::sleep(promote_after);
         tokio::pin!(validate_fut);

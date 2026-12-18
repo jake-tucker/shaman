@@ -604,6 +604,10 @@ struct Joining {
 }
 
 impl RelayWays for Joining {
+    fn packet_login(&self, relay: &str) -> bool {
+        standing(&self.client, relay) == Standing::Stands
+    }
+
     fn join_packet(
         &self,
         relay: String,

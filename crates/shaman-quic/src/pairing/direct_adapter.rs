@@ -67,6 +67,7 @@ pub struct DirectH3Carrier {
     /// long as this connection runs.
     _owned_endpoint: Option<Endpoint>,
     packet: Option<crate::packet::PacketPath>,
+    demand: std::sync::OnceLock<tokio::sync::watch::Sender<shaman_pairing::PacketDemand>>,
 }
 
 impl DirectH3Carrier {
@@ -77,6 +78,7 @@ impl DirectH3Carrier {
             closed: AtomicBool::new(false),
             _owned_endpoint: None,
             packet: None,
+            demand: Default::default(),
         })
     }
 
@@ -90,6 +92,7 @@ impl DirectH3Carrier {
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
             packet,
+            demand: Default::default(),
         })
     }
 
@@ -144,20 +147,57 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.close(H3ErrorCode::H3_NO_ERROR, b"carrier closed");
     }
 
-    fn validate_packet(
-        &self,
-        leg: shaman_pairing::relay::PacketLeg,
-    ) -> BoxFuture<'static, Option<Box<dyn Send + Sync>>> {
-        let paths = self.conn.paths().cloned();
-        Box::pin(async move {
-            let paths = paths?;
-            let path = paths.install(leg).await.ok()?;
-            Some(Box::new(path) as Box<dyn Send + Sync>)
-        })
+    fn set_packet_demand(&self, demand: shaman_pairing::PacketDemand) {
+        let Some(paths) = self.conn.paths() else {
+            return;
+        };
+        paths
+            .handle
+            .paused
+            .store(!demand.foreground, Ordering::Release);
+        if self.packet.is_some() {
+            return;
+        }
+        let tx = self.demand.get_or_init(|| {
+            let (tx, rx) = tokio::sync::watch::channel(demand.clone());
+            tokio::spawn(crate::packet::follow_viewing(paths.clone(), rx));
+            tx
+        });
+        tx.send_if_modified(|old| {
+            if old.network == demand.network
+                && old.relay == demand.relay
+                && old.foreground == demand.foreground
+                && old.viewing == demand.viewing
+            {
+                return false;
+            }
+            *old = demand;
+            true
+        });
+    }
+
+    fn has_validated_backup(&self) -> bool {
+        self.conn.paths().is_some_and(|p| p.has_validated_backup())
+    }
+
+    fn retire_direct(&self) -> Option<String> {
+        let paths = self.conn.paths()?;
+        let demand = self.demand.get()?.borrow().clone();
+        let relay = demand.relay?;
+        if !demand.ways.packet_login(&relay)
+            || !(paths.has_validated_backup() || paths.handle.observed.borrow().0)
+        {
+            return None;
+        }
+        paths.handle.disable_direct().then_some(relay)
     }
 
     fn kind(&self) -> CarrierKind {
-        if self.packet.is_some() {
+        if self
+            .conn
+            .paths()
+            .map_or(self.packet.is_some(), |p| p.handle.observed.borrow().0)
+        {
             CarrierKind::Http3Relay
         } else {
             CarrierKind::Http3DirectQuic

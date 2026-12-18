@@ -465,6 +465,12 @@ impl DeviceVisibility {
         }
     }
 
+    /// Expense alone (including ordinary cellular) does not constrain a
+    /// session. Losing connectivity or entering Low Data Mode does.
+    pub fn wants_backup(&self, origin: &str, online: bool) -> bool {
+        online && !self.is_low_data_mode() && self.is_actively_viewing(origin)
+    }
+
     /// Returns whether any foreground window is currently showing a session
     /// whose actual origin is `remote_fingerprint`.
     pub fn is_actively_viewing(&self, remote_fingerprint: &str) -> bool {
@@ -618,6 +624,7 @@ struct RoundCompletion {
 
 /// Shared per-remote context passed to [`RemoteRecovery::spawn`].
 pub(crate) struct RecoveryWorkerContext {
+    pub relay_changes: watch::Receiver<u64>,
     pub redeemer: Redeemer,
     pub name: String,
     pub fingerprint: String,
@@ -684,7 +691,12 @@ impl RemoteRecovery {
             worker: Mutex::new(None),
         });
         let worker_inner = Arc::downgrade(&inner);
-        let worker = runtime.spawn(run_recovery_worker(worker_inner, ctx, signal_rx));
+        let worker = runtime.spawn(async move {
+            tokio::select! {
+                () = follow_packet_viewing(&ctx) => {},
+                () = run_recovery_worker(worker_inner, &ctx, signal_rx) => {},
+            }
+        });
         *inner
             .worker
             .lock()
@@ -754,9 +766,38 @@ fn publish_completion(
     }
 }
 
+// Keep demand independent of a potentially blocked health check. All
+// windows report into this one origin-specific visibility snapshot.
+async fn follow_packet_viewing(ctx: &RecoveryWorkerContext) {
+    let mut visibility = ctx.visibility.subscribe();
+    let mut network = ctx.network.subscribe();
+    let mut connections = ctx.redeemer.connectivity_changes();
+    let mut offers = ctx.redeemer.told_changes();
+    let mut logins = ctx.relay_changes.clone();
+    loop {
+        let online = ctx.network.has_path();
+        ctx.redeemer.update_packet_viewing(
+            &ctx.name,
+            &ctx.fingerprint,
+            online && !ctx.visibility.is_backgrounded(),
+            ctx.visibility.wants_backup(&ctx.fingerprint, online),
+        );
+        let changed = tokio::select! {
+            res = visibility.changed() => res,
+            res = network.changed() => res,
+            res = connections.changed() => res,
+            res = offers.changed() => res,
+            res = logins.changed() => res,
+        };
+        if changed.is_err() {
+            return;
+        }
+    }
+}
+
 async fn run_recovery_worker(
     inner: std::sync::Weak<RemoteRecoveryInner>,
-    ctx: RecoveryWorkerContext,
+    ctx: &RecoveryWorkerContext,
     mut signal_rx: watch::Receiver<RecoverySignal>,
 ) {
     let mut visibility_rx = ctx.visibility.subscribe();
@@ -1260,6 +1301,45 @@ mod tests {
             tracker.apply(&restored),
             PathChange::ConnectivityRestored { .. }
         ));
+    }
+
+    #[test]
+    fn shared_backup_follows_the_last_visible_origin_and_network_policy() {
+        let vis = DeviceVisibility::new();
+        let mut tracker = PathTracker::default();
+        let mut cell = path(1, true, "pdp_ip0:5:cellular");
+        cell.is_expensive = true;
+        cell.interfaces[0].kind = NetworkInterfaceKind::Cellular;
+        cell.interfaces[0].name = "pdp_ip0".into();
+        cell.interfaces[0].index = 5;
+        assert!(matches!(
+            tracker.apply(&cell),
+            PathChange::RouteChanged {
+                low_data_mode: false,
+                ..
+            }
+        ));
+        for id in 1..=2 {
+            let scene = format!("scene-{id}");
+            vis.report_scene_state(&scene, AppSceneState::ForegroundActive);
+            vis.bind_window_scene(id, scene);
+            vis.set_window_visible_session(id, Some(format!("origin/{id}")));
+        }
+        vis.remove_window(1);
+        vis.report_scene_state("scene-2", AppSceneState::ForegroundInactive);
+        assert!(vis.wants_backup("origin", true));
+        assert!(!vis.wants_backup("listing", true));
+        assert!(!vis.wants_backup("origin", false));
+        vis.set_low_data_mode(true);
+        assert!(!vis.wants_backup("origin", true));
+        vis.set_low_data_mode(false);
+        assert!(vis.wants_backup("origin", true));
+        vis.report_scene_state("scene-2", AppSceneState::Background);
+        assert!(!vis.wants_backup("origin", true));
+        vis.report_scene_state("scene-2", AppSceneState::ForegroundActive);
+        assert!(vis.wants_backup("origin", true));
+        vis.remove_window(2);
+        assert!(!vis.wants_backup("origin", true));
     }
 
     #[test]
