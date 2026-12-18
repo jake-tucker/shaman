@@ -65,6 +65,9 @@ mod joiner;
 mod listener;
 mod listing;
 mod operator;
+// Internal until the coordinated relay switch (#1200).
+#[cfg(test)]
+mod packet;
 mod private_file;
 mod running;
 mod standing;
@@ -824,6 +827,8 @@ pub async fn start(
         ),
         logins: caps::Logins::new(config.logins_at_once),
         joiner: joiner::Joiner::new(),
+        #[cfg(test)]
+        packets: packet::Shards::default(),
         standing: tokio::sync::Mutex::new(checks.verdicts()),
         holdings: standing::Holdings::new(),
         _held: held,

@@ -126,6 +126,11 @@ impl Holdings {
 }
 
 impl Held {
+    #[cfg(test)]
+    pub(crate) fn is_cut(&self) -> bool {
+        self.cut.borrow().is_some()
+    }
+
     /// Returns once what is held has been cut, saying why.
     pub(crate) async fn cut(&mut self) -> Cut {
         // What cut it has said why before letting go.

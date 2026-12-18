@@ -79,6 +79,8 @@ pub(crate) struct Relay {
     /// The Servers waiting to be reached, and the joins asked of them, each
     /// handing on the connection it is taken up on.
     pub(crate) joiner: Joiner<Accepted>,
+    #[cfg(test)]
+    pub(crate) packets: crate::packet::Shards,
     /// Held across each change to a Login or to the standing of its
     /// Account, and across each decision taken on the strength of a Login —
     /// to say it stands, to wait, or to ask or make a join — so none is taken
@@ -189,6 +191,8 @@ impl Relay {
         for key in keys {
             self.joiner.give_up_joins_of(key);
         }
+        #[cfg(test)]
+        self.packets.cut(keys);
         self.holdings.cut(standing, keys, why)
     }
 
@@ -200,6 +204,8 @@ impl Relay {
     /// let go.
     pub(crate) fn cut_account(&self, standing: &Verdicts, account: i64, why: Cut) -> Released {
         self.joiner.give_up_joins_under(account);
+        #[cfg(test)]
+        self.packets.cut_account(account);
         self.holdings.cut_account(standing, account, why)
     }
 }
