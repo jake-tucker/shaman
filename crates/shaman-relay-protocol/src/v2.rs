@@ -202,6 +202,16 @@ pub fn proof_message(
     if version != VERSION {
         return Err(TranscriptError::UnsupportedVersion(version));
     }
+    transcript(version, relay, nonce, identity)
+}
+
+// Both protocols pin their own exact version before framing the fields.
+pub(super) fn transcript(
+    version: Version,
+    relay: &str,
+    nonce: &[u8],
+    identity: &CanonicalIdentity,
+) -> Result<Vec<u8>, TranscriptError> {
     if canonical_address(relay).as_deref() != Some(relay) {
         return Err(TranscriptError::NonCanonicalRelayAddress);
     }
@@ -478,7 +488,7 @@ enum ListedEntry {
     Unreadable(serde::de::IgnoredAny),
 }
 
-fn recognized_logins<'de, D: Deserializer<'de>>(
+pub(super) fn recognized_logins<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ListedLogin>, D::Error> {
     Ok(Vec::<ListedEntry>::deserialize(deserializer)?

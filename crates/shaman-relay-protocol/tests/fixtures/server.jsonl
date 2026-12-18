@@ -1,0 +1,17 @@
+{"type":"begin_login","hostname":"fixture"}
+{"type":"list_logins"}
+{"type":"forget"}
+{"type":"wait"}
+{"type":"join","server":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"type":"accept","join":"BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"}
+{"type":"packet_wait"}
+{"type":"packet_join","server":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"type":"packet_accept","join":"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"}
+{"type":"packet_recover","recovery":{"association":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","leg":"caller","generation":1,"credential":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"}}
+{"type":"offer","formats":[]}
+{"type":"offer","formats":[254,255]}
+{"type":"withdraw","format":254}
+{"type":"rekey","serial":1}
+{"type":"ping","id":7}
+{"type":"pong","id":8}
+{"type":"packet_release"}
