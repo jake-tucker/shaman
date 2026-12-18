@@ -148,6 +148,15 @@ impl StandingAccount {
     }
 }
 
+/// Account login time from the same snapshot as both parties.
+pub(crate) struct LoginTime(i64);
+
+impl LoginTime {
+    pub(crate) fn is_due(&self, fresh_since: Option<SystemTime>) -> bool {
+        self.0 <= since(fresh_since)
+    }
+}
+
 /// A login recorded: the Account it stands under, as the Server is told of
 /// it, and by its id, and the Account the key's Login stood under before, by
 /// its id, where the key held one.
@@ -715,19 +724,32 @@ impl Store {
         account: i64,
         fresh_since: Option<SystemTime>,
     ) -> Result<Option<Parties>> {
+        Ok(self
+            .standing_pair(joining, serving, account, fresh_since)
+            .await?
+            .map(|(parties, _)| parties))
+    }
+
+    pub(crate) async fn standing_pair(
+        &self,
+        joining: &shaman_relay_protocol::v2::Fingerprint,
+        serving: &shaman_relay_protocol::v2::Fingerprint,
+        account: i64,
+        fresh_since: Option<SystemTime>,
+    ) -> Result<Option<(Parties, LoginTime)>> {
         let (joining, serving) = (joining.to_hex(), serving.to_hex());
         self.run(move |connection| {
             connection
                 .transaction(|connection| {
-                    let account_stands = accounts::table
+                    let Some(logged_in_at) = accounts::table
                         .find(account)
                         .filter(stands(since(fresh_since)))
-                        .count()
-                        .get_result::<i64>(connection)?
-                        > 0;
-                    if !account_stands {
+                        .select(accounts::logged_in_at)
+                        .first::<i64>(connection)
+                        .optional()?
+                    else {
                         return Ok(None);
-                    }
+                    };
                     let standing = |connection: &mut SqliteConnection, fp: String| {
                         logins::table
                             .filter(logins::fingerprint.eq(fp))
@@ -753,17 +775,21 @@ impl Store {
                         ))
                         .first::<(String, String, String)>(connection)
                         .optional()?;
-                    diesel::QueryResult::Ok(identity.map(|(provider, subject, username)| Parties {
-                        account: Account {
-                            id: account,
-                            provider,
-                            subject,
-                            username,
-                            lapsed: false,
-                        },
-                        joining,
-                        serving,
-                    }))
+                    diesel::QueryResult::Ok(
+                        identity
+                            .map(|(provider, subject, username)| Parties {
+                                account: Account {
+                                    id: account,
+                                    provider,
+                                    subject,
+                                    username,
+                                    lapsed: false,
+                                },
+                                joining,
+                                serving,
+                            })
+                            .map(|parties| (parties, LoginTime(logged_in_at))),
+                    )
                 })
                 .context("read the Logins a join is made between by fingerprint")
         })

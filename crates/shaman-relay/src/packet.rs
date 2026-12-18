@@ -11,7 +11,7 @@ use crate::{
     connection_log::{Carrier, Entry, Kind, Outcome},
     joiner::PacketRequest,
     standing::Held,
-    store::Parties,
+    store::{LoginTime, Parties},
 };
 use shaman_relay_protocol::{
     Cap,
@@ -223,6 +223,10 @@ impl State {
 }
 
 impl Shards {
+    pub(crate) fn shutdown(&self) {
+        self.0.lock().unwrap().accounts.clear();
+    }
+
     pub(crate) fn cut(&self, keys: &[Vec<u8>]) {
         self.0.lock().unwrap().accounts.retain(|_, shard| {
             shard.cut(|fp| keys.iter().any(|key| key == fp.as_bytes()));
@@ -317,15 +321,15 @@ impl Proven<'_> {
         if self.held.is_cut() {
             return Err(Refusal::LoginNeeded);
         }
-        let request = self.check_target(&standing, message).await?;
-        self.register(&standing, request)
+        let (request, login) = self.check_target(&standing, message).await?;
+        self.register(&standing, request, login)
     }
 
     async fn check_target(
         &self,
         standing: &Verdicts,
         message: S,
-    ) -> Result<Request<Box<Parties>>, Refusal> {
+    ) -> Result<(Request<Box<Parties>>, Option<LoginTime>), Refusal> {
         let relay = self.relay;
         let (request, pair) = match message {
             S::PacketWait if self.role == Role::Serving => {
@@ -338,7 +342,7 @@ impl Proven<'_> {
                 {
                     return Err(Refusal::LoginNeeded);
                 }
-                return Ok(Request::Wait);
+                return Ok((Request::Wait, None));
             }
             S::PacketJoin { server } => (
                 Request::Join(server),
@@ -388,9 +392,9 @@ impl Proven<'_> {
             _ => return Err(Refusal::Unexpected),
         };
         let fresh_since = relay.fresh_since();
-        let Some(parties) = relay
+        let Some((parties, login)) = relay
             .store
-            .parties_by_fingerprint(&pair.caller, &pair.server, self.account, fresh_since)
+            .standing_pair(&pair.caller, &pair.server, self.account, fresh_since)
             .await
             .map_err(|_| Refusal::Unavailable)?
         else {
@@ -427,25 +431,31 @@ impl Proven<'_> {
             }
             return Err(Refusal::NotWaiting);
         };
-        Ok(match request {
+        let request = match request {
             Request::Accept(join, ()) => Request::Accept(join, Box::new(parties)),
             Request::Join(server) => Request::Join(server),
             Request::Recover(claim) => Request::Recover(claim),
             Request::Wait => unreachable!(),
-        })
+        };
+        Ok((request, Some(login)))
     }
 
     fn register(
         self,
         standing: &Verdicts,
         request: Request<Box<Parties>>,
+        login: Option<LoginTime>,
     ) -> Result<Socket, Refusal> {
         let relay = self.relay;
         let (tx, replies) = mpsc::channel(JOINS_ASKED_PER_SERVER + 1);
         let state = Arc::downgrade(&relay.packets.0);
         let mut locked = relay.packets.0.lock().unwrap();
-        if *relay.stopping.borrow() {
-            return Err(Refusal::Unavailable);
+        check_standing(relay, standing, self.account)?;
+        // Standing serializes cuts across the snapshot and commit, but time
+        // can still advance during the read or while waiting for the shard.
+        if login.is_some_and(|time| time.is_due(relay.fresh_since())) {
+            locked.accounts.remove(&self.account);
+            return Err(Refusal::NotWaiting);
         }
         let id = locked.next;
         locked.next += 1;
@@ -515,7 +525,7 @@ struct Expiry {
 
 impl Expiry {
     fn pending(state: Weak<Mutex<State>>, account: i64, id: u64, timeout: Duration) -> Self {
-        Self::schedule(state, account, timeout, move |shard| {
+        Self::schedule(state, account, Instant::now() + timeout, move |shard| {
             shard.pending.retain(|_, p| {
                 if p.caller.id != id {
                     return true;
@@ -526,8 +536,8 @@ impl Expiry {
         })
     }
 
-    fn lost(state: Weak<Mutex<State>>, account: i64, grace: Duration) -> Self {
-        Self::schedule(state, account, grace, |shard| {
+    fn lost(state: Weak<Mutex<State>>, account: i64, deadline: Instant) -> Self {
+        Self::schedule(state, account, deadline, |shard| {
             let now = Instant::now();
             shard
                 .associations
@@ -538,10 +548,9 @@ impl Expiry {
     fn schedule(
         state: Weak<Mutex<State>>,
         account: i64,
-        timeout: Duration,
+        deadline: Instant,
         expire: impl FnOnce(&mut Shard) + Send + 'static,
     ) -> Self {
-        let deadline = Instant::now() + timeout;
         let task = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             if let Some(state) = state.upgrade() {
@@ -710,6 +719,8 @@ impl Socket {
     /// Only unexpected transport loss retains a place. Dropping the socket
     /// normally, including on release or failed handover, closes both legs.
     pub(crate) fn lost(mut self) -> Result<(), Refusal> {
+        // Contention for the shard must not extend the grace period.
+        let deadline = Instant::now() + self.recovery_grace;
         let state = self.state.upgrade().ok_or(Refusal::NotWaiting)?;
         let mut locked = state.lock().unwrap();
         let shard = locked
@@ -721,6 +732,8 @@ impl Socket {
             .values_mut()
             .find(|a| a.caller.id == self.id || a.server.id == self.id)
             .ok_or(Refusal::NotWaiting)?;
+        // Discard both backlogs. Only the lost socket's pump stops. A
+        // surviving writer must finish a frame it has already started.
         pair.caller.outbound.clear();
         pair.server.outbound.clear();
         let (owner, party) = [
@@ -730,7 +743,7 @@ impl Socket {
         .into_iter()
         .find(|(e, _)| e.id == self.id)
         .ok_or(Refusal::NotWaiting)?;
-        let expiry = Expiry::lost(self.state.clone(), self.account, self.recovery_grace);
+        let expiry = Expiry::lost(self.state.clone(), self.account, deadline);
         owner.control.lost(expiry.deadline.into_std())?;
         owner.lost = Some(expiry);
         party.carrier(Carrier::Disconnected);
@@ -792,7 +805,14 @@ impl Shard {
             self.associations.remove(&key);
             return Err(reason);
         }
-        *owner = fresh;
+        // Rotation uses OS randomness. Do not publish a result that crossed
+        // either lost leg's deadline while preparing the new credential.
+        if association.expired(Instant::now()) {
+            association.entry.outcome = Outcome::RecoveryExpired;
+            self.associations.remove(&key);
+            return Err(Refusal::NotWaiting);
+        }
+        *association.owner(claim.leg) = fresh;
         match claim.leg {
             Leg::Caller => &mut association.entry.joining,
             Leg::Serving => &mut association.entry.serving,

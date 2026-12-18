@@ -840,7 +840,7 @@ async fn slow_leg_drops_whole_packets_and_never_drains_after_cut() {
     assert!(!left.forward(&[8]).unwrap());
     assert!(right.forward(&[9]).unwrap());
     assert_eq!(left.take(Duration::from_secs(1)).unwrap().unwrap().len(), 1);
-    assert_eq!(right.take(Duration::ZERO).unwrap(), None);
+    assert!(right.take(Duration::ZERO).unwrap().is_none());
     assert!(left.forward(&[3]).unwrap());
     relay.packets.cut_account(caller.account);
     assert!(right.take(Duration::from_secs(1)).is_err());
@@ -936,4 +936,292 @@ async fn packet_accounting_survives_recovery_without_logging_the_credential() {
         assert_eq!(party["carrier_changes"], changes);
         assert_eq!(party["carrier"], "websocket");
     }
+}
+
+#[tokio::test]
+async fn shutdown_releases_both_lost_legs_even_while_a_handler_holds_the_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, serving, _) = connect(&relay, &caller, &server, &mut wait).await;
+    call.lost().unwrap();
+    serving.lost().unwrap();
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 1);
+    let mut shutdown = std::pin::pin!(running.shutdown());
+    assert!(shutdown.as_mut().now_or_never().is_none());
+    assert_eq!(relay.workload.active_joins.load(Ordering::Relaxed), 0);
+    assert!(matches!(wait.next().now_or_never(), Some(None)));
+    drop(relay);
+    shutdown.await.unwrap();
+}
+
+// Keep the runtime runnable across network, SQLite and proof worker calls.
+// Only explicit advances should count against the deadline.
+fn freeze_time() -> tokio::task::JoinHandle<()> {
+    tokio::time::pause();
+    tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn recovery_must_finish_before_the_deadline_even_if_proof_began_in_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    for ms in [14_999, 15_000, 15_001] {
+        let (call, mut peer, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+        let clock = freeze_time();
+        call.lost().unwrap();
+        let fresh = caller.open(&relay).await;
+        tokio::time::advance(Duration::from_millis(ms)).await;
+        let result = fresh.request(S::PacketRecover { recovery }).await;
+        if ms == 14_999 {
+            let mut winner = result.unwrap();
+            assert!(matches!(
+                winner.next().await,
+                Some(R::PacketRecovered { .. })
+            ));
+            tokio::time::advance(Duration::from_millis(2)).await;
+            assert_eq!(running.workload_metrics().unwrap().active_joins, 1);
+            drop(winner);
+        } else {
+            assert_eq!(result.err(), Some(Refusal::NotWaiting));
+        }
+        assert!(matches!(peer.next().now_or_never(), Some(None)));
+        assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+        clock.abort();
+        tokio::time::resume();
+    }
+    // One place and one log line, both reusable after expiry.
+    connect(&relay, &caller, &server, &mut wait).await;
+}
+
+#[tokio::test]
+async fn two_lost_legs_recover_independently_and_only_one_claim_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let mut call = caller.request(&relay, server.join()).await.unwrap();
+    let mut serving = server
+        .request(
+            &relay,
+            S::PacketAccept {
+                join: reach(&mut wait).await,
+            },
+        )
+        .await
+        .unwrap();
+    let left = joined(&mut call).await;
+    let right = joined(&mut serving).await;
+    call.lost().unwrap();
+    let first = caller.open(&relay).await;
+    serving.lost().unwrap();
+    let second = caller.open(&relay).await;
+    let claim = || S::PacketRecover { recovery: left };
+    let attempts = tokio::join!(first.request(claim()), second.request(claim()));
+    let mut winner = match attempts {
+        (Ok(socket), Err(_)) | (Err(_), Ok(socket)) => socket,
+        _ => panic!("expected one owner"),
+    };
+    let Some(R::PacketRecovered { recovery }) = winner.next().await else {
+        panic!("missing replacement")
+    };
+    let owner = winner.owner(recovery);
+    assert!(!owner.forward(&[1]).unwrap());
+    let mut peer = server
+        .request(&relay, S::PacketRecover { recovery: right })
+        .await
+        .unwrap();
+    let Some(R::PacketRecovered { recovery }) = peer.next().await else {
+        panic!("missing peer")
+    };
+    assert!(owner.forward(&[2]).unwrap());
+    assert_eq!(
+        peer.owner(recovery)
+            .take(Duration::MAX)
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[2]
+    );
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 1);
+    drop(peer);
+    assert!(winner.next().await.is_none());
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+    connect(&relay, &caller, &server, &mut wait).await;
+}
+
+#[tokio::test]
+async fn recovery_rechecks_login_freshness_at_commit() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(ScriptedProvider::new().standing_in_for("fixture"));
+    let expired = Arc::new(AtomicBool::new(false));
+    let advance = Arc::new(AtomicBool::new(false));
+    let clock = {
+        let advance = advance.clone();
+        crate::Clock::from_fn(move || {
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+            if expired.swap(advance.load(Ordering::Relaxed), Ordering::Relaxed) {
+                at + Duration::from_secs(60)
+            } else {
+                at
+            }
+        })
+    };
+    let running = start_with(&dir, 1, 1, provider, |config| {
+        config
+            .with_clock(clock)
+            .with_fresh_login_every(Duration::from_secs(60))
+    })
+    .await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, mut peer, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+    call.lost().unwrap();
+    let fresh = caller.open(&relay).await;
+    // The snapshot starts while logged in. The next reading is at expiry.
+    advance.store(true, Ordering::Relaxed);
+    assert_eq!(
+        fresh.request(S::PacketRecover { recovery }).await.err(),
+        Some(Refusal::NotWaiting)
+    );
+    assert!(matches!(peer.next().now_or_never(), Some(None)));
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+}
+
+#[tokio::test]
+async fn surviving_socket_finishes_its_current_write_and_carries_the_replacement() {
+    use axum::extract::ws::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let mut call = caller.request(&relay, server.join()).await.unwrap();
+    let mut serving = server
+        .request(
+            &relay,
+            S::PacketAccept {
+                join: reach(&mut wait).await,
+            },
+        )
+        .await
+        .unwrap();
+    let recovery = joined(&mut call).await;
+    let peer = joined(&mut serving).await;
+    let old = call.owner(recovery);
+
+    // Hold the sink inside its first write while the other socket drops.
+    let (writes, mut frames) = mpsc::channel(1);
+    let (resume, blocked) = tokio::sync::oneshot::channel();
+    let sink = futures_util::sink::unfold(
+        (writes, Some(blocked)),
+        |(writes, blocked), frame| async move {
+            writes.send(frame).await.unwrap();
+            if let Some(blocked) = blocked {
+                blocked.await.unwrap();
+            }
+            Ok((writes, None))
+        },
+    );
+    let budget = Duration::from_secs(2);
+    let mut pump = std::pin::pin!(pump::joined(
+        (Box::pin(sink), futures_util::stream::pending()),
+        serving,
+        peer,
+        budget,
+        pump::Timings::default()
+    ));
+    assert!(old.forward(&[1]).unwrap());
+    assert!(pump.as_mut().now_or_never().is_none());
+    assert!(matches!(frames.try_recv(), Ok(Message::Binary(b)) if b.as_ref()==[1]));
+    assert!(old.forward(&[2]).unwrap());
+    call.lost().unwrap();
+    assert!(pump.as_mut().now_or_never().is_none());
+    let mut fresh = caller
+        .request(&relay, S::PacketRecover { recovery })
+        .await
+        .unwrap();
+    let Some(R::PacketRecovered { recovery }) = fresh.next().await else {
+        panic!("expected replacement")
+    };
+    assert!(fresh.owner(recovery).forward(&[3]).unwrap());
+    resume.send(()).unwrap();
+    tokio::select! {
+        _ = &mut pump => panic!("surviving pump exited"),
+        frame = frames.recv() => assert!(matches!(frame, Some(Message::Binary(b)) if b.as_ref()==[3])),
+    }
+}
+
+#[tokio::test]
+async fn same_identity_under_another_account_cannot_claim_a_lost_leg() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, _peer, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+    call.lost().unwrap();
+    let moved = Device::login(&relay, 1, "two").await;
+    assert!(moved.signer.fingerprint() == caller.signer.fingerprint());
+    assert_ne!(moved.account, caller.account);
+    assert_eq!(
+        moved
+            .request(&relay, S::PacketRecover { recovery })
+            .await
+            .err(),
+        Some(Refusal::NotWaiting)
+    );
+}
+
+#[tokio::test]
+async fn revocation_cuts_a_lost_leg_immediately_even_if_the_identity_logs_in_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = run(&dir, 1, 1).await;
+    let relay = running.relay.upgrade().unwrap();
+    let caller = Device::login(&relay, 1, "one").await;
+    let server = Device::login(&relay, 2, "one").await;
+    let mut wait = server.wait(&relay).await;
+    let (call, mut peer, recovery) = connect(&relay, &caller, &server, &mut wait).await;
+    call.lost().unwrap();
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 1);
+    crate::admission::refuse(&relay, &relay.checks.begin("fixture", "one"))
+        .await
+        .unwrap();
+    assert_eq!(running.workload_metrics().unwrap().active_joins, 0);
+    assert!(matches!(peer.next().now_or_never(), Some(None)));
+    assert!(matches!(wait.next().now_or_never(), Some(None)));
+    assert!(
+        caller
+            .prove(&relay, caller.account, Role::Serving)
+            .await
+            .is_err()
+    );
+    let caller = Device::login(&relay, 1, "one").await;
+    assert_eq!(
+        caller
+            .request(&relay, S::PacketRecover { recovery })
+            .await
+            .err(),
+        Some(Refusal::NotWaiting)
+    );
+    let mut wait = server.wait(&relay).await;
+    connect(&relay, &caller, &server, &mut wait).await;
 }

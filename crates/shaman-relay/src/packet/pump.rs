@@ -190,7 +190,7 @@ pub(crate) async fn converse(
             Err(_) => return,
         };
         if let Ok(recovery) = await_join(&mut ws, &mut socket, &relay).await {
-            joined(ws, socket, recovery, relay.send_timeout, timings).await;
+            joined(ws.split(), socket, recovery, relay.send_timeout, timings).await;
         }
     };
     tokio::select! {
@@ -334,15 +334,17 @@ impl Owner {
     }
 }
 
-async fn joined(
-    ws: WebSocket,
+pub(super) async fn joined(
+    (mut sink, mut source): (
+        impl futures_util::Sink<Message, Error = axum::Error> + Unpin,
+        impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+    ),
     mut socket: Socket,
     recovery: Recovery,
     budget: Duration,
     timings: Timings,
 ) {
     let owner = socket.owner(recovery);
-    let (mut sink, mut source) = ws.split();
     let receive = async {
         while let Some(result) = source.next().await {
             let frame = match result {
