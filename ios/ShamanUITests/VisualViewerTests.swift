@@ -11,7 +11,7 @@ final class VisualViewerTests: XCTestCase {
   private func launchVisualSession() -> XCUIApplication {
     let app = XCUIApplication()
     app.launchArguments = [
-      "--fake", "visuals", "--forget-scene", "--open", "workstation-key/41",
+      "--fake", "visuals", "--forget-scene", "--visual-status-stands", "3600", "--open", "workstation-key/41",
     ]
     app.launch()
     return app
@@ -203,7 +203,7 @@ final class VisualViewerTests: XCTestCase {
   @MainActor
   func testVisualDisplaySettingSwitchesBetweenInteractiveOnDemandAndStatic() {
     let app = XCUIApplication()
-    app.launchArguments = ["--fake", "visuals", "--forget-scene"]
+    app.launchArguments = ["--fake", "visuals", "--forget-scene", "--visual-status-stands", "3600"]
     app.launch()
 
     // Open Servers & device sheet and switch visual display to On demand.
@@ -350,9 +350,9 @@ final class VisualViewerTests: XCTestCase {
     XCTAssertTrue(sharePNG.exists, "live expanded visual should offer Share PNG")
     copyImage.tap()
 
-    let copiedStatus = element("visual.viewer.status", in: app)
-    XCTAssertTrue(copiedStatus.waitForExistence(timeout: 5))
-    XCTAssertTrue(copiedStatus.label.contains("Copied image"))
+    XCTAssertTrue(
+      app.descendants(matching: .any).waitForOne(
+        NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "visual.viewer.status", "Copied image")))
 
     // Share live PNG -> verify .png filename on native share sheet -> cancel cleanly.
     viewerActions.tap()

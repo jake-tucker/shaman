@@ -270,14 +270,14 @@ struct VisualExportTests {
 
     var copiedImages: [Data] = []
     var sharedPayloads: [VisualExportPayload] = []
-    let handlers = VisualActionHandlers(
+    var handlers = VisualActionHandlers(
       copyPNG: { data in copiedImages.append(data) },
       share: { payload, completion in
         sharedPayloads.append(payload)
         completion(.completed(activityType: nil))
-      },
-      canCaptureLive: { _, _ in true },
-      captureLivePNG: { _, _ in nil })
+      })
+    handlers.canCaptureLive = { _, _ in true }
+    handlers.captureLivePNG = { _, _ in nil }
 
     let session = VisualActionSession()
 
@@ -339,14 +339,14 @@ struct VisualExportTests {
 
     var copied: [Data] = []
     var shared: [VisualExportPayload] = []
-    let handlers = VisualActionHandlers(
+    var handlers = VisualActionHandlers(
       copyPNG: { copied.append($0) },
       share: { payload, done in
         shared.append(payload)
         done(.completed(activityType: nil))
-      },
-      canCaptureLive: { _, _ in true },
-      captureLivePNG: { _, _ in livePNG })
+      })
+    handlers.canCaptureLive = { _, _ in true }
+    handlers.captureLivePNG = { _, _ in livePNG }
 
     let session = VisualActionSession()
     session.copyLiveImage(

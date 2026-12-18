@@ -374,7 +374,7 @@ async fn thin_client_reopens_visual_without_creator_filesystem_enforces_isolatio
     server.hold(&[PeerCapability::SessionsRead]).await;
 
     // Disconnect and retry: shutting the Gate fails with Unreachable; reopening
-    // lets retry succeed immediately.
+    // lets the phone reconnect before retrying.
     gate.shut_now();
     let disconnected = open_a
         .session
@@ -386,6 +386,11 @@ async fn thin_client_reopens_visual_without_creator_filesystem_enforces_isolatio
         "{disconnected:?}"
     );
     gate.open_now();
+    phone
+        .core
+        .try_again(server.fingerprint())
+        .await
+        .expect("reconnect after the gate reopens");
     let recovered = open_a
         .session
         .visual_document(pub_a.visual_id.as_str().to_owned())
@@ -618,7 +623,6 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
     .expect("write local visual entry");
 
     let session_id = server.begin(&ws, "Build portable chart").await;
-    let session_b_id = server.begin(&ws, "Unrelated session").await;
     let script = server.script().await;
     let mut broker = server.broker().await;
     let pv = preview_id_of(
@@ -647,6 +651,9 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
         &published,
         &published.markdown_reference,
     );
+
+    // The script and broker use the latest handoff. Publish in A before B can register.
+    let session_b_id = server.begin(&ws, "Unrelated session").await;
 
     // Delete original creator files after publication.
     std::fs::remove_dir_all(&source_dir).expect("delete creator visual source dir");
@@ -723,6 +730,11 @@ async fn visual_export_over_pairing_returns_standalone_html_and_enforces_read_ca
         "{disconnected:?}"
     );
     gate.open_now();
+    phone
+        .core
+        .try_again(server.fingerprint())
+        .await
+        .expect("reconnect after the gate reopens");
     let recovered = open
         .session
         .visual_export(published.visual_id.as_str().to_owned())

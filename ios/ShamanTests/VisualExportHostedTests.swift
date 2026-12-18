@@ -263,6 +263,49 @@ private final class OfflineNavigationObserver: NSObject, WKNavigationDelegate {
 @Suite("Real WKWebView live PNG snapshot capture and offline standalone HTML export", .serialized, .oneWindowAtATime)
 @MainActor
 struct VisualExportHostedTests {
+  @Test func mountedVisualRequiresVisibleAreaInsideBothScrollViewAndWindow() async throws {
+    let hosted = try HostedVisualExportWindow()
+    defer { hosted.tearDown() }
+
+    let scroll = UIScrollView(frame: CGRect(x: 20, y: 20, width: 160, height: 100))
+    scroll.contentInsetAdjustmentBehavior = .never
+    scroll.contentSize = CGSize(width: 160, height: 300)
+    hosted.rootView.addSubview(scroll)
+    hosted.container.frame = scroll.bounds
+    scroll.addSubview(hosted.container)
+
+    let bundle = VisualDocumentBundle(html: Data("<p>Visible</p>".utf8), assets: [])
+    let host = IsolatedVisualHost(bundle: bundle) { _ in }
+    defer { host.tearDown() }
+    hosted.container.host = host
+    host.attach(to: hosted.container)
+    let ready = try await waitUntilExport { host.isCaptureReady }
+    try #require(ready)
+    let webView = try #require(host.webView)
+    var readiness: [Bool] = []
+    host.onCaptureReadinessChange = { [weak host] in readiness.append(host?.isCaptureReady == true) }
+
+    // The web view still overlaps the window, but its last row has left the scroll viewport.
+    scroll.contentOffset.y = scroll.bounds.height
+    #expect(webView.window === hosted.window)
+    #expect(!webView.isHidden)
+    #expect(webView.convert(webView.bounds, to: hosted.window).intersects(hosted.window.bounds))
+    #expect(!host.isCaptureReady)
+    await #expect(throws: VisualSnapshotError.notVisible) {
+      _ = try await host.captureLivePNG()
+    }
+
+    scroll.contentOffset.y -= 1
+    #expect(host.isCaptureReady)
+    #expect(readiness == [false, true])
+
+    scroll.frame.origin.y = hosted.window.bounds.maxY + scroll.bounds.height
+    #expect(!host.isCaptureReady)
+    await #expect(throws: VisualSnapshotError.notVisible) {
+      _ = try await host.captureLivePNG()
+    }
+  }
+
   @Test func livePNGCaptureCapturesMutatedDOMSVG2DCanvasAndWebGLWithoutChromeOrReloadAndRefusesHidden() async throws {
     let hosted = try HostedVisualExportWindow()
     defer { hosted.tearDown() }

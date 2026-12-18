@@ -131,6 +131,8 @@ pub struct VisualPreview {
     pub accessible_label: String,
     /// Core-authored accessible label for opening the full still viewer.
     pub expand_label: String,
+    /// Accessible label identifying the inline actions menu by title.
+    pub more_actions_label: String,
     /// Optional note shown when the captured still was clipped vertically.
     pub truncated_note: Option<String>,
     /// Safe cross-platform `.html` filename derived from `title` for sharing a
@@ -299,6 +301,7 @@ pub fn prepare_visual_preview(
         format!("{title}. {description}")
     };
     let expand_label = format!("Expand, {title}");
+    let more_actions_label = format!("{VISUAL_ACTIONS}, {title}");
     let truncated_note = truncated.then(|| "Preview cropped to fit capture limit.".to_owned());
     let html_filename = visual_export_filename(&title);
     let png_filename = visual_snapshot_filename(&title);
@@ -313,11 +316,14 @@ pub fn prepare_visual_preview(
         truncated,
         accessible_label,
         expand_label,
+        more_actions_label,
         truncated_note,
         html_filename,
         png_filename,
     }
 }
+
+const VISUAL_ACTIONS: &str = "Visual actions";
 
 /// Core-authored reader-facing words for visual previews, interactive views,
 /// and the full viewer.
@@ -356,7 +362,7 @@ pub fn visual_words() -> VisualWords {
                 .to_owned(),
         interactive_terminated:
             "Interactive view stopped unexpectedly. Showing the still preview instead.".to_owned(),
-        more_actions: "Visual actions".to_owned(),
+        more_actions: VISUAL_ACTIONS.to_owned(),
         share_html: "Share standalone HTML".to_owned(),
         share_html_hint: "Fetches and shares a self-contained HTML file that opens offline"
             .to_owned(),
@@ -1013,6 +1019,10 @@ mod tests {
             500,
             500,
             false,
+        );
+        assert_eq!(
+            preview.more_actions_label,
+            "Visual actions, Latency by Region"
         );
         assert_eq!(preview.html_filename, "latency-by-region.html");
         assert_eq!(preview.png_filename, "latency-by-region.png");

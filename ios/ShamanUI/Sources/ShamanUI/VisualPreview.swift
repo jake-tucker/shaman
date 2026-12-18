@@ -609,7 +609,7 @@ public struct VisualPreviewCard: View {
         .contentShape(Rectangle())
     }
     .disabled(actionSession.isBusy)
-    .accessibilityLabel("\(words.moreActions), \(preview.title)")
+    .accessibilityLabel(preview.moreActionsLabel)
     .accessibilityIdentifier("visual.actions")
   }
 
