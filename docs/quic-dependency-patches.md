@@ -1,6 +1,6 @@
 # Maintained QUIC dependency patches
 
-Shaman carries three narrow, pinned local patches under [`patches/`](../patches/) plus a maintained in-crate `h3-quinn` adaptation (`crates/shaman-quic/src/h3_noq.rs`) to support Phase 2 direct HTTP/3 over `noq` without weakening Shaman's post-quantum mutual TLS 1.3 policy, stalling established traffic during signing, exceeding QUIC's 3× pre-validation send budget, or emitting code-zero cancellations on pending reads (ADRs 0108, 0115–0118, 0121; #1168, #1181, #1182, #1183, #1184).
+Shaman carries three narrow, pinned local patches under [`patches/`](../patches/) plus a maintained in-crate `h3-quinn` adaptation (`crates/shaman-quic/src/h3_noq.rs`) to support Phase 2 direct HTTP/3 over `noq` without weakening Shaman's post-quantum mutual TLS 1.3 policy, stalling established traffic during signing, exceeding QUIC's 3× pre-validation send budget, emitting code-zero cancellations on pending reads, or losing replacement path credit and scheduler coordination across route changes (ADRs 0108, 0115–0118, 0121–0122; #1168, #1181, #1182, #1183, #1184, #1186).
 
 Upstream fixes are used whenever available. **No upstream pull requests are opened as part of this work**; Shaman maintains these patches, including security updates and regression coverage, until suitable upstream releases meet the retirement conditions below.
 
@@ -8,7 +8,7 @@ Upstream fixes are used whenever available. **No upstream pull requests are open
 
 - `crates/shaman-quic` is an **isolated standalone Cargo workspace** with its own `crates/shaman-quic/Cargo.lock` and `[patch.crates-io]`, listed in the root `Cargo.toml`'s `[workspace].exclude` alongside `patches/rustls`, `patches/noq-proto`, and `patches/noq`.
 - Root `Cargo.toml`'s `[patch.crates-io]` contains Rune's pinned entries alone, and root `Cargo.lock` is untouched. Every shipping binary (`shaman`, `shaman-relay`, `shaman-thin-client`, `shaman-desktop`) continues to link crates.io `rustls 0.23.49` with zero QUIC crates until direct HTTP/3 integration.
-- Cross-platform CI (`.github/workflows/build.yml`) explicitly runs `cargo fmt`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --tests`, and an explicit `--no-tests=fail` dependency-regression gate (`stock_failures_and_validation`, `security_and_facts`, `strategy_suite_matrix`, `suspended_signing_and_admission`, `pre_validation_budget_and_loss`, and `h3_streams_and_cancellation`) on `crates/shaman-quic/Cargo.toml` across Linux (`x86_64` & `aarch64`), macOS (`aarch64`), and Windows (`x86_64` & `aarch64`).
+- Cross-platform CI (`.github/workflows/build.yml`) explicitly runs `cargo fmt`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo nextest run --locked --tests`, and an explicit `--no-tests=fail` dependency-regression gate (`stock_failures_and_validation`, `security_and_facts`, `strategy_suite_matrix`, `suspended_signing_and_admission`, `pre_validation_budget_and_loss`, `h3_streams_and_cancellation`, and `multipath_coordination`) on `crates/shaman-quic/Cargo.toml` across Linux (`x86_64` & `aarch64`), macOS (`aarch64`), and Windows (`x86_64` & `aarch64`).
 - When direct HTTP/3 integration promotes these patches into the root workspace and shipping binaries in a later Phase 2 slice, update `.github/workflows/desktop.yml`, `.github/workflows/ios.yml`, `.github/workflows/relay-build.yml`, `scripts/relay-changed.sh`, and the root `[patch.crates-io]` / Rune pin documentation together in that integration change.
 
 ## Inventory
@@ -102,10 +102,17 @@ Retire `patches/rustls` and remove the `rustls` line from `crates/shaman-quic/Ca
    - Stock `pto_time_and_space` and `was_anti_amplification_blocked` test a 1-byte threshold instead of the actual minimum datagram size, and when a multi-packet post-quantum `ServerHello` loses Initial PN 0 while PN 1 is ACKed, `loss_time` shrinks `cwnd` below the in-flight ML-DSA-87 Handshake packets, starving the lost Initial retransmission because `Initial` has no remaining in-flight packets for PTO.
    - Stock `Connection` offers no way to release pre-validation send reservations when a `Transmit` fails before leaving the local sender.
 5. **Local send-stream reset cleanup for `stopped()` watchers (#1184):** In stock `noq-proto 1.7.0`, `SendStream::stopped()` returns `Ok(None)` while a locally reset stream sits in `SendState::ResetSent` awaiting `RESET_STREAM` acknowledgement, and `noq-proto` emits no `StreamEvent::Finished` when that acknowledgement arrives, preventing `noq` from clearing `State::stopped` watchers on locally reset streams.
+6. **Multipath credit replenishment, backup-path PTO recovery, and coordinated status visibility (#1186):**
+   - In stock `noq-proto 1.7.0`, `open_path(..., PathStatus::Backup)` updates `local_status` without inserting `path_id` into `pending.path_status`, and the `PATH_CHALLENGE` sender clears `path.pending_challenge = false` right before checking `if ... && path.pending_challenge` to queue `PATH_STATUS_BACKUP`, so standby openings never inform the peer of `Backup` status.
+   - Receiving `Frame::PathAbandon` for a valid path ID whose initial packets never reached the server (e.g., a client abandoning a blackholed validation attempt) falls into `ClosePathError::ClosedPath` and skips echoing `PATH_ABANDON`, retiring unused local CIDs, and advancing `MAX_PATH_ID`, permanently leaking a path-ID slot and peer CID set on every failed validation.
+   - Server-accepted multipath paths default to `PathStatus::Available`, creating a race where the server scheduler can emit application data on an unpromoted standby path before the server coordinator handles `PathEvent::Established`.
+   - Receiving stale/reordered `PATH_STATUS_*` frames still emits `PathEvent::RemoteStatus` even when `remote_update` ignores the stale sequence number.
+   - When a silently dead primary path is demoted to `PathStatus::Backup` (keeping it open for later switch-back rather than abandoning it) while another validated `Available` path exists, in-flight `STREAM` packets stuck in the dead path's packet number space hit PTO forever without being declared lost (no higher packet on the dead path can be ACKed), head-of-line stalling streams on the healthy promoted path.
+   - Stock `noq-proto` does not expose path-ID + peer-CID replacement capacity (`MultipathCapacity`), transport-level per-path progress (`PathProgress`), explicit status confirmation (`announce_path_status`), or on-path `PATH_CHALLENGE` probing (`probe_path`) for bidirectional revalidation before switching back.
 
 ### Exact narrow diff
 
-Only ten files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `lib.rs`, `connection/mod.rs`, `connection/paths.rs`, `connection/packet_builder.rs`, `connection/streams/mod.rs`, `connection/transmit_buf.rs`, `tests/util.rs`):
+Only eleven files are modified (`config/transport.rs`, `crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `lib.rs`, `connection/mod.rs`, `connection/paths.rs`, `connection/packet_builder.rs`, `connection/streams/mod.rs`, `connection/transmit_buf.rs`, `tests/util.rs`):
 
 1. `patches/noq-proto/src/crypto.rs`:
    - Added `pub enum EncryptionLevel { Initial, Handshake, ApplicationData }`.
@@ -133,6 +140,12 @@ Only ten files are modified (`crypto.rs`, `crypto/rustls.rs`, `endpoint.rs`, `li
    - Added `Transmit::pre_validation_reservation` (internal `Option<NonZeroU64>` tied to `(PathId, PathData::generation)`) and re-exported `PreValidationBudget`, `Connection::pre_validation_budget`, and `Connection::on_transmit_failed` so only transmits that actually debited a specific unvalidated `PathData` generation can release that reservation (idempotently, never over-releasing uncharged off-path transmits) and re-arm loss detection after failed sends.
 7. `patches/noq-proto/src/connection/streams/mod.rs`:
    - Updated `SendStream::stopped` to return `Err(ClosedStream)` when `SendState::ResetSent` has no peer `stop_reason`, matching the terminal state after `RESET_STREAM` is acknowledged while preserving `Ok(Some(stop_reason))` when the peer previously sent `STOP_SENDING`.
+8. `patches/noq-proto/src/config/transport.rs`, `patches/noq-proto/src/connection/paths.rs`, `patches/noq-proto/src/connection/mod.rs`, and `patches/noq-proto/src/lib.rs` (#1186):
+   - Added `TransportConfig::default_incoming_path_status` (default `PathStatus::Available`) applied to newly received server multipath paths (`path_id != PathId::ZERO`) in `create_path`.
+   - Queued `pending.path_status` in `open_path` whenever `local_update(initial_status)` changes from `Available` to `Backup`, and made `PathStatusState::remote_update` return `bool` so `on_path_status` drops stale/reordered `PATH_STATUS_*` frames instead of emitting stale `PathEvent::RemoteStatus`.
+   - Handled `Frame::PathAbandon` for valid unopened path IDs (`path_id <= local_max_path_id`, not in `paths` or `abandoned_paths`) by recording abandonment, echoing `PATH_ABANDON`, retiring unused local CIDs/reset tokens, and advancing `MAX_PATH_ID` + issuing new CIDs (without emitting spurious `PathEvent::Abandoned`).
+   - Updated `on_loss_detection_timeout` so when a demoted `PathStatus::Backup` path hits PTO in `SpaceId::Data` while another validated `Available` path exists (`!status_allows_data`), unacknowledged in-flight packets on the demoted path are declared lost via `handle_lost_packets`, immediately retransmitting stuck `STREAM` and control frames over the active path without discarding the backup path.
+   - Added `MultipathCapacity`, `PathProgress`, `PathStatusState::{with_initial, announce}`, `PathData::on_path_responses`, and `Connection::{announce_path_status, probe_path, multipath_capacity, path_progress}`.
 
 ### Regression coverage
 
@@ -147,6 +160,7 @@ Covered in `crates/shaman-quic/tests/`:
 - All 10 tests in `suspended_signing_and_admission.rs`
 - All 14 tests in `pre_validation_budget_and_loss.rs` (3×1,200 opening target with/without Retry, 7,248-byte regression / 7,200 & 10,800 caps, eligible inner byte counting excluding relay framing/login/echo/corrupt/duplicate/spoofed, discarded mismatched-SCID & rejected `TransportError` packets, multi-`PATH_CHALLENGE` single-packet off-path credit, smaller eligible counts and changed-address migration, Retry per-arrival screening before expensive work, individual flight loss + 24-seed loss/delay/reordering + deadlock recovery, failed-send reservation release including uncharged off-path non-release on same 4-tuple and idempotency, cancellation, and real UDP loopback)
 - `h3_streams_and_cancellation::locally_reset_streams_do_not_leak_noq_stopped_watchers`
+- All 9 tests in `multipath_coordination.rs` (3-slot vs 4th-spare reservation + peer CID exhaustion vs path-ID headroom, retiring dead/unreached routes + 6-round replenishment without reusing retired IDs or abandoning validated survivors, silent downlink/uplink/two-way failure coordination independently of agent output, on-path revalidation for switch-back + new tuple handoff, both-ends validation gate + late validation rejection, distinct relay generations + server/client policy cuts + `PeerRemoved`/`ServingShutdown`, and total-loss explicit `FreshRecoveryNeed`)
 
 ### Conditions for retiring this patch
 
@@ -155,8 +169,9 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from `crates/shaman-q
 1. Passes the actual incoming QUIC encryption level (`SpaceId`) through `crypto::Session` and into `rustls::quic::Connection::read_hs_in_space`;
 2. Exposes `PathId` as `u32` (or equivalent) for external `crypto::PacketKey` multipath implementations;
 3. Drives asynchronous `crypto::Session` handshake wakeup/polling and close-time cancellation cleanly;
-4. Enforces strict full-datagram 3× pre-validation send budgets per unvalidated path (counting only eligible inner bytes, supporting smaller eligible counts, coalescing, retransmits, off-path responses, failed-send reservation release, and deadlock-free PQ Initial loss recovery); and
-5. Passes the full `shaman-quic` and Phase 2 regression suites.
+4. Enforces strict full-datagram 3× pre-validation send budgets per unvalidated path (counting only eligible inner bytes, supporting smaller eligible counts, coalescing, retransmits, off-path responses, failed-send reservation release, and deadlock-free PQ Initial loss recovery);
+5. Replenishes `MAX_PATH_ID` and peer CIDs on unopened-path `PATH_ABANDON`, sends initial `PATH_STATUS_BACKUP`, filters stale `RemoteStatus`, recovers demoted-backup in-flight packets on PTO, supports server default incoming `Backup` status + on-path probing + capacity/progress inspection; and
+6. Passes the full `shaman-quic` and Phase 2 regression suites.
 
 ---
 
@@ -174,26 +189,29 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from `crates/shaman-q
 1. **Async crypto polling (#1182):** In stock `noq 1.7.0`, `ConnectionDriver::poll` drives `process_conn_events`, `drive_transmit`, `drive_timer`, `forward_endpoint_events`, and `forward_app_events`, but never polls `proto::Connection` for asynchronous crypto handshake progress with the driver task's `Context`. Without polling `conn.inner.poll_crypto(now, cx)` in `ConnectionDriver::poll`, a suspended TLS signing job cannot register the connection driver's waker or advance handshake transmission/completion upon scheduler wakeup.
 2. **Failed-send reservation release and cancellation cleanup (#1183):** In stock `noq 1.7.0`, when a custom `UdpSender::poll_send` (such as a simulated or relayed packet route) returns `Poll::Ready(Err(_))`, `State::drive_transmit` propagates the error out of `ConnectionDriver`, killing the driver permanently without releasing the failed transmit's pre-validation anti-amplification reservation. Likewise, closing a connection while `buffered_transmit` is held retains an obsolete pre-close reservation instead of freeing budget for `CONNECTION_CLOSE`.
 3. **Bounded `State::stopped` watcher cleanup on locally reset streams (#1184):** In stock `noq 1.7.0`, `SendStream::stopped()` inserts an `Arc<Notify>` into `State::stopped` that is only removed on `StreamEvent::Finished`/`Stopped` or connection close, never on local `SendStream::reset()`. Locally reset streams (handler errors, header timeouts, `GOAWAY` rejections, cancelled uploads) therefore leak entries in `State::stopped` for the connection lifetime, and calling `stopped()` on an already-terminal stream inserts an orphan entry.
+4. **Multipath capacity, progress, probing, and status announcement wrappers (#1186):** Stock `noq 1.7.0` does not expose `noq-proto`'s `multipath_capacity`, `path_progress`, `path_ids`, `set_max_concurrent_paths`, `remote_status`, `announce_path_status`, or `probe_path` on `noq::Connection` / `noq::Path`, and `Path::close` passed wall-clock `Instant::now()` instead of `state.runtime.now()`.
 
 ### Exact narrow diff
 
-Only three files are modified:
+Only four files are modified:
 
 1. `patches/noq/src/connection.rs`:
    - In `ConnectionDriver::poll`, added `let now = conn.runtime.now(); let mut keep_going = conn.inner.poll_crypto(now, cx);` immediately after `process_conn_events` and before `drive_transmit(cx)`.
    - In `State::drive_transmit`, handled `Poll::Ready(Err(e))` by calling `self.inner.on_transmit_failed(now, &t)`, logging the transient send failure, and returning `Ok(false)` so the connection driver stays alive and retransmissions progress within the restored pre-validation budget.
    - In `State::close`, released any unsent `self.buffered_transmit` via `self.inner.on_transmit_failed(now, &t)` before closing.
-   - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, and `Connection::stopped_watcher_count`.
-2. `patches/noq/src/send_stream.rs`:
+   - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, `Connection::stopped_watcher_count`, `Connection::multipath_capacity`, `Connection::path_progress`, `Connection::path_ids`, and `Connection::set_max_concurrent_paths`.
+2. `patches/noq/src/path.rs`:
+   - Added `Path::{announce_status, remote_status, progress, probe}` and updated `Path::close` to use `state.runtime.now()`.
+3. `patches/noq/src/send_stream.rs`:
    - In `SendStream::reset`, removed `self.stream` from `conn.blocked_writers` and `conn.stopped` and woke any awaiting `Stopped` futures via `notify_waiters()`.
    - In `SendStream::stopped`, skipped inserting into `conn.stopped` when `send_stream_stopped` already reports a terminal state (`ClosedStream`, peer `Stopped`, or connection error).
    - In `SendStream::drop`, cleaned up any residual `conn.stopped` entry on `FinishError::Stopped` or `FinishError::ClosedStream`.
-3. `patches/noq/src/lib.rs`:
-   - Re-exported `proto::PreValidationBudget`.
+4. `patches/noq/src/lib.rs`:
+   - Re-exported `proto::{MultipathCapacity, MultipathNotNegotiated, PathProgress, PreValidationBudget}`.
 
 ### Regression coverage
 
-Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crates/shaman-quic/tests/pre_validation_budget_and_loss.rs`, and `crates/shaman-quic/tests/h3_streams_and_cancellation.rs`:
+Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crates/shaman-quic/tests/pre_validation_budget_and_loss.rs`, `crates/shaman-quic/tests/h3_streams_and_cancellation.rs`, and `crates/shaman-quic/tests/multipath_coordination.rs`:
 
 - `dependency_regression_sync_callback_stalls_endpoint_while_suspended_signing_advances`
 - `client_side_suspended_signing_preserves_established_streams_timers_and_cancellation`
@@ -210,10 +228,11 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crate
 - `cancellation_while_unvalidated_and_backpressured_releases_reservations_and_slots`
 - `direct_udp_loopback_completes_with_3_datagram_target_2_datagram_extra_rtt_and_retry`
 - `locally_reset_streams_do_not_leak_noq_stopped_watchers`
+- All 9 tests in `multipath_coordination.rs`
 
 ### Conditions for retiring this patch
 
-Retire `patches/noq` and remove the `noq` line from `crates/shaman-quic/Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq` version polls asynchronous `noq-proto` crypto handshakes in `ConnectionDriver`, releases failed/cancelled pre-validation transmit reservations without terminating `ConnectionDriver`, cleans up `State::stopped` entries on local `SendStream::reset` / terminal streams, and passes the full `shaman-quic` and Phase 2 regression suites.
+Retire `patches/noq` and remove the `noq` line from `crates/shaman-quic/Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq` version polls asynchronous `noq-proto` crypto handshakes in `ConnectionDriver`, releases failed/cancelled pre-validation transmit reservations without terminating `ConnectionDriver`, cleans up `State::stopped` entries on local `SendStream::reset` / terminal streams, exposes multipath capacity/progress/probing/status-announcement controls, and passes the full `shaman-quic` and Phase 2 regression suites.
 
 ---
 

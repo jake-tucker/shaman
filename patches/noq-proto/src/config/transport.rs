@@ -66,6 +66,7 @@ pub struct TransportConfig {
     pub(crate) address_discovery_role: address_discovery::Role,
 
     pub(crate) max_concurrent_multipath_paths: Option<NonZeroU32>,
+    pub(crate) default_incoming_path_status: crate::PathStatus,
 
     pub(crate) default_path_max_idle_timeout: Option<Duration>,
     pub(crate) default_path_keep_alive_interval: Option<Duration>,
@@ -428,6 +429,17 @@ impl TransportConfig {
         self
     }
 
+    /// Sets the initial local [`crate::PathStatus`] assigned to newly received
+    /// client-opened multipath paths (`path_id != PathId::ZERO`) on the server.
+    ///
+    /// Defaults to [`crate::PathStatus::Available`]. Setting this to
+    /// [`crate::PathStatus::Backup`] prevents the server scheduler from emitting
+    /// application data on an unpromoted standby path before coordinated promotion.
+    pub fn default_incoming_path_status(&mut self, status: crate::PathStatus) -> &mut Self {
+        self.default_incoming_path_status = status;
+        self
+    }
+
     /// Sets a default per-path maximum idle timeout.
     ///
     /// If the path is idle for this long the path will be abandoned. Bear in mind this will
@@ -622,6 +634,7 @@ impl Default for TransportConfig {
 
             // disabled multipath by default
             max_concurrent_multipath_paths: None,
+            default_incoming_path_status: crate::PathStatus::Available,
             default_path_max_idle_timeout: None,
             default_path_keep_alive_interval: None,
 
@@ -668,6 +681,7 @@ impl fmt::Debug for TransportConfig {
             enable_segmentation_offload,
             address_discovery_role,
             max_concurrent_multipath_paths,
+            default_incoming_path_status,
             default_path_max_idle_timeout,
             default_path_keep_alive_interval,
             max_remote_nat_traversal_addresses,
@@ -711,6 +725,10 @@ impl fmt::Debug for TransportConfig {
             .field(
                 "max_concurrent_multipath_paths",
                 max_concurrent_multipath_paths,
+            )
+            .field(
+                "default_incoming_path_status",
+                default_incoming_path_status,
             )
             .field(
                 "default_path_max_idle_timeout",

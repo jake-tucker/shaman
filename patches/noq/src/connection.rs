@@ -4,7 +4,7 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -31,9 +31,10 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, FourTuple, PathError,
-    PathEvent, PathId, PathStats, PathStatus, Side, StreamEvent, StreamId, TransportError,
-    TransportErrorCode, congestion::Controller, n0_nat_traversal,
+    ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, FourTuple,
+    MultipathCapacity, MultipathNotNegotiated, PathError, PathEvent, PathId, PathProgress,
+    PathStats, PathStatus, Side, StreamEvent, StreamId, TransportError, TransportErrorCode,
+    congestion::Controller, n0_nat_traversal,
 };
 
 /// In-progress connection attempt future
@@ -982,6 +983,35 @@ impl Connection {
     pub fn is_multipath_enabled(&self) -> bool {
         let conn = self.0.lock_without_waking("is_multipath_enabled");
         conn.inner.is_multipath_negotiated()
+    }
+
+    /// Snapshot of multipath path-ID and peer-CID replacement capacity, or `None`
+    /// if multipath has not been negotiated.
+    pub fn multipath_capacity(&self) -> Option<MultipathCapacity> {
+        self.0
+            .lock_without_waking("multipath_capacity")
+            .inner
+            .multipath_capacity()
+    }
+
+    /// Transport-level liveness and scheduling progress snapshot for `path_id`.
+    pub fn path_progress(&self, path_id: PathId) -> Option<PathProgress> {
+        self.0
+            .lock_without_waking("path_progress")
+            .inner
+            .path_progress(path_id)
+    }
+
+    /// Returns all currently known path IDs (open or draining) on this connection.
+    pub fn path_ids(&self) -> Vec<PathId> {
+        self.0.lock_without_waking("path_ids").inner.paths()
+    }
+
+    /// Modifies the maximum number of concurrent multipath paths allowed on this connection.
+    pub fn set_max_concurrent_paths(&self, count: NonZeroU32) -> Result<(), MultipathNotNegotiated> {
+        let mut conn = self.0.lock_and_wake("set_max_concurrent_paths");
+        let now = conn.runtime.now();
+        conn.inner.set_max_concurrent_paths(now, count)
     }
 
     /// Registers one address at which this endpoint might be reachable

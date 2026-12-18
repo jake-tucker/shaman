@@ -7,8 +7,8 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use proto::{
-    ClosePathError, ClosedPath, FourTuple, PathError, PathEvent, PathId, PathStats, PathStatus,
-    SetPathStatusError, TransportErrorCode,
+    ClosePathError, ClosedPath, FourTuple, PathError, PathEvent, PathId, PathProgress, PathStats,
+    PathStatus, SetPathStatusError, TransportErrorCode,
 };
 use tokio::sync::watch;
 use tokio_stream::{Stream, wrappers::WatchStream};
@@ -174,6 +174,40 @@ impl Path {
             .set_path_status(self.id(), status)
     }
 
+    /// Sets the [`PathStatus`] of this path and always emits a fresh `PATH_STATUS_*`
+    /// frame (even when confirming the current status).
+    pub fn announce_status(&self, status: PathStatus) -> Result<PathStatus, SetPathStatusError> {
+        self.conn
+            .lock_and_wake("announce path status")
+            .inner
+            .announce_path_status(self.id(), status)
+    }
+
+    /// Returns the most recent peer-announced [`PathStatus`] for this path, if any.
+    pub fn remote_status(&self) -> Option<PathStatus> {
+        self.conn
+            .lock_without_waking("remote path status")
+            .inner
+            .remote_path_status(self.id())
+    }
+
+    /// Returns the transport-level [`PathProgress`] snapshot for this path.
+    pub fn progress(&self) -> Option<PathProgress> {
+        self.conn
+            .lock_without_waking("path progress")
+            .inner
+            .path_progress(self.id())
+    }
+
+    /// Triggers an on-path `PATH_CHALLENGE` probe to verify bidirectional liveness on
+    /// this path's exact 4-tuple.
+    pub fn probe(&self) -> Result<(), ClosedPath> {
+        self.conn
+            .lock_and_wake("probe path")
+            .inner
+            .probe_path(self.id())
+    }
+
     /// Returns the [`PathStats`] for this path.
     pub fn stats(&self) -> PathStats {
         // The `expect` is safe:
@@ -197,8 +231,9 @@ impl Path {
     /// returned.
     pub fn close(&self) -> Result<(), ClosePathError> {
         let mut state = self.conn.lock_and_wake("close_path");
+        let now = state.runtime.now();
         state.inner.close_path(
-            crate::Instant::now(),
+            now,
             self.id(),
             TransportErrorCode::APPLICATION_ABANDON_PATH.into(),
         )

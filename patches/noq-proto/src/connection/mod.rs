@@ -82,10 +82,10 @@ pub(crate) use packet_crypto::EncryptionLevel;
 
 mod paths;
 pub use paths::{
-    ClosedPath, PathAbandonReason, PathEvent, PathId, PathStatus, PreValidationBudget,
-    RttEstimator, SetPathStatusError,
+    ClosedPath, MultipathCapacity, PathAbandonReason, PathEvent, PathId, PathProgress, PathStatus,
+    PreValidationBudget, RttEstimator, SetPathStatusError,
 };
-use paths::{PathData, PathState};
+use paths::{PathData, PathState, PathStatusState};
 
 pub(crate) mod qlog;
 pub(crate) mod send_buffer;
@@ -739,7 +739,12 @@ impl Connection {
         }
 
         let path = self.create_path(path_id, network_path, now, None);
-        path.status.local_update(initial_status);
+        if path.status.local_update(initial_status).is_some() {
+            self.spaces[SpaceId::Data]
+                .pending
+                .path_status
+                .insert(path_id);
+        }
 
         Ok(path_id)
     }
@@ -987,6 +992,113 @@ impl Connection {
         Ok(prev)
     }
 
+    /// Sets the [`PathStatus`] for a known [`PathId`] and always emits a fresh
+    /// `PATH_STATUS_AVAILABLE` or `PATH_STATUS_BACKUP` frame (even when confirming the
+    /// current local status).
+    pub fn announce_path_status(
+        &mut self,
+        path_id: PathId,
+        status: PathStatus,
+    ) -> Result<PathStatus, SetPathStatusError> {
+        if !self.is_multipath_negotiated() {
+            return Err(SetPathStatusError::MultipathNotNegotiated);
+        }
+        if self.abandoned_paths.contains(&path_id) {
+            return Err(SetPathStatusError::ClosedPath);
+        }
+        let path = self
+            .path_mut(path_id)
+            .ok_or(SetPathStatusError::ClosedPath)?;
+        let prev = path.status.announce(status);
+        self.spaces[SpaceId::Data]
+            .pending
+            .path_status
+            .insert(path_id);
+        Ok(prev)
+    }
+
+    /// Triggers an on-path `PATH_CHALLENGE` probe on an existing non-abandoned path so
+    /// the caller can verify bidirectional liveness on that exact 4-tuple.
+    pub fn probe_path(&mut self, path_id: PathId) -> Result<(), ClosedPath> {
+        if self.abandoned_paths.contains(&path_id) {
+            return Err(ClosedPath { _private: () });
+        }
+        let path = self.path_mut(path_id).ok_or(ClosedPath { _private: () })?;
+        path.pending_challenge = true;
+        Ok(())
+    }
+
+    /// Returns a snapshot of multipath path-ID and peer-CID replacement capacity, or
+    /// `None` if multipath has not been negotiated.
+    pub fn multipath_capacity(&self) -> Option<MultipathCapacity> {
+        let effective_max_path_id = self.max_path_id()?;
+        let max_abandoned = self.abandoned_paths.max();
+        let max_used = self.paths.keys().last().copied();
+        let next_open_path_id = max_abandoned
+            .max(max_used)
+            .unwrap_or(PathId::ZERO)
+            .saturating_add(1u8);
+        let open_paths = self
+            .paths
+            .keys()
+            .filter(|id| !self.abandoned_paths.contains(id))
+            .count() as u32;
+        let validated_paths = self
+            .paths
+            .iter()
+            .filter(|(id, state)| !self.abandoned_paths.contains(id) && state.data.validated)
+            .count() as u32;
+        let (remaining_path_ids, usable_replacement_paths) =
+            if next_open_path_id <= effective_max_path_id {
+                let start = next_open_path_id.as_u32();
+                let end = effective_max_path_id.as_u32();
+                let remaining = end.saturating_sub(start).saturating_add(1);
+                let usable = self
+                    .remote_cids
+                    .keys()
+                    .filter(|id| **id >= next_open_path_id && **id <= effective_max_path_id)
+                    .count() as u32;
+                (remaining, usable.min(remaining))
+            } else {
+                (0, 0)
+            };
+        let next_path_has_remote_cid = next_open_path_id <= effective_max_path_id
+            && self.remote_cids.contains_key(&next_open_path_id);
+        Some(MultipathCapacity {
+            local_max_path_id: self.local_max_path_id,
+            remote_max_path_id: self.remote_max_path_id,
+            effective_max_path_id,
+            next_open_path_id,
+            open_paths,
+            validated_paths,
+            abandoned_paths: self.abandoned_paths.len(),
+            remaining_path_ids,
+            usable_replacement_paths,
+            next_path_has_remote_cid,
+        })
+    }
+
+    /// Returns a transport-level progress snapshot for `path_id`, independent of
+    /// application output.
+    pub fn path_progress(&self, path_id: PathId) -> Option<PathProgress> {
+        let path_state = self.paths.get(&path_id)?;
+        let stats = self.path_stats.get(path_id).unwrap_or_default();
+        let pns = self.spaces[SpaceId::Data].number_spaces.get(&path_id);
+        Some(PathProgress {
+            validated: path_state.data.validated,
+            abandoned: self.abandoned_paths.contains(&path_id),
+            local_status: path_state.data.local_status(),
+            remote_status: path_state.data.remote_status(),
+            largest_acked_packet: pns.and_then(|space| space.largest_acked_packet_pn),
+            next_packet_number: pns.map_or(0, |space| space.next_packet_number),
+            in_flight_ack_eliciting: path_state.data.in_flight.ack_eliciting,
+            udp_rx_datagrams: stats.udp_rx.datagrams,
+            udp_tx_datagrams: stats.udp_tx.datagrams,
+            lost_packets: stats.lost_packets,
+            on_path_responses: path_state.data.on_path_responses,
+        })
+    }
+
     /// Returns the remote path status
     // TODO(flub): Probably should also be some kind of path event?  Not even sure if I like
     //    this as an API, but for now it allows me to write a test easily.
@@ -1130,6 +1242,9 @@ impl Connection {
         );
 
         data.validated = validated;
+        if self.side.is_server() && path_id != PathId::ZERO {
+            data.status = PathStatusState::with_initial(self.config.default_incoming_path_status);
+        }
         if let Some(initial_rtt) = initial_rtt {
             data.rtt.reset_initial_rtt(initial_rtt);
         }
@@ -3704,6 +3819,47 @@ impl Connection {
         } else {
             space
         };
+        // In multipath, if a demoted `Backup` path hits PTO while another validated
+        // `Available` path exists (`!status_allows_data`), packets sent on the dead/demoted
+        // path cannot be probed with stream data and will never see a higher ACK in that
+        // path's number space. Declare those unacknowledged in-flight packets lost so their
+        // STREAM and connection-level frames immediately retransmit on the active path
+        // without discarding the backup path (allowing later switch-back).
+        if space == SpaceId::Data
+            && self.is_multipath_negotiated()
+            && !self.abandoned_paths.contains(&path_id)
+            && !self.scheduling_info(path_id).status_allows_data
+        {
+            let in_flight_mtu_probe = self.path_data(path_id).mtud.in_flight_mtu_probe();
+            let mut size_of_lost_packets = 0u64;
+            let lost_pns: Vec<u64> = self.spaces[SpaceId::Data]
+                .for_path(path_id)
+                .sent_packets
+                .iter()
+                .filter(|(pn, _info)| Some(*pn) != in_flight_mtu_probe)
+                .map(|(pn, info)| {
+                    size_of_lost_packets += info.size as u64;
+                    pn
+                })
+                .collect();
+            if !lost_pns.is_empty() {
+                self.handle_lost_packets(
+                    SpaceId::Data,
+                    path_id,
+                    now,
+                    lost_pns,
+                    in_flight_mtu_probe,
+                    Duration::ZERO,
+                    false,
+                    size_of_lost_packets,
+                );
+                let path_data = self.path_data_mut(path_id);
+                path_data.pto_count = path_data.pto_count.saturating_add(1);
+                self.set_loss_detection_timer(now, path_id);
+                return;
+            }
+        }
+
         let pns = self.spaces[space].for_path(path_id);
         pns.loss_probes = pns.loss_probes.saturating_add(count);
         let path_data = self.path_data_mut(path_id);
@@ -5865,6 +6021,44 @@ impl Connection {
                         );
 
                         self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+                    } else if self.is_multipath_negotiated()
+                        && !self.state.is_drained()
+                        && !self.abandoned_paths.contains(&path_id)
+                        && path_id <= self.local_max_path_id
+                        && !self.paths.contains_key(&path_id)
+                    {
+                        // Peer abandoned a valid path ID whose initial packets never reached us
+                        // (e.g., a failed validation attempt on a blackholed route). Mark it
+                        // abandoned, echo PATH_ABANDON so the peer can drain and replenish,
+                        // retire any local CIDs issued for it, and advance MAX_PATH_ID.
+                        self.abandoned_paths.insert(path_id);
+                        let pending_space = &mut self.spaces[SpaceId::Data].pending;
+                        pending_space
+                            .path_abandon
+                            .insert(path_id, error_code.into());
+                        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
+                        pending_space.path_status.retain(|&id| id != path_id);
+                        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
+                            for sent_packet in space.sent_packets.values_mut() {
+                                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+                                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+                                    retransmits.path_status.retain(|&id| id != path_id);
+                                }
+                            }
+                        }
+                        self.endpoint_events
+                            .push_back(EndpointEventInner::RetireResetToken(path_id));
+                        if let Some(local_cid_state) = self.local_cid_state.remove(&path_id) {
+                            let (min_seq, max_seq) = local_cid_state.active_seq();
+                            for seq in min_seq..=max_seq {
+                                self.endpoint_events.push_back(
+                                    EndpointEventInner::RetireConnectionId(
+                                        now, path_id, seq, false,
+                                    ),
+                                );
+                            }
+                        }
+                        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
                     }
                 }
                 Frame::PathStatusAvailable(info) => {
@@ -6132,6 +6326,7 @@ impl Connection {
             .expect("payload is processed only after the path becomes known");
         match path.data.on_path_response_received(now, response.0) {
             paths::OnPathResponseReceived::OnPath if !self.abandoned_paths.contains(&path_id) => {
+                path.data.on_path_responses = path.data.on_path_responses.saturating_add(1);
                 let qlog = self.qlog.with_time(now);
                 self.timers.stop(
                     Timer::PerPath(path_id, PathTimer::PathValidationFailed),
@@ -7598,7 +7793,9 @@ impl Connection {
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
         if let Some(path) = self.paths.get_mut(&path_id) {
-            path.data.status.remote_update(status, status_seq_no);
+            if !path.data.status.remote_update(status, status_seq_no) {
+                return;
+            }
         } else {
             debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
         }

@@ -1,0 +1,1962 @@
+//! End-to-end QUIC multipath coordination, replacement-path reservation, scheduler
+//! synchronization, policy-cut, and sequenced HTTP/3 stream continuity tests
+//! (#1186, Spec #1168 shipping condition 4, ADRs 0121–0122).
+//!
+//! Uses real `noq` QUIC v1 connections under Shaman's post-quantum mutual TLS 1.3
+//! policy, real `http3` (`H3Client` / `H3ServerConnection`) sequenced streams, and
+//! a synthetic multi-route UDP loopback router with independent directional gates.
+
+mod common;
+
+use std::{
+    net::SocketAddr,
+    num::NonZeroU32,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body::{Body, Frame};
+use http_body_util::Empty;
+use noq::{Connection, Endpoint, PathError, PathId, PathStatus, ServerConfig};
+use shaman_identity::{IdentityKind, IdentitySigner, testing::deterministic_signer};
+use shaman_pairing::SERVING_IDENTITY_NAME;
+use shaman_quic::{
+    ClientMultipathCoordinator, ClientMultipathHandle, FreshRecoveryReason, H3BodyError, H3Client,
+    H3ClientDriver, H3Limits, H3ServerConnection, H3StreamId, MultipathConfig, MultipathError,
+    MultipathEvent, MultipathTimings, PathRole, PolicyCut, QuicCipherSuitePolicy, QuicPinnedClient,
+    QuicTlsServerConfig, RetireReason, RouteDescriptor, RouteOwner, RoutePolicy,
+    ServerMultipathCoordinator, ServerMultipathHandle, ServerRouteRegistry,
+};
+use tokio::{
+    net::UdpSocket,
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use tower_service::Service;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn pid(n: u32) -> PathId {
+    PathId::from(n)
+}
+
+fn fast_timings() -> MultipathTimings {
+    MultipathTimings::default()
+        .with_suspect_silence_timeout(Duration::from_millis(120))
+        .with_probe_interval(Duration::from_millis(35))
+        .with_poll_tick(Duration::from_millis(15))
+        .with_validation_timeout(Duration::from_millis(600))
+        .with_revalidation_timeout(Duration::from_millis(450))
+        .with_initial_rtt(Duration::from_millis(15))
+}
+
+fn fast_config(max_paths: u32) -> MultipathConfig {
+    MultipathConfig::default()
+        .with_max_concurrent_paths(NonZeroU32::new(max_paths).expect("non-zero max_paths"))
+        .with_timings(fast_timings())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Open,
+    Drop,
+    Hold,
+    /// Allow `remaining` packets through, then switch automatically to `after`.
+    AllowCountThen {
+        remaining: usize,
+        after: GateKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateKind {
+    Hold,
+}
+
+#[derive(Debug)]
+struct SlotControl {
+    c2s: Gate,
+    s2c: Gate,
+    held_c2s: Vec<Vec<u8>>,
+    held_s2c: Vec<Vec<u8>>,
+    c2s_forwarded: usize,
+    s2c_forwarded: usize,
+}
+
+impl Default for SlotControl {
+    fn default() -> Self {
+        Self {
+            c2s: Gate::Open,
+            s2c: Gate::Open,
+            held_c2s: Vec::new(),
+            held_s2c: Vec::new(),
+            c2s_forwarded: 0,
+            s2c_forwarded: 0,
+        }
+    }
+}
+
+/// Synthetic multi-route UDP loopback switch giving one client endpoint and one server
+/// endpoint `N` distinct UDP 4-tuples with independent directional Open/Drop/Hold gates.
+struct SyntheticRouter {
+    addrs: Vec<SocketAddr>,
+    sockets: Vec<Arc<UdpSocket>>,
+    controls: Arc<Vec<Mutex<SlotControl>>>,
+    client_addr: SocketAddr,
+    server_addr: SocketAddr,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for SyntheticRouter {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl SyntheticRouter {
+    async fn start(slots: usize, client_addr: SocketAddr, server_addr: SocketAddr) -> Self {
+        let mut addrs = Vec::with_capacity(slots);
+        let mut sockets = Vec::with_capacity(slots);
+        let mut controls_vec = Vec::with_capacity(slots);
+
+        for _ in 0..slots {
+            let sock = Arc::new(UdpSocket::bind(common::loopback_v4()).await.unwrap());
+            addrs.push(sock.local_addr().unwrap());
+            sockets.push(sock);
+            controls_vec.push(Mutex::new(SlotControl::default()));
+        }
+        let controls = Arc::new(controls_vec);
+        let mut tasks = Vec::with_capacity(slots);
+
+        for idx in 0..slots {
+            let sock = Arc::clone(&sockets[idx]);
+            let controls = Arc::clone(&controls);
+            tasks.push(tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                loop {
+                    let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let (dst, is_c2s) = if src == client_addr {
+                        (server_addr, true)
+                    } else if src == server_addr {
+                        (client_addr, false)
+                    } else {
+                        continue;
+                    };
+
+                    let forward = {
+                        let mut guard = controls[idx]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let ctrl = &mut *guard;
+                        let (gate, held, counter) = if is_c2s {
+                            (&mut ctrl.c2s, &mut ctrl.held_c2s, &mut ctrl.c2s_forwarded)
+                        } else {
+                            (&mut ctrl.s2c, &mut ctrl.held_s2c, &mut ctrl.s2c_forwarded)
+                        };
+
+                        match *gate {
+                            Gate::Open => {
+                                *counter += 1;
+                                true
+                            }
+                            Gate::Drop => false,
+                            Gate::Hold => {
+                                if held.len() < 128 {
+                                    held.push(buf[..n].to_vec());
+                                }
+                                false
+                            }
+                            Gate::AllowCountThen {
+                                ref mut remaining,
+                                after,
+                            } => {
+                                if *remaining > 0 {
+                                    *remaining -= 1;
+                                    *counter += 1;
+                                    if *remaining == 0 {
+                                        *gate = match after {
+                                            GateKind::Hold => Gate::Hold,
+                                        };
+                                    }
+                                    true
+                                } else {
+                                    *gate = match after {
+                                        GateKind::Hold => Gate::Hold,
+                                    };
+                                    false
+                                }
+                            }
+                        }
+                    };
+
+                    if forward {
+                        let _ = sock.send_to(&buf[..n], dst).await;
+                    }
+                }
+            }));
+        }
+
+        Self {
+            addrs,
+            sockets,
+            controls,
+            client_addr,
+            server_addr,
+            tasks,
+        }
+    }
+
+    fn addr(&self, slot: usize) -> SocketAddr {
+        self.addrs[slot]
+    }
+
+    fn set_gates(&self, slot: usize, c2s: Gate, s2c: Gate) {
+        let mut ctrl = self.controls[slot]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ctrl.c2s = c2s;
+        ctrl.s2c = s2c;
+    }
+
+    fn cut_both(&self, slot: usize) {
+        self.set_gates(slot, Gate::Drop, Gate::Drop);
+    }
+
+    fn restore_both(&self, slot: usize) {
+        self.set_gates(slot, Gate::Open, Gate::Open);
+    }
+
+    /// Opens both directions on `slot` and flushes any held datagrams.
+    async fn release_held(&self, slot: usize) {
+        let (c2s_pkts, s2c_pkts) = {
+            let mut ctrl = self.controls[slot]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ctrl.c2s = Gate::Open;
+            ctrl.s2c = Gate::Open;
+            (
+                std::mem::take(&mut ctrl.held_c2s),
+                std::mem::take(&mut ctrl.held_s2c),
+            )
+        };
+        let sock = &self.sockets[slot];
+        for pkt in c2s_pkts {
+            let _ = sock.send_to(&pkt, self.server_addr).await;
+        }
+        for pkt in s2c_pkts {
+            let _ = sock.send_to(&pkt, self.client_addr).await;
+        }
+    }
+
+    fn forwarded_counts(&self, slot: usize) -> (usize, usize) {
+        let ctrl = self.controls[slot]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (ctrl.c2s_forwarded, ctrl.s2c_forwarded)
+    }
+}
+
+/// Streaming HTTP/3 body emitting monotonically increasing revision lines (`"1\n"`, `"2\n"`, ...).
+struct SequencedRevisionBody {
+    rx: mpsc::Receiver<Bytes>,
+}
+
+impl Body for SequencedRevisionBody {
+    type Data = Bytes;
+    type Error = H3BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SequencedSessionService {
+    revision: Arc<AtomicUsize>,
+    emit_enabled: Arc<AtomicBool>,
+    producer_exited: Arc<AtomicBool>,
+    producer_exit_notify: Arc<Notify>,
+    emit_interval: Duration,
+}
+
+impl SequencedSessionService {
+    fn new(emit_interval: Duration) -> Self {
+        Self {
+            revision: Arc::new(AtomicUsize::new(0)),
+            emit_enabled: Arc::new(AtomicBool::new(true)),
+            producer_exited: Arc::new(AtomicBool::new(false)),
+            producer_exit_notify: Arc::new(Notify::new()),
+            emit_interval,
+        }
+    }
+
+    fn current_revision(&self) -> usize {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    fn set_emit_enabled(&self, enabled: bool) {
+        self.emit_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    async fn wait_producer_exit(&self, limit: Duration) -> bool {
+        if self.producer_exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        timeout(limit, self.producer_exit_notify.notified())
+            .await
+            .is_ok()
+    }
+}
+
+impl Service<Request<shaman_quic::H3RequestBody>> for SequencedSessionService {
+    type Response = Response<SequencedRevisionBody>;
+    type Error = H3BodyError;
+    type Future = Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>,
+    >;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<shaman_quic::H3RequestBody>) -> Self::Future {
+        let rev = Arc::clone(&self.revision);
+        let emit_enabled = Arc::clone(&self.emit_enabled);
+        let exited = Arc::clone(&self.producer_exited);
+        let exit_notify = Arc::clone(&self.producer_exit_notify);
+        let interval = self.emit_interval;
+
+        Box::pin(async move {
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                loop {
+                    if emit_enabled.load(Ordering::SeqCst) {
+                        let next = rev.fetch_add(1, Ordering::SeqCst) + 1;
+                        if tx.send(Bytes::from(format!("{next}\n"))).await.is_err() {
+                            break;
+                        }
+                    } else if tx.is_closed() {
+                        break;
+                    }
+                    sleep(interval).await;
+                }
+                exited.store(true, Ordering::SeqCst);
+                exit_notify.notify_waiters();
+            });
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(SequencedRevisionBody { rx })
+                .unwrap())
+        })
+    }
+}
+
+fn tls_exporter_marker(conn: &Connection) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    conn.export_keying_material(&mut out, b"EXPORTER-shaman-multipath-test", b"")
+        .expect("TLS exporter must succeed on established QUIC connection");
+    out
+}
+
+struct LiveH3MultipathRig {
+    _client_endpoint: Endpoint,
+    _server_endpoint: Endpoint,
+    router: SyntheticRouter,
+    client_conn: Connection,
+    server_conn: Connection,
+    exporter: [u8; 32],
+    client_coord: ClientMultipathHandle,
+    server_coord: ServerMultipathHandle,
+    initial_route_id: shaman_quic::RouteId,
+    _client_coord_task: JoinHandle<()>,
+    _server_coord_task: JoinHandle<()>,
+    _h3_client_driver: JoinHandle<()>,
+    _h3_server_driver: JoinHandle<()>,
+    _h3_client: H3Client,
+    service: SequencedSessionService,
+    stream_id: H3StreamId,
+    response_body: shaman_quic::H3ResponseBody,
+    buf: Vec<u8>,
+    last_seq: usize,
+}
+
+impl Drop for LiveH3MultipathRig {
+    fn drop(&mut self) {
+        self._client_coord_task.abort();
+        self._server_coord_task.abort();
+        self._h3_client_driver.abort();
+        self._h3_server_driver.abort();
+    }
+}
+
+impl LiveH3MultipathRig {
+    async fn start(
+        slots: usize,
+        config: MultipathConfig,
+        initial_owner: RouteOwner,
+        slot_owners: &[(usize, RouteOwner)],
+    ) -> Self {
+        let client_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x41; 32]);
+        let server_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x42; 32]);
+        let policy = QuicCipherSuitePolicy::Standard;
+        let h3_limits = H3Limits::default();
+
+        let pinned =
+            QuicPinnedClient::new(server_signer.fingerprint(), &client_signer, None, policy)
+                .unwrap();
+        let attempt = pinned.for_attempt().unwrap();
+        let mut client_transport = config.build_client_transport();
+        h3_limits
+            .apply_to_transport_config(&mut client_transport)
+            .unwrap();
+        client_transport
+            .initial_mtu(1200)
+            .min_mtu(1200)
+            .mtu_discovery_config(None)
+            .enable_segmentation_offload(false);
+        let (client_cfg, _verifier) =
+            attempt.into_noq_client_config_with_transport(Some(Arc::new(client_transport)));
+
+        let server_tls =
+            QuicTlsServerConfig::new(&server_signer, Arc::new(common::AllowAll), policy)
+                .expect("server TLS config");
+        let mut server_transport = config.build_server_transport();
+        h3_limits
+            .apply_to_transport_config(&mut server_transport)
+            .unwrap();
+        server_transport
+            .initial_mtu(1200)
+            .min_mtu(1200)
+            .mtu_discovery_config(None)
+            .enable_segmentation_offload(false);
+        let server_cfg: ServerConfig =
+            server_tls.into_noq_server_config_with_transport(Some(Arc::new(server_transport)));
+
+        let client_endpoint = Endpoint::client(common::loopback_v4()).unwrap();
+        client_endpoint.set_default_client_config(client_cfg);
+        let server_endpoint = Endpoint::server(server_cfg, common::loopback_v4()).unwrap();
+
+        let router = SyntheticRouter::start(
+            slots,
+            client_endpoint.local_addr().unwrap(),
+            server_endpoint.local_addr().unwrap(),
+        )
+        .await;
+
+        let server_registry = ServerRouteRegistry::new(Some(RouteOwner::Direct));
+        server_registry.register_remote(router.addr(0), initial_owner);
+        for &(slot, owner) in slot_owners {
+            server_registry.register_remote(router.addr(slot), owner);
+        }
+
+        let dial = client_endpoint
+            .connect(router.addr(0), SERVING_IDENTITY_NAME)
+            .unwrap();
+        let accept = async {
+            let incoming = server_endpoint.accept().await.unwrap();
+            incoming.accept().unwrap().await.unwrap()
+        };
+        let (client_conn, server_conn) = tokio::join!(async { dial.await.unwrap() }, accept);
+        client_conn.handshake_confirmed().await.unwrap();
+        assert!(client_conn.is_multipath_enabled());
+        assert!(server_conn.is_multipath_enabled());
+
+        let exporter = tls_exporter_marker(&client_conn);
+        assert_eq!(exporter, tls_exporter_marker(&server_conn));
+
+        let (server_coord, server_driver) = ServerMultipathCoordinator::attach(
+            server_conn.clone(),
+            initial_owner,
+            server_registry,
+            RoutePolicy::default(),
+            config.clone(),
+        )
+        .unwrap();
+        let server_coord_task = tokio::spawn(server_driver.run());
+
+        let (client_coord, client_driver, initial_route_id) = ClientMultipathCoordinator::attach(
+            client_conn.clone(),
+            RouteDescriptor::from_remote(initial_owner, router.addr(0)),
+            RoutePolicy::default(),
+            config,
+        )
+        .unwrap();
+        let client_coord_task = tokio::spawn(client_driver.run());
+
+        // Wait briefly for initial PATH_NEW_CONNECTION_ID frames for reserved paths to arrive.
+        wait_until(Duration::from_secs(2), || {
+            client_conn
+                .multipath_capacity()
+                .is_some_and(|c| c.usable_replacement_paths == c.remaining_path_ids)
+        })
+        .await;
+
+        let service = SequencedSessionService::new(Duration::from_millis(10));
+        let ((h3_client, h3_driver), (h3_server, _h3_server_handle)) = tokio::join!(
+            async {
+                H3Client::connect(client_conn.clone(), h3_limits)
+                    .await
+                    .unwrap()
+            },
+            async {
+                H3ServerConnection::accept(server_conn.clone(), h3_limits)
+                    .await
+                    .unwrap()
+            }
+        );
+        let h3_server_driver = {
+            let svc = service.clone();
+            tokio::spawn(async move {
+                let _ = h3_server.serve(svc).await;
+            })
+        };
+        let h3_client_driver = tokio::spawn(async move {
+            let _ = H3ClientDriver::run(h3_driver).await;
+        });
+
+        let req = Request::builder()
+            .uri("https://test.invalid/session")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = h3_client.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let response_body = resp.into_body();
+        let stream_id = response_body.stream_id();
+
+        let mut rig = Self {
+            _client_endpoint: client_endpoint,
+            _server_endpoint: server_endpoint,
+            router,
+            client_conn,
+            server_conn,
+            exporter,
+            client_coord,
+            server_coord,
+            initial_route_id,
+            _client_coord_task: client_coord_task,
+            _server_coord_task: server_coord_task,
+            _h3_client_driver: h3_client_driver,
+            _h3_server_driver: h3_server_driver,
+            _h3_client: h3_client,
+            service,
+            stream_id,
+            response_body,
+            buf: Vec::new(),
+            last_seq: 0,
+        };
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+        rig
+    }
+
+    /// Reads strictly monotonic revision lines through at least `current_revision + count`
+    /// (ensuring revisions generated AFTER a path switch are received) and verifies identical
+    /// TLS exporter and HTTP/3 stream ID throughout.
+    async fn read_next_revisions(&mut self, count: usize, limit: Duration) {
+        let target = self.service.current_revision().max(self.last_seq) + count;
+        let deadline = Instant::now() + limit;
+        while self.last_seq < target {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "sequenced HTTP/3 stream stalled at seq={} (wanted {target})",
+                self.last_seq
+            );
+            let frame = timeout(
+                remaining,
+                http_body_util::BodyExt::frame(&mut self.response_body),
+            )
+            .await
+            .expect("timed out waiting for next HTTP/3 frame")
+            .expect("HTTP/3 stream ended unexpectedly")
+            .expect("HTTP/3 stream returned error");
+            if let Ok(data) = frame.into_data() {
+                self.buf.extend_from_slice(&data);
+                while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                    let line = std::str::from_utf8(&self.buf[..pos]).unwrap();
+                    let next: usize = line.parse().unwrap();
+                    self.buf.drain(..=pos);
+                    assert_eq!(
+                        next,
+                        self.last_seq + 1,
+                        "sequenced HTTP/3 read violated strict ordering"
+                    );
+                    self.last_seq = next;
+                }
+            }
+        }
+        assert_eq!(self.response_body.stream_id(), self.stream_id);
+        assert_eq!(tls_exporter_marker(&self.client_conn), self.exporter);
+        assert_eq!(tls_exporter_marker(&self.server_conn), self.exporter);
+    }
+
+    fn server_stream_frames(&self, id: PathId) -> u64 {
+        self.server_conn
+            .path_stats(id)
+            .map_or(0, |stats| stats.frame_tx.stream)
+    }
+
+    fn client_stream_frames(&self, id: PathId) -> u64 {
+        self.client_conn
+            .path_stats(id)
+            .map_or(0, |stats| stats.frame_tx.stream)
+    }
+}
+
+async fn wait_until(limit: Duration, mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !pred() {
+        assert!(
+            Instant::now() < deadline,
+            "condition did not become true within {limit:?}"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_async_until<F, Fut>(limit: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + limit;
+    while !pred().await {
+        assert!(
+            Instant::now() < deadline,
+            "async condition did not become true within {limit:?}"
+        );
+        sleep(Duration::from_millis(15)).await;
+    }
+}
+
+/// Acceptance checks 1 & 3:
+/// - Compare three occupied slots (primary + standby + validation in progress) against
+///   a fourth reserved spare path ID + matching peer connection ID.
+/// - With 3 slots, losing all three fails with `MaxPathIdReached` and produces an
+///   explicit `FreshRecoveryNeed` (and stops the old producer).
+/// - With 4 slots (default), the 4th spare opens, validates at both ends, coordinates
+///   both schedulers, retires dead routes, replenishes credit, and retains the exact
+///   same QUIC connection and sequenced HTTP/3 stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_occupied_slots_vs_fourth_spare_and_sequenced_http3_continuity() {
+    timeout(TEST_TIMEOUT, async {
+        // --- Part A: 3-slot pressure (zero spare beyond primary, standby, validation) ---
+        let relay_gen1 = RouteOwner::Relay {
+            association_id: 10,
+            generation: 1,
+        };
+        let relay_gen2 = RouteOwner::Relay {
+            association_id: 10,
+            generation: 2,
+        };
+        let pressure = LiveH3MultipathRig::start(
+            4,
+            fast_config(3),
+            RouteOwner::Direct,
+            &[
+                (1, relay_gen1),
+                (2, RouteOwner::PunchedDirect),
+                (3, relay_gen2),
+            ],
+        )
+        .await;
+
+        // Slot 1: primary (PathId 0).
+        // Slot 2: validated standby (PathId 1).
+        let (_standby_route, standby_path) = pressure
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(
+                relay_gen1,
+                pressure.router.addr(1),
+            ))
+            .await
+            .expect("standby path must validate at both ends");
+        assert_eq!(standby_path, pid(1));
+
+        // Slot 3: validation in progress (PathId 2) on a blackholed route.
+        pressure.router.cut_both(2);
+        let (_val_route, val_path) = pressure
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::PunchedDirect,
+                pressure.router.addr(2),
+            ))
+            .await
+            .expect("3rd slot must allocate pid(2)");
+        assert_eq!(val_path, pid(2));
+
+        let cap_3 = pressure.client_conn.multipath_capacity().unwrap();
+        assert_eq!(cap_3.open_paths, 3);
+        assert_eq!(cap_3.remaining_path_ids, 0);
+        assert_eq!(cap_3.usable_replacement_paths, 0);
+        assert!(!cap_3.next_path_has_remote_cid);
+
+        // Lose all 3 routes together.
+        pressure.router.cut_both(0);
+        pressure.router.cut_both(1);
+        pressure
+            .client_coord
+            .mark_path_doubtful(PathId::ZERO)
+            .await
+            .unwrap();
+        pressure
+            .client_coord
+            .mark_path_doubtful(pid(1))
+            .await
+            .unwrap();
+
+        // Attempting to open a 4th replacement hits MaxPathIdReached and fences the
+        // connection with an explicit FreshRecoveryNeed.
+        let open_err = pressure
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(relay_gen2, pressure.router.addr(3)),
+                true,
+            )
+            .await
+            .expect_err("3-slot connection must fail 4th open when all 3 slots are occupied");
+        match open_err {
+            MultipathError::ConnectionFenced(need) => {
+                assert_eq!(need.connection_stable_id, pressure.client_conn.stable_id());
+                assert!(need.retry_fresh_connection_permitted);
+                assert_eq!(
+                    need.reason,
+                    FreshRecoveryReason::AllRoutesLostNoCredit {
+                        last_open_error: Some(PathError::MaxPathIdReached),
+                    }
+                );
+            }
+            other => panic!("expected ConnectionFenced(AllRoutesLostNoCredit), got {other:?}"),
+        }
+        assert!(
+            pressure
+                .client_coord
+                .snapshot()
+                .await
+                .unwrap()
+                .fresh_recovery
+                .is_some()
+        );
+        drop(pressure);
+
+        // --- Part B: 4-slot default (reserves usable 4th path ID + peer CID) ---
+        let mut spare = LiveH3MultipathRig::start(
+            5,
+            fast_config(4),
+            RouteOwner::Direct,
+            &[
+                (1, relay_gen1),
+                (2, RouteOwner::PunchedDirect),
+                (3, relay_gen2),
+                (4, RouteOwner::Direct),
+            ],
+        )
+        .await;
+
+        let (_standby_route, standby_path) = spare
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(
+                relay_gen1,
+                spare.router.addr(1),
+            ))
+            .await
+            .expect("standby must validate at both ends");
+        assert_eq!(standby_path, pid(1));
+
+        spare.router.cut_both(2);
+        let (val_route, val_path) = spare
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::PunchedDirect,
+                spare.router.addr(2),
+            ))
+            .await
+            .expect("3rd slot must allocate pid(2)");
+        assert_eq!(val_path, pid(2));
+
+        // Verify a 4th usable path ID AND matching peer CID are reserved!
+        let cap_4 = spare.client_conn.multipath_capacity().unwrap();
+        assert_eq!(cap_4.open_paths, 3);
+        assert_eq!(cap_4.remaining_path_ids, 1);
+        assert_eq!(cap_4.usable_replacement_paths, 1);
+        assert!(cap_4.next_path_has_remote_cid);
+        assert_eq!(cap_4.next_open_path_id, pid(3));
+
+        // Lose all 3 occupied routes together.
+        spare.router.cut_both(0);
+        spare.router.cut_both(1);
+        spare
+            .client_coord
+            .mark_path_doubtful(PathId::ZERO)
+            .await
+            .unwrap();
+        spare.client_coord.mark_path_doubtful(pid(1)).await.unwrap();
+
+        // Open the 4th spare replacement route (`relay_gen2` on slot 3) with promotion.
+        let (spare_route, spare_path) = spare
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(relay_gen2, spare.router.addr(3)),
+                true,
+            )
+            .await
+            .expect("4th spare path must open using reserved path ID and peer CID");
+        assert_eq!(spare_path, pid(3));
+        assert_eq!(
+            spare
+                .client_coord
+                .wait_validated_both_ends(spare_route)
+                .await
+                .expect("4th spare must validate at both ends"),
+            pid(3)
+        );
+
+        let before_stream_frames = spare.server_stream_frames(pid(3));
+        spare.read_next_revisions(5, Duration::from_secs(3)).await;
+        assert!(
+            spare.server_stream_frames(pid(3)) > before_stream_frames,
+            "server must carry sequenced HTTP/3 STREAM frames on promoted 4th spare path"
+        );
+        assert_eq!(
+            spare.client_coord.snapshot().await.unwrap().active_primary,
+            Some(pid(3))
+        );
+        assert_eq!(
+            spare.server_coord.snapshot().await.unwrap().active_primary,
+            Some(pid(3))
+        );
+
+        // Retire dead routes (including unreached validation Path 2) and verify credit
+        // replenishes BOTH path IDs and peer CIDs while Path 3 carries traffic!
+        let _ = spare.client_coord.cancel_validation(val_route).await;
+        let _ = spare
+            .client_coord
+            .retire_dead_route(spare.initial_route_id, RetireReason::DeadRoute)
+            .await;
+        let _ = spare.client_coord.reclaim_dead_routes().await;
+
+        wait_until(Duration::from_secs(3), || {
+            spare.client_conn.multipath_capacity().is_some_and(|c| {
+                c.effective_max_path_id > pid(3)
+                    && c.usable_replacement_paths >= 1
+                    && c.next_path_has_remote_cid
+            })
+        })
+        .await;
+
+        spare.read_next_revisions(3, Duration::from_secs(2)).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance checks 1 & 2:
+/// - Never abandon a validated permitted survivor to free path IDs.
+/// - Retiring a dead/unreached validation path replenishes path IDs and peer CIDs.
+/// - Repeated route retirements across 6+ rotations exceed initial `max_path_id` without
+///   reusing retired path IDs while keeping sequenced HTTP/3 reads intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retire_dead_routes_replenishes_credit_and_never_abandons_validated_survivor() {
+    timeout(TEST_TIMEOUT, async {
+        // Part A: 3-slot connection refuses to sacrifice healthy validated standby Path 1,
+        // and recovers credit once dead/unreached validation Path 2 is cancelled/retired.
+        let mut rig = LiveH3MultipathRig::start(
+            5,
+            fast_config(3),
+            RouteOwner::Direct,
+            &[
+                (1, RouteOwner::PunchedDirect),
+                (2, RouteOwner::Direct),
+                (3, RouteOwner::Direct),
+                (4, RouteOwner::Direct),
+            ],
+        )
+        .await;
+
+        let (standby_route, standby_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(
+                RouteOwner::PunchedDirect,
+                rig.router.addr(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(standby_path, pid(1));
+
+        // Refuse explicit attempt to retire healthy validated survivor!
+        let refuse = rig
+            .client_coord
+            .retire_dead_route(standby_route, RetireReason::DeadRoute)
+            .await
+            .expect_err("must refuse to abandon validated permitted survivor");
+        assert_eq!(
+            refuse,
+            MultipathError::RefusedToAbandonSurvivor { path_id: pid(1) }
+        );
+
+        // Occupy 3rd slot with an unreached validation path (packets never reach server).
+        rig.router.cut_both(2);
+        let (dead_val_route, dead_val_path) = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                rig.router.addr(2),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(dead_val_path, pid(2));
+
+        // Attempt 4th open while Path 0 & Path 1 are healthy survivors: must fail with
+        // NoReplacementCredit WITHOUT sacrificing Path 0 or Path 1!
+        let credit_err = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                rig.router.addr(3),
+            ))
+            .await
+            .expect_err("4th open must fail when all 3 slots are occupied");
+        assert!(matches!(
+            credit_err,
+            MultipathError::NoReplacementCredit {
+                error: PathError::MaxPathIdReached,
+                ..
+            }
+        ));
+
+        let snap = rig.client_coord.snapshot().await.unwrap();
+        assert!(
+            snap.routes
+                .iter()
+                .any(|r| r.path_id == PathId::ZERO && r.is_validated_permitted_survivor())
+        );
+        assert!(
+            snap.routes
+                .iter()
+                .any(|r| r.path_id == pid(1) && r.is_validated_permitted_survivor())
+        );
+
+        // Cancel & retire dead unreached Path 2 -> server receives PATH_ABANDON for an
+        // unopened path ID, echoes PATH_ABANDON, advances MAX_PATH_ID, and issues new CIDs!
+        rig.client_coord
+            .cancel_validation(dead_val_route)
+            .await
+            .unwrap();
+        wait_until(Duration::from_secs(3), || {
+            rig.client_conn.multipath_capacity().is_some_and(|c| {
+                c.effective_max_path_id >= pid(3)
+                    && c.usable_replacement_paths >= 1
+                    && c.next_path_has_remote_cid
+            })
+        })
+        .await;
+
+        // Now opening slot 3 succeeds with pid(3) (retired pid(2) is never reused)!
+        let (_route3, path3) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                rig.router.addr(3),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(path3, pid(3));
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+        drop(rig);
+
+        // Part B: 6 consecutive retire-and-replenish rotations on a 4-slot connection
+        // (PathIds 1..=6, strictly monotonic, exceeding initial_max_path_id = 3).
+        let mut rot = LiveH3MultipathRig::start(
+            7,
+            fast_config(4),
+            RouteOwner::Direct,
+            &(1..7).map(|i| (i, RouteOwner::Direct)).collect::<Vec<_>>(),
+        )
+        .await;
+
+        let mut current_route = rot.initial_route_id;
+        let mut current_path = PathId::ZERO;
+        let mut seen_ids = vec![PathId::ZERO];
+
+        for slot in 1..=6usize {
+            let (next_route, next_path) = rot
+                .client_coord
+                .open_replacement(
+                    RouteDescriptor::from_remote(RouteOwner::Direct, rot.router.addr(slot)),
+                    true,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("rotation slot {slot} failed to open: {e}"));
+            assert_eq!(
+                rot.client_coord
+                    .wait_validated_both_ends(next_route)
+                    .await
+                    .unwrap(),
+                next_path
+            );
+            assert!(
+                next_path > current_path && !seen_ids.contains(&next_path),
+                "path IDs must strictly increase and never reuse retired IDs"
+            );
+            seen_ids.push(next_path);
+
+            // Kill previous route and retire it to replenish credit while new route works.
+            rot.router.cut_both(slot - 1);
+            // Wait briefly or mark doubtful so previous route is no longer healthy survivor.
+            rot.client_coord
+                .mark_path_doubtful(current_path)
+                .await
+                .unwrap();
+            wait_async_until(Duration::from_secs(2), || {
+                let coord = rot.client_coord.clone();
+                async move {
+                    coord.snapshot().await.unwrap().routes.iter().any(|r| {
+                        r.path_id == current_path && !r.is_validated_permitted_survivor()
+                            || r.role == PathRole::Suspect
+                    })
+                }
+            })
+            .await;
+            rot.client_coord
+                .retire_dead_route(current_route, RetireReason::DeadRoute)
+                .await
+                .unwrap();
+
+            let expected_min_max = pid(next_path.as_u32() + 1);
+            wait_until(Duration::from_secs(3), || {
+                rot.client_conn.multipath_capacity().is_some_and(|c| {
+                    c.effective_max_path_id >= expected_min_max
+                        && c.usable_replacement_paths >= 1
+                        && c.next_path_has_remote_cid
+                })
+            })
+            .await;
+
+            let frames_before = rot.server_stream_frames(next_path);
+            rot.read_next_revisions(2, Duration::from_secs(2)).await;
+            assert!(rot.server_stream_frames(next_path) > frames_before);
+
+            current_route = next_route;
+            current_path = next_path;
+        }
+        assert_eq!(seen_ids.len(), 7);
+        assert!(seen_ids.last().unwrap().as_u32() >= 6);
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance checks 2 & 3:
+/// - Server refuses to open paths (client-only opening).
+/// - Quiet agent (zero application output) on a healthy path causes zero false failover.
+/// - Silent downlink-only failure, silent uplink-only failure, and full silent blackout
+///   each coordinate BOTH schedulers onto the validated standby and retain the exact
+///   same connection and sequenced HTTP/3 stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_one_way_and_two_way_failure_coordinates_both_schedulers_independently_of_agent_output()
+ {
+    timeout(TEST_TIMEOUT, async {
+        let relay = RouteOwner::Relay {
+            association_id: 21,
+            generation: 1,
+        };
+        let mut rig =
+            LiveH3MultipathRig::start(3, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+
+        // Server MUST never open paths.
+        assert_eq!(
+            rig.server_coord.open_path(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                rig.router.addr(2),
+            )),
+            Err(MultipathError::ServerCannotOpenPath)
+        );
+        assert_eq!(
+            rig.server_conn
+                .open_path(rig.router.addr(2), PathStatus::Backup)
+                .await
+                .unwrap_err(),
+            PathError::ServerSideNotAllowed
+        );
+
+        let (_standby_route, standby_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(standby_path, pid(1));
+
+        // Standby must stay in Backup on both sides and carry ZERO stream frames while
+        // primary Path 0 is healthy.
+        assert_eq!(rig.server_stream_frames(pid(1)), 0);
+        assert_eq!(rig.client_stream_frames(pid(1)), 0);
+
+        // --- Quiet agent (zero HTTP/3 output) on healthy Path 0 must NOT trigger failover ---
+        rig.service.set_emit_enabled(false);
+        sleep(Duration::from_millis(320)).await; // > 2.5x suspect_silence_timeout (120 ms)
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        assert_eq!(
+            rig.server_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        rig.service.set_emit_enabled(true);
+        rig.read_next_revisions(2, Duration::from_secs(2)).await;
+
+        // --- Scenario 1: Silent DOWNLINK-only failure (server -> client dropped on Path 0) ---
+        rig.router.set_gates(0, Gate::Open, Gate::Drop);
+        wait_async_until(Duration::from_secs(3), || {
+            let cc = rig.client_coord.clone();
+            let sc = rig.server_coord.clone();
+            async move {
+                cc.snapshot().await.unwrap().active_primary == Some(pid(1))
+                    && sc.snapshot().await.unwrap().active_primary == Some(pid(1))
+            }
+        })
+        .await;
+        let frames_before = rig.server_stream_frames(pid(1));
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(1)) > frames_before);
+
+        // Restore Path 0 and switch back cleanly.
+        rig.router.restore_both(0);
+        assert_eq!(
+            rig.client_coord
+                .revalidate_and_switch_back(rig.initial_route_id)
+                .await
+                .unwrap(),
+            PathId::ZERO
+        );
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(PathId::ZERO) }
+        })
+        .await;
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+
+        // --- Scenario 2: Silent UPLINK-only failure (client -> server dropped on Path 0) ---
+        rig.router.set_gates(0, Gate::Drop, Gate::Open);
+        wait_async_until(Duration::from_secs(3), || {
+            let cc = rig.client_coord.clone();
+            let sc = rig.server_coord.clone();
+            async move {
+                cc.snapshot().await.unwrap().active_primary == Some(pid(1))
+                    && sc.snapshot().await.unwrap().active_primary == Some(pid(1))
+            }
+        })
+        .await;
+        let frames_before = rig.server_stream_frames(pid(1));
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(1)) > frames_before);
+
+        // Restore Path 0 and switch back cleanly.
+        rig.router.restore_both(0);
+        assert_eq!(
+            rig.client_coord
+                .revalidate_and_switch_back(rig.initial_route_id)
+                .await
+                .unwrap(),
+            PathId::ZERO
+        );
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(PathId::ZERO) }
+        })
+        .await;
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+
+        // --- Scenario 3: Full two-way silent blackout on Path 0 ---
+        rig.router.cut_both(0);
+        wait_async_until(Duration::from_secs(3), || {
+            let cc = rig.client_coord.clone();
+            let sc = rig.server_coord.clone();
+            async move {
+                cc.snapshot().await.unwrap().active_primary == Some(pid(1))
+                    && sc.snapshot().await.unwrap().active_primary == Some(pid(1))
+            }
+        })
+        .await;
+        let frames_before = rig.server_stream_frames(pid(1));
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(1)) > frames_before);
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance checks 2 & 3:
+/// - Switching back requires fresh on-path bidirectional revalidation (`PATH_CHALLENGE` /
+///   `PATH_RESPONSE`) and refuses to switch back while still broken (even one-way).
+/// - Opening a brand new 4-tuple validates at both ends, promotes both schedulers,
+///   and moves sequenced HTTP/3 reads cleanly onto the new tuple.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switch_back_requires_on_path_revalidation_and_new_tuple_handoff() {
+    timeout(TEST_TIMEOUT, async {
+        let relay = RouteOwner::Relay {
+            association_id: 30,
+            generation: 1,
+        };
+        let mut rig = LiveH3MultipathRig::start(
+            3,
+            fast_config(4),
+            RouteOwner::Direct,
+            &[(1, relay), (2, RouteOwner::PunchedDirect)],
+        )
+        .await;
+
+        let (standby_route, _) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+            .await
+            .unwrap();
+        rig.client_coord.promote_route(standby_route).await.unwrap();
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(pid(1)) }
+        })
+        .await;
+
+        // Break Path 0 in DOWNLINK ONLY: switching back MUST fail because on-path
+        // PATH_RESPONSE cannot return on Path 0!
+        rig.router.set_gates(0, Gate::Open, Gate::Drop);
+        let err = rig
+            .client_coord
+            .revalidate_and_switch_back(rig.initial_route_id)
+            .await
+            .expect_err("must refuse switch-back when downlink is still broken");
+        assert!(matches!(err, MultipathError::ValidationFailed { .. }));
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(pid(1))
+        );
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+
+        // Restore Path 0 in both directions -> switch-back succeeds on both schedulers!
+        rig.router.restore_both(0);
+        assert_eq!(
+            rig.client_coord
+                .revalidate_and_switch_back(rig.initial_route_id)
+                .await
+                .unwrap(),
+            PathId::ZERO
+        );
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(PathId::ZERO) }
+        })
+        .await;
+        let frames_before = rig.server_stream_frames(PathId::ZERO);
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(PathId::ZERO) > frames_before);
+
+        // Now move to a completely new synthetic 4-tuple (slot 2, PunchedDirect).
+        let (new_tuple_route, new_tuple_path) = rig
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(RouteOwner::PunchedDirect, rig.router.addr(2)),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_tuple_path, pid(2));
+        assert_eq!(
+            rig.client_coord
+                .wait_validated_both_ends(new_tuple_route)
+                .await
+                .unwrap(),
+            pid(2)
+        );
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(pid(2)) }
+        })
+        .await;
+
+        let frames_before = rig.server_stream_frames(pid(2));
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(2)) > frames_before);
+        let (c2s, s2c) = rig.router.forwarded_counts(2);
+        assert!(
+            c2s > 0 && s2c > 0,
+            "new tuple must carry bidirectional traffic"
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance check 2:
+/// - A candidate validated only on the client (server has not received client's
+///   PATH_RESPONSE) MUST NOT be promoted over a working primary.
+/// - A cancelled or timed-out candidate whose delayed validation packets arrive later
+///   MUST ignore the late validation, never promote it, and replenish credit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn both_ends_validation_gate_and_late_validation_rejection() {
+    timeout(TEST_TIMEOUT, async {
+        let mut rig = LiveH3MultipathRig::start(
+            4,
+            fast_config(4),
+            RouteOwner::Direct,
+            &[
+                (1, RouteOwner::PunchedDirect),
+                (2, RouteOwner::Direct),
+                (3, RouteOwner::Direct),
+            ],
+        )
+        .await;
+
+        // --- Part A: Half-validated path (client validates, server never receives PATH_RESPONSE) ---
+        // Allow exactly 1 client->server packet (PATH_CHALLENGE) through, then hold all
+        // subsequent client->server packets (blocking client's PATH_RESPONSE to server).
+        rig.router.set_gates(
+            1,
+            Gate::AllowCountThen {
+                remaining: 1,
+                after: GateKind::Hold,
+            },
+            Gate::Open,
+        );
+        let (half_route, half_path) = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::PunchedDirect,
+                rig.router.addr(1),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(half_path, pid(1));
+
+        // Client receives server's PATH_RESPONSE -> local_validated becomes true,
+        // while remote_validated stays false!
+        wait_async_until(Duration::from_secs(2), || {
+            let cc = rig.client_coord.clone();
+            async move {
+                cc.snapshot()
+                    .await
+                    .unwrap()
+                    .routes
+                    .iter()
+                    .any(|r| r.path_id == pid(1) && r.local_validated)
+            }
+        })
+        .await;
+        let snap = rig.client_coord.snapshot().await.unwrap();
+        let entry = snap.routes.iter().find(|r| r.path_id == pid(1)).unwrap();
+        assert!(entry.local_validated);
+        assert!(!entry.remote_validated);
+
+        // Promoting a path that is only locally validated MUST be rejected!
+        let promote_err = rig
+            .client_coord
+            .promote_route(half_route)
+            .await
+            .expect_err("must refuse promotion before both endpoints validate");
+        assert!(matches!(
+            promote_err,
+            MultipathError::ValidationFailed { .. }
+        ));
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+
+        // --- Part B: Cancel validation, THEN release delayed packets (late validation!) ---
+        let mut events = rig.client_coord.subscribe_events();
+        rig.client_coord
+            .cancel_validation(half_route)
+            .await
+            .unwrap();
+        rig.router.release_held(1).await;
+
+        // Path 0 must remain primary; cancelled Path 1 must NOT be promoted even after
+        // releasing the delayed packets, and credit must replenish.
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        assert_eq!(
+            rig.server_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+
+        // --- Part C: Hold BOTH directions until validation_timeout expires, then release ---
+        rig.router.set_gates(2, Gate::Hold, Gate::Hold);
+        let (expiring_route, expiring_path) = rig
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(RouteOwner::Direct, rig.router.addr(2)),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(expiring_path, pid(2));
+
+        let wait_err = rig
+            .client_coord
+            .wait_validated_both_ends(expiring_route)
+            .await
+            .expect_err("held validation must time out");
+        assert!(matches!(wait_err, MultipathError::ValidationFailed { .. }));
+
+        // Release held packets AFTER expiry: late arrival must never promote Path 2!
+        rig.router.release_held(2).await;
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        assert_eq!(
+            rig.server_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+
+        // Drain any events to verify Path 2 was never promoted.
+        while let Ok(evt) = events.try_recv() {
+            if let MultipathEvent::PathPromoted { to, .. } = evt {
+                assert_ne!(to, pid(1), "cancelled path 1 must never be promoted");
+                assert_ne!(to, pid(2), "expired path 2 must never be promoted");
+            }
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance checks 2 & 3:
+/// - Preserve route ownership and distinct relay generations (superseding older generations
+///   and rejecting stale generations on both client and server).
+/// - Policy cuts (`DisableDirect`, `DisableRelay`, `RevokeRelayAssociation`) revoke
+///   disabled paths immediately while keeping independently permitted validated survivors
+///   carrying the same QUIC connection and sequenced HTTP/3 stream.
+/// - Revoking the last surviving route, `PeerRemoved`, and `ServingShutdown` end the
+///   connection immediately and emit explicit `FreshRecoveryNeed` outcomes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_ownership_distinct_relay_generations_and_policy_cuts() {
+    timeout(TEST_TIMEOUT, async {
+        let relay_g1 = RouteOwner::Relay {
+            association_id: 77,
+            generation: 1,
+        };
+        let relay_g2 = RouteOwner::Relay {
+            association_id: 77,
+            generation: 2,
+        };
+        let mut rig = LiveH3MultipathRig::start(
+            4,
+            fast_config(4),
+            RouteOwner::Direct,
+            &[(1, relay_g1), (2, relay_g2), (3, relay_g1)],
+        )
+        .await;
+
+        // Open validated Relay generation 1 standby.
+        let (_g1_route, g1_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay_g1, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(g1_path, pid(1));
+
+        // Open validated Relay generation 2 standby -> supersedes generation 1!
+        let (_g2_route, g2_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay_g2, rig.router.addr(2)))
+            .await
+            .unwrap();
+        assert_eq!(g2_path, pid(2));
+
+        // Stale generation 1 MUST now be rejected immediately by the client coordinator!
+        let stale_err = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(relay_g1, rig.router.addr(3)))
+            .await
+            .expect_err("stale relay generation 1 must be rejected");
+        assert_eq!(
+            stale_err,
+            MultipathError::StaleRelayGeneration {
+                association_id: 77,
+                offered: 1,
+                minimum: 2,
+            }
+        );
+
+        // Policy cut 1: DisableDirect while permitted Relay gen 2 survives -> Direct Path 0
+        // is immediately revoked and closed, BOTH schedulers move to Relay gen 2, and
+        // sequenced HTTP/3 reads retain the exact same connection & stream!
+        let server_outcome = rig
+            .server_coord
+            .apply_policy_cut(PolicyCut::DisableDirect)
+            .await
+            .unwrap();
+        assert!(server_outcome.revoked_paths.contains(&PathId::ZERO));
+        assert!(server_outcome.fresh_recovery.is_none());
+
+        let client_outcome = rig
+            .client_coord
+            .apply_policy_cut(PolicyCut::DisableDirect)
+            .await
+            .unwrap();
+        let client_snap = rig.client_coord.snapshot().await.unwrap();
+        assert!(
+            client_outcome.revoked_paths.contains(&PathId::ZERO)
+                || client_snap.routes.iter().any(|r| {
+                    r.path_id == PathId::ZERO
+                        && matches!(r.role, PathRole::Retiring | PathRole::Retired)
+                }),
+            "Path 0 must be revoked locally or already retiring from server's PATH_ABANDON"
+        );
+        assert_eq!(client_outcome.active_primary, Some(pid(2)));
+        assert!(client_outcome.fresh_recovery.is_none());
+
+        let frames_before = rig.server_stream_frames(pid(2));
+        rig.read_next_revisions(5, Duration::from_secs(2)).await;
+        assert!(rig.server_stream_frames(pid(2)) > frames_before);
+
+        // Opening a Direct path while Direct is disabled MUST be denied!
+        let denied = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(
+                RouteOwner::Direct,
+                rig.router.addr(0),
+            ))
+            .await
+            .expect_err("disabled Direct class must be denied");
+        assert_eq!(denied, MultipathError::PolicyDenied(RouteOwner::Direct));
+
+        // Policy cut 2: Revoke the ONLY surviving relay association -> zero permitted
+        // survivors remain -> connection fenced with explicit FreshRecoveryNeed!
+        let final_cut = rig
+            .client_coord
+            .apply_policy_cut(PolicyCut::RevokeRelayAssociation { association_id: 77 })
+            .await
+            .unwrap();
+        let need = final_cut
+            .fresh_recovery
+            .expect("revoking last surviving route must require fresh recovery");
+        assert_eq!(need.reason, FreshRecoveryReason::AllRoutesPolicyRevoked);
+        assert!(need.retry_fresh_connection_permitted);
+        assert!(
+            rig.service.wait_producer_exit(Duration::from_secs(2)).await,
+            "old server producer must exit promptly once connection is fenced"
+        );
+        drop(rig);
+
+        // --- Independent Direct survival under DisableRelay + terminal PeerRemoved ---
+        let relay = RouteOwner::Relay {
+            association_id: 88,
+            generation: 1,
+        };
+        let mut rig2 =
+            LiveH3MultipathRig::start(3, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+        let (relay_route, relay_path) = rig2
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig2.router.addr(1)))
+            .await
+            .unwrap();
+        rig2.client_coord.promote_route(relay_route).await.unwrap();
+        wait_async_until(Duration::from_secs(2), || {
+            let sc = rig2.server_coord.clone();
+            async move { sc.snapshot().await.unwrap().active_primary == Some(relay_path) }
+        })
+        .await;
+        rig2.read_next_revisions(3, Duration::from_secs(2)).await;
+
+        // DisableRelay revokes Relay Path 1 immediately while Direct Path 0 survives!
+        let cut = rig2
+            .client_coord
+            .apply_policy_cut(PolicyCut::DisableRelay)
+            .await
+            .unwrap();
+        assert!(cut.revoked_paths.contains(&relay_path));
+        assert_eq!(cut.active_primary, Some(PathId::ZERO));
+        assert!(cut.fresh_recovery.is_none());
+        let _ = rig2
+            .server_coord
+            .apply_policy_cut(PolicyCut::DisableRelay)
+            .await
+            .unwrap();
+
+        let frames_before = rig2.server_stream_frames(PathId::ZERO);
+        rig2.read_next_revisions(4, Duration::from_secs(2)).await;
+        assert!(rig2.server_stream_frames(PathId::ZERO) > frames_before);
+
+        // PeerRemoved immediately terminates the connection even with healthy Direct Path 0!
+        let removed = rig2
+            .server_coord
+            .apply_policy_cut(PolicyCut::PeerRemoved)
+            .await
+            .unwrap();
+        let need = removed
+            .fresh_recovery
+            .expect("PeerRemoved must terminate connection");
+        assert_eq!(need.reason, FreshRecoveryReason::PeerRemoved);
+        assert!(!need.retry_fresh_connection_permitted);
+        assert!(
+            rig2.service
+                .wait_producer_exit(Duration::from_secs(2))
+                .await
+        );
+        drop(rig2);
+
+        // --- ServingShutdown terminates immediately even with healthy survivors ---
+        let rig3 =
+            LiveH3MultipathRig::start(2, fast_config(4), RouteOwner::Direct, &[(1, relay)]).await;
+        let _ = rig3
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig3.router.addr(1)))
+            .await
+            .unwrap();
+        let shutdown = rig3
+            .server_coord
+            .apply_policy_cut(PolicyCut::ServingShutdown)
+            .await
+            .unwrap();
+        let need = shutdown
+            .fresh_recovery
+            .expect("ServingShutdown must terminate connection");
+        assert_eq!(need.reason, FreshRecoveryReason::ServingShutdown);
+        assert!(!need.retry_fresh_connection_permitted);
+        assert!(
+            rig3.service
+                .wait_producer_exit(Duration::from_secs(2))
+                .await
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance checks 2 & 3:
+/// - Loss of all routes with no replacement credit automatically emits
+///   `MultipathEvent::FreshRecoveryRequired(AllRoutesLostNoCredit)` on silence detection
+///   and fences the connection so a caller knows fresh recovery is required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loss_of_all_routes_with_no_replacement_credit_emits_fresh_recovery() {
+    timeout(TEST_TIMEOUT, async {
+        // 2-slot connection: Path 0 (Direct) + Path 1 (Relay) -> 0 replacement credit left.
+        let relay = RouteOwner::Relay {
+            association_id: 99,
+            generation: 1,
+        };
+        let rig =
+            LiveH3MultipathRig::start(2, fast_config(2), RouteOwner::Direct, &[(1, relay)]).await;
+
+        let (_standby_route, standby_path) = rig
+            .client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(standby_path, pid(1));
+
+        let cap = rig.client_conn.multipath_capacity().unwrap();
+        assert_eq!(cap.remaining_path_ids, 0);
+        assert_eq!(cap.usable_replacement_paths, 0);
+
+        let mut events = rig.client_coord.subscribe_events();
+
+        // Cut BOTH routes silently without calling open_replacement: silence detection
+        // fails over from Path 0 -> Path 1, detects Path 1 is also silent with 0 spare
+        // credit, and explicitly emits FreshRecoveryRequired!
+        rig.router.cut_both(0);
+        rig.router.cut_both(1);
+
+        let need = loop {
+            match timeout(Duration::from_secs(3), events.recv())
+                .await
+                .expect("timed out waiting for FreshRecoveryRequired event")
+            {
+                Ok(MultipathEvent::FreshRecoveryRequired(need)) => break need,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    break rig
+                        .client_coord
+                        .snapshot()
+                        .await
+                        .unwrap()
+                        .fresh_recovery
+                        .expect("fresh_recovery must be recorded");
+                }
+            }
+        };
+
+        assert_eq!(need.connection_stable_id, rig.client_conn.stable_id());
+        assert!(need.retry_fresh_connection_permitted);
+        assert_eq!(
+            need.reason,
+            FreshRecoveryReason::AllRoutesLostNoCredit {
+                last_open_error: Some(PathError::MaxPathIdReached),
+            }
+        );
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance check 2:
+/// - Even when the server has revoked a route class or advanced a relay generation
+///   before the client learns of it, the server rejects the newly opened path on
+///   validation (`PATH_ABANDON`), never schedules data on it, and retains the HTTP/3
+///   stream on the permitted Direct survivor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_enforces_policy_and_rejects_stale_relay_generation_opened_by_client() {
+    timeout(TEST_TIMEOUT, async {
+        let relay_g1 = RouteOwner::Relay {
+            association_id: 55,
+            generation: 1,
+        };
+        let mut rig = LiveH3MultipathRig::start(
+            3,
+            fast_config(4),
+            RouteOwner::Direct,
+            &[(1, relay_g1), (2, RouteOwner::PunchedDirect)],
+        )
+        .await;
+
+        // Server supersedes generation 1 -> minimum generation 2 (client still allows gen 1).
+        let server_cut = rig
+            .server_coord
+            .apply_policy_cut(PolicyCut::SupersedeRelayGeneration {
+                association_id: 55,
+                min_generation: 2,
+            })
+            .await
+            .unwrap();
+        assert!(server_cut.fresh_recovery.is_none());
+
+        // Client attempts to open stale relay generation 1 on slot 1.
+        let (stale_route, stale_path) = rig
+            .client_coord
+            .open_standby(RouteDescriptor::from_remote(relay_g1, rig.router.addr(1)))
+            .await
+            .unwrap();
+        assert_eq!(stale_path, pid(1));
+
+        // Server rejects it with PATH_ABANDON so client validation fails cleanly.
+        let err = rig
+            .client_coord
+            .wait_validated_both_ends(stale_route)
+            .await
+            .expect_err("server must reject stale relay generation opened by client");
+        assert!(matches!(err, MultipathError::ValidationFailed { .. }));
+
+        // Server never sent STREAM frames on the rejected path, and Direct Path 0 keeps
+        // carrying the exact same HTTP/3 stream.
+        assert_eq!(rig.server_stream_frames(pid(1)), 0);
+        assert_eq!(
+            rig.server_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        rig.read_next_revisions(4, Duration::from_secs(2)).await;
+
+        // Credit replenished after server rejected & abandoned Path 1!
+        wait_until(Duration::from_secs(3), || {
+            rig.client_conn.multipath_capacity().is_some_and(|c| {
+                c.effective_max_path_id >= pid(4)
+                    && c.usable_replacement_paths >= 1
+                    && c.next_path_has_remote_cid
+            })
+        })
+        .await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Acceptance check 1:
+/// - Explicitly distinguishes raw path-ID headroom (`remaining_path_ids`) from usable
+///   replacement capacity (`usable_replacement_paths`, `next_path_has_remote_cid`) when
+///   peer `PATH_NEW_CONNECTION_ID` frames have not arrived yet.
+#[test]
+fn peer_cid_exhaustion_is_distinguished_from_path_id_capacity() {
+    use bytes::BytesMut;
+    use noq_proto::{
+        Endpoint as ProtoEndpoint, EndpointConfig as ProtoEndpointConfig, FourTuple,
+        PathError as ProtoPathError, PathId as ProtoPathId, PathStatus as ProtoPathStatus,
+    };
+
+    let client_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x61; 32]);
+    let server_signer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x62; 32]);
+    let policy = QuicCipherSuitePolicy::Standard;
+    let mp = fast_config(4);
+
+    let mut server_transport = mp.build_server_transport();
+    server_transport
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+    let server_cfg = QuicTlsServerConfig::new(&server_signer, Arc::new(common::AllowAll), policy)
+        .unwrap()
+        .into_noq_server_config_with_transport(Some(Arc::new(server_transport)));
+
+    let mut client_transport = mp.build_client_transport();
+    client_transport
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+    let pinned =
+        QuicPinnedClient::new(server_signer.fingerprint(), &client_signer, None, policy).unwrap();
+    let (client_cfg, _verifier) = pinned
+        .for_attempt()
+        .unwrap()
+        .into_noq_client_config_with_transport(Some(Arc::new(client_transport)));
+
+    let mut client_ep = ProtoEndpoint::new(Arc::new(ProtoEndpointConfig::default()), None, true);
+    let mut server_ep = ProtoEndpoint::new(
+        Arc::new(ProtoEndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        true,
+    );
+
+    let client_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let server_addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+    let alt_server_addr: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+    let mut now = Instant::now();
+
+    let (client_ch, mut client_conn) = client_ep
+        .connect(now, client_cfg, server_addr, SERVING_IDENTITY_NAME)
+        .unwrap();
+    let mut server_ch = None;
+    let mut server_conn: Option<noq_proto::Connection> = None;
+
+    // Drive handshake until client sees multipath negotiated, holding the server's
+    // post-handshake 1-RTT packet carrying PATH_NEW_CONNECTION_ID frames!
+    let mut held_server_1rtt: Vec<Vec<u8>> = Vec::new();
+    let mut buf = Vec::new();
+    let mut resp_buf = Vec::new();
+    for _ in 0..80 {
+        while let Some(tx) = client_conn.poll_transmit(now, std::num::NonZeroUsize::MIN, &mut buf) {
+            let datagram = buf.split_off(0);
+            if let Some(ev) = server_ep.handle(
+                now,
+                FourTuple::from_remote(client_addr),
+                tx.ecn,
+                BytesMut::from(datagram.as_slice()),
+                &mut resp_buf,
+            ) {
+                match ev {
+                    noq_proto::DatagramEvent::NewConnection(incoming) => {
+                        let (ch, conn) = server_ep
+                            .accept(incoming, now, &mut resp_buf, None)
+                            .unwrap();
+                        server_ch = Some(ch);
+                        server_conn = Some(conn);
+                    }
+                    noq_proto::DatagramEvent::ConnectionEvent(_, ce) => {
+                        server_conn.as_mut().unwrap().handle_event(ce);
+                    }
+                    noq_proto::DatagramEvent::Response(_) => {}
+                }
+            }
+        }
+        while let Some(ev) = client_conn.poll_endpoint_events() {
+            if let Some(ce) = client_ep.handle_event(client_ch, ev) {
+                client_conn.handle_event(ce);
+            }
+        }
+        if let (Some(sch), Some(sconn)) = (server_ch, server_conn.as_mut()) {
+            while let Some(ev) = sconn.poll_endpoint_events() {
+                if let Some(ce) = server_ep.handle_event(sch, ev) {
+                    sconn.handle_event(ce);
+                }
+            }
+            while let Some(tx) = sconn.poll_transmit(now, std::num::NonZeroUsize::MIN, &mut buf) {
+                let datagram = buf.split_off(0);
+                // Once client already has multipath negotiated, hold server's 1-RTT
+                // PATH_NEW_CONNECTION_ID packets to inspect the no-CID state!
+                if client_conn.is_multipath_negotiated() {
+                    held_server_1rtt.push(datagram);
+                } else if let Some(noq_proto::DatagramEvent::ConnectionEvent(_, ce)) = client_ep
+                    .handle(
+                        now,
+                        FourTuple::from_remote(server_addr),
+                        tx.ecn,
+                        BytesMut::from(datagram.as_slice()),
+                        &mut resp_buf,
+                    )
+                {
+                    client_conn.handle_event(ce);
+                }
+            }
+            while let Some(ev) = sconn.poll_endpoint_events() {
+                if let Some(ce) = server_ep.handle_event(sch, ev) {
+                    sconn.handle_event(ce);
+                }
+            }
+        }
+        if client_conn.is_multipath_negotiated() && !held_server_1rtt.is_empty() {
+            break;
+        }
+        now += Duration::from_millis(2);
+    }
+
+    assert!(client_conn.is_multipath_negotiated());
+    let cap_before_cids = client_conn.multipath_capacity().unwrap();
+    assert_eq!(cap_before_cids.remaining_path_ids, 3);
+    assert_eq!(
+        cap_before_cids.usable_replacement_paths, 0,
+        "must report 0 usable replacement paths before peer CIDs arrive"
+    );
+    assert!(!cap_before_cids.next_path_has_remote_cid);
+    assert_eq!(
+        client_conn.open_path(
+            FourTuple::from_remote(alt_server_addr),
+            ProtoPathStatus::Backup,
+            now
+        ),
+        Err(ProtoPathError::RemoteCidsExhausted)
+    );
+
+    // Deliver the held PATH_NEW_CONNECTION_ID datagrams -> usable_replacement_paths jumps
+    // from 0 to 3 and open_path now succeeds!
+    for datagram in held_server_1rtt {
+        if let Some(noq_proto::DatagramEvent::ConnectionEvent(_, ce)) = client_ep.handle(
+            now,
+            FourTuple::from_remote(server_addr),
+            None,
+            BytesMut::from(datagram.as_slice()),
+            &mut resp_buf,
+        ) {
+            client_conn.handle_event(ce);
+        }
+    }
+    let cap_after_cids = client_conn.multipath_capacity().unwrap();
+    assert_eq!(cap_after_cids.remaining_path_ids, 3);
+    assert_eq!(cap_after_cids.usable_replacement_paths, 3);
+    assert!(cap_after_cids.next_path_has_remote_cid);
+    assert_eq!(
+        client_conn
+            .open_path(
+                FourTuple::from_remote(alt_server_addr),
+                ProtoPathStatus::Backup,
+                now
+            )
+            .unwrap(),
+        ProtoPathId::from(1u32)
+    );
+}

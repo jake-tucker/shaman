@@ -224,6 +224,8 @@ pub(super) struct PathData {
     pub(super) total_sent: u64,
     /// Total size of all UDP datagrams received on this path
     pub(super) total_recvd: u64,
+    /// Number of valid on-path PATH_RESPONSE frames matched on this path
+    pub(super) on_path_responses: u64,
     /// The state of the MTU discovery process
     pub(super) mtud: MtuDiscovery,
     /// Packet number of the first packet sent after an RTT sample was collected on this path
@@ -333,6 +335,7 @@ impl PathData {
             validated: false,
             total_sent: 0,
             total_recvd: 0,
+            on_path_responses: 0,
             mtud: config
                 .mtu_discovery_config
                 .as_ref()
@@ -395,6 +398,7 @@ impl PathData {
             validated: false,
             total_sent: 0,
             total_recvd: 0,
+            on_path_responses: 0,
             mtud: prev.mtud.clone(),
             first_packet_after_rtt_sample: prev.first_packet_after_rtt_sample,
             in_flight: InFlight::new(),
@@ -1083,16 +1087,30 @@ pub(super) struct PathStatusState {
 }
 
 impl PathStatusState {
-    /// To be called on received PATH_STATUS_AVAILABLE/PATH_STATUS_BACKUP frames
-    pub(super) fn remote_update(&mut self, status: PathStatus, seq: VarInt) {
+    /// Creates a status state initialized to `local_status` with sequence number zero.
+    pub(super) fn with_initial(local_status: PathStatus) -> Self {
+        Self {
+            local_status,
+            local_seq: VarInt(0),
+            remote_status: None,
+        }
+    }
+
+    /// To be called on received PATH_STATUS_AVAILABLE/PATH_STATUS_BACKUP frames.
+    ///
+    /// Returns `true` when the update had a strictly newer sequence number than any
+    /// previously accepted update, and `false` when the frame was stale/reordered.
+    pub(super) fn remote_update(&mut self, status: PathStatus, seq: VarInt) -> bool {
         if self.remote_status.is_some_and(|(curr, _)| curr >= seq) {
-            return trace!(%seq, "ignoring path status update");
+            trace!(%seq, "ignoring path status update");
+            return false;
         }
 
         let prev = self.remote_status.replace((seq, status)).map(|(_, s)| s);
         if prev != Some(status) {
             debug!(?status, ?seq, "remote changed path status");
         }
+        true
     }
 
     /// Updates the local status
@@ -1107,9 +1125,71 @@ impl PathStatusState {
         Some(core::mem::replace(&mut self.local_status, status))
     }
 
+    /// Updates the local status and always advances `local_seq` so a fresh
+    /// `PATH_STATUS_AVAILABLE` or `PATH_STATUS_BACKUP` frame is emitted even when
+    /// confirming the current local status.
+    pub(super) fn announce(&mut self, status: PathStatus) -> PathStatus {
+        self.local_seq = self.local_seq.saturating_add(1u8);
+        core::mem::replace(&mut self.local_status, status)
+    }
+
     pub(crate) fn seq(&self) -> VarInt {
         self.local_seq
     }
+}
+
+/// Snapshot of a multipath-enabled connection's path-ID and peer-CID capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultipathCapacity {
+    /// Highest [`PathId`] permitted locally (sent in `initial_max_path_id` / `MAX_PATH_ID`).
+    pub local_max_path_id: PathId,
+    /// Highest [`PathId`] permitted by the peer (received in `initial_max_path_id` / `MAX_PATH_ID`).
+    pub remote_max_path_id: PathId,
+    /// Effective ceiling `min(local_max_path_id, remote_max_path_id)` for opening new paths.
+    pub effective_max_path_id: PathId,
+    /// Next [`PathId`] that [`super::Connection::open_path`] will allocate.
+    pub next_open_path_id: PathId,
+    /// Number of currently open (non-abandoned) paths.
+    pub open_paths: u32,
+    /// Number of currently open, validated paths.
+    pub validated_paths: u32,
+    /// Number of abandoned path IDs tracked by the connection.
+    pub abandoned_paths: u32,
+    /// Number of unused path IDs remaining in `next_open_path_id..=effective_max_path_id`.
+    pub remaining_path_ids: u32,
+    /// Number of unused path IDs in `next_open_path_id..=effective_max_path_id` that also have
+    /// at least one peer connection ID ready in `remote_cids`.
+    pub usable_replacement_paths: u32,
+    /// Whether `next_open_path_id` is within `effective_max_path_id` and has a peer CID ready.
+    pub next_path_has_remote_cid: bool,
+}
+
+/// Transport-level liveness and scheduling snapshot for a single path, independent of
+/// application output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathProgress {
+    /// Whether the path is currently validated on this endpoint.
+    pub validated: bool,
+    /// Whether the path has been abandoned on this endpoint.
+    pub abandoned: bool,
+    /// Local scheduling status of the path.
+    pub local_status: PathStatus,
+    /// Most recent peer-announced status of the path, if any.
+    pub remote_status: Option<PathStatus>,
+    /// Largest 1-RTT packet number acknowledged on this path.
+    pub largest_acked_packet: Option<u64>,
+    /// Next 1-RTT packet number to be sent on this path (equals total 1-RTT packets sent).
+    pub next_packet_number: u64,
+    /// Count of ack-eliciting packets currently in flight on this path.
+    pub in_flight_ack_eliciting: u64,
+    /// Number of UDP datagrams received on this path.
+    pub udp_rx_datagrams: u64,
+    /// Number of UDP datagrams transmitted on this path.
+    pub udp_tx_datagrams: u64,
+    /// Number of packets declared lost on this path.
+    pub lost_packets: u64,
+    /// Number of valid on-path `PATH_RESPONSE` frames received on this path.
+    pub on_path_responses: u64,
 }
 
 /// The QUIC-MULTIPATH path status

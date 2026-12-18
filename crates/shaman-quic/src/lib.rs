@@ -9,6 +9,7 @@ mod facts;
 pub mod h3_noq;
 pub mod http3;
 mod initial_retry;
+pub mod multipath;
 mod signing;
 mod tls;
 
@@ -31,6 +32,16 @@ pub use http3::{
 pub use initial_retry::{
     QUIC_V1_VERSION, interpret_quic_v1, quic_v1_initial_suite, quic_v1_retry_tag,
     verify_quic_v1_retry_tag,
+};
+pub use multipath::{
+    ClientMultipathCoordinator, ClientMultipathDriver, ClientMultipathHandle,
+    DEFAULT_PROBE_INTERVAL, DEFAULT_REVALIDATION_TIMEOUT, DEFAULT_SUSPECT_SILENCE_TIMEOUT,
+    DEFAULT_VALIDATION_TIMEOUT, FreshRecoveryNeed, FreshRecoveryReason,
+    MIN_CONCURRENT_MULTIPATH_PATHS, ManagedRouteSnapshot, MultipathConfig, MultipathConfigError,
+    MultipathError, MultipathEvent, MultipathSnapshot, MultipathTimings, PathRole, PolicyCut,
+    PolicyCutOutcome, PromotionReason, RESERVED_REPLACEMENT_PATHS, RetireReason, RouteDescriptor,
+    RouteId, RouteOwner, RoutePolicy, RoutePreference, ServerMultipathCoordinator,
+    ServerMultipathDriver, ServerMultipathHandle, ServerRouteRegistry,
 };
 pub use tls::{
     QuicCipherSuitePolicy, QuicHandshakeData, QuicOpeningFlightPadding, QuicPinnedClient,
