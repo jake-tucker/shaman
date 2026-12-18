@@ -70,8 +70,7 @@ async fn exercise() {
     let (fixture, dialer) =
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
-    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
-        .with_udp_check_interval(Duration::from_millis(300));
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
     let mut wait = packets.wait(&signer).await.unwrap();
     let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
