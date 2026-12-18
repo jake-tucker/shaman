@@ -175,7 +175,7 @@ jobs:
   release:
     name: Build for the phone
     runs-on: xcode-27
-    # The phone's core is size-optimised with fat LTO, and has never been built on this runner.
+    # The phone's core is size-optimised with thin LTO, and has never been built on this runner.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

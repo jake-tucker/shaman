@@ -335,13 +335,13 @@ inherits = "release"
 strip = true
 lto = "thin"
 
-# The thin Client's core as the device's static library, size-optimised as shipping iOS libraries are; built by
-# `scripts/build-ios-core.sh` alone. The Relay is never built with it, so `scripts/relay-changed.sh` leaves it out.
+# The thin Client's core as the device's static library, size-optimised with thin LTO across Cargo's default 16 codegen
+# units for faster device builds; built by `scripts/build-ios-core.sh` alone. The Relay is never built with it, so
+# `scripts/relay-changed.sh` leaves it out.
 [profile.size]
 inherits = "release"
 opt-level = "s"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 
 # Every test binary links the whole of Shaman, and with full debug information each came to about a gigabyte, so a build
 # spent much of its time writing them out. Line tables keep a panic's file and line; for a debugger's view of
