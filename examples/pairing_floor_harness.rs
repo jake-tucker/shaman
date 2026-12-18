@@ -62,6 +62,9 @@ use uuid::Uuid;
 const SYNTHETIC_ACP_ID: &str = "synthetic-acp";
 const DEFAULT_TIMEOUT_SECS: u64 = 90;
 
+#[path = "support/phase_3_verification.rs"]
+mod phase_3;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "pairing_floor_harness",
@@ -74,6 +77,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum HarnessCommand {
+    /// Exercise matching release executables with disposable relay shards.
+    Phase3 {
+        #[arg(long)]
+        current_bin: PathBuf,
+        #[arg(long)]
+        relay_bin: PathBuf,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+        runs: u32,
+        /// Also open enough simultaneous TCP sockets to trip the listener cap.
+        #[arg(long)]
+        capacity: bool,
+    },
     /// Run bidirectional cross-release Pairing compatibility checks (and
     /// optional preceding-floor refusal & trust-preserving healing checks).
     Run {
@@ -571,6 +586,12 @@ impl LoopbackApi {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        HarnessCommand::Phase3 {
+            current_bin,
+            relay_bin,
+            runs,
+            capacity,
+        } => phase_3::run(&current_bin, &relay_bin, runs, capacity).await,
         HarnessCommand::FakeAcpProvider => run_fake_acp_provider(),
         HarnessCommand::BuildFloor {
             slot,
