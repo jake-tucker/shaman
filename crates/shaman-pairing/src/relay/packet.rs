@@ -347,6 +347,11 @@ pub struct PacketLeg {
 }
 
 impl PacketLeg {
+    /// The proven relay for this lease, including after reproof.
+    pub fn relay_address(&self) -> &str {
+        &self.address
+    }
+
     /// Independent control of this socket only. A recovered socket starts
     /// on WebSocket and has its own handle and fresh grant.
     pub fn carrier(&self) -> PacketCarrier {

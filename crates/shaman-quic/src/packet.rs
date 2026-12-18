@@ -107,6 +107,7 @@ impl fmt::Debug for PacketRoutes {
 /// Dropping this lease fences both directions synchronously, before telling
 /// the owning scheduler. The packet pump owns the only datagram queues.
 pub struct PacketPath {
+    relay: String,
     routes: PacketRoutes,
     loss: tokio::sync::oneshot::Receiver<PacketLeg>,
     route: RouteDescriptor,
@@ -134,29 +135,6 @@ impl PacketPath {
         }
         *self = self.routes.insert(leg, Some(self))?;
         Ok(())
-    }
-
-    /// Keep an initial relay path alive for its carrier. Only transport loss
-    /// yields a leg. A policy cut drops the sender and cannot be recovered.
-    pub(crate) async fn maintain_primary(mut self, paths: ClientPaths) {
-        while let Ok(lost) = (&mut self.loss).await {
-            if paths.handle.paused.load(Ordering::Acquire) {
-                return;
-            }
-            let Ok(leg) = lost.reprove().await else {
-                return;
-            };
-            if self.replace(leg).is_err() {
-                return;
-            }
-            let promoted = paths.handle.observed.borrow().relay_primary;
-            let Ok((id, _)) = paths.open_replacement(&self, promoted).await else {
-                return;
-            };
-            if paths.handle.wait_validated_both_ends(id).await.is_err() {
-                return;
-            }
-        }
     }
 
     /// Drive one serving lease until policy cut, release, or loss without
@@ -400,6 +378,7 @@ impl PacketRoutes {
             self.detach(&mut table, addr);
         }
         let (lost, loss) = tokio::sync::oneshot::channel();
+        let relay = leg.relay_address().to_owned();
         table.entries.insert(
             remote,
             Entry {
@@ -413,6 +392,7 @@ impl PacketRoutes {
         );
         signal.wake();
         Ok(PacketPath {
+            relay,
             routes: self.clone(),
             association,
             loss,

@@ -1,14 +1,19 @@
-//! One owner per direct connection. A change of viewer never transfers
+//! One owner per packet connection. A change of viewer never transfers
 //! subscription ownership. Only the multipath coordinator changes schedulers.
 use super::{ClientPaths, PacketPath};
 use shaman_pairing::{PacketDemand, Wanted};
 use tokio::sync::watch;
 
-fn notify(demand: &PacketDemand) {
+fn notify(demand: &Option<PacketDemand>) {
+    let Some(demand) = demand else { return };
     demand.changes.send_modify(|n| *n = n.wrapping_add(1));
 }
 
-fn permitted(demand: &PacketDemand, addr: &str, promoted: bool) -> bool {
+fn permitted(demand: &Option<PacketDemand>, addr: &str, promoted: bool) -> bool {
+    // A relay dial owns its primary before the first viewing report.
+    let Some(demand) = demand else {
+        return promoted;
+    };
     (promoted || (demand.foreground && demand.viewing))
         && demand.relay.as_deref() == Some(addr)
         && demand.ways.packet_login(addr)
@@ -27,39 +32,44 @@ async fn prepare(paths: &ClientPaths, demand: &PacketDemand, relay: String) -> O
     paths.install(leg).await.ok()
 }
 
-pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiver<PacketDemand>) {
+pub(crate) async fn follow_viewing(
+    paths: ClientPaths,
+    mut demand: watch::Receiver<Option<PacketDemand>>,
+    mut lease: Option<PacketPath>,
+) {
     let mut observed = paths.handle.observed.clone();
-    let mut lease: Option<(String, PacketPath)> = None;
-    let mut network = demand.borrow().network;
+    let mut network = None;
     loop {
         let current = demand.borrow_and_update().clone();
         let promoted = observed.borrow_and_update().relay_primary;
-        let viewing = current.viewing && current.foreground;
+        let viewing = current.as_ref().is_some_and(|d| d.viewing && d.foreground);
         if lease
             .as_ref()
-            .is_some_and(|(addr, _)| !permitted(&current, addr, promoted))
+            .is_some_and(|path| !permitted(&current, &path.relay, promoted))
         {
             lease = None;
+            notify(&current);
         }
-        if network != current.network {
-            network = current.network;
-            if current.foreground
-                && let Ok(snapshot) = paths.handle.snapshot().await
+        if let Some(report) = &current
+            && network
+                .replace(report.network)
+                .is_some_and(|old| old != report.network)
+            && report.foreground
+            && let Ok(snapshot) = paths.handle.snapshot().await
+        {
+            if let Some(id) = snapshot.active_primary {
+                let _ = paths.handle.mark_path_doubtful(id).await;
+            }
+            if promoted
+                && viewing
+                && let Some(direct) = snapshot
+                    .routes
+                    .iter()
+                    .find(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
             {
-                if let Some(id) = snapshot.active_primary {
-                    let _ = paths.handle.mark_path_doubtful(id).await;
-                }
-                if promoted
-                    && viewing
-                    && let Some(direct) = snapshot
-                        .routes
-                        .iter()
-                        .find(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
-                {
-                    tokio::select! {
-                        _ = paths.handle.revalidate_and_switch_back(direct.route_id) => {},
-                        changed = demand.changed() => if changed.is_err() { return; } else { continue; }
-                    }
+                tokio::select! {
+                    _ = paths.handle.revalidate_and_switch_back(direct.route_id) => {},
+                    changed = demand.changed() => if changed.is_err() { return; } else { continue; }
                 }
             }
         }
@@ -67,23 +77,28 @@ pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiv
             && !promoted
             && lease.is_none()
             && !paths.has_validated_backup()
-            && let Some(addr) = current.relay.clone()
+            && let Some(report) = &current
+            && let Some(addr) = report.relay.clone()
         {
             tokio::select! {
                 biased;
                 changed = demand.changed() => if changed.is_err() { return; } else { continue; },
-                result = prepare(&paths, &current, addr.clone()) => {
-                    lease = result.map(|path| (addr,path));
-                }
+                result = prepare(&paths, report, addr) => lease = result,
             }
         }
         let loss = async {
             match &mut lease {
-                Some((_, path)) => (&mut path.loss).await.ok(),
+                Some(path) => (&mut path.loss).await.ok(),
                 None => std::future::pending().await,
             }
         };
         tokio::select! {
+            biased;
+            changed = demand.changed() => if changed.is_err() { return; },
+            changed = observed.changed() => {
+                if changed.is_err() { return; }
+                notify(&current);
+            },
             lost = loss => {
                 notify(&current);
                 // Keep ownership across the fresh proof. An explicit close
@@ -93,13 +108,20 @@ pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiv
                     if demand.changed().await.is_err() { return; }
                     continue;
                 };
-                let (addr, mut path) = lease.take().unwrap();
-                if current.foreground {
+                let mut path = lease.take().unwrap();
+                let addr = path.relay.clone();
+                if current.as_ref().is_none_or(|d| d.foreground) {
                     let recover = async {
                         let leg = lost.reprove().await.ok()?;
                         path.replace(leg).ok()?;
-                        let (id,_) = paths.open_replacement(&path, promoted).await.ok()?;
-                        paths.handle.wait_validated_both_ends(id).await.ok()?;
+                        if paths.handle.observed.borrow().relay_primary {
+                            let (id,_) = paths.open_replacement(&path, true).await.ok()?;
+                            paths.handle.wait_validated_both_ends(id).await.ok()?;
+                        } else {
+                            // A recovered standby is speculative. Never spend
+                            // the replacement credit while direct carries work.
+                            paths.validate(&path).await.ok()?;
+                        }
                         Some(path)
                     };
                     // Reproof consumes a single-use credential. Keep polling the
@@ -111,23 +133,22 @@ pub(crate) async fn follow_viewing(paths: ClientPaths, mut demand: watch::Receiv
                             biased;
                             changed = demand.changed() => {
                                 if changed.is_err() { return; }
-                                let latest = demand.borrow();
-                                if !latest.foreground || !permitted(&latest, &addr, promoted) {
-                                    break;
-                                }
+                            },
+                            changed = observed.changed() => {
+                                if changed.is_err() { return; }
+                                notify(&demand.borrow());
                             },
                             recovered = &mut recover => {
-                                lease = recovered.map(|path| (addr, path));
+                                lease = recovered;
                                 break;
                             },
                         }
+                        let latest = demand.borrow();
+                        if latest.as_ref().is_some_and(|d| !d.foreground) || !permitted(&latest, &addr, observed.borrow().relay_primary) {
+                                break;
+                        }
                     }
                 }
-            },
-            changed = demand.changed() => if changed.is_err() { return; },
-            changed = observed.changed() => {
-                if changed.is_err() { return; }
-                notify(&current);
             },
         }
     }

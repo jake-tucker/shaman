@@ -2,12 +2,20 @@
 use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn packet_pairing_enrolment_health_and_stream_handoff() {
-    timeout(Duration::from_secs(20), packet_application())
+    timeout(Duration::from_secs(20), packet_application(false))
         .await
         .unwrap();
 }
 
-async fn packet_application() {
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_shutdown() {
+    timeout(Duration::from_secs(12), packet_application(true))
+        .await
+        .unwrap();
+}
+
+async fn packet_application(_relay_start: bool) {
     use super::packet_fixture::PacketFixture;
     use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
     use shaman_quic::{MultipathConfig, packet::shared::SharedSockets};
@@ -173,6 +181,173 @@ async fn packet_application() {
         .await
         .unwrap();
     assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+    #[cfg(feature = "test-support")]
+    if _relay_start {
+        use shaman_pairing::{CustomCarrier, PacketDemand, TransportFeature, TransportSupport};
+        use shaman_quic::packet::shared::probes::ProbeTimings;
+        let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), b);
+        let server = a.server().unwrap();
+        let joins = Arc::new(TestJoins {
+            proxy: Mutex::new(None),
+            peer: peer.clone(),
+            packets: Mutex::new(None),
+            attempts: AtomicUsize::new(0),
+        });
+        let mut demand = PacketDemand {
+            relay: Some(address.clone()),
+            ways: joins.clone(),
+            server: harness.server_pin,
+            viewing: true,
+            foreground: true,
+            network: 1,
+            changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+        };
+        carrier.set_packet_demand(demand.clone());
+        let mut status = demand.changes.subscribe();
+        let timing = ProbeTimings {
+            window: Duration::from_millis(400),
+            pace: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let make_server = || {
+            servers
+                .probes(peer.fingerprint(), harness.server_pin, || true)
+                .with_timings(timing)
+                .unwrap()
+        };
+        let old = Arc::new(Mutex::new(make_server()));
+        server.attach_probes(&old).unwrap();
+        let owner = Arc::new(Mutex::new(make_server()));
+        server
+            .attach_probes(&owner)
+            .expect("network owner can be replaced");
+        let now = std::time::Instant::now();
+        assert!(!old.lock().unwrap().stage_test_loopback(&server_port, now));
+        assert!(owner.lock().unwrap().stage_test_loopback(&server_port, now));
+        harness
+            .seam
+            .set_staged_transport_support(TransportSupport::from_features([
+                TransportFeature::DirectProbes,
+            ]));
+        let mut tasks = tokio::task::JoinSet::new();
+        let (to_server, server_rx) = tokio::sync::mpsc::channel(16);
+        let scheduler = server.clone();
+        let responder = owner.clone();
+        tasks.spawn(async move {
+            scheduler.respond(responder, server_rx).await;
+        });
+        let prepare = || {
+            let mut probes = clients
+                .probes(peer.fingerprint(), harness.server_pin, || true)
+                .with_timings(timing)
+                .unwrap();
+            assert!(probes.stage_test_loopback(&_client_port, std::time::Instant::now()));
+            probes
+        };
+        let (blocked, lost) = tokio::sync::mpsc::channel(16);
+        let (to_client, inbox) = tokio::sync::mpsc::channel(16);
+        let (first, initial) = tokio::sync::oneshot::channel();
+        let (next, fresh) = tokio::sync::oneshot::channel();
+        assert!(first.send((prepare(), lost)).is_ok());
+        let mut prepared = [initial, fresh].into_iter();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        assert!(carrier.start_traversal(timing, move |network| {
+            assert_eq!(count.fetch_add(1, Ordering::Relaxed) as u64 + 1, network);
+            let entry = prepared.next();
+            async move { entry?.await.ok() }
+        }));
+        // A real offer succeeded. Drop the probe traffic until both windows
+        // expire. The server must accept fresh reflection on the same pairing.
+        let first = server_port.recv().await.unwrap();
+        assert_eq!(first.kind, shaman_quic::packet::shared::Kind::Probe);
+        blocked.closed().await;
+        assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
+        assert!(matches!(
+            conn.check_health().await.unwrap(),
+            H3HealthCheckOutcome::Compatible(_)
+        ));
+        timeout(Duration::from_secs(1), async {
+            while !owner
+                .lock()
+                .unwrap()
+                .stage_test_loopback(&server_port, std::time::Instant::now())
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a failed attempt must not impose the caller's five minute cooldown");
+        demand.network += 1;
+        carrier.set_packet_demand(demand.clone());
+        assert!(next.send((prepare(), inbox)).is_ok());
+        for (mut port, tx) in [(server_port, to_server), (_client_port, to_client)] {
+            tasks.spawn(async move {
+                while let Some(packet) = port.recv().await {
+                    let _ = tx.try_send(packet);
+                }
+            });
+        }
+        timeout(Duration::from_secs(2), async {
+            while !carrier.has_validated_backup() || !server.primary().borrow().is_punched_direct()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("second network punches through the original relay pairing");
+        timeout(Duration::from_secs(1), status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
+        let mut lease = a;
+        // Foreground idle and Low Data Mode both withdraw viewing demand.
+        for (foreground, viewing, login) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, false),
+        ] {
+            carrier.set_packet_demand(PacketDemand {
+                foreground,
+                viewing,
+                relay: login.then(|| address.clone()),
+                ..demand.clone()
+            });
+            while carrier.has_validated_backup() {
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert!(matches!(
+                conn.check_health().await.unwrap(),
+                H3HealthCheckOutcome::Compatible(_)
+            ));
+            drop(lease);
+            carrier.set_packet_demand(demand.clone());
+            lease = serving
+                .accept_demand(&packets, &signer, wait.reach().await.unwrap())
+                .await
+                .unwrap();
+            while !carrier.has_validated_backup() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert!(server.primary().borrow().is_punched_direct());
+        harness
+            .mutate_setting(SettingMutation::ServingEnabled { value: Some(false) })
+            .await;
+        timeout(Duration::from_secs(2), conn.quic_connection().closed())
+            .await
+            .expect("serving shutdown ends the punched pairing");
+        drop((lease, carrier, tasks, wait));
+        handle.shutdown_abrupt().await;
+        listener.abort();
+        relay.shutdown().await.unwrap();
+        harness.shutdown().await;
+        return;
+    }
     // Keep a second, independently authenticated connection for the
     // revocation check. Both share the same pair of noq endpoints.
     let probe = conn;
@@ -462,7 +637,7 @@ async fn packet_application() {
     checkpoint("returned-direct", available).await;
 
     #[cfg(feature = "test-support")]
-    let _dispatch = {
+    let (_dispatch, probe_owner, reflection) = {
         use shaman_pairing::{TransportFeature, TransportSupport};
         use shaman_quic::packet::shared::{Port, probes::ProbeTimings};
         let mut tasks = tokio::task::JoinSet::new();
@@ -480,14 +655,17 @@ async fn packet_application() {
         assert!(responder.stage_test_loopback(&server_port, now));
         let owner = Arc::new(Mutex::new(responder));
         server.attach_probes(&owner).unwrap();
+        let reflection = server_port
+            .test_reflection("192.0.2.5:4001".parse().unwrap(), now)
+            .unwrap();
         let input = dispatch(server_port);
         let mut caller = clients.probes(peer.fingerprint(), harness.server_pin, || true);
         assert!(caller.stage_test_loopback(&_client_port, now));
         let mut prepared = Some((caller, dispatch(_client_port)));
         let scheduler = server.clone();
+        let responder = owner.clone();
         tasks.spawn(async move {
-            let _keep = owner;
-            scheduler.respond(input).await;
+            scheduler.respond(responder, input).await;
         });
         harness
             .seam
@@ -545,7 +723,7 @@ async fn packet_application() {
         checkpoint("advertising-off", std::time::Instant::now()).await;
         assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
         assert!(carrier.has_validated_backup());
-        tasks
+        (tasks, owner, reflection)
     };
     carrier.set_packet_demand(PacketDemand {
         viewing: false,
@@ -596,11 +774,16 @@ async fn packet_application() {
         .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
         .unwrap();
     let path = route.path_id;
-    assert_eq!(carrier.retire_direct().as_deref(), Some(address.as_str()));
-    while server.snapshot().await.unwrap().active_primary != Some(path) {
-        sleep(Duration::from_millis(5)).await;
+    #[cfg(feature = "test-support")]
+    {
+        assert!(server.primary().borrow().is_punched_direct());
+        assert!(
+            probe_owner
+                .lock()
+                .unwrap()
+                .stage(reflection, std::time::Instant::now())
+        );
     }
-    forward.abort();
     // Exercise the actual serving binder, including its continuing peer cut
     // after the direct listener has gone away.
     let mut changes = server.subscribe_events();
@@ -617,6 +800,38 @@ async fn packet_application() {
         }
     }
     assert_eq!(server.snapshot().await.unwrap().active_primary, Some(path));
+    #[cfg(feature = "test-support")]
+    {
+        assert!(server.probe_owner().is_none());
+        let request = shaman_pairing::probes::ProbeOffer {
+            attempt: [3; 16],
+            ready: true,
+            lifetime_ms: shaman_pairing::probes::LIFETIME_MS,
+            ipv4: Some("127.0.0.1:4002".parse().unwrap()),
+            ipv6: None,
+        };
+        assert!(
+            probe_owner
+                .lock()
+                .unwrap()
+                .accept(request, std::time::Instant::now(), || true)
+                .is_none()
+        );
+        let fresh = Arc::new(Mutex::new(servers.probes(
+            peer.fingerprint(),
+            harness.server_pin,
+            || true,
+        )));
+        assert!(server.attach_probes(&fresh).is_none());
+    }
+    timeout(Duration::from_secs(2), async {
+        while paths.handle.snapshot().await.unwrap().active_primary != Some(path) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the client follows the listener cut onto the surviving relay");
+    forward.abort();
     let cut = paths.handle.snapshot().await.unwrap();
     assert_eq!(cut.active_primary, Some(path));
     assert!(cut.fresh_recovery.is_none());

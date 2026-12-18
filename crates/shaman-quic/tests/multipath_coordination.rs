@@ -2621,3 +2621,44 @@ async fn cut_during_promotion(initial: RouteOwner, candidate: RouteOwner, policy
     .await
     .unwrap();
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn punch_protects_the_last_replacement_credit_on_a_working_relay() {
+    timeout(TEST_TIMEOUT, async {
+        let relay = RouteOwner::Relay {
+            association_id: 157,
+            generation: 1,
+        };
+        let mut rig =
+            LiveH3MultipathRig::start(2, fast_config(2), relay, &[(1, RouteOwner::PunchedDirect)])
+                .await;
+        let err = rig
+            .client_coord
+            .test_punch(rig.router.addr(1))
+            .await
+            .unwrap_err();
+        match err {
+            MultipathError::ReservedSpareProtected {
+                reserved_spare_paths,
+                capacity,
+            } => {
+                assert_eq!(reserved_spare_paths, 1);
+                assert_eq!(capacity.usable_replacement_paths, 1);
+            }
+            other => panic!("expected reserved spare protection, got {other:?}"),
+        }
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+        for snapshot in [
+            rig.client_coord.snapshot().await.unwrap(),
+            rig.server_coord.snapshot().await.unwrap(),
+        ] {
+            assert_eq!(snapshot.active_primary, Some(PathId::ZERO));
+            assert_eq!(snapshot.routes.len(), 1);
+            assert_eq!(snapshot.routes[0].owner, relay);
+            assert!(snapshot.fresh_recovery.is_none());
+        }
+    })
+    .await
+    .unwrap();
+}

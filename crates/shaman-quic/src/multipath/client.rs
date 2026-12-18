@@ -110,7 +110,7 @@ pub struct ClientMultipathHandle {
 impl ClientMultipathHandle {
     /// Opens a standby candidate path in [`PathStatus::Backup`] without disturbing the
     /// current primary path. Refuses to consume [`MultipathConfig::reserved_spare_paths`]
-    /// while healthy survivors exist.
+    /// while validated, permitted survivors exist.
     pub async fn open_standby(
         &self,
         route: RouteDescriptor,
@@ -139,6 +139,11 @@ impl ClientMultipathHandle {
         let route = RouteDescriptor::from_remote(RouteOwner::PunchedDirect, remote);
         let (id, _) = self.open_route(route, true, false, Some(guard)).await?;
         self.wait_validated_both_ends(id).await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn test_punch(&self, remote: std::net::SocketAddr) -> Result<PathId, MultipathError> {
+        self.punch(remote, Box::new(|| true)).await
     }
 
     async fn open_route(
@@ -514,37 +519,7 @@ impl ClientMultipathDriver {
         let mut conn_closed = false;
 
         loop {
-            let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
-            let relay = self.routes.values().find(|e| {
-                self.fresh_recovery.is_none()
-                    && e.meta.owner.is_relay()
-                    && if relay_primary {
-                        // Outstanding data on a newly promoted primary can be
-                        // awaiting its first ACK while both schedulers switch.
-                        Some(e.meta.path_id) == self.active_primary
-                            && e.is_validated_permitted_survivor()
-                    } else {
-                        e.meta.role == PathRole::Standby && e.is_healthy_survivor()
-                    }
-            });
-            let punch_from = relay
-                .filter(|_| relay_primary && self.policy.is_permitted(RouteOwner::PunchedDirect))
-                .map(|e| e.meta.owner);
-            let backup = relay.filter(|_| !relay_primary).map(|e| e.meta.owner);
-            let backup_response = relay.and_then(|e| Some((e.meta.owner, e.standby_response?)));
-            self.observed.send_if_modified(|old| {
-                // Updating transport evidence alone need not wake the UI.
-                let changed = old.punch_from != punch_from
-                    || old.relay_primary != relay_primary
-                    || old.backup != backup;
-                *old = PacketStatus {
-                    relay_primary,
-                    punch_from,
-                    backup,
-                    backup_response,
-                };
-                changed
-            });
+            self.publish_status();
             if conn_closed {
                 match self.cmd_rx.recv().await {
                     Some(ClientCommand::Snapshot { reply }) => {
@@ -704,6 +679,40 @@ impl ClientMultipathDriver {
         id
     }
 
+    fn publish_status(&self) {
+        let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
+        let relay = self.routes.values().find(|e| {
+            self.fresh_recovery.is_none()
+                && e.meta.owner.is_relay()
+                && if relay_primary {
+                    // Outstanding data on a newly promoted primary can be
+                    // awaiting its first ACK while both schedulers switch.
+                    Some(e.meta.path_id) == self.active_primary
+                        && e.is_validated_permitted_survivor()
+                } else {
+                    e.meta.role == PathRole::Standby && e.is_healthy_survivor()
+                }
+        });
+        let punch_from = relay
+            .filter(|_| relay_primary && self.policy.is_permitted(RouteOwner::PunchedDirect))
+            .map(|e| e.meta.owner);
+        let backup = relay.filter(|_| !relay_primary).map(|e| e.meta.owner);
+        let backup_response = relay.and_then(|e| Some((e.meta.owner, e.standby_response?)));
+        self.observed.send_if_modified(|old| {
+            // Updating transport evidence alone need not wake the UI.
+            let changed = old.punch_from != punch_from
+                || old.relay_primary != relay_primary
+                || old.backup != backup;
+            *old = PacketStatus {
+                relay_primary,
+                punch_from,
+                backup,
+                backup_response,
+            };
+            changed
+        });
+    }
+
     fn active_owner(&self) -> Option<RouteOwner> {
         self.active_primary
             .and_then(|id| self.routes.get(&id))
@@ -754,7 +763,7 @@ impl ClientMultipathDriver {
         }
         if punch
             .as_ref()
-            .is_some_and(|live| !live() || !self.has_healthy_survivor())
+            .is_some_and(|live| !live() || !self.has_any_validated_permitted_survivor())
             || !self.policy.is_permitted(route.owner)
         {
             return Err(MultipathError::PolicyDenied(route.owner));
@@ -765,13 +774,12 @@ impl ClientMultipathDriver {
             .multipath_capacity()
             .ok_or(MultipathError::MultipathNotNegotiated)?;
 
-        // Enforce `reserved_spare_paths`: non-replacement standby openings must leave the
-        // reserved spare replacement path ID + peer CID untouched while healthy survivors
-        // exist. Only `open_replacement` (or recovery when no healthy survivor remains) may
-        // consume the reserved spare slot(s).
-        if !allow_consuming_spare
+        // A speculative path (including a punch or standby reproof) must
+        // leave credit for recovery even during temporary ACK silence.
+        let protect_survivor =
+            !allow_consuming_spare && self.has_any_validated_permitted_survivor();
+        if protect_survivor
             && self.config.reserved_spare_paths > 0
-            && self.has_healthy_survivor()
             && capacity.usable_replacement_paths <= self.config.reserved_spare_paths
         {
             return Err(MultipathError::ReservedSpareProtected {
@@ -796,7 +804,7 @@ impl ClientMultipathDriver {
                 PathError::ValidationFailed
             };
 
-            if !self.has_healthy_survivor() {
+            if !protect_survivor && !self.has_healthy_survivor() {
                 let need = self.fence_connection(
                     FreshRecoveryReason::AllRoutesLostNoCredit {
                         last_open_error: Some(err),
@@ -1278,7 +1286,6 @@ impl ClientMultipathDriver {
             if entry.meta.role == PathRole::Validating {
                 entry.meta.role = PathRole::Standby;
             }
-            entry.resolve_validation_waiters(Ok(id));
             (
                 entry.meta.route_id,
                 entry.meta.owner,
@@ -1353,6 +1360,13 @@ impl ClientMultipathDriver {
                 PromotionReason::ExplicitSwitch
             };
             self.promote_path(id, reason);
+        }
+
+        // A woken traversal task must see the new primary before it
+        // decides whether another relay upgrade is warranted.
+        self.publish_status();
+        if let Some(entry) = self.routes.get_mut(&id) {
+            entry.resolve_validation_waiters(Ok(id));
         }
 
         for old_pid in superseded_older {
@@ -1621,7 +1635,14 @@ impl ClientMultipathDriver {
 
         // 4. Measure transport progress on active primary independently of agent output.
         let Some(primary_id) = self.active_primary else {
-            self.evaluate_total_loss(false);
+            // A listener cut can abandon several direct paths together.
+            // The first choice may already be closed in QUIC, or the
+            // relay's challenge may finish after the abandon event.
+            if let Some(survivor) = self.best_healthy_survivor(None) {
+                self.promote_path(survivor, PromotionReason::PeerStatusCoordination);
+            } else {
+                self.evaluate_total_loss(false);
+            }
             return;
         };
         let Some(progress) = self.conn.path_progress(primary_id) else {
@@ -1737,6 +1758,9 @@ impl ClientMultipathDriver {
                 }
                 other_entry.meta.local_status = PathStatus::Backup;
                 if other_entry.meta.role == PathRole::Primary {
+                    // Primary PINGs expect an ACK. A standby waits for a
+                    // PATH_RESPONSE instead, so let it issue its own challenge.
+                    other_entry.meta.liveness.probe_waiting_ack = false;
                     other_entry.meta.role = PathRole::Standby;
                 }
             }

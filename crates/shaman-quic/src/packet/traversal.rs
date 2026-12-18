@@ -15,19 +15,32 @@ use tokio::{
 
 pub(crate) struct Responder {
     routes: Weak<Inner>,
-    owner: OnceLock<Weak<Mutex<Probes>>>,
+    // None permanently closes admission on a policy cut.
+    owner: Mutex<Option<Weak<Mutex<Probes>>>>,
 }
 
 impl Responder {
     pub(super) fn new(routes: &PacketRoutes) -> Self {
         Self {
             routes: Arc::downgrade(&routes.0),
-            owner: OnceLock::new(),
+            owner: Mutex::new(Some(Weak::new())),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        if let Some(owner) = self
+            .owner
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|weak| weak.upgrade())
+        {
+            owner.lock().unwrap().withdraw();
         }
     }
 
     pub(super) fn classify(&self, remote: SocketAddr) -> Option<RouteOwner> {
-        let owner = self.owner.get()?.upgrade()?;
+        let owner = self.owner.lock().unwrap().as_ref()?.upgrade()?;
         owner
             .lock()
             .unwrap()
@@ -45,30 +58,42 @@ impl Drop for ResponseGuard {
 }
 
 impl ServerMultipathHandle {
-    /// Install once per authenticated pairing. A dropped owner cannot
-    /// turn an expired probe into an ordinary direct route.
+    /// Replace the network-local owner without reopening a closed listener.
+    /// Withdrawing the previous owner also fences in-flight control requests.
     pub fn attach_probes(&self, owner: &Arc<Mutex<Probes>>) -> Option<()> {
         let slot = self.probes.as_ref()?;
         let routes = PacketRoutes(slot.routes.upgrade()?);
+        let mut current = slot.owner.lock().unwrap();
+        let current = current.as_mut()?;
         owner.lock().unwrap().bind_responder(&routes)?;
-        slot.owner.set(Arc::downgrade(owner)).ok()
+        if let Some(old) = current.upgrade() {
+            old.lock().unwrap().withdraw();
+        }
+        *current = Arc::downgrade(owner);
+        Some(())
     }
 
     pub fn probe_owner(&self) -> Option<Arc<Mutex<Probes>>> {
-        self.probes.as_ref()?.owner.get()?.upgrade()
+        self.probes
+            .as_ref()?
+            .owner
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .upgrade()
     }
 
     /// Run alongside the packet dispatcher. Acceptance wakes the first
     /// round even if neither side has received a datagram yet.
-    pub async fn respond(&self, mut input: mpsc::Receiver<Received>) {
-        let Some(owner) = self.probe_owner() else {
-            return;
-        };
+    pub async fn respond(&self, owner: Arc<Mutex<Probes>>, mut input: mpsc::Receiver<Received>) {
         let _guard = ResponseGuard(owner.clone());
         let ready = owner.lock().unwrap().ready.clone();
         let mut primary = self.primary();
         let mut events = self.subscribe_events();
-        loop {
+        while self
+            .probe_owner()
+            .is_some_and(|current| Arc::ptr_eq(&owner, &current))
+        {
             let next = {
                 let mut probes = owner.lock().unwrap();
                 probes
@@ -107,7 +132,7 @@ fn eligible(demand: &PacketDemand) -> bool {
 
 async fn attempt(
     conn: &H3PairingConnection,
-    demand: watch::Receiver<PacketDemand>,
+    demand: watch::Receiver<Option<PacketDemand>>,
     mut probes: Probes,
     mut input: mpsc::Receiver<Received>,
     relay: RouteOwner,
@@ -115,14 +140,14 @@ async fn attempt(
     let paths = conn.paths()?;
     let mut observed = paths.handle.observed.clone();
     observed.borrow_and_update();
-    if !paths.has_live_leg(relay) || !eligible(&demand.borrow()) {
+    if !paths.has_live_leg(relay) || !demand.borrow().as_ref().is_some_and(eligible) {
         return None;
     }
     if !conn.coordinate_probes(&mut probes).await {
         return None;
     }
     loop {
-        if !paths.has_live_leg(relay) || !eligible(&demand.borrow()) {
+        if !paths.has_live_leg(relay) || !demand.borrow().as_ref().is_some_and(eligible) {
             return None;
         }
         let next = probes.tick(Instant::now().into_std())?;
@@ -135,7 +160,7 @@ async fn attempt(
                     let live = move || matches!(demand.has_changed(), Ok(false))
                         && matches!(observed.has_changed(), Ok(false))
                         && observed.borrow().punch_from == Some(relay)
-                        && eligible(&demand.borrow()) && owner.has_live_leg(relay)
+                        && demand.borrow().as_ref().is_some_and(eligible) && owner.has_live_leg(relay)
                         && probes.live() && permitted();
                     paths.handle.punch(remote, Box::new(live)).await.ok()?;
                     return Some(());
@@ -169,7 +194,7 @@ impl Retry {
 
 pub(crate) async fn follow<F, T>(
     conn: H3PairingConnection,
-    mut demand: watch::Receiver<PacketDemand>,
+    mut demand: watch::Receiver<Option<PacketDemand>>,
     timings: ProbeTimings,
     mut prepare: F,
 ) where
@@ -180,7 +205,9 @@ pub(crate) async fn follow<F, T>(
     let mut observed = paths.handle.observed.clone();
     let mut retry = Retry::default();
     loop {
-        let current = demand.borrow_and_update().clone();
+        let Some(current) = demand.borrow_and_update().clone() else {
+            return;
+        };
         let relay = observed.borrow_and_update().punch_from.filter(|&owner| {
             current.server == conn.server_facts().peer_fingerprint()
                 && eligible(&current)
