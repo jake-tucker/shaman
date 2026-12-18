@@ -143,7 +143,7 @@ datagram. The 16-byte clear header is the entire AEAD associated data.
 
 Reserve 0x10â€“0x1f for this format, disjoint from QUIC with fixed bit set
 and from long headers. Keep fixed-bit greasing off on shared sockets.
-Types 0x11–0x14 carry return-path checks. Drop invalid input without trying another parser.
+Types 0x11-0x14 carry return-path checks. Drop invalid input without trying another parser.
 Draw 88 random bits from the OS on every issue. Reserve by atomic insert in
 one shared table for the listener across shards, failing after eight
 collisions. The hint identifies only a candidate account, association, leg

@@ -126,8 +126,14 @@ fn a_collision_cannot_replace_another_accounts_route() {
     assert!(routes.lookup(&wire).is_none());
 }
 
-#[test]
-fn final_sequence_retires_both_keys_without_wrapping() {
+fn initial_grant() -> Credentials {
+    Credentials {
+        serial: NonZeroU64::MIN,
+        ..grant()
+    }
+}
+
+fn endpoint_with_credentials() -> Control {
     let mut c = Control::new(
         binding(&owner()).identity,
         true,
@@ -142,12 +148,43 @@ fn final_sequence_retires_both_keys_without_wrapping() {
     .unwrap();
     c.relay(&c.selection(&c.formats())).unwrap();
     c.relay(&R::Credentials {
-        grant: Credentials {
-            serial: NonZeroU64::MIN,
-            ..grant()
-        },
+        grant: initial_grant(),
     })
     .unwrap();
+    c
+}
+
+#[test]
+fn mapped_ipv6_observation_returns_a_canonical_ipv4_address() {
+    let mut endpoint = endpoint_with_credentials();
+    let grant = initial_grant();
+    let relay = "192.0.2.2:443".parse().unwrap();
+    let [up, down] = binding(&owner()).ciphers(&grant);
+    let request = endpoint.begin_echo(relay, 1, 1, <[u8]>::to_vec).unwrap();
+    let mut body = up.open(&request, 1).unwrap();
+    body[16..32].fill(1);
+    let challenge = down.seal(0x12, grant.route.0, 1, &body);
+    let mut answered = false;
+    endpoint.receive_echo(relay, 1, &challenge, 1, |_| answered = true);
+    assert!(answered);
+    body[16] = 6;
+    body[17..19].copy_from_slice(&4040u16.to_be_bytes());
+    body[19..35].copy_from_slice(
+        &"::ffff:192.0.2.1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    let answer = down.seal(0x14, grant.route.0, 2, &body);
+    assert_eq!(
+        endpoint.receive_echo(relay, 1, &answer, 1, |_| panic!()),
+        Some("192.0.2.1:4040".parse().unwrap())
+    );
+}
+
+#[test]
+fn final_sequence_retires_both_keys_without_wrapping() {
+    let mut c = endpoint_with_credentials();
     c.active().unwrap().live(1).unwrap().sent = PACKET_LIMIT - 1;
     assert_eq!(c.udp_rekey_due(1), Some(NonZeroU64::MIN));
     let last = c.queue_udp(b"x", 1).unwrap();
