@@ -209,8 +209,13 @@ jobs:
         run: |
           cargo run --locked -p shaman-pairing-wire -- check
           cargo run --locked -p shaman-pairing-wire -- check-floor
-      - name: Build current binary, floor harness, and baseline checker
-        run: cargo build --locked --package shaman --bin shaman --example pairing_floor_harness --example release_baselines
+      - name: Build current binaries, floor harness, and baseline checker
+        run: cargo build --locked --bin shaman --bin shaman-relay --example pairing_floor_harness --example release_baselines
+      - name: Exercise TCP-only packet recovery through two relay shards
+        run: |
+          ulimit -n 16384
+          target/debug/examples/pairing_floor_harness phase3 \
+            --current-bin target/debug/shaman --relay-bin target/debug/shaman-relay --runs 2
       - name: Build pinned floor binary and run bidirectional cross-release checks
         run: |
           set -euo pipefail
@@ -246,6 +251,7 @@ jobs:
             docs/validation/1177-phase-1-pairing-cutover.md \
             docs/validation/phase-1-addressing-and-discovery.md \
             docs/validation/phase-2-direct-http3.md \
+            docs/validation/phase-3-websocket.md \
             docs/validation/templates/phase-validation-report.md \
             docs/validation/fixtures/*.json \
             docs/validation/baselines/*.json

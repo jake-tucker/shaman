@@ -287,6 +287,28 @@ async fn packet_application() {
         .into_body();
     let stream = events.stream_id();
     wait_for_sse_substring(&mut events, &session.session.id.to_string()).await;
+    let title_path = format!("/v1/pairing/proxy/v1/sessions/{}/title", session.session.id);
+    // Prove useful output and a working control on each primary before
+    // disturbing it again. Health on a new request alone misses a stalled SSE.
+    let mut checkpoint = async |marker: &str, since: std::time::Instant| {
+        let (status, _, _) = h3_send_decoded(
+            &conn,
+            Method::POST,
+            &title_path,
+            Bytes::from(format!(r#"{{"title":"{marker}"}}"#)),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let control = since.elapsed().as_micros();
+        wait_for_sse_substring(&mut events, marker).await;
+        assert_eq!(events.stream_id(), stream);
+        assert_eq!(conn.stable_id(), id);
+        eprintln!(
+            "{marker} control_us={control} output_us={}",
+            since.elapsed().as_micros()
+        );
+    };
     use shaman_pairing::{CustomCarrier, PacketDemand};
     let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
     let paths = conn.paths().unwrap();
@@ -349,6 +371,7 @@ async fn packet_application() {
         Some(noq::PathId::ZERO)
     );
     let serving_task = tokio::spawn(a.serve());
+    let lost_direct = std::time::Instant::now();
     forwarding.send_replace(false);
     timeout(TEST_TIMEOUT, async {
         loop {
@@ -363,6 +386,7 @@ async fn packet_application() {
     .await
     .unwrap();
     assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
+    checkpoint("first-relay", lost_direct).await;
     assert!(!carrier.has_validated_backup());
     // The serving view moves one connection, leaving the independent
     // packet probe in place. No endpoint infers the other leg's carrier.
@@ -381,6 +405,7 @@ async fn packet_application() {
         sleep(Duration::from_millis(5)).await;
     }
     // A promoted primary survives the last reader leaving mid-recovery.
+    let lost_primary = std::time::Instant::now();
     drop_primary.send(()).unwrap();
     blocked.await.unwrap();
     carrier.set_packet_demand(PacketDemand {
@@ -404,13 +429,13 @@ async fn packet_application() {
     })
     .await
     .expect("promoted primary must complete fresh proof");
-    assert_eq!(conn.stable_id(), id);
-    assert_eq!(events.stream_id(), stream);
+    checkpoint("recovered-relay", lost_primary).await;
     assert!(matches!(
         conn.check_health().await.unwrap(),
         H3HealthCheckOutcome::Compatible(_)
     ));
     carrier.set_packet_demand(demand.clone());
+    let available = std::time::Instant::now();
     forwarding.send_replace(true);
     demand.network += 1;
     carrier.set_packet_demand(demand.clone());
@@ -420,6 +445,7 @@ async fn packet_application() {
         sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
+    checkpoint("returned-direct", available).await;
     carrier.set_packet_demand(PacketDemand {
         viewing: false,
         ..demand.clone()
@@ -492,7 +518,6 @@ async fn packet_application() {
     let cut = paths.handle.snapshot().await.unwrap();
     assert_eq!(cut.active_primary, Some(path));
     assert!(cut.fresh_recovery.is_none());
-    let title_path = format!("/v1/pairing/proxy/v1/sessions/{}/title", session.session.id);
     // Leave the event body unread while other streams use the backup.
     for i in 0..8 {
         let (status, _, _) = h3_send_decoded(
