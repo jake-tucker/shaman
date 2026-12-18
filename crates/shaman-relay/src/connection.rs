@@ -236,7 +236,7 @@ pub(crate) async fn connect(
 
 /// The fingerprint a Server named as it opened its connection, where it named
 /// one, once, as text (ADR-0090).
-fn named_fingerprint(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn named_fingerprint(headers: &HeaderMap) -> Option<String> {
     let mut named = headers.get_all(protocol::SERVER_FINGERPRINT_HEADER).iter();
     match (named.next(), named.next()) {
         (Some(fingerprint), None) => fingerprint.to_str().ok().map(str::to_owned),

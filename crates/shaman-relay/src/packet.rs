@@ -25,6 +25,7 @@ use std::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
+pub(crate) mod pump;
 #[cfg(test)]
 mod tests;
 
@@ -134,6 +135,7 @@ struct Endpoint {
     control: Control,
     replies: mpsc::Sender<R>,
     lost: Option<Expiry>,
+    outbound: pump::Queue,
 }
 
 /// One socket, including while the caller waits for acceptance. Dropping
@@ -143,6 +145,7 @@ pub(crate) struct Socket {
     account: i64,
     id: u64,
     replies: mpsc::Receiver<R>,
+    signals: pump::Signals,
     recovery_grace: Duration,
 }
 
@@ -418,7 +421,9 @@ impl Proven<'_> {
         }
         let id = locked.next;
         locked.next += 1;
+        let (outbound, signals) = pump::queue();
         let endpoint = Endpoint {
+            outbound,
             id,
             identity: self.identity,
             control: self.control,
@@ -433,6 +438,7 @@ impl Proven<'_> {
             Request::Recover(recovery) => shard.recover(recovery, endpoint),
         })?;
         Ok(Socket {
+            signals,
             state,
             account,
             id,
@@ -644,10 +650,15 @@ impl Socket {
             .accounts
             .get_mut(&self.account)
             .ok_or(Refusal::NotWaiting)?;
-        let owner = shard
+        let pair = shard
             .associations
             .values_mut()
-            .flat_map(|a| [&mut a.caller, &mut a.server])
+            .find(|a| a.caller.id == self.id || a.server.id == self.id)
+            .ok_or(Refusal::NotWaiting)?;
+        pair.caller.outbound.clear();
+        pair.server.outbound.clear();
+        let owner = [&mut pair.caller, &mut pair.server]
+            .into_iter()
             .find(|e| e.id == self.id)
             .ok_or(Refusal::NotWaiting)?;
         let expiry = Expiry::lost(self.state.clone(), self.account, self.recovery_grace);

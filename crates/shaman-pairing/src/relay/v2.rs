@@ -601,7 +601,7 @@ impl PqDialer {
         }
     }
 
-    async fn websocket(
+    pub(super) async fn websocket(
         &self,
         address: &str,
         fingerprint: &Fingerprint,
@@ -1063,7 +1063,7 @@ fn mismatch_v2(relay_versions: &[relay_protocol::Version], behind: Side) -> Stri
 /// An `unstable-2` WebSocket conversation with a Relay, enforcing intake
 /// sanitization on every message received.
 pub struct PqConversation {
-    socket: WebSocketStream<reqwest::Upgraded>,
+    pub(super) socket: WebSocketStream<reqwest::Upgraded>,
     send_timeout: Duration,
 }
 
