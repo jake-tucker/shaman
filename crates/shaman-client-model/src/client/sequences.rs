@@ -32,6 +32,8 @@ impl ClientModel {
         target: SessionReference,
         now: std::time::Instant,
     ) -> Option<ProvisionalSession> {
+        let prev_origin = self.open_origin().clone();
+        self.set_session_refreshing(prev_origin, false);
         let released = self.abandon_provisional_session();
         self.submissions.forget_withdrawals();
         self.open_route(target, now);
@@ -45,6 +47,8 @@ impl ClientModel {
     /// as the Landing comes back into view, with the draft it hands back.
     /// Answers whether a Session was open, and the claim let go of.
     pub(crate) fn leave_session(&mut self) -> (bool, Option<ProvisionalSession>) {
+        let prev_origin = self.open_origin().clone();
+        self.set_session_refreshing(prev_origin, false);
         let released = self.abandon_provisional_session();
         self.submissions.forget_withdrawals();
         self.deliver_deferred_refusal();

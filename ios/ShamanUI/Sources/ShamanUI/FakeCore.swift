@@ -1437,20 +1437,26 @@
       }
     }
 
+    private static let emptyHistoryMessage = "No connectivity transitions recorded in the last 15 minutes."
+
     private static func defaultConnection(carrying: String? = "Direct · QUIC") -> ServerConnectionDetails {
-      let active = carrying.map { ["\($0) (selected work)"] } ?? []
+      let active = carrying.map { ["\($0) · carrying selected work"] } ?? []
       let history = carrying.map { ["just now · remote-1 · connected · \($0)"] } ?? []
+      let copyBody =
+        history.isEmpty
+        ? emptyHistoryMessage
+        : history.map { "- \($0)" }.joined(separator: "\n")
       return ServerConnectionDetails(
         selectedWorkPath: carrying,
         activeConnections: active,
+        hasOverlappingConnections: false,
         validatedBackup: nil,
         attempts: [],
         lastCheckAge: nil,
         diagnosticNote: nil,
         historyLines: history,
-        redactedHistoryCopy: history.isEmpty
-          ? "No connectivity transitions recorded in the last 15 minutes."
-          : history.joined(separator: "\n"))
+        emptyHistoryMessage: emptyHistoryMessage,
+        redactedHistoryCopy: "Shaman connectivity history (redacted)\n\(copyBody)")
     }
 
     private static func workstation(named name: String) -> ServerRow {

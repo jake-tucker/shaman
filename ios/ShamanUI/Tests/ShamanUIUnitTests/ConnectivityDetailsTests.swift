@@ -11,11 +11,15 @@ import Testing
 
     let workstation = try #require(initial.remotes.first { $0.name == "workstation" })
     #expect(workstation.connection.selectedWorkPath == "Direct · QUIC")
-    #expect(workstation.connection.activeConnections == ["Direct · QUIC (selected work)"])
+    #expect(workstation.connection.activeConnections == ["Direct · QUIC · carrying selected work"])
+    #expect(workstation.connection.hasOverlappingConnections == false)
     #expect(workstation.connection.validatedBackup == nil)
     #expect(workstation.connection.lastCheckAge == nil)
     #expect(workstation.connection.diagnosticNote == nil)
     #expect(!workstation.connection.historyLines.isEmpty)
+    #expect(
+      workstation.connection.emptyHistoryMessage == "No connectivity transitions recorded in the last 15 minutes.")
+    #expect(workstation.connection.redactedHistoryCopy.hasPrefix("Shaman connectivity history (redacted)\n- "))
     #expect(!workstation.connection.redactedHistoryCopy.contains("workstation"))
     #expect(!workstation.connection.redactedHistoryCopy.contains("192.168."))
 

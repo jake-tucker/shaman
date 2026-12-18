@@ -900,6 +900,8 @@ impl ClientModel {
                 applied
             }
             ClientEvent::SessionAttachFailed(failure) => {
+                let open_origin = self.open_origin().clone();
+                self.set_session_refreshing(open_origin, false);
                 let mut applied = Applied::default();
                 applied.take_ending(self.take_attach_failure(&failure));
                 applied

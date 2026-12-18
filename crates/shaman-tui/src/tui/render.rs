@@ -1268,17 +1268,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             content_width,
             theme.text.primary,
         ));
-        if passive.connections.len() > 1 {
+        if passive.has_overlapping_connections() {
             let conn_labels: Vec<String> = passive
                 .connections
                 .iter()
-                .map(|c| {
-                    if c.carrying_selected_work {
-                        format!("{} (selected work)", c.path.label())
-                    } else {
-                        c.path.label().to_owned()
-                    }
-                })
+                .map(shaman_protocol::ActiveConnectionDetail::label)
                 .collect();
             details.extend(wrapped_lines(
                 &format!("Active connections: {}", conn_labels.join(", ")),
@@ -10129,11 +10123,12 @@ fn render_unreachable_banner(
         let origin = state.model.open_origin();
         let phase = state.model.connection().interruption_phase(origin);
         let label = match phase {
-            shaman_protocol::InterruptionPhase::Reconnecting => origin
-                .remote_name()
-                .map(|name| format!("{name} · Reconnecting…")),
+            shaman_protocol::InterruptionPhase::Reconnecting => {
+                let text = phase.banner_label().unwrap_or("Reconnecting");
+                origin.remote_name().map(|name| format!("{name} · {text}…"))
+            }
             shaman_protocol::InterruptionPhase::RefreshingSession => {
-                Some("Refreshing session…".to_owned())
+                phase.banner_label().map(|text| format!("{text}…"))
             }
             shaman_protocol::InterruptionPhase::Connected
             | shaman_protocol::InterruptionPhase::SilentStale

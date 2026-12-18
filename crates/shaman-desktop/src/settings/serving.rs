@@ -285,13 +285,7 @@ impl Window {
             .serving
             .connectivity
             .get(name)
-            .map(|obs| {
-                if obs.redacted_history_copy.is_empty() {
-                    RemoteConnectivitySnapshot::format_redacted_history_copy(&obs.history)
-                } else {
-                    obs.redacted_history_copy.clone()
-                }
-            })
+            .map(RemoteConnectivitySnapshot::effective_redacted_history_copy)
             .unwrap_or_else(|| RemoteConnectivitySnapshot::format_redacted_history_copy(&[]));
         self.services.clipboard.copy(tx, copy);
         self.settings.serving.copied_history = Some(name.to_owned());
@@ -703,8 +697,7 @@ fn remote_details_drawer(
         );
     }
 
-    if details.connections.len() > 1 || details.connections.iter().any(|conn| conn.connections > 1)
-    {
+    if details.has_overlapping_connections() {
         let conns_text = details
             .connections
             .iter()

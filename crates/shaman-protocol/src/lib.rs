@@ -96,11 +96,11 @@ mod workspace_paths;
 pub use connectivity::{
     ActiveConnectionDetail, CONNECTIVITY_HISTORY_TTL, ConnectivityHistory,
     ConnectivityTransitionKind, DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER,
-    DEFAULT_UNREACHABLE_AFTER, InterruptionPhase, MAX_HISTORY_EVENTS_PER_REMOTE,
-    MAX_HISTORY_EVENTS_TOTAL, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier,
-    RemoteAttemptDetail, RemoteConnectivitySnapshot, RemoteDiagnosticReason,
-    ServingForwardingWarning, ServingPathKind, UDP_DID_NOT_ANSWER, UdpBindStatus, format_check_age,
-    format_elapsed_age,
+    DEFAULT_UNREACHABLE_AFTER, EMPTY_CONNECTIVITY_HISTORY_MESSAGE, InterruptionPhase,
+    LISTENER_CLOSED_REMEDY, MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL,
+    PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
+    RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
+    UDP_DID_NOT_ANSWER, UdpBindStatus, format_check_age, format_elapsed_age,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,

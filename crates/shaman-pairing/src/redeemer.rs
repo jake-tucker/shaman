@@ -465,8 +465,8 @@ pub struct Redeemer {
     /// Injectable bounds for concurrent direct attempts, stagger, per-attempt
     /// timeout, and DNS lookup limits.
     direct_dial_limits: DirectDialLimits,
-    /// Optional direct QUIC / HTTP/3 dialer (`None` in shipping builds until
-    /// #1190; attached in tests and release candidates).
+    /// Optional direct QUIC / HTTP/3 dialer (attached by default on shipping
+    /// servers and thin clients; `None` in TCP-only compatibility tests).
     direct_quic_dialer: Arc<StdMutex<Option<Arc<dyn crate::DirectQuicDialer>>>>,
     /// Shared per-network and per-destination in-memory UDP suppression table
     /// (Spec #1168, ADR-0121, #1189).
@@ -520,6 +520,10 @@ pub struct Redeemer {
     /// strings; ADR-0124, #1190).
     last_diagnostic_reason:
         Arc<StdMutex<HashMap<PairingKey, shaman_protocol::RemoteDiagnosticReason>>>,
+    /// Moves on whenever a connectivity transition, check result, or
+    /// connection replacement changes passive connectivity details so UI
+    /// watchers refresh without polling (ADR-0124, #1190).
+    connectivity_changes: Arc<watch::Sender<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -610,6 +614,7 @@ impl Redeemer {
             history_epoch_start: std::time::Instant::now(),
             last_check_completed_at: Arc::default(),
             last_diagnostic_reason: Arc::default(),
+            connectivity_changes: Arc::new(watch::channel(0).0),
         })
     }
 
@@ -835,6 +840,13 @@ impl Redeemer {
             .min(u128::from(u64::MAX)) as u64
     }
 
+    /// Subscribes to passive connectivity-detail changes (transport
+    /// transitions, check completions/expirations, and connection
+    /// replacements) so clients refresh connection details without polling.
+    pub fn connectivity_changes(&self) -> watch::Receiver<u64> {
+        self.connectivity_changes.subscribe()
+    }
+
     /// Records one significant redacted connectivity transition in memory
     /// (15 min TTL, 32/remote, 512 total; ADR-0124, #1190).
     pub fn note_connectivity_transition(
@@ -849,14 +861,23 @@ impl Redeemer {
             .lock()
             .expect("connectivity history lock is not poisoned")
             .record(remote_name, transition, path, reason, now_ms);
-        if reason != shaman_protocol::RemoteDiagnosticReason::None
-            && let Ok(stored) = self.stored_remote(remote_name)
-        {
-            self.last_diagnostic_reason
+        if let Ok(stored) = self.stored_remote(remote_name) {
+            let mut reasons = self
+                .last_diagnostic_reason
                 .lock()
-                .expect("last diagnostic reason lock is not poisoned")
-                .insert(PairingKey::of(&stored), reason);
+                .expect("last diagnostic reason lock is not poisoned");
+            if reason != shaman_protocol::RemoteDiagnosticReason::None {
+                reasons.insert(PairingKey::of(&stored), reason);
+            } else if matches!(
+                transition,
+                shaman_protocol::ConnectivityTransitionKind::Connected
+                    | shaman_protocol::ConnectivityTransitionKind::Recovered
+            ) {
+                reasons.remove(&PairingKey::of(&stored));
+            }
         }
+        self.connectivity_changes
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// Records that an explicit `Check connectivity` completed for `remote_name`.
@@ -942,8 +963,21 @@ impl Redeemer {
                 .get(&PairingKey::of(s))
                 .copied()
         });
+        let listener_closed = stored.as_ref().is_some_and(|s| {
+            s.direct_ways.is_suspended()
+                && !matches!(
+                    selected_work_path,
+                    Some(
+                        shaman_protocol::ServingPathKind::DirectQuic
+                            | shaman_protocol::ServingPathKind::DirectTcp
+                            | shaman_protocol::ServingPathKind::DirectWsl
+                    )
+                )
+        });
         let diagnostic_reason = if udp_suppressed {
             Some(shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer)
+        } else if listener_closed {
+            Some(shaman_protocol::RemoteDiagnosticReason::ListenerClosed)
         } else {
             stored_reason
         };
@@ -985,16 +1019,6 @@ impl Redeemer {
             .into_iter()
             .map(|name| self.connectivity_snapshot(&name))
             .collect()
-    }
-
-    /// Formats a redacted clipboard-safe connectivity history copy for one
-    /// remote (`Some`) or all remotes (`None`) (ADR-0124, #1190).
-    pub fn redacted_history_copy(&self, remote_name: Option<&str>) -> String {
-        let now_ms = self.history_now_ms();
-        self.connectivity_history
-            .lock()
-            .expect("connectivity history lock is not poisoned")
-            .redacted_copy(remote_name, now_ms)
     }
 
     /// Enables or disables LAN discovery policy (evicting all cached candidates
@@ -1449,9 +1473,37 @@ impl Redeemer {
             .collect();
         let direct_candidates_changed = after_direct_candidates != before_direct_candidates;
         let direct_suspended = stored.direct_ways.is_suspended();
+        let listener_newly_closed = !before_direct.is_suspended() && direct_suspended;
+        let access_paused_after_update = stored
+            .remote
+            .capabilities
+            .as_ref()
+            .is_some_and(Vec::is_empty);
         *followed = stored.clone();
 
         drop((remotes, clients));
+
+        if listener_newly_closed {
+            self.note_connectivity_transition(
+                &current_name,
+                shaman_protocol::ConnectivityTransitionKind::PathChanged,
+                None,
+                shaman_protocol::RemoteDiagnosticReason::ListenerClosed,
+            );
+        }
+        if grant_changed {
+            let reason = if access_paused_after_update {
+                shaman_protocol::RemoteDiagnosticReason::AccessPaused
+            } else {
+                shaman_protocol::RemoteDiagnosticReason::None
+            };
+            self.note_connectivity_transition(
+                &current_name,
+                shaman_protocol::ConnectivityTransitionKind::AccessChanged,
+                None,
+                reason,
+            );
+        }
 
         self.latest_transport_support
             .lock()
@@ -2076,11 +2128,7 @@ impl Redeemer {
                 tokio::select! {
                     biased;
                     () = async { while client_interest.changed().await.is_ok() {} } => {
-                        crate::client::StagedDialOutcome {
-                            winner: None,
-                            failures: crate::client::AttemptFailures::default(),
-                            health_rejection: None,
-                        }
+                        crate::client::StagedDialOutcome::default()
                     }
                     outcome = crate::client::dial_and_verify_staged(
                         input,
@@ -4662,6 +4710,8 @@ impl Redeemer {
                     && stored.remote.posture_ceiling == heard.posture_ceiling
             });
         if !unchanged {
+            let paused = heard.capabilities.as_ref().is_some_and(Vec::is_empty);
+            let mut current_name = remote.remote.name.clone();
             let changed = self.change_remotes_done(|remotes| {
                 if self.grant_told_epoch(remote) != told_before {
                     return;
@@ -4670,12 +4720,24 @@ impl Redeemer {
                     .iter_mut()
                     .find(|stored| same_pairing(stored, remote))
                 {
+                    current_name = stored.remote.name.clone();
                     stored.remote.hear_grant(grant);
                 }
             });
             if changed {
                 self.told_changes
                     .send_modify(|changes| *changes = changes.wrapping_add(1));
+                let reason = if paused {
+                    shaman_protocol::RemoteDiagnosticReason::AccessPaused
+                } else {
+                    shaman_protocol::RemoteDiagnosticReason::None
+                };
+                self.note_connectivity_transition(
+                    &current_name,
+                    shaman_protocol::ConnectivityTransitionKind::AccessChanged,
+                    None,
+                    reason,
+                );
             }
         }
         self.note_grant_said();
@@ -4916,6 +4978,7 @@ impl Redeemer {
             }
         }
         let mut applied = false;
+        let mut status_transition: Option<(String, RemoteStatus, bool, bool)> = None;
         let recorded = self.change_remotes(|remotes| {
             if self.is_withdrawing(remote) {
                 return Ok(());
@@ -4938,7 +5001,21 @@ impl Redeemer {
                 }
                 seqs.insert(key, (observation, status));
             }
+            let prev_status = stored.remote.status;
             stored.remote.status = status;
+            if prev_status != status {
+                let has_relay = stored
+                    .remote
+                    .ways
+                    .iter()
+                    .any(|way| matches!(way, Way::Relay(_)));
+                status_transition = Some((
+                    stored.remote.name.clone(),
+                    prev_status,
+                    stored.direct_ways.is_suspended(),
+                    has_relay,
+                ));
+            }
             // A way the Remote no longer offers — dropped as it answered — is
             // remembered as answering no longer.
             if let Some(way) = persistent_answered.filter(|way| stored.remote.ways.contains(way)) {
@@ -4955,6 +5032,49 @@ impl Redeemer {
         });
         if let Err(failure) = recorded {
             tracing::warn!("could not persist Remote status: {}", failure.message);
+        }
+        if applied && let Some((name, prev_status, direct_suspended, has_relay)) = status_transition
+        {
+            match (prev_status, status) {
+                (RemoteStatus::Unavailable, RemoteStatus::Available) => {
+                    self.note_connectivity_transition(
+                        &name,
+                        shaman_protocol::ConnectivityTransitionKind::Recovered,
+                        None,
+                        shaman_protocol::RemoteDiagnosticReason::None,
+                    );
+                }
+                (_, RemoteStatus::Unavailable) => {
+                    let reason = if direct_suspended && !has_relay {
+                        shaman_protocol::RemoteDiagnosticReason::ListenerClosed
+                    } else {
+                        shaman_protocol::RemoteDiagnosticReason::StalePath
+                    };
+                    self.note_connectivity_transition(
+                        &name,
+                        shaman_protocol::ConnectivityTransitionKind::Interruption,
+                        None,
+                        reason,
+                    );
+                }
+                (_, RemoteStatus::Behind | RemoteStatus::Ahead) => {
+                    self.note_connectivity_transition(
+                        &name,
+                        shaman_protocol::ConnectivityTransitionKind::Incompatible,
+                        None,
+                        shaman_protocol::RemoteDiagnosticReason::Incompatible,
+                    );
+                }
+                (_, RemoteStatus::Revoked) => {
+                    self.note_connectivity_transition(
+                        &name,
+                        shaman_protocol::ConnectivityTransitionKind::Disconnected,
+                        None,
+                        shaman_protocol::RemoteDiagnosticReason::None,
+                    );
+                }
+                _ => {}
+            }
         }
         applied
     }
@@ -5179,12 +5299,55 @@ impl Redeemer {
         let tls = self
             .pinned_tls(remote, &identity)
             .map_err(internal_pairing_failure)?;
+        let key = PairingKey::of(remote);
+        let observer_remotes = Arc::clone(&self.remotes);
+        let observer_history = Arc::clone(&self.connectivity_history);
+        let observer_reason = Arc::clone(&self.last_diagnostic_reason);
+        let observer_changes = Arc::clone(&self.connectivity_changes);
+        let observer_epoch = self.history_epoch_start;
+        let connectivity_observer: crate::client::ConnectivityObserver =
+            Arc::new(move |transition, path, reason| {
+                let current_name = observer_remotes
+                    .read()
+                    .expect("Remote record lock is not poisoned")
+                    .iter()
+                    .find(|stored| PairingKey::of(stored) == key)
+                    .map(|stored| stored.remote.name.clone());
+                let Some(remote_name) = current_name else {
+                    return;
+                };
+                let now_ms = observer_epoch
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                observer_history
+                    .lock()
+                    .expect("connectivity history lock is not poisoned")
+                    .record(&remote_name, transition, path, reason, now_ms);
+                if reason != shaman_protocol::RemoteDiagnosticReason::None {
+                    observer_reason
+                        .lock()
+                        .expect("last diagnostic reason lock is not poisoned")
+                        .insert(key, reason);
+                } else if matches!(
+                    transition,
+                    shaman_protocol::ConnectivityTransitionKind::Connected
+                        | shaman_protocol::ConnectivityTransitionKind::Recovered
+                ) {
+                    observer_reason
+                        .lock()
+                        .expect("last diagnostic reason lock is not poisoned")
+                        .remove(&key);
+                }
+                observer_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
+            });
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
             health_protocol: Some(self.protocol),
             observations: Arc::clone(&self.observations),
             low_data_mode: Arc::clone(&self.low_data_mode),
             backgrounded: Arc::clone(&self.backgrounded),
+            connectivity_observer: Some(connectivity_observer),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         clients.insert(remote.remote.name.clone(), Arc::downgrade(&client));

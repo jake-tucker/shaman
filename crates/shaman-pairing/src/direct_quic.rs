@@ -420,7 +420,9 @@ impl UdpSuppressionTable {
 
     /// Records one confirmed UDP reachability failure when TCP proved working
     /// for the same destination on the same network generation.
-    pub fn record_udp_reachability_failure_with_working_tcp(&self, key: UdpSuppressionKey) {
+    ///
+    /// Returns `true` when UDP suppression is now active for `key`.
+    pub fn record_udp_reachability_failure_with_working_tcp(&self, key: UdpSuppressionKey) -> bool {
         let now = Instant::now();
         let mut guard = self
             .entries
@@ -449,13 +451,15 @@ impl UdpSuppressionTable {
         {
             // Already inside the active suppression window (e.g. active retry
             // failed): keep suppression active without granting another retry.
-            return;
+            return true;
         }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         if entry.consecutive_failures >= self.threshold {
             entry.suppressed_until = Some(now + self.window);
             entry.active_retry_used = false;
+            return true;
         }
+        false
     }
 
     /// Clears suppression and failure count immediately upon a successful QUIC

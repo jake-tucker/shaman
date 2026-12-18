@@ -392,11 +392,12 @@ pub async fn relay(mut config: ManagedClientConfig, command: RelayCommand) -> u8
 }
 
 /// Passive local Serving summary printed by `shaman server status`: actual TCP
-/// listener bind/port, LAN discovery state, configured hostnames, serving
-/// relays, peer count, and all-peer disclosure when the listener is open.
+/// and UDP listener binds/ports, bind and forwarding diagnostics, LAN discovery
+/// state, configured hostnames, serving relays, peer count, and all-peer
+/// disclosure when the listener is open.
 ///
-/// Strictly local administration over loopback: never dials any peer or relay,
-/// never exposes discovery secrets, and makes no UDP claims in Phase 1.
+/// Strictly local administration over loopback: never dials any peer or relay
+/// and never exposes discovery secrets.
 pub async fn serving_status_lines(
     administration: &crate::managed_client::Administration,
 ) -> Vec<String> {
@@ -437,6 +438,70 @@ pub async fn serving_status_lines(
         true,
     )
     .cli_status_lines()
+}
+
+/// Passive per-remote connectivity details and bounded redacted history printed
+/// by `shaman server status` when this server has paired remotes.
+///
+/// Strictly local administration over loopback (`GET /v1/remotes` +
+/// `GET /v1/remotes/connectivity`): never dials any peer or relay and never
+/// exposes discovery secrets, tokens, or private paths (ADR-0124, #1190).
+pub async fn remote_connectivity_status_lines(
+    administration: &crate::managed_client::Administration,
+) -> Vec<String> {
+    let remotes = administration.list_remotes().await.unwrap_or_default();
+    let snapshots = administration
+        .remote_connectivity()
+        .await
+        .unwrap_or_default();
+    format_remote_connectivity_lines(&remotes, &snapshots)
+}
+
+/// Formats passive per-remote connectivity details and redacted history lines
+/// from locally cached remote records and connectivity snapshots.
+pub fn format_remote_connectivity_lines(
+    remotes: &[crate::protocol::Remote],
+    snapshots: &[crate::protocol::RemoteConnectivitySnapshot],
+) -> Vec<String> {
+    use shaman_client_model::connectivity::{
+        BrowsingDiscoveryState, PassiveRemoteDetails, PresentedWay, PresentedWayOrigin,
+        PresentedWayStanding,
+    };
+
+    let mut lines = Vec::new();
+    for remote in remotes {
+        let ways: Vec<PresentedWay> = remote
+            .ways
+            .iter()
+            .filter_map(|way| {
+                let origin = match way {
+                    crate::protocol::Way::Direct(_) => PresentedWayOrigin::AutomaticIp,
+                    crate::protocol::Way::Hostname { .. } => PresentedWayOrigin::ConfiguredHostname,
+                    crate::protocol::Way::Relay(_) => PresentedWayOrigin::Relay,
+                    crate::protocol::Way::Wsl { .. } => PresentedWayOrigin::Wsl,
+                    crate::protocol::Way::Unknown => return None,
+                };
+                Some(PresentedWay {
+                    address: way.to_string(),
+                    origin,
+                    standing: PresentedWayStanding::NotChecked,
+                    remedy: None,
+                })
+            })
+            .collect();
+        let mut details = PassiveRemoteDetails::from_local(
+            remote,
+            BrowsingDiscoveryState::Idle,
+            ways,
+            None,
+            false,
+        );
+        if let Some(obs) = snapshots.iter().find(|obs| obs.remote == remote.name) {
+            details = details.with_observation(obs);
+        }
+        lines.extend(details.cli_status_lines());
+    }
+    lines
 }
 
 /// Runs `command` against the Channel's Server, as [`relay`] does.
@@ -1873,6 +1938,142 @@ mod tests {
             !said(&err4).contains(shaman_client_model::connectivity::ALL_PEER_DISCLOSURE),
             "opted-out listener must not print open-listener disclosure even when Serving turns on: {}",
             said(&err4)
+        );
+    }
+
+    #[test]
+    fn format_remote_connectivity_lines_separates_fields_overlapping_connections_remedies_and_redacted_history()
+     {
+        use crate::protocol::{
+            ActiveConnectionDetail, ConnectivityHistory, ConnectivityTransitionKind, PeerGrant,
+            PeerGrantPreset, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
+            RemoteDiagnosticReason, RemoteStatus, ServingPathKind, Way,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        assert!(
+            format_remote_connectivity_lines(&[], &[]).is_empty(),
+            "empty remotes produce no extra CLI lines"
+        );
+
+        let mut history = ConnectivityHistory::default();
+        history.record(
+            "studio-mac",
+            ConnectivityTransitionKind::Fallback,
+            Some(ServingPathKind::DirectTcp),
+            RemoteDiagnosticReason::UdpDidNotAnswer,
+            1_000,
+        );
+        let entries = history.entries_for_remote("studio-mac", 6_000);
+        let redacted_copy = RemoteConnectivitySnapshot::format_redacted_history_copy(&entries);
+
+        let mut remote = Remote {
+            name: "studio-mac".to_owned(),
+            fingerprint: "abcd1234ef567890".to_owned(),
+            icon: None,
+            status: RemoteStatus::Available,
+            ways: vec![
+                Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 44)),
+                    7791,
+                )),
+                Way::Relay("https://relay.example.com".to_owned()),
+            ],
+            capabilities: None,
+            posture_ceiling: None,
+            identity: None,
+        };
+        remote.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+
+        let snapshot = RemoteConnectivitySnapshot {
+            remote: "studio-mac".to_owned(),
+            selected_work_path: Some(ServingPathKind::DirectTcp),
+            connections: vec![ActiveConnectionDetail {
+                path: ServingPathKind::DirectTcp,
+                connections: 2,
+                carrying_selected_work: true,
+                this_device_carrier: None,
+                remote_carrier: None,
+            }],
+            validated_backup: None,
+            attempts: vec![RemoteAttemptDetail {
+                label: "Trying direct HTTP/3".to_owned(),
+            }],
+            last_check_age_ms: Some(12_000),
+            udp_suppressed: true,
+            diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            history: entries,
+            redacted_history_copy: redacted_copy,
+        };
+
+        let out = format_remote_connectivity_lines(&[remote.clone()], &[snapshot]).join("\n");
+        assert!(
+            out.contains("Remote studio-mac: Connected · Access:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Carrying selected work: Direct · TCP"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "Active connections: Direct · TCP · 2 connections · carrying selected work"
+            ),
+            "same-kind overlapping connections must be shown via shared label: {out}"
+        );
+        assert!(out.contains("Attempts: Trying direct HTTP/3"), "{out}");
+        assert!(out.contains("Checked 12s ago"), "{out}");
+        assert!(
+            out.contains("Offered ways: 192.168.1.44:7791, Relay https://relay.example.com"),
+            "{out}"
+        );
+        assert!(out.contains("UDP didn't answer"), "{out}");
+        assert!(
+            out.contains("Shaman connectivity history (redacted)"),
+            "{out}"
+        );
+        let history_section = out
+            .split("Shaman connectivity history (redacted)")
+            .nth(1)
+            .expect("redacted history present");
+        assert!(
+            !history_section.contains("studio-mac")
+                && !history_section.contains("192.168.1.44")
+                && !history_section.contains("abcd1234"),
+            "redacted history section must exclude remote names, IPs, and fingerprints: {history_section}"
+        );
+
+        // Listener-closed remedy surfaces with ordinary English capitalization ("serving settings").
+        let mut paused_remote = remote;
+        paused_remote.hear_grant(Some(PeerGrant::new(
+            [],
+            crate::protocol::PostureCeiling::Routine,
+        )));
+        let closed_snapshot = RemoteConnectivitySnapshot {
+            remote: "studio-mac".to_owned(),
+            selected_work_path: None,
+            connections: Vec::new(),
+            validated_backup: None,
+            attempts: Vec::new(),
+            last_check_age_ms: None,
+            udp_suppressed: false,
+            diagnostic_reason: Some(RemoteDiagnosticReason::ListenerClosed),
+            history: Vec::new(),
+            redacted_history_copy: String::new(),
+        };
+        let closed_out =
+            format_remote_connectivity_lines(&[paused_remote], &[closed_snapshot]).join("\n");
+        assert!(
+            closed_out.contains("Access: Access paused"),
+            "paused access is shown separately from connection state: {closed_out}"
+        );
+        assert!(
+            closed_out.contains("in serving settings there"),
+            "listener-closed remedy must use lowercase 'serving settings': {closed_out}"
+        );
+        assert!(
+            !closed_out.contains("Serving settings"),
+            "must never capitalise domain terms mid-sentence: {closed_out}"
         );
     }
 }

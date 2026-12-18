@@ -274,7 +274,7 @@ Measured via `cargo tree --manifest-path crates/shaman-quic/Cargo.toml -e normal
 | Newly activated transitive feature | `futures-util/io` (`futures-io v0.3.34`) | Required unconditionally by `h3 v0.0.9`; `memchr`, `fastrand`, `bytes`, `http`, `http-body`, `pin-project-lite`, `tokio`, and `tower-service` were already in `shaman-pairing`. |
 | Crates avoided vs stock `h3-quinn` / framework bridge | `h3-quinn`, `quinn`, `h3-datagram`, `tokio-util` (adapter), `axum` (lib) | Zero duplicate QUIC stacks; server bridges via `tower-service`. |
 | New duplicate dependencies (`cargo tree -d`) | **0** | Pre-existing duplicates (`base64`, `cpufeatures`, `getrandom`, `rand`, `rand_core`, `smallvec`, `syn`) unchanged. |
-| Shipping binary impact (`Cargo.lock`, `shaman`, `shaman-relay`, `shaman-thin-client`, `shaman-desktop`) | **0** | Root `Cargo.lock` untouched; shipping binaries link crates.io `rustls` and zero QUIC/`h3` crates until direct integration. |
+| Shipping binary impact (`Cargo.lock`, `shaman`, `shaman-thin-client`, `shaman-desktop`, `shaman-relay`) | Integrated in #1190 | Root `Cargo.lock` links the 3 local patches (`rustls`, `noq-proto`, `noq`) and `h3` for direct HTTP/3 in `shaman` and `shaman-thin-client` (`shaman-quic` promoted to root workspace default members). `shaman-relay` still links zero QUIC/`h3` crates and stays on `unstable-2` byte join. |
 
 ### Regression coverage
 
@@ -308,11 +308,11 @@ Retire `crates/shaman-quic/src/h3_noq.rs` only once a maintained upstream `h3` t
 
 ## Security-update procedure
 
-Because Shaman maintains and tests these local patched crates and `h3_noq` adapter in `crates/shaman-quic` (and will link them in shipping builds upon direct HTTP/3 integration), maintainers treat them with the same urgency as upstream security advisories:
+Because Shaman maintains, tests, and links these local patched crates and `h3_noq` adapter in shipping builds (`crates/shaman-quic`, `shaman`, and `shaman-thin-client`), maintainers treat them with the same urgency as upstream security advisories:
 
 1. **Monitor advisories**: Track RustSec (`RUSTSEC-*`), `rustls` security advisories (`https://github.com/rustls/rustls/security/advisories`), `noq` / `quinn` security advisories (`https://github.com/n0-computer/noq/security/advisories`), and `hyperium/h3` security advisories (`https://github.com/hyperium/h3/security/advisories`).
 2. **Fetch clean upstream base**: Download the new crates.io release (or verified upstream tag) into a temporary directory and inspect `diff -ru` between the old upstream base and the local `patches/<crate>` directory to confirm the exact narrow patch set before rebasing.
-3. **Re-apply narrow diff**: Copy the new upstream crate into `patches/<crate>` (removing `.cargo-ok` and any nested `Cargo.lock`), re-apply only the documented narrow changes (dropping any piece upstream now provides), and bump the version requirement in `crates/shaman-quic/Cargo.toml` (and root manifests once integrated).
+3. **Re-apply narrow diff**: Copy the new upstream crate into `patches/<crate>` (removing `.cargo-ok` and any nested `Cargo.lock`), re-apply only the documented narrow changes (dropping any piece upstream now provides), and bump the version requirement in root `Cargo.toml` and `crates/shaman-quic/Cargo.toml`.
 4. **Update lockfile and pin records**: Run `cargo update -p <crate>` (never hand-edit `Cargo.lock`), and update the version and upstream `.cargo_vcs_info.json` commit SHA in this document.
 5. **Run full verification**:
    - `cargo fmt --check`

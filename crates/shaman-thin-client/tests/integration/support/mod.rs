@@ -544,6 +544,63 @@ impl ServingServer {
         self.begin_under(workspace, text, Some(session)).await;
     }
 
+    /// Pins the current serving TCP and UDP port and opens or closes the
+    /// network serving listener (both TCP and UDP direct HTTP/3), dropping all
+    /// direct connections when closed and waiting until both TCP and UDP have
+    /// re-bound on the same port when reopened.
+    pub async fn set_serving_listener(&self, open: bool) {
+        if !open {
+            let port = self.serving_address().port();
+            self.client
+                .mutate_setting(SettingMutation::ServingPort { value: Some(port) })
+                .await
+                .expect("pin serving port before closing listener");
+            if let Some(nz) = std::num::NonZeroU16::new(port) {
+                self.client
+                    .mutate_setting(SettingMutation::ServingUdpPort {
+                        value: Some(shaman::protocol::ServingUdpPort::Fixed(nz)),
+                    })
+                    .await
+                    .expect("pin serving UDP port before closing listener");
+            }
+        }
+        self.client
+            .mutate_setting(SettingMutation::ServingListener { value: Some(open) })
+            .await
+            .expect("toggle serving listener");
+        if open {
+            let standing = self
+                .client
+                .serving_standing()
+                .await
+                .expect("read serving standing");
+            assert!(
+                standing.udp_listener.port().is_some(),
+                "UDP serving listener must be open after reopening listener; standing={standing:?}"
+            );
+        }
+    }
+
+    /// Admits a follow-up Prompt onto an existing Session `session` locally on
+    /// this Server (e.g. while a remote phone is disconnected during a route cut).
+    pub async fn admit_prompt(&self, session: SessionId, text: &str) {
+        self.client
+            .admit_prompt(
+                session,
+                shaman::protocol::AdmitPromptRequest {
+                    prompt: InitialPrompt {
+                        id: PromptId::new(),
+                        text: text.to_owned(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                    delivery: shaman::protocol::PromptDelivery::Queue,
+                },
+            )
+            .await
+            .expect("admit follow-up prompt");
+    }
+
     async fn begin_under(
         &self,
         workspace: &std::path::Path,

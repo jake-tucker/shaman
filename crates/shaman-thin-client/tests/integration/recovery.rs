@@ -125,6 +125,22 @@ fn wifi_path(generation: u64, has_vpn: bool, is_constrained: bool) -> NetworkPat
     }
 }
 
+fn offline_path(generation: u64) -> NetworkPathUpdate {
+    NetworkPathUpdate {
+        generation,
+        has_path: false,
+        interface_signature: String::new(),
+        interfaces: Vec::new(),
+        gateways: Vec::new(),
+        supports_ipv4: false,
+        supports_ipv6: false,
+        has_vpn: false,
+        is_expensive: false,
+        is_constrained: false,
+        unsatisfied_reason: NetworkUnsatisfiedReason::NotAvailable,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn visible_session_origin_tracking_coalesced_recovery_and_retry_schedules() {
     let desk = ServingServer::start("thin-rec-desk").await;
@@ -1011,6 +1027,168 @@ async fn direct_http3_phone_lifecycle_tracks_active_path_check_age_expiry_and_re
             .last_check_age
             .is_none(),
         "network change + wake must expire cached check age"
+    );
+
+    drop(reading);
+    phone.shutdown();
+    desk.shutdown().await;
+}
+
+/// Phase 2 (#1190): End-to-end no-survivor active-session snapshot recovery
+/// over actual direct HTTP/3. Holds a live open session SSE subscription on the
+/// thin client over direct HTTP/3, cuts the route with zero surviving paths by
+/// restarting the serving server on its fixed dual-port address, mutates the
+/// open session while disconnected, and verifies single-publisher fencing plus
+/// authoritative snapshot recovery via `reading.conversation_until(...)` over a
+/// fresh direct HTTP/3 connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_http3_no_survivor_cut_fences_old_stream_and_recovers_session_snapshot() {
+    let desk = ServingServer::start("h3-no-survivor-session").await;
+    let phone = Phone::with(recovery_timings(RecoveryTimings {
+        active_retry_initial: Duration::from_millis(20),
+        active_retry_max: Duration::from_millis(80),
+        foreground_retry_initial: Duration::from_millis(50),
+        foreground_retry_max: Duration::from_millis(120),
+        reconnecting_after: Duration::from_millis(40),
+        check_deadline: Duration::from_millis(200),
+        ..RecoveryTimings::default()
+    }));
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone.window.bind_scene("scene-1".to_owned());
+
+    let invite = desk.invite_as_issued().await;
+    let paired = phone
+        .window
+        .confirm_pairing(invite, "desk".to_owned(), "Pocket".to_owned())
+        .await;
+    assert_eq!(
+        paired,
+        PairingOutcome::Paired {
+            name: "desk".to_owned()
+        }
+    );
+
+    let holder = tempfile::tempdir().expect("temp workspaces");
+    let dir = workspace(&holder, SCRIPTED);
+    let session_id = desk.begin(&dir, "Before H3 route cut").await;
+    let script = desk.script().await;
+    script
+        .send(Ok(ProviderEvent::CommandStarted {
+            read: None,
+            activity_id: ProviderActivityId::new("before-cut"),
+            command: "cargo check --before-cut".to_owned(),
+            cwd: None,
+        }
+        .into()))
+        .expect("script receives pre-cut command");
+    let session_ref = listed_session(&phone, "Before H3 route cut").await;
+    phone.window.set_visible_session(Some(session_ref.clone()));
+    let reading = phone.open(&session_ref);
+    reading
+        .conversation_until(|items| {
+            items.iter().any(|item| {
+                matches!(&item.kind, ItemKind::Turn { card } if card.line == "cargo check --before-cut")
+            })
+        })
+        .await;
+
+    // Confirm real direct HTTP/3 is carrying selected work before the cut.
+    let before_cut = phone
+        .servers_until(|s| {
+            s.remotes.iter().any(|r| {
+                r.name == "desk"
+                    && r.connection.selected_work_path.as_deref() == Some("Direct · QUIC")
+            })
+        })
+        .await;
+    let before_row = before_cut
+        .remotes
+        .iter()
+        .find(|r| r.name == "desk")
+        .expect("desk row before cut");
+    assert_eq!(
+        before_row.connection.active_connections,
+        vec!["Direct · QUIC · carrying selected work".to_owned()]
+    );
+    assert!(!before_row.connection.has_overlapping_connections);
+
+    // No-survivor cut: drop network path + close the serving TCP+UDP listener
+    // completely (killing every live direct HTTP/3 connection and SSE stream
+    // with zero survivors), mutate the open session locally while disconnected,
+    // reopen the dual-port listener on the exact same TCP+UDP port, and bring
+    // the phone back online on a fresh Wi-Fi generation so recovery dials a
+    // brand-new direct HTTP/3 connection and fetches an authoritative snapshot.
+    phone.core.network_path_updated(offline_path(2));
+    desk.set_serving_listener(false).await;
+    desk.interrupt(session_id).await;
+    desk.admit_prompt(session_id, "After H3 no-survivor snapshot recovery")
+        .await;
+    let server_snapshot = desk.read(session_id).await;
+    assert!(
+        server_snapshot
+            .messages
+            .iter()
+            .any(|m| m.content == "After H3 no-survivor snapshot recovery"),
+        "server snapshot during cut must contain new prompt; messages={:?}",
+        server_snapshot.messages
+    );
+    desk.set_serving_listener(true).await;
+    phone.core.network_path_updated(wifi_path(3, false, false));
+
+    let recovered_items = reading
+        .conversation_until(|items| {
+            items.iter().any(|item| {
+                matches!(
+                    &item.kind,
+                    ItemKind::UserMessage { text, .. }
+                        if text == "After H3 no-survivor snapshot recovery"
+                )
+            })
+        })
+        .await;
+    let recovered_matches = recovered_items
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                &item.kind,
+                ItemKind::UserMessage { text, .. }
+                    if text == "After H3 no-survivor snapshot recovery"
+            )
+        })
+        .count();
+    assert_eq!(
+        recovered_matches, 1,
+        "single-publisher fencing must prevent duplicate transcript items on snapshot recovery"
+    );
+
+    // Confirm the recovered session stream is once again riding actual Direct · QUIC.
+    let after_cut = phone
+        .servers_until(|s| {
+            s.remotes.iter().any(|r| {
+                r.name == "desk"
+                    && r.connection.selected_work_path.as_deref() == Some("Direct · QUIC")
+            })
+        })
+        .await;
+    let after_row = after_cut
+        .remotes
+        .iter()
+        .find(|r| r.name == "desk")
+        .expect("desk row after cut");
+    assert_eq!(
+        after_row.connection.selected_work_path.as_deref(),
+        Some("Direct · QUIC")
+    );
+    assert!(
+        after_row
+            .connection
+            .redacted_history_copy
+            .starts_with("Shaman connectivity history (redacted)\n"),
+        "live redacted history copy uses canonical header: {}",
+        after_row.connection.redacted_history_copy
     );
 
     drop(reading);

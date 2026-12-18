@@ -1570,6 +1570,71 @@ fn remote_becoming_unreachable_while_picker_open_shows_single_banner_after_grace
 }
 
 #[test]
+fn session_event_refreshing_shows_refreshing_session_banner_without_affecting_other_origins() {
+    let (mut rt, mut replies) = attached_window(Platform::Mac);
+    let remote = Outlook::Remote("studio".to_owned());
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: remote.clone(),
+            event: ManagedEvent::ModelCatalog(fresh_catalog_all_providers()),
+        },
+    );
+    let session = fixtures::session();
+    let snap = fixtures::snapshot(&session, "Remote session");
+    let reference = SessionReference::new(remote.clone(), session.id);
+    let r = reference.clone();
+    rt.update(move |w, _| w.open_session(r));
+    rt.frame(0.0);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(snap.clone()),
+        },
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+
+    hand(&mut rt, RuntimeEvent::Session(SessionEvent::Refreshing));
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.model.connection().interruption_phase(&remote),
+        shaman_protocol::InterruptionPhase::RefreshingSession
+    );
+    assert_eq!(
+        rt.state
+            .model
+            .connection()
+            .interruption_phase(&Outlook::Local),
+        shaman_protocol::InterruptionPhase::Connected
+    );
+    assert!(
+        rt.state.model.connection().is_unreachable(&remote),
+        "stale session actions are disabled immediately during session refresh"
+    );
+    let rendered = all_text(&rt);
+    assert!(
+        rendered.contains("Refreshing session"),
+        "desktop banner must render Refreshing session: {rendered}"
+    );
+
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(snap))),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.model.connection().interruption_phase(&remote),
+        shaman_protocol::InterruptionPhase::Connected
+    );
+    assert!(
+        !all_text(&rt).contains("Refreshing session"),
+        "authoritative snapshot clears Refreshing session banner quietly"
+    );
+}
+
+#[test]
 fn slash_commands_handle_unbuilt_unreachable_grace_and_provisional_session_cleanly() {
     // 1. Unbuilt known bare & text-taking slash commands (/context, /move ...)
     // never fall through as literal user Prompts; /compact dispatches CompactSession cleanly.

@@ -30,8 +30,8 @@ use shaman_client_model::{
 };
 use shaman_pairing::{Redeemer, StoredRemote, WayStanding, canonical_relay, relay::undiallable};
 use shaman_protocol::{
-    Remote, RemoteConnectivitySnapshot, RemoteDiagnosticReason, UDP_DID_NOT_ANSWER, Way,
-    format_check_age,
+    ActiveConnectionDetail, EMPTY_CONNECTIVITY_HISTORY_MESSAGE, Remote, RemoteConnectivitySnapshot,
+    Way, format_elapsed_age,
 };
 use tokio::sync::watch;
 
@@ -60,21 +60,25 @@ pub struct Servers {
 /// Passive connection details, active overlapping connections, check age,
 /// repeated fallback diagnostics, and bounded redacted history for a Remote
 /// (ADR-0124, #1190). Never initiates network probes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ServerConnectionDetails {
     /// Path currently carrying selected work (e.g. `"Direct · QUIC"`), or
     /// `None` when idle.
     pub selected_work_path: Option<String>,
-    /// Active connections currently open for this remote, distinguishing
-    /// overlapping connections (e.g. `"Direct · QUIC (selected work)"`,
-    /// `"Direct · TCP"`).
+    /// Active connections currently open for this remote, formatted via the
+    /// shared [`ActiveConnectionDetail::label`] helper so overlapping counts
+    /// and relay leg carriers stay consistent across every client.
     pub active_connections: Vec<String>,
+    /// Whether more than one active connection exists (including same-kind
+    /// overlapping connections).
+    pub has_overlapping_connections: bool,
     /// Validated standby backup path, present only after end-to-end validation.
     pub validated_backup: Option<String>,
     /// Attempts currently in progress, separate from active connections.
     pub attempts: Vec<String>,
-    /// Formatted age of the last explicit connectivity check (`None` when not
-    /// checked or expired on network/pairing/way changes).
+    /// Relative age of the last explicit connectivity check (e.g. `"just now"`,
+    /// `"15s ago"`, without a leading `"Checked "` prefix so `LabeledContent`
+    /// renders `"Last checked · just now"`). `None` when unchecked or expired.
     pub last_check_age: Option<String>,
     /// Typed diagnostic note (e.g. `"UDP didn't answer; preferring TCP for
     /// this destination on this network."`), never guessing why.
@@ -83,8 +87,28 @@ pub struct ServerConnectionDetails {
     /// 512 total; anonymous slots, elapsed ages, transitions, repeat counts,
     /// and reason categories).
     pub history_lines: Vec<String>,
+    /// Core-owned message shown when no history transitions were recorded in
+    /// the last 15 minutes.
+    pub empty_history_message: String,
     /// Clipboard-safe redacted history copy.
     pub redacted_history_copy: String,
+}
+
+impl Default for ServerConnectionDetails {
+    fn default() -> Self {
+        Self {
+            selected_work_path: None,
+            active_connections: Vec::new(),
+            has_overlapping_connections: false,
+            validated_backup: None,
+            attempts: Vec::new(),
+            last_check_age: None,
+            diagnostic_note: None,
+            history_lines: Vec::new(),
+            empty_history_message: EMPTY_CONNECTIVITY_HISTORY_MESSAGE.to_owned(),
+            redacted_history_copy: RemoteConnectivitySnapshot::format_redacted_history_copy(&[]),
+        }
+    }
 }
 
 impl ServerConnectionDetails {
@@ -93,44 +117,25 @@ impl ServerConnectionDetails {
         let active_connections = obs
             .connections
             .iter()
-            .map(|conn| {
-                let mut label = conn.path.label().to_owned();
-                if let Some(carrier) = conn.this_device_carrier.and_then(|c| c.label()) {
-                    label = format!("{label} ({carrier})");
-                }
-                if conn.carrying_selected_work {
-                    format!("{label} (selected work)")
-                } else {
-                    label
-                }
-            })
+            .map(ActiveConnectionDetail::label)
             .collect();
+        let has_overlapping_connections = obs.has_overlapping_connections();
         let validated_backup = obs.validated_backup.map(|path| path.label().to_owned());
         let attempts = obs.attempts.iter().map(|a| a.label.clone()).collect();
-        let last_check_age = obs.last_check_age_ms.map(format_check_age);
-        let diagnostic_note = if obs.udp_suppressed {
-            Some(format!(
-                "{UDP_DID_NOT_ANSWER}; preferring TCP for this destination on this network."
-            ))
-        } else {
-            obs.diagnostic_reason
-                .and_then(RemoteDiagnosticReason::detail_note)
-                .map(str::to_owned)
-        };
+        let last_check_age = obs.last_check_age_ms.map(format_elapsed_age);
+        let diagnostic_note = obs.diagnostic_note();
         let history_lines = obs.history.iter().map(|e| e.format_line()).collect();
-        let redacted_history_copy = if obs.redacted_history_copy.is_empty() {
-            RemoteConnectivitySnapshot::format_redacted_history_copy(&obs.history)
-        } else {
-            obs.redacted_history_copy.clone()
-        };
+        let redacted_history_copy = obs.effective_redacted_history_copy();
         Self {
             selected_work_path,
             active_connections,
+            has_overlapping_connections,
             validated_backup,
             attempts,
             last_check_age,
             diagnostic_note,
             history_lines,
+            empty_history_message: EMPTY_CONNECTIVITY_HISTORY_MESSAGE.to_owned(),
             redacted_history_copy,
         }
     }

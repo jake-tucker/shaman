@@ -488,8 +488,7 @@ impl Connection {
     /// currently refreshing a stalled session stream, so stale actions
     /// (Send, Stop, Approval, Questionnaire) are disabled immediately.
     pub fn is_unreachable(&self, origin: &Outlook) -> bool {
-        origin.remote_name().is_some()
-            && (self.recovering.contains_key(origin) || self.session_refreshing.contains(origin))
+        origin.remote_name().is_some() && self.interruption_phase(origin).disables_stale_actions()
     }
 
     /// Why an Origin cannot be reached, where its reader can do something

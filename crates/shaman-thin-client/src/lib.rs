@@ -1088,6 +1088,18 @@ impl ThinClient {
                 seen = now;
             }
         });
+        // Refresh passive connection details and redacted history in `Servers`
+        // whenever a real transport transition or connection replacement lands.
+        let mut connectivity_changed = inner.redeemer.connectivity_changes();
+        let shown = Arc::downgrade(&inner);
+        runtime.spawn(async move {
+            while connectivity_changed.changed().await.is_ok() {
+                let Some(inner) = shown.upgrade() else {
+                    return;
+                };
+                inner.remotes.refresh();
+            }
+        });
         // Keep passive LAN discovery status and permission remedy in `Servers`
         // synchronized with `LanDiscoveryDirective` without ever leaking
         // secrets or listing unpaired devices.

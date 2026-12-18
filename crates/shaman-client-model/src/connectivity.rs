@@ -19,12 +19,13 @@
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use shaman_protocol::{
-    ActiveConnectionDetail, DirectAddressPolicy, DirectIpEndpoint, DirectPorts, HostnameProvenance,
-    HostnameSpec, IpProvenance, ListenerState, ManualIpEndpoint, RedactedHistoryEntry, Remote,
-    RemoteAttemptDetail, RemoteConnectivitySnapshot, RemoteDiagnosticReason, RemoteStatus,
-    ServingForwardingWarning, ServingPathKind, ServingSettings, StagedDirectWay, StagedOffer,
-    StagedOfferError, StagedOfferInput, StagedWay, UDP_DID_NOT_ANSWER, UdpBindStatus,
-    UnreachableReason, Way, format_check_age,
+    ActiveConnectionDetail, DirectAddressPolicy, DirectIpEndpoint, DirectPorts,
+    EMPTY_CONNECTIVITY_HISTORY_MESSAGE, HostnameProvenance, HostnameSpec, IpProvenance,
+    LISTENER_CLOSED_REMEDY as PROTOCOL_LISTENER_CLOSED_REMEDY, ListenerState, ManualIpEndpoint,
+    RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
+    RemoteDiagnosticReason, RemoteStatus, ServingForwardingWarning, ServingPathKind,
+    ServingSettings, StagedDirectWay, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay,
+    UdpBindStatus, UnreachableReason, Way, format_check_age,
 };
 
 use crate::remote_access::{Barred, RemoteAccess};
@@ -67,9 +68,8 @@ pub const LOCAL_NETWORK_PERMISSION_REMEDY: &str = "Local network access is turne
 pub const CHECK_CONNECTIVITY_LABEL: &str = "Check connectivity";
 
 /// Guidance shown when a paired server's direct listener is closed on the
-/// serving machine (ADR-0124, #1163).
-pub const LISTENER_CLOSED_REMEDY: &str = "Direct connections are turned off on that server. Enable \
-    direct connections in Serving settings there to reach it directly.";
+/// serving machine (ordinary English capitalization, ADR-0124, #1163).
+pub const LISTENER_CLOSED_REMEDY: &str = PROTOCOL_LISTENER_CLOSED_REMEDY;
 
 /// Label for copying a redacted connectivity history account (ADR-0124).
 pub const COPY_REDACTED_HISTORY_LABEL: &str = "Copy redacted history";
@@ -649,6 +649,7 @@ pub enum ConnectivityRemedy {
     WrongPinAttempt { message: String },
     UpdateRemote { message: String },
     UpdateHere { message: String },
+    ListenerClosed { message: String },
 }
 
 impl ConnectivityRemedy {
@@ -660,7 +661,8 @@ impl ConnectivityRemedy {
             | Self::ResumePausedAccess { message }
             | Self::WrongPinAttempt { message }
             | Self::UpdateRemote { message }
-            | Self::UpdateHere { message } => message,
+            | Self::UpdateHere { message }
+            | Self::ListenerClosed { message } => message,
         }
     }
 }
@@ -783,22 +785,100 @@ impl PassiveRemoteDetails {
         self.attempts = obs.attempts.clone();
         self.last_check_age = obs.last_check_age_ms.map(format_check_age);
         self.udp_suppressed = obs.udp_suppressed;
-        self.diagnostic_note = if obs.udp_suppressed {
-            Some(format!(
-                "{UDP_DID_NOT_ANSWER}; preferring TCP for this destination on this network."
-            ))
-        } else {
-            obs.diagnostic_reason
-                .and_then(RemoteDiagnosticReason::detail_note)
-                .map(str::to_owned)
-        };
+        self.diagnostic_note = obs.diagnostic_note();
         self.history = obs.history.clone();
-        self.redacted_history_copy = if obs.redacted_history_copy.is_empty() {
-            RemoteConnectivitySnapshot::format_redacted_history_copy(&obs.history)
-        } else {
-            obs.redacted_history_copy.clone()
-        };
+        self.redacted_history_copy = obs.effective_redacted_history_copy();
+        if obs.diagnostic_reason == Some(RemoteDiagnosticReason::ListenerClosed)
+            && !self
+                .remedies
+                .iter()
+                .any(|remedy| matches!(remedy, ConnectivityRemedy::ListenerClosed { .. }))
+        {
+            self.remedies.push(ConnectivityRemedy::ListenerClosed {
+                message: LISTENER_CLOSED_REMEDY.to_owned(),
+            });
+        }
         self
+    }
+
+    /// Whether more than one active connection exists for this remote
+    /// (including same-kind overlapping connections).
+    pub fn has_overlapping_connections(&self) -> bool {
+        self.connections.iter().map(|c| c.connections).sum::<u32>() > 1
+    }
+
+    /// Core-owned empty history message shared across clients.
+    pub fn empty_history_message() -> &'static str {
+        EMPTY_CONNECTIVITY_HISTORY_MESSAGE
+    }
+
+    /// Passive CLI status lines for this paired remote: separates selected work
+    /// path, overlapping active connections, validated backup, attempts, check
+    /// age, offered ways, access standing, diagnostics/remedies, and bounded
+    /// redacted history without initiating any network I/O (ADR-0124, #1190).
+    pub fn cli_status_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Remote {}: {} · Access: {}",
+            self.name,
+            self.connection.label(),
+            self.access.label
+        ));
+        let carrying = self
+            .selected_work_path
+            .map(|path| path.label())
+            .unwrap_or("Idle");
+        lines.push(format!("  Carrying selected work: {carrying}"));
+        if self.has_overlapping_connections() {
+            let active: Vec<String> = self
+                .connections
+                .iter()
+                .map(ActiveConnectionDetail::label)
+                .collect();
+            lines.push(format!("  Active connections: {}", active.join("; ")));
+        }
+        if let Some(backup) = self.validated_backup {
+            lines.push(format!("  Validated backup: {}", backup.label()));
+        }
+        if !self.attempts.is_empty() {
+            let attempts: Vec<&str> = self.attempts.iter().map(|a| a.label.as_str()).collect();
+            lines.push(format!("  Attempts: {}", attempts.join(", ")));
+        }
+        if let Some(age) = &self.last_check_age {
+            lines.push(format!("  {age}"));
+        }
+        let offered = if self.ways.is_empty() {
+            "none".to_owned()
+        } else {
+            self.ways
+                .iter()
+                .map(|w| w.address.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        lines.push(format!("  Offered ways: {offered}"));
+        if let Some(note) = &self.diagnostic_note {
+            lines.push(format!("  Note: {note}"));
+        }
+        for remedy in &self.remedies {
+            let text = match remedy {
+                ConnectivityRemedy::ResumePausedAccess { message }
+                | ConnectivityRemedy::OpenLocalNetworkSettings { message }
+                | ConnectivityRemedy::LogInAtRelay { message, .. }
+                | ConnectivityRemedy::AddRelay { message, .. }
+                | ConnectivityRemedy::UpdateRemote { message }
+                | ConnectivityRemedy::UpdateHere { message }
+                | ConnectivityRemedy::ListenerClosed { message }
+                | ConnectivityRemedy::WrongPinAttempt { message } => message.as_str(),
+            };
+            if self.diagnostic_note.as_deref() != Some(text) {
+                lines.push(format!("  Remedy: {text}"));
+            }
+        }
+        for line in self.redacted_history_copy.lines() {
+            lines.push(format!("  {line}"));
+        }
+        lines
     }
 
     /// Builds passive remote details from locally known state alone.
@@ -1242,7 +1322,7 @@ mod tests {
         assert_eq!(details.connections.len(), 2);
         assert_eq!(details.last_check_age.as_deref(), Some("Checked 15s ago"));
         let note = details.diagnostic_note.as_deref().expect("UDP note");
-        assert!(note.contains(UDP_DID_NOT_ANSWER), "{note}");
+        assert!(note.contains(shaman_protocol::UDP_DID_NOT_ANSWER), "{note}");
         assert!(!note.to_ascii_lowercase().contains("firewall"), "{note}");
         assert!(details.redacted_history_copy.contains("UDP didn't answer"));
         assert!(!details.redacted_history_copy.contains("studio"));

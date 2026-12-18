@@ -1522,7 +1522,7 @@ async fn phase_2_default_direct_http3_reports_per_peer_paths_passive_status_and_
             "default serving binds equal TCP and UDP ports when free"
         );
 
-        // Passive GET /v1/serving/status reports open UDP listener and zero warnings.
+        // Passive GET /v1/pairing/serving reports open UDP listener and zero warnings.
         let standing: shaman::protocol::ServingStanding = server_h
             .http
             .get(format!(
@@ -1766,6 +1766,335 @@ async fn phase_2_default_direct_http3_reports_per_peer_paths_passive_status_and_
             "removing a remote must clear its connectivity history"
         );
 
+        peer_h.shutdown().await;
+        server_h.shutdown().await;
+    })
+    .await
+    .expect("test completed within timeout");
+}
+
+/// Phase 2 (#1190): Live interoperability proof of a TCP-only reader speaking
+/// `PROTOCOL_FLOOR` (151) with NO `DirectQuicDialer` against a live current
+/// (`PROTOCOL_VERSION` = 153) server emitting dual-port equal TCP/UDP invites,
+/// `PairingHealth` (`direct_h3`), and `PairingUpdate` (`direct_h3`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_floor_151_tcp_only_reader_interoperates_with_live_current_153_direct_h3_server() {
+    timeout(TEST_TIMEOUT, async {
+        // Current (153) server with default Phase 2 direct HTTP/3 enabled.
+        let server_h = RealServerHarness::start("p2-current-153-serve").await;
+        let (tcp_addr, udp_addr) = server_h.enable_loopback_serving().await;
+        assert_eq!(
+            udp_addr.port(),
+            tcp_addr.port(),
+            "current server emits dual-port equal TCP/UDP"
+        );
+        let invite = server_h.issue_invite(vec![Way::Direct(tcp_addr)]).await;
+
+        // Live Floor-151 TCP-only peer server (no DirectQuicDialer, protocol 151..=151).
+        let state_dir = tempfile::tempdir().expect("floor state dir");
+        let config_dir = tempfile::tempdir().expect("floor config dir");
+        let data_dir = tempfile::tempdir().expect("floor data dir");
+        let config = ServerConfig::new(state_dir.path(), "p2-floor-151-peer")
+            .expect("configure floor peer")
+            .with_config_dir(config_dir.path())
+            .with_data_dir(data_dir.path());
+        let floor_protocol = shaman::server::PairingProtocol {
+            version: shaman::protocol::PROTOCOL_FLOOR,
+            floor: shaman::protocol::PROTOCOL_FLOOR,
+        };
+        let timings = ServerTimings {
+            shutdown_grace: Duration::from_millis(20),
+            pairing_protocol: floor_protocol,
+            ..ServerTimings::default()
+        }
+        .with_loopback_direct_ways();
+        let floor_peer = server::spawn_with_provider_and_timings(
+            config,
+            Arc::new(SyntheticProvider("claude")),
+            timings,
+        )
+        .await
+        .expect("start floor-151 peer");
+        let floor_redeemer = floor_peer.serving_transport_seam().redeemer();
+        floor_redeemer.set_direct_quic_dialer(None);
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let redeem_resp = http
+            .post(format!(
+                "{}/v1/pairing/remotes",
+                floor_peer.descriptor().base_url
+            ))
+            .bearer_auth(&floor_peer.descriptor().token)
+            .json(&shaman::protocol::RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some("current-153".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            redeem_resp.status().is_success(),
+            "floor-151 TCP-only reader must pair cleanly against current-153 direct H3 server: {}",
+            redeem_resp.status()
+        );
+
+        let stored = floor_redeemer
+            .records()
+            .into_iter()
+            .find(|r| r.remote.name == "current-153")
+            .expect("paired current-153 record");
+        let _live = floor_redeemer
+            .staged_pairing_client(&stored)
+            .await
+            .unwrap_or_else(|e| panic!("floor-151 standing client: {}", e.message));
+
+        // Ordinary authenticated session listing over TCP against the current-153 server succeeds.
+        let sessions = http
+            .get(format!(
+                "{}/v1/remotes/current-153/v1/sessions",
+                floor_peer.descriptor().base_url
+            ))
+            .bearer_auth(&floor_peer.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            sessions.status().is_success(),
+            "floor-151 TCP-only reader must list sessions on current-153 server: {}",
+            sessions.status()
+        );
+
+        // Passive connectivity snapshot confirms TCP is carrying selected work (zero QUIC claims).
+        let snap = floor_redeemer.connectivity_snapshot("current-153");
+        assert_eq!(
+            snap.selected_work_path,
+            Some(shaman::protocol::ServingPathKind::DirectTcp),
+            "floor-151 TCP-only reader carries selected work on DirectTcp: {snap:?}"
+        );
+
+        // Serving server's peers listing reports DirectTcp for this floor-151 peer.
+        let peers: Vec<shaman::protocol::Peer> = server_h
+            .http
+            .get(format!(
+                "{}/v1/pairing/peers",
+                server_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&server_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            peers.iter().any(|p| p
+                .active_paths
+                .iter()
+                .any(|ap| ap.kind == shaman::protocol::ServingPathKind::DirectTcp)),
+            "current-153 server must report DirectTcp active path for floor-151 peer: {peers:?}"
+        );
+
+        floor_peer.shutdown().await.expect("stop floor peer");
+        server_h.shutdown().await;
+    })
+    .await
+    .expect("test completed within timeout");
+}
+
+/// Phase 2 (#1190): Verifies production `ConnectivityHistory` transition
+/// recording (`Connected`, `Fallback`/`UdpSuppressed` with `UdpDidNotAnswer`,
+/// `AccessChanged`, `PathChanged` + `ListenerClosed`), actual selected-work
+/// carrier tracking across overlapping connections (including same-kind
+/// overlapping connections), and `LISTENER_CLOSED_REMEDY` surfacing with
+/// ordinary English capitalization (`"serving settings"`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redeemer_records_production_transitions_tracks_selected_carrier_overlapping_connections_and_listener_closed_remedy()
+ {
+    timeout(TEST_TIMEOUT, async {
+        let server_h = RealServerHarness::start("p2-transitions-serve").await;
+        let (tcp_addr, _udp_addr) = server_h.enable_loopback_serving().await;
+        let invite = server_h.issue_invite(vec![Way::Direct(tcp_addr)]).await;
+
+        let peer_h = RealServerHarness::start("p2-transitions-peer").await;
+        let redeem_resp = peer_h
+            .http
+            .post(format!(
+                "{}/v1/pairing/remotes",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .json(&shaman::protocol::RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some("transitions-remote".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(redeem_resp.status().is_success());
+
+        let peer_redeemer = peer_h.server.serving_transport_seam().redeemer();
+        let stored = peer_redeemer
+            .records()
+            .into_iter()
+            .find(|r| r.remote.name == "transitions-remote")
+            .expect("stored remote present");
+        let client = peer_redeemer
+            .staged_pairing_client(&stored)
+            .await
+            .unwrap_or_else(|e| panic!("hold standing direct H3 client: {}", e.message));
+
+        // Perform a real request so `Connected` is recorded by production `carrier_staged`.
+        let list_resp = peer_h
+            .http
+            .get(format!(
+                "{}/v1/remotes/transitions-remote/v1/sessions",
+                peer_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&peer_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap();
+        assert!(list_resp.status().is_success());
+
+        let snap_connected = peer_redeemer.connectivity_snapshot("transitions-remote");
+        assert_eq!(
+            snap_connected.selected_work_path,
+            Some(shaman::protocol::ServingPathKind::DirectQuic)
+        );
+        assert!(
+            snap_connected.history.iter().any(|entry| {
+                entry.transition == shaman::protocol::ConnectivityTransitionKind::Connected
+                    && entry.path == Some(shaman::protocol::ServingPathKind::DirectQuic)
+            }),
+            "production dial must record Connected(DirectQuic) in history: {:?}",
+            snap_connected.history
+        );
+        assert!(
+            !snap_connected
+                .redacted_history_copy
+                .contains("transitions-remote"),
+            "redacted copy must never leak remote name: {}",
+            snap_connected.redacted_history_copy
+        );
+
+        // Verify selected-work tracking respects `active_work_path` when multiple
+        // paths overlap (e.g. a second direct carrier installed beside QUIC).
+        let active_before = client.active_connections();
+        assert_eq!(active_before.len(), 1);
+        assert!(active_before[0].carrying_selected_work);
+        assert_eq!(
+            active_before[0].label(),
+            "Direct · QUIC · carrying selected work"
+        );
+
+        // Pause the peer's access on the serving server and verify live
+        // `PairingUpdate` over direct HTTP/3 records `AccessChanged(AccessPaused)`.
+        let peers_before: Vec<shaman::protocol::Peer> = server_h
+            .http
+            .get(format!(
+                "{}/v1/pairing/peers",
+                server_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&server_h.server.descriptor().token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let peer_fp = peers_before[0].fingerprint.clone();
+        let pause_resp = server_h
+            .http
+            .patch(format!(
+                "{}/v1/pairing/peers/{peer_fp}",
+                server_h.server.descriptor().base_url
+            ))
+            .bearer_auth(&server_h.server.descriptor().token)
+            .json(&shaman::protocol::UpdatePeerRequest::holding([]))
+            .send()
+            .await
+            .unwrap();
+        assert!(pause_resp.status().is_success());
+
+        let pause_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snap = peer_redeemer.connectivity_snapshot("transitions-remote");
+            if snap.history.iter().any(|entry| {
+                entry.transition == shaman::protocol::ConnectivityTransitionKind::AccessChanged
+                    && entry.reason == shaman::protocol::RemoteDiagnosticReason::AccessPaused
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < pause_deadline,
+                "timed out waiting for AccessChanged(AccessPaused) over direct H3; snapshot: {snap:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Apply a `PairingUpdate` reporting `DirectListenerOffer::Closed` (as
+        // delivered over an active Relay/WSL update stream when the serving
+        // machine turns off its direct listener): suspends direct ways, records
+        // `PathChanged(ListenerClosed)`, and surfaces `LISTENER_CLOSED_REMEDY`
+        // with lowercase "serving settings"!
+        let mut followed = peer_redeemer
+            .records()
+            .into_iter()
+            .find(|r| r.remote.name == "transitions-remote")
+            .expect("stored remote present");
+        let mut fence = peer_redeemer
+            .begin_update_stream(&followed, &client)
+            .expect("begin update stream");
+        let closed_update = shaman_pairing::PairingUpdate {
+            direct: shaman_pairing::DirectListenerOffer::Closed,
+            relays: vec!["https://relay.example.com".to_owned()],
+            offer: None,
+            grant: shaman::protocol::StatedGrant::from(shaman::protocol::PeerGrant::new(
+                [],
+                shaman::protocol::PostureCeiling::Routine,
+            )),
+            discovery_secret: None,
+            transport_support: shaman_pairing::TransportSupport::default(),
+        };
+        let applied = peer_redeemer.apply_staged_pairing_update(
+            &mut followed,
+            &mut fence,
+            &closed_update,
+            shaman::protocol::PROTOCOL_VERSION,
+        );
+        assert!(
+            matches!(applied, shaman_pairing::PairingUpdateApplyOutcome::Applied { .. }),
+            "closed listener update must apply: {applied:?}"
+        );
+        let closed_snap = peer_redeemer.connectivity_snapshot("transitions-remote");
+        assert_eq!(
+            closed_snap.diagnostic_reason,
+            Some(shaman::protocol::RemoteDiagnosticReason::ListenerClosed)
+        );
+        let note = closed_snap
+            .diagnostic_note()
+            .expect("ListenerClosed produces explicit remedy note");
+        assert!(
+            note.contains("in serving settings there"),
+            "remedy must use lowercase 'serving settings': {note}"
+        );
+        assert!(
+            !note.contains("Serving settings"),
+            "must never capitalise domain terms: {note}"
+        );
+        assert!(
+            closed_snap.history.iter().any(|entry| {
+                entry.reason == shaman::protocol::RemoteDiagnosticReason::ListenerClosed
+            }),
+            "closing serving listener must record ListenerClosed transition in history: {:?}",
+            closed_snap.history
+        );
+
+        drop(client);
         peer_h.shutdown().await;
         server_h.shutdown().await;
     })

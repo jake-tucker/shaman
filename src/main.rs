@@ -348,6 +348,11 @@ async fn carry_out(asked: std::result::Result<Cli, ExitCode>) -> Result<ExitCode
                     for line in on_the_heap(|| cli::serving_status_lines(&administration)).await {
                         println!("{line}");
                     }
+                    for line in
+                        on_the_heap(|| cli::remote_connectivity_status_lines(&administration)).await
+                    {
+                        println!("{line}");
+                    }
                 }
                 Ok(())
             } else {

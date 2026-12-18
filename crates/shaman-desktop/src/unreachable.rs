@@ -84,20 +84,30 @@ fn banner_reading_for_origin(
     window: &Window,
     origin: &shaman_protocol::Outlook,
 ) -> Option<BannerReading> {
-    let name = origin.remote_name()?;
     let phase = window.model.connection().interruption_phase(origin);
-    match phase {
-        InterruptionPhase::Connected | InterruptionPhase::SilentStale => None,
-        InterruptionPhase::Reconnecting => Some(BannerReading {
+    if phase == InterruptionPhase::RefreshingSession {
+        return Some(BannerReading {
             origin: origin.clone(),
-            summary: format!("{name} · Reconnecting"),
+            summary: phase
+                .banner_label()
+                .unwrap_or("Refreshing session")
+                .to_owned(),
             detail: None,
             login_relay: None,
             retrying: window.model.is_origin_retrying(origin),
-        }),
-        InterruptionPhase::RefreshingSession => Some(BannerReading {
+        });
+    }
+    let name = origin.remote_name()?;
+    match phase {
+        InterruptionPhase::Connected
+        | InterruptionPhase::SilentStale
+        | InterruptionPhase::RefreshingSession => None,
+        InterruptionPhase::Reconnecting => Some(BannerReading {
             origin: origin.clone(),
-            summary: "Refreshing session".to_owned(),
+            summary: format!(
+                "{name} · {}",
+                phase.banner_label().unwrap_or("Reconnecting")
+            ),
             detail: None,
             login_relay: None,
             retrying: window.model.is_origin_retrying(origin),

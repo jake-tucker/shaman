@@ -934,17 +934,24 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
         let failed_udp_keys = result.failed_udp_keys_for_winner;
         let late_upgrade = result.late_upgrade;
         let Some(protocol) = verify_health else {
+            let udp_fallback = !failed_udp_keys.is_empty();
+            let mut udp_suppressed = false;
             for key in failed_udp_keys {
-                dialer
+                if dialer
                     .direct_quic
                     .suppression
-                    .record_udp_reachability_failure_with_working_tcp(key);
+                    .record_udp_reachability_failure_with_working_tcp(key)
+                {
+                    udp_suppressed = true;
+                }
             }
             return (
                 StagedDialOutcome {
                     winner: Some(winner),
                     health_rejection: None,
                     failures: accumulated_failures,
+                    udp_fallback,
+                    udp_suppressed,
                 },
                 late_upgrade,
             );
@@ -959,11 +966,16 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
             ConnectionHealthResult::Compatible(health) => {
                 // Only record confirmed UDP reachability failures once TCP
                 // actually passed authenticated `/health`.
+                let udp_fallback = !failed_udp_keys.is_empty();
+                let mut udp_suppressed = false;
                 for key in failed_udp_keys {
-                    dialer
+                    if dialer
                         .direct_quic
                         .suppression
-                        .record_udp_reachability_failure_with_working_tcp(key);
+                        .record_udp_reachability_failure_with_working_tcp(key)
+                    {
+                        udp_suppressed = true;
+                    }
                 }
                 winner.carrier.verified_health = Some(Arc::new(*health));
                 return (
@@ -971,6 +983,8 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
                         winner: Some(winner),
                         health_rejection: None,
                         failures: accumulated_failures,
+                        udp_fallback,
+                        udp_suppressed,
                     },
                     late_upgrade,
                 );
@@ -990,6 +1004,8 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
                             observation,
                         }),
                         failures: accumulated_failures,
+                        udp_fallback: false,
+                        udp_suppressed: false,
                     },
                     None,
                 );
@@ -1008,6 +1024,8 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
                             observation,
                         }),
                         failures: accumulated_failures,
+                        udp_fallback: false,
+                        udp_suppressed: false,
                     },
                     None,
                 );
@@ -1027,10 +1045,24 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
             winner: None,
             health_rejection: None,
             failures: accumulated_failures,
+            udp_fallback: false,
+            udp_suppressed: false,
         },
         None,
     )
 }
+
+/// Callback invoked when [`PairingHttpClient`] observes a significant
+/// transport transition so owning [`super::Redeemer`] instances record
+/// redacted connectivity history (ADR-0124, #1190).
+pub type ConnectivityObserver = Arc<
+    dyn Fn(
+            shaman_protocol::ConnectivityTransitionKind,
+            Option<shaman_protocol::ServingPathKind>,
+            shaman_protocol::RemoteDiagnosticReason,
+        ) + Send
+        + Sync,
+>;
 
 /// The pinned-key client a Serving Server is asked through. Over each way it
 /// is asked by, it keeps one connection — dialled to a direct way, or joined
@@ -1117,6 +1149,14 @@ pub struct PairingHttpClient {
     /// background upgrades and pauses HTTP/2 keepalives while allowing primary
     /// connections to survive.
     pub backgrounded: Arc<crate::KeepalivePause>,
+    /// The path kind of the carrier most recently selected to carry active
+    /// requests/streams on this client, used to distinguish the actual
+    /// selected-work path from idle or draining overlapping connections.
+    pub active_work_path: StdMutex<Option<shaman_protocol::ServingPathKind>>,
+    /// Optional observer notified on real transport transitions (connect,
+    /// fallback, UDP suppression, late upgrade, disconnect) for bounded
+    /// redacted connectivity history (ADR-0124, #1190).
+    pub connectivity_observer: Option<ConnectivityObserver>,
 }
 
 /// Result of validating a Remote's currently standing connections with
@@ -1199,6 +1239,8 @@ pub struct StagedDialOutcome {
     pub winner: Option<StagedDialWinner>,
     pub health_rejection: Option<CarrierHealthRejection>,
     pub failures: AttemptFailures,
+    pub udp_fallback: bool,
+    pub udp_suppressed: bool,
 }
 
 /// A staged remote dial shared across concurrent callers asking for the same
@@ -1284,11 +1326,33 @@ pub fn next_observation(counter: &AtomicU64) -> u64 {
 }
 
 impl PairingHttpClient {
+    /// Notes which carrier kind is actively carrying selected work for this
+    /// remote so [`Self::active_connections`] marks the true active path rather
+    /// than guessing by static priority order when multiple paths overlap.
+    pub fn note_active_work_carrier(&self, kind: CarrierKind) {
+        *self
+            .active_work_path
+            .lock()
+            .expect("active_work_path lock is not poisoned") = Some(kind.to_serving_path_kind());
+    }
+
+    fn record_transition(
+        &self,
+        transition: shaman_protocol::ConnectivityTransitionKind,
+        path: Option<shaman_protocol::ServingPathKind>,
+        reason: shaman_protocol::RemoteDiagnosticReason,
+    ) {
+        if let Some(observer) = &self.connectivity_observer {
+            observer(transition, path, reason);
+        }
+    }
+
     /// Passively inspects all currently live non-closed connections held by
     /// this client across `over_ways`, ephemeral hostname carriers, and
     /// ephemeral LAN carriers, distinguishing overlapping connections by path
-    /// kind and count and marking the highest-priority active path as carrying
-    /// selected work (ADR-0124, #1190). Performs zero network I/O.
+    /// kind and count and marking the carrier actually carrying selected work
+    /// (falling back to the highest-priority live path if none is recorded yet;
+    /// ADR-0124, #1190). Performs zero network I/O.
     pub fn active_connections(&self) -> Vec<shaman_protocol::ActiveConnectionDetail> {
         use shaman_protocol::{ActiveConnectionDetail, RelayLegCarrier, ServingPathKind};
         use std::collections::BTreeMap;
@@ -1338,14 +1402,24 @@ impl PairingHttpClient {
             ServingPathKind::RelayQuic,
             ServingPathKind::RelayHttp2WebSocket,
         ];
+        let tracked_work_path = *self
+            .active_work_path
+            .lock()
+            .expect("active_work_path lock is not poisoned");
+        let selected_path = tracked_work_path
+            .filter(|kind| counts.get(kind).copied().unwrap_or(0) > 0)
+            .or_else(|| {
+                ORDER
+                    .into_iter()
+                    .find(|kind| counts.get(kind).copied().unwrap_or(0) > 0)
+            });
+
         let mut details = Vec::new();
-        let mut selected_marked = false;
         for kind in ORDER {
             if let Some(&connections) = counts.get(&kind)
                 && connections > 0
             {
-                let carrying_selected_work = !selected_marked;
-                selected_marked = true;
+                let carrying_selected_work = selected_path == Some(kind);
                 let this_device_carrier = (kind == ServingPathKind::RelayHttp2WebSocket)
                     .then_some(RelayLegCarrier::WebSocket);
                 details.push(ActiveConnectionDetail {
@@ -1368,7 +1442,8 @@ impl PairingHttpClient {
             .late_upgrade_cancel
             .lock()
             .expect("late_upgrade_cancel lock is not poisoned")
-            .is_some()
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
         {
             attempts.push(shaman_protocol::RemoteAttemptDetail {
                 label: "Trying direct HTTP/3".to_owned(),
@@ -1640,6 +1715,18 @@ impl PairingHttpClient {
         for conn in connections {
             conn.give_up_standing();
         }
+        let previous = self
+            .active_work_path
+            .lock()
+            .expect("active_work_path lock is not poisoned")
+            .take();
+        if previous.is_some() {
+            self.record_transition(
+                shaman_protocol::ConnectivityTransitionKind::Disconnected,
+                previous,
+                shaman_protocol::RemoteDiagnosticReason::None,
+            );
+        }
     }
 
     /// Installs a freshly proven replacement [`StagedDialWinner`] for new
@@ -1649,7 +1736,9 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
-        if let Some(lan_key) = winner.lan_candidate {
+        let replaced_path = winner.carrier.kind().to_serving_path_kind();
+        self.note_active_work_carrier(winner.carrier.kind());
+        let installed = if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             *self
                 .standing_direct_lan
@@ -1657,47 +1746,54 @@ impl PairingHttpClient {
                 .expect("standing LAN direct lock is not poisoned") =
                 Some((lan_key, winner.carrier.clone()));
             self.retire_all_standing_except(None, false, true);
-            return (way, None, winner.carrier);
-        }
-        match winner.way {
-            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
-                let way = Way::Direct(ip.tcp_socket_addr());
-                self.over(&way)
-                    .install_standing_replacing(winner.carrier.clone());
-                self.retire_all_standing_except(Some(&way), false, false);
-                (way, Some(ip.direct_key()), winner.carrier)
-            }
-            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
-                let key = host.key();
-                let way = Way::Hostname {
-                    host: key.canonical_ascii.clone(),
-                    port: key.ports.tcp.get(),
-                };
-                if let Some(resolved_addr) = winner.resolved_address {
-                    *self
-                        .standing_direct_hostname
-                        .lock()
-                        .expect("standing hostname direct lock is not poisoned") =
-                        Some((key, resolved_addr, winner.carrier.clone()));
+            (way, None, winner.carrier)
+        } else {
+            match winner.way {
+                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                    let way = Way::Direct(ip.tcp_socket_addr());
+                    self.over(&way)
+                        .install_standing_replacing(winner.carrier.clone());
+                    self.retire_all_standing_except(Some(&way), false, false);
+                    (way, Some(ip.direct_key()), winner.carrier)
                 }
-                self.retire_all_standing_except(None, true, false);
-                (way, Some(host.direct_key()), winner.carrier)
+                StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                    let key = host.key();
+                    let way = Way::Hostname {
+                        host: key.canonical_ascii.clone(),
+                        port: key.ports.tcp.get(),
+                    };
+                    if let Some(resolved_addr) = winner.resolved_address {
+                        *self
+                            .standing_direct_hostname
+                            .lock()
+                            .expect("standing hostname direct lock is not poisoned") =
+                            Some((key, resolved_addr, winner.carrier.clone()));
+                    }
+                    self.retire_all_standing_except(None, true, false);
+                    (way, Some(host.direct_key()), winner.carrier)
+                }
+                StagedWay::Wsl { port } => {
+                    let way = Way::Wsl { port };
+                    self.over(&way)
+                        .install_standing_replacing(winner.carrier.clone());
+                    self.retire_all_standing_except(Some(&way), false, false);
+                    (way, None, winner.carrier)
+                }
+                StagedWay::Relay(relay) => {
+                    let way = Way::Relay(relay);
+                    self.over(&way)
+                        .install_standing_replacing(winner.carrier.clone());
+                    self.retire_all_standing_except(Some(&way), false, false);
+                    (way, None, winner.carrier)
+                }
             }
-            StagedWay::Wsl { port } => {
-                let way = Way::Wsl { port };
-                self.over(&way)
-                    .install_standing_replacing(winner.carrier.clone());
-                self.retire_all_standing_except(Some(&way), false, false);
-                (way, None, winner.carrier)
-            }
-            StagedWay::Relay(relay) => {
-                let way = Way::Relay(relay);
-                self.over(&way)
-                    .install_standing_replacing(winner.carrier.clone());
-                self.retire_all_standing_except(Some(&way), false, false);
-                (way, None, winner.carrier)
-            }
-        }
+        };
+        self.record_transition(
+            shaman_protocol::ConnectivityTransitionKind::Connected,
+            Some(replaced_path),
+            shaman_protocol::RemoteDiagnosticReason::None,
+        );
+        installed
     }
 
     /// Installs a freshly proven Direct, Hostname, WSL, or ephemeral LAN
@@ -1710,52 +1806,67 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
-        if let Some(lan_key) = winner.lan_candidate {
+        let upgraded_path = winner.carrier.kind().to_serving_path_kind();
+        let prev_path = *self
+            .active_work_path
+            .lock()
+            .expect("active_work_path lock is not poisoned");
+        self.note_active_work_carrier(winner.carrier.kind());
+        let installed = if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             self.install_standing_lan(lan_key, winner.carrier.clone());
             self.retire_standing_direct_except(None, false, true);
-            return (way, None, winner.carrier);
-        }
-        match winner.way {
-            StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
-                let way = Way::Direct(ip.tcp_socket_addr());
-                self.over(&way)
-                    .install_standing_replacing(winner.carrier.clone());
-                self.retire_standing_direct_except(Some(&way), false, false);
-                (way, Some(ip.direct_key()), winner.carrier)
-            }
-            StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
-                let key = host.key();
-                let way = Way::Hostname {
-                    host: key.canonical_ascii.clone(),
-                    port: key.ports.tcp.get(),
-                };
-                if let Some(resolved_addr) = winner.resolved_address {
-                    *self
-                        .standing_direct_hostname
-                        .lock()
-                        .expect("standing hostname direct lock is not poisoned") =
-                        Some((key, resolved_addr, winner.carrier.clone()));
-                    self.retire_standing_direct_except(None, true, false);
-                } else {
-                    winner.carrier.give_up();
+            (way, None, winner.carrier)
+        } else {
+            match winner.way {
+                StagedWay::Direct(StagedDirectWay::Ip(ip)) => {
+                    let way = Way::Direct(ip.tcp_socket_addr());
+                    self.over(&way)
+                        .install_standing_replacing(winner.carrier.clone());
+                    self.retire_standing_direct_except(Some(&way), false, false);
+                    (way, Some(ip.direct_key()), winner.carrier)
                 }
-                (way, Some(host.direct_key()), winner.carrier)
+                StagedWay::Direct(StagedDirectWay::Hostname(host)) => {
+                    let key = host.key();
+                    let way = Way::Hostname {
+                        host: key.canonical_ascii.clone(),
+                        port: key.ports.tcp.get(),
+                    };
+                    if let Some(resolved_addr) = winner.resolved_address {
+                        *self
+                            .standing_direct_hostname
+                            .lock()
+                            .expect("standing hostname direct lock is not poisoned") =
+                            Some((key, resolved_addr, winner.carrier.clone()));
+                        self.retire_standing_direct_except(None, true, false);
+                    } else {
+                        winner.carrier.give_up();
+                    }
+                    (way, Some(host.direct_key()), winner.carrier)
+                }
+                StagedWay::Wsl { port } => {
+                    let way = Way::Wsl { port };
+                    self.over(&way)
+                        .install_standing_replacing(winner.carrier.clone());
+                    self.retire_standing_direct_except(None, false, false);
+                    (way, None, winner.carrier)
+                }
+                StagedWay::Relay(relay) => {
+                    let way = Way::Relay(relay);
+                    self.over(&way)
+                        .install_standing_replacing(winner.carrier.clone());
+                    (way, None, winner.carrier)
+                }
             }
-            StagedWay::Wsl { port } => {
-                let way = Way::Wsl { port };
-                self.over(&way)
-                    .install_standing_replacing(winner.carrier.clone());
-                self.retire_standing_direct_except(None, false, false);
-                (way, None, winner.carrier)
-            }
-            StagedWay::Relay(relay) => {
-                let way = Way::Relay(relay);
-                self.over(&way)
-                    .install_standing_replacing(winner.carrier.clone());
-                (way, None, winner.carrier)
-            }
+        };
+        if prev_path != Some(upgraded_path) {
+            self.record_transition(
+                shaman_protocol::ConnectivityTransitionKind::PathChanged,
+                Some(upgraded_path),
+                shaman_protocol::RemoteDiagnosticReason::None,
+            );
         }
+        installed
     }
 
     /// Retires superseded direct standing connections (direct IPs, hostname,
@@ -2553,6 +2664,7 @@ impl PairingHttpClient {
                 && self.dialer.dials(&way)
                 && let Some(standing) = self.over(&way).standing()
             {
+                self.note_active_work_carrier(standing.kind());
                 return Ok(Some((way, None, standing, None)));
             }
         }
@@ -2569,6 +2681,7 @@ impl PairingHttpClient {
                     && self.dialer.dials(&way)
                     && let Some(standing) = self.over(&way).standing()
                 {
+                    self.note_active_work_carrier(standing.kind());
                     return Ok(Some((way, Some(ip.direct_key()), standing, None)));
                 }
             }
@@ -2590,6 +2703,7 @@ impl PairingHttpClient {
                     port: host_key.ports.tcp.get(),
                 };
                 if !asked.failed.contains(&way) {
+                    self.note_active_work_carrier(standing.kind());
                     return Ok(Some((
                         way,
                         Some(DirectEndpointKey::Hostname(host_key)),
@@ -2604,6 +2718,7 @@ impl PairingHttpClient {
         if let Some((lan_key, standing)) = self.standing_lan_direct() {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             if !asked.failed.contains(&way) {
+                self.note_active_work_carrier(standing.kind());
                 return Ok(Some((way, None, standing, None)));
             }
         }
@@ -2616,6 +2731,7 @@ impl PairingHttpClient {
             if (filtered.allow_unchosen_relays || self.dialer.dials(&way))
                 && let Some(standing) = self.over(&way).standing()
             {
+                self.note_active_work_carrier(standing.kind());
                 self.retry_direct_staged(&filtered, resolver, limits, on_upgraded.cloned());
                 return Ok(Some((way, None, standing, None)));
             }
@@ -2668,20 +2784,43 @@ impl PairingHttpClient {
         let Some(winner) = result.winner else {
             return Ok(None);
         };
-        if require_health || self.health_protocol.is_none() {
+        let winner_path = winner.carrier.kind().to_serving_path_kind();
+        let outcome = if require_health || self.health_protocol.is_none() {
             let (way, direct_key, carrier) = self.install_staged_winner(winner);
-            Ok(Some((way, direct_key, carrier, None)))
+            (way, direct_key, carrier, None)
         } else {
             let (way, direct_key) = staged_winner_identity(&winner);
             let carrier = winner.carrier.clone();
-            Ok(Some((way, direct_key, carrier, Some(winner))))
+            self.note_active_work_carrier(carrier.kind());
+            (way, direct_key, carrier, Some(winner))
+        };
+        if result.udp_suppressed {
+            self.record_transition(
+                shaman_protocol::ConnectivityTransitionKind::UdpSuppressed,
+                Some(winner_path),
+                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
+            );
+        } else if result.udp_fallback {
+            self.record_transition(
+                shaman_protocol::ConnectivityTransitionKind::Fallback,
+                Some(winner_path),
+                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
+            );
+        } else {
+            self.record_transition(
+                shaman_protocol::ConnectivityTransitionKind::Connected,
+                Some(winner_path),
+                shaman_protocol::RemoteDiagnosticReason::None,
+            );
         }
+        Ok(Some(outcome))
     }
 
     pub fn install_staged_winner(
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
+        self.note_active_work_carrier(winner.carrier.kind());
         if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             let mut slot = self
@@ -2893,8 +3032,20 @@ impl PairingHttpClient {
                     if err.kind.counts_as_udp_reachability_failure()
                         && count_failure_against_working_tcp
                     {
-                        suppression
+                        let suppressed = suppression
                             .record_udp_reachability_failure_with_working_tcp(suppression_key);
+                        if let Some(client) = weak_client.upgrade() {
+                            let kind = if suppressed {
+                                shaman_protocol::ConnectivityTransitionKind::UdpSuppressed
+                            } else {
+                                shaman_protocol::ConnectivityTransitionKind::Fallback
+                            };
+                            client.record_transition(
+                                kind,
+                                Some(shaman_protocol::ServingPathKind::DirectTcp),
+                                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
+                            );
+                        }
                     }
                     return;
                 }
@@ -5515,6 +5666,8 @@ impl PairingHttpClient {
             generation: 0,
             low_data_mode: Arc::default(),
             backgrounded: Arc::default(),
+            active_work_path: StdMutex::new(None),
+            connectivity_observer: None,
         }
     }
 }
@@ -8361,5 +8514,164 @@ mod tests {
             .expect("eligible WSL way still succeeds after ineligible direct ways are skipped");
         assert_eq!(winner, Way::Wsl { port: wsl_port });
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn active_connections_tracks_selected_work_carrier_and_same_kind_overlapping_connections()
+    {
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let tls1 = standing_in(&pinned);
+        let tls2 = standing_in(&pinned);
+        let tls_wsl = standing_in(&pinned);
+
+        let tcp1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = tcp1.local_addr().unwrap();
+        let task1 = tokio::spawn(async move {
+            let (stream, _) = tcp1.accept().await.unwrap();
+            let tls_stream = tls1.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let tcp2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = tcp2.local_addr().unwrap();
+        let task2 = tokio::spawn(async move {
+            let (stream, _) = tcp2.accept().await.unwrap();
+            let tls_stream = tls2.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let wsl_port = 0x5348_00B8;
+        let wsl_listener = bus.wsl_transport().bind(None, wsl_port).unwrap();
+        let wsl_task = tokio::spawn(async move {
+            let stream = wsl_listener.accept().await.unwrap();
+            let tls_stream = tls_wsl.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(http_body_util::Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: bus.windows_transport(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
+        };
+        let client = paired_http_client(pinned.fingerprint(), &peer, None, dialer).unwrap();
+
+        // Open TWO same-kind DirectTcp connections (addr1 & addr2) -> overlapping count == 2.
+        let mut asked = Asked::default();
+        let _ = client
+            .carrier(&[Way::Direct(addr1)], &mut asked)
+            .await
+            .expect("first direct TCP carrier");
+        let _ = client
+            .carrier(&[Way::Direct(addr2)], &mut asked)
+            .await
+            .expect("second direct TCP carrier");
+        client.note_active_work_carrier(CarrierKind::Http2Tcp);
+
+        let same_kind = client.active_connections();
+        assert_eq!(same_kind.len(), 1);
+        assert_eq!(
+            same_kind[0].path,
+            shaman_protocol::ServingPathKind::DirectTcp
+        );
+        assert_eq!(same_kind[0].connections, 2);
+        assert!(same_kind[0].carrying_selected_work);
+        assert_eq!(
+            same_kind[0].label(),
+            "Direct · TCP · 2 connections · carrying selected work"
+        );
+        let snap = shaman_protocol::RemoteConnectivitySnapshot {
+            remote: "peer".to_owned(),
+            selected_work_path: Some(shaman_protocol::ServingPathKind::DirectTcp),
+            connections: same_kind,
+            validated_backup: None,
+            attempts: Vec::new(),
+            last_check_age_ms: None,
+            udp_suppressed: false,
+            diagnostic_reason: None,
+            history: Vec::new(),
+            redacted_history_copy: String::new(),
+        };
+        assert!(
+            snap.has_overlapping_connections(),
+            "two same-kind connections must count as overlapping"
+        );
+
+        // Now also open a higher-priority DirectWsl carrier while keeping active_work_path
+        // tracked as DirectTcp -> DirectTcp stays marked carrying_selected_work = true!
+        let _ = client
+            .carrier(&[Way::Wsl { port: wsl_port }], &mut asked)
+            .await
+            .expect("overlapping WSL carrier");
+        let mixed = client.active_connections();
+        assert_eq!(mixed.len(), 2);
+        let wsl_entry = mixed
+            .iter()
+            .find(|c| c.path == shaman_protocol::ServingPathKind::DirectWsl)
+            .expect("DirectWsl entry");
+        let tcp_entry = mixed
+            .iter()
+            .find(|c| c.path == shaman_protocol::ServingPathKind::DirectTcp)
+            .expect("DirectTcp entry");
+        assert!(
+            !wsl_entry.carrying_selected_work,
+            "idle higher-priority WSL carrier must not steal carrying_selected_work"
+        );
+        assert!(
+            tcp_entry.carrying_selected_work,
+            "tracked active_work_path (DirectTcp) must remain carrying_selected_work"
+        );
+
+        // Switching active_work_path to DirectWsl flips carrying_selected_work cleanly.
+        client.note_active_work_carrier(CarrierKind::Http2Wsl);
+        let switched = client.active_connections();
+        assert!(
+            switched
+                .iter()
+                .find(|c| c.path == shaman_protocol::ServingPathKind::DirectWsl)
+                .unwrap()
+                .carrying_selected_work
+        );
+        assert!(
+            !switched
+                .iter()
+                .find(|c| c.path == shaman_protocol::ServingPathKind::DirectTcp)
+                .unwrap()
+                .carrying_selected_work
+        );
+
+        task1.abort();
+        task2.abort();
+        wsl_task.abort();
     }
 }

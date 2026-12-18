@@ -215,9 +215,10 @@ pub(crate) struct ServingController {
     /// How the Serving UDP listener stands alongside TCP (ADR-0121, ADR-0124,
     /// #1189).
     udp_listening: Arc<watch::Sender<UdpListenerState>>,
-    /// Explicit opt-in gate controlling whether opened UDP ports are emitted
-    /// in live invites, `PairingUpdate`s, and LAN DNS-SD TXT `q=<port>` records.
-    /// Defaults to `false` until Phase 2 advertisement activation (#1190).
+    /// Explicit gate controlling whether opened UDP ports are emitted in live
+    /// invites, `PairingUpdate`s, and LAN DNS-SD TXT `q=<port>` records.
+    /// Defaults to `true` in Phase 2 (#1190); tests simulating TCP-only
+    /// servers can disable it via `set_advertise_direct_quic(false)`.
     advertise_direct_quic: Arc<watch::Sender<bool>>,
     /// Shared serving handshake admission budget (64 slots across direct TCP,
     /// WSL, carried Relays, and direct QUIC; Spec #1168, #1189).
@@ -1019,9 +1020,7 @@ impl ServingListener {
         udp_handle: Option<UdpListenerHandle>,
         dialled: mpsc::Sender<Dialled>,
         listening: watch::Sender<ListenerState>,
-        udp_listening: Arc<watch::Sender<UdpListenerState>>,
-        advertise_direct_quic: Arc<watch::Sender<bool>>,
-        transport_support: Arc<watch::Sender<shaman_pairing::TransportSupport>>,
+        udp_watch: UdpTransportWatch,
         direct_addresses: Arc<DirectAddressMonitor>,
         direct_generation: u64,
     ) -> Self {
@@ -1036,12 +1035,7 @@ impl ServingListener {
             // to hand on to.
             tracing::error!("Serving listener stopped on its own");
             direct_addresses.listener_closed_if_generation(direct_generation);
-            tell_udp(
-                &udp_listening,
-                &advertise_direct_quic,
-                &transport_support,
-                UdpListenerState::Off,
-            );
+            udp_watch.tell(UdpListenerState::Off);
             listening.send_if_modified(|state| {
                 let listened_here = *state == ListenerState::Open { address };
                 if listened_here {
@@ -1381,9 +1375,7 @@ impl IdentityPause {
         stop_active(
             &mut self.active,
             &controller.listening,
-            &controller.udp_listening,
-            &controller.advertise_direct_quic,
-            &controller.transport_support,
+            &controller.udp_transport_watch(),
             &controller.direct_addresses,
             &controller.wsl_listening,
             &controller.external_connections,
@@ -2037,6 +2029,14 @@ impl ServingController {
         self.udp_listening.subscribe()
     }
 
+    fn udp_transport_watch(&self) -> UdpTransportWatch {
+        UdpTransportWatch {
+            udp_listening: Arc::clone(&self.udp_listening),
+            advertise_direct_quic: Arc::clone(&self.advertise_direct_quic),
+            transport_support: Arc::clone(&self.transport_support),
+        }
+    }
+
     /// Gate for emitting opened direct UDP ports in invites, `PairingUpdate`s,
     /// and LAN DNS-SD TXT `q=<port>` records (default `true` in Phase 2,
     /// #1190; can be disabled in tests simulating Phase 1 TCP-only servers).
@@ -2049,11 +2049,7 @@ impl ServingController {
                 true
             }
         });
-        sync_transport_support(
-            &self.udp_listening,
-            &self.advertise_direct_quic,
-            &self.transport_support,
-        );
+        self.udp_transport_watch().sync_transport_support();
     }
 
     /// Whether direct UDP/QUIC advertisement is currently enabled.
@@ -3216,9 +3212,7 @@ impl ServingController {
             stop_active(
                 active,
                 &self.listening,
-                &self.udp_listening,
-                &self.advertise_direct_quic,
-                &self.transport_support,
+                &self.udp_transport_watch(),
                 &self.direct_addresses,
                 &self.wsl_listening,
                 &self.external_connections,
@@ -3323,12 +3317,7 @@ impl ServingController {
         if !settings.listener {
             stop_listening(&mut running.listener).await;
             self.direct_addresses.listener_closed();
-            tell_udp(
-                &self.udp_listening,
-                &self.advertise_direct_quic,
-                &self.transport_support,
-                UdpListenerState::Off,
-            );
+            self.udp_transport_watch().tell(UdpListenerState::Off);
             tell(&self.listening, ListenerState::Off);
             return Ok(());
         }
@@ -3357,12 +3346,7 @@ impl ServingController {
                     listening.requested_udp = requested_udp;
                     listening.udp_handle = udp_handle;
                     let next_udp = udp_state.open_port();
-                    tell_udp(
-                        &self.udp_listening,
-                        &self.advertise_direct_quic,
-                        &self.transport_support,
-                        udp_state,
-                    );
+                    self.udp_transport_watch().tell(udp_state);
                     if self.advertise_direct_quic() && prev_udp != next_udp {
                         self.discard_invites();
                     }
@@ -3377,12 +3361,7 @@ impl ServingController {
             .is_some_and(|listening| listening.task.is_finished())
         {
             stop_listening(&mut running.listener).await;
-            tell_udp(
-                &self.udp_listening,
-                &self.advertise_direct_quic,
-                &self.transport_support,
-                UdpListenerState::Off,
-            );
+            self.udp_transport_watch().tell(UdpListenerState::Off);
         }
         let opened = bind_listener(requested)
             .with_context(|| format!("bind Serving listener to {requested}"));
@@ -3393,12 +3372,7 @@ impl ServingController {
                 // listener stands failed, saying why.
                 if running.listener.is_none() {
                     self.direct_addresses.listener_closed();
-                    tell_udp(
-                        &self.udp_listening,
-                        &self.advertise_direct_quic,
-                        &self.transport_support,
-                        UdpListenerState::Off,
-                    );
+                    self.udp_transport_watch().tell(UdpListenerState::Off);
                     tell(
                         &self.listening,
                         ListenerState::Failed {
@@ -3427,18 +3401,11 @@ impl ServingController {
             udp_handle,
             running.dialled.clone(),
             self.listening.clone(),
-            self.udp_listening.clone(),
-            self.advertise_direct_quic.clone(),
-            self.transport_support.clone(),
+            self.udp_transport_watch(),
             self.direct_addresses.clone(),
             direct_generation,
         ));
-        tell_udp(
-            &self.udp_listening,
-            &self.advertise_direct_quic,
-            &self.transport_support,
-            udp_state,
-        );
+        self.udp_transport_watch().tell(udp_state);
         tell(&self.listening, ListenerState::Open { address });
         tracing::info!(%address, "Serving listener ready");
         Ok(())
@@ -3608,9 +3575,7 @@ impl ServingController {
         stop_active(
             &mut active,
             &self.listening,
-            &self.udp_listening,
-            &self.advertise_direct_quic,
-            &self.transport_support,
+            &self.udp_transport_watch(),
             &self.direct_addresses,
             &self.wsl_listening,
             &self.external_connections,
@@ -4472,16 +4437,55 @@ fn compute_forwarding_warnings(
     warnings
 }
 
+/// Bundled watch channels coordinating UDP listener state, direct QUIC
+/// advertisement gating, and `TransportSupport` updates.
+#[derive(Clone)]
+struct UdpTransportWatch {
+    udp_listening: Arc<watch::Sender<UdpListenerState>>,
+    advertise_direct_quic: Arc<watch::Sender<bool>>,
+    transport_support: Arc<watch::Sender<shaman_pairing::TransportSupport>>,
+}
+
+impl UdpTransportWatch {
+    fn sync_transport_support(&self) {
+        let next = if *self.advertise_direct_quic.borrow()
+            && self.udp_listening.borrow().open().is_some()
+        {
+            shaman_pairing::TransportSupport::from_features([
+                shaman_pairing::TransportFeature::DirectH3,
+            ])
+        } else {
+            shaman_pairing::TransportSupport::empty()
+        };
+        self.transport_support.send_if_modified(|current| {
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        });
+    }
+
+    fn tell(&self, state: UdpListenerState) {
+        self.udp_listening.send_if_modified(|told| {
+            let news = *told != state;
+            if news {
+                *told = state;
+            }
+            news
+        });
+        self.sync_transport_support();
+    }
+}
+
 /// Stops Serving: the listener, the acceptor, and every connection either
 /// took, whichever way it came, telling the Server's Clients the listener is
 /// off.
-#[allow(clippy::too_many_arguments)]
 async fn stop_active(
     active: &mut Option<ActiveServing>,
     listening: &watch::Sender<ListenerState>,
-    udp_listening: &watch::Sender<UdpListenerState>,
-    advertise_direct_quic: &watch::Sender<bool>,
-    transport_support: &watch::Sender<shaman_pairing::TransportSupport>,
+    udp_watch: &UdpTransportWatch,
     direct_addresses: &DirectAddressMonitor,
     wsl_listening: &watch::Sender<WslListenerState>,
     external_connections: &Arc<RevocableConnections>,
@@ -4496,12 +4500,7 @@ async fn stop_active(
     }
     external_connections.revoke_all();
     direct_addresses.listener_closed();
-    tell_udp(
-        udp_listening,
-        advertise_direct_quic,
-        transport_support,
-        UdpListenerState::Off,
-    );
+    udp_watch.tell(UdpListenerState::Off);
     tell(listening, ListenerState::Off);
     tell_wsl(wsl_listening, WslListenerState::Off);
 }
@@ -4572,44 +4571,6 @@ async fn stop_listening(listener: &mut Option<ServingListener>) {
         listening.connections.revoke();
         tracing::info!("Serving listener stopped");
     }
-}
-
-fn sync_transport_support(
-    udp_listening: &watch::Sender<UdpListenerState>,
-    advertise_direct_quic: &watch::Sender<bool>,
-    transport_support: &watch::Sender<shaman_pairing::TransportSupport>,
-) {
-    let next = if *advertise_direct_quic.borrow() && udp_listening.borrow().open().is_some() {
-        shaman_pairing::TransportSupport::from_features([
-            shaman_pairing::TransportFeature::DirectH3,
-        ])
-    } else {
-        shaman_pairing::TransportSupport::empty()
-    };
-    transport_support.send_if_modified(|current| {
-        if *current == next {
-            false
-        } else {
-            *current = next;
-            true
-        }
-    });
-}
-
-fn tell_udp(
-    udp_listening: &watch::Sender<UdpListenerState>,
-    advertise_direct_quic: &watch::Sender<bool>,
-    transport_support: &watch::Sender<shaman_pairing::TransportSupport>,
-    state: UdpListenerState,
-) {
-    udp_listening.send_if_modified(|told| {
-        let news = *told != state;
-        if news {
-            *told = state;
-        }
-        news
-    });
-    sync_transport_support(udp_listening, advertise_direct_quic, transport_support);
 }
 
 /// Tells the Server's Clients the listener stands as `state`, where that is

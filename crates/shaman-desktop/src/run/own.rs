@@ -41,7 +41,7 @@ pub enum OwnRequest {
         request_id: u64,
         remote: String,
     },
-    /// Passive local loopback read of `GET /v1/serving/status` and
+    /// Passive local loopback read of `GET /v1/pairing/serving` and
     /// `GET /v1/pairing/connectivity` (never dials peers or relays; ADR-0124,
     /// #1190).
     ReadPassiveServingDiagnostics {

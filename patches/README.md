@@ -1,6 +1,6 @@
 # Local maintained dependency patches
 
-This directory holds narrow, pinned local patches to upstream crates scoped exclusively to Shaman's isolated Phase 2 QUIC TLS boundary workspace (`crates/shaman-quic`) until direct HTTP/3 integration.
+This directory holds narrow, pinned local patches to upstream crates (`rustls`, `noq-proto`, `noq`) linked via root `Cargo.toml`'s `[patch.crates-io]` for Shaman's integrated direct HTTP/3 transport (`crates/shaman-quic`, `shaman`, and `shaman-thin-client`), while keeping `shaman-relay` free of QUIC/`h3` dependencies.
 
 See [`docs/quic-dependency-patches.md`](../docs/quic-dependency-patches.md) for:
 

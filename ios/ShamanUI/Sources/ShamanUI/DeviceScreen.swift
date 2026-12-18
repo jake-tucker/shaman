@@ -393,7 +393,7 @@ struct ServerDetailsScreen: View {
       Section("Connection") {
         LabeledContent("Carrying", value: remote.connection.selectedWorkPath ?? "Idle")
           .accessibilityIdentifier("server.details.carrying")
-        if remote.connection.activeConnections.count > 1 {
+        if remote.connection.hasOverlappingConnections {
           VStack(alignment: .leading, spacing: 4) {
             Text("Active connections")
               .font(.footnote)
@@ -426,7 +426,7 @@ struct ServerDetailsScreen: View {
       }
       Section("Recent history") {
         if remote.connection.historyLines.isEmpty {
-          Text("No connectivity transitions recorded in the last 15 minutes.")
+          Text(verbatim: remote.connection.emptyHistoryMessage)
             .font(.footnote)
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("server.details.history")

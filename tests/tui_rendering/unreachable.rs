@@ -1768,3 +1768,48 @@ fn subagent_picker_holds_intervention_suffixes_and_subagent_open_waits_while_unr
         "recovering studio automatically reattaches the waiting Subagent Session"
     );
 }
+
+#[test]
+fn session_event_refreshing_shows_refreshing_session_banner_disables_stale_actions_and_clears_on_snapshot()
+ {
+    let mut application = application_looking_at_studio();
+    let snapshot = navigable_session_snapshot(SessionId::new(), std::path::Path::new("."), 1);
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot.clone()))
+        .expect("attach remote session");
+
+    // Stalled single session stream emits SessionEvent::Refreshing on a working connection.
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::Refreshing,
+        ))
+        .expect("handle SessionEvent::Refreshing");
+    let refreshing = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        refreshing.contains("Refreshing session…"),
+        "TUI must show session-only Refreshing session banner: {refreshing}"
+    );
+    assert!(
+        !refreshing.contains("studio is unreachable"),
+        "session-only refresh must not claim the whole remote is unreachable: {refreshing}"
+    );
+    // Stale actions targeting the refreshing session are refused immediately.
+    type_terminal_text(&mut application, "stale send");
+    assert_eq!(
+        crate::tui_rendering::support::key(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "stale session submit must be refused while refreshing"
+    );
+
+    // Authoritative recovery snapshot clears the banner quietly.
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::Snapshot(Box::new(snapshot)),
+        ))
+        .expect("handle recovery snapshot");
+    let recovered = rendered_application_rows_at(&application, 120, 24).join("\n");
+    assert!(
+        !recovered.contains("Refreshing session"),
+        "recovery snapshot must clear Refreshing session banner quietly: {recovered}"
+    );
+}

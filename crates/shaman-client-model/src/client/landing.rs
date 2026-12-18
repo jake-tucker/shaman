@@ -30,7 +30,14 @@ impl ClientModel {
         &mut self,
         event: SessionEvent,
     ) -> Result<SessionEventTaken, UpdateRefused> {
+        let is_refreshing = matches!(event, SessionEvent::Refreshing);
         let taken = self.take_session_event(event)?;
+        let open_origin = self.open_origin().clone();
+        if is_refreshing {
+            self.set_session_refreshing(open_origin, true);
+        } else if taken.landed {
+            self.set_session_refreshing(open_origin, false);
+        }
         if !taken.landed {
             return Ok(taken);
         }

@@ -53,6 +53,16 @@ pub const MAX_HISTORY_EVENTS_TOTAL: usize = 512;
 /// without guessing whether a firewall, NAT, or router caused it.
 pub const UDP_DID_NOT_ANSWER: &str = "UDP didn't answer";
 
+/// Core-owned sentence shown when no connectivity transitions were recorded in
+/// the last 15 minutes (shared across CLI, TUI, desktop, and iPhone).
+pub const EMPTY_CONNECTIVITY_HISTORY_MESSAGE: &str =
+    "No connectivity transitions recorded in the last 15 minutes.";
+
+/// Guidance shown when a paired server's direct listener is closed on the
+/// serving machine (ordinary English capitalization, ADR-0124, #1163).
+pub const LISTENER_CLOSED_REMEDY: &str = "Direct connections are turned off on that server. \
+    Enable direct connections in serving settings there to reach it directly.";
+
 /// Transport path carrying a paired connection, shown in sentence case
 /// (ADR-0124, #1163).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -393,6 +403,7 @@ impl RemoteDiagnosticReason {
                 Some("Server was busy during handshake; retrying without blaming UDP.")
             }
             Self::CancelledRace => Some("Another path answered first."),
+            Self::ListenerClosed => Some(LISTENER_CLOSED_REMEDY),
             _ => None,
         }
     }
@@ -594,7 +605,9 @@ impl RemoteConnectivitySnapshot {
     /// Formats a redacted plain-text copy account for this remote's history.
     pub fn format_redacted_history_copy(entries: &[RedactedHistoryEntry]) -> String {
         if entries.is_empty() {
-            return "Shaman connectivity history (redacted)\nNo recent transitions.".to_owned();
+            return format!(
+                "Shaman connectivity history (redacted)\n{EMPTY_CONNECTIVITY_HISTORY_MESSAGE}"
+            );
         }
         let mut out = String::from("Shaman connectivity history (redacted)\n");
         for entry in entries {
@@ -603,6 +616,35 @@ impl RemoteConnectivitySnapshot {
             out.push('\n');
         }
         out.trim_end().to_owned()
+    }
+
+    /// Single source of truth for the user-facing diagnostic note shown in
+    /// connection details (never guesses firewall/NAT when UDP times out).
+    pub fn diagnostic_note(&self) -> Option<String> {
+        if self.udp_suppressed {
+            Some(format!(
+                "{UDP_DID_NOT_ANSWER}; preferring TCP for this destination on this network."
+            ))
+        } else {
+            self.diagnostic_reason
+                .and_then(RemoteDiagnosticReason::detail_note)
+                .map(str::to_owned)
+        }
+    }
+
+    /// Single source of truth for the clipboard/CLI redacted history text.
+    pub fn effective_redacted_history_copy(&self) -> String {
+        if self.redacted_history_copy.is_empty() {
+            Self::format_redacted_history_copy(&self.history)
+        } else {
+            self.redacted_history_copy.clone()
+        }
+    }
+
+    /// Whether more than one active connection exists for this remote
+    /// (including multiple overlapping connections on the same path kind).
+    pub fn has_overlapping_connections(&self) -> bool {
+        self.connections.iter().map(|c| c.connections).sum::<u32>() > 1
     }
 }
 

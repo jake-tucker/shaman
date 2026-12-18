@@ -12331,11 +12331,9 @@ impl Application {
                             self.state
                                 .remote_connectivity
                                 .get(&remote.name)
-                                .map(|snapshot| snapshot.redacted_history_copy.clone())
-                                .filter(|copy| !copy.is_empty())
+                                .map(shaman_protocol::RemoteConnectivitySnapshot::effective_redacted_history_copy)
                                 .unwrap_or_else(|| {
-                                    "No connectivity transitions recorded in the last 15 minutes."
-                                        .to_owned()
+                                    shaman_protocol::RemoteConnectivitySnapshot::format_redacted_history_copy(&[])
                                 }),
                         ),
                         _ => None,

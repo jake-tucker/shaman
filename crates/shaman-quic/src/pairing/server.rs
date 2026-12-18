@@ -328,6 +328,68 @@ impl H3PairingServerHandle {
 /// Entrypoint for running an HTTP/3 pairing server over `noq` + `h3`.
 pub struct H3PairingServer;
 
+/// Wraps [`noq::TokioRuntime`] so an [`H3PairingServer`] started from an owned
+/// UDP socket tracks every `EndpointDriver` and `ConnectionDriver` task it
+/// spawns and can abort + join them on abrupt shutdown, releasing the bound OS
+/// UDP socket deterministically before immediate fixed-port rebinds.
+#[derive(Debug)]
+struct TrackedNoqRuntime {
+    inner: noq::TokioRuntime,
+    tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl TrackedNoqRuntime {
+    fn new() -> Self {
+        Self {
+            inner: noq::TokioRuntime,
+            tasks: StdMutex::new(Vec::new()),
+        }
+    }
+
+    async fn abort_and_join_all(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl noq::Runtime for TrackedNoqRuntime {
+    fn new_timer(&self, i: std::time::Instant) -> std::pin::Pin<Box<dyn noq::AsyncTimer>> {
+        self.inner.new_timer(i)
+    }
+
+    fn spawn(&self, future: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let handle = tokio::spawn(future);
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        t: std::net::UdpSocket,
+    ) -> std::io::Result<Box<dyn noq::AsyncUdpSocket>> {
+        self.inner.wrap_udp_socket(t)
+    }
+
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+}
+
 impl H3PairingServer {
     /// Adopts an already bound OS UDP `socket` into a `noq::Endpoint` and
     /// starts serving incoming QUIC pairing connections over it.
@@ -344,15 +406,23 @@ impl H3PairingServer {
         <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
         <B::ResBody as http_body::Body>::Error: Send + 'static,
     {
+        let tracked_runtime = Arc::new(TrackedNoqRuntime::new());
         let endpoint = noq::Endpoint::new(
             noq::EndpointConfig::default(),
             Some(tls_config.clone().into_noq_server_config()),
             socket,
-            Arc::new(noq::TokioRuntime),
+            tracked_runtime.clone(),
         )
         .map_err(|err| format!("adopt UDP socket in noq Endpoint: {err}"))?;
-        Self::start(endpoint, tls_config, admission, binder, config)
-            .map_err(|err| format!("start H3PairingServer: {err}"))
+        Self::start_inner(
+            endpoint,
+            tls_config,
+            admission,
+            binder,
+            config,
+            Some(tracked_runtime),
+        )
+        .map_err(|err| format!("start H3PairingServer: {err}"))
     }
 
     /// Starts serving incoming QUIC pairing connections on `endpoint`, sharing
@@ -370,6 +440,20 @@ impl H3PairingServer {
         <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
         <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
         <B::ResBody as http_body::Body>::Error: Send + 'static,
+    {
+        Self::start_inner(endpoint, tls_config, admission, binder, config, None)
+    }
+
+    fn start_inner<B>(
+        endpoint: noq::Endpoint,
+        tls_config: QuicTlsServerConfig,
+        admission: ServingHandshakeAdmission,
+        binder: Arc<B>,
+        config: H3PairingServerConfig,
+        tracked_runtime: Option<Arc<TrackedNoqRuntime>>,
+    ) -> Result<H3PairingServerHandle, H3ConfigError>
+    where
+        B: H3PairingBinder,
         <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
         <B::Service as Service<Request<H3RequestBody>>>::Error: Send + 'static,
         <B::ResBody as http_body::Body>::Error: Send + 'static,
@@ -403,7 +487,7 @@ impl H3PairingServer {
             server_cancel: SignCancelToken::new(),
         });
 
-        tokio::spawn(run_server_supervisor(ctx, command_rx));
+        tokio::spawn(run_server_supervisor(ctx, command_rx, tracked_runtime));
 
         Ok(handle)
     }
@@ -412,6 +496,7 @@ impl H3PairingServer {
 async fn run_server_supervisor<B>(
     ctx: Arc<ServerSupervisorContext<B>>,
     mut command_rx: mpsc::Receiver<ServerCommand>,
+    tracked_runtime: Option<Arc<TrackedNoqRuntime>>,
 ) where
     B: H3PairingBinder,
     <B::Service as Service<Request<H3RequestBody>>>::Future: Send + 'static,
@@ -511,6 +596,13 @@ async fn run_server_supervisor<B>(
     );
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    if let Some(tracked) = tracked_runtime {
+        // Abort and join `noq`'s `EndpointDriver` and `ConnectionDriver` tasks
+        // so RFC 9000 draining does not keep the bound OS UDP socket open
+        // across an immediate fixed-port rebind or listener toggle.
+        tracked.abort_and_join_all().await;
+    }
+    drop(ctx);
 
     if let Some(ack) = ack {
         let _ = ack.send(());
