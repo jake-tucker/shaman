@@ -20,7 +20,7 @@ fn each_strategy_signs_the_complete_unstable_three_transcript() {
             proof_message(VERSION, ADDRESS, &NONCE, identity).unwrap(),
             expected
         );
-        assert!(proof_message(v2::VERSION, ADDRESS, &NONCE, identity).is_err());
+        assert!(proof_message(Version::Unstable(2), ADDRESS, &NONCE, identity).is_err());
         assert!(proof_message(VERSION, "https://relay.example/", &NONCE, identity).is_err());
         assert!(proof_message(VERSION, ADDRESS, &NONCE[1..], identity).is_err());
     }
@@ -390,7 +390,7 @@ fn challenge_checks_the_last_pin_byte_before_proof_and_never_reuses_a_nonce() {
     first.verify(&proof).unwrap();
     for (version, relay, nonce) in [
         (VERSION, "https://other.example", 32),
-        (v2::VERSION, ADDRESS, 32),
+        (Version::Unstable(2), ADDRESS, 32),
         (VERSION, ADDRESS, 31),
     ] {
         let (opening, _) = Opening::start(&a, ADDRESS, true);

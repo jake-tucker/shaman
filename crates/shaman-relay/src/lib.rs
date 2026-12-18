@@ -65,8 +65,6 @@ mod joiner;
 mod listener;
 mod listing;
 mod operator;
-// Internal until the coordinated relay switch (#1200).
-#[allow(dead_code)]
 mod packet;
 mod private_file;
 mod running;
@@ -492,7 +490,7 @@ impl RelayConfig {
 
     /// Time reserved for fresh proof and replacement after unexpected
     /// loss of a packet socket. Independent of the join and ping timers.
-    #[allow(dead_code)] // Internal until #1200.
+    #[cfg(test)]
     pub(crate) fn with_packet_recovery_grace(mut self, grace: Duration) -> Self {
         self.packet_recovery_grace = grace;
         self
@@ -520,7 +518,7 @@ impl RelayConfig {
     }
 
     /// Bounds how many post-upgrade identity proof verifications an
-    /// `unstable-2` Relay runs concurrently in blocking worker threads rather
+    /// `unstable-3` Relay runs concurrently in blocking worker threads rather
     /// than [`VERIFICATIONS_AT_ONCE`].
     pub fn with_verifications_at_once(mut self, cap: NonZeroU32) -> Self {
         self.verifications_at_once = cap;

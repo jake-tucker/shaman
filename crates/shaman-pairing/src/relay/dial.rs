@@ -1,4 +1,4 @@
-//! Shared failure and ending types for Relay connections (`unstable-2`).
+//! Shared failure and ending types for Relay connections (`unstable-3`).
 
 use shaman_relay_protocol::Side;
 

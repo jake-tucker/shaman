@@ -1071,6 +1071,9 @@ async fn pairing_through_a_relay_alone_follows_a_relay_turned_on_later() {
     let (desk, _gate) = serving_through("thin-relay-follows", &first).await;
     desk.log_in_at(&second, "octocat").await;
     let phone = Phone::with(timings());
+    // This scenario depends on an established byte stream outliving its
+    // wait. A withdrawn packet route is immediately cut.
+    phone.core.set_direct_quic_dialer(None);
     let invite = desk.invite(vec![Way::Relay(first.address())]).await;
     let _read = phone.core.read_invite(invite.clone());
     phone.logged_in(&first, "octocat").await;
@@ -1249,12 +1252,23 @@ async fn the_phone_keeps_no_connection_to_a_relay_and_asks_none_for_the_accounts
         .flat_map(|carried| carried.asked.iter().cloned())
         .collect::<std::collections::BTreeSet<_>>();
     assert!(
-        asked
-            .iter()
-            .all(|asked| ["hello", "proof", "begin_login", "join"].contains(&asked.as_str())),
+        asked.iter().all(|asked| [
+            "hello",
+            "proof",
+            "begin_login",
+            "join",
+            "packet_join",
+            "offer",
+            "packet_release",
+            "packet_recover",
+            "ping",
+            "pong"
+        ]
+        .contains(&asked.as_str())),
         "{asked:?}"
     );
-    assert!(asked.contains("begin_login") && asked.contains("join"));
+    assert!(asked.contains("begin_login") && asked.contains("packet_join"));
+    assert!(asked.contains("offer") && carried.iter().all(|leg| !leg.advertised_udp));
     tokio::time::timeout(support::PROGRESS_DEADLINE, async {
         while relay
             .carried_for(&phone.fingerprint())

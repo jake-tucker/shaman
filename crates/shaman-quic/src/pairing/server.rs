@@ -151,7 +151,7 @@ pub struct H3PairingServerConfig {
     pub limits: H3Limits,
     /// Maximum concurrent established HTTP/3 connections served simultaneously.
     pub max_active_connections: usize,
-    /// Staged shared UDP and packet endpoint. Owns the fixed MTU and path budget.
+    /// Shared UDP and packet endpoint. Owns the fixed MTU and path budget.
     pub packet_routes: Option<crate::packet::PacketRoutes>,
     /// Optional explicit transport for a direct-only endpoint.
     pub transport_config: Option<Arc<noq::TransportConfig>>,

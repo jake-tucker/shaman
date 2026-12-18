@@ -1,4 +1,4 @@
-//! Isolated router for exercising the staged packet pump with synthetic logins.
+//! Isolated router for exercising the live connection handler with synthetic logins.
 use super::*;
 use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
 #[cfg(feature = "test-support")]
@@ -12,9 +12,8 @@ impl crate::RunningRelay {
         devices: &[&CanonicalIdentity],
     ) -> (Router, mpsc::Receiver<()>) {
         let relay = self.relay.upgrade().unwrap();
-        let mut hint = None;
         for identity in devices {
-            let account = relay
+            relay
                 .store
                 .record_login_v2(
                     "fixture",
@@ -29,15 +28,13 @@ impl crate::RunningRelay {
                 )
                 .await
                 .unwrap()
-                .unwrap()
-                .id;
-            hint = Some(account);
+                .unwrap();
         }
-        staged(relay, hint.unwrap(), pump::Timings::default().idle)
+        fixture_router(relay, pump::Timings::default().idle)
     }
 }
 
-pub(super) fn staged(relay: Arc<Relay>, hint: i64, idle: Duration) -> (Router, mpsc::Receiver<()>) {
+pub(super) fn fixture_router(relay: Arc<Relay>, idle: Duration) -> (Router, mpsc::Receiver<()>) {
     // Synchronize assertions with the pump dropping its lease. TCP teardown
     // alone doesn't tell the test when the shard has released capacity.
     let (ended, done) = mpsc::channel(16);
@@ -50,12 +47,10 @@ pub(super) fn staged(relay: Arc<Relay>, hint: i64, idle: Duration) -> (Router, m
                 .max_frame_size(MAX_MESSAGE_LEN)
                 .max_message_size(MAX_MESSAGE_LEN)
                 .on_upgrade(move |socket| async move {
-                    pump::converse(
+                    crate::connection_v2::converse(
                         socket,
                         relay,
                         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                        hint,
-                        Role::Serving,
                         named,
                         pump::Timings {
                             idle,

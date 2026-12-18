@@ -7,7 +7,7 @@
 //! - This harness exercises BOTH ML-DSA-87 and ML-DSA-65 directly against
 //!   macOS's Secure Enclave — including `AppleKeyEnvelope` persistence,
 //!   reopen, independent `libcrux-ml-dsa` verification, mutual TLS 1.3
-//!   (`X25519MLKEM768`) handshake, and `unstable-2` relay login/proof — using
+//!   (`X25519MLKEM768`) handshake, and `unstable-3` relay login/proof — using
 //!   strictly disposable keys and optional disposable Keychain items that are
 //!   cleaned up on exit.
 //!
@@ -96,7 +96,7 @@ mod macos {
         Probe,
         /// Run the dedicated ML-DSA-65 end-to-end validation harness (create,
         /// envelope persistence, reopen, sign, independent verify, PQ mTLS 1.3
-        /// handshake, and `unstable-2` relay login/proof).
+        /// handshake, and `unstable-3` relay login/proof).
         #[value(name = "65")]
         MlDsa65,
         /// Run the end-to-end validation harness for BOTH ML-DSA-65 and ML-DSA-87.
@@ -504,7 +504,7 @@ mod macos {
             keychain_round_trip_passed: keychain_passed,
             fingerprint_prefix: Some(fp[..16].to_owned()),
             detail: if run_network_checks {
-                "created, enveloped, reopened, signed, independently verified, completed PQ mTLS 1.3 and unstable-2 relay proof".to_owned()
+                "created, enveloped, reopened, signed, independently verified, completed PQ mTLS 1.3 and unstable-3 relay proof".to_owned()
             } else {
                 "created, enveloped, reopened, signed, and independently verified".to_owned()
             },
@@ -562,7 +562,7 @@ mod macos {
         }
         server_task.await??;
 
-        // 2. Real unstable-2 relay login + challenge proof under the real enclave key.
+        // 2. Real unstable-3 relay login + challenge proof under the real enclave key.
         let relay_dir = tempfile::tempdir().context("relay tempdir")?;
         let provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
         let admission = Admission::by([provider.clone() as Arc<dyn AdmissionRule>]);
@@ -581,13 +581,13 @@ mod macos {
         .with_join_timeout(Duration::from_secs(5));
         let relay = shaman_relay::start(cfg, provider.clone())
             .await
-            .context("start in-process unstable-2 relay")?;
+            .context("start in-process unstable-3 relay")?;
 
         let dialer = PqDialer::new();
         let (mut conv, login) = dialer
             .open(&relay_addr, server_signer, Duration::from_secs(5))
             .await
-            .map_err(|err| anyhow::anyhow!("open unstable-2 relay: {err:?}"))?;
+            .map_err(|err| anyhow::anyhow!("open unstable-3 relay: {err:?}"))?;
         if login.is_some() {
             bail!("fresh relay unexpectedly reported existing login");
         }
@@ -622,9 +622,9 @@ mod macos {
         let (conv2, account) = dialer
             .open(&relay_addr, server_signer, Duration::from_secs(5))
             .await
-            .map_err(|err| anyhow::anyhow!("reopen unstable-2 relay after login: {err:?}"))?;
+            .map_err(|err| anyhow::anyhow!("reopen unstable-3 relay after login: {err:?}"))?;
         if account.is_none() {
-            bail!("standing login missing on second unstable-2 proof");
+            bail!("standing login missing on second unstable-3 proof");
         }
         conv2.close().await;
         relay.shutdown().await.context("shutdown relay")?;

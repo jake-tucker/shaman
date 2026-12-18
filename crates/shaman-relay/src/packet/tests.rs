@@ -901,7 +901,12 @@ async fn packet_accounting_survives_recovery_without_logging_the_credential() {
     let server = Device::login(&relay, 2, "fixture-user").await;
     let mut wait = server.wait(&relay).await;
     let (call, serving, recovery) = connect(&relay, &caller, &server, &mut wait).await;
-    call.forwarded(recovery.association, 1200);
+    serving
+        .owner(Recovery {
+            leg: Leg::Serving,
+            ..recovery
+        })
+        .delivered(1200);
     call.lost().unwrap();
     let status = crate::status::snapshot(&relay, running.address());
     assert_eq!(status["packet_associations"], 1);
@@ -914,8 +919,13 @@ async fn packet_accounting_survives_recovery_without_logging_the_credential() {
         .request(&relay, S::PacketRecover { recovery })
         .await
         .unwrap();
-    replacement.forwarded(recovery.association, 20);
-    serving.forwarded(recovery.association, 37);
+    serving
+        .owner(Recovery {
+            leg: Leg::Serving,
+            ..recovery
+        })
+        .delivered(20);
+    replacement.owner(recovery).delivered(37);
     assert_eq!(
         crate::status::snapshot(&relay, running.address())["recoveries"],
         1

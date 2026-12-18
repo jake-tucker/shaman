@@ -1,4 +1,4 @@
-//! Integration tests for staged `unstable-2` Relay protocol, full-pin routing,
+//! Integration tests for `unstable-3` Relay protocol, full-pin routing,
 //! PQ-only built-in HTTPS, bounded post-upgrade verification, and idempotent
 //! legacy login cleanup (Issue #1139, Spec #1130, ADRs 0115-0117).
 
@@ -399,7 +399,7 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
             }
         ));
 
-        // Signed over a transcript with mutated protocol version ("unstable-1")
+        // Signed over a transcript with mutated protocol version ("unstable-2")
         let mut ws = connect_ws(addr, Some(&hw87.fingerprint().to_hex())).await;
         send_v2(
             &mut ws,
@@ -420,7 +420,7 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
         let mut bad_ver_transcript = Vec::new();
         bad_ver_transcript.extend_from_slice(v2::PROOF_CONTEXT);
         for part in [
-            b"unstable-1".as_slice(),
+            b"unstable-2".as_slice(),
             challenged_relay.as_bytes(),
             nonce.0.as_slice(),
             hw87.identity().as_bytes(),
@@ -578,11 +578,11 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
         ));
     }
 
-    // 6. Protocol refusal: unstable-1 client -> Side::Server behind; unstable-3 -> Side::Relay behind.
+    // 6. Protocol refusal: unstable-2 client -> Side::Server behind; unstable-4 -> Side::Relay behind.
     {
         let mut ws = connect_ws(addr, Some(&hw87.fingerprint().to_hex())).await;
-        let v1_hello = r#"{"type":"hello","versions":["unstable-1"],"key":"MFk"}"#;
-        ws.send(Message::Text(v1_hello.into())).await.unwrap();
+        let old_hello = r#"{"type":"hello","versions":["unstable-2"],"key":"MFk"}"#;
+        ws.send(Message::Text(old_hello.into())).await.unwrap();
         assert!(matches!(
             recv_v2(&mut ws).await,
             RelayMessage::Refused {
@@ -598,7 +598,7 @@ async fn altered_hints_changed_declaration_mutated_fields_replay_legacy_and_prot
         send_v2(
             &mut ws,
             &ServerMessage::Hello {
-                versions: vec![Version::Unstable(3)],
+                versions: vec![Version::Unstable(4)],
                 identity: Bytes(hw87.identity().as_bytes().to_vec()),
             },
         )
@@ -742,7 +742,7 @@ async fn built_in_https_listener_requires_tls13_x25519mlkem768_and_normal_webpki
         .add(CertificateDer::from(ca_cert.der().to_vec()))
         .unwrap();
 
-    // 1. PQ TLS 1.3 client (X25519MLKEM768) trusting CA succeeds and completes unstable-2 proof.
+    // 1. PQ TLS 1.3 client (X25519MLKEM768) trusting CA succeeds and completes unstable-3 proof.
     {
         let mut client_cfg =
             rustls::ClientConfig::builder_with_provider(shaman_tls::pq_relay_https_provider())
@@ -925,7 +925,7 @@ async fn startup_idempotently_purges_legacy_logins_and_preserves_accounts_and_ca
     }
     let account_id_before = 1i64;
 
-    // Step 2: Upgrade to unstable-2 on the same database (cap still 2, absent legacy machine never returns).
+    // Step 2: Upgrade to unstable-3 on the same database (cap still 2, absent legacy machine never returns).
     let v2_relay = start(
         fast_config(&db, public_address, &provider)
             .with_logins_per_account(NonZeroU32::new(2).unwrap()),
@@ -963,7 +963,7 @@ async fn startup_idempotently_purges_legacy_logins_and_preserves_accounts_and_ca
     );
     v2_relay.shutdown().await.unwrap();
 
-    // Step 3: Restarting unstable-2 again is idempotent — both PQ logins survive untouched.
+    // Step 3: Restarting unstable-3 again is idempotent — both PQ logins survive untouched.
     let v2_restarted = start(
         fast_config(&db, public_address, &provider)
             .with_logins_per_account(NonZeroU32::new(2).unwrap()),

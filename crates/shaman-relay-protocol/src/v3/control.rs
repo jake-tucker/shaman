@@ -205,6 +205,21 @@ impl Control {
                 Idle
             }
             (Login | Authorizing | Listing | ByteWait | ByteJoin, R::Refused { .. }) => Idle,
+            // Malformed byte requests neither consume a wait nor end an idle login.
+            (
+                Fresh | Idle,
+                R::Refused {
+                    refusal: Refusal::Unexpected,
+                    ..
+                },
+            ) => Idle,
+            (
+                ByteWaiting,
+                R::Refused {
+                    refusal: Refusal::Unexpected,
+                    ..
+                },
+            ) => ByteWaiting,
             (_, R::Refused { .. }) => Closed,
             _ => return Err(Refusal::Unexpected),
         };

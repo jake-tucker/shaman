@@ -14,7 +14,7 @@
 
 use shaman_relay_protocol::{
     MAX_LISTED_HOSTNAME_CHARS, MAX_MESSAGE_LEN,
-    v2::{self, Fingerprint},
+    v3::{self, Fingerprint},
 };
 
 /// How many Logins one asking reads from the Relay's records, well past what
@@ -37,7 +37,7 @@ pub(crate) fn without_controls(hostname: &str, at_most: usize) -> String {
         .collect()
 }
 
-/// The `unstable-2` answer listing `logins`, by each Login's full 32-byte
+/// The `unstable-3` answer listing `logins`, by each Login's full 32-byte
 /// fingerprint pin and the hostname it reported, each said to wait as `waits`
 /// has it: cut short where they do not all fit within [`MAX_MESSAGE_LEN`], or
 /// where `more` says they were cut short already. Supplies no trusted details.
@@ -45,10 +45,10 @@ pub(crate) fn answer_v2(
     logins: Vec<(Fingerprint, String)>,
     more: bool,
     waits: impl Fn(&Fingerprint) -> bool,
-) -> v2::RelayMessage {
-    let mut logins: Vec<v2::ListedLogin> = logins
+) -> v3::RelayMessage {
+    let mut logins: Vec<v3::ListedLogin> = logins
         .into_iter()
-        .map(|(fingerprint, hostname)| v2::ListedLogin {
+        .map(|(fingerprint, hostname)| v3::ListedLogin {
             waiting: waits(&fingerprint),
             fingerprint,
             hostname: without_controls(&hostname, MAX_LISTED_HOSTNAME_CHARS),
@@ -63,14 +63,14 @@ pub(crate) fn answer_v2(
         }
         logins.truncate(kept);
     }
-    v2::RelayMessage::Logins {
+    v3::RelayMessage::Logins {
         logins,
         cut_short: !whole,
     }
 }
 
-fn fitting_v2(logins: &[v2::ListedLogin], cut_short: bool) -> usize {
-    let mut length = encoded_length(&v2::RelayMessage::Logins {
+fn fitting_v2(logins: &[v3::ListedLogin], cut_short: bool) -> usize {
+    let mut length = encoded_length(&v3::RelayMessage::Logins {
         logins: Vec::new(),
         cut_short,
     });
@@ -105,7 +105,7 @@ mod tests {
             false,
             |_| false,
         );
-        let v2::RelayMessage::Logins { logins, .. } = reply else {
+        let v3::RelayMessage::Logins { logins, .. } = reply else {
             panic!("expected Logins");
         };
         assert_eq!(
@@ -137,7 +137,7 @@ mod tests {
                 "{character:?}: {} bytes",
                 wire.len()
             );
-            let v2::RelayMessage::Logins { logins, cut_short } = reply else {
+            let v3::RelayMessage::Logins { logins, cut_short } = reply else {
                 panic!("expected Logins");
             };
             assert!(!cut_short, "{character:?}");
@@ -157,7 +157,7 @@ mod tests {
         let reply = answer_v2(logins, false, |fp| fp.as_bytes()[3] % 2 == 1);
         let wire = serde_json::to_vec(&reply).unwrap();
         assert!(wire.len() <= MAX_MESSAGE_LEN);
-        let v2::RelayMessage::Logins { logins, cut_short } = reply else {
+        let v3::RelayMessage::Logins { logins, cut_short } = reply else {
             panic!("expected Logins");
         };
         assert!(cut_short);

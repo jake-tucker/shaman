@@ -25,14 +25,16 @@ public_address = "https://relay.example.com"
 # Where the Relay listens, and how: exactly one of the two ways below.
 #
 # For plain HTTP, behind a reverse proxy that serves HTTPS for the Relay
-# (the proxy's own address is the public address; on unstable-2 the TLS
+# (the proxy's own address is the public address; on unstable-3 the TLS
 # terminator must support TLS 1.3 with X25519MLKEM768, with no classical
 # fallback):
+# Both byte and packet joins use WebSocket. Forward the full
+# Shaman-Server-Fingerprint header. There is no UDP listener.
 listen_http = "127.0.0.1:8080"
 #
 # Or serving HTTPS itself, from a certificate chain and its private key in
 # PEM, which the Relay obtains no certificate for, and reads again every
-# minute to serve a renewed certificate (on unstable-2 enforces TLS 1.3 with
+# minute to serve a renewed certificate (on unstable-3 enforces TLS 1.3 with
 # X25519MLKEM768 alone). Give all three, and no listen_http:
 # listen_https = "0.0.0.0:443"
 # tls_certificate_chain_file = "/etc/shaman-relay/fullchain.pem"

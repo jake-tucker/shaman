@@ -5700,7 +5700,7 @@ mod tests {
 
         // Verify signatures over independent messages (ordinary + relay proof wire format).
         let relay_msg = shaman_relay_protocol::proof_message(
-            shaman_relay_protocol::Version::Unstable(2),
+            shaman_relay_protocol::VERSION,
             "https://relay.example.com",
             &[0x5Au8; 32],
             loaded.identity(),

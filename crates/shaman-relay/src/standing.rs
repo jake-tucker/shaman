@@ -65,6 +65,7 @@ impl Released {
 
 /// One thing standing on Logins, until this is dropped or the Logins are cut.
 pub(crate) struct Held {
+    pub(crate) account: i64,
     state: Arc<Mutex<State>>,
     id: u64,
     cut: watch::Receiver<Option<Cut>>,
@@ -87,6 +88,7 @@ impl Holdings {
         state.next += 1;
         state.held.insert(id, Holding { keys, account, cut });
         Held {
+            account,
             state: self.state.clone(),
             id,
             cut: cut_off,

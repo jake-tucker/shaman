@@ -629,7 +629,7 @@ impl Store {
         .await
     }
 
-    /// `unstable-2`: The Account the Login tied to full fingerprint
+    /// The Account the Login tied to full fingerprint
     /// `fingerprint` stands under — by its id, and as the Server is told of it
     /// — where there is such a Login and it stands.
     pub(crate) async fn standing_by_fingerprint(
@@ -664,7 +664,7 @@ impl Store {
         .await
     }
 
-    /// `unstable-2`: The Account the Login tied to full fingerprint
+    /// The Account the Login tied to full fingerprint
     /// `fingerprint` stands under, by its id.
     pub(crate) async fn account_of_fingerprint(
         &self,
@@ -685,7 +685,7 @@ impl Store {
         .await
     }
 
-    /// `unstable-2`: The Logins under `account`, by full fingerprint and
+    /// The Logins under `account`, by full fingerprint and
     /// hostname, all except `except`: latest formed first, then by fingerprint.
     pub(crate) async fn logins_under_fingerprints(
         &self,
@@ -715,7 +715,7 @@ impl Store {
         .await
     }
 
-    /// `unstable-2`: The Logins tied to full fingerprints `joining` and
+    /// The Logins tied to full fingerprints `joining` and
     /// `serving`, with Account `account`, where both stand under it.
     pub(crate) async fn parties_by_fingerprint(
         &self,
@@ -796,7 +796,7 @@ impl Store {
         .await
     }
 
-    /// `unstable-2`: Records a Login for `canonical_identity`, storing its
+    /// Records a Login for `canonical_identity`, storing its
     /// canonical bytes in `server_key` and its full 64-hex BLAKE3-256 pin in
     /// `fingerprint`.
     pub(crate) async fn record_login_v2(
@@ -885,7 +885,7 @@ impl Store {
                         .execute(connection)?;
                     diesel::QueryResult::Ok(Some((account, previous, removed)))
                 })
-                .context("record an unstable-2 Login")
+                .context("record a relay login")
                 .map(|recorded| {
                     recorded.map(|(id, previous, removed)| Recorded {
                         account: shaman_relay_protocol::Account {
@@ -901,7 +901,7 @@ impl Store {
         .await
     }
 
-    /// `unstable-2`: Forgets the Login tied to full fingerprint `fingerprint`.
+    /// Forgets the Login tied to full fingerprint `fingerprint`.
     pub(crate) async fn forget_by_fingerprint(
         &self,
         fingerprint: &shaman_relay_protocol::v2::Fingerprint,
@@ -2083,7 +2083,11 @@ mod tests {
             }
         );
 
-        // Second purge is a complete no-op (idempotent).
+        // The on-disk unstable-2 state now has only whole identities.
+        // Reopen it in place as unstable-3 does, without rewriting trust.
+        let before = store.removed_after(0, 10).await.unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("relay.db")).unwrap();
         let second = store.purge_legacy_logins().await.unwrap();
         assert_eq!(second, LegacyPurgeReport::default());
 
@@ -2121,6 +2125,7 @@ mod tests {
         let pending_removals = store.removed_after(0, 10).await.unwrap();
         assert_eq!(pending_removals.len(), 1);
         assert_eq!(pending_removals[0].1, current_removed.as_bytes());
+        assert_eq!(pending_removals, before);
     }
 
     #[tokio::test]

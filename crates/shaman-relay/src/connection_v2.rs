@@ -1,7 +1,6 @@
-//! `unstable-2` Server connection handler (ADR-0115, ADR-0117, Spec #1130).
+//! `unstable-3` Server connection handler (ADR-0115, ADR-0117, Spec #1130).
 //!
-//! Staged behind `ProtocolMode::Unstable2` until cutover (#1146):
-//! - Exact `unstable-2` protocol version only (no fallback to `unstable-1`).
+//! - Exact `unstable-3` protocol version only (no fallback to `unstable-2`).
 //! - Validates the canonical tagged `Hello` identity (`0x01 || strategy || DER SPKI`)
 //!   and matches its recomputed full 32-byte BLAKE3-256 fingerprint against the
 //!   opening `Shaman-Server-Fingerprint` header before issuing a fresh 32-byte
@@ -19,17 +18,17 @@ use std::{
 
 use axum::extract::ws::WebSocket;
 use shaman_relay_protocol::{
-    self as protocol, Bytes, Refusal,
-    v2::{self, CanonicalIdentity, Fingerprint, RelayMessage, ServerMessage},
+    self as protocol, Refusal,
+    v3::{self, CanonicalIdentity, Fingerprint, RelayMessage, ServerMessage},
 };
 
 use crate::{
     admission::{self, Verdict, Verdicts},
-    caps::{IdlePlace, LoginPlace, VerificationBusy},
+    caps::{IdlePlace, LoginPlace},
     connection::{
         Accepted, Channel, Ended, Handover, Relay, Reserved, STOPPED_STANDING_V2, carry, cut,
-        fresh_nonce, joins_capped_v2, label, login_needed_v2, login_refused_v2, logins_capped_v2,
-        mismatch_v2, not_admitted_v2, refused_v2,
+        joins_capped_v2, label, login_needed_v2, login_refused_v2, logins_capped_v2, mismatch_v2,
+        not_admitted_v2, refused_v2,
     },
     joiner::{Asking, NotAsked, Waiting},
     listing::{self, LOGINS_READ_AT_ONCE},
@@ -37,20 +36,21 @@ use crate::{
     store::Recorded,
 };
 
-/// Converses with an `unstable-2` Server whose connection comes from `address`
+/// Converses with an `unstable-3` Server whose connection comes from `address`
 /// and named `named` in its opening `Shaman-Server-Fingerprint` header.
 pub(crate) async fn converse(
     socket: WebSocket,
     relay: Arc<Relay>,
     address: IpAddr,
     named: Option<String>,
+    timings: crate::packet::pump::Timings,
 ) {
     let mut channel = Channel::new(socket, relay.send_timeout, relay.keepalive, address);
     let mut stopping = relay.stopping.clone();
     tokio::select! {
         _ = stopping.wait_for(|stopping| *stopping) => {}
         () = async move {
-            match serve(&mut channel, &relay, named.as_deref()).await {
+            match serve(&mut channel, &relay, named.as_deref(), timings).await {
                 Ok(Some(handover)) => hand_over_v2(channel, handover).await,
                 Ok(None) | Err(Ended) => {
                     channel.close(None).await;
@@ -87,151 +87,55 @@ async fn serve(
     channel: &mut Channel,
     relay: &Relay,
     named: Option<&str>,
+    timings: crate::packet::pump::Timings,
 ) -> Result<Option<Handover>, Ended> {
-    let (offered, raw_identity) = match greeting_v2(channel, relay).await? {
-        ServerMessage::Hello { versions, identity } => (versions, identity.0),
-        _ => {
-            return channel
-                .refuse_v2(Refusal::Unexpected, "a server begins by saying hello")
-                .await;
-        }
+    let hello = greeting_v2(channel, relay).await?;
+    let ServerMessage::Hello { versions, .. } = &hello else {
+        return channel
+            .refuse_v2(Refusal::Unexpected, "a server begins by saying hello")
+            .await;
     };
-    let version = match protocol::agree(&offered, &relay.versions) {
-        Ok(version) if version == v2::VERSION => version,
-        Ok(_) => {
-            let behind = protocol::Side::Server;
-            let message = mismatch_v2(&offered, &relay.versions, behind);
-            return channel
-                .refuse_v2(
-                    Refusal::VersionNotSupported {
-                        versions: relay.versions.clone(),
-                        behind,
-                    },
-                    message,
-                )
-                .await;
-        }
-        Err(behind) => {
-            let message = mismatch_v2(&offered, &relay.versions, behind);
-            return channel
-                .refuse_v2(
-                    Refusal::VersionNotSupported {
-                        versions: relay.versions.clone(),
-                        behind,
-                    },
-                    message,
-                )
-                .await;
-        }
-    };
-    let identity = match v2::decode_identity(&raw_identity) {
-        Ok(identity) => identity,
-        Err(err) => {
-            let message = if err.is_unsupported() {
-                "the server's identity is of a kind this relay does not support"
-            } else {
-                "the server's identity is malformed"
-            };
-            return channel.refuse_v2(Refusal::UnsupportedKey, message).await;
-        }
-    };
-    let fp = v2::fingerprint(&identity);
-    // The opening header routes only and must match the recomputed full
-    // fingerprint of the validated Hello identity before any challenge is
-    // issued (ADR-0090, ADR-0115).
-    match named {
-        None => {
-            return channel
-                .refuse_v2(
-                    Refusal::Unexpected,
-                    "this server did not name its identity's fingerprint as it opened the \
-                     connection, as this relay needs every server to: update Shaman on this \
-                     machine",
-                )
-                .await;
-        }
-        Some(header) => {
-            let Ok(header_fp) = Fingerprint::from_hex(header) else {
-                return channel
-                    .refuse_v2(
-                        Refusal::Unexpected,
-                        "the fingerprint this server named as it opened the connection is not \
-                         a valid full identity fingerprint",
-                    )
-                    .await;
-            };
-            if header_fp != fp {
-                return channel
-                    .refuse_v2(
-                        Refusal::Unexpected,
-                        "the fingerprint this server named as it opened the connection is not \
-                         that of the identity it said hello with",
-                    )
-                    .await;
-            }
-        }
+    if let Err(behind) = protocol::agree(versions, &relay.versions) {
+        return channel
+            .refuse_v2(
+                Refusal::VersionNotSupported {
+                    versions: relay.versions.clone(),
+                    behind,
+                },
+                mismatch_v2(versions, &relay.versions, behind),
+            )
+            .await;
     }
-    let nonce = fresh_nonce();
-    channel
-        .send_v2(&RelayMessage::Challenge {
-            version,
-            nonce: Bytes(nonce.to_vec()),
-            relay: relay.public_address.clone(),
-        })
-        .await?;
-    let signature = match greeting_v2(channel, relay).await? {
-        ServerMessage::Proof { signature } => signature.0,
-        _ => {
-            return channel
-                .refuse_v2(
-                    Refusal::Unexpected,
-                    "a server proves its identity before asking anything",
-                )
-                .await;
+    let (challenge, reply) = match v3::Challenge::issue(&relay.public_address, named, &hello, true)
+    {
+        Ok(opening) => opening,
+        Err(reason) => {
+            let message = match reason {
+                Refusal::UnsupportedKey => "the server identity is invalid or unsupported",
+                Refusal::Unexpected if named.is_none() => {
+                    "the opening fingerprint is missing or repeated, update Shaman on this machine"
+                }
+                _ => "the identity and opening fingerprint must match",
+            };
+            return channel.refuse_v2(reason, message).await;
         }
     };
-    if v2::check_signature_bounds(&identity, &signature).is_err() {
-        let message = format!(
-            "the proof is not a valid signature by the identity the server named over this \
-             challenge for this relay, known as {}",
-            relay.public_address
-        );
-        return channel.refuse_v2(Refusal::WrongProof, message).await;
-    }
-    // Verify under the bounded post-upgrade verifier before any authenticated
-    // lookup or action, shedding overload without unbounded waiting. Never
-    // deduplicate by signature bytes.
-    match relay
+    channel.send_v2(&reply).await?;
+    let proof = greeting_v2(channel, relay).await?;
+    let verified = match relay
         .verifier
-        .verify_v2(
-            version,
-            relay.public_address.clone(),
-            identity.clone(),
-            nonce,
-            signature,
-            relay.greeting_timeout,
-        )
+        .verify_v3(challenge, proof, relay.greeting_timeout)
         .await
     {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            let message = format!(
-                "the proof is not a signature by the identity the server named over this \
-                 challenge for this relay, known as {}",
-                relay.public_address
-            );
-            return channel.refuse_v2(Refusal::WrongProof, message).await;
-        }
-        Err(VerificationBusy::Shed | VerificationBusy::TimedOut) => {
+        Ok(verified) => verified,
+        Err(reason) => {
             return channel
-                .refuse_v2(
-                    Refusal::Unavailable,
-                    "this relay is verifying as many identity proofs as it can right now; try \
-                     again shortly",
-                )
+                .refuse_v2(reason, "the relay could not verify this identity proof")
                 .await;
         }
-    }
+    };
+    let identity = verified.identity().clone();
+    let fp = identity.fingerprint();
     let fp_key = fp.as_bytes().to_vec();
     let (login, mut held) = {
         let standing = relay.standing.lock().await;
@@ -258,7 +162,7 @@ async fn serve(
                         .holdings
                         .hold(&standing, vec![fp_key.clone()], *account)
                 });
-                (login.map(|(_, login)| login), held)
+                (login.map(|(_, label)| label), held)
             }
             Err(error) => {
                 drop(standing);
@@ -266,14 +170,63 @@ async fn serve(
             }
         }
     };
-    channel.send_v2(&RelayMessage::Proven { login }).await?;
+    let (control, reply) = verified.proven(login);
+    channel.send_v2(&reply).await?;
+    channel.control = Some(control);
     loop {
         let stands = held.is_some();
         let asked = tokio::select! {
             asked = asked_while_idle_v2(channel, relay, &fp_key, stands) => asked?,
             why = cut(&mut held) => return cut_off_v2(channel, why).await,
         };
+        match channel.control.as_mut().ok_or(Ended)?.server(&asked) {
+            Ok(v3::Disposition::Apply) => {}
+            Ok(v3::Disposition::Ignore) => continue,
+            Err(Refusal::LoginNeeded) => {
+                // A removal can reach the store before its notification.
+                // Retire only this proven target's pending byte join so the
+                // caller rechecks standing without waiting for a timeout.
+                if let ServerMessage::Accept { join } = &asked {
+                    drop(relay.joiner.take_up(&join.0, fp.as_bytes()));
+                }
+                channel.send_v2(&login_needed_v2()).await?;
+                continue;
+            }
+            Err(Refusal::Unexpected) => {
+                channel
+                    .send_v2(&refused_v2(
+                        Refusal::Unexpected,
+                        "the relay does not recognize what the server asked",
+                    ))
+                    .await?;
+                continue;
+            }
+            Err(reason) => return channel.refuse_v2(reason, "unexpected relay request").await,
+        }
         match asked {
+            ServerMessage::PacketWait
+            | ServerMessage::PacketJoin { .. }
+            | ServerMessage::PacketAccept { .. }
+            | ServerMessage::PacketRecover { .. } => {
+                let Some(held) = held.take() else {
+                    channel.send_v2(&login_needed_v2()).await?;
+                    continue;
+                };
+                let control = channel.control.take().ok_or(Ended)?;
+                let proven =
+                    crate::packet::Proven::new(relay, channel.address(), held, fp, control);
+                match proven.admit(asked).await {
+                    Ok(socket) => {
+                        crate::packet::pump::run(&mut channel.socket, socket, relay, timings).await
+                    }
+                    Err(reason) => {
+                        return channel
+                            .refuse_v2(reason, "the relay declined this packet request")
+                            .await;
+                    }
+                }
+                return Ok(None);
+            }
             ServerMessage::BeginLogin { hostname } => {
                 log_in_v2(
                     channel,
@@ -356,7 +309,7 @@ async fn serve(
                     ))
                     .await?;
             }
-            ServerMessage::Unrecognized => {
+            _ => {
                 channel
                     .send_v2(&refused_v2(
                         Refusal::Unexpected,
@@ -457,7 +410,7 @@ async fn wait_v2(
                 let Some(join) = reach else {
                     return Ok(None);
                 };
-                channel.send_v2(&RelayMessage::Reach { join: Bytes(join) }).await?;
+                channel.send_v2(&RelayMessage::Reach { join: v3::Token(join.try_into().map_err(|_| Ended)?) }).await?;
             }
             spoken = channel.receive_v2() => {
                 spoken?;

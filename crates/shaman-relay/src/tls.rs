@@ -267,7 +267,7 @@ pub(crate) async fn keep_reloading(certificate: &Arc<Certificate>, interval: Dur
     }
 }
 
-/// How an `unstable-2` relay serves `certificate`: requiring TLS 1.3 and
+/// How an `unstable-3` relay serves `certificate`: requiring TLS 1.3 and
 /// hybrid post-quantum `X25519MLKEM768` alone (no TLS 1.2 or classical key
 /// exchange fallback), while preserving ordinary public WebPKI server
 /// certificates (ADR-0115, ADR-0117).

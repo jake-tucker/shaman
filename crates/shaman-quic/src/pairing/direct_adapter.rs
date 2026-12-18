@@ -25,6 +25,7 @@ use shaman_pairing::{
     SERVING_IDENTITY_NAME, bind_udp_socket_on_interface, pq::AuthenticatedServerConnection,
 };
 
+use crate::packet::PacketRoutes;
 use crate::{
     admission::{QuicClientConnectError, QuicConnectOptions, connect_quic_with_context_detailed},
     facts::QuicConnectionAuthError,
@@ -66,7 +67,7 @@ pub struct DirectH3Carrier {
     /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
     /// long as this connection runs.
     _owned_endpoint: Option<Endpoint>,
-    packet: Option<crate::packet::PacketPath>,
+    packet: Option<tokio::task::JoinSet<()>>,
     demand: std::sync::OnceLock<tokio::sync::watch::Sender<shaman_pairing::PacketDemand>>,
 }
 
@@ -87,6 +88,15 @@ impl DirectH3Carrier {
         endpoint: Option<Endpoint>,
         packet: Option<crate::packet::PacketPath>,
     ) -> Arc<Self> {
+        let packet = packet.map(|path| {
+            let paths = conn
+                .paths()
+                .expect("packet dials have a route table")
+                .clone();
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(path.maintain_primary(paths));
+            tasks
+        });
         Arc::new(Self {
             conn,
             closed: AtomicBool::new(false),
@@ -226,8 +236,8 @@ impl CustomCarrier for DirectH3Carrier {
 pub struct DirectH3Dialer {
     config: H3PairingClientConfig,
     custom_endpoint: Option<Endpoint>,
-    v4_endpoint: StdMutex<Option<Endpoint>>,
-    v6_endpoint: StdMutex<Option<Endpoint>>,
+    v4_endpoint: StdMutex<Option<(Endpoint, PacketRoutes)>>,
+    v6_endpoint: StdMutex<Option<(Endpoint, PacketRoutes)>>,
 }
 
 impl Default for DirectH3Dialer {
@@ -279,13 +289,13 @@ impl DirectH3Dialer {
                     "LAN UDP interface confinement failed on {iface_name} (#{iface_index}): {err}"
                 ))
             })?;
-            let endpoint = if let Some(routes) = &config.packet_routes {
-                routes
-                    .confined_client(std_socket)
-                    .map(|(endpoint, confined)| {
+            let endpoint = if self.custom_endpoint.is_none() || config.packet_routes.is_some() {
+                PacketRoutes::bind(std_socket, None, Default::default()).map(
+                    |(endpoint, confined)| {
                         config.packet_routes = Some(confined);
                         endpoint
-                    })
+                    },
+                )
             } else {
                 Endpoint::new(
                     EndpointConfig::default(),
@@ -314,7 +324,8 @@ impl DirectH3Dialer {
         let mut guard = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.as_ref() {
+        if let Some((existing, routes)) = guard.as_ref() {
+            config.packet_routes = Some(routes.clone());
             return Ok((existing.clone(), None));
         }
         let bind_addr = if target.is_ipv4() {
@@ -322,12 +333,15 @@ impl DirectH3Dialer {
         } else {
             SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
         };
-        let endpoint = Endpoint::client(bind_addr).map_err(|err| {
-            QuicDialError::udp_reachability(format!(
-                "failed to bind local QUIC client UDP socket {bind_addr}: {err}"
-            ))
-        })?;
-        *guard = Some(endpoint.clone());
+        let (endpoint, routes) = std::net::UdpSocket::bind(bind_addr)
+            .and_then(|s| PacketRoutes::bind(s, None, Default::default()))
+            .map_err(|err| {
+                QuicDialError::udp_reachability(format!(
+                    "failed to bind local QUIC client UDP socket {bind_addr}: {err}"
+                ))
+            })?;
+        *guard = Some((endpoint.clone(), routes.clone()));
+        config.packet_routes = Some(routes);
         Ok((endpoint, None))
     }
 }
@@ -337,12 +351,16 @@ impl DirectQuicDialer for DirectH3Dialer {
         &self,
         request: shaman_pairing::direct_quic::PacketQuicDialRequest,
     ) -> BoxFuture<'static, Option<DirectQuicDialSuccess>> {
-        let routes = self.config.packet_routes.clone();
-        let config = self.config.clone();
-        let endpoint = self.custom_endpoint.clone();
+        let mut config = self.config.clone();
+        let custom = self.custom_endpoint.clone();
         Box::pin(async move {
-            let endpoint = endpoint?;
-            let path = routes?.install(request.join.await?).ok()?;
+            let leg = request.join.await?;
+            let (endpoint, routes) = match custom {
+                Some(endpoint) => (endpoint, config.packet_routes.clone()?),
+                None => PacketRoutes::websocket(None).ok()?,
+            };
+            let path = routes.install(leg).ok()?;
+            config.packet_routes = Some(routes);
             let request = DirectQuicDialRequest {
                 address: path.route().tuple.remote(),
                 lan_interface: None,

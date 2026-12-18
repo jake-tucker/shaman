@@ -1,8 +1,7 @@
-# Staged relay control contract
+# Relay control contract
 
-[Issue #1193](https://github.com/jake-tucker/shaman/issues/1193) implements
-the codec and the two observers of one WebSocket in `v3`. The root still
-speaks only `unstable-2`. The coordinated switch belongs to #1200.
+The relay, servers and phones speak only `unstable-3` ([#1200](https://github.com/jake-tucker/shaman/issues/1200)).
+The byte-only projection omits the optional packet offer and uses the same proof.
 
 ## Framing and proof
 
@@ -133,7 +132,7 @@ The old owner is consumed before the new reply. Rotate the credential,
 increment generation without wrapping and start on WebSocket. Revalidate
 changed addresses and the end-to-end path. Never replay work.
 
-In the staged pairing adapter, pass the closed leg to `PacketDialer::recover`.
+In the pairing adapter, pass the closed leg to `PacketDialer::recover`.
 It starts the connection owner's alternatives before dialing. The owner can
 cancel recovery when another way wins. The new upgrade verifies the same
 relay afresh. Its only carrier is WebSocket. The validation callback must

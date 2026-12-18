@@ -225,6 +225,7 @@ pub(crate) struct ServingController {
     handshake_admission: ServingHandshakeAdmission,
     /// Optional transport-agnostic hook attaching a direct QUIC / HTTP/3 server
     /// to the bound UDP socket opened by [`ServingController`].
+    packet_endpoint: Arc<StdMutex<Option<PacketEndpoint>>>,
     direct_quic_hook: Arc<StdMutex<Option<Arc<dyn DirectQuicServerHook>>>>,
     /// Single injectable live source of the Serving TCP listener's direct
     /// addresses, shared by `/serve`, CLI issuance, pair-back, and staged
@@ -632,6 +633,7 @@ struct LocalApi {
 /// Serving while it is on: its acceptor, taking the connections every way it
 /// is reached hands it, and the listener among those ways.
 struct ActiveServing {
+    h3: Option<shaman_quic::H3PairingServerHandle>,
     /// The Serving Settings last adopted.
     settings: ServingSettings,
     /// The listener, while the listener Setting has it on and it could be
@@ -886,7 +888,13 @@ struct DirectH3ServerHook;
 
 pub struct DirectH3Binder {
     seam: ServingTransportSeam,
-    listener_cut: ServingConnectionCut,
+    listener_cut: Arc<StdMutex<ServingConnectionCut>>,
+}
+
+#[derive(Clone)]
+struct PacketEndpoint {
+    routes: shaman_quic::packet::PacketRoutes,
+    listener_cut: Arc<StdMutex<ServingConnectionCut>>,
 }
 
 impl shaman_quic::H3PairingBinder for DirectH3Binder {
@@ -907,7 +915,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .seam
             .bind_direct_connection_on(
                 verified,
-                self.listener_cut.clone(),
+                self.listener_cut.lock().unwrap().clone(),
                 crate::protocol::ServingPathKind::DirectQuic,
             )
             .into_parts();
@@ -940,7 +948,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .seam
             .bind_connection_with_cut(verified, None, path_kind(owner))
             .into_parts();
-        let direct = self.listener_cut.clone();
+        let direct = self.listener_cut.lock().unwrap().clone();
         let mut primary = paths.primary();
         let guard = Arc::new(StdMutex::new(activity));
         let observing = guard.clone();
@@ -975,15 +983,52 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
     }
 }
 
-struct DirectH3Guard {
-    handle: shaman_quic::H3PairingServerHandle,
+impl ServingController {
+    fn start_packet_endpoint(
+        &self,
+        signer: &shaman_identity::IdentitySigner,
+    ) -> Result<shaman_quic::H3PairingServerHandle> {
+        let seam = self.transport_seam();
+        let tls = shaman_quic::QuicTlsServerConfig::new(
+            signer,
+            seam.client_eligibility(),
+            shaman_quic::QuicCipherSuitePolicy::Standard,
+        )
+        .map_err(|error| anyhow::anyhow!("build QUIC TLS config: {error}"))?;
+        let (endpoint, routes) = shaman_quic::packet::PacketRoutes::websocket(Some(
+            tls.clone().into_noq_server_config(),
+        ))?;
+        let (binder, disable_direct) = seam.multipath_h3_binder();
+        disable_direct();
+        let listener_cut = binder.listener_cut.clone();
+        let handle = shaman_quic::H3PairingServer::start(
+            endpoint,
+            tls,
+            self.handshake_admission.clone(),
+            Arc::new(binder),
+            shaman_quic::H3PairingServerConfig::default().with_packet_routes(routes.clone()),
+        )?;
+        *self.packet_endpoint.lock().unwrap() = Some(PacketEndpoint {
+            routes,
+            listener_cut,
+        });
+        Ok(handle)
+    }
+
+    pub(crate) fn packet_routes(&self) -> Option<shaman_quic::packet::PacketRoutes> {
+        self.packet_endpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|endpoint| endpoint.routes.clone())
+    }
 }
+
+struct DirectH3Guard(shaman_quic::packet::PacketRoutes);
 
 impl DirectQuicListenerGuard for DirectH3Guard {
     fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
-        Box::pin(async move {
-            self.handle.shutdown_abrupt().await;
-        })
+        Box::pin(async move { self.0.detach_listener() })
     }
 }
 
@@ -996,27 +1041,19 @@ impl DirectQuicServerHook for DirectH3ServerHook {
         listener_cut: ServingConnectionCut,
     ) -> BoxFuture<'static, std::result::Result<Box<dyn DirectQuicListenerGuard>, String>> {
         Box::pin(async move {
-            let server_signer = seam
-                .identity_signer()
-                .await
-                .map_err(|err| format!("load server signer: {err}"))?;
-            let eligibility = seam.client_eligibility();
-            let tls_config = shaman_quic::QuicTlsServerConfig::new(
-                &server_signer,
-                eligibility,
-                shaman_quic::QuicCipherSuitePolicy::Standard,
-            )
-            .map_err(|err| format!("build QUIC TLS config: {err}"))?;
-            let admission = seam.handshake_admission();
-            let binder = Arc::new(DirectH3Binder { seam, listener_cut });
-            let handle = shaman_quic::H3PairingServer::start_with_udp_socket(
-                socket,
-                tls_config,
-                admission,
-                binder,
-                shaman_quic::H3PairingServerConfig::default(),
-            )?;
-            Ok(Box::new(DirectH3Guard { handle }) as Box<dyn DirectQuicListenerGuard>)
+            let endpoint = seam
+                .controller
+                .packet_endpoint
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("HTTP/3 serving unavailable")?;
+            *endpoint.listener_cut.lock().unwrap() = listener_cut;
+            endpoint
+                .routes
+                .attach_listener(socket)
+                .map_err(|err| err.to_string())?;
+            Ok(Box::new(DirectH3Guard(endpoint.routes)) as Box<dyn DirectQuicListenerGuard>)
         })
     }
 }
@@ -1669,6 +1706,7 @@ impl ServingController {
             udp_listening,
             advertise_direct_quic,
             handshake_admission,
+            packet_endpoint: Arc::default(),
             direct_quic_hook: Arc::new(StdMutex::new(Some(
                 Arc::new(DirectH3ServerHook) as Arc<dyn DirectQuicServerHook>
             ))),
@@ -3321,6 +3359,14 @@ impl ServingController {
             &self.enrolled_peer_pins(),
         );
         let tls = self.serving_tls(&identity)?;
+        // A relay-only server needs no UDP bind. Failure leaves HTTP/2 usable.
+        let h3 = match self.start_packet_endpoint(&signer) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!(%error, "could not start HTTP/3 serving");
+                None
+            }
+        };
         let connections = Arc::new(RevocableConnections::default());
         let (dialled, dialled_arrivals) = mpsc::channel(DIALLED_ARRIVALS_QUEUED);
         let (carried, carried_arrivals) = mpsc::channel(CARRIED_ARRIVALS_QUEUED);
@@ -3353,6 +3399,7 @@ impl ServingController {
         self.serving
             .send_if_modified(|serving| std::mem::replace(serving, stretch) != stretch);
         Ok(ActiveServing {
+            h3,
             settings,
             listener: None,
             wsl_listener: None,
@@ -3706,6 +3753,7 @@ impl ServingController {
     /// Stops the Server waiting at its Relays and takes no more connections
     /// they carry, ahead of no longer Serving.
     fn stop_carrying(&self) {
+        self.packet_endpoint.lock().unwrap().take();
         *self
             .carried
             .lock()
@@ -4549,6 +4597,9 @@ async fn stop_active(
     if let Some(mut running) = active.take() {
         stop_listening(&mut running.listener).await;
         stop_wsl_listening(&mut running.wsl_listener).await;
+        if let Some(h3) = running.h3 {
+            h3.shutdown_abrupt().await;
+        }
         running.task.abort();
         let _ = running.task.await;
         running.connections.revoke_all();
@@ -5708,7 +5759,7 @@ impl ServingTransportSeam {
         let direct = Arc::new(ConnectionRevocation::default());
         let binder = DirectH3Binder {
             seam: self.clone(),
-            listener_cut: ServingConnectionCut::single(direct.clone()),
+            listener_cut: Arc::new(StdMutex::new(ServingConnectionCut::single(direct.clone()))),
         };
         (binder, move || direct.revoke())
     }
@@ -9037,7 +9088,7 @@ mod tests {
             let relay_dir = tempfile::tempdir().expect("relay dir");
             let (base_url, mut seen) = recording_local_api().await;
 
-            // Start an in-process unstable-2 relay so both nodes hold real
+            // Start an in-process unstable-3 relay so both nodes hold real
             // persisted relay logins across the cutover.
             let relay_provider = Arc::new(ScriptedProvider::new().standing_in_for("github"));
             let admission = Admission::by([relay_provider.clone() as Arc<dyn AdmissionRule>]);
