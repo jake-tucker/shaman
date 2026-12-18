@@ -180,12 +180,18 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.paths().is_some_and(|p| p.has_validated_backup())
     }
 
+    fn backup_answered_since(&self, start: std::time::Instant) -> bool {
+        self.conn
+            .paths()
+            .is_some_and(|p| p.backup_answered_since(start))
+    }
+
     fn retire_direct(&self) -> Option<String> {
         let paths = self.conn.paths()?;
         let demand = self.demand.get()?.borrow().clone();
         let relay = demand.relay?;
         if !demand.ways.packet_login(&relay)
-            || !(paths.has_validated_backup() || paths.handle.observed.borrow().0)
+            || !(paths.has_validated_backup() || paths.handle.observed.borrow().relay_primary)
         {
             return None;
         }
@@ -193,11 +199,9 @@ impl CustomCarrier for DirectH3Carrier {
     }
 
     fn kind(&self) -> CarrierKind {
-        if self
-            .conn
-            .paths()
-            .map_or(self.packet.is_some(), |p| p.handle.observed.borrow().0)
-        {
+        if self.conn.paths().map_or(self.packet.is_some(), |p| {
+            p.handle.observed.borrow().relay_primary
+        }) {
             CarrierKind::Http3Relay
         } else {
             CarrierKind::Http3DirectQuic

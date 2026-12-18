@@ -34,6 +34,7 @@ tokio = { version = "1.47.1", default-features = false, features = ["rt", "sync"
 tower-service = "0.3.3"
 
 [dev-dependencies]
+shaman-thin-client = { path = "../shaman-thin-client", features = ["test-support"] }
 shaman-relay = { path = "../shaman-relay", features = ["test-support"] }
 axum = "0.8.4"
 hyper = { version = "1.11.0", features = ["client", "http2"] }

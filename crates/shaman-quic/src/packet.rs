@@ -507,9 +507,16 @@ pub struct ClientPaths {
 }
 impl ClientPaths {
     pub(crate) fn has_validated_backup(&self) -> bool {
-        let Some(owner) = self.handle.observed.borrow().1 else {
-            return false;
-        };
+        let backup = self.handle.observed.borrow().backup;
+        backup.is_some_and(|owner| self.has_live_leg(owner))
+    }
+
+    pub(crate) fn backup_answered_since(&self, start: std::time::Instant) -> bool {
+        let response = self.handle.observed.borrow().backup_response;
+        response.is_some_and(|(owner, at)| at >= start && self.has_live_leg(owner))
+    }
+
+    fn has_live_leg(&self, owner: RouteOwner) -> bool {
         self.routes
             .0
             .table

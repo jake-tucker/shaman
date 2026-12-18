@@ -17,6 +17,7 @@ path = "src/bin/uniffi-bindgen-swift.rs"
 required-features = ["bindgen"]
 
 [features]
+test-support = []
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]

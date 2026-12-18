@@ -1377,6 +1377,12 @@ impl PairingHttpClient {
         }
     }
 
+    pub(crate) fn backup_answered_since(&self, start: std::time::Instant) -> bool {
+        self.live_carriers().iter().any(
+            |c| matches!(&c.sender, CarrierSender::Custom(custom) if custom.backup_answered_since(start)),
+        )
+    }
+
     pub(crate) fn has_validated_backup(&self) -> bool {
         self.live_carriers().iter().any(
             |c| matches!(&c.sender, CarrierSender::Custom(custom) if custom.has_validated_backup()),

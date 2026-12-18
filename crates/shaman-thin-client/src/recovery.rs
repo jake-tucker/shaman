@@ -80,7 +80,7 @@ impl AppSceneState {
 
 /// App-level transition derived from per-scene state changes across windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SceneTransition {
+pub enum SceneTransition {
     /// Genuine return from background (or initial foreground activation):
     /// at least one scene became `ForegroundActive` while the app was not in
     /// the foreground.
@@ -292,7 +292,7 @@ struct VisibilityState {
 
 /// Shared device-wide scene, foreground/background, Low Data Mode, and visible
 /// session origin tracker across all windows.
-pub(crate) struct DeviceVisibility {
+pub struct DeviceVisibility {
     state: Mutex<VisibilityState>,
     changes: watch::Sender<u64>,
 }
@@ -693,7 +693,10 @@ impl RemoteRecovery {
         let worker_inner = Arc::downgrade(&inner);
         let worker = runtime.spawn(async move {
             tokio::select! {
-                () = follow_packet_viewing(&ctx) => {},
+                () = follow_packet_viewing(
+                    &ctx.redeemer, &ctx.name, &ctx.fingerprint, &ctx.visibility,
+                    ctx.network.subscribe(), ctx.relay_changes.clone(),
+                ) => {},
                 () = run_recovery_worker(worker_inner, &ctx, signal_rx) => {},
             }
         });
@@ -768,19 +771,24 @@ fn publish_completion(
 
 // Keep demand independent of a potentially blocked health check. All
 // windows report into this one origin-specific visibility snapshot.
-async fn follow_packet_viewing(ctx: &RecoveryWorkerContext) {
-    let mut visibility = ctx.visibility.subscribe();
-    let mut network = ctx.network.subscribe();
-    let mut connections = ctx.redeemer.connectivity_changes();
-    let mut offers = ctx.redeemer.told_changes();
-    let mut logins = ctx.relay_changes.clone();
+pub async fn follow_packet_viewing(
+    redeemer: &Redeemer,
+    name: &str,
+    origin: &str,
+    device: &DeviceVisibility,
+    mut network: watch::Receiver<bool>,
+    mut logins: watch::Receiver<u64>,
+) {
+    let mut visibility = device.subscribe();
+    let mut connections = redeemer.connectivity_changes();
+    let mut offers = redeemer.told_changes();
     loop {
-        let online = ctx.network.has_path();
-        ctx.redeemer.update_packet_viewing(
-            &ctx.name,
-            &ctx.fingerprint,
-            online && !ctx.visibility.is_backgrounded(),
-            ctx.visibility.wants_backup(&ctx.fingerprint, online),
+        let online = *network.borrow_and_update();
+        redeemer.update_packet_viewing(
+            name,
+            origin,
+            online && !device.is_backgrounded(),
+            device.wants_backup(origin, online),
         );
         let changed = tokio::select! {
             res = visibility.changed() => res,

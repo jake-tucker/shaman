@@ -95,7 +95,7 @@ impl PathLiveness {
         progress: PathProgress,
         now: Instant,
         timings: &MultipathTimings,
-        initiate_idle_ping: bool,
+        idle_due: bool,
     ) -> PrimaryLivenessSample {
         let ack_advanced = progress.largest_acked_packet > self.last_largest_acked;
         let challenge_advanced = progress.on_path_responses > self.last_on_path_responses;
@@ -114,9 +114,7 @@ impl PathLiveness {
 
         // Periodically probe a quiet active path so liveness is measured independently
         // of application / agent output.
-        if initiate_idle_ping
-            && now.saturating_duration_since(self.last_progress_at) >= timings.probe_interval
-            && now.saturating_duration_since(self.last_probe_sent_at) >= timings.probe_interval
+        if idle_due
             && let Some(path) = conn.path(path_id)
             && path.ping().is_ok()
         {
