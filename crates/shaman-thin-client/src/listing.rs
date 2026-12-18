@@ -2465,6 +2465,7 @@ impl Shared {
         let recovery = RemoteRecovery::spawn(
             &self.runtime,
             RecoveryWorkerContext {
+                relay_changes: self.relays.changes(),
                 redeemer: self.redeemer.clone(),
                 name: name.clone(),
                 fingerprint: stored.remote.fingerprint.clone(),

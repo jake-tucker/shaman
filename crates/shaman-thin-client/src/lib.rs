@@ -1205,12 +1205,15 @@ impl ThinClient {
 
     /// Whether standby backup preparation is currently eligible for Remote
     /// `remote_name` under ADR-0123 viewing, foreground, and Low Data Mode
-    /// policy (real standby execution follows in Phase 3).
+    /// policy.
     pub fn is_standby_eligible(&self, remote_name: &str) -> bool {
         let Some(fingerprint) = self.inner.listing.fingerprint(remote_name) else {
             return false;
         };
-        let active = self.inner.visibility.is_actively_viewing(&fingerprint);
+        let active = self
+            .inner
+            .visibility
+            .wants_backup(&fingerprint, self.inner.lan_discovery.has_network_path());
         self.inner.redeemer.is_standby_eligible(remote_name, active)
     }
 

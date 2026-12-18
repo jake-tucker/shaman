@@ -20,7 +20,7 @@ pub const DEFAULT_SUSPECT_SILENCE_TIMEOUT: Duration = Duration::from_millis(500)
 
 /// Default transport-level liveness probe interval when no recent ACK progress was
 /// observed on the active path (independent of application/agent output).
-pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_millis(150);
+pub const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Default deadline for validating a candidate path at both endpoints.
 pub const DEFAULT_VALIDATION_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -283,6 +283,8 @@ mod tests {
         cfg.validate().expect("default config must be valid");
         assert_eq!(cfg.max_concurrent_paths.get(), 4);
         assert_eq!(cfg.reserved_spare_paths, 1);
+        assert_eq!(cfg.timings.probe_interval, Duration::from_secs(15));
+        assert_eq!(cfg.timings.path_keep_alive_interval, None);
         assert_eq!(
             cfg.timings.suspect_silence_timeout,
             Duration::from_millis(500)

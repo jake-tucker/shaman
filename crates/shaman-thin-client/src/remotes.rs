@@ -120,7 +120,11 @@ impl ServerConnectionDetails {
             .map(ActiveConnectionDetail::label)
             .collect();
         let has_overlapping_connections = obs.has_overlapping_connections();
-        let validated_backup = obs.validated_backup.map(|path| path.label().to_owned());
+        let validated_backup = obs.validated_backup.map(|path| {
+            if path == shaman_protocol::ServingPathKind::RelayQuic {
+                format!("{} · WebSocket on this device. Keeping a backup uses data and battery, including on cellular. Low Data Mode turns it off.", path.label())
+            } else { path.label().to_owned() }
+        });
         let attempts = obs.attempts.iter().map(|a| a.label.clone()).collect();
         let last_check_age = obs.last_check_age_ms.map(format_elapsed_age);
         let diagnostic_note = obs.diagnostic_note();
@@ -1226,6 +1230,24 @@ mod tests {
 
     fn shown(shown: &HashMap<String, Asked>) -> Option<Standings> {
         shown.get("desk").and_then(|asked| asked.standings.clone())
+    }
+
+    #[test]
+    fn only_a_validated_backup_shows_the_local_carrier_and_cellular_cost() {
+        use shaman_protocol::{RemoteConnectivitySnapshot, ServingPathKind};
+        let mut snapshot = RemoteConnectivitySnapshot {
+            selected_work_path: Some(ServingPathKind::DirectQuic),
+            ..Default::default()
+        };
+        let details = super::ServerConnectionDetails::from_snapshot(&snapshot);
+        assert_eq!(details.validated_backup, None);
+        snapshot.validated_backup = Some(ServingPathKind::RelayQuic);
+        let label = super::ServerConnectionDetails::from_snapshot(&snapshot)
+            .validated_backup
+            .unwrap();
+        assert!(label.contains("WebSocket on this device"));
+        assert!(!label.contains("on remote"));
+        assert!(label.contains("cellular") && label.contains("Low Data Mode"));
     }
 
     #[test]

@@ -88,6 +88,19 @@ pub struct CustomUnanswered {
     pub stale: bool,
 }
 
+/// Device facts for one authenticated connection. Only a staged packet
+/// endpoint can act on these. A foreground listing never requests a backup.
+#[derive(Clone)]
+pub struct PacketDemand {
+    pub relay: Option<String>,
+    pub ways: Arc<dyn crate::RelayWays>,
+    pub server: Fingerprint,
+    pub viewing: bool,
+    pub foreground: bool,
+    pub network: u64,
+    pub changes: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
 /// Transport-agnostic multiplexed HTTP carrier (e.g. HTTP/3 over `noq` + `h3`
 /// in `crates/shaman-quic`) plugged into [`crate::Carrier`].
 pub trait CustomCarrier: Send + Sync + 'static {
@@ -104,12 +117,15 @@ pub trait CustomCarrier: Send + Sync + 'static {
     /// route cuts, peer revocation, listener closure, and network changes).
     fn give_up(&self);
 
-    /// Keep the returned lease for as long as the validated route is wanted.
-    fn validate_packet(
-        &self,
-        _leg: crate::relay::PacketLeg,
-    ) -> BoxFuture<'static, Option<Box<dyn Send + Sync>>> {
-        Box::pin(async { None })
+    fn set_packet_demand(&self, _demand: PacketDemand) {}
+    fn has_validated_backup(&self) -> bool {
+        false
+    }
+
+    /// Retire a withdrawn direct way. A validated survivor may keep this
+    /// exact connection under the relay way that now carries it.
+    fn retire_direct(&self) -> Option<String> {
+        None
     }
 
     /// Identifies the transport carried by this connection.

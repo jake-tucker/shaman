@@ -132,11 +132,17 @@ enum ServerCommand {
 /// Cloneable control handle for [`ServerMultipathDriver`].
 #[derive(Clone)]
 pub struct ServerMultipathHandle {
+    primary: tokio::sync::watch::Receiver<RouteOwner>,
     cmd_tx: mpsc::Sender<ServerCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
 }
 
 impl ServerMultipathHandle {
+    /// Last scheduler choice, independent of route offers and handshakes.
+    pub fn primary(&self) -> tokio::sync::watch::Receiver<RouteOwner> {
+        self.primary.clone()
+    }
+
     /// Explicitly rejects server-side path opening: only the QUIC client opens paths
     /// (Spec #1168 shipping condition 4, #1186).
     pub fn open_path(&self, _route: RouteDescriptor) -> Result<RouteId, MultipathError> {
@@ -226,7 +232,9 @@ impl BoundedPendingRemoteStatus {
 
 /// Bounded driver task coordinating the server's QUIC multipath scheduler.
 pub struct ServerMultipathDriver {
+    primary: tokio::sync::watch::Sender<RouteOwner>,
     conn: Connection,
+    pub(crate) initiate_idle_ping: bool,
     path_events: noq::PathEvents,
     config: MultipathConfig,
     policy: RoutePolicy,
@@ -310,11 +318,15 @@ impl ServerMultipathCoordinator {
         let last_capacity = connection.multipath_capacity();
         let pending_cap = config.max_managed_routes;
 
+        let (primary, observed) = tokio::sync::watch::channel(initial_owner);
         let handle = ServerMultipathHandle {
+            primary: observed,
             cmd_tx,
             event_tx: event_tx.clone(),
         };
         let driver = ServerMultipathDriver {
+            primary,
+            initiate_idle_ping: true,
             conn: connection,
             path_events,
             config,
@@ -697,6 +709,7 @@ impl ServerMultipathDriver {
                     progress,
                     now,
                     &self.config.timings,
+                    self.initiate_idle_ping,
                 );
                 if s.silence_elapsed.is_none() && entry.liveness.suspect_since.is_none() {
                     entry.dead = false;
@@ -773,6 +786,7 @@ impl ServerMultipathDriver {
         };
 
         self.active_primary = Some(target_id);
+        self.primary.send_replace(owner);
         self.promotions += 1;
         let _ = self.event_tx.send(MultipathEvent::PathPromoted {
             from: old_primary,

@@ -1347,6 +1347,42 @@ impl PairingHttpClient {
         }
     }
 
+    /// Snapshot leases without marking a request as carried or opening a way.
+    fn live_carriers(&self) -> Vec<Carrier> {
+        let mut live: Vec<_> = self
+            .over_ways
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|shared| shared.peek_standing())
+            .collect();
+        if let Some((_, _, c)) = self.standing_direct_hostname.lock().unwrap().as_ref()
+            && !c.is_closed()
+        {
+            live.push(c.clone());
+        }
+        if let Some((_, c)) = self.standing_direct_lan.lock().unwrap().as_ref()
+            && !c.is_closed()
+        {
+            live.push(c.clone());
+        }
+        live
+    }
+
+    pub(crate) fn set_packet_demand(&self, demand: crate::PacketDemand) {
+        for carrier in self.live_carriers() {
+            if let CarrierSender::Custom(custom) = carrier.sender {
+                custom.set_packet_demand(demand.clone());
+            }
+        }
+    }
+
+    pub(crate) fn has_validated_backup(&self) -> bool {
+        self.live_carriers().iter().any(
+            |c| matches!(&c.sender, CarrierSender::Custom(custom) if custom.has_validated_backup()),
+        )
+    }
+
     /// Passively inspects all currently live non-closed connections held by
     /// this client across `over_ways`, ephemeral hostname carriers, and
     /// ephemeral LAN carriers, distinguishing overlapping connections by path
@@ -1358,41 +1394,10 @@ impl PairingHttpClient {
         use std::collections::BTreeMap;
 
         let mut counts: BTreeMap<ServingPathKind, u32> = BTreeMap::new();
-        {
-            let over = self
-                .over_ways
-                .lock()
-                .expect("over_ways lock is not poisoned");
-            for shared in over.values() {
-                if let Some(kind) = shared.peek_standing_kind() {
-                    let path = kind.to_serving_path_kind();
-                    *counts.entry(path).or_default() += 1;
-                }
-            }
-        }
-        {
-            let host = self
-                .standing_direct_hostname
-                .lock()
-                .expect("standing_direct_hostname lock is not poisoned");
-            if let Some((_, _, carrier)) = host.as_ref()
-                && !carrier.is_closed()
-            {
-                let path = carrier.kind().to_serving_path_kind();
-                *counts.entry(path).or_default() += 1;
-            }
-        }
-        {
-            let lan = self
-                .standing_direct_lan
-                .lock()
-                .expect("standing_direct_lan lock is not poisoned");
-            if let Some((_, carrier)) = lan.as_ref()
-                && !carrier.is_closed()
-            {
-                let path = carrier.kind().to_serving_path_kind();
-                *counts.entry(path).or_default() += 1;
-            }
+        for carrier in self.live_carriers() {
+            *counts
+                .entry(carrier.kind().to_serving_path_kind())
+                .or_default() += 1;
         }
 
         const ORDER: [ServingPathKind; 5] = [
@@ -1420,8 +1425,7 @@ impl PairingHttpClient {
                 && connections > 0
             {
                 let carrying_selected_work = selected_path == Some(kind);
-                let this_device_carrier = (kind == ServingPathKind::RelayHttp2WebSocket)
-                    .then_some(RelayLegCarrier::WebSocket);
+                let this_device_carrier = kind.is_relay().then_some(RelayLegCarrier::WebSocket);
                 details.push(ActiveConnectionDetail {
                     path: kind,
                     connections,
@@ -1630,39 +1634,23 @@ impl PairingHttpClient {
         active_relays: &HashSet<String>,
     ) {
         if direct_suspended {
-            self.cancel_direct_retry(true);
-            // Actively drop the transport of any standing hostname/LAN carrier
-            // so disabled direct paths close immediately.
-            if let Some((_, _, carrier)) = self
-                .standing_direct_hostname
-                .lock()
-                .expect("standing hostname direct lock is not poisoned")
-                .take()
-            {
-                carrier.give_up();
-            }
-            if let Some((_, carrier)) = self
-                .standing_direct_lan
-                .lock()
-                .expect("standing LAN direct lock is not poisoned")
-                .take()
-            {
-                carrier.give_up();
-            }
-        } else {
-            let mut slot = self
-                .standing_direct_hostname
-                .lock()
-                .expect("standing hostname direct lock is not poisoned");
-            if let Some((key, _, _)) = slot.as_ref()
-                && !active_hostnames.contains(key)
-                && let Some((_, _, carrier)) = slot.take()
-            {
-                carrier.give_up();
+            self.cancel_direct_retry(false);
+        }
+        let hostname = {
+            let mut slot = self.standing_direct_hostname.lock().unwrap();
+            slot.take_if(|(key, _, _)| direct_suspended || !active_hostnames.contains(key))
+        };
+        if let Some((_, _, carrier)) = hostname {
+            self.retire_direct(carrier, Some(active_relays));
+        }
+        if direct_suspended {
+            let lan = self.standing_direct_lan.lock().unwrap().take();
+            if let Some((_, carrier)) = lan {
+                self.retire_direct(carrier, Some(active_relays));
             }
         }
 
-        let to_cut: Vec<Arc<SharedConnection>> = {
+        let to_cut: Vec<_> = {
             let over = self
                 .over_ways
                 .lock()
@@ -1670,15 +1658,35 @@ impl PairingHttpClient {
             over.iter()
                 .filter_map(|(way, conn)| match way {
                     Way::Direct(addr) if direct_suspended || !active_direct_ips.contains(addr) => {
-                        Some(Arc::clone(conn))
+                        Some((true, Arc::clone(conn)))
                     }
-                    Way::Relay(relay) if !active_relays.contains(relay) => Some(Arc::clone(conn)),
+                    Way::Relay(relay) if !active_relays.contains(relay) => {
+                        Some((false, Arc::clone(conn)))
+                    }
                     _ => None,
                 })
                 .collect()
         };
-        for conn in to_cut {
-            conn.give_up_standing();
+        for (direct, conn) in to_cut {
+            if direct && let Some(carrier) = conn.peek_standing() {
+                conn.retire_standing();
+                self.retire_direct(carrier, Some(active_relays));
+            } else {
+                conn.give_up_standing();
+            }
+        }
+    }
+
+    // Drop the candidate address independently of a proven relay path.
+    // No new TLS handshake or subscription publisher on a same-connection move.
+    fn retire_direct(&self, carrier: Carrier, allowed: Option<&HashSet<String>>) {
+        if let CarrierSender::Custom(custom) = &carrier.sender
+            && let Some(relay) = custom.retire_direct()
+            && allowed.is_none_or(|ways| ways.contains(&relay))
+        {
+            self.over(&Way::Relay(relay)).install_standing(carrier);
+        } else if allowed.is_some() {
+            carrier.give_up();
         }
     }
 
@@ -3307,10 +3315,10 @@ impl PairingHttpClient {
     /// Clears the ephemeral standing LAN discovery carrier for future requests
     /// (without interrupting already in-flight requests).
     pub fn clear_standing_lan(&self) {
-        *self
-            .standing_direct_lan
-            .lock()
-            .expect("standing LAN direct lock is not poisoned") = None;
+        let lan = self.standing_direct_lan.lock().unwrap().take();
+        if let Some((_, carrier)) = lan {
+            self.retire_direct(carrier, None);
+        }
     }
 
     /// Returns the single shared per-remote direct-attempt semaphore for this
@@ -3334,11 +3342,10 @@ impl PairingHttpClient {
             .standing_direct_lan
             .lock()
             .expect("standing LAN direct lock is not poisoned");
-        if slot
-            .as_ref()
-            .is_some_and(|(key, _)| key.interface_index == interface_index)
-        {
-            *slot = None;
+        let lan = slot.take_if(|(key, _)| key.interface_index == interface_index);
+        drop(slot);
+        if let Some((_, carrier)) = lan {
+            self.retire_direct(carrier, None);
         }
     }
 
@@ -3965,19 +3972,10 @@ impl Carrier {
     }
 
     /// Transport protocol backing this carrier.
-    pub const fn kind(&self) -> CarrierKind {
-        self.kind
-    }
-
-    /// Attach a proven standby to this specific connection. Dropping the
-    /// lease removes the route while leaving other permitted paths alone.
-    pub async fn validate_packet(
-        &self,
-        leg: crate::relay::PacketLeg,
-    ) -> Option<Box<dyn Send + Sync>> {
+    pub fn kind(&self) -> CarrierKind {
         match &self.sender {
-            CarrierSender::Custom(custom) => custom.validate_packet(leg).await,
-            CarrierSender::Http2(_) => None,
+            CarrierSender::Custom(custom) => custom.kind(),
+            CarrierSender::Http2(_) => self.kind,
         }
     }
 
@@ -4259,13 +4257,17 @@ pub enum CheckedConnection {
 impl SharedConnection {
     /// The connection standing, where one is, to carry a request at once.
     pub fn peek_standing_kind(&self) -> Option<CarrierKind> {
+        self.peek_standing().map(|carrier| carrier.kind())
+    }
+
+    fn peek_standing(&self) -> Option<Carrier> {
         let current = self
             .current
             .lock()
             .expect("shared connection lock is not poisoned");
         let made = current.as_ref()?;
         match made.connection.peek() {
-            Some(Ok(carrier)) if !carrier.is_closed() => Some(carrier.kind()),
+            Some(Ok(carrier)) if !carrier.is_closed() => Some(carrier.clone()),
             _ => None,
         }
     }

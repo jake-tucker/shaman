@@ -45,6 +45,32 @@ pub(super) struct PeerConnection {
     path: ServingPathKind,
 }
 
+impl PeerConnection {
+    /// Move exactly one open connection without reporting a disconnect or
+    /// changing the last time the peer made a request.
+    pub(super) fn moved_to(&mut self, path: ServingPathKind) {
+        if self.path == path {
+            return;
+        }
+        {
+            let mut connections = self.peers.connections();
+            let Some(paths) = connections.get_mut(&self.id) else {
+                return;
+            };
+            let Some(previous) = paths.get_mut(&self.path) else {
+                return;
+            };
+            *previous -= 1;
+            if *previous == 0 {
+                paths.remove(&self.path);
+            }
+            *paths.entry(path).or_default() += 1;
+            self.path = path;
+        }
+        self.peers.tell_of(&self.id);
+    }
+}
+
 impl Drop for PeerConnection {
     fn drop(&mut self) {
         let changed = {
@@ -121,7 +147,7 @@ impl PeerRecords {
             .filter(|&(_, &count)| count > 0)
             .map(|(&kind, &count)| {
                 let mut active = PeerActivePath::new(kind, count);
-                if kind == ServingPathKind::RelayHttp2WebSocket {
+                if kind.is_relay() {
                     active.this_device_carrier = Some(RelayLegCarrier::WebSocket);
                 }
                 active

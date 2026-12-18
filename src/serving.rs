@@ -929,35 +929,48 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             facts.enrollment_token().cloned(),
             false,
         );
-        let kind = if owner.is_relay() {
-            crate::protocol::ServingPathKind::RelayQuic
-        } else {
-            crate::protocol::ServingPathKind::DirectQuic
+        let path_kind = |owner: shaman_quic::RouteOwner| {
+            if owner.is_relay() {
+                crate::protocol::ServingPathKind::RelayQuic
+            } else {
+                crate::protocol::ServingPathKind::DirectQuic
+            }
         };
         let (router, cut, activity) = self
             .seam
-            .bind_connection_with_cut(verified, None, kind)
+            .bind_connection_with_cut(verified, None, path_kind(owner))
             .into_parts();
         let direct = self.listener_cut.clone();
+        let mut primary = paths.primary();
+        let guard = Arc::new(StdMutex::new(activity));
+        let observing = guard.clone();
         shaman_quic::H3BoundPeerService::new(
             shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
             Box::pin(async move {
                 let direct_cut = async {
                     direct.revoked().await;
-                    paths
+                    if paths
                         .apply_policy_cut(shaman_quic::PolicyCut::DisableDirect)
                         .await
+                        .is_ok_and(|cut| cut.fresh_recovery.is_none())
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let follow_path = async {
+                    while primary.changed().await.is_ok() {
+                        let path = path_kind(*primary.borrow_and_update());
+                        observing.lock().unwrap()._activity.moved_to(path);
+                    }
                 };
                 tokio::select! {
+                    biased;
                     () = cut.revoked() => {},
-                    outcome = direct_cut => {
-                        if outcome.is_ok_and(|cut|cut.fresh_recovery.is_none()){
-                            cut.revoked().await;
-                        }
-                    }
+                    () = direct_cut => {},
+                    () = follow_path => {},
                 }
             }),
-            Box::new(activity),
+            Box::new(guard),
         )
     }
 }
