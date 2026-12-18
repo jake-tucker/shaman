@@ -85,10 +85,19 @@ enum ClientCommand {
     },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PacketStatus {
+    pub relay_primary: bool,
+    pub backup: Option<RouteOwner>,
+    // A standby PATH_RESPONSE remains relevant across promotion of that
+    // exact route, but not across a cut or a new association generation.
+    pub backup_response: Option<(RouteOwner, Instant)>,
+}
+
 /// Cloneable control handle for [`ClientMultipathDriver`].
 #[derive(Clone)]
 pub struct ClientMultipathHandle {
-    pub(crate) observed: watch::Receiver<(bool, Option<RouteOwner>)>,
+    pub(crate) observed: watch::Receiver<PacketStatus>,
     pub(crate) paused: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<ClientCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
@@ -314,6 +323,7 @@ struct ClientPathEntry {
     meta: RouteMeta,
     promote_on_ready: bool,
     opened_at: Instant,
+    standby_response: Option<Instant>,
     validation_waiters: Vec<oneshot::Sender<Result<PathId, MultipathError>>>,
     revalidation: Option<PendingRevalidation>,
 }
@@ -354,8 +364,9 @@ pub struct ClientMultipathDriver {
     config: MultipathConfig,
     policy: RoutePolicy,
     // Whether a relay carries work and whether a validated relay stands by.
-    observed: watch::Sender<(bool, Option<RouteOwner>)>,
+    observed: watch::Sender<PacketStatus>,
     paused: Arc<AtomicBool>,
+    last_idle_batch: Instant,
     cmd_rx: mpsc::Receiver<ClientCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
     next_route_id: u64,
@@ -427,6 +438,7 @@ impl ClientMultipathCoordinator {
                 },
                 promote_on_ready: false,
                 opened_at: now,
+                standby_response: None,
                 validation_waiters: Vec::new(),
                 revalidation: None,
             },
@@ -435,7 +447,10 @@ impl ClientMultipathCoordinator {
         route_to_path.insert(initial_route_id, PathId::ZERO);
 
         let last_capacity = connection.multipath_capacity();
-        let (observed, rx) = watch::channel((initial_route.owner.is_relay(), None));
+        let (observed, rx) = watch::channel(PacketStatus {
+            relay_primary: initial_route.owner.is_relay(),
+            ..Default::default()
+        });
         let paused = Arc::new(AtomicBool::new(false));
         let handle = ClientMultipathHandle {
             observed: rx,
@@ -446,6 +461,7 @@ impl ClientMultipathCoordinator {
         let driver = ClientMultipathDriver {
             observed,
             paused,
+            last_idle_batch: now,
             conn: connection,
             path_events,
             config,
@@ -477,21 +493,30 @@ impl ClientMultipathDriver {
         let mut conn_closed = false;
 
         loop {
-            let relay = self.active_owner().is_some_and(|o| o.is_relay());
-            let ready = self.routes.values().find_map(|e| {
-                (!relay
-                    && self.fresh_recovery.is_none()
+            let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
+            let relay = self.routes.values().find(|e| {
+                self.fresh_recovery.is_none()
                     && e.meta.owner.is_relay()
-                    && e.meta.role == PathRole::Standby
-                    && e.is_healthy_survivor())
-                .then_some(e.meta.owner)
+                    && if relay_primary {
+                        // Outstanding data on a newly promoted primary can be
+                        // awaiting its first ACK while both schedulers switch.
+                        Some(e.meta.path_id) == self.active_primary
+                            && e.is_validated_permitted_survivor()
+                    } else {
+                        e.meta.role == PathRole::Standby && e.is_healthy_survivor()
+                    }
             });
+            let backup = relay.filter(|_| !relay_primary).map(|e| e.meta.owner);
+            let backup_response = relay.and_then(|e| Some((e.meta.owner, e.standby_response?)));
             self.observed.send_if_modified(|old| {
-                if *old == (relay, ready) {
-                    return false;
-                }
-                *old = (relay, ready);
-                true
+                // Updating transport evidence alone need not wake the UI.
+                let changed = old.relay_primary != relay_primary || old.backup != backup;
+                *old = PacketStatus {
+                    relay_primary,
+                    backup,
+                    backup_response,
+                };
+                changed
             });
             if conn_closed {
                 match self.cmd_rx.recv().await {
@@ -779,6 +804,7 @@ impl ClientMultipathDriver {
             },
             promote_on_ready,
             opened_at: now,
+            standby_response: None,
             validation_waiters: Vec::new(),
             revalidation: None,
         };
@@ -1483,6 +1509,11 @@ impl ClientMultipathDriver {
                     entry.meta.liveness.last_on_path_responses = p.on_path_responses;
                     entry.meta.liveness.last_progress_at = now;
                     entry.meta.liveness.suspect_since = None;
+                    if entry.meta.liveness.probe_waiting_ack {
+                        // Date evidence by the challenge. A delayed response
+                        // to a pre-change probe cannot extend a new check.
+                        entry.standby_response = Some(entry.meta.liveness.last_probe_sent_at);
+                    }
                     entry.meta.liveness.probe_waiting_ack = false;
                     entry.meta.liveness.probe_confirmed = true;
                     if entry.meta.role == PathRole::Suspect {
@@ -1510,23 +1541,24 @@ impl ClientMultipathDriver {
         if self.paused.load(Ordering::Acquire) {
             return;
         }
-        // Only the client initiates idle traffic on packet joins. An on-path
-        // response covers the whole association, including both WebSockets.
-        for entry in self.routes.values_mut() {
-            if entry.meta.role == PathRole::Standby
-                && entry.meta.owner.is_relay()
-                && entry.is_validated_permitted_survivor()
-                && !entry.meta.liveness.probe_waiting_ack
-                && now.saturating_duration_since(entry.meta.liveness.last_progress_at)
-                    >= self.config.timings.probe_interval
-                && let Some(path) = self.conn.path(entry.meta.path_id)
-                && path.probe().is_ok()
-            {
-                entry.meta.liveness.begin_probe(
-                    now,
-                    self.conn.path_progress(entry.meta.path_id),
-                    false,
-                );
+        // One client clock for both routes. Application traffic and the
+        // individual ACKs must never shift one route onto a second wakeup.
+        let idle_due = now.saturating_duration_since(self.last_idle_batch)
+            >= self.config.timings.probe_interval;
+        if idle_due {
+            self.last_idle_batch = now;
+            for entry in self.routes.values_mut() {
+                if entry.meta.role == PathRole::Standby
+                    && entry.meta.owner.is_relay()
+                    && entry.is_validated_permitted_survivor()
+                    && !entry.meta.liveness.probe_waiting_ack
+                    && let Some(path) = self.conn.path(entry.meta.path_id)
+                {
+                    let baseline = self.conn.path_progress(entry.meta.path_id);
+                    if path.probe().is_ok() {
+                        entry.meta.liveness.begin_probe(now, baseline, false);
+                    }
+                }
             }
         }
 
@@ -1552,7 +1584,7 @@ impl ClientMultipathDriver {
                     progress,
                     now,
                     &self.config.timings,
-                    true,
+                    idle_due,
                 );
                 if s.silence_elapsed.is_none() && entry.meta.liveness.suspect_since.is_none() {
                     entry.meta.dead = false;

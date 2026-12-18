@@ -1,0 +1,421 @@
+//! Phone viewing through the real redeemer, QUIC scheduler and two WebSockets.
+use super::{packet_fixture::PacketFixture, *};
+use shaman_pairing::{
+    Carrier, ConnectionCheckOrReplaceOutcome, DirectAddressPolicy, GivenIdentity, IdentityMaterial,
+    Redeemer, RedeemerTimings, StoredRemote,
+    pq::AuthenticatedServerConnection,
+    relay::{PacketDialer, v2::PqDialer},
+};
+use shaman_protocol::{Remote, RemoteStatus, ServingPathKind};
+use shaman_quic::{DirectH3Carrier, MultipathConfig, MultipathTimings, packet::PacketRoutes};
+use shaman_thin_client::{AppSceneState, DeviceVisibility, follow_packet_viewing};
+use tokio::sync::watch;
+
+const SILENCE: Duration = Duration::from_millis(210);
+const INTERVAL: Duration = Duration::from_millis(160);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_viewing_batches_idle_traffic_and_pauses_across_background_offline_and_wake() {
+    timeout(TEST_TIMEOUT, phone(Scenario::Viewing))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_both_wifi_routes_promotes_one_healthy_replacement_on_time() {
+    timeout(TEST_TIMEOUT, phone(Scenario::LoseBoth))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn surviving_standby_preserves_in_flight_action_and_publisher_over_fresh_dial() {
+    timeout(TEST_TIMEOUT, phone(Scenario::LoseDirect))
+        .await
+        .unwrap();
+}
+
+#[derive(PartialEq)]
+enum Scenario {
+    Viewing,
+    LoseDirect,
+    LoseBoth,
+}
+
+async fn session_count(harness: &RealPairingHarness) -> usize {
+    harness
+        .http
+        .get(format!(
+            "{}/v1/sessions",
+            harness.server.descriptor().base_url
+        ))
+        .bearer_auth(&harness.server.descriptor().token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn phone(scenario: Scenario) {
+    let harness = RealPairingHarness::start("phone-viewing").await;
+    let signer = harness.seam.identity_signer().await.unwrap();
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [91; 32]);
+    let fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
+    let dialer = PqDialer::new();
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
+    let mut wait = packets.wait(&signer).await.unwrap();
+    let tls = QuicTlsServerConfig::new(
+        &signer,
+        harness.seam.client_eligibility(),
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+    assert_eq!(
+        MultipathTimings::default().probe_interval,
+        Duration::from_secs(15)
+    );
+    let config = MultipathConfig::default().with_timings(
+        MultipathTimings::default()
+            .with_suspect_silence_timeout(SILENCE)
+            .with_probe_interval(INTERVAL)
+            .with_poll_tick(Duration::from_millis(5)),
+    );
+    let bind = |tls| {
+        PacketRoutes::bind(
+            std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+            tls,
+            config.clone(),
+        )
+        .unwrap()
+    };
+    let (server, serving) = bind(Some(tls.clone().into_noq_server_config()));
+    let (client, calling) = bind(None);
+    let (binder, _cut) = harness.seam.multipath_h3_binder();
+    let handle = H3PairingServer::start(
+        server,
+        tls,
+        harness.seam.handshake_admission(),
+        Arc::new(binder),
+        H3PairingServerConfig::default().with_packet_routes(serving.clone()),
+    )
+    .unwrap();
+    harness
+        .enroll_peer_over_h3(
+            &Endpoint::client(loopback_v4()).unwrap(),
+            &peer,
+            PeerGrantPreset::Full.grant(),
+            "fixture",
+        )
+        .await;
+
+    // Both Wi-Fi routes silently stop forwarding. A new TCP dial is independent.
+    let (wifi, mut online) = watch::channel(true);
+    let (replies, return_path) = watch::channel(true);
+    let lose_both = scenario == Scenario::LoseBoth;
+    let udp = tokio::net::UdpSocket::bind(loopback_v4()).await.unwrap();
+    let target = H3PairingDialTarget::new(
+        &client,
+        harness.server_pin,
+        &peer,
+        udp.local_addr().unwrap(),
+    )
+    .with_config(H3PairingClientConfig::default().with_packet_routes(calling));
+    let c = client.local_addr().unwrap();
+    let s = handle.local_addr().unwrap();
+    let reachable = online.clone();
+    let direct = tokio::spawn(async move {
+        let mut buf = [0; 1500];
+        loop {
+            let (n, addr) = udp.recv_from(&mut buf).await.unwrap();
+            if *reachable.borrow() && (addr == c || *return_path.borrow()) {
+                udp.send_to(&buf[..n], if addr == c { s } else { c })
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let proxy = tokio::net::TcpListener::bind(loopback_v4()).await.unwrap();
+    let proxy_dialer = PqDialer::new().with_proxy(
+        reqwest::Proxy::http(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+    );
+    let destination = fixture.saved.local_addr().unwrap();
+    let tunnel = tokio::spawn(async move {
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        tokio::select! {
+            _ = online.changed(), if lose_both => std::future::pending::<()>().await,
+            _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => {},
+        }
+    });
+    let (conn, health) = H3PairingClient::connect_authenticated(&target)
+        .await
+        .unwrap();
+    let joins = Arc::new(TestJoins {
+        proxy: Mutex::new(Some(proxy_dialer)),
+        packets: Mutex::new(None),
+        peer: peer.clone(),
+        attempts: AtomicUsize::new(0),
+    });
+    let dir = TempDir::new().unwrap();
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(IdentityMaterial::new(peer))),
+        RedeemerTimings {
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    redeemer.reach_relays_through(joins.clone());
+    let origin = harness.server_pin.to_hex();
+    let way = Way::Direct(harness.h2_addr);
+    let stored = StoredRemote {
+        remote: Remote {
+            name: "desk".into(),
+            fingerprint: origin.clone(),
+            ways: vec![way.clone(), Way::Relay(fixture.address.clone())],
+            status: RemoteStatus::Available,
+            icon: None,
+            capabilities: Some(vec![PeerCapability::SessionsRead]),
+            posture_ceiling: Some(PostureCeiling::Ask),
+            identity: None,
+        },
+        server_pin: harness.server_pin,
+        answered: vec![],
+        generation: 1,
+        offer: None,
+        uncommitted: false,
+        direct_ways: Default::default(),
+    };
+    redeemer
+        .change_remotes(|v| {
+            v.push(stored.clone());
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let pairing = redeemer
+        .staged_pairing_client(&stored)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let facts = AuthenticatedServerConnection::from_verified_identity(
+        conn.server_facts().peer_identity().clone(),
+        &harness.server_pin,
+    )
+    .unwrap();
+    let mut standing = Carrier::from_custom(DirectH3Carrier::new(conn.clone()), facts);
+    standing.verified_health = Some(Arc::new(health));
+    pairing.over(&way).install_standing(standing);
+    let device = Arc::new(DeviceVisibility::new());
+    let (network, network_rx) = watch::channel(true);
+    let (_logins, login_rx) = watch::channel(0);
+    let follower = tokio::spawn({
+        let device = device.clone();
+        let redeemer = redeemer.clone();
+        let origin = origin.clone();
+        async move {
+            follow_packet_viewing(&redeemer, "desk", &origin, &device, network_rx, login_rx).await
+        }
+    });
+    let backup = || redeemer.connectivity_snapshot("desk").validated_backup;
+    device.report_scene_state("scene", AppSceneState::ForegroundActive);
+    device.bind_window_scene(1, "scene".into());
+    device.bind_window_scene(2, "scene".into());
+    device.set_window_visible_session(1, Some(format!("{origin}/1")));
+    device.set_window_visible_session(2, Some(format!("{origin}/2")));
+    let accept = async |wait: &mut _| {
+        let a = serving
+            .accept_demand(&packets, &signer, wait)
+            .await
+            .unwrap();
+        while backup() != Some(ServingPathKind::RelayQuic) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        a
+    };
+    let server = tokio::spawn(accept(&mut wait).await.serve());
+    assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
+    if scenario != Scenario::Viewing {
+        // Own the fixture's feed so the isolated packet relay stays offered.
+        // The ordinary server's live relay list contains only byte joins.
+        let (publisher, _cancel) = pairing.try_claim_pairing_feed().unwrap();
+        let mut updates = match conn.open_updates().await.unwrap() {
+            H3UpdatesOpenOutcome::Stream(stream) => stream,
+            _ => panic!("missing grant feed"),
+        };
+        updates.next().await.unwrap();
+        let epochs = redeemer.subscribe_connection_changes("desk").unwrap();
+        let epoch = *epochs.borrow();
+        // Let the session creation reach the server but withhold its reply.
+        // A handoff can still finish the original request. Fresh recovery
+        // must never submit a second copy of an uncertain action.
+        replies.send_replace(false);
+        let action = tokio::spawn({
+            let redeemer = redeemer.clone();
+            let body = harness.create_session_body(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Default,
+            });
+            async move {
+                let req = Request::post("/v1/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+                redeemer.ask_remote("desk", req, None, 65536).await
+            }
+        });
+        while session_count(&harness).await == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!action.is_finished());
+        wifi.send_replace(false);
+        let generation = redeemer.note_network_change();
+        assert!(backup().is_some());
+        let started = Instant::now();
+        let promote_after = if lose_both {
+            // Force the fresh-dial decision before the scheduler can
+            // expire its previous validation.
+            Duration::from_millis(60)
+        } else {
+            SILENCE
+        };
+        let result = redeemer
+            .validate_or_replace_connection(
+                "desk",
+                Some(generation),
+                promote_after,
+                Duration::from_millis(1800),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        if lose_both {
+            assert!(matches!(
+                result,
+                ConnectionCheckOrReplaceOutcome::Replaced { .. }
+            ));
+            assert!(
+                (Duration::from_millis(60)..Duration::from_millis(500))
+                    .contains(&started.elapsed()),
+                "ready alternative delayed for {:?}",
+                started.elapsed()
+            );
+            assert_eq!(*epochs.borrow(), epoch + 1);
+            assert!(!pairing.is_pairing_feed_current(publisher));
+            assert_eq!(
+                pairing.over(&way).standing().unwrap().kind(),
+                shaman_pairing::CarrierKind::Http2Tcp
+            );
+            conn.close(H3ErrorCode::H3_NO_ERROR, b"lost Wi-Fi");
+            assert!(
+                matches!(action.await.unwrap(), Err(e) if e.code == SessionErrorCode::PairingOutcomeUnknown)
+            );
+        } else {
+            match action.await.unwrap() {
+                Ok(shaman_pairing::Carried::Answered(reply)) => {
+                    assert_eq!(reply.status(), StatusCode::CREATED)
+                }
+                Ok(shaman_pairing::Carried::TooLarge) => panic!("unexpected body limit"),
+                Err(e) => panic!("action lost: {}", e.message),
+            }
+            assert!(matches!(
+                result,
+                ConnectionCheckOrReplaceOutcome::Survived { .. }
+            ));
+            assert_eq!(*epochs.borrow(), epoch);
+            assert!(pairing.is_pairing_feed_current(publisher));
+            assert!(pairing.try_claim_pairing_feed().is_none());
+        }
+        assert_eq!(session_count(&harness).await, 1);
+        server.abort();
+    } else {
+        let standby = conn
+            .paths()
+            .unwrap()
+            .handle
+            .snapshot()
+            .await
+            .unwrap()
+            .routes
+            .into_iter()
+            .find(|r| r.owner.is_relay())
+            .unwrap()
+            .path_id;
+        let stats = |id| conn.quic_connection().path_stats(id).unwrap();
+        let primary = noq::PathId::ZERO;
+        let probes = || stats(standby).frame_tx.path_challenge;
+        let pings = || stats(primary).frame_tx.ping;
+        let server_pings = || stats(primary).frame_rx.ping + stats(standby).frame_rx.ping;
+        let server_before = server_pings();
+        let first = probes();
+        while probes() == first {
+            sleep(Duration::from_millis(2)).await;
+        }
+        let started = Instant::now();
+        sleep(INTERVAL / 2).await;
+        // Mid-interval activity must not move the primary onto its own timer.
+        conn.check_health().await.unwrap();
+        let before = (pings(), probes());
+        while probes() == before.1 {
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert!(started.elapsed() >= INTERVAL * 3 / 4);
+        sleep(INTERVAL / 5).await;
+        // QUIC can retransmit a challenge after a probe timeout. Count
+        // the batch by its first challenge and the primary's single ping.
+        assert_eq!((pings(), server_pings()), (before.0 + 1, server_before));
+        // A transient overlay stays foreground. A VPN change rechecks both paths.
+        device.remove_window(1);
+        device.report_scene_state("scene", AppSceneState::ForegroundInactive);
+        let responses = || {
+            conn.quic_connection()
+                .path_progress(primary)
+                .unwrap()
+                .on_path_responses
+        };
+        let old = responses();
+        redeemer.note_network_change();
+        while responses() == old {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(backup().is_some());
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
+        network.send_replace(false);
+        server.await.unwrap();
+        assert_eq!(backup(), None);
+        network.send_replace(true);
+        let server = tokio::spawn(accept(&mut wait).await.serve());
+        device.report_scene_state("scene", AppSceneState::Background);
+        server.await.unwrap();
+        let quiet = stats(primary);
+        sleep(INTERVAL * 2).await;
+        assert_eq!(backup(), None);
+        assert_eq!(pings(), quiet.frame_tx.ping);
+        assert_eq!(stats(primary).frame_rx.ping, quiet.frame_rx.ping);
+        redeemer.note_system_wake();
+        device.report_scene_state("scene", AppSceneState::ForegroundActive);
+        let server = tokio::spawn(accept(&mut wait).await.serve());
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 3);
+        // A same-address wake in the foreground has no scene transition.
+        let old = responses();
+        redeemer.note_system_wake();
+        while responses() == old {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 3);
+        device.remove_window(2);
+        server.await.unwrap();
+        assert_eq!(backup(), None);
+    }
+    follower.abort();
+    tunnel.abort();
+    direct.abort();
+    handle.shutdown_abrupt().await;
+    drop(wait);
+    fixture.listener.abort();
+    fixture.relay.shutdown().await.unwrap();
+    harness.shutdown().await;
+}

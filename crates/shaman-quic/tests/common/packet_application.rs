@@ -165,13 +165,16 @@ async fn packet_application() {
     let probe = conn;
     let probe_leases = (a, b);
     let (incoming, left) = join().await;
-    // A synthetic proxy drops just the first caller socket. The second
-    // upgrade carries a fresh proof and a single-use recovery credential.
+    // Drop the caller socket first on standby, then as primary. Hold the
+    // second reproof open until the last viewer leaves.
     let proxy = tokio::net::TcpListener::bind(loopback_v4()).await.unwrap();
     let proxy_dialer = PqDialer::new().with_proxy(
         reqwest::Proxy::http(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
     );
     let (disconnect, cut) = tokio::sync::oneshot::channel();
+    let (drop_primary, second_cut) = tokio::sync::oneshot::channel();
+    let (recovering, blocked) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
     let destination = saved.local_addr().unwrap();
     let tunnel = tokio::spawn(async move {
         let (mut phone, _) = proxy.accept().await.unwrap();
@@ -183,6 +186,16 @@ async fn packet_application() {
         drop(upstream);
         drop(phone);
         let (mut phone, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(destination).await.unwrap();
+        tokio::select! {
+            _ = second_cut => {},
+            _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream) => panic!("primary ended early"),
+        }
+        drop(upstream);
+        drop(phone);
+        let (mut phone, _) = proxy.accept().await.unwrap();
+        recovering.send(()).unwrap();
+        resumed.await.unwrap();
         let mut upstream = TcpStream::connect(destination).await.unwrap();
         let _ = tokio::io::copy_bidirectional(&mut phone, &mut upstream).await;
     });
@@ -367,11 +380,32 @@ async fn packet_application() {
         }
         sleep(Duration::from_millis(5)).await;
     }
-    // A promoted primary survives the last reader leaving.
+    // A promoted primary survives the last reader leaving mid-recovery.
+    drop_primary.send(()).unwrap();
+    blocked.await.unwrap();
     carrier.set_packet_demand(PacketDemand {
         viewing: false,
         ..demand.clone()
     });
+    sleep(Duration::from_millis(20)).await;
+    resume.send(()).unwrap();
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let snapshot = paths.handle.snapshot().await.unwrap();
+            if snapshot.routes.iter().any(|r| {
+                r.owner.relay_generation() == Some(3)
+                    && r.is_validated_permitted_survivor()
+                    && Some(r.path_id) == snapshot.active_primary
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("promoted primary must complete fresh proof");
+    assert_eq!(conn.stable_id(), id);
+    assert_eq!(events.stream_id(), stream);
     assert!(matches!(
         conn.check_health().await.unwrap(),
         H3HealthCheckOutcome::Compatible(_)
@@ -709,3 +743,6 @@ async fn byte_recovery(
     serving.abort();
     proxy.abort();
 }
+
+#[path = "packet_viewing.rs"]
+mod viewing;

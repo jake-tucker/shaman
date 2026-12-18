@@ -863,6 +863,9 @@ impl Redeemer {
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
         self.expire_check_results(None);
+        // A same-address wake need not change scene or network availability.
+        self.connectivity_changes
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
         (net_gen, browse_gen)
     }
 
@@ -2150,6 +2153,7 @@ impl Redeemer {
         let mut cancel_prepare_tx = Some(cancel_prepare_tx);
         let mut client_interest = client.interest.subscribe();
 
+        let check_started = std::time::Instant::now();
         let validate_fut = client.validate_standing_connections(self.protocol, check_deadline);
         let prepare_fut = {
             let tls = client.tls.clone();
@@ -2178,14 +2182,8 @@ impl Redeemer {
                 }
             }
         };
-        // A scheduler may need the entire silence interval to promote the
-        // survivor. Give its in-flight health request the bounded check
-        // deadline to return before replacing the stream with another dial.
-        let promote_after = if client.has_validated_backup() {
-            check_deadline
-        } else {
-            promote_after
-        };
+        // Both Wi-Fi routes can vanish together. A previously validated
+        // standby is no evidence of progress on the current network.
         let promote_sleep = tokio::time::sleep(promote_after);
         tokio::pin!(validate_fut);
         tokio::pin!(prepare_fut);
@@ -2304,7 +2302,11 @@ impl Redeemer {
                 validated,
                 Some(crate::client::SurvivorValidation::Failed { .. })
             );
-            if (promote_due || survivors_confirmed_failed)
+            // Both schedulers can be switching at the promotion deadline.
+            // Only fresh end-to-end progress earns the original health request
+            // the remainder of its bounded check. Keep polling both attempts.
+            if (survivors_confirmed_failed
+                || (promote_due && !client.backup_answered_since(check_started)))
                 && let Some(mut outcome) = prepared.take()
             {
                 drop(cancel_prepare_tx.take());

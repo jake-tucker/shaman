@@ -2553,3 +2553,70 @@ async fn revalidation_timeout_cancels_path_probe_and_ack_only_packets_never_trig
     .await
     .expect("test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_cut_during_promotion_fences_late_validation_on_both_schedulers() {
+    timeout(TEST_TIMEOUT, async {
+        let relay = RouteOwner::Relay {
+            association_id: 155,
+            generation: 1,
+        };
+        let mut rig = LiveH3MultipathRig::start(
+            2,
+            fast_config_no_spare(2),
+            RouteOwner::Direct,
+            &[(1, relay)],
+        )
+        .await;
+        rig.router
+            .set_gates(1, Gate::AllowCountThenHold { remaining: 1 }, Gate::Open);
+        let (route, path) = rig
+            .client_coord
+            .open_replacement(
+                RouteDescriptor::from_remote(relay, rig.router.addr(1)),
+                true,
+            )
+            .await
+            .unwrap();
+        wait_async_until(Duration::from_secs(2), || async {
+            rig.client_coord
+                .snapshot()
+                .await
+                .unwrap()
+                .routes
+                .iter()
+                .any(|r| r.path_id == path && r.local_validated && !r.remote_validated)
+        })
+        .await;
+        let cut = rig
+            .client_coord
+            .apply_policy_cut(PolicyCut::DisableRelay)
+            .await
+            .unwrap();
+        assert!(cut.revoked_paths.contains(&path));
+        rig.server_coord
+            .apply_policy_cut(PolicyCut::DisableRelay)
+            .await
+            .unwrap();
+        rig.router.release_held(1).await;
+        assert!(
+            rig.client_coord
+                .wait_validated_both_ends(route)
+                .await
+                .is_err()
+        );
+        rig.read_next_revisions(3, Duration::from_secs(2)).await;
+        assert_eq!(
+            rig.client_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        assert_eq!(
+            rig.server_coord.snapshot().await.unwrap().active_primary,
+            Some(PathId::ZERO)
+        );
+        assert_eq!(rig.client_stream_frames(path), 0);
+        assert_eq!(rig.server_stream_frames(path), 0);
+    })
+    .await
+    .unwrap();
+}

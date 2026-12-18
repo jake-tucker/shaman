@@ -122,6 +122,12 @@ pub trait CustomCarrier: Send + Sync + 'static {
         false
     }
 
+    /// Did a still-permitted backup prove two-way progress during this
+    /// health check, including if it has just taken over as primary?
+    fn backup_answered_since(&self, _start: std::time::Instant) -> bool {
+        false
+    }
+
     /// Retire a withdrawn direct way. A validated survivor may keep this
     /// exact connection under the relay way that now carries it.
     fn retire_direct(&self) -> Option<String> {
