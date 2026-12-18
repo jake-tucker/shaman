@@ -3734,3 +3734,6 @@ async fn http2_and_http3_attribution_parity_forged_headers_and_sidekick_gating()
 
 #[path = "common/packet_application.rs"]
 mod packet_application;
+
+#[path = "common/packet_replacement.rs"]
+mod packet_replacement;

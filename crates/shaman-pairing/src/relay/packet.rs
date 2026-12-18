@@ -8,7 +8,13 @@ use shaman_relay_protocol::v3::{
     Control, Disposition, Fingerprint, Frame, MAX_PACKET_LEN, Opening, OpeningError, Recovery,
     Refusal, RelayMessage as R, ServerMessage as S, Token,
 };
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -48,7 +54,14 @@ impl<'a> PacketDialer<'a> {
             return Err(Refusal::Unexpected);
         }
         let context = match request {
-            S::PacketAccept { .. } => SignContext::inbound(),
+            S::PacketAccept { .. }
+            | S::PacketRecover {
+                recovery:
+                    Recovery {
+                        leg: shaman_relay_protocol::v3::Leg::Serving,
+                        ..
+                    },
+            } => SignContext::inbound(),
             _ => SignContext::local(),
         }
         .with_budget(self.budget);
@@ -93,9 +106,16 @@ impl<'a> PacketDialer<'a> {
         self.leg(signer, S::PacketAccept { join }).await
     }
 
+    /// Re-prove a lost leg on a fresh WebSocket. Control verifies the association,
+    /// role, next generation and credential rotation before returning the leg.
+    pub async fn recover(&self, signer: &IdentitySigner, recovery: Recovery) -> Result<PacketLeg> {
+        self.leg(signer, S::PacketRecover { recovery }).await
+    }
+
     async fn leg(&self, signer: &IdentitySigner, request: S) -> Result<PacketLeg> {
         timeout(self.budget, async {
-            let (mut connection, R::PacketJoined { recovery }) = self.open(signer, request).await?
+            let (mut connection, R::PacketJoined { recovery } | R::PacketRecovered { recovery }) =
+                self.open(signer, request).await?
             else {
                 return Err(Refusal::Unexpected);
             };
@@ -108,7 +128,9 @@ impl<'a> PacketDialer<'a> {
             let (incoming, rx) = mpsc::channel(CAPACITY);
             let (stop, release) = oneshot::channel();
             let (selected, ready) = oneshot::channel();
+            let terminated = Arc::new(AtomicBool::new(false));
             let driver = Driver {
+                terminated: terminated.clone(),
                 connection,
                 incoming,
                 outgoing,
@@ -118,6 +140,7 @@ impl<'a> PacketDialer<'a> {
             };
             let task = tokio::spawn(driver.run(selected));
             let leg = PacketLeg {
+                terminated,
                 recovery,
                 tx,
                 rx,
@@ -198,6 +221,7 @@ impl PacketWait {
 /// Lossy, bounded queues on both sides of the WebSocket. Neither a slow
 /// consumer nor a full transmit queue can block a control reply.
 pub struct PacketLeg {
+    terminated: Arc<AtomicBool>,
     recovery: Recovery,
     tx: mpsc::Sender<Packet>,
     rx: mpsc::Receiver<Packet>,
@@ -210,6 +234,17 @@ pub struct PacketLeg {
 impl PacketLeg {
     pub fn recovery(&self) -> Recovery {
         self.recovery
+    }
+
+    /// A definitive close from the relay precludes recovering this lease.
+    /// Transport EOF alone leaves the recovery credential usable.
+    pub fn terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn transport_abort_handle(&self) -> tokio::task::AbortHandle {
+        self.task.abort_handle()
     }
 
     pub fn try_send(&self, bytes: &[u8]) -> bool {
@@ -260,6 +295,7 @@ impl Drop for PacketLeg {
 }
 
 struct Driver {
+    terminated: Arc<AtomicBool>,
     connection: Connection,
     incoming: mpsc::Sender<Packet>,
     outgoing: mpsc::Receiver<Packet>,
@@ -305,7 +341,10 @@ impl Driver {
                             R::Ping { id } => {
                                 queue_control(&mut control, &replies, S::Pong { id })?
                             }
-                            R::PacketClosed { .. } => return Ok(()),
+                            R::PacketClosed { .. } => {
+                                self.terminated.store(true, Ordering::Release);
+                                return Ok(());
+                            }
                             _ => return Err(Refusal::Unexpected),
                         }
                     }

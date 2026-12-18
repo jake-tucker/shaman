@@ -9,6 +9,7 @@ pub struct PacketFixture {
     pub saved: std::net::TcpListener,
     pub address: String,
     pub relay: RunningRelay,
+    pub ended: tokio::sync::mpsc::Receiver<()>,
     pub listener: tokio::task::JoinHandle<()>,
 }
 
@@ -28,7 +29,7 @@ impl PacketFixture {
         )
         .await
         .unwrap();
-        let app = relay.packet_fixture(&[server, peer]).await;
+        let (app, ended) = relay.packet_fixture(&[server, peer]).await;
         let listener = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         Self {
@@ -37,6 +38,7 @@ impl PacketFixture {
             address,
             relay,
             listener,
+            ended,
         }
     }
 }

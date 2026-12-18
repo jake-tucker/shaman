@@ -7,7 +7,10 @@ use shaman_relay_protocol::{ENDPOINT_PATH, MAX_MESSAGE_LEN};
 
 #[cfg(feature = "test-support")]
 impl crate::RunningRelay {
-    pub async fn packet_fixture(&self, devices: &[&CanonicalIdentity]) -> Router {
+    pub async fn packet_fixture(
+        &self,
+        devices: &[&CanonicalIdentity],
+    ) -> (Router, mpsc::Receiver<()>) {
         let relay = self.relay.upgrade().unwrap();
         let mut hint = None;
         for identity in devices {
@@ -30,7 +33,7 @@ impl crate::RunningRelay {
                 .id;
             hint = Some(account);
         }
-        staged(relay, hint.unwrap(), pump::Timings::default().idle).0
+        staged(relay, hint.unwrap(), pump::Timings::default().idle)
     }
 }
 
