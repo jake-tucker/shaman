@@ -126,7 +126,6 @@ impl Holdings {
 }
 
 impl Held {
-    #[cfg(test)]
     pub(crate) fn is_cut(&self) -> bool {
         self.cut.borrow().is_some()
     }

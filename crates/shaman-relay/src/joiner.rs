@@ -37,7 +37,6 @@ struct State<T> {
     waiting: HashMap<Vec<u8>, Vec<WaitingOn>>,
     /// The joins asked and not yet taken up, by their names.
     asked: HashMap<Vec<u8>, Asked<T>>,
-    #[cfg(test)]
     packet_requests: HashMap<Vec<u8>, usize>,
 }
 
@@ -103,21 +102,17 @@ impl<T> State<T> {
             .values()
             .filter(|asked| asked.server_key == key)
             .count();
-        #[cfg(test)]
-        let count = count + self.packet_requests.get(key).copied().unwrap_or_default();
-        count
+        count + self.packet_requests.get(key).copied().unwrap_or_default()
     }
 }
 
 /// Packet and byte reaches draw on the same destination allowance, but
 /// their handles and waiting sockets can never be interchanged.
-#[cfg(test)]
 pub(crate) struct PacketRequest<T> {
     state: Arc<Mutex<State<T>>>,
     key: Vec<u8>,
 }
 
-#[cfg(test)]
 impl<T> Drop for PacketRequest<T> {
     fn drop(&mut self) {
         let mut state = lock(&self.state);
@@ -132,7 +127,6 @@ impl<T> Drop for PacketRequest<T> {
     }
 }
 
-#[cfg(test)]
 impl<T> Joiner<T> {
     pub(crate) fn reserve_packet(&self, key: &[u8]) -> Option<PacketRequest<T>> {
         let mut state = lock(&self.state);
@@ -145,16 +139,13 @@ impl<T> Joiner<T> {
             key: key.to_vec(),
         })
     }
-}
 
-impl<T> Joiner<T> {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 next_waiting: 0,
                 waiting: HashMap::new(),
                 asked: HashMap::new(),
-                #[cfg(test)]
                 packet_requests: HashMap::new(),
             })),
         }

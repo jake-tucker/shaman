@@ -66,7 +66,7 @@ mod listener;
 mod listing;
 mod operator;
 // Internal until the coordinated relay switch (#1200).
-#[cfg(test)]
+#[allow(dead_code)]
 mod packet;
 mod private_file;
 mod running;
@@ -225,6 +225,7 @@ pub struct RelayConfig {
     greeting_timeout: Duration,
     send_timeout: Duration,
     join_timeout: Duration,
+    packet_recovery_grace: Duration,
     keepalive: Duration,
     verifications_at_once: NonZeroU32,
     verification_queue_capacity: usize,
@@ -273,6 +274,7 @@ impl RelayConfig {
             greeting_timeout: GREETING_TIMEOUT,
             send_timeout: SEND_TIMEOUT,
             join_timeout: JOIN_TIMEOUT,
+            packet_recovery_grace: Duration::from_secs(15),
             keepalive: KEEPALIVE,
             verifications_at_once: VERIFICATIONS_AT_ONCE,
             verification_queue_capacity: VERIFICATION_QUEUE_CAPACITY,
@@ -481,6 +483,14 @@ impl RelayConfig {
     /// it before the Relay gives the join up.
     pub fn with_join_timeout(mut self, timeout: Duration) -> Self {
         self.join_timeout = timeout;
+        self
+    }
+
+    /// Time reserved for fresh proof and replacement after unexpected
+    /// loss of a packet socket. Independent of the join and ping timers.
+    #[allow(dead_code)] // Internal until #1200.
+    pub(crate) fn with_packet_recovery_grace(mut self, grace: Duration) -> Self {
+        self.packet_recovery_grace = grace;
         self
     }
 
@@ -818,6 +828,7 @@ pub async fn start(
         greeting_timeout: config.greeting_timeout,
         send_timeout: config.send_timeout,
         join_timeout: config.join_timeout,
+        packet_recovery_grace: config.packet_recovery_grace,
         keepalive: config.keepalive,
         idle_timeout_without_login: config.idle_timeout_without_login,
         idle_grace: config.idle_grace.min(config.greeting_timeout),
@@ -827,7 +838,6 @@ pub async fn start(
         ),
         logins: caps::Logins::new(config.logins_at_once),
         joiner: joiner::Joiner::new(),
-        #[cfg(test)]
         packets: packet::Shards::default(),
         standing: tokio::sync::Mutex::new(checks.verdicts()),
         holdings: standing::Holdings::new(),
