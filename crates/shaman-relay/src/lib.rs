@@ -15,9 +15,9 @@
 //! to find them by that opens nothing (ADR-0064). Its operator caps how many
 //! Logins may stand under each Account and how many connections it joins for
 //! each at once, so no one Account can exhaust it. The Relay holds no
-//! Provider or Session of Shaman's, and none of the trust a Pairing holds. What
-//! it can tell is who connected what to what, which it writes to its
-//! connection log, one line for each connection it joins. Its operator lists
+//! Provider or Session of Shaman's, and none of the trust a Pairing holds. Its
+//! connection log defaults to anonymous completion summaries. Local
+//! [`status()`] reads process counters over private IPC. Its operator lists
 //! and removes its Accounts and Logins from its command line ([`operate`]), a
 //! process apart that reaches a running Relay through its records alone, and
 //! runs it as its configuration file and command line say ([`config`]),
@@ -71,6 +71,8 @@ mod packet;
 mod private_file;
 mod running;
 mod standing;
+mod status;
+pub use status::status;
 mod store;
 mod tls;
 
@@ -232,6 +234,7 @@ pub struct RelayConfig {
     versions: Vec<Version>,
     clock: Clock,
     trusted_proxies: Vec<TrustedProxy>,
+    connection_log_mode: config::ConnectionLogMode,
     connection_log: connection_log::Writer,
     connection_log_capacity: usize,
     drain_timeout: Duration,
@@ -281,6 +284,7 @@ impl RelayConfig {
             versions: SPOKEN.to_vec(),
             clock: Clock::system(),
             trusted_proxies: Vec::new(),
+            connection_log_mode: Default::default(),
             connection_log: Arc::new(Mutex::new(std::io::stdout())),
             connection_log_capacity: CONNECTION_LOG_CAPACITY,
             drain_timeout: DRAIN_TIMEOUT,
@@ -541,9 +545,15 @@ impl RelayConfig {
     /// Has the Relay believe `proxies` — and no others — about the address
     /// a Server's connection comes from, which they name in their
     /// `X-Forwarded-For` header. Unless they are named, the Relay believes
-    /// no proxy, and logs the address that connected to it.
+    /// no proxy. Only identified mode logs WebSocket addresses.
     pub fn with_trusted_proxies(mut self, proxies: impl IntoIterator<Item = TrustedProxy>) -> Self {
         self.trusted_proxies = proxies.into_iter().collect();
+        self
+    }
+
+    /// Selects whether completed joins include account and server details.
+    pub fn with_connection_log_mode(mut self, mode: config::ConnectionLogMode) -> Self {
+        self.connection_log_mode = mode;
         self
     }
 
@@ -589,6 +599,8 @@ pub struct RunningRelay {
     store: Store,
     /// What every connection to the Relay shares, while anything holds it.
     relay: Weak<connection::Relay>,
+    /// The local status listener, stopped before releasing the database lock.
+    status: JoinHandle<()>,
     /// The lock beside the Relay's records that says it runs on them, held
     /// until it has stopped.
     _running: std::fs::File,
@@ -617,22 +629,7 @@ impl RunningRelay {
     /// metrics, separated from endpoint signing (Spec #1130 "Capacity", #1145).
     pub fn workload_metrics(&self) -> Option<RelayWorkloadMetricsSnapshot> {
         let relay = self.relay.upgrade()?;
-        let ordering = std::sync::atomic::Ordering::Acquire;
-        Some(RelayWorkloadMetricsSnapshot {
-            verification: relay.verifier.metrics_snapshot(),
-            handshakes_at_once: relay.handshakes_at_once,
-            connections_at_once: relay.connections_at_once.get(),
-            joined_connections_per_account: relay.joined.limit().get(),
-            pending_joins_per_destination: JOINS_ASKED_PER_SERVER,
-            connections_shed: relay.workload.connections_shed.load(ordering),
-            joins_succeeded: relay.workload.joins_succeeded.load(ordering),
-            joins_busy_destination: relay.workload.joins_busy_destination.load(ordering),
-            joins_account_capped: relay.workload.joins_account_capped.load(ordering),
-            joins_not_waiting: relay.workload.joins_not_waiting.load(ordering),
-            joins_timed_out: relay.workload.joins_timed_out.load(ordering),
-            active_joins: relay.workload.active_joins.load(ordering),
-            peak_active_joins: relay.workload.peak_active_joins.load(ordering),
-        })
+        Some(relay.workload_metrics())
     }
 
     /// Looks at once for Logins the Relay's operator has removed, cutting
@@ -655,6 +652,8 @@ impl RunningRelay {
         // has yet to, which would otherwise be lost with it.
         let relay = self.relay.upgrade();
         self.stopping.send_replace(true);
+        self.status.abort();
+        let _ = self.status.await;
         let served = self.task.await.context("the Relay's task panicked")?;
         if let Some(relay) = relay {
             admission::record_lapses_as_it_stops(&relay).await;
@@ -817,6 +816,7 @@ pub async fn start(
         .await?;
     let (connection_log, writing) = connection_log::ConnectionLog::start(
         config.connection_log,
+        config.connection_log_mode,
         config.connection_log_capacity,
         config.clock.clone(),
     )?;
@@ -883,6 +883,12 @@ pub async fn start(
     operator::cut_removed(&relay)
         .await
         .context("look for Logins the operator removed before serving")?;
+    let status = status::serve(
+        &config.database,
+        Arc::downgrade(&relay),
+        address,
+        stopping_rx.clone(),
+    )?;
     // From then on it checks them on its own until it stops, letting go of
     // any asking of the rules under way, and tries again to record each lapse
     // it finds and cannot record, until it can.
@@ -967,6 +973,7 @@ pub async fn start(
         address,
         store,
         relay: shared,
+        status,
         _running: running,
         writing,
         drain_timeout: config.drain_timeout,
@@ -1001,6 +1008,27 @@ where
     tracing_subscriber::fmt::layer()
         .with_writer(writer)
         .with_filter(log_filter(directives))
+}
+
+impl connection::Relay {
+    fn workload_metrics(&self) -> RelayWorkloadMetricsSnapshot {
+        let ordering = std::sync::atomic::Ordering::Acquire;
+        RelayWorkloadMetricsSnapshot {
+            verification: self.verifier.metrics_snapshot(),
+            handshakes_at_once: self.handshakes_at_once,
+            connections_at_once: self.connections_at_once.get(),
+            joined_connections_per_account: self.joined.limit().get(),
+            pending_joins_per_destination: JOINS_ASKED_PER_SERVER,
+            connections_shed: self.workload.connections_shed.load(ordering),
+            joins_succeeded: self.workload.joins_succeeded.load(ordering),
+            joins_busy_destination: self.workload.joins_busy_destination.load(ordering),
+            joins_account_capped: self.workload.joins_account_capped.load(ordering),
+            joins_not_waiting: self.workload.joins_not_waiting.load(ordering),
+            joins_timed_out: self.workload.joins_timed_out.load(ordering),
+            active_joins: self.workload.active_joins.load(ordering),
+            peak_active_joins: self.workload.peak_active_joins.load(ordering),
+        }
+    }
 }
 
 #[cfg(test)]

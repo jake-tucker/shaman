@@ -2037,7 +2037,10 @@ async fn each_joined_connection_is_logged_once_it_ends_naming_who_connected_what
         Clock::from_fn(move || *now.lock().unwrap())
     };
     let relay = relay_with(ScriptedProvider::new(), |config| {
-        config.with_connection_log(writer).with_clock(clock)
+        config
+            .with_connection_log_mode(shaman_relay::config::ConnectionLogMode::Identified)
+            .with_connection_log(writer)
+            .with_clock(clock)
     })
     .await;
     let (workstation, laptop) = (key(), key());
@@ -2055,10 +2058,18 @@ async fn each_joined_connection_is_logged_once_it_ends_naming_who_connected_what
     *now.lock().unwrap() = UNIX_EPOCH + Duration::from_millis(1_790_000_754_456);
     asking.socket.close(None).await.unwrap();
 
+    let mut line = log.line().await.unwrap();
+    assert!(
+        line.as_object_mut()
+            .unwrap()
+            .remove("duration_ms")
+            .unwrap()
+            .is_u64()
+    );
     assert_eq!(
-        log.line().await,
+        Some(line),
         Some(serde_json::json!({
-            "event": "joined_connection",
+            "event": "joined_connection", "kind":"byte","outcome":"closed",
             "start": "2026-09-21T14:13:20.123Z",
             "end": "2026-09-21T14:25:54.456Z",
             "account": {
@@ -2068,13 +2079,13 @@ async fn each_joined_connection_is_logged_once_it_ends_naming_who_connected_what
                 "username": "octocat",
             },
             "joining": {
-                "fingerprint": fingerprint(&laptop),
+                "carrier":"websocket","carrier_changes":0,"fingerprint": fingerprint(&laptop),
                 "hostname": "laptop",
                 "address": "127.0.0.1",
                 "bytes_sent": 305,
             },
             "serving": {
-                "fingerprint": fingerprint(&workstation),
+                "carrier":"websocket","carrier_changes":0,"fingerprint": fingerprint(&workstation),
                 "hostname": "workstation",
                 "address": "127.0.0.1",
                 "bytes_sent": 70,
@@ -2168,7 +2179,11 @@ async fn logged_join(
 ) -> serde_json::Value {
     let (writer, mut log) = ConnectionLog::new();
     let relay = relay_with(ScriptedProvider::new(), |config| {
-        configure(config.with_connection_log(writer))
+        configure(
+            config
+                .with_connection_log_mode(shaman_relay::config::ConnectionLogMode::Identified)
+                .with_connection_log(writer),
+        )
     })
     .await;
     let (workstation, laptop) = (key(), key());
@@ -2287,6 +2302,11 @@ impl std::io::Write for Diagnostics {
 
 #[tokio::test]
 async fn nothing_a_joined_connection_carried_appears_in_either_log() {
+    check_join_redaction(false).await;
+    check_join_redaction(true).await;
+}
+
+async fn check_join_redaction(identified: bool) {
     let diagnostics = Diagnostics::default();
     let diagnostic_writer = diagnostics.clone();
     let _logging = tracing::subscriber::set_default(tracing_subscriber::Registry::default().with(
@@ -2294,6 +2314,11 @@ async fn nothing_a_joined_connection_carried_appears_in_either_log() {
     ));
     let (writer, mut log) = ConnectionLog::new();
     let relay = relay_with(ScriptedProvider::new(), |config| {
+        let config = if identified {
+            config.with_connection_log_mode(shaman_relay::config::ConnectionLogMode::Identified)
+        } else {
+            config
+        };
         config.with_connection_log(writer)
     })
     .await;
@@ -2316,8 +2341,29 @@ async fn nothing_a_joined_connection_carried_appears_in_either_log() {
     assert_eq!(taken_up.carried().await, asked);
     taken_up.carry(answered).await;
     assert_eq!(asking.carried().await, answered);
-    asking.socket.close(None).await.unwrap();
-    let line = log.line().await.expect("the join is logged").to_string();
+    // Malformed control traffic must be classified without echoing it.
+    let marker = "candidate=192.0.2.123 credential=synthetic-only";
+    asking
+        .socket
+        .send(Message::Text(marker.into()))
+        .await
+        .unwrap();
+    let summary = log.line().await.expect("the join is logged");
+    assert_eq!(summary.get("account").is_some(), identified);
+    if !identified {
+        assert_eq!(
+            summary["joining"],
+            serde_json::json!({"bytes_sent":asked.len(),"carrier":"websocket","carrier_changes":0})
+        );
+        assert_eq!(
+            summary["serving"],
+            serde_json::json!({"bytes_sent":answered.len(),"carrier":"websocket","carrier_changes":0})
+        );
+    }
+    assert!(summary["duration_ms"].is_u64());
+    assert_eq!(summary["kind"], "byte");
+    assert_eq!(summary["outcome"], "protocol");
+    let line = summary.to_string();
     relay.running.shutdown().await.unwrap();
 
     let diagnostics = String::from_utf8_lossy(&diagnostics.0.lock().unwrap()).into_owned();
@@ -2327,7 +2373,8 @@ async fn nothing_a_joined_connection_carried_appears_in_either_log() {
     );
     let join = serde_json::to_value(&join).unwrap();
     for (written, log) in [(&line, "connection"), (&diagnostics, "diagnostic")] {
-        for carried in [asked, answered] {
+        for carried in [asked, answered, marker.as_bytes()] {
+            assert!(!written.contains("synthetic-only") && !written.contains("192.0.2.123"));
             let hex = carried
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
@@ -2461,7 +2508,11 @@ async fn written_by_the_binary(
     serving: &IdentitySigner,
     joining: &IdentitySigner,
 ) -> Vec<serde_json::Value> {
-    let (mut binary, address) = run_binary(database, arguments).await;
+    let (mut binary, address) = run_binary(
+        database,
+        &[arguments, &["--connection-log", "identified"]].concat(),
+    )
+    .await;
     let mut waiting = Client::connect_to(address, PUBLIC_ADDRESS, serving).await;
     assert!(matches!(
         waiting.prove(serving).await,
@@ -2648,11 +2699,12 @@ async fn the_relay_binary_logs_to_standard_output_believing_forwarded_addresses_
         let line = line.as_object_mut().unwrap();
         let (start, end) = (line.remove("start").unwrap(), line.remove("end").unwrap());
         assert!(is_timestamp(&start) && is_timestamp(&end), "{start} {end}");
+        assert!(line.remove("duration_ms").unwrap().is_u64());
         assert!(start.as_str() <= end.as_str(), "{start} {end}");
         assert_eq!(
             serde_json::Value::Object(line.clone()),
             serde_json::json!({
-                "event": "joined_connection",
+                "event": "joined_connection", "kind":"byte","outcome":"closed",
                 "account": {
                     "id": account,
                     "provider": "github",
@@ -2660,13 +2712,13 @@ async fn the_relay_binary_logs_to_standard_output_believing_forwarded_addresses_
                     "username": "octocat",
                 },
                 "joining": {
-                    "fingerprint": fingerprint(&laptop),
+                    "carrier":"websocket","carrier_changes":0,"fingerprint": fingerprint(&laptop),
                     "hostname": "laptop",
                     "address": joining,
                     "bytes_sent": 7,
                 },
                 "serving": {
-                    "fingerprint": fingerprint(&workstation),
+                    "carrier":"websocket","carrier_changes":0,"fingerprint": fingerprint(&workstation),
                     "hostname": "workstation",
                     "address": serving,
                     "bytes_sent": 3,
@@ -2985,7 +3037,10 @@ impl std::io::Write for BrokenWriter {
             return Ok(10);
         }
         self.after.fetch_add(1, Ordering::AcqRel);
-        Err(std::io::ErrorKind::BrokenPipe.into())
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "fixture-secret-from-writer",
+        ))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3041,6 +3096,15 @@ async fn a_relay_whose_connection_log_fails(writer: impl std::io::Write + Send +
     carried_asking.socket.close(None).await.unwrap();
     diagnosed(&diagnostics, r#""bytes_sent":22"#).await;
     relay.running.shutdown().await.unwrap();
+    let text = String::from_utf8_lossy(&diagnostics.0.lock().unwrap()).into_owned();
+    for secret in [
+        "fixture-secret-from-writer",
+        "octo",
+        &fingerprint(&laptop),
+        &fingerprint(&workstation),
+    ] {
+        assert!(!text.contains(secret));
+    }
 }
 
 #[tokio::test]
@@ -5701,4 +5765,58 @@ async fn neither_log_holds_anything_of_a_list() {
     ] {
         assert!(!diagnostics.contains(&secret), "{diagnostics}");
     }
+}
+
+#[tokio::test]
+async fn local_status_reports_live_traffic_without_attribution_and_disappears_on_stop() {
+    let relay = relay().await;
+    let database = relay.directory.path().join("relay.db");
+    let status = |json: bool| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_shaman-relay"));
+        command.arg("--database").arg(&database).arg("status");
+        if json {
+            command.arg("--json");
+        }
+        command
+    };
+    let (server, caller) = (key(), key());
+    for device in [&server, &caller] {
+        Client::logged_in(&relay, device, "17", "fixture-user").await;
+    }
+    let (mut asking, mut accepted) = joined(&relay, &server, &caller).await;
+    asking.carry(b"opaque").await;
+    assert_eq!(accepted.carried().await, b"opaque");
+    let output = status(true).output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    for secret in [
+        "fixture-user",
+        "opaque",
+        "backup",
+        &fingerprint(&server),
+        &fingerprint(&caller),
+    ] {
+        assert!(!text.contains(secret));
+    }
+    let snapshot: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(snapshot["scope"], "process");
+    assert_eq!(snapshot["byte_joins"], 1);
+    assert_eq!(snapshot["traffic"]["joining_bytes"], 6);
+    assert_eq!(snapshot["websocket_legs"]["serving"], 1);
+    assert_eq!(snapshot["listen"], relay.running.address().to_string());
+    let output = status(false).output().await.unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let heading = format!(
+        "Relay process at {} ({PUBLIC_ADDRESS})",
+        relay.running.address()
+    );
+    assert_eq!(text.lines().next(), Some(heading.as_str()));
+    assert!(text.contains("Byte joins"));
+    relay.running.shutdown().await.unwrap();
+    assert_eq!(status(true).output().await.unwrap().status.code(), Some(1));
 }

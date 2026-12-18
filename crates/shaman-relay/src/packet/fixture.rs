@@ -53,6 +53,7 @@ pub(super) fn staged(relay: Arc<Relay>, hint: i64, idle: Duration) -> (Router, m
                     pump::converse(
                         socket,
                         relay,
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                         hint,
                         Role::Serving,
                         named,

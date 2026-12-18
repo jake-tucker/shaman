@@ -150,12 +150,13 @@ async fn write(ws: &mut WebSocket, reply: R, budget: Duration) -> Result<(), Ref
 async fn open(
     ws: &mut WebSocket,
     relay: &Relay,
+    address: std::net::IpAddr,
     hint: i64,
     role: Role,
     named: Option<&str>,
 ) -> Result<Socket, Refusal> {
     let hello = read(ws).await?;
-    let (challenge, reply) = relay.packet_challenge(hint, named, &hello)?;
+    let (challenge, reply) = relay.packet_challenge(address, hint, named, &hello)?;
     write(ws, reply, relay.send_timeout).await?;
     let (proven, reply) = challenge.prove(read(ws).await?, role).await?;
     write(ws, reply, relay.send_timeout).await?;
@@ -167,6 +168,7 @@ async fn open(
 pub(crate) async fn converse(
     mut ws: WebSocket,
     relay: Arc<Relay>,
+    address: std::net::IpAddr,
     hint: i64,
     role: Role,
     named: Option<String>,
@@ -174,7 +176,7 @@ pub(crate) async fn converse(
 ) {
     let mut stopping = relay.stopping.clone();
     let serve = async {
-        let opening = open(&mut ws, &relay, hint, role, named.as_deref());
+        let opening = open(&mut ws, &relay, address, hint, role, named.as_deref());
         let mut socket = match timeout(relay.greeting_timeout, opening).await {
             Ok(Ok(socket)) => socket,
             Ok(Err(refusal)) => {
