@@ -810,17 +810,19 @@ public final class IsolatedVisualHost: NSObject {
   /// Whether the live `WKWebView` is ready, visibly mounted inside a window with non-zero bounds, and safe to snapshot.
   public var isCaptureReady: Bool {
     guard !tornDown, state == .ready, let webView else { return false }
-    guard webView.window != nil, webView.superview != nil else { return false }
+    guard let window = webView.window else { return false }
     guard !webView.isHidden, webView.alpha > 0.01 else { return false }
     guard webView.bounds.width >= 1, webView.bounds.height >= 1 else { return false }
+    var visible = webView.convert(webView.bounds, to: window).intersection(window.bounds)
     var ancestor = webView.superview
     while let view = ancestor {
-      if view.isHidden || view.alpha <= 0.01 {
-        return false
+      guard !view.isHidden, view.alpha > 0.01 else { return false }
+      if view.clipsToBounds || view is UIScrollView {
+        visible = visible.intersection(view.convert(view.bounds, to: window))
       }
       ancestor = view.superview
     }
-    return true
+    return !visible.isEmpty
   }
 
   /// Captures a PNG snapshot of the current live interactive `WKWebView` viewport without reloading or replaying page
@@ -1172,6 +1174,7 @@ extension IsolatedVisualHost: WKUIDelegate {
 /// light/dark interface style changes.
 final class VisualWebViewContainerView: UIView {
   weak var host: IsolatedVisualHost?
+  private var clippingObservations: [NSKeyValueObservation] = []
   private var styleRegistration: (any UITraitChangeRegistration)?
 
   override init(frame: CGRect) {
@@ -1192,6 +1195,34 @@ final class VisualWebViewContainerView: UIView {
     super.didMoveToWindow()
     if window != nil {
       host?.applyAppearance(traitCollection: traitCollection)
+    }
+    observeClippingAncestors()
+  }
+
+  override func didMoveToSuperview() {
+    super.didMoveToSuperview()
+    observeClippingAncestors()
+  }
+
+  private func observeClippingAncestors() {
+    clippingObservations.removeAll()
+    if window != nil {
+      // Scrolling changes the viewport without necessarily laying out the mounted visual again.
+      var ancestor = superview
+      while let view = ancestor {
+        if let scroll = view as? UIScrollView {
+          clippingObservations.append(
+            scroll.observe(\.contentOffset) { [weak self] _, _ in
+              MainActor.assumeIsolated { self?.host?.notifyCaptureReadinessIfNeeded() }
+            })
+        } else if view.clipsToBounds {
+          clippingObservations.append(
+            view.observe(\.bounds) { [weak self] _, _ in
+              MainActor.assumeIsolated { self?.host?.notifyCaptureReadinessIfNeeded() }
+            })
+        }
+        ancestor = view.superview
+      }
     }
     host?.notifyCaptureReadinessIfNeeded()
   }

@@ -274,20 +274,28 @@ public struct VisualActionHandlers: Sendable {
   public var copyPNG: @MainActor @Sendable (Data) -> Void
   public var share:
     (@MainActor @Sendable (VisualExportPayload, @escaping @MainActor (VisualShareOutcome) -> Void) -> Void)?
-  public var canCaptureLive: (@MainActor @Sendable (VisualInstanceKey, Bool) -> Bool)?
-  public var captureLivePNG: (@MainActor @Sendable (VisualInstanceKey, Bool) async -> Data?)?
+  #if DEBUG
+    public var canCaptureLive: (@MainActor @Sendable (VisualInstanceKey, Bool) -> Bool)?
+    public var captureLivePNG: (@MainActor @Sendable (VisualInstanceKey, Bool) async -> Data?)?
+  #endif
 
   public init(
     copyPNG: @escaping @MainActor @Sendable (Data) -> Void = Self.liveCopyPNG,
     share: (@MainActor @Sendable (VisualExportPayload, @escaping @MainActor (VisualShareOutcome) -> Void) -> Void)? =
-      nil,
-    canCaptureLive: (@MainActor @Sendable (VisualInstanceKey, Bool) -> Bool)? = nil,
-    captureLivePNG: (@MainActor @Sendable (VisualInstanceKey, Bool) async -> Data?)? = nil
+      nil
   ) {
     self.copyPNG = copyPNG
     self.share = share
-    self.canCaptureLive = canCaptureLive
-    self.captureLivePNG = captureLivePNG
+  }
+
+  @MainActor
+  fileprivate func capturePNG(from store: VisualLiveStore, key: VisualInstanceKey, expanded: Bool) async -> Data? {
+    #if DEBUG
+      if let captureLivePNG {
+        return await captureLivePNG(key, expanded)
+      }
+    #endif
+    return await store.captureLivePNG(for: key, expanded: expanded)
   }
 
   public static let live = VisualActionHandlers()
@@ -334,9 +342,11 @@ public final class VisualActionSession {
     expanded: Bool,
     actions: VisualActionHandlers
   ) -> Bool {
-    if let override = actions.canCaptureLive {
-      return override(liveKey, expanded)
-    }
+    #if DEBUG
+      if let override = actions.canCaptureLive {
+        return override(liveKey, expanded)
+      }
+    #endif
     return liveStore.canCaptureLiveSnapshot(for: liveKey, expanded: expanded)
   }
 
@@ -394,12 +404,7 @@ public final class VisualActionSession {
 
     workTask = Task { @MainActor [weak self] in
       guard let self else { return }
-      let captured: Data?
-      if let override = actions.captureLivePNG {
-        captured = await override(liveKey, expanded)
-      } else {
-        captured = await liveStore.captureLivePNG(for: liveKey, expanded: expanded)
-      }
+      let captured = await actions.capturePNG(from: liveStore, key: liveKey, expanded: expanded)
       guard !Task.isCancelled else { return }
       self.busyMessage = nil
       guard let data = captured, VisualExporter.pngPayload(for: preview, pngData: data) != nil else {
@@ -431,12 +436,7 @@ public final class VisualActionSession {
 
     workTask = Task { @MainActor [weak self] in
       guard let self else { return }
-      let captured: Data?
-      if let override = actions.captureLivePNG {
-        captured = await override(liveKey, expanded)
-      } else {
-        captured = await liveStore.captureLivePNG(for: liveKey, expanded: expanded)
-      }
+      let captured = await actions.capturePNG(from: liveStore, key: liveKey, expanded: expanded)
       guard !Task.isCancelled else { return }
       self.busyMessage = nil
       guard let data = captured, let payload = VisualExporter.pngPayload(for: preview, pngData: data) else {
