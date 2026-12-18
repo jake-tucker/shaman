@@ -317,6 +317,31 @@ pub enum ConnectionRecoveryOutcome {
     StaleSuperseded,
 }
 
+/// Outcome of concurrent survivor validation + alternative preparation with an
+/// injectable promotion threshold (ADR-0123, Spec #1168 Phase 2, #1188).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectionCheckOrReplaceOutcome {
+    /// A surviving connection answered compatible authenticated `GET /health`
+    /// before promotion; any speculative alternative dial was cancelled and
+    /// released, and any returned live grant was applied.
+    Survived {
+        checked: ConnectionsChecked,
+        health: Option<Box<PairingHealth>>,
+    },
+    /// Either all surviving connections were confirmed failed (promoting
+    /// immediately without waiting out `promote_after`) or `promote_after`
+    /// elapsed without progress on the suspect path and a freshly verified
+    /// replacement connection was fenced-promoted.
+    Replaced {
+        epoch: u64,
+        way: Way,
+        health: Box<PairingHealth>,
+    },
+    /// The recovery attempt was superseded by a newer network, identity, or
+    /// pairing generation before promotion.
+    StaleSuperseded,
+}
+
 /// What checking the connections a Remote is asked over found: how many
 /// answered and are kept, how many stood silent and were given up, and how
 /// many were still being made and were abandoned, each failing whatever
@@ -467,6 +492,12 @@ pub struct Redeemer {
     discovery_eligibility_changes: Arc<watch::Sender<u64>>,
     /// What the offer to pair back attaches by, where anything does.
     hooks: Arc<RwLock<Option<Arc<dyn RedeemerHooks>>>>,
+    /// Shared Low Data Mode flag (ADR-0123): suppresses speculative direct
+    /// upgrades and standby while allowing necessary recovery.
+    low_data_mode: Arc<AtomicBool>,
+    /// Shared background flag (ADR-0123): suppresses speculative upgrades and
+    /// standby while backgrounded without closing primary connections.
+    backgrounded: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -549,6 +580,8 @@ impl Redeemer {
             recovered_lan_clients: Arc::default(),
             discovery_eligibility_changes: Arc::new(watch::channel(0).0),
             hooks: Arc::default(),
+            low_data_mode: Arc::default(),
+            backgrounded: Arc::default(),
         })
     }
 
@@ -643,6 +676,55 @@ impl Redeemer {
     /// forgotten on identity replacement/reset.
     pub fn identity_epoch(&self) -> u64 {
         self.identity_epoch.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables Low Data Mode (ADR-0123): suppresses speculative
+    /// direct upgrades and standby while allowing necessary recovery.
+    pub fn set_low_data_mode(&self, enabled: bool) {
+        let prev = self.low_data_mode.swap(enabled, Ordering::AcqRel);
+        if enabled && !prev {
+            self.cancel_all_direct_retries();
+        }
+    }
+
+    /// Returns whether Low Data Mode is currently active.
+    pub fn is_low_data_mode(&self) -> bool {
+        self.low_data_mode.load(Ordering::Acquire)
+    }
+
+    /// Marks the app as backgrounded or foregrounded (ADR-0123): when
+    /// backgrounded, cancels speculative direct upgrades without closing
+    /// primary connections.
+    pub fn set_backgrounded(&self, backgrounded: bool) {
+        let prev = self.backgrounded.swap(backgrounded, Ordering::AcqRel);
+        if backgrounded && !prev {
+            self.cancel_all_direct_retries();
+        }
+    }
+
+    /// Returns whether the app is currently backgrounded.
+    pub fn is_backgrounded(&self) -> bool {
+        self.backgrounded.load(Ordering::Acquire)
+    }
+
+    /// Returns whether standby backup preparation is permitted for Remote
+    /// `name` under current ADR-0123 viewing, foreground, and Low Data Mode
+    /// policy. Real standby execution arrives in Phase 3; this enforces the
+    /// shared eligibility gate immediately across all clients.
+    pub fn is_standby_eligible(&self, name: &str, actively_viewing: bool) -> bool {
+        if !actively_viewing || self.is_backgrounded() || self.is_low_data_mode() {
+            return false;
+        }
+        let Ok(remote) = self.stored_remote(name) else {
+            return false;
+        };
+        if self.is_withdrawing(&remote) || remote.remote.status == RemoteStatus::Revoked {
+            return false;
+        }
+        let relays = self.relays.get();
+        remote.remote.ways.iter().any(|way| {
+            matches!(way, Way::Relay(addr) if relays.as_ref().is_some_and(|r| r.chosen(addr)))
+        })
     }
 
     /// Current network generation, incremented on meaningful network changes
@@ -1670,6 +1752,317 @@ impl Redeemer {
         })
     }
 
+    /// Validates surviving connections for Remote `name` AND prepares a fresh
+    /// replacement connection in parallel (ADR-0123, Spec #1168 Phase 2, #1188).
+    ///
+    /// - If no standing connections exist, skips the promotion wait and runs
+    ///   ordinary replacement immediately.
+    /// - If a surviving connection passes authenticated `GET /health` before
+    ///   promotion, cancels the speculative alternative dial (releasing any
+    ///   loser carrier cleanly), applies the surviving connection's live grant,
+    ///   and returns [`ConnectionCheckOrReplaceOutcome::Survived`].
+    /// - If all surviving connections are confirmed failed, promotes the ready
+    ///   replacement immediately without waiting out `promote_after`.
+    /// - If `promote_after` (default 500 ms, injectable) elapses without
+    ///   progress on the suspect surviving path, promotes a healthy prepared
+    ///   replacement as soon as available, fencing old publishers locally,
+    ///   retiring old standing connections without aborting in-flight work,
+    ///   reopening the single authoritative pairing feed, and notifying
+    ///   attached subscriptions to reopen.
+    /// - Definitive `401 Unauthorized` revocation or protocol incompatibility
+    ///   acts immediately without waiting out `promote_after`.
+    pub async fn validate_or_replace_connection(
+        &self,
+        name: &str,
+        expected_network_generation: Option<u64>,
+        promote_after: tokio::time::Duration,
+        check_deadline: tokio::time::Duration,
+    ) -> std::result::Result<ConnectionCheckOrReplaceOutcome, PairingFailure> {
+        let remote = self.stored_remote(name)?;
+        let fence = self.promotion_fence(&remote);
+        if expected_network_generation.is_some_and(|expected| expected != fence.network_generation)
+        {
+            return Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded);
+        }
+        if self.is_withdrawing(&remote) {
+            return Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded);
+        }
+        let client = self.pairing_client(&remote).await?;
+        if !client.has_any_standing_connection() && !client.has_in_flight_staged_dials() {
+            return match self
+                .replace_connection(name, expected_network_generation)
+                .await?
+            {
+                ConnectionRecoveryOutcome::Replaced { epoch, way, health } => {
+                    Ok(ConnectionCheckOrReplaceOutcome::Replaced { epoch, way, health })
+                }
+                ConnectionRecoveryOutcome::StaleSuperseded => {
+                    Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded)
+                }
+                ConnectionRecoveryOutcome::SameConnectionSurvived
+                | ConnectionRecoveryOutcome::NoSurvivingConnection => {
+                    Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded)
+                }
+            };
+        }
+
+        let input = self.staged_dial_input_for(&remote);
+        let permits =
+            client.direct_attempt_permits(self.direct_dial_limits.max_concurrent_direct_attempts);
+        let (cancel_prepare_tx, cancel_prepare_rx) = watch::channel(());
+        let mut cancel_prepare_tx = Some(cancel_prepare_tx);
+        let mut client_interest = client.interest.subscribe();
+
+        let validate_fut = client.validate_standing_connections(self.protocol, check_deadline);
+        let prepare_fut = {
+            let tls = client.tls.clone();
+            let dialer = client.dialer.clone();
+            let resolver = Arc::clone(&self.host_resolver);
+            let limits = self.direct_dial_limits;
+            let protocol = self.protocol;
+            let observations = Arc::clone(&client.observations);
+            async move {
+                tokio::select! {
+                    biased;
+                    () = async { while client_interest.changed().await.is_ok() {} } => {
+                        crate::client::StagedDialOutcome {
+                            winner: None,
+                            failures: crate::client::AttemptFailures::default(),
+                            health_rejection: None,
+                        }
+                    }
+                    outcome = crate::client::dial_and_verify_staged(
+                        input,
+                        tls,
+                        dialer,
+                        resolver,
+                        limits,
+                        crate::Wanted(cancel_prepare_rx),
+                        Some(permits),
+                        Some(protocol),
+                        &observations,
+                    ) => outcome,
+                }
+            }
+        };
+        let promote_sleep = tokio::time::sleep(promote_after);
+        tokio::pin!(validate_fut);
+        tokio::pin!(prepare_fut);
+        tokio::pin!(promote_sleep);
+
+        let mut validated: Option<crate::client::SurvivorValidation> = None;
+        let mut prepared: Option<crate::client::StagedDialOutcome> = None;
+        let mut promote_due = promote_after.is_zero();
+
+        loop {
+            if expected_network_generation
+                .is_some_and(|expected| expected != self.network_generation.load(Ordering::Acquire))
+            {
+                drop(cancel_prepare_tx.take());
+                if let Some(outcome) = prepared.take()
+                    && let Some(winner) = outcome.winner
+                {
+                    winner.carrier.give_up();
+                }
+                return Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded);
+            }
+
+            if let Some(crate::client::SurvivorValidation::Revoked { way, server }) = &validated {
+                let way = way.clone();
+                let server = server.clone();
+                drop(cancel_prepare_tx.take());
+                if let Some(outcome) = prepared.take()
+                    && let Some(winner) = outcome.winner
+                {
+                    winner.carrier.give_up();
+                }
+                let observation = client.next_observation();
+                return Err(self.handle_authenticated_revocation(
+                    &remote,
+                    &server,
+                    way,
+                    observation,
+                ));
+            }
+            if let Some(crate::client::SurvivorValidation::Incompatible { way, behind }) =
+                &validated
+            {
+                let way = way.clone();
+                let behind = *behind;
+                drop(cancel_prepare_tx.take());
+                if let Some(outcome) = prepared.take()
+                    && let Some(winner) = outcome.winner
+                {
+                    winner.carrier.give_up();
+                }
+                let observation = client.next_observation();
+                let status = match behind {
+                    Behind::Peer => RemoteStatus::Ahead,
+                    Behind::Server => RemoteStatus::Behind,
+                };
+                self.answered(&remote, &client, way, None, status, observation);
+                return Err(behind.refusal());
+            }
+
+            if matches!(
+                validated,
+                Some(crate::client::SurvivorValidation::Survived { .. })
+            ) && let Some(crate::client::SurvivorValidation::Survived { checked, health }) =
+                validated.take()
+            {
+                drop(cancel_prepare_tx.take());
+                if let Some(outcome) = prepared.take()
+                    && let Some(winner) = outcome.winner
+                {
+                    winner.carrier.give_up();
+                }
+                if let Some(ref h) = health {
+                    let current = self.promote_if_fenced(fence, &client, None, None, |r| r);
+                    if let Some(current_remote) = current {
+                        let told = self.grant_told_epoch(&current_remote);
+                        let grant = h.grant.grant_spoken_at(h.protocol_version);
+                        self.take_up_grant(&current_remote, grant, told);
+                        self.keep_up_with(&current_remote, &client);
+                    }
+                }
+                return Ok(ConnectionCheckOrReplaceOutcome::Survived { checked, health });
+            }
+
+            if let Some(outcome) = prepared.as_ref()
+                && let Some(rejection) = outcome.health_rejection.clone()
+            {
+                drop(cancel_prepare_tx.take());
+                return match rejection {
+                    crate::client::CarrierHealthRejection::Revoked {
+                        way,
+                        server,
+                        observation,
+                    } => Err(self.handle_authenticated_revocation(
+                        &remote,
+                        &server,
+                        way,
+                        observation,
+                    )),
+                    crate::client::CarrierHealthRejection::Incompatible {
+                        way,
+                        behind,
+                        observation,
+                    } => {
+                        let status = match behind {
+                            Behind::Peer => RemoteStatus::Ahead,
+                            Behind::Server => RemoteStatus::Behind,
+                        };
+                        self.answered(&remote, &client, way, None, status, observation);
+                        Err(behind.refusal())
+                    }
+                };
+            }
+
+            let survivors_confirmed_failed = matches!(
+                validated,
+                Some(crate::client::SurvivorValidation::Failed { .. })
+            );
+            if (promote_due || survivors_confirmed_failed)
+                && let Some(mut outcome) = prepared.take()
+            {
+                drop(cancel_prepare_tx.take());
+                let Some(winner) = outcome.winner.take() else {
+                    if survivors_confirmed_failed {
+                        return Err(remote_unreached_failure(&outcome.failures));
+                    }
+                    // Prepared failed before survivor finished: wait on survivor alone.
+                    prepared = Some(outcome);
+                    let res = (&mut validate_fut).await;
+                    validated = Some(res);
+                    continue;
+                };
+                client.abandon_in_flight_dial();
+                return self.promote_replacement_winner(fence, &client, winner);
+            }
+
+            if survivors_confirmed_failed && prepared.is_none() {
+                let res = (&mut prepare_fut).await;
+                prepared = Some(res);
+                continue;
+            }
+
+            tokio::select! {
+                res = &mut validate_fut, if validated.is_none() => {
+                    validated = Some(res);
+                }
+                res = &mut prepare_fut, if prepared.is_none() => {
+                    prepared = Some(res);
+                }
+                () = &mut promote_sleep, if !promote_due => {
+                    promote_due = true;
+                }
+            }
+        }
+    }
+
+    fn promote_replacement_winner(
+        &self,
+        fence: PromotionFence,
+        client: &Arc<PairingHttpClient>,
+        winner: crate::StagedDialWinner,
+    ) -> std::result::Result<ConnectionCheckOrReplaceOutcome, PairingFailure> {
+        let Some(health_arc) = winner.carrier.verified_health.clone() else {
+            winner.carrier.give_up();
+            return Err(PairingFailure::new(
+                SessionErrorCode::PairingConnectionFailed,
+                "Replacement connection failed compatible health verification",
+            ));
+        };
+        let health = Box::new((*health_arc).clone());
+        let observation = client.next_observation();
+        let winner_way = winner.way.clone();
+        let lan_key = winner.lan_candidate;
+        let mut pending_winner = Some(winner);
+
+        let promoted = self.promote_if_fenced(
+            fence,
+            client,
+            Some(&winner_way),
+            lan_key,
+            |current_remote| {
+                let winner = pending_winner
+                    .take()
+                    .expect("pending replacement winner is present once");
+                self.bump_update_stream_generation(fence.key);
+                client.fence_pairing_feed();
+                let (installed_way, installed_direct_key, _) =
+                    client.install_replaced_winner(winner);
+                (current_remote, installed_way, installed_direct_key)
+            },
+        );
+        let Some((current_remote, installed_way, installed_direct_key)) = promoted else {
+            if let Some(stale) = pending_winner {
+                stale.carrier.give_up();
+            }
+            return Ok(ConnectionCheckOrReplaceOutcome::StaleSuperseded);
+        };
+
+        let told_after_fence = self.grant_told_epoch(&current_remote);
+        let grant = health.grant.grant_spoken_at(health.protocol_version);
+        if self.record_remote_connection(
+            &current_remote,
+            RemoteStatus::Available,
+            installed_way.clone(),
+            installed_direct_key,
+            observation,
+        ) {
+            self.take_up_grant(&current_remote, grant, told_after_fence);
+        }
+
+        self.keep_up_with(&current_remote, client);
+        let epoch = self.bump_connection_epoch(fence.key);
+        Ok(ConnectionCheckOrReplaceOutcome::Replaced {
+            epoch,
+            way: installed_way,
+            health,
+        })
+    }
+
     /// Consumes the authenticated NDJSON `GET /v1/pairing/updates` stream over
     /// `client`, validating every snapshot within the 64 KiB line bound,
     /// enforcing all seven fence axes, reconciling direct/relay/grant/
@@ -2117,6 +2510,9 @@ impl Redeemer {
     /// installed ephemerally for future requests and NEVER persisted to
     /// `remotes.json`.
     pub fn trigger_lan_upgrade_on_active_relay(&self, remote_name: &str) -> bool {
+        if self.is_low_data_mode() || self.is_backgrounded() {
+            return false;
+        }
         let Some(remote) = self
             .remotes
             .read()
@@ -4457,6 +4853,8 @@ impl Redeemer {
             generation: remote.generation,
             health_protocol: Some(self.protocol),
             observations: Arc::clone(&self.observations),
+            low_data_mode: Arc::clone(&self.low_data_mode),
+            backgrounded: Arc::clone(&self.backgrounded),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         clients.insert(remote.remote.name.clone(), Arc::downgrade(&client));

@@ -268,11 +268,11 @@ async fn servers_view_is_passive_and_explicit_check_connectivity_updates_ways() 
     // Network path change expires prior check results back to NotChecked.
     phone
         .core
-        .network_path_updated(shaman_thin_client::NetworkPathUpdate {
-            has_path: true,
-            interface_signature: "utun0:1:vpn".to_owned(),
-            has_vpn: true,
-        });
+        .network_path_updated(shaman_thin_client::NetworkPathUpdate::simple(
+            true,
+            "utun0:1:vpn",
+            true,
+        ));
     phone
         .servers_until(|servers| reads(servers, WayState::NotChecked))
         .await;

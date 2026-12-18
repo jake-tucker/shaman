@@ -66,6 +66,14 @@ public protocol DeviceCore: AnyObject, Sendable {
   /// connections.
   func leftFront()
 
+  /// Reports a typed per-scene lifecycle state for `sceneId` (`ForegroundActive`, `ForegroundInactive`, `Background`,
+  /// `Disconnected`), distinguishing transient system overlays from genuine last background departure and foreground
+  /// return (ADR-0123).
+  func reportSceneState(_ sceneId: String, state: AppSceneState)
+
+  /// Called synchronously when iOS expires a background task so drafts and local state are flushed before suspension.
+  func backgroundTimeExpired()
+
   /// Tells the core a typed network path or VPN update from `NWPathMonitor`, even while connectivity stays satisfied.
   func networkPathUpdated(_ update: NetworkPathUpdate)
 
@@ -161,6 +169,14 @@ public protocol WindowCore: AnyObject, Sendable {
 
   /// Keeps the top-level session of the open tree visible on the shelf.
   func setListingOpenSession(_ session: String?)
+
+  /// Binds this window to its `UIWindowScene` identifier so per-scene foreground state governs whether its visible
+  /// session counts as actively viewed (ADR-0123).
+  func bindScene(_ sceneId: String)
+
+  /// Reports the actual Session reference currently visible in this window (`nil` when only a listing or new-session
+  /// screen is shown), tracking its real origin even for settled readers and remote subagents.
+  func setVisibleSession(_ session: String?)
 
   /// Brings up the next of the settled shelf's rows.
   func showMoreSettled()

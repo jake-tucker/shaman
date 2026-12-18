@@ -611,11 +611,9 @@ async fn maybe_begun_then_not_carried(phone: &Phone, gate: &Gate) -> support::Re
     reading.conversation_until(may_have_begun).await;
     phone
         .core
-        .network_path_updated(shaman_thin_client::NetworkPathUpdate {
-            has_path: false,
-            interface_signature: String::new(),
-            has_vpn: false,
-        });
+        .network_path_updated(shaman_thin_client::NetworkPathUpdate::simple(
+            false, "", false,
+        ));
     let _ = reading.session.try_again().await;
     let conversation = reading.conversation_until(may_have_begun).await;
     assert_eq!(

@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll},
 };
@@ -998,6 +998,33 @@ pub struct PairingHttpClient {
     /// Which of the Pairings made since this Server started the client was
     /// made for, as [`super::StoredRemote`]'s generation says.
     pub generation: u64,
+    /// Shared Low Data Mode policy flag (ADR-0123): suppresses speculative
+    /// upgrades and standby while allowing necessary recovery.
+    pub low_data_mode: Arc<AtomicBool>,
+    /// Shared background policy flag (ADR-0123): suppresses speculative
+    /// background upgrades while allowing primary connections to survive.
+    pub backgrounded: Arc<AtomicBool>,
+}
+
+/// Result of validating a Remote's currently standing connections with
+/// authenticated `GET /health` (ADR-0123, Spec #1168 Phase 2).
+pub enum SurvivorValidation {
+    /// At least one surviving connection passed compatible authenticated
+    /// `GET /health` within the deadline.
+    Survived {
+        checked: crate::ConnectionsChecked,
+        health: Option<Box<PairingHealth>>,
+    },
+    /// A pinned server answered `401 Unauthorized` on a surviving connection.
+    Revoked {
+        way: Way,
+        server: AuthenticatedServerConnection,
+    },
+    /// A pinned server answered with an incompatible protocol version.
+    Incompatible { way: Way, behind: Behind },
+    /// No standing connection answered healthy within the deadline (every
+    /// checked connection failed, timed out, or was absent).
+    Failed { checked: crate::ConnectionsChecked },
 }
 
 /// Outcome of one coalesced remote-wide way-race dial.
@@ -1524,6 +1551,290 @@ impl PairingHttpClient {
         for conn in connections {
             conn.retire_standing();
         }
+    }
+
+    /// Returns `true` when speculative background direct upgrades are permitted
+    /// under current Low Data Mode and foreground/background policy (ADR-0123).
+    pub fn speculative_upgrades_allowed(&self) -> bool {
+        !self.low_data_mode.load(Ordering::Acquire) && !self.backgrounded.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when this client currently holds at least one open
+    /// standing connection (direct, hostname, LAN, WSL, or Relay).
+    pub fn has_any_standing_connection(&self) -> bool {
+        if self.standing_hostname_direct().is_some() || self.standing_lan_direct().is_some() {
+            return true;
+        }
+        let connections = self
+            .over_ways
+            .lock()
+            .expect("Pairing client lock is not poisoned")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        connections.iter().any(|conn| conn.standing().is_some())
+    }
+
+    /// Returns `true` when at least one coalesced staged dial or per-way dial
+    /// is currently in flight on this client.
+    pub fn has_in_flight_staged_dials(&self) -> bool {
+        let has_staged = {
+            let mut staged = self
+                .in_flight_staged_dial
+                .lock()
+                .expect("in-flight staged dial lock is not poisoned");
+            staged.retain(|flight| {
+                if flight.waiting.strong_count() == 0 {
+                    flight.abort.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+            !staged.is_empty()
+        };
+        if has_staged {
+            return true;
+        }
+        let connections = self
+            .over_ways
+            .lock()
+            .expect("Pairing client lock is not poisoned")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        connections.iter().any(|conn| conn.is_making())
+    }
+
+    /// Validates all currently standing connections on this client via
+    /// authenticated `GET /health` within `deadline`, keeping healthy survivors
+    /// (and returning the live [`PairingHealth`] for immediate grant
+    /// reconciliation), reporting definitive 401/incompatible rejections
+    /// immediately, and giving up dead/timed-out survivors.
+    pub async fn validate_standing_connections(
+        &self,
+        protocol: PairingProtocol,
+        deadline: tokio::time::Duration,
+    ) -> SurvivorValidation {
+        enum OneCheck {
+            Healthy(Box<PairingHealth>),
+            AnsweredNoHealth,
+            Revoked {
+                way: Way,
+                server: AuthenticatedServerConnection,
+            },
+            Incompatible {
+                way: Way,
+                behind: Behind,
+            },
+            GivenUp,
+            Abandoned,
+            NoneStanding,
+        }
+
+        let over_ways: Vec<(Way, Arc<SharedConnection>)> = self
+            .over_ways
+            .lock()
+            .expect("Pairing client lock is not poisoned")
+            .iter()
+            .map(|(way, conn)| (way.clone(), Arc::clone(conn)))
+            .collect();
+
+        let way_checks = over_ways.into_iter().map(|(way, conn)| async move {
+            match conn.check_health(protocol, deadline).await {
+                CheckedHealth::Healthy(health) => OneCheck::Healthy(health),
+                CheckedHealth::AnsweredNoHealth => OneCheck::AnsweredNoHealth,
+                CheckedHealth::Revoked(server) => OneCheck::Revoked { way, server },
+                CheckedHealth::Incompatible(behind) => OneCheck::Incompatible { way, behind },
+                CheckedHealth::GivenUp => OneCheck::GivenUp,
+                CheckedHealth::Abandoned => OneCheck::Abandoned,
+                CheckedHealth::NoneStanding => OneCheck::NoneStanding,
+            }
+        });
+
+        let hostname_check = async {
+            let standing = {
+                let mut slot = self
+                    .standing_direct_hostname
+                    .lock()
+                    .expect("standing hostname direct lock is not poisoned");
+                match slot.as_ref() {
+                    Some((host_key, _, carrier)) if !carrier.sender.is_closed() => Some((
+                        Way::Hostname {
+                            host: host_key.canonical_ascii.clone(),
+                            port: host_key.ports.tcp.get(),
+                        },
+                        carrier.clone(),
+                    )),
+                    Some(_) => {
+                        *slot = None;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            let Some((way, carrier)) = standing else {
+                return OneCheck::NoneStanding;
+            };
+            let checked_places = Arc::clone(&carrier.places);
+            let liveness = carrier.liveness.clone();
+            let server = carrier.server.clone();
+            match verify_connection_health(&carrier, protocol, deadline).await {
+                ConnectionHealthResult::Compatible(health) => OneCheck::Healthy(health),
+                other => {
+                    {
+                        let mut slot = self
+                            .standing_direct_hostname
+                            .lock()
+                            .expect("standing hostname direct lock is not poisoned");
+                        if slot.as_ref().is_some_and(|(_, _, current)| {
+                            Arc::ptr_eq(&current.places, &checked_places)
+                        }) {
+                            *slot = None;
+                        }
+                    }
+                    if let Some(liveness) = liveness {
+                        liveness.give_up();
+                    }
+                    match other {
+                        ConnectionHealthResult::Revoked => OneCheck::Revoked { way, server },
+                        ConnectionHealthResult::Incompatible(behind) => {
+                            OneCheck::Incompatible { way, behind }
+                        }
+                        ConnectionHealthResult::Failed => OneCheck::GivenUp,
+                        ConnectionHealthResult::Compatible(_) => unreachable!(),
+                    }
+                }
+            }
+        };
+
+        let lan_check = async {
+            let standing = {
+                let mut slot = self
+                    .standing_direct_lan
+                    .lock()
+                    .expect("standing LAN direct lock is not poisoned");
+                match slot.as_ref() {
+                    Some((lan_key, carrier)) if !carrier.sender.is_closed() => {
+                        Some((Way::Direct(lan_key.tcp_socket_addr()), carrier.clone()))
+                    }
+                    Some(_) => {
+                        *slot = None;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            let Some((way, carrier)) = standing else {
+                return OneCheck::NoneStanding;
+            };
+            let checked_places = Arc::clone(&carrier.places);
+            let liveness = carrier.liveness.clone();
+            let server = carrier.server.clone();
+            match verify_connection_health(&carrier, protocol, deadline).await {
+                ConnectionHealthResult::Compatible(health) => OneCheck::Healthy(health),
+                other => {
+                    {
+                        let mut slot = self
+                            .standing_direct_lan
+                            .lock()
+                            .expect("standing LAN direct lock is not poisoned");
+                        if slot.as_ref().is_some_and(|(_, current)| {
+                            Arc::ptr_eq(&current.places, &checked_places)
+                        }) {
+                            *slot = None;
+                        }
+                    }
+                    if let Some(liveness) = liveness {
+                        liveness.give_up();
+                    }
+                    match other {
+                        ConnectionHealthResult::Revoked => OneCheck::Revoked { way, server },
+                        ConnectionHealthResult::Incompatible(behind) => {
+                            OneCheck::Incompatible { way, behind }
+                        }
+                        ConnectionHealthResult::Failed => OneCheck::GivenUp,
+                        ConnectionHealthResult::Compatible(_) => unreachable!(),
+                    }
+                }
+            }
+        };
+
+        let (mut results, host_res, lan_res, staged_res) = futures_util::future::join4(
+            futures_util::future::join_all(way_checks),
+            hostname_check,
+            lan_check,
+            self.check_in_flight_staged_dials(deadline),
+        )
+        .await;
+        results.push(host_res);
+        results.push(lan_res);
+        for staged in staged_res {
+            results.push(match staged {
+                CheckedConnection::Answered => OneCheck::AnsweredNoHealth,
+                CheckedConnection::GivenUp => OneCheck::GivenUp,
+                CheckedConnection::Abandoned => OneCheck::Abandoned,
+                CheckedConnection::NoneStanding => OneCheck::NoneStanding,
+            });
+        }
+
+        let mut answered = 0usize;
+        let mut given_up = 0usize;
+        let mut abandoned = 0usize;
+        let mut health: Option<Box<PairingHealth>> = None;
+        let mut revoked: Option<(Way, AuthenticatedServerConnection)> = None;
+        let mut incompatible: Option<(Way, Behind)> = None;
+
+        for result in results {
+            match result {
+                OneCheck::Healthy(h) => {
+                    answered += 1;
+                    if health.is_none() {
+                        health = Some(h);
+                    }
+                }
+                OneCheck::AnsweredNoHealth => {
+                    answered += 1;
+                }
+                OneCheck::Revoked { way, server } => {
+                    given_up += 1;
+                    if revoked.is_none() {
+                        revoked = Some((way, server));
+                    }
+                }
+                OneCheck::Incompatible { way, behind } => {
+                    given_up += 1;
+                    if incompatible.is_none() {
+                        incompatible = Some((way, behind));
+                    }
+                }
+                OneCheck::GivenUp => {
+                    given_up += 1;
+                }
+                OneCheck::Abandoned => {
+                    abandoned += 1;
+                }
+                OneCheck::NoneStanding => {}
+            }
+        }
+        if abandoned > 0 {
+            self.abandon_in_flight_dial();
+        }
+        if let Some((way, server)) = revoked {
+            return SurvivorValidation::Revoked { way, server };
+        }
+        let checked = crate::ConnectionsChecked {
+            answered,
+            given_up,
+            abandoned,
+        };
+        if answered > 0 {
+            return SurvivorValidation::Survived { checked, health };
+        }
+        if let Some((way, behind)) = incompatible {
+            return SurvivorValidation::Incompatible { way, behind };
+        }
+        SurvivorValidation::Failed { checked }
     }
 
     /// Returns `true` when this client currently holds a live, health-validated
@@ -2269,6 +2580,9 @@ impl PairingHttpClient {
         limits: DirectDialLimits,
         on_upgraded: Option<ConnectionUpgradedHook>,
     ) {
+        if !self.speculative_upgrades_allowed() {
+            return;
+        }
         let mut direct_only = input.clone();
         direct_only.relays.clear();
         if !has_any_staged_way(&direct_only) {
@@ -2365,6 +2679,9 @@ impl PairingHttpClient {
     /// nothing already carried is moved. The tries hold no interest in the
     /// Serving Server of their own, so they end with the last of it.
     pub fn retry_direct(&self, direct: &[Way]) {
+        if !self.speculative_upgrades_allowed() {
+            return;
+        }
         let (pass_gen, mut cancel_rx) = {
             let mut retry = self
                 .direct_retry
@@ -2750,6 +3067,10 @@ impl PairingHttpClient {
         self: &Arc<Self>,
         mut request: ChangedOfferRetryRequest,
     ) -> bool {
+        if !self.speculative_upgrades_allowed() {
+            self.cancel_direct_retry(false);
+            return false;
+        }
         let filter_direct = |ways: Vec<StagedDirectWay>| -> Vec<StagedDirectWay> {
             ways.into_iter()
                 .filter(|way| match way {
@@ -3432,6 +3753,83 @@ impl SharedConnection {
             {
                 liveness.give_up();
             }
+        }
+    }
+
+    /// Returns `true` while a connection attempt is currently in progress.
+    pub fn is_making(&self) -> bool {
+        let current = self
+            .current
+            .lock()
+            .expect("shared connection lock is not poisoned");
+        current
+            .as_ref()
+            .is_some_and(|made| made.connection.peek().is_none())
+    }
+
+    /// Validates any standing connection on this way with authenticated
+    /// `GET /health` within `deadline` (ADR-0123).
+    pub(crate) async fn check_health(
+        &self,
+        protocol: PairingProtocol,
+        deadline: tokio::time::Duration,
+    ) -> CheckedHealth {
+        let (number, connection, making) = {
+            let current = self
+                .current
+                .lock()
+                .expect("shared connection lock is not poisoned");
+            let Some(made) = current.as_ref() else {
+                return CheckedHealth::NoneStanding;
+            };
+            (made.number, made.connection.clone(), made.making.clone())
+        };
+        let let_go = || {
+            let mut current = self
+                .current
+                .lock()
+                .expect("shared connection lock is not poisoned");
+            if current.as_ref().is_some_and(|made| made.number == number) {
+                *current = None;
+            }
+        };
+        match connection.peek().cloned() {
+            Some(Ok(carrier)) if !carrier.sender.is_closed() => {
+                let liveness = carrier.liveness.clone();
+                let server = carrier.server.clone();
+                match verify_connection_health(&carrier, protocol, deadline).await {
+                    ConnectionHealthResult::Compatible(health) => CheckedHealth::Healthy(health),
+                    other => {
+                        let_go();
+                        if let Some(liveness) = liveness {
+                            liveness.give_up();
+                        }
+                        match other {
+                            ConnectionHealthResult::Revoked => CheckedHealth::Revoked(server),
+                            ConnectionHealthResult::Incompatible(behind) => {
+                                CheckedHealth::Incompatible(behind)
+                            }
+                            ConnectionHealthResult::Failed => CheckedHealth::GivenUp,
+                            ConnectionHealthResult::Compatible(_) => unreachable!(),
+                        }
+                    }
+                }
+            }
+            Some(_) => CheckedHealth::NoneStanding,
+            None => match tokio::time::timeout(deadline, connection).await {
+                Ok(Ok(carrier)) => match carrier.verified_health {
+                    Some(health) => CheckedHealth::Healthy(Box::new((*health).clone())),
+                    None => CheckedHealth::AnsweredNoHealth,
+                },
+                Ok(Err(_)) => CheckedHealth::NoneStanding,
+                Err(_) => {
+                    let_go();
+                    if let Some(making) = making {
+                        making.abort();
+                    }
+                    CheckedHealth::Abandoned
+                }
+            },
         }
     }
 
@@ -4514,8 +4912,20 @@ impl PairingHttpClient {
             answers: AtomicU64::default(),
             observations: Arc::new(AtomicU64::new(0)),
             generation: 0,
+            low_data_mode: Arc::default(),
+            backgrounded: Arc::default(),
         }
     }
+}
+
+pub(crate) enum CheckedHealth {
+    Healthy(Box<PairingHealth>),
+    AnsweredNoHealth,
+    Revoked(AuthenticatedServerConnection),
+    Incompatible(Behind),
+    GivenUp,
+    Abandoned,
+    NoneStanding,
 }
 
 async fn decode_enrollment_response(response: Answer, policy: DeliveryPolicy) -> PairingFailure {

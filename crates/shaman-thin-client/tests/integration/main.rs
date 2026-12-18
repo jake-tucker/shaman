@@ -8,6 +8,7 @@ mod drafts;
 mod listing;
 mod pairing;
 mod reach;
+mod recovery;
 mod relays;
 mod remote_subagents;
 mod remotes;

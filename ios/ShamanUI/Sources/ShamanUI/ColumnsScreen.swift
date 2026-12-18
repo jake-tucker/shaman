@@ -123,6 +123,7 @@ struct ColumnsScreen: View {
     }
     .onChange(of: stack.openSession, initial: true) { _, route in
       core.setListingOpenSession(route?.within ?? route?.session)
+      core.setVisibleSession(route?.session)
     }
     .onChange(of: kept, initial: true) { _, kept in keep(kept) }
   }

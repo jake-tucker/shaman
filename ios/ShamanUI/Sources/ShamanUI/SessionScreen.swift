@@ -993,7 +993,6 @@ private struct ComposerView: View {
           .accessibilityIdentifier("session.invalid")
       }
     }
-    .disabled(composer.unreachable != nil)
   }
 }
 

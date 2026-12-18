@@ -1140,14 +1140,18 @@ fn opened(
             snapshot: None,
             cuts: Mutex::default(),
             local: Arc::downgrade(&local),
-            unreachable: opening.unreachable,
+            standing: opening.standing,
             behind: opening.behind,
+            snapshot_refresh: opening.snapshot_refresh,
+            visibility: opening.visibility,
+            recovery: opening.recovery,
             frame,
             conversation,
             delivering,
             running_under,
             parked: None,
             refreshing: false,
+            awaiting_wake_snapshot: false,
             pacing,
         };
         runtime.spawn(reader.read())
@@ -2080,12 +2084,20 @@ struct Reader {
     /// What the screen holds of its own, which its acts change, for as long
     /// as the screen holds it.
     local: Weak<watch::Sender<Local>>,
-    /// Whether the Session's Remote reads Unreachable, as the listing reads
-    /// it.
-    unreachable: watch::Receiver<crate::reach::Reading>,
+    /// Connection standing of the Session's Remote (`Available`,
+    /// `Interrupted`, `Reconnecting`, `Unreachable`).
+    standing: watch::Receiver<crate::reach::ConnectionStanding>,
     /// The side too old for the other, where the Session's Remote and the
     /// phone can no longer work together, as the listing reads it.
     behind: watch::Receiver<Option<Behind>>,
+    /// Fired on genuine return / wake so visible Sessions refresh from fresh
+    /// authoritative snapshots even if a surviving connection answered health.
+    snapshot_refresh: watch::Receiver<u64>,
+    /// Shared foreground/background tracker so dropped streams pause retries
+    /// while backgrounded.
+    visibility: Arc<crate::recovery::DeviceVisibility>,
+    /// Single per-remote recovery coordinator shared across windows.
+    recovery: Option<crate::recovery::RemoteRecovery>,
     frame: watch::Sender<SessionFrame>,
     conversation: watch::Sender<Shown>,
     /// What delivery options the composer currently offers, which its acts read.
@@ -2098,6 +2110,9 @@ struct Reader {
     /// Whether this single Session stream fell silent past its silence timeout
     /// and is awaiting a fresh authoritative snapshot.
     refreshing: bool,
+    /// Whether this Session is awaiting a fresh authoritative snapshot after a
+    /// genuine foreground return / wake.
+    awaiting_wake_snapshot: bool,
     pacing: Pacing,
 }
 
@@ -2111,6 +2126,8 @@ enum Relisted {
     /// Its Remote was renamed, so it is asked under the new name from now
     /// on, and read again so.
     Renamed,
+    /// Forced authoritative snapshot refresh (genuine foreground return / wake).
+    Refresh,
     /// Nothing of it changed.
     Same,
 }
@@ -2156,6 +2173,9 @@ enum Ended {
     Gone(String),
     /// Its stream dropped, and is to be opened again.
     Dropped,
+    /// Forced authoritative snapshot refresh (genuine foreground return /
+    /// wake): drop old publisher and re-attach immediately without backoff.
+    Refresh,
     /// Its Remote does not let this phone read it, and is asked for it again
     /// once it does.
     Forbidden(PeerRefusal),
@@ -2202,18 +2222,20 @@ impl Reader {
                         Relisted::Renamed => Ended::Dropped,
                         // Forgotten or renamed by the redeemer ahead of the
                         // listing, which follows it a moment later.
-                        Relisted::Changed | Relisted::Same => match self.held_as() {
-                            None => Ended::Gone(GONE_REMOTE.to_owned()),
-                            Some(name) if name != self.listed.remote => Ended::Dropped,
-                            // A refusal no reopening gets past ends the
-                            // reading in its words, as one that comes
-                            // mid-stream does.
-                            Some(_) if !refused.is_recoverable() => self.refusal(refused),
-                            Some(_) => {
-                                tracing::debug!("the session was not read: {error:#}");
-                                Ended::Dropped
+                        Relisted::Changed | Relisted::Same | Relisted::Refresh => {
+                            match self.held_as() {
+                                None => Ended::Gone(GONE_REMOTE.to_owned()),
+                                Some(name) if name != self.listed.remote => Ended::Dropped,
+                                // A refusal no reopening gets past ends the
+                                // reading in its words, as one that comes
+                                // mid-stream does.
+                                Some(_) if !refused.is_recoverable() => self.refusal(refused),
+                                Some(_) => {
+                                    tracing::debug!("the session was not read: {error:#}");
+                                    Ended::Dropped
+                                }
                             }
-                        },
+                        }
                     },
                     None => {
                         tracing::debug!("the session was not read: {error:#}");
@@ -2223,12 +2245,22 @@ impl Reader {
             };
             let waited = match ended {
                 Ended::Gone(why) => Err(why),
+                Ended::Refresh => {
+                    backoff.reset();
+                    Ok(())
+                }
                 Ended::Dropped => {
+                    if !self.visibility.is_backgrounded()
+                        && let Some(recovery) = &self.recovery
+                    {
+                        recovery.trigger(crate::recovery::RecoveryTriggerKind::PathOrSuspect);
+                    }
                     self.back_off(backoff.next(), &mut listing, &mut local, &mut attaching)
                         .await
                 }
                 Ended::Forbidden(refusal) => {
                     self.refreshing = false;
+                    self.awaiting_wake_snapshot = false;
                     let allowed_by = self.commands.clone();
                     let allowed =
                         parking.wait(allowed_by.allowed_again(refusal.required), &mut backoff);
@@ -2308,7 +2340,7 @@ impl Reader {
                     }
                     self.look_for_it().await;
                 }
-                Ok(()) = self.unreachable.changed() => self.show_frame(),
+                Ok(()) = self.standing.changed() => self.show_frame(),
                 Ok(()) = self.behind.changed() => self.show_frame(),
             }
         }
@@ -2376,28 +2408,64 @@ impl Reader {
         if self.behind.borrow().is_some() {
             self.show();
         }
+        // Pause automatic retries while backgrounded: no background probes or
+        // dials (ADR-0123).
+        while self.visibility.is_backgrounded() {
+            let visibility = Arc::clone(&self.visibility);
+            let fg = visibility.wait_foreground();
+            tokio::pin!(fg);
+            tokio::select! {
+                () = &mut fg => break,
+                Ok(()) = listing.changed() => match self.relist() {
+                    Relisted::Gone => return Err(GONE_REMOTE.to_owned()),
+                    Relisted::Renamed | Relisted::Changed | Relisted::Same | Relisted::Refresh => {}
+                },
+                Ok(()) = local.changed() => self.show(),
+                Ok(()) = attaching.changed() => self.fill_attached(),
+                Ok(()) = self.pairings.changed() => self.take_pairings(),
+                Ok(()) = self.standing.changed() => self.show_frame(),
+                Ok(()) = self.tree_seen.changed() => self.show_frame(),
+                Ok(()) = self.behind.changed() => self.show(),
+            }
+        }
         let until = tokio::time::Instant::now() + retry_in;
         loop {
             let left = until.saturating_duration_since(tokio::time::Instant::now());
             tokio::select! {
-                _ = self.try_now.or_after(left) => return Ok(()),
+                _ = self.try_now.or_after(left) => {
+                    if !self.visibility.is_backgrounded() {
+                        return Ok(());
+                    }
+                    self.visibility.wait_foreground().await;
+                    return Ok(());
+                }
+                Ok(()) = self.snapshot_refresh.changed() => {
+                    self.snapshot_refresh.borrow_and_update();
+                    self.awaiting_wake_snapshot = true;
+                    self.show_frame();
+                    return Ok(());
+                }
                 Ok(()) = listing.changed() => match self.relist() {
                     Relisted::Gone => return Err(GONE_REMOTE.to_owned()),
                     // What moved is this Session's, so it is read again now.
-                    Relisted::Changed | Relisted::Renamed => return Ok(()),
+                    Relisted::Changed | Relisted::Renamed => {
+                        if !self.visibility.is_backgrounded() {
+                            return Ok(());
+                        }
+                    }
                     // Another Session moved: the wait goes on.
-                    Relisted::Same => {}
+                    Relisted::Same | Relisted::Refresh => {}
                 },
                 // A Prompt sent meanwhile stands as it is being sent.
                 Ok(()) = local.changed() => self.show(),
                 Ok(()) = attaching.changed() => self.fill_attached(),
                 Ok(()) = self.pairings.changed() => self.take_pairings(),
-                Ok(()) = self.unreachable.changed() => self.show_frame(),
+                Ok(()) = self.standing.changed() => self.show_frame(),
                 Ok(()) = self.tree_seen.changed() => self.show_frame(),
                 // The Remote works with the phone again, so the Session is
                 // read again now; or no longer does, which the screen says.
                 Ok(()) = self.behind.changed() => {
-                    if self.behind.borrow().is_none() {
+                    if self.behind.borrow().is_none() && !self.visibility.is_backgrounded() {
                         return Ok(());
                     }
                     self.show();
@@ -2428,7 +2496,7 @@ impl Reader {
                     Relisted::Gone => break Err(GONE_REMOTE.to_owned()),
                     // Asked under its new name from now on.
                     Relisted::Renamed => break Ok(()),
-                    Relisted::Changed | Relisted::Same => {}
+                    Relisted::Refresh | Relisted::Changed | Relisted::Same => {}
                 },
             }
         };
@@ -2448,10 +2516,14 @@ impl Reader {
     ) -> Relisted {
         tokio::select! {
             Ok(()) = listing.changed() => return self.relist(),
+            Ok(()) = self.snapshot_refresh.changed() => {
+                self.snapshot_refresh.borrow_and_update();
+                return Relisted::Refresh;
+            }
             Ok(()) = local.changed() => self.show(),
             Ok(()) = attaching.changed() => self.fill_attached(),
             Ok(()) = self.pairings.changed() => self.take_pairings(),
-            Ok(()) = self.unreachable.changed() => self.show_frame(),
+            Ok(()) = self.standing.changed() => self.show_frame(),
             Ok(()) = self.tree_seen.changed() => self.show_frame(),
             Ok(()) = self.behind.changed() => self.show(),
         }
@@ -2491,6 +2563,11 @@ impl Reader {
                     // What it is read over asks under the old name: it is
                     // read again under the new.
                     Relisted::Renamed => return Ended::Dropped,
+                    Relisted::Refresh => {
+                        self.awaiting_wake_snapshot = true;
+                        self.show_frame();
+                        return Ended::Refresh;
+                    }
                     Relisted::Changed | Relisted::Same => {}
                 },
             }
@@ -2503,6 +2580,7 @@ impl Reader {
         match event {
             Ok(SessionEvent::Snapshot(snapshot)) => {
                 self.refreshing = false;
+                self.awaiting_wake_snapshot = false;
                 self.snapshot = Some(*snapshot);
                 None
             }
@@ -2581,8 +2659,10 @@ impl Reader {
             // name it goes by now.
             self.commands = opening.commands;
             self.try_now = opening.try_now;
-            self.unreachable = opening.unreachable;
+            self.standing = opening.standing;
             self.behind = opening.behind;
+            self.snapshot_refresh = opening.snapshot_refresh;
+            self.recovery = opening.recovery;
         }
         let allowed_otherwise = opening.listed.access != self.listed.access;
         self.listed = opening.listed;
@@ -2724,16 +2804,23 @@ impl Reader {
     }
 
     /// What keeps the Session apart for now, where anything does: its
-    /// Remote being Unreachable, or it and the phone no longer working
-    /// together.
+    /// Remote being Unreachable, Reconnecting, Interrupted, or incompatible,
+    /// or its stream refreshing from an authoritative snapshot.
     fn cut(&self) -> Option<Cut> {
-        if self.unreachable.borrow().is_some() {
-            return Some(Cut::Unreachable);
+        use crate::reach::ConnectionStanding;
+        match *self.standing.borrow() {
+            ConnectionStanding::Unreachable(_) => return Some(Cut::Unreachable),
+            ConnectionStanding::Reconnecting => return Some(Cut::Reconnecting),
+            ConnectionStanding::Interrupted => return Some(Cut::Interrupted),
+            ConnectionStanding::Available => {}
         }
         if let Some(behind) = *self.behind.borrow() {
             return Some(Cut::Behind(behind));
         }
-        self.refreshing.then_some(Cut::Refreshing)
+        if self.refreshing {
+            return Some(Cut::Refreshing);
+        }
+        self.awaiting_wake_snapshot.then_some(Cut::Interrupted)
     }
 
     fn show_frame(&self) {
@@ -2905,14 +2992,18 @@ mod tests {
             snapshot: None,
             cuts: Mutex::default(),
             local: Weak::new(),
-            unreachable: opening.unreachable,
+            standing: opening.standing,
             behind: opening.behind,
+            snapshot_refresh: opening.snapshot_refresh,
+            visibility: opening.visibility,
+            recovery: opening.recovery,
             frame,
             conversation,
             delivering: watch::channel(DeliveryOffer::default()).0,
             running_under: watch::channel(None).0,
             parked: None,
             refreshing: false,
+            awaiting_wake_snapshot: false,
             pacing: Pacing {
                 initial_backoff: backoff,
                 max_backoff: backoff,

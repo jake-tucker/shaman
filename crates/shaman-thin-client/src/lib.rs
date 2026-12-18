@@ -53,6 +53,7 @@ mod pq_identity;
 mod pq_migration;
 mod providers;
 mod reach;
+mod recovery;
 mod relays;
 mod remotes;
 mod session;
@@ -83,7 +84,8 @@ use lan_discovery::LanDiscoveryController;
 pub use lan_discovery::{
     BONJOUR_SERVICE_TYPE, LanDiscoveryDirective, LanDiscoveryListener, LanDiscoveryPermission,
     LanIngestReport, LanIngestStatus, LanInterface, LanInterfacePrefix, LanMatchDecision,
-    LanResolvedService, LanTxtEntry, NetworkPathUpdate,
+    LanResolvedService, LanTxtEntry, NetworkInterface, NetworkInterfaceKind, NetworkPathUpdate,
+    NetworkUnsatisfiedReason,
 };
 use listing::Listings;
 pub use listing::{
@@ -110,6 +112,7 @@ pub use pq_identity::{
     PhoneStoreError, PreparedPhoneReplacement, UNKNOWN_PHONE_IDENTITY_MESSAGE,
 };
 use pq_migration::{PhoneLegacyMigration, PhoneMigrationOutcome};
+pub use recovery::{AppSceneState, RecoveryTimings, RemoteViewingMode};
 use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
 use remotes::Remotes;
@@ -166,6 +169,10 @@ pub struct CoreTimings {
     /// answer before it reads Unreachable, where every way has not failed
     /// sooner.
     pub unreachable_after: Duration,
+    /// Injectable per-remote recovery timings (500 ms promotion, 1 s
+    /// reconnecting, 250 ms–5 s active / 2–30 s foreground idle retry
+    /// schedules; ADR-0123).
+    pub recovery: RecoveryTimings,
     /// Total wall-clock budget for an explicit bounded Check connectivity run
     /// (Spec #1168 Phase 1, ADR-0124; defaults to 10 s, injectable in tests).
     pub connectivity_check_deadline: Duration,
@@ -191,6 +198,7 @@ impl Default for CoreTimings {
             settle_after: listing::SETTLE_AFTER,
             check_deadline: Duration::from_secs(2),
             unreachable_after: Duration::from_secs(3),
+            recovery: RecoveryTimings::default(),
             connectivity_check_deadline: shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
             draft_written_after: Duration::from_secs(1),
         }
@@ -251,6 +259,9 @@ pub(crate) struct Inner {
     /// Coordinates Swift's single shared foreground Bonjour browser with
     /// Rust's private secret matching, validation, and candidate scheduling.
     lan_discovery: LanDiscoveryController,
+    /// Device-wide scene state, foreground/background, Low Data Mode, and
+    /// visible session origin tracker across windows (ADR-0123).
+    visibility: Arc<recovery::DeviceVisibility>,
     timings: CoreTimings,
 }
 
@@ -320,6 +331,7 @@ impl ThinClient {
             chosen: watch::Sender::new(None),
             model_query: watch::Sender::new(String::new()),
             handed_back: kept.is_some(),
+            visibility: Arc::clone(&inner.visibility),
         });
         // Handed back as it is made, so nothing that ends meanwhile finds it
         // standing elsewhere.
@@ -423,17 +435,53 @@ impl ThinClient {
         self.settling(session, false).await
     }
 
+    /// Reports a typed per-scene lifecycle transition from Swift's
+    /// `AppFollower` (`ForegroundActive`, `ForegroundInactive`, `Background`,
+    /// `Disconnected`) so Rust distinguishes transient system overlays from
+    /// genuine last background departure and genuine foreground return
+    /// (ADR-0123, Spec #1168 Phase 2, #1188).
+    pub fn report_scene_state(&self, scene_id: String, state: AppSceneState) {
+        match self.inner.visibility.report_scene_state(&scene_id, state) {
+            recovery::SceneTransition::EnteredForeground => {
+                self.inner.redeemer.set_backgrounded(false);
+                let directive = self.inner.lan_discovery.on_entered_front();
+                self.inner.listing.set_local_network_denied(
+                    directive.permission == LanDiscoveryPermission::Denied,
+                );
+                self.wake_check();
+            }
+            recovery::SceneTransition::LeftForeground => {
+                self.inner.redeemer.set_backgrounded(true);
+                self.inner.lan_discovery.on_left_front();
+                self.inner.drafts.write_now();
+                self.inner.redeemer.flush_pending_writes_sync();
+                self.inner.relays.leave();
+            }
+            recovery::SceneTransition::NoAppTransition => {}
+        }
+    }
+
+    /// Notifies the core that iOS is expiring background task time granted for
+    /// in-flight acts: flushes drafts and pending records synchronously right
+    /// away before iOS suspends the process (ADR-0123).
+    pub fn background_time_expired(&self) {
+        self.inner.drafts.write_now();
+        self.inner.redeemer.flush_pending_writes_sync();
+    }
+
     /// Hears that the app has come to the front: every Remote is checked,
     /// each connection to it asked something cheap, what answers kept and
     /// the rest redialled at once, skipping any backoff, and every stream
     /// resumes by a fresh snapshot. Each Remote holds its last state while
     /// that settles.
     pub fn came_to_front(&self) {
+        self.inner.redeemer.set_backgrounded(false);
+        self.inner.visibility.mark_legacy_came_to_front();
         let directive = self.inner.lan_discovery.on_entered_front();
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
-        self.check();
+        self.wake_check();
     }
 
     /// Hears that the app has left the front. Nothing is done to its
@@ -443,6 +491,8 @@ impl ThinClient {
     /// suspended. Every draft is written before it returns, so it is there
     /// however iOS ends the app.
     pub fn left_front(&self) {
+        self.inner.redeemer.set_backgrounded(true);
+        self.inner.visibility.mark_legacy_left_front();
         self.inner.lan_discovery.on_left_front();
         self.inner.drafts.write_now();
         self.inner.redeemer.flush_pending_writes_sync();
@@ -452,15 +502,15 @@ impl ThinClient {
     /// Records a system wake event (including same-address wake while in the
     /// foreground): evicts transient memory-only LAN candidates, clears
     /// standing LAN carriers, bumps `browse_generation`, resets confirmed
-    /// denial to re-check permission, and checks Remotes if foreground with a
-    /// network path.
+    /// denial to re-check permission, and checks Remotes with visible snapshot
+    /// priority if foreground with a network path.
     pub fn note_system_wake(&self) -> LanDiscoveryDirective {
         let directive = self.inner.lan_discovery.on_system_wake();
         self.inner
             .listing
             .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
-        if self.inner.lan_discovery.is_foreground() && self.inner.lan_discovery.has_network_path() {
-            self.check();
+        if !self.inner.visibility.is_backgrounded() && self.inner.lan_discovery.has_network_path() {
+            self.wake_check();
         }
         directive
     }
@@ -550,9 +600,13 @@ impl ThinClient {
         permission: LanDiscoveryPermission,
     ) -> LanDiscoveryDirective {
         let directive = self.inner.lan_discovery.on_permission_changed(permission);
-        self.inner
-            .listing
-            .set_local_network_denied(directive.permission == LanDiscoveryPermission::Denied);
+        let denied = directive.permission == LanDiscoveryPermission::Denied;
+        self.inner.listing.set_local_network_denied(denied);
+        if !denied && !self.inner.visibility.is_backgrounded() {
+            self.inner
+                .listing
+                .trigger_all(recovery::RecoveryTriggerKind::ConditionChanged);
+        }
         directive
     }
 
@@ -591,6 +645,9 @@ impl ThinClient {
                     // probes (ADR-0124).
                     asked.remotes.forget_all_ways();
                     asked.remotes.refresh();
+                    asked
+                        .listing
+                        .trigger_all(recovery::RecoveryTriggerKind::ConditionChanged);
                     asked.listing.check(asked.timings.check_deadline).await;
                 });
             },
@@ -637,23 +694,62 @@ impl ThinClient {
     }
 
     /// Hears a typed network path or VPN change from `NWPathMonitor`, even
-    /// while connectivity stays satisfied: ignores identical consecutive
-    /// snapshots, evicts transient LAN candidates and bumps `browse_generation`
-    /// on meaningful changes, updates the browse directive, and checks Remotes
-    /// when a path is present.
+    /// while connectivity stays satisfied: fences stale generations, ignores
+    /// identical consecutive snapshots, updates Low Data Mode on constraint
+    /// changes, evicts transient LAN candidates and bumps `browse_generation`
+    /// on meaningful route/interface/family/VPN changes, pauses dials on lost
+    /// connectivity, and triggers coalesced foreground recovery when a path is
+    /// present (never launching background probes).
     pub fn network_path_updated(&self, update: NetworkPathUpdate) {
-        let has_path = update.has_path;
-        let (changed, _) = self.inner.lan_discovery.on_network_path_updated(update);
-        if !changed {
-            return;
-        }
-        // Expire prior connectivity check results on network/VPN changes
-        // without starting unsolicited diagnostic probes (ADR-0124).
-        self.inner.remotes.forget_all_ways();
-        self.inner.remotes.refresh();
-        self.inner.listing.network_path(has_path);
-        if has_path {
-            self.check();
+        use recovery::{PathChange, RecoveryTriggerKind};
+        let (change, directive) = self.inner.lan_discovery.on_network_path_updated(update);
+        match change {
+            PathChange::IgnoredStale | PathChange::NoOp => {}
+            PathChange::ConstraintsOnly { low_data_mode } => {
+                self.inner.visibility.set_low_data_mode(low_data_mode);
+            }
+            PathChange::ConnectivityLost {
+                low_data_mode,
+                local_network_denied,
+                ..
+            } => {
+                self.inner.visibility.set_low_data_mode(low_data_mode);
+                if local_network_denied {
+                    self.inner.listing.set_local_network_denied(true);
+                }
+                self.inner.remotes.forget_all_ways();
+                self.inner.remotes.refresh();
+                self.inner.listing.network_path(false);
+            }
+            PathChange::ConnectivityRestored { low_data_mode, .. } => {
+                self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.remotes.forget_all_ways();
+                self.inner.remotes.refresh();
+                self.inner.listing.network_path(true);
+                if !self.inner.visibility.is_backgrounded() {
+                    self.inner
+                        .listing
+                        .trigger_all(RecoveryTriggerKind::ConnectivityRestored);
+                }
+            }
+            PathChange::RouteChanged {
+                low_data_mode,
+                local_network_denied,
+                ..
+            } => {
+                self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.listing.set_local_network_denied(
+                    directive.permission == LanDiscoveryPermission::Denied || local_network_denied,
+                );
+                self.inner.remotes.forget_all_ways();
+                self.inner.remotes.refresh();
+                self.inner.listing.network_path(true);
+                if !self.inner.visibility.is_backgrounded() {
+                    self.inner
+                        .listing
+                        .trigger_all(RecoveryTriggerKind::PathOrSuspect);
+                }
+            }
         }
     }
 
@@ -846,6 +942,9 @@ impl ThinClient {
             &record.turned,
             &record.workspaces,
         );
+        let visibility = Arc::new(recovery::DeviceVisibility::new());
+        let mut recovery_timings = timings.recovery;
+        recovery_timings.check_deadline = timings.check_deadline;
         let listing = Listings::new(
             runtime.handle().clone(),
             redeemer.clone(),
@@ -854,6 +953,8 @@ impl ThinClient {
             timings.settle_after,
             timings.unreachable_after,
             drafts.clone(),
+            Arc::clone(&visibility),
+            recovery_timings,
         );
         listing.follow(&remotes.held());
         let trees = tree::Trees::new(runtime.handle().clone(), listing.notices());
@@ -881,6 +982,7 @@ impl ThinClient {
             windows_made: std::sync::atomic::AtomicU64::new(0),
             ended_unclaimed: Mutex::default(),
             lan_discovery,
+            visibility,
             timings,
         });
         {
@@ -1049,12 +1151,38 @@ impl ThinClient {
         }
     }
 
-    /// Checks every Remote, in the background.
-    fn check(&self) {
+    /// Runs wake / genuine-return recovery with visible-session priority in
+    /// the background.
+    fn wake_check(&self) {
         let inner = self.inner.clone();
         self.runtime().spawn(async move {
-            inner.listing.check(inner.timings.check_deadline).await;
+            inner
+                .listing
+                .wake_with_priority(inner.timings.check_deadline)
+                .await;
         });
+    }
+
+    /// Current viewing mode for the Remote identified by `remote_fingerprint`
+    /// across all live windows (Rust inspection helper for tests).
+    pub fn viewing_mode(&self, remote_fingerprint: &str) -> RemoteViewingMode {
+        self.inner.visibility.viewing_mode(remote_fingerprint)
+    }
+
+    /// Whether Low Data Mode (`is_constrained`) is currently active.
+    pub fn is_low_data_mode(&self) -> bool {
+        self.inner.visibility.is_low_data_mode()
+    }
+
+    /// Whether standby backup preparation is currently eligible for Remote
+    /// `remote_name` under ADR-0123 viewing, foreground, and Low Data Mode
+    /// policy (real standby execution follows in Phase 3).
+    pub fn is_standby_eligible(&self, remote_name: &str) -> bool {
+        let Some(fingerprint) = self.inner.listing.fingerprint(remote_name) else {
+            return false;
+        };
+        let active = self.inner.visibility.is_actively_viewing(&fingerprint);
+        self.inner.redeemer.is_standby_eligible(remote_name, active)
     }
 
     fn runtime(&self) -> &Runtime {
@@ -2957,11 +3085,7 @@ mod tests {
         // 8. Identical consecutive NetworkPathUpdate is a strict no-op (no eviction/bump),
         //    whereas VPN / interface_signature / has_path changes evict cache & bump generation.
         let gen_wake = d_wake.browse_generation;
-        core.network_path_updated(NetworkPathUpdate {
-            has_path: true,
-            interface_signature: "en0:14:wifi".to_owned(),
-            has_vpn: false,
-        });
+        core.network_path_updated(NetworkPathUpdate::simple(true, "en0:14:wifi", false));
         assert_eq!(
             core.lan_discovery_directive().browse_generation,
             gen_wake,
@@ -2995,22 +3119,18 @@ mod tests {
             Some(9443)
         );
         // Identical path snapshot MUST NOT evict cache or bump browse_generation!
-        core.network_path_updated(NetworkPathUpdate {
-            has_path: true,
-            interface_signature: "en0:14:wifi".to_owned(),
-            has_vpn: false,
-        });
+        core.network_path_updated(NetworkPathUpdate::simple(true, "en0:14:wifi", false));
         assert_eq!(core.lan_discovery_directive().browse_generation, gen_wake);
         assert_eq!(
             core.inner.redeemer.fresh_lan_candidates_for(&stored).len(),
             1
         );
         // Changing has_vpn (VPN turned on while still satisfied) MUST invalidate & bump generation.
-        core.network_path_updated(NetworkPathUpdate {
-            has_path: true,
-            interface_signature: "en0:14:wifi,utun3:22:other".to_owned(),
-            has_vpn: true,
-        });
+        core.network_path_updated(NetworkPathUpdate::simple(
+            true,
+            "en0:14:wifi,utun3:22:other",
+            true,
+        ));
         let d_vpn = core.lan_discovery_directive();
         assert!(d_vpn.should_browse);
         assert!(d_vpn.browse_generation > gen_wake);

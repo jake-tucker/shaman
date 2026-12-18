@@ -1256,6 +1256,14 @@ async fn lost_commit_reply_during_replacement_preserves_previous_pairing_across_
         WayState::NotChecked
     );
 
+    // Wait for the initial paired Remote's ordinary connection health check
+    // (required on fresh ordinary connections since #1187) before resetting
+    // counters for the replacement Commit attempt.
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.health_checks() == 0 && tokio::time::Instant::now() < settle_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
     server.reset_counters();
     server.set_drop_reply_after_spend(true);
     let (replace_parsed, replace_invite) = server.issue_invite(ways.clone());

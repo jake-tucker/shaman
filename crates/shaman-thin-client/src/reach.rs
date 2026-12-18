@@ -18,7 +18,7 @@
 use std::{
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -50,6 +50,26 @@ pub(crate) enum Unreached {
 /// for why.
 pub(crate) type Reading = Option<Unreached>;
 
+/// Connection standing of one Remote across the ADR-0123 interruption clock:
+/// `Available`, `Interrupted` (0..1 s silent stale), `Reconnecting` (1..3 s
+/// subdued indication), and `Unreachable` (>= 3 s or definitive failure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionStanding {
+    Available,
+    Interrupted,
+    Reconnecting,
+    Unreachable(Unreached),
+}
+
+impl ConnectionStanding {
+    pub const fn unreached(self) -> Reading {
+        match self {
+            Self::Unreachable(why) => Some(why),
+            Self::Available | Self::Interrupted | Self::Reconnecting => None,
+        }
+    }
+}
+
 /// Whether this phone has a network path at all, as Swift last said: it has
 /// one until it says otherwise.
 #[derive(Clone)]
@@ -70,8 +90,12 @@ impl Network {
         self.0.send_replace(has_path);
     }
 
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+
     /// Why a Remote nothing answered is Unreachable, as the path stands.
-    fn unreached(&self) -> Unreached {
+    pub(crate) fn unreached(&self) -> Unreached {
         if self.has_path() {
             Unreached::NoWay
         } else {
@@ -88,11 +112,18 @@ pub(crate) struct Reach {
 
 struct ReachInner {
     runtime: Handle,
+    /// How long an interruption waits without usable progress before showing a
+    /// subdued `"Reconnecting"` indication (default 1 s; ADR-0123).
+    reconnecting_after: Duration,
     /// How long the Remote is reached anew without an answer before it
-    /// reads Unreachable.
+    /// reads Unreachable (default 3 s; ADR-0123).
     hold: Duration,
     network: Network,
     reading: watch::Sender<Reading>,
+    standing: watch::Sender<ConnectionStanding>,
+    /// Whether this Remote has ever answered at least once (so initial cold
+    /// start does not flash `Interrupted` before its first snapshot).
+    answered_once: AtomicBool,
     /// The Remote's being reached anew, while it is.
     settling: Mutex<Option<Settling>>,
     /// How many requests to it were answered, and how many failed by every
@@ -125,15 +156,24 @@ impl Drop for Settling {
 }
 
 impl Reach {
-    /// A Remote not yet asked, which reads as answering, its hold `hold`,
-    /// on a phone whose path is `network`.
-    pub fn new(runtime: Handle, hold: Duration, network: Network) -> Self {
+    /// A Remote not yet asked, which reads as answering, its hold `hold` and
+    /// reconnecting delay `reconnecting_after`, on a phone whose path is
+    /// `network`.
+    pub fn new(
+        runtime: Handle,
+        reconnecting_after: Duration,
+        hold: Duration,
+        network: Network,
+    ) -> Self {
         Self {
             inner: Arc::new(ReachInner {
                 runtime,
+                reconnecting_after,
                 hold,
                 network,
                 reading: watch::Sender::new(None),
+                standing: watch::Sender::new(ConnectionStanding::Available),
+                answered_once: AtomicBool::new(false),
                 settling: Mutex::new(None),
                 answers: AtomicU64::new(0),
                 failures: AtomicU64::new(0),
@@ -149,6 +189,12 @@ impl Reach {
         self.inner.reading.subscribe()
     }
 
+    /// Detailed connection standing (`Available`, `Interrupted`,
+    /// `Reconnecting`, `Unreachable`), now and on every change.
+    pub fn standing(&self) -> watch::Receiver<ConnectionStanding> {
+        self.inner.standing.subscribe()
+    }
+
     /// The side too old for the other, where the Remote and the phone can
     /// no longer work together, now and on every change: what every screen
     /// of the Remote's shows the side to update by.
@@ -158,7 +204,7 @@ impl Reach {
 
     /// What the Remote last answered says of whether it and the phone work
     /// together.
-    fn found_behind(&self, behind: Option<Behind>) {
+    pub(crate) fn found_behind(&self, behind: Option<Behind>) {
         self.inner.behind.send_if_modified(|held| {
             let changed = *held != behind;
             *held = behind;
@@ -168,16 +214,25 @@ impl Reach {
 
     /// Something asked of the Remote was answered.
     pub fn answered(&self) {
+        self.inner.answered_once.store(true, Ordering::Release);
         self.inner.answers.fetch_add(1, Ordering::AcqRel);
-        self.inner.end(None);
+        self.inner.end(ConnectionStanding::Available);
         self.inner.noted.notify_waiters();
     }
 
     /// Every way to the Remote failed, as `why` says.
     pub fn unreached(&self, why: Unreached) {
         self.inner.failures.fetch_add(1, Ordering::AcqRel);
-        self.inner.end(Some(why));
+        self.inner.end(ConnectionStanding::Unreachable(why));
         self.inner.noted.notify_waiters();
+    }
+
+    pub(crate) fn begin_check(&self) {
+        self.inner.checks_begun.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn end_check(&self) {
+        self.inner.checks_ended.fetch_add(1, Ordering::AcqRel);
     }
 
     /// What a request sent now is told apart by: how many checks had ended
@@ -228,21 +283,51 @@ impl Reach {
     /// The Remote is being reached anew: it holds its reading until it
     /// answers, or every way fails, or the hold is out with neither, when it
     /// reads Unreachable. Reached anew while it is already, it waits on the
-    /// one hold.
+    /// one hold (never extending deadlines).
     pub fn settle(&self) {
+        self.start_interruption(false);
+    }
+
+    /// Starts the interruption clock immediately (ADR-0123): if the Remote has
+    /// previously answered and is currently `Available`, transitions to
+    /// `Interrupted` immediately (freezing stale controls quietly), then
+    /// `Reconnecting` at `reconnecting_after` (1 s), then `Unreachable` at
+    /// `hold` (3 s). Coalesced calls while already interrupted NEVER extend
+    /// deadlines.
+    pub fn begin_interruption(&self) {
+        self.start_interruption(true);
+    }
+
+    fn start_interruption(&self, mark_interrupted: bool) {
         let mut settling = self.inner.lock();
         if settling.is_some() {
             return;
         }
+        let current = *self.inner.standing.borrow();
+        if matches!(current, ConnectionStanding::Unreachable(_)) {
+            return;
+        }
+        if mark_interrupted && self.inner.answered_once.load(Ordering::Acquire) {
+            self.inner.set_standing(ConnectionStanding::Interrupted);
+        }
         let inner = Arc::downgrade(&self.inner);
+        let reconnecting_after = self.inner.reconnecting_after;
         let hold = self.inner.hold;
         let timer = self.inner.runtime.spawn(async move {
-            tokio::time::sleep(hold).await;
-            // Ending it aborts this very timer, which has nothing left to
-            // wait on.
+            if reconnecting_after < hold {
+                tokio::time::sleep(reconnecting_after).await;
+                if let Some(inner) = Weak::upgrade(&inner) {
+                    inner.set_standing_if_not_unreachable(ConnectionStanding::Reconnecting);
+                } else {
+                    return;
+                }
+                tokio::time::sleep(hold - reconnecting_after).await;
+            } else {
+                tokio::time::sleep(hold).await;
+            }
             if let Some(inner) = Weak::upgrade(&inner) {
                 let why = inner.network.unreached();
-                inner.end(Some(why));
+                inner.end(ConnectionStanding::Unreachable(why));
             }
         });
         *settling = Some(Settling { timer });
@@ -256,14 +341,31 @@ impl ReachInner {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Ends any reaching anew, with the Remote reading as `unreached` says.
-    fn end(&self, unreached: Reading) {
-        drop(self.lock().take());
+    fn set_standing(&self, next: ConnectionStanding) {
+        self.standing.send_if_modified(|current| {
+            let changed = *current != next;
+            *current = next;
+            changed
+        });
+        let unreached = next.unreached();
         self.reading.send_if_modified(|reading| {
             let changed = *reading != unreached;
             *reading = unreached;
             changed
         });
+    }
+
+    fn set_standing_if_not_unreachable(&self, next: ConnectionStanding) {
+        let current = *self.standing.borrow();
+        if !matches!(current, ConnectionStanding::Unreachable(_)) {
+            self.set_standing(next);
+        }
+    }
+
+    /// Ends any reaching anew, with the Remote standing as `standing` says.
+    fn end(&self, standing: ConnectionStanding) {
+        drop(self.lock().take());
+        self.set_standing(standing);
     }
 }
 
@@ -483,7 +585,12 @@ mod tests {
     }
 
     fn reach(network: &Network) -> Reach {
-        Reach::new(Handle::current(), HOLD, network.clone())
+        Reach::new(
+            Handle::current(),
+            Duration::from_secs(1),
+            HOLD,
+            network.clone(),
+        )
     }
 
     fn unreached(reach: &Reach) -> Option<Unreached> {
@@ -630,6 +737,95 @@ mod tests {
         reach.settle();
         tokio::time::sleep(HOLD * 2).await;
         assert_eq!(unreached(&reach), Some(Unreached::NoNetwork));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interruption_clock_transitions_quietly_then_reconnecting_then_unreachable_without_extending_deadlines()
+     {
+        let network = Network::default();
+        let reach = Reach::new(
+            Handle::current(),
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+            network,
+        );
+        // Mark that the Remote has answered once so interruption enters quiet
+        // `Interrupted` immediately (cold start never flashes interrupted).
+        reach.answered();
+        assert_eq!(*reach.standing().borrow(), ConnectionStanding::Available);
+
+        reach.begin_interruption();
+        assert_eq!(*reach.standing().borrow(), ConnectionStanding::Interrupted);
+        assert_eq!(unreached(&reach), None);
+
+        // Coalesced interruption events at 400 ms and 800 ms must NEVER extend
+        // either the 1 s Reconnecting deadline or the 3 s Unreachable deadline.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        reach.begin_interruption();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        reach.settle();
+        assert_eq!(
+            *reach.standing().borrow(),
+            ConnectionStanding::Interrupted,
+            "still quiet before 1 s"
+        );
+
+        tokio::time::sleep(Duration::from_millis(201)).await;
+        assert_eq!(
+            *reach.standing().borrow(),
+            ConnectionStanding::Reconnecting,
+            "shows Reconnecting right after 1 s without deadline extension"
+        );
+        assert_eq!(unreached(&reach), None);
+
+        // More coalesced triggers while Reconnecting must not extend the 3 s deadline.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        reach.begin_interruption();
+        assert_eq!(
+            *reach.standing().borrow(),
+            ConnectionStanding::Reconnecting,
+            "still Reconnecting before 3 s"
+        );
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            *reach.standing().borrow(),
+            ConnectionStanding::Unreachable(Unreached::NoWay),
+            "becomes Unreachable at 3 s without deadline extension"
+        );
+        assert_eq!(unreached(&reach), Some(Unreached::NoWay));
+
+        // Answering restores silently.
+        reach.answered();
+        assert_eq!(*reach.standing().borrow(), ConnectionStanding::Available);
+        assert_eq!(unreached(&reach), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn definitive_failure_acts_immediately_without_waiting_out_interruption_clock() {
+        let network = Network::default();
+        let reach = Reach::new(
+            Handle::current(),
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+            network,
+        );
+        reach.answered();
+        reach.begin_interruption();
+        assert_eq!(*reach.standing().borrow(), ConnectionStanding::Interrupted);
+
+        // Definitive failure transitions to Unreachable immediately.
+        reach.unreached(Unreached::NoWay);
+        assert_eq!(
+            *reach.standing().borrow(),
+            ConnectionStanding::Unreachable(Unreached::NoWay)
+        );
+        // Advancing past 1 s must not regress Unreachable back to Reconnecting.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            *reach.standing().borrow(),
+            ConnectionStanding::Unreachable(Unreached::NoWay)
+        );
     }
 
     fn direct(address: &str) -> Way {

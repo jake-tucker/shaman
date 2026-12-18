@@ -462,7 +462,7 @@ pub(crate) fn frame_of(
 ) -> SessionFrame {
     let stepped_back = gone.is_some_and(|gone| gone.stepped_back);
     let gone = gone.map(|gone| gone.why.clone());
-    let unreachable = cut.is_some();
+    let stale = cut.is_some();
     let Some(listed) = listed else {
         return SessionFrame {
             title: String::new(),
@@ -573,22 +573,28 @@ pub(crate) fn frame_of(
         }
         .to_owned(),
         queue: (working && !queues).then(|| QUEUE_FOR_AFTER.to_owned()),
-        unreachable: cut.map(|cut| cut_line(cut, listed)),
+        unreachable: cut.and_then(|cut| cut_line(cut, listed)),
         note: local.note.clone(),
-        can_send: cut.is_none() && above.is_none(),
-        above_ceiling: above.clone().map(CeilingBanner::from),
+        can_send: !stale && above.is_none(),
+        above_ceiling: above.clone().map(|above| {
+            let mut banner = CeilingBanner::from(above);
+            if stale {
+                banner.lower = None;
+            }
+            banner
+        }),
     });
     let standing = snapshot.map_or(Standing::None, |snapshot| {
         // Nor does one present itself where this phone may not answer it.
-        intervention::standing(snapshot, &local.dismissed, unreachable || !operates)
+        intervention::standing(snapshot, &local.dismissed, stale || !operates)
     });
-    let stops_work = operates && (!subagent || tree.stoppable);
+    let stops_work = operates && !stale && (!subagent || tree.stoppable);
     let bar_of = |snapshot: &SessionSnapshot| bar(snapshot, stops_work);
     // A Subagent's Intervention never presents itself here: it marks the bar,
     // once the Session's own has been answered or swiped away.
     let beneath = || {
         snapshot
-            .and_then(|snapshot| subagents_waiting(snapshot, tree, reaching, unreachable))
+            .and_then(|snapshot| subagents_waiting(snapshot, tree, reaching, stale))
             .map(|(words, opens)| waiting(opens, &words, stops_work))
     };
     let (bar, intervention) = match standing {
@@ -609,18 +615,18 @@ pub(crate) fn frame_of(
     };
     // Delegations queued behind a Subagent's work are said on its bar.
     let delegations = queued_words(snapshot.map_or(0, |snapshot| snapshot.queued_delegations));
-    let refreshing = cut == Some(Cut::Refreshing);
     let bar = bar.map(|bar| Bar {
         words: match &delegations {
             None => bar.words,
             Some(queued) => format!("{} · {queued}", bar.words),
         },
-        // While refreshing a single stalled stream, freeze elapsed time so
-        // stale timers do not keep ticking and disable Stop until a fresh
-        // snapshot arrives (ADR-0123, Spec #1168, #1187).
-        since: bar.since.filter(|_| !refreshing),
+        // While session state is stale (interrupted, reconnecting, unreachable,
+        // incompatible, or refreshing a stalled stream), freeze elapsed time
+        // and disable Stop until a fresh snapshot and grant allow them
+        // (ADR-0123, Spec #1168, #1187, #1188).
+        since: bar.since.filter(|_| !stale),
         // Nor are its Watches stopped where it may not be worked with.
-        stop: bar.stop.filter(|_| operates && !refreshing),
+        stop: bar.stop.filter(|_| operates && !stale),
         ..bar
     });
     SessionFrame {
@@ -634,13 +640,14 @@ pub(crate) fn frame_of(
         bar,
         composer,
         // One not read says why where its conversation would be, and a
-        // Subagent's takes no Prompt, so it says only that it is stale or
-        // refreshing.
+        // Subagent's takes no Prompt, so it says only that it is stale,
+        // reconnecting, or refreshing.
         withheld: if subagent {
-            if refreshing {
-                Some(cut_line(Cut::Refreshing, listed))
-            } else {
-                listed.access.why_stale().filter(|_| snapshot.is_some())
+            match cut {
+                Some(Cut::Refreshing | Cut::Reconnecting) => {
+                    cut.and_then(|cut| cut_line(cut, listed))
+                }
+                _ => listed.access.why_stale().filter(|_| snapshot.is_some()),
             }
         } else if operates {
             None
@@ -651,13 +658,13 @@ pub(crate) fn frame_of(
             snapshot,
             local,
             steers && above.is_none(),
-            operates && !refreshing,
+            operates && !stale,
         ),
         intervention,
         tree: tree.button.clone(),
         watch_controls: snapshot
             .filter(|snapshot| {
-                !unreachable
+                !stale
                     && !subagent
                     && listed.access.reads()
                     && !listed
@@ -710,8 +717,8 @@ fn withheld_line(
     snapshot: Option<&SessionSnapshot>,
     cut: Option<Cut>,
 ) -> Option<String> {
-    if let Some(cut) = cut {
-        return Some(cut_line(cut, listed));
+    if let Some(line) = cut.and_then(|cut| cut_line(cut, listed)) {
+        return Some(line);
     }
     if listed.access.reads() {
         return listed.access.why_not_operated();
@@ -810,12 +817,12 @@ fn provisional_frame(
             }
             .to_owned(),
             queue: None,
-            unreachable: cut.map(|cut| cut_line(cut, listed)),
+            unreachable: cut.and_then(|cut| cut_line(cut, listed)),
             note: local.note.clone(),
             above_ceiling: None,
             can_send: !starting && cut.is_none(),
         }),
-        withheld: withheld.map(|words| cut.map_or(words, |cut| cut_line(cut, listed))),
+        withheld: withheld.map(|words| cut.and_then(|cut| cut_line(cut, listed)).unwrap_or(words)),
         queued: Vec::new(),
         intervention: None,
         waiting: Vec::new(),
@@ -968,6 +975,13 @@ pub(crate) const GONE_REMOTE: &str =
 /// Why nothing sent from an open Session's screen goes anywhere for now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cut {
+    /// Connection interrupted (< 1 s) or awaiting a fresh authoritative wake
+    /// snapshot: silent stale state (no banner yet, stale controls disabled
+    /// immediately).
+    Interrupted,
+    /// Connection interrupted >= 1 s without usable progress yet: subdued
+    /// `"Reconnecting"` indication.
+    Reconnecting,
     /// Its Origin is Unreachable.
     Unreachable,
     /// Its Origin and the phone no longer work together, until the side
@@ -979,15 +993,18 @@ pub(crate) enum Cut {
 }
 
 /// Said above the composer while `cut` keeps the Session apart, naming its
-/// Origin where the phone names Origins at all.
-fn cut_line(cut: Cut, listed: &Listed) -> String {
+/// Origin where the phone names Origins at all. Returns `None` during the
+/// brief (< 1 s) silent handoff window.
+fn cut_line(cut: Cut, listed: &Listed) -> Option<String> {
     let named = listed.origin.as_deref().unwrap_or("The server");
     match cut {
-        Cut::Unreachable => {
-            format!("{named} is unreachable. Nothing sent goes anywhere until it answers.")
-        }
-        Cut::Behind(behind) => behind.composer_line(named),
-        Cut::Refreshing => "Refreshing session".to_owned(),
+        Cut::Interrupted => None,
+        Cut::Reconnecting => Some("Reconnecting".to_owned()),
+        Cut::Unreachable => Some(format!(
+            "{named} is unreachable. Nothing sent goes anywhere until it answers."
+        )),
+        Cut::Behind(behind) => Some(behind.composer_line(named)),
+        Cut::Refreshing => Some("Refreshing session".to_owned()),
     }
 }
 

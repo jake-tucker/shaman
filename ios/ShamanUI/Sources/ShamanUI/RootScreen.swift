@@ -54,6 +54,7 @@ public struct RootScreen: View {
     }
     // One screen of the window shows it beneath its bar, by `noticeBanner`, as the columns say which.
     .environment(held.notices(handingBack: handingBack))
+    .background(WindowSceneBinder { sceneId in core.bindScene(sceneId) })
     .task { await held.notices(handingBack: handingBack).follow() }
     .task {
       invite = held.launched.invite
@@ -127,6 +128,41 @@ public struct RootScreen: View {
   /// What this window was asked at launch to show, claimed as its root's first task runs: everything where it is the
   /// first window whose root's task runs, and nothing otherwise.
   private(set) lazy var launched = launch.claimed()
+}
+
+/// Reports the enclosing `UIWindowScene`'s stable identifier to the window core as soon as the view attaches to a
+/// window, so per-scene foreground state governs visible-session tracking for that window (ADR-0123).
+private struct WindowSceneBinder: UIViewRepresentable {
+  let onBind: @MainActor (String) -> Void
+
+  func makeUIView(context: Context) -> ObservingView {
+    let view = ObservingView()
+    view.onBind = onBind
+    return view
+  }
+
+  func updateUIView(_ uiView: ObservingView, context: Context) {
+    uiView.onBind = onBind
+    uiView.reportSceneIfAttached()
+  }
+
+  final class ObservingView: UIView {
+    var onBind: (@MainActor (String) -> Void)?
+    private var lastSceneId: String?
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      reportSceneIfAttached()
+    }
+
+    func reportSceneIfAttached() {
+      guard let scene = window?.windowScene else { return }
+      let id = ScenePhases.sceneId(for: scene)
+      guard id != lastSceneId else { return }
+      lastSceneId = id
+      onBind?(id)
+    }
+  }
 }
 
 #if DEBUG

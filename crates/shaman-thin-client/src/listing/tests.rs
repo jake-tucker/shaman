@@ -561,6 +561,8 @@ pub(crate) fn listings(runtime: &tokio::runtime::Runtime) -> (Listings, tempfile
         SETTLE_AFTER,
         Duration::from_secs(3),
         crate::drafts::Drafts::default(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
+        crate::recovery::RecoveryTimings::default(),
     );
     (listings, directory)
 }
@@ -617,6 +619,8 @@ fn a_session_left_alone_settles_onto_the_shelf_as_it_comes_to_be() {
         Duration::from_millis(100),
         Duration::from_secs(3),
         crate::drafts::Drafts::default(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
+        crate::recovery::RecoveryTimings::default(),
     );
     let view = listings.view();
     let now = SessionTimestamp::now();
@@ -673,6 +677,7 @@ fn asking(
     runtime.spawn(ask_for_listings(
         commands,
         transport.try_now(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
         wanted.clone(),
         "desk".to_owned(),
         move |sessions, _| taken.send(sessions).is_ok(),
@@ -812,10 +817,13 @@ fn a_catalog_refused_for_what_the_grant_does_not_explain_stands_in_the_servers_w
         SessionCommands::new(transport.clone(), listings.shared.timings),
         Reach::new(
             runtime.handle().clone(),
+            Duration::from_secs(1),
             Duration::from_secs(3),
             Network::default(),
         ),
         TryNow::never(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
+        None,
         Remote {
             name: "desk".to_owned(),
             fingerprint: "desk-key".to_owned(),
@@ -1689,6 +1697,7 @@ async fn what_a_new_session_would_get_is_asked_each_time_it_is_wanted_and_again_
     let asker = tokio::spawn(ask_when_wanted(
         wanted.clone(),
         TryNow::never(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
         SessionCommandTimings {
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(5),
@@ -1743,6 +1752,7 @@ async fn what_the_landing_shows_is_not_asked_again_once_refused_until_it_is_want
     let asker = tokio::spawn(ask_when_wanted(
         wanted.clone(),
         TryNow::never(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
         SessionCommandTimings {
             initial_recovery_backoff: Duration::from_millis(1),
             max_recovery_backoff: Duration::from_millis(1),
@@ -2002,6 +2012,7 @@ fn a_change_a_newer_servers_catalog_sent_is_passed_over_and_the_remote_said_newe
     let commands = SessionCommands::new(transport.clone(), listings.shared.timings);
     let reach = Reach::new(
         runtime.handle().clone(),
+        Duration::from_secs(1),
         Duration::from_secs(3),
         Network::default(),
     );
@@ -2010,6 +2021,8 @@ fn a_change_a_newer_servers_catalog_sent_is_passed_over_and_the_remote_said_newe
         commands,
         reach,
         TryNow::never(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
+        None,
         Remote {
             name: "desk".to_owned(),
             fingerprint: "desk-key".to_owned(),
@@ -2123,6 +2136,8 @@ fn a_remotes_paths_are_named_by_its_spelling_only_once_it_has_said_how_it_spells
         Duration::from_millis(100),
         Duration::from_secs(3),
         crate::drafts::Drafts::default(),
+        Arc::new(crate::recovery::DeviceVisibility::new()),
+        crate::recovery::RecoveryTimings::default(),
     );
     let windows = WorkspacePaths {
         home: None,

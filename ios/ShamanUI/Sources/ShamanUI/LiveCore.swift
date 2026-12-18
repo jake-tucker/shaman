@@ -89,6 +89,14 @@ public final class LiveCore: DeviceCore {
     client.leftFront()
   }
 
+  public func reportSceneState(_ sceneId: String, state: AppSceneState) {
+    client.reportSceneState(sceneId: sceneId, state: state)
+  }
+
+  public func backgroundTimeExpired() {
+    client.backgroundTimeExpired()
+  }
+
   public func networkPathUpdated(_ update: NetworkPathUpdate) {
     client.networkPathUpdated(update: update)
   }
@@ -194,6 +202,14 @@ final class LiveWindow: WindowCore {
 
   public func setListingOpenSession(_ session: String?) {
     window.setListingOpenSession(session: session)
+  }
+
+  public func bindScene(_ sceneId: String) {
+    window.bindScene(sceneId: sceneId)
+  }
+
+  public func setVisibleSession(_ session: String?) {
+    window.setVisibleSession(session: session)
   }
 
   public func showMoreSettled() {

@@ -320,6 +320,35 @@ private enum SyntheticVector1 {
 
 // MARK: - Multi-Window, Lifecycle, Wake, VPN, Permission, Retry, and Stale-Callback Tests
 
+private func makePathUpdate(
+  generation: UInt64 = 0,
+  hasPath: Bool = true,
+  interfaceSignature: String = "en0:14:wifi",
+  interfaces: [NetworkInterface] = [
+    NetworkInterface(index: 14, name: "en0", kind: .wifi, isVpn: false)
+  ],
+  gateways: [String] = ["192.168.10.1"],
+  supportsIpv4: Bool = true,
+  supportsIpv6: Bool = true,
+  hasVpn: Bool = false,
+  isExpensive: Bool = false,
+  isConstrained: Bool = false,
+  unsatisfiedReason: NetworkUnsatisfiedReason = .none
+) -> NetworkPathUpdate {
+  NetworkPathUpdate(
+    generation: generation,
+    hasPath: hasPath,
+    interfaceSignature: interfaceSignature,
+    interfaces: hasPath ? interfaces : [],
+    gateways: hasPath ? gateways : [],
+    supportsIpv4: hasPath ? supportsIpv4 : false,
+    supportsIpv6: hasPath ? supportsIpv6 : false,
+    hasVpn: hasPath ? hasVpn : false,
+    isExpensive: isExpensive,
+    isConstrained: isConstrained,
+    unsatisfiedReason: unsatisfiedReason)
+}
+
 @Suite @MainActor struct LanDiscoveryCoordinatorTests {
   @Test func twoWindowsShareOneBrowserAndStopOnlyOnLastBackgroundTransition() async throws {
     let core = FakeCore(.paired)
@@ -427,7 +456,7 @@ private enum SyntheticVector1 {
 
     core.cameToFront()
     _ = core.setLanDiscoveryStagedEnabled(true)
-    let wifiUpdate = NetworkPathUpdate(hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false)
+    let wifiUpdate = makePathUpdate(generation: 1)
     pathContinuation.yield(wifiUpdate)
     try await until { browserFactory.startCount == 1 && coordinator.isBrowsing }
     let browser1 = try #require(browserFactory.latest)
@@ -460,7 +489,14 @@ private enum SyntheticVector1 {
 
     // VPN toggle while connectivity stays satisfied bumps generation and restarts browser.
     pathContinuation.yield(
-      NetworkPathUpdate(hasPath: true, interfaceSignature: "en0:14:wifi,utun3:22:other", hasVpn: true))
+      makePathUpdate(
+        generation: 2,
+        interfaceSignature: "en0:14:wifi,utun3:22:other",
+        interfaces: [
+          NetworkInterface(index: 14, name: "en0", kind: .wifi, isVpn: false),
+          NetworkInterface(index: 22, name: "utun3", kind: .other, isVpn: true),
+        ],
+        hasVpn: true))
     try await until {
       browserFactory.startCount == 3
         && browser2.cancelled.load(ordering: .acquiring)
@@ -469,12 +505,58 @@ private enum SyntheticVector1 {
     let browser3 = try #require(browserFactory.latest)
 
     // Losing network stops browsing immediately.
-    pathContinuation.yield(NetworkPathUpdate(hasPath: false, interfaceSignature: "", hasVpn: false))
+    pathContinuation.yield(
+      makePathUpdate(
+        generation: 3, hasPath: false, interfaceSignature: "", unsatisfiedReason: .notAvailable))
     try await until { !coordinator.isBrowsing && browser3.cancelled.load(ordering: .acquiring) }
 
     // Regaining network restarts with a new generation.
-    pathContinuation.yield(wifiUpdate)
+    pathContinuation.yield(makePathUpdate(generation: 4))
     try await until { browserFactory.startCount == 4 && coordinator.isBrowsing }
+  }
+
+  @Test func typedPathGenerationFencingVpnLossLowDataModeAndPolicyFailure() async throws {
+    let core = FakeCore(.paired)
+    core.cameToFront()
+
+    // Baseline satisfied Wi-Fi + VPN at generation 5.
+    core.networkPathUpdated(
+      makePathUpdate(
+        generation: 5,
+        interfaceSignature: "en0:14:wifi,utun3:22:other",
+        interfaces: [
+          NetworkInterface(index: 14, name: "en0", kind: .wifi, isVpn: false),
+          NetworkInterface(index: 22, name: "utun3", kind: .other, isVpn: true),
+        ],
+        hasVpn: true))
+    let genAfterBaseline = core.lanDiscoveryDirective().browseGeneration
+
+    // Stale generation (4 < 5) is completely ignored.
+    core.networkPathUpdated(makePathUpdate(generation: 4, hasPath: false, interfaceSignature: ""))
+    #expect(core.lanDiscoveryDirective().browseGeneration == genAfterBaseline)
+    #expect(core.lanDiscoveryDirective().shouldBrowse)
+
+    // VPN loss while still satisfied on en0 bumps generation!
+    core.networkPathUpdated(makePathUpdate(generation: 6, hasVpn: false))
+    let genAfterVpnLoss = core.lanDiscoveryDirective().browseGeneration
+    #expect(genAfterVpnLoss > genAfterBaseline)
+
+    // Low Data Mode toggle alone (`isConstrained: true`) does not falsely tear down browsing.
+    core.networkPathUpdated(makePathUpdate(generation: 7, hasVpn: false, isConstrained: true))
+    #expect(core.lanDiscoveryDirective().browseGeneration == genAfterVpnLoss)
+
+    // IP family change (IPv4 lost) bumps generation.
+    core.networkPathUpdated(
+      makePathUpdate(generation: 8, supportsIpv4: false, hasVpn: false, isConstrained: true))
+    let genAfterFamily = core.lanDiscoveryDirective().browseGeneration
+    #expect(genAfterFamily > genAfterVpnLoss)
+
+    // Policy failure `.localNetworkDenied` marks permission denied and stops browsing.
+    core.networkPathUpdated(
+      makePathUpdate(
+        generation: 9, hasPath: false, interfaceSignature: "", unsatisfiedReason: .localNetworkDenied))
+    #expect(core.lanDiscoveryDirective().permission == .denied)
+    #expect(!core.lanDiscoveryDirective().shouldBrowse)
   }
 
   @Test func confirmedPermissionDenialStopsWorkFencesStaleDirectivesAndRecoversAfterReturn() async throws {
@@ -835,7 +917,7 @@ private enum SyntheticVector1 {
     #expect(!persistedRemotes.contains("fd00:10::55"))
 
     // 6. Identical NetworkPathUpdate does NOT bump generation; changed VPN update DOES.
-    let wifiPath = NetworkPathUpdate(hasPath: true, interfaceSignature: "en0:14:wifi", hasVpn: false)
+    let wifiPath = makePathUpdate(generation: 1)
     core.networkPathUpdated(wifiPath)
     let genAfterFirstPath = core.lanDiscoveryDirective().browseGeneration
     core.networkPathUpdated(wifiPath)

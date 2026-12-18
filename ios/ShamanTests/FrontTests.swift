@@ -29,7 +29,7 @@ import UIKit
     #expect(told == [.came, .left, .came, .left], "a scene that goes holds the front no longer")
   }
 
-  @Test func theFollowersCoreIsToldTheAppCameToTheFrontAndLeftIt() throws {
+  @Test func theFollowersCoreIsToldTypedSceneStatesAndIgnoresOverlays() throws {
     let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
     let center = NotificationCenter()
     let core = FakeCore(.paired)
@@ -38,8 +38,14 @@ import UIKit
       follower.follow(core)
       center.post(name: UIScene.didActivateNotification, object: scene)
       #expect(core.toldOfFront.withLock { $0 } == [true])
+      // System overlay (willDeactivate -> didActivate) stays foreground without firing leftFront or a second cameToFront.
+      center.post(name: UIScene.willDeactivateNotification, object: scene)
+      center.post(name: UIScene.didActivateNotification, object: scene)
+      #expect(core.toldOfFront.withLock { $0 } == [true], "overlay alone does not count")
       center.post(name: UIScene.didEnterBackgroundNotification, object: scene)
       #expect(core.toldOfFront.withLock { $0 } == [true, false], "before UIKit goes on")
+      let reported = core.reportedSceneStates.withLock { $0.map(\.1) }
+      #expect(reported == [.foregroundActive, .foregroundInactive, .foregroundActive, .background])
     }
   }
 

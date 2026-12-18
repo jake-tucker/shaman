@@ -68,7 +68,11 @@ use crate::{
     drafts::Drafts,
     notices::Notices,
     providers::{Providers, UNCATALOGUED},
-    reach::{self, Network, Reach, Reaching, Reading, Unreached},
+    reach::{self, ConnectionStanding, Network, Reach, Reaching, Reading, Unreached},
+    recovery::{
+        DeviceVisibility, RecoveryTimings, RecoveryTriggerKind, RemoteRecovery,
+        wake_with_visible_priority,
+    },
     relays::{self, LoginOffer, RelayHint, Relays},
     tree::{Paired, Pairings},
 };
@@ -1293,6 +1297,10 @@ struct Shared {
     timings: SessionCommandTimings,
     /// Whether the phone has a network path at all.
     network: Network,
+    /// Shared device-wide foreground/background & visible session tracker.
+    visibility: Arc<DeviceVisibility>,
+    /// Injectable per-remote recovery timings (promote, reconnecting, backoff).
+    recovery_timings: RecoveryTimings,
     /// How long a Remote reached anew goes unanswered before it reads
     /// Unreachable.
     hold: Duration,
@@ -1352,6 +1360,11 @@ struct Followed {
     transport: Arc<PairingTransport>,
     /// Whether it answers, as what is asked of it over `commands` finds.
     reach: Reach,
+    /// Single coalesced per-remote recovery coordinator shared across windows.
+    recovery: Option<RemoteRecovery>,
+    /// Fallback snapshot refresh channel when `recovery` is absent (unit test
+    /// fixtures using `hold_over`).
+    snapshot_refresh_fallback: watch::Sender<u64>,
     commands: SessionCommands,
     /// Told to ask the Remote again which Agent a new Session would get.
     agent_wanted: Arc<Notify>,
@@ -1379,6 +1392,7 @@ impl Listings {
     /// Pairing on `runtime`, its readers waiting as `timings` say, a Session
     /// settling once left alone for `settle_after`, and a Remote reached
     /// anew reading Unreachable once unanswered for `hold`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: Handle,
         redeemer: Redeemer,
@@ -1387,6 +1401,8 @@ impl Listings {
         settle_after: Duration,
         hold: Duration,
         drafts: Drafts,
+        visibility: Arc<DeviceVisibility>,
+        recovery_timings: RecoveryTimings,
     ) -> Self {
         let pairings = watch::Sender::new(Pairings::default());
         let notices = Notices::new(pairings.subscribe());
@@ -1396,6 +1412,8 @@ impl Listings {
             relays,
             timings,
             network: Network::default(),
+            visibility,
+            recovery_timings,
             hold,
             settle_after,
             counted: AtomicU64::new(0),
@@ -1541,11 +1559,37 @@ impl Listings {
         shared.render();
     }
 
+    /// Triggers recovery across every followed Remote, coalescing onto any
+    /// in-flight round per Remote without overlapping or extending deadlines.
+    pub fn trigger_all(&self, kind: RecoveryTriggerKind) {
+        let recoveries = self.shared.recoveries();
+        for (_, recovery) in recoveries {
+            recovery.trigger(kind);
+        }
+    }
+
+    /// Runs genuine-return / wake recovery with visible-session priority:
+    /// Remotes currently showing a visible session in a foreground window are
+    /// validated/replaced and their visible sessions refreshed from
+    /// authoritative snapshots FIRST, before idle Remotes.
+    pub async fn wake_with_priority(&self, priority_budget: Duration) {
+        let recoveries = self.shared.recoveries();
+        wake_with_visible_priority(recoveries, &self.shared.visibility, priority_budget).await;
+    }
+
     /// Checks every Remote followed, as the app comes to the front or the
     /// network path changes: each reached anew, its readers told to try now,
     /// and its connections asked something cheap within `deadline`, what
     /// does not answer given up and redialled at once.
     pub async fn check(&self, deadline: Duration) {
+        let recoveries = self.shared.recoveries();
+        if !recoveries.is_empty() {
+            futures_util::future::join_all(recoveries.iter().map(|(_, recovery)| {
+                recovery.trigger_and_wait(RecoveryTriggerKind::PathOrSuspect, deadline)
+            }))
+            .await;
+            return;
+        }
         let held = self.shared.reached();
         let redeemer = &self.shared.redeemer;
         futures_util::future::join_all(held.iter().map(|(name, transport, reach)| {
@@ -1635,12 +1679,13 @@ impl Listings {
                         followed.answered.name.clone(),
                         followed.transport.clone(),
                         followed.reach.clone(),
+                        followed.recovery.clone(),
                         followed.answered.behind.map(|_| followed.commands.clone()),
                     )
                 });
             (state.remotes.len() > 1, held)
         };
-        let (name, transport, reach, behind) = held.ok_or_else(|| ActError::Gone {
+        let (name, transport, reach, recovery, behind) = held.ok_or_else(|| ActError::Gone {
             message: "This phone is no longer paired with that server".to_owned(),
         })?;
         if let Some(commands) = behind {
@@ -1664,12 +1709,19 @@ impl Listings {
                 message: "This phone has no network connection".to_owned(),
             });
         }
-        // What fails for the check's own doing is excused and never counted,
-        // so a failure counted since is every way failing.
+        // Explicit user retry bypasses any active retry backoff immediately
+        // through the single coalesced per-remote recovery coordinator.
         let since = reach.noted();
-        let checked =
-            reach::check(&self.shared.redeemer, &name, &transport, &reach, deadline).await;
-        let answered = checked.answered > 0 || reach.answers_after(since).await;
+        let answered = if let Some(recovery) = recovery {
+            recovery
+                .trigger_and_wait(RecoveryTriggerKind::ExplicitRetry, deadline)
+                .await
+                || reach.answers_after(since).await
+        } else {
+            let checked =
+                reach::check(&self.shared.redeemer, &name, &transport, &reach, deadline).await;
+            checked.answered > 0 || reach.answers_after(since).await
+        };
         if answered {
             return Ok(());
         }
@@ -1968,12 +2020,19 @@ impl Listings {
             .flatten()
             .find(|session| session.id() == session_id);
         let summary = item.and_then(SessionListItem::readable);
+        let snapshot_refresh = followed.recovery.as_ref().map_or_else(
+            || followed.snapshot_refresh_fallback.subscribe(),
+            RemoteRecovery::snapshot_refresh,
+        );
         Some(Opening {
             session_id,
             commands: followed.commands.clone(),
             try_now: followed.transport.try_now(),
-            unreachable: followed.reach.reading(),
+            standing: followed.reach.standing(),
             behind: followed.reach.behind(),
+            snapshot_refresh,
+            visibility: Arc::clone(&self.shared.visibility),
+            recovery: followed.recovery.clone(),
             listed: Listed {
                 remote: remote.name.clone(),
                 origin: origin_named.then(|| remote.name.clone()),
@@ -2131,12 +2190,20 @@ pub(crate) struct Opening {
     pub session_id: SessionId,
     pub commands: SessionCommands,
     pub try_now: TryNow,
-    /// Whether its Remote reads Unreachable, and why, now and on every
-    /// change: the one reading the listing shows it by.
-    pub unreachable: watch::Receiver<Reading>,
+    /// Connection standing of this Session's Remote (`Available`,
+    /// `Interrupted`, `Reconnecting`, `Unreachable`), now and on every change.
+    pub standing: watch::Receiver<ConnectionStanding>,
     /// The side too old for the other, where its Remote and the phone can no
     /// longer work together, now and on every change.
     pub behind: watch::Receiver<Option<Behind>>,
+    /// Fired on genuine return / wake so visible Sessions refresh from fresh
+    /// authoritative snapshots even if a surviving connection answered health.
+    pub snapshot_refresh: watch::Receiver<u64>,
+    /// Shared foreground/background tracker so dropped streams pause retries
+    /// while backgrounded.
+    pub visibility: Arc<DeviceVisibility>,
+    /// Single per-remote recovery coordinator shared across windows.
+    pub recovery: Option<RemoteRecovery>,
     pub listed: Listed,
 }
 
@@ -2222,6 +2289,7 @@ impl Listings {
         ));
         let reach = Reach::new(
             self.shared.runtime.clone(),
+            self.shared.recovery_timings.reconnecting_after,
             self.shared.hold,
             self.shared.network.clone(),
         );
@@ -2235,6 +2303,8 @@ impl Listings {
             generation: 0,
             transport,
             reach,
+            recovery: None,
+            snapshot_refresh_fallback: watch::Sender::new(0),
             commands: SessionCommands::new(reaching, self.shared.timings),
             agent_wanted: Arc::new(Notify::new()),
             landing_paths: Arc::default(),
@@ -2290,6 +2360,21 @@ impl Shared {
             .collect()
     }
 
+    /// The fingerprint and per-remote recovery coordinator of every followed
+    /// Remote that has one.
+    fn recoveries(&self) -> Vec<(String, RemoteRecovery)> {
+        self.lock()
+            .remotes
+            .iter()
+            .filter_map(|followed| {
+                Some((
+                    followed.answered.fingerprint.clone(),
+                    followed.recovery.clone()?,
+                ))
+            })
+            .collect()
+    }
+
     /// The name, transport and reach of every Remote followed.
     fn reached(&self) -> Vec<(String, Arc<PairingTransport>, Reach)> {
         self.lock()
@@ -2327,12 +2412,64 @@ impl Shared {
         let name = stored.remote.name.clone();
         let transport = Arc::new(PairingTransport::new(self.redeemer.clone(), name.clone()));
         let try_now = transport.try_now();
-        let reach = Reach::new(self.runtime.clone(), self.hold, self.network.clone());
+        let reach = Reach::new(
+            self.runtime.clone(),
+            self.recovery_timings.reconnecting_after,
+            self.hold,
+            self.network.clone(),
+        );
         let reaching = Arc::new(Reaching::new(
             transport.clone(),
             reach.clone(),
             self.network.clone(),
         ));
+        let is_remedy_blocked: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let weak = Arc::downgrade(self);
+            let check_name = name.clone();
+            Arc::new(move || {
+                let Some(shared) = weak.upgrade() else {
+                    return false;
+                };
+                let denied = shared.local_network_denied.load(Ordering::Acquire);
+                let state = shared.lock();
+                let Some(followed) = state.remotes.iter().find(|f| f.answered.name == check_name)
+                else {
+                    return false;
+                };
+                if followed.answered.behind.is_some() {
+                    return true;
+                }
+                if denied && followed.answered.local_only {
+                    return true;
+                }
+                if followed.answered.relay_hint.is_some()
+                    && let Ok(stored) = shared.redeemer.stored_remote(&check_name)
+                {
+                    let has_non_relay = stored.remote.ways.iter().any(|w| {
+                        !matches!(
+                            w,
+                            shaman_protocol::Way::Relay(_) | shaman_protocol::Way::Unknown
+                        )
+                    });
+                    if !has_non_relay {
+                        return true;
+                    }
+                }
+                false
+            })
+        };
+        let recovery = RemoteRecovery::spawn(
+            &self.runtime,
+            self.redeemer.clone(),
+            name.clone(),
+            stored.remote.fingerprint.clone(),
+            transport.clone(),
+            reach.clone(),
+            Arc::clone(&self.visibility),
+            self.network.clone(),
+            self.recovery_timings,
+            is_remedy_blocked,
+        );
         let commands = SessionCommands::new(reaching, self.timings);
         let wanted = Arc::new(Notify::new());
         let agent_wanted = Arc::new(Notify::new());
@@ -2352,6 +2489,8 @@ impl Shared {
             commands.clone(),
             reach.clone(),
             transport.try_now(),
+            Arc::clone(&self.visibility),
+            Some(recovery.clone()),
             Remote {
                 name: name.clone(),
                 fingerprint: stored.remote.fingerprint.clone(),
@@ -2369,6 +2508,7 @@ impl Shared {
         let agent_asker = self.runtime.spawn(ask_when_wanted(
             agent_wanted.clone(),
             transport.try_now(),
+            Arc::clone(&self.visibility),
             self.timings,
             move || {
                 let health = health.clone();
@@ -2398,6 +2538,7 @@ impl Shared {
         let resolver = self.runtime.spawn(ask_when_wanted(
             resolve_wanted.clone(),
             transport.try_now(),
+            Arc::clone(&self.visibility),
             self.timings,
             move || {
                 let commands = resolving.clone();
@@ -2463,6 +2604,7 @@ impl Shared {
         let asker = self.runtime.spawn(ask_for_listings(
             commands.clone(),
             try_now,
+            Arc::clone(&self.visibility),
             wanted,
             name.clone(),
             move |sessions, asked| {
@@ -2505,6 +2647,8 @@ impl Shared {
             generation,
             transport,
             reach,
+            recovery: Some(recovery),
+            snapshot_refresh_fallback: watch::Sender::new(0),
             commands,
             agent_wanted,
             landing_paths,
@@ -2696,11 +2840,14 @@ struct Remote {
 /// on the readers' backoff, or at once when `try_now` says, until the Remote
 /// answers there again. A change of a kind this build does not know is
 /// passed over, and the Remote said to be newer.
+#[allow(clippy::too_many_arguments)]
 async fn follow_catalog(
     shared: Weak<Shared>,
     commands: SessionCommands,
     reach: Reach,
     mut try_now: TryNow,
+    visibility: Arc<DeviceVisibility>,
+    recovery: Option<RemoteRecovery>,
     remote: Remote,
     wanted: Wanted,
 ) {
@@ -2716,6 +2863,7 @@ async fn follow_catalog(
     } = wanted;
     let (initial, max) = commands.recovery_backoff();
     let mut backoff = RecoveryBackoff::new(initial, max);
+    let mut ever_reconciled = false;
     loop {
         let mut catalog = commands.subscribe_catalog();
         let mut refused = None;
@@ -2724,6 +2872,7 @@ async fn follow_catalog(
                 // What it read of each Worktree, which the header of a
                 // Session the listing does not carry is read from.
                 SessionCatalogEvent::SessionCatalogReconciled(ref snapshot) => {
+                    ever_reconciled = true;
                     let checkouts = snapshot.checkout_states.clone();
                     if let Some(shared) = shared.upgrade() {
                         shared.change(&name, generation, |answered| {
@@ -2765,9 +2914,22 @@ async fn follow_catalog(
                     None
                 }
                 // The stream dropped: the Remote holds what it read while it
-                // is reached anew.
+                // is reached anew (only while in foreground; no background
+                // probes or retries). Only escalate to full per-remote
+                // validation/replacement once the Remote has previously
+                // answered, so an initial enrolment-only mock without a
+                // catalog endpoint does not incur unsolicited `/health` probes.
                 SessionCatalogEvent::Recovering(_) => {
-                    reach.settle();
+                    if !visibility.is_backgrounded() {
+                        if ever_reconciled {
+                            reach.begin_interruption();
+                            if let Some(recovery) = &recovery {
+                                recovery.trigger(RecoveryTriggerKind::PathOrSuspect);
+                            }
+                        } else {
+                            reach.settle();
+                        }
+                    }
                     None
                 }
                 // The stream ended for good, which, for a side too old for
@@ -2867,7 +3029,9 @@ async fn follow_catalog(
             None => return,
             Some(Refused::Behind) => try_now.heard().await,
             Some(Refused::OtherKey) => {
+                visibility.wait_foreground().await;
                 try_now.or_after(backoff.next()).await;
+                visibility.wait_foreground().await;
             }
         }
     }
@@ -2893,6 +3057,7 @@ enum Refused {
 async fn ask_when_wanted<T, F>(
     wanted: Arc<Notify>,
     mut try_now: TryNow,
+    visibility: Arc<DeviceVisibility>,
     timings: SessionCommandTimings,
     mut ask: impl FnMut() -> F,
     take: impl Fn(T) -> bool,
@@ -2921,11 +3086,13 @@ async fn ask_when_wanted<T, F>(
                 }
                 Err(error) => {
                     tracing::debug!("what the landing shows was not answered: {error:#}");
+                    visibility.wait_foreground().await;
                     let retry_in = backoff.next();
                     tokio::select! {
                         () = wanted.notified() => {}
                         _ = try_now.or_after(retry_in) => {}
                     }
+                    visibility.wait_foreground().await;
                 }
             }
         }
@@ -2943,6 +3110,7 @@ async fn ask_when_wanted<T, F>(
 async fn ask_for_listings(
     commands: SessionCommands,
     mut try_now: TryNow,
+    visibility: Arc<DeviceVisibility>,
     wanted: Arc<Notify>,
     name: String,
     take: impl Fn(Vec<SessionListItem>, std::time::Instant) -> bool,
@@ -2968,11 +3136,13 @@ async fn ask_for_listings(
                 }
                 Err(error) => {
                     tracing::debug!("the listing of {name} was not answered: {error:#}");
+                    visibility.wait_foreground().await;
                     let retry_in = backoff.next();
                     tokio::select! {
                         () = wanted.notified() => {}
                         _ = try_now.or_after(retry_in) => {}
                     }
+                    visibility.wait_foreground().await;
                 }
             }
         }

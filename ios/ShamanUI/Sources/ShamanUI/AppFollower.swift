@@ -1,14 +1,18 @@
 import ShamanCore
+import SwiftUI
 import UIKit
 
-/// What is followed once for the app, and not once for each of its windows: whether it is in front, the iOS background
-/// time held while an act is under way, the network path, system wake, and the single shared foreground Bonjour
-/// discovery coordinator. Made as the app launches, before it has a window, so it hears of every scene from its first,
-/// and kept for as long as the app is, since all of it ends with the follower.
+/// What is followed once for the app, and not once for each of its windows: per-scene lifecycle state, the iOS
+/// background time held while an act is under way (and synchronous expiry flush), the typed network path, system wake,
+/// and the single shared foreground Bonjour discovery coordinator. Made as the app launches, before it has a window, so
+/// it hears of every scene from its first, and kept for as long as the app is, since all of it ends with the follower.
 @MainActor
 public final class AppFollower {
   private var core: (any DeviceCore)?
   private var following: [Task<Void, Never>] = []
+  /// Latest known scene states observed before or after `follow(_:)` is called, so scenes already active at launch are
+  /// immediately reported to the Rust core once attached.
+  private var knownScenes: [String: AppSceneState] = [:]
   private let paths: () -> AsyncStream<NetworkPathUpdate>
   private let wakes: () -> AsyncStream<Void>
   let lanDiscovery: LanDiscoveryCoordinator
@@ -26,17 +30,16 @@ public final class AppFollower {
     self.paths = paths
     self.wakes = wakes
     self.lanDiscovery = lanDiscovery
-    let front = Front { [weak self] change in
-      // The core is told when the app comes to the front, so it checks every Remote and restarts foreground discovery
-      // on genuine return, and when it leaves, when it stops discovery and flushes drafts without closing primary
-      // connections.
-      switch change {
-      case .came: self?.core?.cameToFront()
-      case .left: self?.core?.leftFront()
+    ScenePhases.follow(center) { [weak self] scene, phase in
+      guard let self else { return }
+      let sceneId = String(UInt(bitPattern: scene))
+      let state = ScenePhases.appSceneState(for: phase)
+      if state == .disconnected {
+        self.knownScenes.removeValue(forKey: sceneId)
+      } else {
+        self.knownScenes[sceneId] = state
       }
-    }
-    ScenePhases.follow(center) { scene, phase in
-      front.scene(scene, became: phase)
+      self.core?.reportSceneState(sceneId, state: state)
     }
   }
 
@@ -57,6 +60,9 @@ public final class AppFollower {
       task.cancel()
     }
     self.core = core
+    for (sceneId, state) in knownScenes {
+      core.reportSceneState(sceneId, state: state)
+    }
     let pathStream = paths()
     let wakeStream = wakes()
     let discovery = lanDiscovery
@@ -64,7 +70,7 @@ public final class AppFollower {
       Task {
         // Held while an act is under way, whatever screen of whichever window asked it. Named, as the optimiser takes
         // what is not named for freed before iOS could take its time back, though it is not, and warns of it.
-        let time = BackgroundTime(tasks: tasks())
+        let time = BackgroundTime(tasks: tasks(), onExpired: { core.backgroundTimeExpired() })
         await time.follow(core.actsUnderWay())
       },
       Task {

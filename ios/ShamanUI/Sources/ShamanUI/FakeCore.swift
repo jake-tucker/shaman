@@ -141,11 +141,20 @@
     private let unanswered: [String]
     /// What it was told of the front, in order: true as the app came to it and false as it left.
     let toldOfFront = Mutex<[Bool]>([])
+    /// Typed per-scene transitions reported by `AppFollower`, in order.
+    let reportedSceneStates = Mutex<[(String, AppSceneState)]>([])
+    /// Latest per-scene state across windows and whether the app is currently in the foreground.
+    private let sceneTracker = Mutex<(scenes: [String: AppSceneState], foreground: Bool)>(([:], false))
+    /// Number of times `backgroundTimeExpired()` was called.
+    let backgroundExpiryCount = Atomic<Int>(0)
+    /// Typed network path updates received, in order.
+    let receivedNetworkPaths = Mutex<[NetworkPathUpdate]>([])
     /// Synthetic LAN discovery state held by the fake core.
     private struct FakeLanDiscoveryState: Sendable {
       var stagedEnabled = true
       var isForeground = false
       var hasPath = true
+      var lastPathGeneration: UInt64 = 0
       var lastNetworkPath: NetworkPathUpdate?
       var permission: LanDiscoveryPermission = .unknown
       var browseGeneration: UInt64 = 1
@@ -715,16 +724,76 @@
       }
     }
 
-    /// The fake's network never changes its canned reachability, while still forwarding path changes to LAN discovery.
+    public func reportSceneState(_ sceneId: String, state: AppSceneState) {
+      reportedSceneStates.withLock { $0.append((sceneId, state)) }
+      let transition: Bool? = sceneTracker.withLock { tracker in
+        if state == .disconnected {
+          tracker.scenes.removeValue(forKey: sceneId)
+        } else {
+          tracker.scenes[sceneId] = state
+        }
+        let anyActive = tracker.scenes.values.contains(.foregroundActive)
+        let anyForeground = tracker.scenes.values.contains {
+          $0 == .foregroundActive || $0 == .foregroundInactive
+        }
+        if !tracker.foreground, anyActive {
+          tracker.foreground = true
+          return true
+        }
+        if tracker.foreground, !anyForeground {
+          tracker.foreground = false
+          return false
+        }
+        return nil
+      }
+      if let entered = transition {
+        entered ? cameToFront() : leftFront()
+      }
+    }
+
+    public func backgroundTimeExpired() {
+      backgroundExpiryCount.wrappingAdd(1, ordering: .acquiringAndReleasing)
+      acts.keepDrafts()
+    }
+
+    /// The fake's network never changes its canned reachability, while still forwarding typed path changes to LAN
+    /// discovery with monotonic generation fencing and policy-failure handling.
     public func networkPathUpdated(_ update: NetworkPathUpdate) {
+      receivedNetworkPaths.withLock { $0.append(update) }
       let changed = lanDiscoveryState.withLock { state -> LanDiscoveryDirective? in
-        if state.lastNetworkPath == update {
+        if update.generation > 0, update.generation < state.lastPathGeneration {
           return nil
         }
-        let hadPrevious = state.lastNetworkPath != nil
+        if update.generation > state.lastPathGeneration {
+          state.lastPathGeneration = update.generation
+        }
+        let previous = state.lastNetworkPath
+        let routeChanged: Bool =
+          if let previous {
+            previous.hasPath != update.hasPath
+              || previous.interfaceSignature != update.interfaceSignature
+              || previous.interfaces != update.interfaces
+              || previous.gateways != update.gateways
+              || previous.supportsIpv4 != update.supportsIpv4
+              || previous.supportsIpv6 != update.supportsIpv6
+              || previous.hasVpn != update.hasVpn
+              || previous.unsatisfiedReason != update.unsatisfiedReason
+          } else {
+            false
+          }
+        let policyDenied = update.unsatisfiedReason == .localNetworkDenied
+        let permissionChanged = policyDenied && state.permission != .denied
+        if previous != nil, !routeChanged, !permissionChanged {
+          state.lastNetworkPath = update
+          return nil
+        }
+        let hadPrevious = previous != nil
         state.hasPath = update.hasPath
         state.lastNetworkPath = update
-        if hadPrevious || !update.hasPath {
+        if policyDenied {
+          state.permission = .denied
+        }
+        if hadPrevious && routeChanged || !update.hasPath || permissionChanged {
           state.browseGeneration += 1
         }
         return makeLanDiscoveryDirective(state)

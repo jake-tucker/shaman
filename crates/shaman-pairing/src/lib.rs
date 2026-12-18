@@ -115,10 +115,10 @@ pub use reconnect::{
     RelayRecoveryBackoff, RemoteReconnectCoordinator,
 };
 pub use redeemer::{
-    AWAITED_AT_ONCE, Carried, ConnectionRecoveryOutcome, ConnectionsChecked, Followed,
-    LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome, PairingUpdateApplyOutcome,
-    PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks, RedeemerTimings, Redemption,
-    RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
+    AWAITED_AT_ONCE, Carried, ConnectionCheckOrReplaceOutcome, ConnectionRecoveryOutcome,
+    ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome,
+    PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks,
+    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{

@@ -159,6 +159,92 @@ fn refreshing_single_session_shows_refreshing_session_freezes_elapsed_hides_inte
     assert_eq!(restored.queued[0].cancel.as_deref(), Some("Cancel"));
 }
 
+#[test]
+fn interrupted_and_reconnecting_freeze_elapsed_hide_intervention_and_disable_stale_actions() {
+    let mut snapshot = approving(ApprovalId::new());
+    snapshot
+        .prompts
+        .push(prompt("queued follow-up", PromptDelivery::Queue, 1));
+
+    // Quiet < 1 s interruption: no banner/notice yet, but stale controls are
+    // frozen/hidden/disabled immediately while composer stays visible for drafts.
+    let interrupted = frame_of(
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
+        Some(&listed(Some("Desk"))),
+        Some(&snapshot),
+        None,
+        &Local::default(),
+        Some(Cut::Interrupted),
+        &InTree::default(),
+    );
+    let composer = interrupted.composer.expect("composer stays visible");
+    assert_eq!(
+        composer.unreachable, None,
+        "quiet < 1 s interruption shows no banner"
+    );
+    assert!(!composer.can_send, "Send is disabled immediately");
+    let bar = interrupted.bar.expect("bar stays visible");
+    assert_eq!(bar.since, None, "elapsed time freezes immediately");
+    assert_eq!(bar.stop, None, "Stop is disabled immediately");
+    assert_eq!(interrupted.intervention, None, "intervention hidden");
+    assert_eq!(interrupted.watch_controls, None, "watch controls hidden");
+    assert_eq!(interrupted.queued[0].steer_now, None);
+    assert_eq!(interrupted.queued[0].cancel, None);
+
+    // 1..3 s subdued Reconnecting state: shows "Reconnecting" (no capitalization
+    // of domain terms) and keeps all stale protections.
+    let reconnecting = frame_of(
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
+        Some(&listed(Some("Desk"))),
+        Some(&snapshot),
+        None,
+        &Local::default(),
+        Some(Cut::Reconnecting),
+        &InTree::default(),
+    );
+    let recon_composer = reconnecting.composer.expect("composer stays visible");
+    assert_eq!(recon_composer.unreachable.as_deref(), Some("Reconnecting"));
+    assert!(!recon_composer.can_send, "Send stays disabled");
+    let recon_bar = reconnecting.bar.expect("bar stays visible");
+    assert_eq!(recon_bar.since, None);
+    assert_eq!(recon_bar.stop, None);
+    assert_eq!(reconnecting.intervention, None);
+    assert_eq!(reconnecting.watch_controls, None);
+    assert_eq!(reconnecting.queued[0].cancel, None);
+
+    // >= 3 s Unreachable state: shows "Desk unreachable" and keeps composer
+    // visible for draft editing while disabling stale Send/Stop/queued actions.
+    let unreachable = frame_of(
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
+        Some(&listed(Some("Desk"))),
+        Some(&snapshot),
+        None,
+        &Local::default(),
+        Some(Cut::Unreachable),
+        &InTree::default(),
+    );
+    let unreach_composer = unreachable.composer.expect("composer stays visible");
+    assert_eq!(
+        unreach_composer.unreachable.as_deref(),
+        Some("Desk is unreachable. Nothing sent goes anywhere until it answers.")
+    );
+    assert!(!unreach_composer.can_send);
+    let unreach_bar = unreachable.bar.expect("bar stays visible");
+    assert_eq!(unreach_bar.since, None);
+    assert_eq!(unreach_bar.stop, None);
+    assert_eq!(unreachable.intervention, None);
+    assert_eq!(unreachable.queued[0].cancel, None);
+}
+
 /// `snapshot`, its Agent on the ACP Provider "gemini".
 fn on_gemini(mut snapshot: SessionSnapshot) -> SessionSnapshot {
     snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {

@@ -27,10 +27,12 @@ extension UIApplication: BackgroundTasks {
 @MainActor
 final class BackgroundTime {
   private let tasks: any BackgroundTasks
+  private let onExpired: (@MainActor @Sendable () -> Void)?
   private var held: UIBackgroundTaskIdentifier?
 
-  init(tasks: any BackgroundTasks) {
+  init(tasks: any BackgroundTasks, onExpired: (@MainActor @Sendable () -> Void)? = nil) {
     self.tasks = tasks
+    self.onExpired = onExpired
   }
 
   /// Follows whether an act is under way until `underWay` ends, letting go of any time still held then.
@@ -43,7 +45,10 @@ final class BackgroundTime {
 
   private func hold() {
     guard held == nil else { return }
-    held = tasks.begin { [weak self] in self?.release() }
+    held = tasks.begin { [weak self] in
+      self?.onExpired?()
+      self?.release()
+    }
   }
 
   private func release() {

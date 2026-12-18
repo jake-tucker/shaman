@@ -393,7 +393,18 @@
         shown.serverReachable = !unreachable
         shown.sessionsReadable = access != .paused
         shown.tags += [access.tag].compactMap(\.self)
-        if unreachable || access == .paused || !landed {
+        if unreachable {
+          shown.composer?.canSend = false
+          shown.composer?.aboveCeiling?.lower = nil
+          shown.bar?.since = nil
+          shown.bar?.stop = nil
+          shown.intervention = nil
+          shown.watchControls = nil
+          for index in shown.queued.indices {
+            shown.queued[index].steerNow = nil
+            shown.queued[index].cancel = nil
+          }
+        } else if access == .paused || !landed {
           shown.watchControls = nil
         } else {
           if access == .observe || (unrestricted && access == .operate) {
@@ -1406,7 +1417,7 @@
       Composer(
         placeholder: working ? (steers ? "Steer, or hold send to queue" : "Queue for after this turn") : "Message",
         queue: working && steers ? "Queue for after this turn" : nil, unreachable: unreachable, note: nil,
-        aboveCeiling: nil, canSend: true)
+        aboveCeiling: nil, canSend: unreachable == nil)
     }
 
     /// `text` as a Prompt is sent, or why it is not.

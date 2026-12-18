@@ -20,6 +20,9 @@
     private let scope = Mutex(FakeScope.everywhere)
     private let query = Mutex("")
     private let shelf = Mutex(FakeShelf())
+    /// The UIWindowScene identifier bound to this window, and its actual visible Session reference.
+    let boundScene = Mutex<String?>(nil)
+    let visibleSession = Mutex<String?>(nil)
     /// What its Landing says of a beginning left while it may have begun.
     private let landingNote = Mutex<String?>(nil)
     /// What its Workspace Picker is searched for, until it is opened again.
@@ -151,6 +154,14 @@
     public func setListingOpenSession(_ session: String?) {
       shelf.withLock { $0.open = session }
       tellListing()
+    }
+
+    public func bindScene(_ sceneId: String) {
+      boundScene.withLock { $0 = sceneId }
+    }
+
+    public func setVisibleSession(_ session: String?) {
+      visibleSession.withLock { $0 = session }
     }
 
     public func showMoreSettled() {

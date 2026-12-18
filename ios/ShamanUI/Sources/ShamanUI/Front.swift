@@ -1,20 +1,25 @@
+import ShamanCore
 import SwiftUI
 import UIKit
 
 /// Whether the app is in front, which is the app's and no window's own: it leaves the front as the last of its scenes
-/// on screen goes to the background, and comes to it as one becomes active while none was.
+/// on screen goes to the background, and comes to it on genuine return when a scene becomes active while the app was
+/// not in the foreground. System overlays (`.active -> .inactive -> .active`) leave the app in the foreground and do
+/// not fire a second `.came` or `.left` (ADR-0123).
 @MainActor
 final class Front {
   enum Change {
-    /// A scene became active while none was: the first back, or one alone returning from beneath what the system
-    /// showed over it.
+    /// A scene became active while the app was not in the foreground (initial activation or genuine return from
+    /// background).
     case came
-    /// No scene is in the foreground any longer.
+    /// No scene is in the foreground any longer (last background departure).
     case left
   }
 
   /// The phase each scene was last in, of those that have had one and have not gone.
   private var phases: [ObjectIdentifier: ScenePhase] = [:]
+  /// Whether the app is currently in the foreground (stays true across transient system overlays).
+  private var foreground = false
   private let tell: (Change) -> Void
 
   init(tell: @escaping (Change) -> Void) {
@@ -23,13 +28,12 @@ final class Front {
 
   /// Hears the phase `scene` is now in, or that it has gone where there is none, and tells what that changes.
   func scene(_ scene: ObjectIdentifier, became phase: ScenePhase?) {
-    let wasActive = isActive
-    let wasInForeground = isInForeground
     phases[scene] = phase
-    if isActive, !wasActive {
+    if !foreground, isActive {
+      foreground = true
       tell(.came)
-    }
-    if wasInForeground, !isInForeground {
+    } else if foreground, !isInForeground {
+      foreground = false
       tell(.left)
     }
   }
@@ -47,6 +51,23 @@ final class Front {
 /// the app hears them here and in no window.
 @MainActor
 enum ScenePhases {
+  /// Stable per-process identifier for a `UIWindowScene`, shared between scene lifecycle notifications and each
+  /// window's `bindScene(_:)` call.
+  static func sceneId(for scene: UIWindowScene) -> String {
+    String(UInt(bitPattern: ObjectIdentifier(scene)))
+  }
+
+  /// Converts a `ScenePhase?` reported by UIKit into the typed `AppSceneState` carried to the Rust core.
+  static func appSceneState(for phase: ScenePhase?) -> AppSceneState {
+    switch phase {
+    case .active: .foregroundActive
+    case .inactive: .foregroundInactive
+    case .background: .background
+    case nil: .disconnected
+    @unknown default: .foregroundInactive
+    }
+  }
+
   /// Tells `heard` each phase a window of the app enters, and nil as it goes, for as long as `center` is.
   static func follow(
     _ center: NotificationCenter, _ heard: @escaping @MainActor (ObjectIdentifier, ScenePhase?) -> Void

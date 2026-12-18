@@ -130,4 +130,26 @@ final class DraftTests: XCTestCase {
     XCTAssertTrue(reopenedNote.waitForNonExistence(timeout: 10))
     attach("An uncertain prompt retried unchanged after relaunch")
   }
+
+  @MainActor
+  func testADraftEditedOnAnUnreachableSessionSurvivesRelaunchWhileSendStaysDisabled() {
+    leavingNothing()
+    let opening = ["--fake", "unreachable", "--open", "homelab-key/2"]
+    var app = launched(opening)
+    var composer = field("session.composer", in: app)
+    XCTAssertTrue(composer.waitForExistence(timeout: 10))
+    XCTAssertTrue(composer.isEnabled, "composer stays editable while unreachable")
+    composer.tap()
+    composer.typeText("Draft written while offline")
+    holds(composer, "Draft written while offline")
+    XCTAssertFalse(field("session.send", in: app).isEnabled, "Send stays disabled while unreachable")
+
+    ended(app)
+    app = launched(opening)
+    composer = field("session.composer", in: app)
+    XCTAssertTrue(composer.waitForExistence(timeout: 10))
+    holds(composer, "Draft written while offline")
+    XCTAssertFalse(field("session.send", in: app).isEnabled, "Send stays disabled after relaunch while unreachable")
+    attach("An unreachable session's draft preserved across relaunch")
+  }
 }

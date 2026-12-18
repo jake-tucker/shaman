@@ -2270,6 +2270,21 @@ private final class HeldTime: BackgroundTasks {
     #expect(tasks.held == ["begin 1", "end 1", "begin 2", "end 2"], "never ended twice")
   }
 
+  @Test func expiryCallsHandlerBeforeEndingBackgroundTask() async {
+    let tasks = HeldTime()
+    var events: [String] = []
+    let time = BackgroundTime(tasks: tasks, onExpired: { events.append("expired") })
+    let (underWay, telling) = AsyncStream<Bool>.makeStream()
+    let following = Task { await time.follow(underWay) }
+    telling.yield(true)
+    while tasks.held.isEmpty { await Task.yield() }
+    tasks.expiries[0]()
+    #expect(events == ["expired"])
+    #expect(tasks.held == ["begin 1", "end 1"])
+    telling.finish()
+    await following.value
+  }
+
   @Test func theFakeSaysAnActIsUnderWayWhileOneRuns() async {
     let core = FakeWindow(.paired)
     var heard = core.device.actsUnderWay().makeAsyncIterator()
@@ -2335,13 +2350,29 @@ private final class HeldTime: BackgroundTasks {
     #expect(scenes.telling(scenes.other, nil) == [], "left already")
   }
 
-  @Test func oneSceneAloneTellsAsItsOwnPhasesDo() {
+  @Test func oneSceneAloneIgnoresTransientOverlaysAndTellsOnGenuineBackgroundAndReturn() {
     let scenes = TwoScenes()
     #expect(scenes.telling(scenes.one, .inactive, .active) == [.came])
-    #expect(scenes.telling(scenes.one, .inactive, .active) == [.came], "back from beneath the system's")
+    #expect(
+      scenes.telling(scenes.one, .inactive, .active) == [],
+      "transient system overlay never left foreground (ADR-0123)")
     #expect(scenes.telling(scenes.one, .inactive, .background) == [.left])
-    #expect(scenes.telling(scenes.one, .inactive, .background) == [.left])
+    #expect(scenes.telling(scenes.one, .inactive, .background) == [])
     #expect(scenes.telling(scenes.one, .inactive, .active) == [.came])
+  }
+
+  @Test func unreachableFakeFrameKeepsComposerEditableWhileDisablingStaleActions() async {
+    let window = FakeWindow(.unreachable)
+    let opened = window.openSession("homelab-key/2")
+    var iterator = opened.frame().makeAsyncIterator()
+    let frame = await iterator.next()
+    #expect(frame?.composer != nil, "composer stays visible for editable drafts")
+    #expect(frame?.composer?.canSend == false, "Send disabled immediately while unreachable")
+    #expect(frame?.composer?.unreachable != nil)
+    #expect(frame?.bar?.since == nil, "elapsed time frozen while stale")
+    #expect(frame?.bar?.stop == nil, "Stop disabled while stale")
+    #expect(frame?.intervention == nil, "interventions hidden while stale")
+    #expect(frame?.watchControls == nil, "watch controls hidden while stale")
   }
 }
 

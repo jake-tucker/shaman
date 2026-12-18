@@ -301,13 +301,19 @@ final class SessionTests: XCTestCase {
   }
 
   @MainActor
-  func testOnAnUnreachableOriginTheComposerTakesNothingAndSaysWhy() {
+  func testOnAnUnreachableOriginTheComposerKeepsDraftsEditableWhileDisablingStaleSend() {
     let app = launched("unreachable", opening: "homelab-key/2")
     let line = element("session.unreachable", in: app)
     XCTAssertTrue(line.waitForExistence(timeout: 10))
     XCTAssertEqual(line.label, "homelab is unreachable. Nothing sent goes anywhere until it answers.")
-    XCTAssertFalse(element("session.composer", in: app).isEnabled)
-    attach("A session on an unreachable origin")
+    let composer = element("session.composer", in: app)
+    XCTAssertTrue(composer.isEnabled, "drafts remain editable while unreachable")
+    composer.tap()
+    composer.typeText("Keep this draft ready")
+    waitFor("value == %@", "Keep this draft ready", on: composer)
+    XCTAssertFalse(element("session.send", in: app).isEnabled, "stale Send stays disabled even with draft text")
+    XCTAssertFalse(element("session.stop", in: app).exists, "stale Stop is hidden while unreachable")
+    attach("A session on an unreachable origin with editable draft and disabled Send")
   }
 
   @MainActor

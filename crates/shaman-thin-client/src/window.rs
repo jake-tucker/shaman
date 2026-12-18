@@ -51,6 +51,14 @@ pub(crate) struct Window {
     pub(crate) model_query: watch::Sender<String>,
     /// Whether it was handed back an Outlook its scene kept, as it was made.
     pub(crate) handed_back: bool,
+    /// Shared device-wide visibility tracker (cleaned up automatically on drop).
+    pub(crate) visibility: Arc<crate::recovery::DeviceVisibility>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.visibility.remove_window(self.id);
+    }
 }
 
 /// The Agent chosen on a window's Landing, for the Remote its Outlook stood
@@ -598,6 +606,27 @@ impl ThinClientWindow {
     /// The top-level Session the main view is for, including while in its tree.
     pub fn set_listing_open_session(&self, session: Option<String>) {
         self.window.view.set_open_session(session);
+    }
+
+    /// Binds this window to its UIKit `UIWindowScene` identifier so its
+    /// foreground/background visibility follows that scene individually across
+    /// multi-window layouts (ADR-0123).
+    pub fn bind_scene(&self, scene_id: String) {
+        self.window
+            .visibility
+            .bind_window_scene(self.window.id, scene_id);
+    }
+
+    /// Reports the actual Session currently visible in this window
+    /// (`"<remote_fingerprint>/<session_id>"`), or `None` when showing only a
+    /// listing or unsubmitted Landing (ADR-0123). Counts the actual session
+    /// origin even when viewing a remote Subagent whose origin differs from
+    /// this window's Outlook, and counts settled readers; listings alone are
+    /// idle. Kept strictly separate from the server's Viewed record.
+    pub fn set_visible_session(&self, session: Option<String>) {
+        self.window
+            .visibility
+            .set_window_visible_session(self.window.id, session);
     }
 
     /// Brings up the next of the settled shelf's rows in this window, while

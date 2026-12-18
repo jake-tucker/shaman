@@ -152,21 +152,91 @@ pub struct LanIngestReport {
     pub skipped_ineligible_or_off_link_count: u32,
 }
 
+/// Kind of network interface reported by iOS `NWPathMonitor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, uniffi::Enum)]
+pub enum NetworkInterfaceKind {
+    Wifi,
+    Cellular,
+    Ethernet,
+    Loopback,
+    Other,
+    Unknown,
+}
+
+/// One typed network interface observed on the active `NWPath`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, uniffi::Record)]
+pub struct NetworkInterface {
+    pub index: u32,
+    pub name: String,
+    pub kind: NetworkInterfaceKind,
+    pub is_vpn: bool,
+}
+
+/// Policy or availability reason reported when `NWPath.status != .satisfied`
+/// or local network access is denied by system policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum NetworkUnsatisfiedReason {
+    #[default]
+    None,
+    NotAvailable,
+    CellularDenied,
+    WifiDenied,
+    LocalNetworkDenied,
+    VpnInactive,
+    Other,
+}
+
 /// Typed network path snapshot delivered by Swift's `NWPathMonitor`, capturing
-/// connectivity, interface, and VPN transitions even while connectivity remains
-/// satisfied.
+/// callback generation, connectivity, interfaces, gateways/routes, address
+/// families, VPN presence/loss while satisfied, expense, Low Data Mode
+/// constraint, and policy failures (ADR-0123, Spec #1168 Phase 2, #1188).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct NetworkPathUpdate {
+    /// Monotonic generation assigned by Swift's path observer (starts at 1).
+    /// Out-of-order callbacks with `generation > 0 && generation <= last` are
+    /// ignored.
+    pub generation: u64,
     pub has_path: bool,
     pub interface_signature: String,
+    pub interfaces: Vec<NetworkInterface>,
+    pub gateways: Vec<String>,
+    pub supports_ipv4: bool,
+    pub supports_ipv6: bool,
     pub has_vpn: bool,
+    pub is_expensive: bool,
+    pub is_constrained: bool,
+    pub unsatisfied_reason: NetworkUnsatisfiedReason,
+}
+
+impl NetworkPathUpdate {
+    /// Convenience constructor for synthetic test fixtures carrying basic
+    /// connectivity, signature, and VPN fields.
+    pub fn simple(has_path: bool, interface_signature: impl Into<String>, has_vpn: bool) -> Self {
+        Self {
+            generation: 0,
+            has_path,
+            interface_signature: interface_signature.into(),
+            interfaces: Vec::new(),
+            gateways: Vec::new(),
+            supports_ipv4: has_path,
+            supports_ipv6: false,
+            has_vpn,
+            is_expensive: false,
+            is_constrained: false,
+            unsatisfied_reason: if has_path {
+                NetworkUnsatisfiedReason::None
+            } else {
+                NetworkUnsatisfiedReason::NotAvailable
+            },
+        }
+    }
 }
 
 struct ControllerState {
     staged_enabled: bool,
     is_foreground: bool,
     has_network_path: bool,
-    last_network_path: Option<NetworkPathUpdate>,
+    path_tracker: crate::recovery::PathTracker,
     permission: LanDiscoveryPermission,
 }
 
@@ -196,7 +266,7 @@ impl LanDiscoveryController {
             staged_enabled: true,
             is_foreground: false,
             has_network_path: true,
-            last_network_path: None,
+            path_tracker: crate::recovery::PathTracker::default(),
             permission: LanDiscoveryPermission::Unknown,
         };
         let initial_directive = Self::compute_directive(&redeemer, &initial_state);
@@ -213,10 +283,6 @@ impl LanDiscoveryController {
 
     pub fn watch(&self) -> watch::Receiver<LanDiscoveryDirective> {
         self.directive.subscribe()
-    }
-
-    pub fn is_foreground(&self) -> bool {
-        self.lock().is_foreground
     }
 
     pub fn has_network_path(&self) -> bool {
@@ -290,31 +356,79 @@ impl LanDiscoveryController {
         self.publish_locked(&state)
     }
 
-    /// Handles a network path or VPN update from `NWPathMonitor`.
-    ///
-    /// Compares `has_path`, `interface_signature`, and `has_vpn` against the
-    /// last seen snapshot:
-    /// - An identical consecutive snapshot is a strict no-op (zero cache
-    ///   eviction, zero `browse_generation` bump, returns `changed = false`).
-    /// - Any change in `has_path`, `interface_signature`, or `has_vpn` (or an
-    ///   initial `has_path == false` snapshot) evicts transient LAN candidates,
-    ///   clears standing LAN carriers, bumps `browse_generation`, and updates
-    ///   the browse directive.
+    /// Handles a typed network path update from `NWPathMonitor`:
+    /// - Fences out-of-order callbacks via `update.generation`.
+    /// - Identical consecutive snapshots are strict no-ops (zero eviction,
+    ///   zero `browse_generation` bump).
+    /// - Expense/constraint-only changes update Low Data Mode immediately
+    ///   without evicting LAN candidates or bumping `browse_generation`.
+    /// - Connectivity, interface, gateway/route, address-family, VPN, or
+    ///   policy-failure changes evict affected interface candidates, bump
+    ///   `network_generation` and `browse_generation`, and update the browse
+    ///   directive.
     pub fn on_network_path_updated(
         &self,
         update: NetworkPathUpdate,
-    ) -> (bool, LanDiscoveryDirective) {
+    ) -> (crate::recovery::PathChange, LanDiscoveryDirective) {
+        use crate::recovery::PathChange;
         let mut state = self.lock();
-        if state.last_network_path.as_ref() == Some(&update) {
-            return (false, self.publish_locked(&state));
+        let change = state.path_tracker.apply(&update);
+        match &change {
+            PathChange::IgnoredStale | PathChange::NoOp => {
+                return (change, self.publish_locked(&state));
+            }
+            PathChange::ConstraintsOnly { low_data_mode } => {
+                self.redeemer.set_low_data_mode(*low_data_mode);
+                return (change, self.publish_locked(&state));
+            }
+            PathChange::ConnectivityLost {
+                low_data_mode,
+                local_network_denied,
+                removed_interfaces,
+            } => {
+                state.has_network_path = false;
+                self.redeemer.set_low_data_mode(*low_data_mode);
+                for &idx in removed_interfaces {
+                    let _ = self.redeemer.on_interface_removed(idx);
+                }
+                if *local_network_denied {
+                    state.permission = LanDiscoveryPermission::Denied;
+                    let _ = self.redeemer.set_lan_discovery_policy_enabled(false);
+                }
+                let _ = self.redeemer.note_network_change();
+            }
+            PathChange::ConnectivityRestored {
+                low_data_mode,
+                removed_interfaces,
+            } => {
+                state.has_network_path = true;
+                self.redeemer.set_low_data_mode(*low_data_mode);
+                for &idx in removed_interfaces {
+                    let _ = self.redeemer.on_interface_removed(idx);
+                }
+                let _ = self.redeemer.note_network_change();
+            }
+            PathChange::RouteChanged {
+                is_initial,
+                low_data_mode,
+                local_network_denied,
+                removed_interfaces,
+            } => {
+                state.has_network_path = true;
+                self.redeemer.set_low_data_mode(*low_data_mode);
+                for &idx in removed_interfaces {
+                    let _ = self.redeemer.on_interface_removed(idx);
+                }
+                if *local_network_denied {
+                    state.permission = LanDiscoveryPermission::Denied;
+                    let _ = self.redeemer.set_lan_discovery_policy_enabled(false);
+                }
+                if !is_initial {
+                    let _ = self.redeemer.note_network_change();
+                }
+            }
         }
-        let had_previous = state.last_network_path.is_some();
-        state.has_network_path = update.has_path;
-        state.last_network_path = Some(update);
-        if had_previous || !state.has_network_path {
-            let _ = self.redeemer.note_network_change();
-        }
-        (true, self.publish_locked(&state))
+        (change, self.publish_locked(&state))
     }
 
     /// Handles a local network permission update reported by iOS.
