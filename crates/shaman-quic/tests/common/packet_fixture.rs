@@ -17,16 +17,29 @@ pub struct PacketFixture {
 
 impl PacketFixture {
     pub async fn start(server: &CanonicalIdentity, peer: &CanonicalIdentity) -> Self {
-        Self::build(server, peer, None).await
+        Self::build(server, peer, None, None).await
     }
     pub async fn secure(server: &CanonicalIdentity, peer: &CanonicalIdentity) -> (Self, PqDialer) {
-        let (config, dialer) = tls();
-        (Self::build(server, peer, Some(config)).await, dialer)
+        Self::secure_udp(server, peer, None).await
     }
+
+    pub async fn secure_udp(
+        server: &CanonicalIdentity,
+        peer: &CanonicalIdentity,
+        hostname_bind: Option<std::net::SocketAddr>,
+    ) -> (Self, PqDialer) {
+        let (config, dialer) = tls();
+        (
+            Self::build(server, peer, Some(config), hostname_bind).await,
+            dialer,
+        )
+    }
+
     async fn build(
         server: &CanonicalIdentity,
         peer: &CanonicalIdentity,
         tls: Option<Arc<rustls::ServerConfig>>,
+        udp_bind: Option<std::net::SocketAddr>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind(loopback_v4()).await.unwrap();
@@ -45,10 +58,12 @@ impl PacketFixture {
         .unwrap();
         let (app, ended) = relay.packet_fixture(&[server, peer]).await;
         let (listener, udp) = if let Some(tls) = tls {
-            let socket = tokio::net::UdpSocket::bind(loopback_v4()).await.unwrap();
+            let socket = tokio::net::UdpSocket::bind(udp_bind.unwrap_or_else(loopback_v4))
+                .await
+                .unwrap();
             let addr = socket.local_addr().unwrap();
             (
-                relay.serve_udp_fixture(listener, tls, app, socket),
+                relay.serve_udp_fixture(listener, tls, app, socket, udp_bind.is_some()),
                 Some(addr),
             )
         } else {

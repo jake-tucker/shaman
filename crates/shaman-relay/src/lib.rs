@@ -217,7 +217,7 @@ pub fn version() -> &'static str {
 #[derive(Clone)]
 pub struct RelayConfig {
     listen: SocketAddr,
-    udp: Option<(SocketAddr, SocketAddr)>,
+    udp: Option<(SocketAddr, String)>,
     tls: Option<TlsFiles>,
     certificate_check_interval: Duration,
     handshakes_at_once: usize,
@@ -254,26 +254,57 @@ pub struct RelayConfig {
     undecided_recheck_interval: Duration,
 }
 
-fn validate_udp(address: &str, public: SocketAddr) -> Result<()> {
+struct UdpDestination {
+    advertised: String,
+    host: String,
+    port: std::num::NonZeroU16,
+}
+
+fn validate_udp(address: &str, public: &str) -> Result<UdpDestination> {
     anyhow::ensure!(
         address.starts_with("https://"),
         "public_udp_address requires an HTTPS public_address"
     );
-    anyhow::ensure!(
-        public.port() != 0
-            && !public.ip().is_unspecified()
-            && !public.ip().is_multicast()
-            && public.ip().to_canonical() == public.ip()
-            && !matches!(public, SocketAddr::V6(v6) if v6.scope_id()!=0),
-        "public_udp_address must be a unicast IP and nonzero port"
-    );
-    Ok(())
+    let invalid =
+        || anyhow::anyhow!("public_udp_address must be a hostname or unicast IP and nonzero port");
+    let (host, port) = public.rsplit_once(':').ok_or_else(invalid)?;
+    let port = port
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| port.parse().ok())
+        .flatten()
+        .ok_or_else(invalid)?;
+    let host = if let Ok(addr) = public.parse::<SocketAddr>() {
+        let ip = addr.ip();
+        if ip.is_unspecified()
+            || ip.is_multicast()
+            || ip != ip.to_canonical()
+            || host.contains('%')
+            || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
+        {
+            return Err(invalid());
+        }
+        ip.to_string()
+    } else {
+        if host.contains(':')
+            || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || !shaman_relay_protocol::v3::valid_udp_host(host)
+        {
+            return Err(invalid());
+        }
+        host.to_owned()
+    };
+    Ok(UdpDestination {
+        advertised: public.to_owned(),
+        host,
+        port,
+    })
 }
 
 impl RelayConfig {
     /// Require a UDP listener at startup and advertise only the supplied external address.
-    pub fn with_udp(mut self, bind: SocketAddr, public: SocketAddr) -> Self {
-        self.udp = Some((bind, public));
+    pub fn with_udp(mut self, bind: SocketAddr, public: impl ToString) -> Self {
+        self.udp = Some((bind, public.to_string()));
         self
     }
 
@@ -814,8 +845,8 @@ pub async fn start(
         .await
         .with_context(|| format!("listen at {}", config.listen))?;
     let address = listener.local_addr().context("read the Relay's address")?;
-    let udp = if let Some((bind, public)) = config.udp {
-        validate_udp(&public_address, public)?;
+    let udp = if let Some((bind, public)) = &config.udp {
+        let public = validate_udp(&public_address, public)?;
         let socket = tokio::net::UdpSocket::bind(bind)
             .await
             .with_context(|| format!("listen for UDP at {bind}"))?;

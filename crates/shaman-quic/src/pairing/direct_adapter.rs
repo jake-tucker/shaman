@@ -382,7 +382,7 @@ impl DirectH3Dialer {
             SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0)
         };
         let (endpoint, routes) = std::net::UdpSocket::bind(bind_addr)
-            .and_then(|s| PacketRoutes::bind(s, None, Default::default()))
+            .and_then(PacketRoutes::direct_client)
             .map_err(|err| {
                 QuicDialError::udp_reachability(format!(
                     "failed to bind local QUIC client UDP socket {bind_addr}: {err}"

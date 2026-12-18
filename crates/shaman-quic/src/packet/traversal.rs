@@ -16,7 +16,7 @@ use tokio::{
 pub(crate) struct Responder {
     pub(super) routes: Weak<Inner>,
     // None permanently closes admission on a policy cut.
-    owner: Mutex<Option<Weak<Mutex<Probes>>>>,
+    pub(super) owner: Mutex<Option<Weak<Mutex<Probes>>>>,
 }
 
 impl Responder {

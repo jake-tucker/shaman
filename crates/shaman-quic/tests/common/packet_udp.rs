@@ -55,6 +55,86 @@ async fn udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replac
     timeout(Duration::from_secs(20), exercise()).await.unwrap();
 }
 
+#[tokio::test]
+async fn hostname_udp_resolves_both_families_with_a_proxied_websocket() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [52; 32]);
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
+    let localhost: Vec<_> = tokio::net::lookup_host(("localhost", 0))
+        .await
+        .unwrap()
+        .collect();
+    for bind in [loopback_v4(), "[::1]:0".parse().unwrap()] {
+        if bind.is_ipv6()
+            && (!localhost.contains(&bind) || std::net::UdpSocket::bind(bind).is_err())
+        {
+            continue;
+        }
+        timeout(TEST_TIMEOUT, async {
+            let (fixture, dialer) = super::packet_fixture::PacketFixture::secure_udp(
+                server.identity(),
+                peer.identity(),
+                Some(bind),
+            )
+            .await;
+            let proxy = TcpListener::bind(loopback_v4()).await.unwrap();
+            let dest = fixture.saved.local_addr().unwrap();
+            let proxied = dialer.clone().with_proxy(
+                reqwest::Proxy::https(format!("http://{}", proxy.local_addr().unwrap())).unwrap(),
+            );
+            let tunnel = tokio::spawn(async move {
+                let (mut caller, _) = proxy.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 4096);
+                    header.push(caller.read_u8().await.unwrap());
+                }
+                assert!(header.starts_with(format!("CONNECT {dest} ").as_bytes()));
+                let mut relay = TcpStream::connect(dest).await.unwrap();
+                caller.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut caller, &mut relay).await;
+            });
+            let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
+            let caller = PacketDialer::new(&proxied, &fixture.address, TEST_TIMEOUT)
+                .with_udp_check_interval(Duration::from_millis(150));
+            let mut wait = packets.wait(&server).await.unwrap();
+            let (left, mut right) =
+                tokio::try_join!(caller.join(&peer, server.fingerprint()), async {
+                    packets.accept(&server, wait.reach().await.unwrap()).await
+                })
+                .unwrap();
+            let mut sockets = SharedSockets::default();
+            let addr = fixture.udp.unwrap();
+            let (_endpoint, _routes, port) = sockets
+                .open(
+                    std::net::UdpSocket::bind(bind).unwrap(),
+                    None,
+                    None,
+                    move |_, to| to == addr,
+                )
+                .unwrap();
+            let counts = Arc::new(Traffic::default());
+            assert!(left.carrier().replace(Some(observe(&port, &counts))).await);
+            assert!(left.try_send(b"synthetic packet"));
+            assert_eq!(right.recv().await.unwrap().as_ref(), b"synthetic packet");
+            assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+            assert!(left.carrier().replace(None).await);
+            assert!(left.try_send(b"framed"));
+            assert_eq!(right.recv().await.unwrap().as_ref(), b"framed");
+            assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+            drop((left, right, wait));
+            tunnel.abort();
+            fixture.listener.abort();
+            fixture.relay.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
 async fn exercise() {
     let harness = RealPairingHarness::start("packet-udp").await;
     let signer = harness.seam.identity_signer().await.unwrap();
@@ -252,7 +332,6 @@ async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_healt
             H3PairingServerConfig::default().with_packet_routes(serving.clone()),
         )
         .unwrap();
-        let serve = right.carrier();
         let incoming = serving.install(right).unwrap();
         let outgoing = calling.install(left).unwrap();
         let target = H3PairingDialTarget::new(
@@ -311,8 +390,78 @@ async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_healt
             }
         };
         check(1, 1).await;
-        assert!(serve.replace(None).await);
-        check(1, 0).await;
+        let server_paths = incoming.server().unwrap();
+        let serving_udp = server_paths.relay_udp(incoming.route().owner).unwrap();
+        assert!(*serving_udp.borrow());
+        #[cfg(feature = "test-support")]
+        let mut updates = {
+            use shaman_pairing::{TransportFeature::DirectProbes, probes::PATH};
+            let H3UpdatesOpenOutcome::Stream(mut updates) = conn.open_updates().await.unwrap()
+            else {
+                panic!()
+            };
+            let initial = updates.next().await.unwrap();
+            assert!(!initial.transport_support.contains(DirectProbes));
+            server_paths
+                .stage_test_reflection("192.0.2.5:4001".parse().unwrap())
+                .unwrap();
+            let ready = timeout(Duration::from_secs(2), updates.next())
+                .await
+                .expect("announce a staged reflection")
+                .unwrap();
+            assert!(ready.transport_support.contains(DirectProbes));
+            assert_eq!(initial.grant, ready.grant);
+            let H3HealthCheckOutcome::Compatible(health) = conn.check_health().await.unwrap()
+            else {
+                panic!()
+            };
+            assert!(health.transport_support.contains(DirectProbes));
+
+            let ask = async |body: &'static [u8]| {
+                let request = Request::post(PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(body)))
+                    .unwrap();
+                conn.send_pairing_request(request).await.unwrap().status()
+            };
+            assert_eq!(ask(b"{").await, StatusCode::BAD_REQUEST);
+            assert_eq!(ask(b"{}").await, StatusCode::NOT_FOUND);
+            assert!(
+                server_paths.can_respond(),
+                "invalid requests must not consume the staged reflection"
+            );
+            assert!(server_paths.probe_owner().is_none());
+
+            // Invalid input must not replace a responder already owned by this connection.
+            let sockets = SharedSockets::default();
+            let owner = Arc::new(Mutex::new(sockets.probes(
+                peer.fingerprint(),
+                harness.server_pin,
+                || true,
+            )));
+            server_paths.attach_probes(&owner).unwrap();
+            assert_eq!(ask(b"{").await, StatusCode::BAD_REQUEST);
+            assert!(Arc::ptr_eq(&owner, &server_paths.probe_owner().unwrap()));
+            assert!(server_paths.can_respond());
+            updates
+        };
+        serving.detach_listener();
+        assert!(
+            !*serving_udp.borrow(),
+            "detach synchronously retires the shared leg"
+        );
+        #[cfg(feature = "test-support")]
+        assert!(
+            !timeout(Duration::from_secs(2), updates.next())
+                .await
+                .expect("withdraw probe support after detach")
+                .unwrap()
+                .transport_support
+                .contains(shaman_pairing::TransportFeature::DirectProbes)
+        );
+        timeout(Duration::from_secs(4), check(1, 0))
+            .await
+            .expect("one shared leg withdrawn");
         fixture.listener.abort();
         let report = check(0, 0).await;
         assert_eq!(report["udp"]["validation"], "degraded");

@@ -74,7 +74,7 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    pub(crate) fn start(mut self, relay: Arc<Relay>, public: std::net::SocketAddr) {
+    pub(crate) fn start(mut self, relay: Arc<Relay>, public: crate::UdpDestination) {
         let gateway = self.install(&relay, public);
         let mut stopping = relay.stopping.clone();
         tokio::spawn(async move {
@@ -88,15 +88,6 @@ impl Listener {
                     result = self.receive(&relay) => result,
                 };
                 if let Err(error) = result {
-                    use io::ErrorKind::*;
-                    // Windows may surface ICMP errors for an individual destination.
-                    if matches!(
-                        error.kind(),
-                        Interrupted | ConnectionReset | ConnectionRefused
-                    ) {
-                        tokio::task::yield_now().await;
-                        continue;
-                    }
                     tracing::warn!(kind=?error.kind(),"UDP listener stopped, continuing over WebSocket");
                     break;
                 }
@@ -118,15 +109,15 @@ impl Listener {
 
     /// Install before accepting joins. Only this listener holds the strong
     /// reference between operations. Losing it restores framed delivery.
-    pub(super) fn install(&self, relay: &Relay, public: std::net::SocketAddr) -> Arc<Gateway> {
+    pub(super) fn install(&self, relay: &Relay, public: crate::UdpDestination) -> Arc<Gateway> {
         let gateway = Arc::new(Gateway {
             socket: self.socket.clone(),
             routes: self.routes.clone(),
-            host: public.ip().to_string(),
-            port: public.port().try_into().expect("validated UDP port"),
+            host: public.host,
+            port: public.port,
         });
         let mut state = relay.packets.0.lock().unwrap();
-        state.advertised = Some(public);
+        state.advertised = Some(public.advertised);
         state.udp = Arc::downgrade(&gateway);
         gateway
     }
@@ -134,6 +125,25 @@ impl Listener {
     /// No per-source allocations, background tasks or waiting for a busy
     /// shard. One receive, at most one synchronous write under ownership.
     pub(super) async fn receive(&mut self, relay: &Relay) -> io::Result<()> {
+        match self.receive_one(relay).await {
+            // Windows can surface an ICMP error for one former destination
+            // on the shared socket after that leg detaches.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tokio::task::yield_now().await;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    async fn receive_one(&mut self, relay: &Relay) -> io::Result<()> {
         self.socket.writable().await?;
         let (len, source) = self.socket.recv_from(&mut self.buffer).await?;
         let Ok(elapsed) = relay.clock.now().duration_since(UNIX_EPOCH) else {

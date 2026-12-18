@@ -128,7 +128,7 @@ pub(crate) struct Shards(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     udp: Weak<udp::Gateway>,
-    advertised: Option<std::net::SocketAddr>,
+    advertised: Option<String>,
     next: u64,
     recoveries: u64,
     accounts: HashMap<i64, Shard>,
@@ -843,7 +843,7 @@ pub(crate) struct Status {
     pub recovering: [usize; 2],
     pub recoveries: u64,
     pub udp_endpoint: Option<std::net::SocketAddr>,
-    pub advertised: Option<std::net::SocketAddr>,
+    pub advertised: Option<String>,
     pub last_udp: [usize; 2],
 }
 
@@ -852,7 +852,7 @@ impl Shards {
         let state = self.0.lock().unwrap();
         let mut status = Status {
             recoveries: state.recoveries,
-            advertised: state.advertised,
+            advertised: state.advertised.clone(),
             udp_endpoint: state.udp.upgrade().and_then(|gateway| gateway.local_addr()),
             ..Default::default()
         };

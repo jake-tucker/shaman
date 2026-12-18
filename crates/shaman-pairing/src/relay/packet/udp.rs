@@ -79,9 +79,17 @@ impl PacketCarrier {
 pub(super) struct Path {
     port: Option<Box<dyn PacketPort>>,
     relay: Option<SocketAddr>,
+    lookup: Option<futures_util::future::BoxFuture<'static, Vec<SocketAddr>>>,
+    route: [u8; 11],
+    remaining: std::vec::IntoIter<SocketAddr>,
     ready: Option<oneshot::Sender<bool>>,
     unanswered: u8,
     checked: Option<Instant>,
+}
+
+pub(super) enum Event {
+    Resolved,
+    Datagram((SocketAddr, Vec<u8>)),
 }
 
 impl Path {
@@ -126,32 +134,46 @@ impl Path {
         )
     }
 
-    pub(super) fn grant(
-        &mut self,
-        grant: Credentials,
-        control: &mut Control,
-        queue: &mpsc::Sender<S>,
-    ) -> Result<()> {
-        // Accept literal relay addresses only. Do not resolve a
-        // hostname outside the socket owner's route and proxy policy.
-        let Some(ip) = grant.host.parse().ok().filter(|ip| {
-            self.port.as_mut().is_some_and(|p| {
-                p.bind_relay(SocketAddr::new(*ip, grant.port.get()), grant.route.0)
-            })
-        }) else {
-            self.clear();
-            return queue_control(
-                control,
-                queue,
-                S::Withdraw {
-                    format: grant.format,
-                },
-            );
-        };
-        self.relay = Some(SocketAddr::new(ip, grant.port.get()));
-        self.unanswered = 0;
+    // Poll DNS alongside the WebSocket. Replacement, withdrawal and release
+    // drop the pending lookup with the grant, even if DNS has not replied.
+    pub(super) fn grant(&mut self, grant: Credentials, budget: Duration) {
+        self.relay = None;
+        self.route = grant.route.0;
+        self.remaining = Default::default();
         self.checked = None;
-        Ok(())
+        self.unanswered = 0;
+        let host = grant.host;
+        let port = grant.port.get();
+        self.lookup = Some(Box::pin(async move {
+            if let Ok(ip) = host.parse() {
+                return vec![SocketAddr::new(ip, port)];
+            }
+            let Ok(Ok(addrs)) = timeout(budget, tokio::net::lookup_host((host, port))).await else {
+                return vec![];
+            };
+            // Bound setup to one candidate per family, preserving resolver order.
+            let mut candidates = Vec::<SocketAddr>::new();
+            for addr in addrs {
+                if !candidates.iter().any(|a| a.is_ipv4() == addr.is_ipv4()) {
+                    candidates.push(addr);
+                }
+            }
+            candidates
+        }));
+    }
+
+    fn next_destination(&mut self) -> bool {
+        self.unanswered = 0;
+        self.relay = self.remaining.find(|&addr| {
+            self.port
+                .as_mut()
+                .is_some_and(|p| p.bind_relay(addr, self.route))
+        });
+        self.relay.is_some()
+    }
+
+    pub(super) fn receiving(&self) -> bool {
+        self.lookup.is_some() || self.enabled()
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -166,7 +188,9 @@ impl Path {
     ) -> Result<()> {
         // Retry during setup while all work still uses WebSocket. Once
         // carrying data, a missed round trip must not strand the stream.
-        if self.unanswered >= 3 || (self.checked.is_some() && self.unanswered != 0) {
+        if (self.checked.is_some() && self.unanswered != 0)
+            || (self.unanswered >= 3 && !self.next_destination())
+        {
             return self.retire(control, queue);
         }
         if let (Some(addr), Some(port)) = (self.relay, &self.port) {
@@ -184,8 +208,15 @@ impl Path {
         Ok(())
     }
 
-    pub(super) async fn recv(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
-        std::future::poll_fn(|cx| self.port.as_mut().unwrap().poll_recv(cx)).await
+    pub(super) async fn recv(&mut self) -> Option<Event> {
+        if let Some(lookup) = &mut self.lookup {
+            self.remaining = lookup.await.into_iter();
+            self.lookup = None;
+            return self.next_destination().then_some(Event::Resolved);
+        }
+        std::future::poll_fn(|cx| self.port.as_mut().unwrap().poll_recv(cx))
+            .await
+            .map(Event::Datagram)
     }
 
     pub(super) fn receive(

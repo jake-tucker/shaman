@@ -2,13 +2,14 @@
 //! while the optional port negotiates, validates, or disappears.
 use super::*;
 use shaman_identity::Fingerprint;
+use shaman_pairing::probes::{ProbeAnswer, ProbeOffer};
 use shaman_pairing::{DirectProxies, relay::PacketPort};
 use shared::{
     Kind, Port, RelayPort, SharedSockets,
     probes::{Probes, Reflection},
 };
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{mpsc, watch},
     time::Instant,
 };
 
@@ -39,7 +40,26 @@ pub(super) struct Observation {
     invalidated: AtomicBool,
     udp: tokio::sync::watch::Sender<bool>,
     reflection: Mutex<Option<Reflection>>,
-    ready: Notify,
+    ready: watch::Sender<bool>,
+}
+
+impl Observation {
+    pub(super) fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+        self.clear();
+    }
+
+    fn clear(&self) {
+        self.udp.send_replace(false);
+        self.reflection.lock().unwrap().take();
+        self.ready.send_replace(false);
+    }
+
+    fn record(&self, reflection: Reflection) {
+        *self.reflection.lock().unwrap() = Some(reflection);
+        self.ready
+            .send_if_modified(|ready| !std::mem::replace(ready, true));
+    }
 }
 
 enum Transport {
@@ -57,15 +77,17 @@ struct Negotiated {
 
 impl Drop for Negotiated {
     fn drop(&mut self) {
-        self.observation.udp.send_replace(false);
-        self.observation.reflection.lock().unwrap().take();
+        self.observation.clear();
     }
 }
 
 impl PacketPort for Negotiated {
     fn bind_route(&mut self, route: [u8; 11]) -> bool {
         match &mut self.transport {
-            Some(Transport::Shared(port)) => port.bind_route(route),
+            Some(Transport::Shared(port)) => {
+                port.observation = Some(Arc::downgrade(&self.observation));
+                port.bind_route(route)
+            }
             Some(Transport::RelayOnly(_)) => true,
             None => false,
         }
@@ -81,33 +103,36 @@ impl PacketPort for Negotiated {
         {
             return false;
         }
-        if self.transport.is_none() {
-            self.transport = self
-                .routes
-                .upgrade()
-                .and_then(|inner| PacketRoutes(inner).open_port(relay));
-        }
+        self.transport = None;
+        self.observation.clear();
+        self.transport = self
+            .routes
+            .upgrade()
+            .and_then(|inner| PacketRoutes(inner).open_port(relay));
         self.bind_route(route)
     }
     fn reflected(&self, observed: SocketAddr) {
         if self.observation.invalidated.load(Ordering::Acquire) {
             return;
         }
-        self.observation
-            .udp
-            .send_if_modified(|used| !std::mem::replace(used, true));
-        if !matches!(self.transport, Some(Transport::Shared(_)))
-            || !shared::probes::eligible(observed)
-        {
-            return;
-        }
-        if let Some(inner) = self.routes.upgrade()
+        let mark = || {
+            self.observation
+                .udp
+                .send_if_modified(|used| !std::mem::replace(used, true))
+        };
+        if matches!(self.transport, Some(Transport::RelayOnly(_))) {
+            mark();
+        } else if let Some(inner) = self.routes.upgrade()
             && let Some(listener) = &inner.listener
             && let Some(shared) = &listener.lock().unwrap().shared
-            && let Some(reflection) = shared.port.reflected(observed, Instant::now().into_std())
+            && !self.observation.invalidated.load(Ordering::Acquire)
         {
-            *self.observation.reflection.lock().unwrap() = Some(reflection);
-            self.observation.ready.notify_one();
+            mark();
+            if shared::probes::eligible(observed)
+                && let Some(reflection) = shared.port.reflected(observed, Instant::now().into_std())
+            {
+                self.observation.record(reflection);
+            }
         }
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
@@ -218,6 +243,7 @@ impl PacketRoutes {
         owner: RouteOwner,
         client: Fingerprint,
         server: Fingerprint,
+        offer: Option<&ProbeOffer>,
     ) -> Option<Prepared> {
         let observation = self.observation(owner)?;
         let listener = self.0.listener.as_ref()?.lock().unwrap();
@@ -227,7 +253,14 @@ impl PacketRoutes {
             weak.upgrade()
                 .is_some_and(|o| !o.invalidated.load(Ordering::Acquire) && *o.udp.borrow())
         });
-        let reflection = observation.reflection.lock().unwrap().take()?;
+        let mut staged = observation.reflection.lock().unwrap();
+        if let Some(offer) = offer
+            && !staged.as_ref()?.accepts(offer)
+        {
+            return None;
+        }
+        let reflection = staged.take()?;
+        observation.ready.send_replace(false);
         if !probes.stage(reflection, Instant::now().into_std()) {
             return None;
         }
@@ -243,7 +276,14 @@ impl ClientPaths {
             return;
         }
         let mut table = self.routes.0.table.lock().unwrap();
-        if network_changed {
+        if network_changed
+            && self
+                .routes
+                .0
+                .listener
+                .as_ref()
+                .is_some_and(|l| l.lock().unwrap().fixed.is_none())
+        {
             self.routes.detach_listener();
         }
         for entry in table.entries.values_mut() {
@@ -257,7 +297,7 @@ impl ClientPaths {
             let Some(leg) = &entry.leg else {
                 continue;
             };
-            entry.observation.invalidated.store(true, Ordering::Release);
+            entry.observation.invalidate();
             entry.observation = Arc::default();
             if foreground {
                 self.routes.activate(leg, entry.observation.clone());
@@ -291,11 +331,12 @@ impl ClientPaths {
     ) -> Option<Prepared> {
         let owner = self.handle.observed.borrow().punch_from?;
         let observation = self.routes.observation(owner)?;
+        let mut ready = observation.ready.subscribe();
         loop {
-            if let Some(pair) = self.routes.prepare(owner, client, server) {
+            if let Some(pair) = self.routes.prepare(owner, client, server, None) {
                 return Some(pair);
             }
-            observation.ready.notified().await;
+            ready.changed().await.ok()?;
         }
     }
 }
@@ -307,47 +348,107 @@ impl ServerMultipathHandle {
         Some(routes.observation(owner)?.udp.subscribe())
     }
 
-    pub fn can_respond(&self) -> bool {
-        self.probes
-            .as_ref()
-            .and_then(|slot| slot.routes.upgrade())
-            .and_then(|inner| PacketRoutes(inner).observation(*self.primary().borrow()))
-            .is_some_and(|o| *o.udp.borrow() && o.reflection.lock().unwrap().is_some())
+    fn readiness(&self, primary: RouteOwner) -> Option<watch::Receiver<bool>> {
+        let routes = PacketRoutes(self.probes.as_ref()?.routes.upgrade()?);
+        Some(routes.observation(primary)?.ready.subscribe())
     }
 
-    /// Install the responder only on an authenticated coordination request.
-    pub fn prepare_responder(&self, client: Fingerprint, server: Fingerprint) -> bool {
-        let Some(slot) = &self.probes else {
-            return false;
-        };
-        let Some(inner) = slot.routes.upgrade() else {
-            return false;
-        };
-        let Some((probes, input)) =
-            PacketRoutes(inner).prepare(*self.primary().borrow(), client, server)
-        else {
-            return false;
-        };
-        let owner = Arc::new(Mutex::new(probes));
-        if self.attach_probes(&owner).is_none() {
-            return false;
+    pub fn can_respond(&self) -> bool {
+        let primary = *self.primary().borrow();
+        self.readiness(primary).is_some_and(|ready| *ready.borrow())
+    }
+
+    /// Wait for this connection's currently advertised readiness to change.
+    /// Subscribe before sampling so a handoff cannot lose the first echo.
+    pub async fn probe_readiness_changed(&self, advertised: bool) {
+        let mut primary = self.primary();
+        loop {
+            let owner = *primary.borrow_and_update();
+            let mut ready = self.readiness(owner);
+            if ready.as_mut().is_some_and(|rx| *rx.borrow_and_update()) != advertised {
+                return;
+            }
+            tokio::select! {
+                result = primary.changed() => if result.is_err() { std::future::pending::<()>().await; },
+                _ = async { ready.as_mut().unwrap().changed().await }, if ready.is_some() => {}
+            }
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn stage_test_reflection(&self, addr: SocketAddr) -> Option<()> {
+        let routes = PacketRoutes(self.probes.as_ref()?.routes.upgrade()?);
+        let observation = routes.observation(*self.primary().borrow())?;
+        if !*observation.udp.borrow() {
+            return None;
+        }
+        let listener = routes.0.listener.as_ref()?.lock().unwrap();
+        observation.record(
+            listener
+                .shared
+                .as_ref()?
+                .port
+                .test_reflection(addr, Instant::now().into_std())?,
+        );
+        Some(())
+    }
+
+    /// Serialize readiness consumption with admission. A duplicate goes
+    /// through the existing responder, including its pacing and replay gates.
+    pub fn accept_probes(
+        &self,
+        client: Fingerprint,
+        server: Fingerprint,
+        offer: ProbeOffer,
+        permitted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<ProbeAnswer> {
+        let slot = self.probes.as_ref()?;
+        let mut guard = slot.owner.lock().unwrap();
+        let current = guard.as_mut()?;
+        let now = Instant::now().into_std();
+        if let Some(owner) = current.upgrade() {
+            let mut probes = owner.lock().unwrap();
+            if !probes.matches(client, server) {
+                return None;
+            }
+            if probes.occupied(now) {
+                return probes.accept(offer, now, permitted);
+            }
+        }
+        if !permitted() || !Probes::valid_offer(&offer, false) {
+            return None;
+        }
+        let routes = PacketRoutes(slot.routes.upgrade()?);
+        let primary = *self.primary().borrow();
+        let (mut probes, input) = routes.prepare(primary, client, server, Some(&offer))?;
+        probes.bind_responder(&routes)?;
+        let answer = probes.accept(offer, now, permitted)?;
+        let owner = Arc::new(Mutex::new(probes));
+        if let Some(old) = current.upgrade() {
+            old.lock().unwrap().withdraw();
+        }
+        *current = Arc::downgrade(&owner);
         let paths = self.clone();
         tokio::spawn(async move {
             paths.respond(owner, input).await;
         });
-        true
+        Some(answer)
     }
 }
 
 #[tokio::test]
 async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candidates() {
     let now = Instant::now().into_std();
-    let open = || {
-        let (endpoint, routes) = PacketRoutes::websocket(None).unwrap();
+    let open = |direct_start: bool| {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
-        routes.attach_listener(socket).unwrap();
+        let (endpoint, routes) = if direct_start {
+            PacketRoutes::direct_client(socket).unwrap()
+        } else {
+            let pair = PacketRoutes::websocket(None).unwrap();
+            pair.1.attach_listener(socket).unwrap();
+            pair
+        };
         let probes = {
             let listener = routes.0.listener.as_ref().unwrap().lock().unwrap();
             let owner = listener.shared.as_ref().unwrap();
@@ -361,8 +462,8 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
         };
         (endpoint, routes, addr, dispatch(probes))
     };
-    let (_client, calling, local, (mut client, mut replies)) = open();
-    let (_server, serving, remote, (mut server, mut requests)) = open();
+    let (_client, calling, local, (mut client, mut replies)) = open(true);
+    let (_server, serving, remote, (mut server, mut requests)) = open(false);
     server.bind_responder(&serving).unwrap();
     let answer = server
         .accept(client.begin(now).unwrap(), now, || true)

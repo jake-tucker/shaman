@@ -203,6 +203,24 @@ impl PacketRoutes {
         )
     }
 
+    /// Keep the original family and socket across a direct start and a
+    /// later relay handoff. Other connections can share this dialer.
+    pub(crate) fn direct_client(socket: UdpSocket) -> io::Result<(Endpoint, Self)> {
+        let listener = Arc::new(Mutex::new(Listener {
+            fixed: Some(socket.local_addr()?),
+            ..Listener::default()
+        }));
+        let (endpoint, routes) = Self::open(
+            Box::new(Detached(listener.clone())),
+            None,
+            MultipathConfig::default(),
+            Some(listener),
+            None,
+        )?;
+        routes.attach_listener(socket)?;
+        Ok((endpoint, routes))
+    }
+
     /// Start a packet endpoint without opening a network port. A serving
     /// endpoint can adopt and release a direct listener independently.
     pub fn websocket(server: Option<noq::ServerConfig>) -> io::Result<(Endpoint, Self)> {
@@ -242,7 +260,11 @@ impl PacketRoutes {
     pub fn detach_listener(&self) {
         if let Some(listener) = &self.0.listener {
             let mut listener = listener.lock().unwrap();
-            listener.shared = None;
+            // Closing the subscriptions wakes each UDP driver with EOF.
+            // Retire the local observations before releasing the OS socket.
+            if let Some(owner) = listener.shared.take() {
+                owner.port.retire();
+            }
             listener.socket = None;
             listener.senders.clear();
         }
@@ -532,7 +554,6 @@ impl PacketRoutes {
         // The client knows when the app sleeps and owns the idle timer.
         // The server still monitors ACK progress for outstanding data.
         driver.initiate_idle_ping = false;
-        let shared = self.binding().is_some();
         handle.probes = Some(Arc::new(traversal::Responder::new(self)));
         let id = Arc::new(());
         self.claim(remote, id.clone(), Scheduler::Server(handle.clone()))?;
@@ -540,11 +561,12 @@ impl PacketRoutes {
         let scheduler = handle.clone();
         let claim_id = id.clone();
         registry.set_classifier(move |addr| {
-            if shared
-                && !virtual_remote(addr)
+            if !virtual_remote(addr)
+                && routes.binding().is_some()
                 && let Some(slot) = &scheduler.probes
+                && let Some(owner) = slot.classify(addr)
             {
-                return slot.classify(addr);
+                return Some(owner);
             }
             routes.claim(addr, claim_id.clone(), Scheduler::Server(scheduler.clone()))
         });
@@ -802,6 +824,7 @@ impl UdpSender for Sender {
 // generation. No QUIC connection can retain the port once it is detached.
 #[derive(Debug, Default)]
 struct Listener {
+    fixed: Option<SocketAddr>,
     shared: Option<automatic::SocketOwner>,
     socket: Option<Box<dyn AsyncUdpSocket>>,
     reader: Option<Waker>,
@@ -815,7 +838,12 @@ struct Detached(Arc<Mutex<Listener>>);
 impl AsyncUdpSocket for Detached {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         // Let noq accept both families before a direct listener exists.
-        Ok((std::net::Ipv6Addr::UNSPECIFIED, 0).into())
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .fixed
+            .unwrap_or_else(|| (std::net::Ipv6Addr::UNSPECIFIED, 0).into()))
     }
 
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {

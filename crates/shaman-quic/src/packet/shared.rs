@@ -54,10 +54,15 @@ pub struct Received {
     pub bytes: Vec<u8>,
 }
 
+struct Subscription {
+    tx: mpsc::Sender<Received>,
+    observation: Option<Weak<automatic::Observation>>,
+}
+
 struct Access {
     direct: Option<Arc<()>>,
     inbox: mpsc::Sender<Received>,
-    routes: HashMap<[u8; 11], mpsc::Sender<Received>>,
+    routes: HashMap<[u8; 11], Subscription>,
     probes: Vec<(SocketAddr, mpsc::WeakSender<Received>)>,
 }
 
@@ -222,7 +227,10 @@ impl Binding {
                 }
             }
             let inbox = if kind == Kind::Relay {
-                access.routes.get(&packet[1..12]).unwrap_or(&access.inbox)
+                access
+                    .routes
+                    .get(&packet[1..12])
+                    .map_or(&access.inbox, |s| &s.tx)
             } else {
                 &access.inbox
             };
@@ -355,9 +363,21 @@ pub struct RelayPort {
     socket: Weak<UdpSocket>,
     inbox: mpsc::Receiver<Received>,
     route: Option<[u8; 11]>,
+    pub(super) observation: Option<Weak<automatic::Observation>>,
 }
 
 impl Port {
+    pub(super) fn retire(&self) {
+        let access = self.binding.access.lock().unwrap().take();
+        if let Some(access) = access {
+            for sub in access.routes.into_values() {
+                if let Some(observation) = sub.observation.and_then(|o| o.upgrade()) {
+                    observation.invalidate();
+                }
+            }
+        }
+    }
+
     pub(super) fn supports(&self, addr: SocketAddr) -> bool {
         self.binding.local.is_ipv4() == addr.is_ipv4()
     }
@@ -368,6 +388,7 @@ impl Port {
             socket: Arc::downgrade(&self.socket),
             inbox: mpsc::channel(1).1,
             route: None,
+            observation: None,
         })
     }
 }
@@ -395,7 +416,13 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
             return false;
         }
         let (tx, rx) = mpsc::channel(32);
-        access.routes.insert(route, tx);
+        access.routes.insert(
+            route,
+            Subscription {
+                tx,
+                observation: self.observation.clone(),
+            },
+        );
         self.inbox = rx;
         self.route = Some(route);
         true

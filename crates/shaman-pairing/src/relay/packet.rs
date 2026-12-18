@@ -498,7 +498,7 @@ impl Driver {
                 }
                 enum Input {
                     WebSocket(Message),
-                    Datagram(Option<(std::net::SocketAddr, Vec<u8>)>),
+                    Udp(Option<udp::Event>),
                     Outbound(Packet),
                 }
                 // Release and retirement preempt queued packets. Within the
@@ -522,7 +522,7 @@ impl Driver {
                     }
                     input = async {
                         tokio::select! {
-                            packet = udp.recv(), if udp.enabled() && !releasing => Ok(Input::Datagram(packet)),
+                            packet = udp.recv(), if udp.receiving() && !releasing => Ok(Input::Udp(packet)),
                             Some(packet) = outgoing.recv(), if !releasing => Ok(Input::Outbound(packet)),
                             frame = source.next() => frame.ok_or(Refusal::Unavailable)?
                                 .map(Input::WebSocket).map_err(transport_error),
@@ -531,11 +531,16 @@ impl Driver {
                 };
                 let frame = match input {
                     Input::WebSocket(frame) => frame,
-                    Input::Datagram(None) => {
+                    Input::Udp(None) => {
                         udp.retire(&mut control, &replies)?;
                         continue;
                     }
-                    Input::Datagram(Some(packet)) => {
+                    Input::Udp(Some(udp::Event::Resolved)) => {
+                        refresh.reset();
+                        udp.check(&mut control, &replies, self.udp.size_recheck)?;
+                        continue;
+                    }
+                    Input::Udp(Some(udp::Event::Datagram(packet))) => {
                         if let Some(bytes) = udp.receive(&mut control, packet) {
                             let _ = self.incoming.try_send((Instant::now(), bytes));
                         }
@@ -570,9 +575,7 @@ impl Driver {
                             }
                             R::Withdraw { .. } => udp.clear(),
                             R::Credentials { grant } => {
-                                refresh.reset();
-                                udp.grant(grant, &mut control, &replies)?;
-                                udp.check(&mut control, &replies, self.udp.size_recheck)?;
+                                udp.grant(grant, 3 * self.udp.interval);
                             }
                             R::Pong { .. } => {
                                 negotiating = false;

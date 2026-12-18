@@ -31,9 +31,9 @@ public_address = "https://relay.example.com"
 # Both byte and packet joins use WebSocket. Forward the full
 # Shaman-Server-Fingerprint header.
 # Optional UDP for packet joins and reflection. Uncomment both and replace
-# the example public IP with yours. Forward external UDP 9443 to UDP 9000.
-# listen_udp = "0.0.0.0:9000"
-# public_udp_address = "192.0.2.1:9443"
+# the example hostname with yours. Permit UDP 443 separately from HTTPS.
+# listen_udp = "0.0.0.0:443"
+# public_udp_address = "relay.example.com:443"
 listen_http = "127.0.0.1:8080"
 #
 # Or serving HTTPS itself, from a certificate chain and its private key in

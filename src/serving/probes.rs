@@ -6,6 +6,38 @@ use shaman_quic::packet::shared::probes::Probes;
 
 type Owner = Arc<StdMutex<Probes>>;
 
+pub(super) fn eligible(
+    state: &ServingState,
+    connection: &ServingConnectionInfo,
+    headers: &HeaderMap,
+) -> bool {
+    state.protocol.version >= VERSION
+        && shaman_pairing::stated_version(headers).is_some_and(|v| v >= VERSION)
+        && connection.enrollment_token.is_none()
+        && !connection.arrived_via_wsl
+}
+
+pub(super) fn transport_support(
+    controller: &ServingController,
+    grant: &PeerGrant,
+    ready: bool,
+) -> shaman_pairing::TransportSupport {
+    let support = controller.transport_support.borrow().clone();
+    if ready
+        && controller.address().is_some()
+        && controller.advertised_udp_listener().is_some()
+        && peer_access::lacking(grant, peer_access::DIRECT_PROBES, false).is_none()
+    {
+        shaman_pairing::TransportSupport::from_features(
+            support
+                .iter()
+                .chain([shaman_pairing::TransportFeature::DirectProbes]),
+        )
+    } else {
+        support
+    }
+}
+
 pub(super) async fn coordinate(
     State(state): State<ServingState>,
     ConnectInfo(connection): ConnectInfo<ServingConnectionInfo>,
@@ -65,17 +97,14 @@ pub(super) async fn coordinate(
     let Some(server) = controller.current_serving_pin() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let owner = match &paths {
-        Some(paths) => {
-            paths.prepare_responder(pin, server);
-            paths.probe_owner()
-        }
-        None => owner.map(|extension| extension.0),
-    };
-    let Some(owner) = owner else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let window = owner.lock().unwrap().window();
+    let owner = paths
+        .as_ref()
+        .and_then(|paths| paths.probe_owner())
+        .or_else(|| owner.map(|extension| extension.0));
+    let window = owner
+        .as_ref()
+        .map(|owner| owner.lock().unwrap().window())
+        .unwrap_or_else(|| shaman_quic::packet::shared::probes::ProbeTimings::default().window);
     let Ok(Ok(bytes)) =
         tokio::time::timeout(window, axum::body::to_bytes(request.into_body(), MAX_BYTES)).await
     else {
@@ -88,11 +117,18 @@ pub(super) async fn coordinate(
     if !available() || !controller.is_enrolled_peer(pin) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let mut probes = owner.lock().unwrap();
-    if probes.matches(pin, server)
-        && let Some(answer) =
+    let answer = if let Some(paths) = paths {
+        paths.accept_probes(pin, server, offer, permitted)
+    } else {
+        owner.and_then(|owner| {
+            let mut probes = owner.lock().unwrap();
+            if !probes.matches(pin, server) {
+                return None;
+            }
             probes.accept(offer, tokio::time::Instant::now().into_std(), permitted)
-    {
+        })
+    };
+    if let Some(answer) = answer {
         return ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response();
     }
     StatusCode::NOT_FOUND.into_response()

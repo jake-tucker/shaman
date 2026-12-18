@@ -199,7 +199,8 @@ impl Negotiation {
     }
 }
 
-fn valid_host(host: &str) -> bool {
+/// A host as carried in a UDP grant, without brackets or port.
+pub fn valid_udp_host(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().is_ok()
         || (host.len() <= 253
             && host
@@ -218,6 +219,6 @@ fn valid_host(host: &str) -> bool {
 
 impl Credentials {
     pub(super) fn valid(&self) -> bool {
-        self.to_relay != self.to_endpoint && valid_host(&self.host)
+        self.to_relay != self.to_endpoint && valid_udp_host(&self.host)
     }
 }
