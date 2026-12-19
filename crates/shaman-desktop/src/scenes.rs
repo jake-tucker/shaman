@@ -2671,6 +2671,14 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-discovery-list", |w| {
         pose_network_map_discovery(w, crate::network_map::model::MapPresentation::List);
     }),
+    // Desktop network map with a corroborated inferred Ethernet + Wi-Fi discovery group alongside an unmerged WSL group and Shaman relay path.
+    ("network-map-discovery-inferred", |w| {
+        pose_network_map_discovery_inferred(w, crate::network_map::model::MapPresentation::Graph);
+    }),
+    // Desktop network map list view with a corroborated inferred Ethernet + Wi-Fi discovery group.
+    ("network-map-discovery-inferred-list", |w| {
+        pose_network_map_discovery_inferred(w, crate::network_map::model::MapPresentation::List);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6322,8 +6330,8 @@ fn pose_network_map_discovery(
 ) {
     use shaman_protocol::{
         ActiveConnectionDetail, LocalDiscoveryAssociation, LocalDiscoveryInterfaceGroup,
-        LocalDiscoverySnapshot, LocalDiscoveryStanding, RemoteConnectivitySnapshot,
-        ServingPathKind,
+        LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
+        LocalDiscoveryStanding, RemoteConnectivitySnapshot, ServingPathKind,
     };
 
     pose_network_map_scene(w, presentation);
@@ -6344,10 +6352,12 @@ fn pose_network_map_discovery(
     let discovery = LocalDiscoverySnapshot {
         standing: LocalDiscoveryStanding::Active,
         browse_generation: 1,
+        correlation_support: LocalDiscoveryPlatformSupport::PendingHardwareVerification,
         groups: vec![
             LocalDiscoveryInterfaceGroup {
                 interface_index: 4,
                 interface_name: "en0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
                 interface_description: Some("Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
@@ -6371,6 +6381,7 @@ fn pose_network_map_discovery(
             LocalDiscoveryInterfaceGroup {
                 interface_index: 9,
                 interface_name: "en1".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Studio Wi-Fi".to_owned()),
                 browse_generation: 1,
@@ -6384,6 +6395,7 @@ fn pose_network_map_discovery(
                 }],
             },
         ],
+        inferred_groups: Vec::new(),
     };
     w.settings.serving.set_local_discovery_for_test(discovery);
     w.land_passive_serving_diagnostics(
@@ -6395,6 +6407,110 @@ fn pose_network_map_discovery(
     w.pose_network_map(
         crate::network_map::model::MapSelection::DiscoveryGroup {
             group_id: "lan:1:4".to_owned(),
+        },
+        presentation,
+    );
+}
+
+fn pose_network_map_discovery_inferred(
+    w: &mut Window,
+    presentation: crate::network_map::model::MapPresentation,
+) {
+    use shaman_protocol::{
+        ActiveConnectionDetail, LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind,
+        LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind,
+        LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot, LocalDiscoveryStanding,
+        RemoteConnectivitySnapshot, ServingPathKind,
+    };
+
+    pose_network_map_scene(w, presentation);
+    let studio_fp = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000".to_owned();
+    let pocket_fp = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned();
+    let relay_obs = RemoteConnectivitySnapshot {
+        remote: "Studio".to_owned(),
+        selected_work_path: Some(ServingPathKind::RelayQuic),
+        connections: vec![ActiveConnectionDetail {
+            path: ServingPathKind::RelayQuic,
+            connections: 1,
+            carrying_selected_work: true,
+            this_device_carrier: None,
+            remote_carrier: None,
+        }],
+        ..Default::default()
+    };
+    let discovery = LocalDiscoverySnapshot {
+        standing: LocalDiscoveryStanding::Active,
+        browse_generation: 1,
+        correlation_support: LocalDiscoveryPlatformSupport::Enabled,
+        groups: vec![
+            LocalDiscoveryInterfaceGroup {
+                interface_index: 4,
+                interface_name: "en0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+                interface_description: Some("Ethernet".to_owned()),
+                wifi_name: None,
+                browse_generation: 1,
+                continuity_generation: 1,
+                freshest_age_ms: 4_000,
+                associations: vec![LocalDiscoveryAssociation {
+                    fingerprint: studio_fp.clone(),
+                    remote_name: "Studio".to_owned(),
+                    age_ms: 4_000,
+                    expires_in_ms: 56_000,
+                }],
+            },
+            LocalDiscoveryInterfaceGroup {
+                interface_index: 9,
+                interface_name: "en1".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                interface_description: Some("Wi-Fi".to_owned()),
+                wifi_name: Some("Studio Wi-Fi".to_owned()),
+                browse_generation: 1,
+                continuity_generation: 1,
+                freshest_age_ms: 5_000,
+                associations: vec![LocalDiscoveryAssociation {
+                    fingerprint: studio_fp,
+                    remote_name: "Studio".to_owned(),
+                    age_ms: 5_000,
+                    expires_in_ms: 55_000,
+                }],
+            },
+            LocalDiscoveryInterfaceGroup {
+                interface_index: 14,
+                interface_name: "eth0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::Wsl,
+                interface_description: Some("WSL".to_owned()),
+                wifi_name: None,
+                browse_generation: 1,
+                continuity_generation: 1,
+                freshest_age_ms: 8_000,
+                associations: vec![LocalDiscoveryAssociation {
+                    fingerprint: pocket_fp,
+                    remote_name: "Pocket".to_owned(),
+                    age_ms: 8_000,
+                    expires_in_ms: 52_000,
+                }],
+            },
+        ],
+        inferred_groups: vec![LocalDiscoveryInferredGroup {
+            interface_indices: vec![4, 9],
+            corroboration: LocalDiscoveryCorroborationKind::GatewayLinkLayer,
+            corroboration_age_ms: 6_000,
+            corroboration_expires_in_ms: 54_000,
+            shared_announcement_count: 1,
+            continuity_generation: 1,
+        }],
+    };
+    w.settings.serving.set_local_discovery_for_test(discovery);
+    w.land_passive_serving_diagnostics(
+        None,
+        Some(1),
+        crate::run::own::PassiveStandingUpdate::Unchanged,
+        vec![relay_obs],
+    );
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::DiscoveryGroup {
+            group_id: "lan-inferred:1:4:9".to_owned(),
         },
         presentation,
     );

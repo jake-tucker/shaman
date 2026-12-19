@@ -23,6 +23,7 @@ use rune_kit::{
 };
 use shaman_client_model::client::ClientModel;
 use shaman_protocol::{
+    LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
     LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
     Remote, RemoteConnectivitySnapshot, RemoteStatus, SessionTimestamp, Way,
 };
@@ -356,13 +357,38 @@ pub(crate) struct DiscoveryGroupMember {
     pub(crate) uses_relay: bool,
 }
 
-/// One independent per-interface local discovery group on this observer (`#1286`).
+/// One constituent receiving interface inside a `DiscoveryGroupNode` (`#1287`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DiscoveryGroupInterface {
+    pub(crate) interface_index: u32,
+    pub(crate) interface_name: String,
+    pub(crate) interface_kind: LocalDiscoveryInterfaceKind,
+    pub(crate) interface_description: Option<String>,
+    pub(crate) wifi_name: Option<String>,
+}
+
+/// Explanation metadata for a reversible pairwise inferred group combining
+/// Ethernet and Wi-Fi observations (`#1287`, `#1273`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct InferredGroupEvidence {
+    pub(crate) corroboration: LocalDiscoveryCorroborationKind,
+    pub(crate) corroboration_age_ms: u64,
+    pub(crate) corroboration_expires_in_ms: u64,
+    pub(crate) shared_announcement_count: u32,
+    pub(crate) interfaces: Vec<DiscoveryGroupInterface>,
+}
+
+/// One local discovery group on this observer — either an independent
+/// per-interface group (`#1286`) or a reversible pairwise inferred Ethernet +
+/// Wi-Fi group (`#1287`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DiscoveryGroupNode {
-    /// Continuity-scoped ID (`lan:<browse_generation>:<interface_index>`).
+    /// Continuity-scoped ID (`lan:<continuity>:<interface_index>` or
+    /// `lan-inferred:<continuity>:<iface_a>:<iface_b>`).
     pub(crate) id: String,
     pub(crate) interface_index: u32,
     pub(crate) interface_name: String,
+    pub(crate) interface_kind: LocalDiscoveryInterfaceKind,
     pub(crate) interface_description: Option<String>,
     pub(crate) wifi_name: Option<String>,
     pub(crate) browse_generation: u64,
@@ -374,9 +400,42 @@ pub(crate) struct DiscoveryGroupNode {
     pub(crate) has_duplicate_label: bool,
     pub(crate) freshest_age_ms: u64,
     pub(crate) members: Vec<DiscoveryGroupMember>,
+    /// Present only when this group is a reversible pairwise inferred Ethernet
+    /// + Wi-Fi group backed by all three `#1273` tests.
+    pub(crate) inference: Option<InferredGroupEvidence>,
 }
 
 impl DiscoveryGroupNode {
+    pub(crate) fn is_inferred(&self) -> bool {
+        self.inference.is_some()
+    }
+
+    pub(crate) fn interface_indices(&self) -> Vec<u32> {
+        if let Some(inf) = &self.inference {
+            inf.interfaces.iter().map(|i| i.interface_index).collect()
+        } else {
+            vec![self.interface_index]
+        }
+    }
+
+    pub(crate) fn interface_summary(&self) -> String {
+        if let Some(inf) = &self.inference {
+            inf.interfaces
+                .iter()
+                .map(|i| {
+                    if i.interface_name.trim().is_empty() {
+                        format!("#{}", i.interface_index)
+                    } else {
+                        i.interface_name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        } else {
+            self.interface_name.clone()
+        }
+    }
+
     pub(crate) fn matches_query(&self, query: &str) -> bool {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -385,6 +444,22 @@ impl DiscoveryGroupNode {
         if self.display_label.to_ascii_lowercase().contains(&q)
             || self.base_label.to_ascii_lowercase().contains(&q)
             || self.interface_name.to_ascii_lowercase().contains(&q)
+            || (self.is_inferred() && "inferred".contains(&q))
+        {
+            return true;
+        }
+        if let Some(inf) = &self.inference
+            && inf.interfaces.iter().any(|iface| {
+                iface.interface_name.to_ascii_lowercase().contains(&q)
+                    || iface
+                        .interface_description
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q))
+                    || iface
+                        .wifi_name
+                        .as_deref()
+                        .is_some_and(|w| w.to_ascii_lowercase().contains(&q))
+            })
         {
             return true;
         }
@@ -414,6 +489,7 @@ pub(crate) struct MachineDiscoveryAssociation {
     pub(crate) interface_name: String,
     pub(crate) interface_index: u32,
     pub(crate) age_ms: u64,
+    pub(crate) is_inferred: bool,
 }
 
 /// One machine identity on the map, grouped strictly by full fingerprint.
@@ -554,6 +630,7 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) evidence: EvidenceStanding,
     pub(crate) discovery_standing: LocalDiscoveryStanding,
     pub(crate) discovery_browse_generation: u64,
+    pub(crate) discovery_correlation_support: LocalDiscoveryPlatformSupport,
     pub(crate) discovery_groups: Vec<DiscoveryGroupNode>,
 }
 
@@ -726,6 +803,7 @@ impl NetworkMapSnapshot {
             evidence: evidence.standing,
             discovery_standing: evidence.local_discovery.standing,
             discovery_browse_generation: evidence.local_discovery.browse_generation,
+            discovery_correlation_support: evidence.local_discovery.correlation_support,
             discovery_groups,
         }
     }
@@ -815,10 +893,13 @@ fn format_peer_active_path(path: &PeerActivePath) -> String {
     path.label()
 }
 
-/// Builds independent per-interface local discovery groups from `local_discovery`
-/// for paired identities present in `machines`, advancing ages by `elapsed_ms`,
-/// pruning expired associations (`elapsed_ms >= expires_in_ms`), and attaching
-/// all supported associations onto each single `MachineNode` (`#1286`).
+/// Builds local discovery groups from `local_discovery` for paired identities
+/// present in `machines`, advancing ages by `elapsed_ms`, pruning expired
+/// associations (`elapsed_ms >= expires_in_ms`), combining reversible pairwise
+/// inferred Ethernet + Wi-Fi groups only when `correlation_support == Enabled`
+/// and corroboration is still fresh (`elapsed_ms < corroboration_expires_in_ms`),
+/// and attaching all supported associations onto each single `MachineNode`
+/// (`#1286`, `#1287`).
 fn build_discovery_groups(
     machines: &mut [MachineNode],
     local_discovery: &LocalDiscoverySnapshot,
@@ -850,9 +931,13 @@ fn build_discovery_groups(
         })
         .collect();
 
-    let mut raw_groups: Vec<DiscoveryGroupNode> = Vec::new();
-    let mut fallback_ordinal = 1usize;
+    struct LiveInterfaceGroup<'a> {
+        raw: &'a shaman_protocol::LocalDiscoveryInterfaceGroup,
+        members: Vec<DiscoveryGroupMember>,
+        freshest_age_ms: u64,
+    }
 
+    let mut live_by_idx: BTreeMap<u32, LiveInterfaceGroup<'_>> = BTreeMap::new();
     for raw in &local_discovery.groups {
         let mut members = Vec::new();
         for assoc in &raw.associations {
@@ -888,7 +973,160 @@ fn build_discovery_groups(
             .map(|m| m.age_ms)
             .min()
             .unwrap_or(raw.freshest_age_ms);
+        live_by_idx.insert(
+            raw.interface_index,
+            LiveInterfaceGroup {
+                raw,
+                members,
+                freshest_age_ms,
+            },
+        );
+    }
 
+    let mut raw_groups: Vec<DiscoveryGroupNode> = Vec::new();
+    let mut fallback_ordinal = 1usize;
+
+    // Combine pairwise inferred Ethernet + Wi-Fi groups only when platform
+    // correlation is enabled and corroboration is still fresh; otherwise keep
+    // every per-interface group separate and immediately usable.
+    if local_discovery.correlation_support == LocalDiscoveryPlatformSupport::Enabled {
+        for inf in &local_discovery.inferred_groups {
+            if elapsed_ms >= inf.corroboration_expires_in_ms || inf.interface_indices.len() != 2 {
+                continue;
+            }
+            let mut indices = inf.interface_indices.clone();
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.len() != 2 {
+                continue;
+            }
+            let (idx_a, idx_b) = (indices[0], indices[1]);
+            if !live_by_idx.contains_key(&idx_a) || !live_by_idx.contains_key(&idx_b) {
+                continue;
+            }
+            let Some(group_a) = live_by_idx.remove(&idx_a) else {
+                continue;
+            };
+            let Some(group_b) = live_by_idx.remove(&idx_b) else {
+                live_by_idx.insert(idx_a, group_a);
+                continue;
+            };
+
+            // Deduplicate paired members across both interfaces by full fingerprint.
+            let mut merged_members: HashMap<String, DiscoveryGroupMember> = HashMap::new();
+            for member in group_a.members.into_iter().chain(group_b.members) {
+                merged_members
+                    .entry(member.fingerprint.clone())
+                    .and_modify(|existing| {
+                        if member.age_ms < existing.age_ms {
+                            existing.age_ms = member.age_ms;
+                        }
+                        if member.expires_in_ms > existing.expires_in_ms {
+                            existing.expires_in_ms = member.expires_in_ms;
+                        }
+                    })
+                    .or_insert(member);
+            }
+            let mut members: Vec<DiscoveryGroupMember> = merged_members.into_values().collect();
+            members.sort_by(|a, b| {
+                a.primary_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.primary_name.to_ascii_lowercase())
+                    .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+            });
+            let freshest_age_ms = members
+                .iter()
+                .map(|m| m.age_ms)
+                .min()
+                .unwrap_or_else(|| group_a.freshest_age_ms.min(group_b.freshest_age_ms));
+
+            let continuity = if inf.continuity_generation != 0 {
+                inf.continuity_generation
+            } else {
+                local_discovery.browse_generation
+            };
+            let id = format!("lan-inferred:{continuity}:{idx_a}:{idx_b}");
+            let interfaces = vec![
+                DiscoveryGroupInterface {
+                    interface_index: group_a.raw.interface_index,
+                    interface_name: group_a.raw.interface_name.clone(),
+                    interface_kind: group_a.raw.interface_kind,
+                    interface_description: group_a.raw.interface_description.clone(),
+                    wifi_name: group_a.raw.wifi_name.clone(),
+                },
+                DiscoveryGroupInterface {
+                    interface_index: group_b.raw.interface_index,
+                    interface_name: group_b.raw.interface_name.clone(),
+                    interface_kind: group_b.raw.interface_kind,
+                    interface_description: group_b.raw.interface_description.clone(),
+                    wifi_name: group_b.raw.wifi_name.clone(),
+                },
+            ];
+
+            let wifi_name = match (
+                group_a
+                    .raw
+                    .wifi_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                group_b
+                    .raw
+                    .wifi_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                (Some(w), None) | (None, Some(w)) => Some(w.to_owned()),
+                (Some(wa), Some(wb)) if wa.eq_ignore_ascii_case(wb) => Some(wa.to_owned()),
+                _ => None,
+            };
+            let combined_desc = combined_interface_description(&interfaces);
+            let combined_iface_names = interfaces
+                .iter()
+                .map(|i| i.interface_name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" + ");
+
+            let (base_label, label_source) = resolve_group_label(
+                local_group_labels.get(&id).map(String::as_str),
+                wifi_name.as_deref(),
+                combined_desc.as_deref(),
+                &combined_iface_names,
+                &mut fallback_ordinal,
+            );
+
+            raw_groups.push(DiscoveryGroupNode {
+                id,
+                interface_index: idx_a,
+                interface_name: combined_iface_names,
+                interface_kind: group_a.raw.interface_kind,
+                interface_description: combined_desc,
+                wifi_name,
+                browse_generation: group_a.raw.browse_generation,
+                display_label: base_label.clone(),
+                base_label,
+                label_source,
+                has_duplicate_label: false,
+                freshest_age_ms,
+                members,
+                inference: Some(InferredGroupEvidence {
+                    corroboration: inf.corroboration,
+                    corroboration_age_ms: inf.corroboration_age_ms.saturating_add(elapsed_ms),
+                    corroboration_expires_in_ms: inf
+                        .corroboration_expires_in_ms
+                        .saturating_sub(elapsed_ms),
+                    shared_announcement_count: inf.shared_announcement_count,
+                    interfaces,
+                }),
+            });
+        }
+    }
+
+    // Emit every remaining unmerged receiving interface as its own group.
+    for (_, live) in live_by_idx {
+        let raw = live.raw;
         let continuity = if raw.continuity_generation != 0 {
             raw.continuity_generation
         } else {
@@ -907,6 +1145,7 @@ fn build_discovery_groups(
             id,
             interface_index: raw.interface_index,
             interface_name: raw.interface_name.clone(),
+            interface_kind: raw.interface_kind,
             interface_description: raw.interface_description.clone(),
             wifi_name: raw.wifi_name.clone(),
             browse_generation: raw.browse_generation,
@@ -914,13 +1153,14 @@ fn build_discovery_groups(
             base_label,
             label_source,
             has_duplicate_label: false,
-            freshest_age_ms,
-            members,
+            freshest_age_ms: live.freshest_age_ms,
+            members: live.members,
+            inference: None,
         });
     }
 
-    // Detect duplicate base labels across distinct receiving interfaces and
-    // disambiguate them without ever merging separate interface groups.
+    // Detect duplicate base labels across distinct groups and disambiguate
+    // them without ever merging separate groups by name.
     let mut label_counts: HashMap<String, usize> = HashMap::new();
     for group in &raw_groups {
         *label_counts
@@ -934,17 +1174,22 @@ fn build_discovery_groups(
             .unwrap_or(0);
         if count > 1 {
             group.has_duplicate_label = true;
-            let iface = group.interface_name.trim();
-            if !iface.is_empty() && !iface.eq_ignore_ascii_case(&group.base_label) {
-                group.display_label = format!(
-                    "{} ({}, #{})",
-                    group.base_label, iface, group.interface_index
-                );
+            if group.is_inferred() {
+                group.display_label =
+                    format!("{} ({})", group.base_label, group.interface_summary());
             } else {
-                group.display_label = format!(
-                    "{} (interface #{})",
-                    group.base_label, group.interface_index
-                );
+                let iface = group.interface_name.trim();
+                if !iface.is_empty() && !iface.eq_ignore_ascii_case(&group.base_label) {
+                    group.display_label = format!(
+                        "{} ({}, #{})",
+                        group.base_label, iface, group.interface_index
+                    );
+                } else {
+                    group.display_label = format!(
+                        "{} (interface #{})",
+                        group.base_label, group.interface_index
+                    );
+                }
             }
         }
     }
@@ -958,6 +1203,8 @@ fn build_discovery_groups(
 
     // Attach all supported group associations to each single `MachineNode`.
     for group in &raw_groups {
+        let iface_summary = group.interface_summary();
+        let is_inferred = group.is_inferred();
         for member in &group.members {
             if let Some(machine) = machines
                 .iter_mut()
@@ -968,9 +1215,10 @@ fn build_discovery_groups(
                     .push(MachineDiscoveryAssociation {
                         group_id: group.id.clone(),
                         group_label: group.display_label.clone(),
-                        interface_name: group.interface_name.clone(),
+                        interface_name: iface_summary.clone(),
                         interface_index: group.interface_index,
                         age_ms: member.age_ms,
+                        is_inferred,
                     });
             }
         }
@@ -985,6 +1233,33 @@ fn build_discovery_groups(
     }
 
     raw_groups
+}
+
+fn combined_interface_description(interfaces: &[DiscoveryGroupInterface]) -> Option<String> {
+    let mut parts = Vec::new();
+    for iface in interfaces {
+        let label = iface
+            .interface_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let name = iface.interface_name.trim();
+                if name.is_empty() { None } else { Some(name) }
+            });
+        if let Some(label) = label
+            && !parts
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(label))
+        {
+            parts.push(label.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" + "))
+    }
 }
 
 /// Label precedence (`#1286`, `#1247`):
@@ -1141,6 +1416,9 @@ pub(crate) struct NetworkMapWindow {
     pub(crate) viewport: [f32; 2],
     pub(crate) notice: Option<String>,
     pub(crate) group_rename: Option<GroupRenameDraft>,
+    /// Receiving interface indices of the currently selected discovery group,
+    /// used to follow selection cleanly across merge and split (`#1287`).
+    pub(crate) selected_group_interfaces: Vec<u32>,
 }
 
 impl Default for NetworkMapWindow {
@@ -1163,6 +1441,7 @@ impl Default for NetworkMapWindow {
             viewport: [880.0, 560.0],
             notice: None,
             group_rename: None,
+            selected_group_interfaces: Vec::new(),
         }
     }
 }
@@ -1232,6 +1511,13 @@ impl NetworkMapWindow {
 
     pub(crate) fn select(&mut self, selection: MapSelection, snapshot: &NetworkMapSnapshot) {
         if self.selection != selection {
+            self.selected_group_interfaces = match &selection {
+                MapSelection::DiscoveryGroup { group_id } => snapshot
+                    .discovery_group(group_id)
+                    .map(DiscoveryGroupNode::interface_indices)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
             self.selection = selection;
             self.notice = None;
             if self
@@ -1463,16 +1749,59 @@ impl NetworkMapWindow {
                 }
             }
             MapSelection::DiscoveryGroup { group_id } => {
-                if snapshot.discovery_group(&group_id).is_none() {
-                    self.selection = MapSelection::ThisMachine;
-                    self.group_rename = None;
-                    self.notice = Some(
-                        if snapshot.discovery_standing == LocalDiscoveryStanding::DeniedOrDisabled {
-                            "Local discovery was turned off or permission was denied.".to_owned()
+                if let Some(current) = snapshot.discovery_group(&group_id) {
+                    self.selected_group_interfaces = current.interface_indices();
+                } else {
+                    let was_inferred = group_id.starts_with("lan-inferred:");
+                    let overlapping: Vec<&DiscoveryGroupNode> = snapshot
+                        .discovery_groups
+                        .iter()
+                        .filter(|g| {
+                            g.interface_indices()
+                                .iter()
+                                .any(|idx| self.selected_group_interfaces.contains(idx))
+                        })
+                        .collect();
+
+                    if was_inferred && !overlapping.is_empty() {
+                        let survivor = overlapping[0];
+                        self.selection = MapSelection::DiscoveryGroup {
+                            group_id: survivor.id.clone(),
+                        };
+                        self.selected_group_interfaces = survivor.interface_indices();
+                        self.group_rename = None;
+                        self.notice = Some(if overlapping.len() > 1 {
+                            "Inferred group split into separate per-interface groups because corroborating evidence changed or expired.".to_owned()
                         } else {
-                            "Selected local discovery group is no longer current.".to_owned()
-                        },
-                    );
+                            "Inferred group split after an interface changed; showing surviving interface group.".to_owned()
+                        });
+                    } else if !was_inferred
+                        && let Some(merged) = overlapping.iter().find(|g| g.is_inferred())
+                    {
+                        self.selection = MapSelection::DiscoveryGroup {
+                            group_id: merged.id.clone(),
+                        };
+                        self.selected_group_interfaces = merged.interface_indices();
+                        self.group_rename = None;
+                        self.notice = Some(
+                            "Interfaces were combined into an inferred local discovery group."
+                                .to_owned(),
+                        );
+                    } else {
+                        self.selection = MapSelection::ThisMachine;
+                        self.selected_group_interfaces.clear();
+                        self.group_rename = None;
+                        self.notice = Some(
+                            if snapshot.discovery_standing
+                                == LocalDiscoveryStanding::DeniedOrDisabled
+                            {
+                                "Local discovery was turned off or permission was denied."
+                                    .to_owned()
+                            } else {
+                                "Selected local discovery group is no longer current.".to_owned()
+                            },
+                        );
+                    }
                 }
             }
         }

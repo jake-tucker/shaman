@@ -35,7 +35,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     num::NonZeroU16,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -48,10 +48,12 @@ use mdns_sd::{IfKind, MDNS_PORT, ScopedIp, ServiceDaemon, ServiceEvent, ServiceI
 use shaman_identity::Fingerprint;
 use shaman_pairing::{
     DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL, DirectAddressPolicy, DiscoveryInterface,
-    DiscoveryInterfaceMetadata, IpPrefix, ObservedLanService, Redeemer,
+    DiscoveryInterfaceMetadata, GatewayLinkLayerEvidence, IdentifiedNetworkEvidence,
+    InterfaceCorrelationEvidence, IpPrefix, ObservedLanService, Redeemer,
     discovery::{DISCOVERY_SERVICE_TYPE, DiscoveryInstance, DiscoveryNonce, DiscoverySecret},
     format_discovery_txt_records, parse_discovery_txt_quic_port,
 };
+use shaman_protocol::LocalDiscoveryInterfaceKind;
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc},
     task::JoinHandle,
@@ -75,6 +77,19 @@ pub(crate) const MAX_DISCOVERY_INTERFACES: usize = 16;
 /// [`MdnsSdBackend::with_goodbye_timeout`]).
 pub(crate) const DEFAULT_GOODBYE_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Validity window for passively collected per-interface correlation evidence
+/// (gateway IP + link-layer MAC or OS identified network; `#1287`).
+pub(crate) const DEFAULT_CORRELATION_EVIDENCE_TTL: Duration = Duration::from_secs(60);
+
+/// Passively collected gateway IP and link-layer (MAC) evidence on one host
+/// interface (`#1287`, `#1273`). Strictly memory-only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PassiveGatewaySample {
+    pub(crate) gateway_ip: IpAddr,
+    pub(crate) gateway_mac: [u8; 6],
+    pub(crate) ambiguous: bool,
+}
+
 /// Injectable 16-byte random nonce generator for deterministic advertiser
 /// tests.
 pub(crate) type NonceGenerator = Arc<dyn Fn() -> Result<DiscoveryNonce> + Send + Sync>;
@@ -84,8 +99,9 @@ fn default_nonce_generator() -> NonceGenerator {
 }
 
 /// Snapshot of one host network interface including its OS index, name,
-/// operational state, assigned IPs, on-link subnet prefixes, and passively
-/// available human-readable metadata (`#1286`).
+/// operational state, assigned IPs, on-link subnet prefixes, passively
+/// available human-readable metadata (`#1286`), and passive correlation
+/// evidence (`#1287`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HostLanInterface {
     pub(crate) index: u32,
@@ -99,6 +115,13 @@ pub(crate) struct HostLanInterface {
     /// Already available Wi-Fi network name (SSID) if passively known without
     /// prompting for OS permission.
     pub(crate) wifi_name: Option<String>,
+    /// Passively classified physical/virtual kind of this interface (`#1287`).
+    pub(crate) kind: LocalDiscoveryInterfaceKind,
+    /// Passively read gateway IP + link-layer MAC on this interface, if any.
+    pub(crate) gateway_evidence: Option<PassiveGatewaySample>,
+    /// Opaque OS identified-network ID covering this adapter, if passively
+    /// known without prompting or spawning subprocesses.
+    pub(crate) identified_network_id: Option<String>,
 }
 
 /// Injectable source of host network interfaces with on-link subnet prefixes.
@@ -130,6 +153,7 @@ impl LanInterfaceScanner for OsLanInterfaceScanner {
 
 fn scan_os_lan_interfaces() -> std::io::Result<Vec<HostLanInterface>> {
     let raw = if_addrs::get_if_addrs()?;
+    let passive_gateways = passive_os_gateway_evidence();
     let mut grouped: BTreeMap<(u32, String), HostLanInterface> = BTreeMap::new();
     for iface in raw {
         let Some(index) = iface.index.filter(|idx| *idx != 0) else {
@@ -149,6 +173,8 @@ fn scan_os_lan_interfaces() -> std::io::Result<Vec<HostLanInterface>> {
             .entry((index, iface.name.clone()))
             .or_insert_with(|| {
                 let meta = passive_os_interface_metadata(&iface.name);
+                let kind = passive_os_interface_kind(&iface.name);
+                let gateway_evidence = passive_gateways.get(&iface.name).cloned();
                 HostLanInterface {
                     index,
                     name: iface.name.clone(),
@@ -158,6 +184,9 @@ fn scan_os_lan_interfaces() -> std::io::Result<Vec<HostLanInterface>> {
                     on_link_prefixes: Vec::new(),
                     description: meta.description,
                     wifi_name: meta.wifi_name,
+                    kind,
+                    gateway_evidence,
+                    identified_network_id: None,
                 }
             });
         entry.is_up |= is_up;
@@ -172,6 +201,230 @@ fn scan_os_lan_interfaces() -> std::io::Result<Vec<HostLanInterface>> {
         }
     }
     Ok(grouped.into_values().collect())
+}
+
+/// Passively classifies an OS interface as physical Ethernet, physical Wi-Fi,
+/// WSL, bridge, tunnel, virtual, or unknown without prompting or spawning
+/// subprocesses (`#1287`, `#1273`).
+fn passive_os_interface_kind(name: &str) -> LocalDiscoveryInterfaceKind {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return LocalDiscoveryInterfaceKind::Unknown;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let is_wsl = std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|rel| {
+            let lower = rel.to_ascii_lowercase();
+            lower.contains("microsoft") || lower.contains("wsl")
+        });
+        if is_wsl {
+            return LocalDiscoveryInterfaceKind::Wsl;
+        }
+        let base = std::path::Path::new("/sys/class/net").join(trimmed);
+        if base.join("bridge").exists() {
+            return LocalDiscoveryInterfaceKind::Bridge;
+        }
+        if base.join("tun_flags").exists()
+            || std::fs::read_to_string(base.join("type")).is_ok_and(|t| t.trim() == "65534")
+        {
+            return LocalDiscoveryInterfaceKind::Tunnel;
+        }
+        let has_device = base.join("device").exists();
+        let is_wireless = base.join("wireless").exists()
+            || std::fs::read_to_string(base.join("uevent"))
+                .is_ok_and(|u| u.lines().any(|line| line == "DEVTYPE=wlan"));
+        if is_wireless {
+            return if has_device {
+                LocalDiscoveryInterfaceKind::PhysicalWifi
+            } else {
+                LocalDiscoveryInterfaceKind::Virtual
+            };
+        }
+        if has_device && std::fs::read_to_string(base.join("type")).is_ok_and(|t| t.trim() == "1") {
+            return LocalDiscoveryInterfaceKind::PhysicalEthernet;
+        }
+        if base.exists() {
+            return LocalDiscoveryInterfaceKind::Virtual;
+        }
+        LocalDiscoveryInterfaceKind::Unknown
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        // On Windows and macOS, leave classification conservative until
+        // installed-hardware corroboration is recorded per platform (#1287).
+        let _ = trimmed;
+        LocalDiscoveryInterfaceKind::Unknown
+    }
+}
+
+/// Passively reads default IPv4 gateway IP + link-layer MAC per interface on
+/// Linux from `/proc/net/route` and `/proc/net/arp` without spawning
+/// subprocesses, opening sockets, or prompting (`#1287`, `#1273`).
+fn passive_os_gateway_evidence() -> HashMap<String, PassiveGatewaySample> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(route_text) = std::fs::read_to_string("/proc/net/route") else {
+            return HashMap::new();
+        };
+        let Ok(arp_text) = std::fs::read_to_string("/proc/net/arp") else {
+            return HashMap::new();
+        };
+        combine_linux_gateway_evidence(&route_text, &arp_text)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        HashMap::new()
+    }
+}
+
+/// Pure parser combining `/proc/net/route` and `/proc/net/arp` text into
+/// per-interface [`PassiveGatewaySample`]s (compiled on all platforms for unit
+/// testing; `#1287`).
+#[cfg(any(target_os = "linux", test))]
+fn combine_linux_gateway_evidence(
+    route_text: &str,
+    arp_text: &str,
+) -> HashMap<String, PassiveGatewaySample> {
+    let routes = parse_linux_proc_net_route(route_text);
+    let arp = parse_linux_proc_net_arp(arp_text);
+    let mut out = HashMap::new();
+    for (iface, (gw_opt, route_ambiguous)) in routes {
+        if route_ambiguous {
+            out.insert(
+                iface,
+                PassiveGatewaySample {
+                    gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    gateway_mac: [0; 6],
+                    ambiguous: true,
+                },
+            );
+            continue;
+        }
+        let Some(gw_ip) = gw_opt else {
+            continue;
+        };
+        if let Some((mac_opt, arp_ambiguous)) = arp.get(&(iface.clone(), gw_ip)) {
+            if *arp_ambiguous {
+                out.insert(
+                    iface,
+                    PassiveGatewaySample {
+                        gateway_ip: IpAddr::V4(gw_ip),
+                        gateway_mac: [0; 6],
+                        ambiguous: true,
+                    },
+                );
+            } else if let Some(mac) = *mac_opt {
+                out.insert(
+                    iface,
+                    PassiveGatewaySample {
+                        gateway_ip: IpAddr::V4(gw_ip),
+                        gateway_mac: mac,
+                        ambiguous: false,
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_net_route(text: &str) -> HashMap<String, (Option<Ipv4Addr>, bool)> {
+    const RTF_UP: u32 = 0x0001;
+    const RTF_GATEWAY: u32 = 0x0002;
+    let mut out: HashMap<String, (Option<Ipv4Addr>, bool)> = HashMap::new();
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (Some(iface), Some(dest), Some(gw_hex), Some(flags_hex)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if dest != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        if (flags & (RTF_UP | RTF_GATEWAY)) != (RTF_UP | RTF_GATEWAY) {
+            continue;
+        }
+        let Ok(raw_gw) = u32::from_str_radix(gw_hex, 16) else {
+            continue;
+        };
+        let gw_ip = Ipv4Addr::from(raw_gw.to_ne_bytes());
+        if gw_ip.is_unspecified() {
+            continue;
+        }
+        out.entry(iface.to_owned())
+            .and_modify(|(existing, ambiguous)| match *existing {
+                Some(prev) if prev != gw_ip => *ambiguous = true,
+                None => *existing = Some(gw_ip),
+                _ => {}
+            })
+            .or_insert((Some(gw_ip), false));
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+type LinuxArpTable = HashMap<(String, Ipv4Addr), (Option<[u8; 6]>, bool)>;
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_net_arp(text: &str) -> LinuxArpTable {
+    const ATF_COM: u32 = 0x02;
+    let mut out: LinuxArpTable = HashMap::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let flags_str = cols[2].trim_start_matches("0x").trim_start_matches("0X");
+        let Ok(flags) = u32::from_str_radix(flags_str, 16) else {
+            continue;
+        };
+        if (flags & ATF_COM) == 0 {
+            continue;
+        }
+        let Some(mac) = parse_colon_mac(cols[3]) else {
+            continue;
+        };
+        if !GatewayLinkLayerEvidence::is_valid_unicast_mac(mac) {
+            continue;
+        }
+        let iface = cols[5].to_owned();
+        out.entry((iface, ip))
+            .and_modify(|(existing, ambiguous)| match *existing {
+                Some(prev) if prev != mac => *ambiguous = true,
+                None => *existing = Some(mac),
+                _ => {}
+            })
+            .or_insert((Some(mac), false));
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_colon_mac(text: &str) -> Option<[u8; 6]> {
+    let mut parts = text.split(':');
+    let mut mac = [0u8; 6];
+    for slot in &mut mac {
+        let hex = parts.next()?;
+        if hex.len() != 2 {
+            return None;
+        }
+        *slot = u8::from_str_radix(hex, 16).ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(mac)
 }
 
 /// Passively reads human-readable interface metadata from OS state already
@@ -1548,6 +1801,38 @@ impl LanBrowser {
                 )
             })
             .collect();
+        let now = tokio::time::Instant::now();
+        let evidence_expires = now + DEFAULT_CORRELATION_EVIDENCE_TTL;
+        let correlation_by_idx: HashMap<u32, InterfaceCorrelationEvidence> = scanned
+            .iter()
+            .filter(|iface| iface.index != 0)
+            .map(|iface| {
+                (
+                    iface.index,
+                    InterfaceCorrelationEvidence {
+                        kind: iface.kind,
+                        on_link_prefixes: iface.on_link_prefixes.clone(),
+                        identified_network: iface.identified_network_id.as_ref().map(|id| {
+                            IdentifiedNetworkEvidence {
+                                network_id: id.clone(),
+                                observed_at: now,
+                                expires_at: evidence_expires,
+                            }
+                        }),
+                        gateway: iface.gateway_evidence.as_ref().map(|gw| {
+                            GatewayLinkLayerEvidence {
+                                gateway_ip: gw.gateway_ip,
+                                gateway_mac: gw.gateway_mac,
+                                observed_at: now,
+                                expires_at: evidence_expires,
+                                ambiguous: gw.ambiguous,
+                            }
+                        }),
+                        conflicting_evidence: false,
+                    },
+                )
+            })
+            .collect();
         let eligible = select_browsable_interfaces(&scanned, self.policy);
 
         // Re-check eligibility, policy, and browse_generation after async scan.
@@ -1597,6 +1882,11 @@ impl LanBrowser {
                     .lan_discovery_cache()
                     .set_interface_metadata(idx, meta);
             }
+            if let Some(evidence) = correlation_by_idx.get(&idx).cloned() {
+                self.redeemer
+                    .lan_discovery_cache()
+                    .set_interface_correlation_evidence(idx, evidence);
+            }
         }
 
         for idx in removed {
@@ -1628,6 +1918,11 @@ impl LanBrowser {
                 self.redeemer
                     .lan_discovery_cache()
                     .set_interface_metadata(iface.index, meta);
+            }
+            if let Some(evidence) = correlation_by_idx.get(&iface.index).cloned() {
+                self.redeemer
+                    .lan_discovery_cache()
+                    .set_interface_correlation_evidence(iface.index, evidence);
             }
             let redeemer = self.redeemer.clone();
             let iface_for_task = iface.clone();
@@ -2415,6 +2710,9 @@ mod tests {
             on_link_prefixes: vec![IpPrefix::v4(parsed, prefix_len).unwrap()],
             description: None,
             wifi_name: None,
+            kind: LocalDiscoveryInterfaceKind::Unknown,
+            gateway_evidence: None,
+            identified_network_id: None,
         }
     }
 
@@ -2429,6 +2727,9 @@ mod tests {
             on_link_prefixes: vec![IpPrefix::v6(parsed, prefix_len).unwrap()],
             description: None,
             wifi_name: None,
+            kind: LocalDiscoveryInterfaceKind::Unknown,
+            gateway_evidence: None,
+            identified_network_id: None,
         }
     }
 
@@ -3136,6 +3437,9 @@ mod tests {
             on_link_prefixes: vec![IpPrefix::v4(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap()],
             description: None,
             wifi_name: None,
+            kind: LocalDiscoveryInterfaceKind::Unknown,
+            gateway_evidence: None,
+            identified_network_id: None,
         };
 
         // Start a real pinned PQ mTLS 1.3 HTTP/2 server answering GET /health on loopback.
@@ -4849,5 +5153,43 @@ mod tests {
 
         live.stop().await;
         controller.shutdown().await;
+    }
+
+    #[test]
+    fn linux_proc_gateway_parser_extracts_valid_gateway_and_flags_ambiguity() {
+        let gw1 = format!("{:08X}", u32::from_ne_bytes([192, 168, 10, 1]));
+        let gw2 = format!("{:08X}", u32::from_ne_bytes([192, 168, 10, 2]));
+        let route = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             wlan0\t00000000\t{gw1}\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+             eth1\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             eth1\t00000000\t{gw2}\t0003\t0\t0\t200\t00000000\t0\t0\t0\n\
+             eth2\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+        );
+        let arp = "\
+IP address       HW type     Flags       HW address            Mask     Device
+192.168.10.1     0x1         0x2         00:11:22:33:44:55     *        eth0
+192.168.10.1     0x1         0x2         00:11:22:33:44:55     *        wlan0
+192.168.10.1     0x1         0x0         00:11:22:33:44:55     *        eth2
+";
+        let combined = combine_linux_gateway_evidence(&route, arp);
+        assert_eq!(
+            combined.get("eth0"),
+            Some(&PassiveGatewaySample {
+                gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 10, 1)),
+                gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+                ambiguous: false,
+            })
+        );
+        assert_eq!(combined.get("wlan0"), combined.get("eth0"));
+        assert!(
+            combined.get("eth1").is_some_and(|sample| sample.ambiguous),
+            "multiple distinct default gateways on one interface must be flagged ambiguous"
+        );
+        assert!(
+            !combined.contains_key("eth2"),
+            "incomplete ARP entries (Flags=0x0) must be ignored"
+        );
     }
 }

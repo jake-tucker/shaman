@@ -663,6 +663,122 @@ pub enum LocalDiscoveryStanding {
     Unavailable,
 }
 
+/// Passively classified physical/virtual kind of a receiving local interface
+/// (`#1287`, `#1273`). Only `PhysicalEthernet` and `PhysicalWifi` are eligible
+/// for cross-interface correlation; WSL, virtual, bridge, tunnel, and unknown
+/// interfaces always stay separate.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDiscoveryInterfaceKind {
+    PhysicalEthernet,
+    PhysicalWifi,
+    Wsl,
+    Virtual,
+    Bridge,
+    Tunnel,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl LocalDiscoveryInterfaceKind {
+    /// Human-readable label in ordinary English sentence case.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PhysicalEthernet => "Ethernet",
+            Self::PhysicalWifi => "Wi-Fi",
+            Self::Wsl => "WSL",
+            Self::Virtual => "Virtual interface",
+            Self::Bridge => "Bridge interface",
+            Self::Tunnel => "Tunnel interface",
+            Self::Unknown => "Interface",
+        }
+    }
+
+    /// Whether this interface kind is eligible to participate in pairwise
+    /// Ethernet + Wi-Fi correlation (`#1287`, `#1273`).
+    pub const fn is_physical_lan(self) -> bool {
+        matches!(self, Self::PhysicalEthernet | Self::PhysicalWifi)
+    }
+}
+
+/// Platform readiness for cross-interface Ethernet + Wi-Fi discovery grouping
+/// (`#1287`, `#1273`). Merging stays disabled until corroborated installed-
+/// hardware examples are recorded for the platform; separate per-interface
+/// groups remain fully usable in all states.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDiscoveryPlatformSupport {
+    /// Cross-interface merging is enabled for this platform (installed-hardware
+    /// examples corroborated).
+    Enabled,
+    /// Platform correlation rules are implemented, but installed-hardware
+    /// corroboration is still required before enabling merging on this platform.
+    #[default]
+    PendingHardwareVerification,
+    /// Platform does not supply an independent corroboration signal (for
+    /// example iPhone or an unsupported host configuration).
+    Unsupported,
+}
+
+/// Independent corroboration source that agreed with matching current
+/// announcements and compatible physical interfaces (`#1287`, `#1273`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDiscoveryCorroborationKind {
+    /// OS identified network covering both physical adapters (e.g. Windows).
+    IdentifiedNetwork,
+    /// Fresh, unambiguous matching gateway IP and link-layer address on both
+    /// physical interfaces (e.g. Windows or Linux).
+    GatewayLinkLayer,
+}
+
+impl LocalDiscoveryCorroborationKind {
+    /// Plain-English explanation of the independent corroborating evidence.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::IdentifiedNetwork => "OS identified network covering both adapters",
+            Self::GatewayLinkLayer => {
+                "Fresh, unambiguous gateway IP and link-layer address on both interfaces"
+            }
+        }
+    }
+}
+
+/// One reversible, pairwise inferred local discovery group combining two
+/// compatible physical interfaces (Ethernet and Wi-Fi) when all three tests
+/// from `#1273` pass (`#1287`). Local loopback administration only; never
+/// persisted, never crosses the Pairing wire, and never proves physical LAN
+/// membership, reachability, or route carriage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LocalDiscoveryInferredGroup {
+    /// Sorted distinct OS interface indices combined into this pairwise
+    /// inferred group.
+    pub interface_indices: Vec<u32>,
+    /// Independent corroboration source that agreed.
+    pub corroboration: LocalDiscoveryCorroborationKind,
+    /// Age in milliseconds of the corroboration evidence (the older of the two
+    /// constituent interfaces' samples).
+    pub corroboration_age_ms: u64,
+    /// Remaining TTL in milliseconds before corroboration expires and the
+    /// inferred group splits back to separate per-interface groups.
+    pub corroboration_expires_in_ms: u64,
+    /// Count of distinct matching current announcements (identical rotating
+    /// instance, address, and ports) independently seen on both interfaces.
+    pub shared_announcement_count: u32,
+    /// Monotonic continuity generation for this inferred pair. Changes on
+    /// split, roam, wake, contradiction, or expiry so custom labels never
+    /// transfer across a break in continuity.
+    #[serde(default)]
+    pub continuity_generation: u64,
+}
+
 /// One accepted, current local discovery observation for a paired identity
 /// scoped to this observer and one receiving interface (local loopback
 /// administration only; never persisted or included in redacted diagnostic
@@ -683,8 +799,9 @@ pub struct LocalDiscoveryAssociation {
 }
 
 /// One independent per-interface local discovery group on this observer
-/// (`#1286`, Phase 2a: one group per receiving interface; cross-interface
-/// correlation belongs to `#1287`).
+/// (`#1286`, `#1287`). Always retained even when pairwise correlation produces
+/// an entry in [`LocalDiscoverySnapshot::inferred_groups`], so splitting back
+/// to separate groups is immediate and lossless.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LocalDiscoveryInterfaceGroup {
@@ -692,6 +809,10 @@ pub struct LocalDiscoveryInterfaceGroup {
     pub interface_index: u32,
     /// OS interface name (e.g. `en0`, `eth0`, `Ethernet`).
     pub interface_name: String,
+    /// Passively classified physical/virtual kind of this receiving interface
+    /// (`#1287`).
+    #[serde(default)]
+    pub interface_kind: LocalDiscoveryInterfaceKind,
     /// Passively available human-readable interface description, if any (never
     /// triggers a permission prompt or subprocess).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,9 +840,9 @@ pub struct LocalDiscoveryInterfaceGroup {
 }
 
 /// Coherent passive snapshot of this observer's current accepted local
-/// discovery groups (`#1286`). Strictly memory-only and local administration
-/// only; never persisted, never shared across pairings, and never included in
-/// redacted diagnostic copies.
+/// discovery groups (`#1286`, `#1287`). Strictly memory-only and local
+/// administration only; never persisted, never shared across pairings, and
+/// never included in redacted diagnostic copies.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LocalDiscoverySnapshot {
@@ -733,10 +854,20 @@ pub struct LocalDiscoverySnapshot {
     /// replacement so late observations are rejected cleanly.
     #[serde(default)]
     pub browse_generation: u64,
+    /// Whether cross-interface Ethernet + Wi-Fi correlation is enabled,
+    /// pending installed-hardware verification, or unsupported on this
+    /// observer's platform (`#1287`).
+    #[serde(default)]
+    pub correlation_support: LocalDiscoveryPlatformSupport,
     /// Independent per-interface local discovery groups with at least one
     /// accepted, current paired-identity announcement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<LocalDiscoveryInterfaceGroup>,
+    /// Reversible pairwise inferred groups combining compatible physical
+    /// interfaces from `groups` when all three `#1273` tests pass and
+    /// `correlation_support == Enabled` (`#1287`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inferred_groups: Vec<LocalDiscoveryInferredGroup>,
 }
 
 /// Bounded in-memory connectivity history store enforcing 15-minute retention,

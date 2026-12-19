@@ -33,8 +33,9 @@ use std::{
 
 use shaman_identity::Fingerprint;
 use shaman_protocol::{
-    LocalDiscoveryAssociation, LocalDiscoveryInterfaceGroup, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding,
+    LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup,
+    LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding,
 };
 
 use crate::{
@@ -386,16 +387,157 @@ pub struct DiscoveryInterfaceMetadata {
     pub wifi_name: Option<String>,
 }
 
+/// Platform enablement policy for cross-interface Ethernet + Wi-Fi discovery
+/// grouping (`#1287`, `#1273`).
+///
+/// Production builds default to [`Self::for_current_platform`], which keeps
+/// cross-interface merging disabled (`PendingHardwareVerification` on desktop
+/// platforms and `Unsupported` on iOS) until corroborated installed-hardware
+/// examples are recorded for each platform, while keeping separate
+/// per-interface groups fully usable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrossInterfaceCorrelationPolicy {
+    pub support: LocalDiscoveryPlatformSupport,
+}
+
+impl Default for CrossInterfaceCorrelationPolicy {
+    fn default() -> Self {
+        Self::for_current_platform()
+    }
+}
+
+impl CrossInterfaceCorrelationPolicy {
+    /// Default policy for the current build target (`#1287`, `#1273`).
+    pub const fn for_current_platform() -> Self {
+        #[cfg(target_os = "ios")]
+        {
+            // No equivalent independent corroboration signal was established
+            // on iPhone (#1273).
+            Self::unsupported()
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            // Corroborated installed-hardware examples are required before
+            // enabling cross-interface merging on each desktop platform (#1287).
+            Self::pending_hardware_verification()
+        }
+    }
+
+    /// Enables pairwise Ethernet + Wi-Fi correlation (used in tests and once
+    /// installed-hardware corroboration is recorded for a platform).
+    pub const fn enabled() -> Self {
+        Self {
+            support: LocalDiscoveryPlatformSupport::Enabled,
+        }
+    }
+
+    /// Keeps per-interface groups separate while recording that cross-interface
+    /// merging awaits corroborated installed-hardware verification.
+    pub const fn pending_hardware_verification() -> Self {
+        Self {
+            support: LocalDiscoveryPlatformSupport::PendingHardwareVerification,
+        }
+    }
+
+    /// Keeps per-interface groups separate because the platform supplies no
+    /// independent corroboration signal.
+    pub const fn unsupported() -> Self {
+        Self {
+            support: LocalDiscoveryPlatformSupport::Unsupported,
+        }
+    }
+}
+
+/// Fresh, unambiguous passive gateway IP and link-layer (MAC) evidence on one
+/// receiving interface (`#1287`, `#1273`). Strictly memory-only; never
+/// serialized or exposed in protocol snapshots, logs, or diagnostic copies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GatewayLinkLayerEvidence {
+    pub gateway_ip: IpAddr,
+    pub gateway_mac: [u8; 6],
+    pub observed_at: tokio::time::Instant,
+    pub expires_at: tokio::time::Instant,
+    /// `true` when the OS routing/neighbour table reported multiple competing
+    /// default gateways or conflicting/incomplete link-layer entries on this
+    /// interface; forces correlation to fail closed.
+    pub ambiguous: bool,
+}
+
+impl GatewayLinkLayerEvidence {
+    /// Returns `true` for a non-zero, non-broadcast, unicast IEEE 802 MAC
+    /// address.
+    pub const fn is_valid_unicast_mac(mac: [u8; 6]) -> bool {
+        let all_zero =
+            mac[0] == 0 && mac[1] == 0 && mac[2] == 0 && mac[3] == 0 && mac[4] == 0 && mac[5] == 0;
+        let all_ff = mac[0] == 0xff
+            && mac[1] == 0xff
+            && mac[2] == 0xff
+            && mac[3] == 0xff
+            && mac[4] == 0xff
+            && mac[5] == 0xff;
+        let multicast = (mac[0] & 0x01) != 0;
+        !all_zero && !all_ff && !multicast
+    }
+
+    /// Whether this gateway evidence is fresh at `now`, unambiguous, and
+    /// carries a valid unicast link-layer address.
+    pub fn is_usable(&self, now: tokio::time::Instant) -> bool {
+        !self.ambiguous && now < self.expires_at && Self::is_valid_unicast_mac(self.gateway_mac)
+    }
+
+    /// Whether this gateway sample is still within its validity window at `now`.
+    pub fn is_fresh(&self, now: tokio::time::Instant) -> bool {
+        now < self.expires_at
+    }
+}
+
+/// Fresh OS identified-network evidence covering one receiving adapter (e.g.
+/// Windows Network List Manager network ID; `#1287`, `#1273`). Strictly
+/// memory-only; `network_id` is never serialized or exposed to the UI or logs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdentifiedNetworkEvidence {
+    pub network_id: String,
+    pub observed_at: tokio::time::Instant,
+    pub expires_at: tokio::time::Instant,
+}
+
+impl IdentifiedNetworkEvidence {
+    /// Whether this identified-network sample is fresh at `now` and non-empty.
+    pub fn is_usable(&self, now: tokio::time::Instant) -> bool {
+        !self.network_id.trim().is_empty() && now < self.expires_at
+    }
+}
+
+/// Passive per-interface evidence used to evaluate pairwise Ethernet + Wi-Fi
+/// correlation (`#1287`, `#1273`). Strictly memory-only and cleared on
+/// interface removal, network change, wake, policy change, or denial.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InterfaceCorrelationEvidence {
+    pub kind: LocalDiscoveryInterfaceKind,
+    pub on_link_prefixes: Vec<IpPrefix>,
+    pub identified_network: Option<IdentifiedNetworkEvidence>,
+    pub gateway: Option<GatewayLinkLayerEvidence>,
+    /// Set when the OS reported conflicting profiles, VLANs, or route state on
+    /// this interface; prevents merging.
+    pub conflicting_evidence: bool,
+}
+
+type InferredPairContinuityKey = (u32, u64, u32, u64, LocalDiscoveryCorroborationKind);
+
 struct CacheState {
     browse_generation: u64,
     policy_enabled: bool,
     os_permission_denied: bool,
+    correlation_policy: CrossInterfaceCorrelationPolicy,
     min_ttl: Duration,
     max_ttl: Duration,
     entries: HashMap<PairingKey, Vec<LanDiscoveryCandidate>>,
     interface_metadata: HashMap<u32, DiscoveryInterfaceMetadata>,
+    interface_correlation: HashMap<u32, InterfaceCorrelationEvidence>,
     next_interface_continuity: u64,
     interface_continuity: HashMap<u32, u64>,
+    next_inferred_continuity: u64,
+    inferred_continuity: HashMap<InferredPairContinuityKey, u64>,
 }
 
 /// Memory-only, interface-scoped LAN discovery candidate cache shared by
@@ -441,14 +583,33 @@ impl LanDiscoveryCache {
                 browse_generation: 1,
                 policy_enabled: true,
                 os_permission_denied: false,
+                correlation_policy: CrossInterfaceCorrelationPolicy::for_current_platform(),
                 min_ttl,
                 max_ttl,
                 entries: HashMap::new(),
                 interface_metadata: HashMap::new(),
+                interface_correlation: HashMap::new(),
                 next_interface_continuity: 1,
                 interface_continuity: HashMap::new(),
+                next_inferred_continuity: 1,
+                inferred_continuity: HashMap::new(),
             }),
         }
+    }
+
+    /// Sets the platform correlation policy (used by tests and once
+    /// installed-hardware corroboration is recorded for a platform; `#1287`).
+    pub fn set_correlation_policy(&self, policy: CrossInterfaceCorrelationPolicy) {
+        let mut state = self.lock_state();
+        if state.correlation_policy != policy {
+            state.correlation_policy = policy;
+            state.inferred_continuity.clear();
+        }
+    }
+
+    /// Current platform correlation policy (`#1287`).
+    pub fn correlation_policy(&self) -> CrossInterfaceCorrelationPolicy {
+        self.lock_state().correlation_policy
     }
 
     /// Current monotonic browse generation used to stamp active browsers and
@@ -480,7 +641,9 @@ impl LanDiscoveryCache {
         if denied {
             state.browse_generation = state.browse_generation.saturating_add(1);
             state.interface_metadata.clear();
+            state.interface_correlation.clear();
             state.interface_continuity.clear();
+            state.inferred_continuity.clear();
             let evicted = clear_all_entries(&mut state.entries);
             (state.browse_generation, evicted)
         } else {
@@ -499,7 +662,9 @@ impl LanDiscoveryCache {
         state.policy_enabled = enabled;
         state.browse_generation = state.browse_generation.saturating_add(1);
         state.interface_metadata.clear();
+        state.interface_correlation.clear();
         state.interface_continuity.clear();
+        state.inferred_continuity.clear();
         let evicted = clear_all_entries(&mut state.entries);
         (state.browse_generation, evicted)
     }
@@ -750,13 +915,34 @@ impl LanDiscoveryCache {
         }
     }
 
+    /// Records passively collected per-interface correlation evidence (kind,
+    /// on-link prefixes, OS identified network, and/or fresh gateway IP + MAC)
+    /// for one receiving interface (`#1287`). Never initiates discovery,
+    /// prompts for OS permission, or spawns subprocesses.
+    pub fn set_interface_correlation_evidence(
+        &self,
+        interface_index: u32,
+        evidence: InterfaceCorrelationEvidence,
+    ) {
+        if interface_index == 0 {
+            return;
+        }
+        let mut state = self.lock_state();
+        state
+            .interface_correlation
+            .insert(interface_index, evidence);
+    }
+
     /// Passively builds a coherent snapshot of accepted, current per-interface
-    /// local discovery groups at `now` (`#1286`).
+    /// local discovery groups and any pairwise-corroborated inferred Ethernet +
+    /// Wi-Fi groups at `now` (`#1286`, `#1287`).
     ///
     /// Lazily evicts expired candidates, filters out proxied candidates, groups
     /// strictly by receiving `interface_index` (never merging overlapping
-    /// prefixes or duplicate names), and deduplicates multiple addresses for
-    /// the same full identity fingerprint within one interface group.
+    /// prefixes or duplicate names), deduplicates multiple addresses for the
+    /// same full identity fingerprint within one interface group, and only
+    /// emits reversible pairwise `inferred_groups` when the platform gate is
+    /// enabled and all three `#1273` tests pass.
     pub fn snapshot_at(
         &self,
         proxies: &DirectProxies,
@@ -765,11 +951,15 @@ impl LanDiscoveryCache {
         let mut state = self.lock_state();
         evict_expired_locked(&mut state.entries, now);
         let browse_generation = state.browse_generation;
+        let correlation_support = state.correlation_policy.support;
         if !state.policy_enabled || state.os_permission_denied {
+            state.inferred_continuity.clear();
             return LocalDiscoverySnapshot {
                 standing: LocalDiscoveryStanding::DeniedOrDisabled,
                 browse_generation,
+                correlation_support,
                 groups: Vec::new(),
+                inferred_groups: Vec::new(),
             };
         }
 
@@ -778,6 +968,7 @@ impl LanDiscoveryCache {
         struct GroupAccum {
             interface_name: String,
             by_fingerprint: HashMap<String, LocalDiscoveryAssociation>,
+            fresh_candidates: Vec<LanDiscoveryCandidate>,
         }
 
         let mut grouped: BTreeMap<u32, GroupAccum> = BTreeMap::new();
@@ -805,7 +996,9 @@ impl LanDiscoveryCache {
                         .or_insert_with(|| GroupAccum {
                             interface_name: candidate.interface_name.clone(),
                             by_fingerprint: HashMap::new(),
+                            fresh_candidates: Vec::new(),
                         });
+                accum.fresh_candidates.push(candidate.clone());
                 accum
                     .by_fingerprint
                     .entry(fp.clone())
@@ -828,6 +1021,8 @@ impl LanDiscoveryCache {
         }
 
         let mut groups = Vec::with_capacity(grouped.len());
+        let mut candidates_by_iface: HashMap<u32, Vec<LanDiscoveryCandidate>> =
+            HashMap::with_capacity(grouped.len());
         for (interface_index, accum) in grouped {
             let mut associations: Vec<LocalDiscoveryAssociation> =
                 accum.by_fingerprint.into_values().collect();
@@ -842,14 +1037,20 @@ impl LanDiscoveryCache {
             });
             let freshest_age_ms = associations.iter().map(|a| a.age_ms).min().unwrap_or(0);
             let meta = state.interface_metadata.get(&interface_index);
+            let interface_kind = state
+                .interface_correlation
+                .get(&interface_index)
+                .map_or(LocalDiscoveryInterfaceKind::Unknown, |ev| ev.kind);
             let continuity_generation = state
                 .interface_continuity
                 .get(&interface_index)
                 .copied()
                 .unwrap_or(browse_generation);
+            candidates_by_iface.insert(interface_index, accum.fresh_candidates);
             groups.push(LocalDiscoveryInterfaceGroup {
                 interface_index,
                 interface_name: accum.interface_name,
+                interface_kind,
                 interface_description: meta.and_then(|m| m.description.clone()),
                 wifi_name: meta.and_then(|m| m.wifi_name.clone()),
                 browse_generation,
@@ -859,10 +1060,15 @@ impl LanDiscoveryCache {
             });
         }
 
+        let inferred_groups =
+            correlate_interfaces_locked(&mut state, &groups, &candidates_by_iface, now);
+
         LocalDiscoverySnapshot {
             standing: LocalDiscoveryStanding::Active,
             browse_generation,
+            correlation_support,
             groups,
+            inferred_groups,
         }
     }
 
@@ -895,7 +1101,11 @@ impl LanDiscoveryCache {
     pub fn on_interface_removed(&self, interface_index: u32) -> usize {
         let mut state = self.lock_state();
         state.interface_metadata.remove(&interface_index);
+        state.interface_correlation.remove(&interface_index);
         state.interface_continuity.remove(&interface_index);
+        state
+            .inferred_continuity
+            .retain(|key, _| key.0 != interface_index && key.2 != interface_index);
         let mut evicted = 0usize;
         state.entries.retain(|_, list| {
             let before = list.len();
@@ -973,7 +1183,9 @@ impl LanDiscoveryCache {
         let mut state = self.lock_state();
         state.browse_generation = state.browse_generation.saturating_add(1);
         state.interface_metadata.clear();
+        state.interface_correlation.clear();
         state.interface_continuity.clear();
+        state.inferred_continuity.clear();
         let evicted = clear_all_entries(&mut state.entries);
         (state.browse_generation, evicted)
     }
@@ -1044,6 +1256,310 @@ fn enforce_global_cap(entries: &mut HashMap<PairingKey, Vec<LanDiscoveryCandidat
         }
         total = total.saturating_sub(1);
     }
+}
+
+fn duration_to_ms(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn is_ethernet_and_wifi_pair(
+    a: LocalDiscoveryInterfaceKind,
+    b: LocalDiscoveryInterfaceKind,
+) -> bool {
+    matches!(
+        (a, b),
+        (
+            LocalDiscoveryInterfaceKind::PhysicalEthernet,
+            LocalDiscoveryInterfaceKind::PhysicalWifi
+        ) | (
+            LocalDiscoveryInterfaceKind::PhysicalWifi,
+            LocalDiscoveryInterfaceKind::PhysicalEthernet
+        )
+    )
+}
+
+fn shares_canonical_prefix_for_ip(
+    prefixes_a: &[IpPrefix],
+    prefixes_b: &[IpPrefix],
+    ip: IpAddr,
+) -> bool {
+    prefixes_a
+        .iter()
+        .any(|p| p.contains(ip) && prefixes_b.contains(p))
+}
+
+struct CandidateInferredPair {
+    idx_a: u32,
+    cont_a: u64,
+    idx_b: u32,
+    cont_b: u64,
+    corroboration: LocalDiscoveryCorroborationKind,
+    corroboration_age_ms: u64,
+    corroboration_expires_in_ms: u64,
+    shared_announcement_count: u32,
+}
+
+fn evaluate_interface_pair(
+    group_a: &LocalDiscoveryInterfaceGroup,
+    group_b: &LocalDiscoveryInterfaceGroup,
+    cands_a: &[LanDiscoveryCandidate],
+    cands_b: &[LanDiscoveryCandidate],
+    ev_a: &InterfaceCorrelationEvidence,
+    ev_b: &InterfaceCorrelationEvidence,
+    now: tokio::time::Instant,
+) -> Option<CandidateInferredPair> {
+    if ev_a.conflicting_evidence || ev_b.conflicting_evidence {
+        return None;
+    }
+    if !is_ethernet_and_wifi_pair(ev_a.kind, ev_b.kind) {
+        return None;
+    }
+    if let (Some(wa), Some(wb)) = (group_a.wifi_name.as_deref(), group_b.wifi_name.as_deref())
+        && !wa.trim().eq_ignore_ascii_case(wb.trim())
+    {
+        return None;
+    }
+
+    // Test 1: Matching current announcements (same paired identity, rotating
+    // instance, canonical address, and TCP/UDP ports) with no contradictions.
+    type AnnouncementSig<'a> = (Fingerprint, u64, &'a str, IpAddr, DirectPorts);
+    let sigs_a: HashSet<AnnouncementSig<'_>> = cands_a
+        .iter()
+        .map(|c| {
+            (
+                c.server_pin,
+                c.pairing_generation,
+                c.instance_name.as_str(),
+                c.ip,
+                c.ports,
+            )
+        })
+        .collect();
+    let shared: Vec<AnnouncementSig<'_>> = cands_b
+        .iter()
+        .map(|c| {
+            (
+                c.server_pin,
+                c.pairing_generation,
+                c.instance_name.as_str(),
+                c.ip,
+                c.ports,
+            )
+        })
+        .filter(|sig| sigs_a.contains(sig))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if shared.is_empty() {
+        return None;
+    }
+
+    // Contradiction check: identical IP or identical rotating instance seen
+    // across the two interfaces with disagreeing identity/instance/IP/ports.
+    for ca in cands_a {
+        for cb in cands_b {
+            if ca.ip == cb.ip
+                && (
+                    ca.server_pin,
+                    ca.pairing_generation,
+                    ca.instance_name.as_str(),
+                    ca.ports,
+                ) != (
+                    cb.server_pin,
+                    cb.pairing_generation,
+                    cb.instance_name.as_str(),
+                    cb.ports,
+                )
+            {
+                return None;
+            }
+            if ca.instance_name == cb.instance_name
+                && (ca.server_pin, ca.pairing_generation, ca.ip, ca.ports)
+                    != (cb.server_pin, cb.pairing_generation, cb.ip, cb.ports)
+            {
+                return None;
+            }
+        }
+    }
+
+    // Test 2: Compatible physical prefixes and scopes for every shared
+    // announcement IP.
+    for &(_, _, _, ip, _) in &shared {
+        if !shares_canonical_prefix_for_ip(&ev_a.on_link_prefixes, &ev_b.on_link_prefixes, ip) {
+            return None;
+        }
+    }
+
+    // Test 3: Independent corroboration with zero conflicting evidence.
+    let id_a = ev_a
+        .identified_network
+        .as_ref()
+        .filter(|id| id.is_usable(now));
+    let id_b = ev_b
+        .identified_network
+        .as_ref()
+        .filter(|id| id.is_usable(now));
+    let identified_match = match (id_a, id_b) {
+        (Some(a), Some(b)) => {
+            if a.network_id != b.network_id {
+                return None;
+            }
+            let age_ms = duration_to_ms(
+                now.saturating_duration_since(a.observed_at)
+                    .max(now.saturating_duration_since(b.observed_at)),
+            );
+            let expires_in_ms = duration_to_ms(
+                a.expires_at
+                    .saturating_duration_since(now)
+                    .min(b.expires_at.saturating_duration_since(now)),
+            );
+            Some((age_ms, expires_in_ms))
+        }
+        _ => None,
+    };
+
+    let gw_a = ev_a.gateway.as_ref().filter(|g| g.is_fresh(now));
+    let gw_b = ev_b.gateway.as_ref().filter(|g| g.is_fresh(now));
+    if gw_a.is_some_and(|g| g.ambiguous) || gw_b.is_some_and(|g| g.ambiguous) {
+        return None;
+    }
+    let gateway_match = match (gw_a, gw_b) {
+        (Some(a), Some(b)) => {
+            if !a.is_usable(now) || !b.is_usable(now) {
+                return None;
+            }
+            if a.gateway_ip != b.gateway_ip || a.gateway_mac != b.gateway_mac {
+                return None;
+            }
+            if !shares_canonical_prefix_for_ip(
+                &ev_a.on_link_prefixes,
+                &ev_b.on_link_prefixes,
+                a.gateway_ip,
+            ) {
+                return None;
+            }
+            let age_ms = duration_to_ms(
+                now.saturating_duration_since(a.observed_at)
+                    .max(now.saturating_duration_since(b.observed_at)),
+            );
+            let expires_in_ms = duration_to_ms(
+                a.expires_at
+                    .saturating_duration_since(now)
+                    .min(b.expires_at.saturating_duration_since(now)),
+            );
+            Some((age_ms, expires_in_ms))
+        }
+        _ => None,
+    };
+
+    let (corroboration, corroboration_age_ms, corroboration_expires_in_ms) =
+        if let Some((age, exp)) = identified_match {
+            (LocalDiscoveryCorroborationKind::IdentifiedNetwork, age, exp)
+        } else if let Some((age, exp)) = gateway_match {
+            (LocalDiscoveryCorroborationKind::GatewayLinkLayer, age, exp)
+        } else {
+            return None;
+        };
+
+    Some(CandidateInferredPair {
+        idx_a: group_a.interface_index,
+        cont_a: group_a.continuity_generation,
+        idx_b: group_b.interface_index,
+        cont_b: group_b.continuity_generation,
+        corroboration,
+        corroboration_age_ms,
+        corroboration_expires_in_ms,
+        shared_announcement_count: shared.len().min(u32::MAX as usize) as u32,
+    })
+}
+
+fn correlate_interfaces_locked(
+    state: &mut CacheState,
+    groups: &[LocalDiscoveryInterfaceGroup],
+    candidates_by_iface: &HashMap<u32, Vec<LanDiscoveryCandidate>>,
+    now: tokio::time::Instant,
+) -> Vec<LocalDiscoveryInferredGroup> {
+    if state.correlation_policy.support != LocalDiscoveryPlatformSupport::Enabled
+        || groups.len() < 2
+    {
+        state.inferred_continuity.clear();
+        return Vec::new();
+    }
+
+    let mut candidate_pairs = Vec::new();
+    for i in 0..groups.len() {
+        for j in (i + 1)..groups.len() {
+            let group_a = &groups[i];
+            let group_b = &groups[j];
+            let (Some(cands_a), Some(cands_b)) = (
+                candidates_by_iface.get(&group_a.interface_index),
+                candidates_by_iface.get(&group_b.interface_index),
+            ) else {
+                continue;
+            };
+            let (Some(ev_a), Some(ev_b)) = (
+                state.interface_correlation.get(&group_a.interface_index),
+                state.interface_correlation.get(&group_b.interface_index),
+            ) else {
+                continue;
+            };
+            if let Some(pair) =
+                evaluate_interface_pair(group_a, group_b, cands_a, cands_b, ev_a, ev_b, now)
+            {
+                candidate_pairs.push(pair);
+            }
+        }
+    }
+
+    // Strict pairwise non-ambiguity: if an interface participates in more than
+    // one valid candidate pair, refuse to guess or transitively chain.
+    let mut degree: HashMap<u32, usize> = HashMap::new();
+    for pair in &candidate_pairs {
+        *degree.entry(pair.idx_a).or_insert(0) += 1;
+        *degree.entry(pair.idx_b).or_insert(0) += 1;
+    }
+
+    let mut active_keys: HashSet<InferredPairContinuityKey> = HashSet::new();
+    let mut inferred = Vec::new();
+    for pair in candidate_pairs {
+        if degree.get(&pair.idx_a).copied().unwrap_or(0) != 1
+            || degree.get(&pair.idx_b).copied().unwrap_or(0) != 1
+        {
+            continue;
+        }
+        let key: InferredPairContinuityKey = (
+            pair.idx_a,
+            pair.cont_a,
+            pair.idx_b,
+            pair.cont_b,
+            pair.corroboration,
+        );
+        active_keys.insert(key);
+        let continuity_generation = if let Some(&existing) = state.inferred_continuity.get(&key) {
+            existing
+        } else {
+            let next = state.next_inferred_continuity;
+            state.next_inferred_continuity = state.next_inferred_continuity.saturating_add(1);
+            state.inferred_continuity.insert(key, next);
+            next
+        };
+        inferred.push(LocalDiscoveryInferredGroup {
+            interface_indices: vec![pair.idx_a, pair.idx_b],
+            corroboration: pair.corroboration,
+            corroboration_age_ms: pair.corroboration_age_ms,
+            corroboration_expires_in_ms: pair.corroboration_expires_in_ms,
+            shared_announcement_count: pair.shared_announcement_count,
+            continuity_generation,
+        });
+    }
+
+    // Prune any continuity keys whose inferred pair is no longer active so a
+    // split-and-reform never silently reuses a pre-split continuity ID/label.
+    state
+        .inferred_continuity
+        .retain(|key, _| active_keys.contains(key));
+
+    inferred
 }
 
 #[cfg(test)]
@@ -1813,5 +2329,332 @@ mod tests {
             shaman_protocol::LocalDiscoveryStanding::DeniedOrDisabled
         );
         assert!(denied_snap.groups.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cross_interface_correlation_requires_platform_gate_all_three_tests_and_splits_on_expiry_or_contradiction()
+     {
+        let cache =
+            LanDiscoveryCache::with_ttl_bounds(Duration::from_secs(1), Duration::from_secs(120));
+        let no_proxy = DirectProxies::given("", "");
+        let studio = matched_remote("Studio", 0x31, 1);
+        let gen0 = cache.browse_generation();
+        let t0 = tokio::time::Instant::now();
+
+        let prefix = IpPrefix::v4("192.168.10.0".parse().unwrap(), 24).unwrap();
+        let eth = test_interface(4, "en0", ("192.168.10.0", 24));
+        let wifi = test_interface(9, "en1", ("192.168.10.0", 24));
+
+        let gw_ok = GatewayLinkLayerEvidence {
+            gateway_ip: "192.168.10.1".parse().unwrap(),
+            gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            observed_at: t0,
+            expires_at: t0 + Duration::from_secs(30),
+            ambiguous: false,
+        };
+
+        cache.set_interface_metadata(
+            4,
+            DiscoveryInterfaceMetadata {
+                description: Some("Ethernet".to_owned()),
+                wifi_name: None,
+            },
+        );
+        cache.set_interface_metadata(
+            9,
+            DiscoveryInterfaceMetadata {
+                description: Some("Wi-Fi".to_owned()),
+                wifi_name: Some("Studio LAN".to_owned()),
+            },
+        );
+        cache.set_interface_correlation_evidence(
+            4,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+                on_link_prefixes: vec![prefix],
+                identified_network: None,
+                gateway: Some(gw_ok.clone()),
+                conflicting_evidence: false,
+            },
+        );
+        cache.set_interface_correlation_evidence(
+            9,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                on_link_prefixes: vec![prefix],
+                identified_network: None,
+                gateway: Some(gw_ok.clone()),
+                conflicting_evidence: false,
+            },
+        );
+
+        let shared_ip: IpAddr = "192.168.10.42".parse().unwrap();
+        let udp = NonZeroU16::new(7443);
+        for iface in [&eth, &wifi] {
+            cache.ingest_matched(
+                &ObservedLanService {
+                    instance_name: "inst-shared-1".to_owned(),
+                    tcp_port: 7443,
+                    udp_port: udp,
+                    addresses: vec![shared_ip],
+                    interface: iface.clone(),
+                    ttl: Duration::from_secs(90),
+                    browse_generation: gen0,
+                },
+                std::slice::from_ref(&studio),
+                DirectAddressPolicy::STANDARD,
+                &no_proxy,
+                t0,
+            );
+        }
+
+        // Default platform gate keeps merging off until hardware-corroborated,
+        // while keeping both separate per-interface groups fully usable.
+        let default_snap = cache.snapshot_at(&no_proxy, t0);
+        assert_ne!(
+            default_snap.correlation_support,
+            LocalDiscoveryPlatformSupport::Enabled
+        );
+        assert_eq!(default_snap.groups.len(), 2);
+        assert!(default_snap.inferred_groups.is_empty());
+
+        // Enable platform gate: all three tests pass -> one pairwise inferred group.
+        cache.set_correlation_policy(CrossInterfaceCorrelationPolicy::enabled());
+        let merged = cache.snapshot_at(&no_proxy, t0);
+        assert_eq!(
+            merged.correlation_support,
+            LocalDiscoveryPlatformSupport::Enabled
+        );
+        assert_eq!(merged.groups.len(), 2);
+        assert_eq!(merged.inferred_groups.len(), 1);
+        let inf = &merged.inferred_groups[0];
+        assert_eq!(inf.interface_indices, vec![4, 9]);
+        assert_eq!(
+            inf.corroboration,
+            LocalDiscoveryCorroborationKind::GatewayLinkLayer
+        );
+        assert_eq!(inf.shared_announcement_count, 1);
+        let first_continuity = inf.continuity_generation;
+        assert!(first_continuity >= 1);
+
+        // Corroboration expiry at +30s splits immediately while separate groups survive.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let t_expired = tokio::time::Instant::now();
+        let split_snap = cache.snapshot_at(&no_proxy, t_expired);
+        assert_eq!(split_snap.groups.len(), 2);
+        assert!(split_snap.inferred_groups.is_empty());
+
+        // Refreshing corroboration after a split allocates a NEW continuity_generation
+        // so custom labels never auto-restore across a break in continuity.
+        let gw_fresh = GatewayLinkLayerEvidence {
+            gateway_ip: "192.168.10.1".parse().unwrap(),
+            gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            observed_at: t_expired,
+            expires_at: t_expired + Duration::from_secs(45),
+            ambiguous: false,
+        };
+        for (idx, kind) in [
+            (4, LocalDiscoveryInterfaceKind::PhysicalEthernet),
+            (9, LocalDiscoveryInterfaceKind::PhysicalWifi),
+        ] {
+            cache.set_interface_correlation_evidence(
+                idx,
+                InterfaceCorrelationEvidence {
+                    kind,
+                    on_link_prefixes: vec![prefix],
+                    identified_network: None,
+                    gateway: Some(gw_fresh.clone()),
+                    conflicting_evidence: false,
+                },
+            );
+        }
+        let reformed = cache.snapshot_at(&no_proxy, t_expired);
+        assert_eq!(reformed.inferred_groups.len(), 1);
+        assert!(
+            reformed.inferred_groups[0].continuity_generation > first_continuity,
+            "reformed inferred group must receive a fresh continuity generation"
+        );
+
+        // Contradiction: different gateway MAC on Wi-Fi splits immediately.
+        cache.set_interface_correlation_evidence(
+            9,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                on_link_prefixes: vec![prefix],
+                identified_network: None,
+                gateway: Some(GatewayLinkLayerEvidence {
+                    gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x99],
+                    ..gw_fresh.clone()
+                }),
+                conflicting_evidence: false,
+            },
+        );
+        assert!(
+            cache
+                .snapshot_at(&no_proxy, t_expired)
+                .inferred_groups
+                .is_empty()
+        );
+
+        // Contradiction: matching gateway + conflicting OS identified network splits too.
+        cache.set_interface_correlation_evidence(
+            4,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+                on_link_prefixes: vec![prefix],
+                identified_network: Some(IdentifiedNetworkEvidence {
+                    network_id: "net-a".to_owned(),
+                    observed_at: t_expired,
+                    expires_at: t_expired + Duration::from_secs(45),
+                }),
+                gateway: Some(gw_fresh.clone()),
+                conflicting_evidence: false,
+            },
+        );
+        cache.set_interface_correlation_evidence(
+            9,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                on_link_prefixes: vec![prefix],
+                identified_network: Some(IdentifiedNetworkEvidence {
+                    network_id: "net-b".to_owned(),
+                    observed_at: t_expired,
+                    expires_at: t_expired + Duration::from_secs(45),
+                }),
+                gateway: Some(gw_fresh.clone()),
+                conflicting_evidence: false,
+            },
+        );
+        assert!(
+            cache
+                .snapshot_at(&no_proxy, t_expired)
+                .inferred_groups
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cross_interface_correlation_rejects_mismatched_announcements_wsl_and_missing_support()
+    {
+        let cache =
+            LanDiscoveryCache::with_ttl_bounds(Duration::from_secs(1), Duration::from_secs(120));
+        cache.set_correlation_policy(CrossInterfaceCorrelationPolicy::enabled());
+        let no_proxy = DirectProxies::given("", "");
+        let studio = matched_remote("Studio", 0x32, 1);
+        let gen0 = cache.browse_generation();
+        let t0 = tokio::time::Instant::now();
+
+        let prefix = IpPrefix::v4("192.168.1.0".parse().unwrap(), 24).unwrap();
+        let eth = test_interface(4, "en0", ("192.168.1.0", 24));
+        let wifi = test_interface(9, "en1", ("192.168.1.0", 24));
+        let id_net = IdentifiedNetworkEvidence {
+            network_id: "win-nlm-1".to_owned(),
+            observed_at: t0,
+            expires_at: t0 + Duration::from_secs(60),
+        };
+
+        // 1. Same paired machine, same prefix, same identified network, but DIFFERENT
+        //    rotating instance or DIFFERENT UDP port -> must NOT merge.
+        cache.set_interface_correlation_evidence(
+            4,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+                on_link_prefixes: vec![prefix],
+                identified_network: Some(id_net.clone()),
+                gateway: None,
+                conflicting_evidence: false,
+            },
+        );
+        cache.set_interface_correlation_evidence(
+            9,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                on_link_prefixes: vec![prefix],
+                identified_network: Some(id_net.clone()),
+                gateway: None,
+                conflicting_evidence: false,
+            },
+        );
+        cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-eth-only".to_owned(),
+                tcp_port: 7443,
+                udp_port: NonZeroU16::new(7443),
+                addresses: vec!["192.168.1.40".parse().unwrap()],
+                interface: eth.clone(),
+                ttl: Duration::from_secs(60),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t0,
+        );
+        cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-wifi-different".to_owned(),
+                tcp_port: 7443,
+                udp_port: NonZeroU16::new(7443),
+                addresses: vec!["192.168.1.40".parse().unwrap()],
+                interface: wifi.clone(),
+                ttl: Duration::from_secs(60),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t0,
+        );
+        assert!(cache.snapshot_at(&no_proxy, t0).inferred_groups.is_empty());
+
+        // 2. WSL interface never merges even with identical announcement and corroboration.
+        let cache_wsl =
+            LanDiscoveryCache::with_ttl_bounds(Duration::from_secs(1), Duration::from_secs(120));
+        cache_wsl.set_correlation_policy(CrossInterfaceCorrelationPolicy::enabled());
+        let gen_wsl = cache_wsl.browse_generation();
+        cache_wsl.set_interface_correlation_evidence(
+            4,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::Wsl,
+                on_link_prefixes: vec![prefix],
+                identified_network: Some(id_net.clone()),
+                gateway: None,
+                conflicting_evidence: false,
+            },
+        );
+        cache_wsl.set_interface_correlation_evidence(
+            9,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                on_link_prefixes: vec![prefix],
+                identified_network: Some(id_net),
+                gateway: None,
+                conflicting_evidence: false,
+            },
+        );
+        for iface in [&eth, &wifi] {
+            cache_wsl.ingest_matched(
+                &ObservedLanService {
+                    instance_name: "inst-same".to_owned(),
+                    tcp_port: 7443,
+                    udp_port: None,
+                    addresses: vec!["192.168.1.40".parse().unwrap()],
+                    interface: iface.clone(),
+                    ttl: Duration::from_secs(60),
+                    browse_generation: gen_wsl,
+                },
+                std::slice::from_ref(&studio),
+                DirectAddressPolicy::STANDARD,
+                &no_proxy,
+                t0,
+            );
+        }
+        let wsl_snap = cache_wsl.snapshot_at(&no_proxy, t0);
+        assert_eq!(wsl_snap.groups.len(), 2);
+        assert!(wsl_snap.inferred_groups.is_empty());
+        assert_eq!(
+            wsl_snap.groups[0].interface_kind,
+            LocalDiscoveryInterfaceKind::Wsl
+        );
     }
 }

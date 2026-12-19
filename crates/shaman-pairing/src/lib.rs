@@ -114,12 +114,13 @@ pub use discovery_store::{
     default_discovery_file_writer,
 };
 pub use lan_discovery::{
-    DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL, DEFAULT_DISCOVERY_CANDIDATE_MIN_TTL,
-    DISCOVERY_QUIC_TXT_KEY, DiscoveryCandidateKey, DiscoveryInterface, DiscoveryInterfaceMetadata,
-    IpPrefix, LanCandidateRejection, LanDiscoveryCache, LanDiscoveryCandidate,
-    LanDiscoveryIngestOutcome, MAX_CACHED_LAN_CANDIDATES_PER_REMOTE,
-    MAX_CACHED_LAN_CANDIDATES_TOTAL, ObservedLanService, format_discovery_txt_records,
-    parse_discovery_txt_quic_port,
+    CrossInterfaceCorrelationPolicy, DEFAULT_DISCOVERY_CANDIDATE_MAX_TTL,
+    DEFAULT_DISCOVERY_CANDIDATE_MIN_TTL, DISCOVERY_QUIC_TXT_KEY, DiscoveryCandidateKey,
+    DiscoveryInterface, DiscoveryInterfaceMetadata, GatewayLinkLayerEvidence,
+    IdentifiedNetworkEvidence, InterfaceCorrelationEvidence, IpPrefix, LanCandidateRejection,
+    LanDiscoveryCache, LanDiscoveryCandidate, LanDiscoveryIngestOutcome,
+    MAX_CACHED_LAN_CANDIDATES_PER_REMOTE, MAX_CACHED_LAN_CANDIDATES_TOTAL, ObservedLanService,
+    format_discovery_txt_records, parse_discovery_txt_quic_port,
 };
 pub use peer_name::{MAX_PEER_NAME_CHARS, PeerNameRefusal, shown_peer_name};
 pub use reconnect::{

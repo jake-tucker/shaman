@@ -325,18 +325,21 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         .serving
         .stamp_and_discovery_elapsed_ms(clock);
 
-    // Expire any stale local discovery entries immediately and advance live
-    // displayed ages once per second while groups are visible.
+    // Expire any stale local discovery entries or inferred-group corroboration
+    // immediately and advance live displayed ages once per second while groups
+    // are visible.
     if !window.network_map.snapshot.discovery_groups.is_empty() {
         let elapsed_sec = elapsed_ms / 1000;
-        let has_expired = window
-            .settings
-            .serving
-            .passive_local_discovery()
+        let raw_discovery = window.settings.serving.passive_local_discovery();
+        let has_expired = raw_discovery
             .groups
             .iter()
             .flat_map(|g| &g.associations)
-            .any(|a| elapsed_ms >= a.expires_in_ms);
+            .any(|a| elapsed_ms >= a.expires_in_ms)
+            || raw_discovery
+                .inferred_groups
+                .iter()
+                .any(|inf| elapsed_ms >= inf.corroboration_expires_in_ms);
         if has_expired || window.network_map.last_discovery_tick_sec != Some(elapsed_sec) {
             window.network_map.last_discovery_tick_sec = Some(elapsed_sec);
             window.reconcile_network_map();
@@ -366,17 +369,33 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // Also wake on the earliest remaining TTL expiry so short-lived entries
-    // clear on time even before the next refresh tick.
-    if let Some(min_ttl_ms) = window
+    // Also wake on the earliest remaining TTL expiry (member announcement or
+    // inferred-group corroboration) so short-lived entries or splits happen on
+    // time even before the next refresh tick.
+    let min_member_ttl = window
         .network_map
         .snapshot
         .discovery_groups
         .iter()
         .flat_map(|g| &g.members)
         .map(|m| m.expires_in_ms)
-        .min()
-    {
+        .min();
+    let min_corroboration_ttl = window
+        .network_map
+        .snapshot
+        .discovery_groups
+        .iter()
+        .filter_map(|g| {
+            g.inference
+                .as_ref()
+                .map(|inf| inf.corroboration_expires_in_ms)
+        })
+        .min();
+    if let Some(min_ttl_ms) = match (min_member_ttl, min_corroboration_ttl) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    } {
         let ttl_wake = std::time::Duration::from_millis(min_ttl_ms.max(1));
         next_wake = Some(match next_wake {
             Some(existing) => existing.min(ttl_wake),

@@ -6,7 +6,10 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, NodeGraph, NodeGraphChange, PortTone, SegmentedControl,
 };
 use shaman_client_model::status::StatusRole;
-use shaman_protocol::{LocalDiscoveryStanding, format_elapsed_age};
+use shaman_protocol::{
+    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoveryStanding,
+    format_elapsed_age,
+};
 
 use super::model::{
     DiscoveryGroupNode, DiscoveryLabelSource, EvidenceStanding, IncomingPairing,
@@ -48,8 +51,9 @@ pub(crate) const MAP_GROUP_RENAME_CANCEL_KEY: &str = "network-map-group-rename-c
 pub(crate) const MAP_GROUP_RENAME_RESET_KEY: &str = "network-map-group-rename-reset";
 
 pub(crate) const DISCOVERY_UNCERTAINTY_SHORT: &str =
-    "Per-interface announcements only · does not establish physical LAN membership or active route";
+    "Local discovery only · does not establish physical LAN membership or active route";
 pub(crate) const DISCOVERY_UNCERTAINTY_DETAIL: &str = "Per-interface discovery only. Does not establish physical LAN membership, reachability, or which path carries work.";
+pub(crate) const DISCOVERY_INFERRED_UNCERTAINTY_DETAIL: &str = "Inferred visual grouping only. Does not establish physical LAN membership, reachability, or which path carries work. Splits automatically on contradiction, expiry, or missing support.";
 const DISCOVERY_DENIED_NOTICE: &str = "Local discovery unavailable · turned off or permission denied. Working connections are unaffected.";
 
 fn matching_discovery_groups<'a>(
@@ -69,15 +73,22 @@ fn inspector_machine_discovery_associations(
     target: &MapTarget,
     kit: &Kit,
 ) -> Vec<El> {
+    let any_inferred = associations.iter().any(|a| a.is_inferred);
     let mut rows: Vec<El> = associations
         .iter()
         .map(|assoc| {
             let gid = assoc.group_id.clone();
             let t = target.clone();
+            let inferred_tag = if assoc.is_inferred {
+                " · inferred"
+            } else {
+                ""
+            };
             Button::new(format!(
-                "{} · {} · {}",
+                "{} · {}{} · {}",
                 assoc.group_label,
                 assoc.interface_name,
+                inferred_tag,
                 format_elapsed_age(assoc.age_ms)
             ))
             .variant(ButtonVariant::Outline)
@@ -94,7 +105,14 @@ fn inspector_machine_discovery_associations(
             .key(inspector_machine_group_key(fingerprint, &assoc.group_id))
         })
         .collect();
-    rows.push(muted_note(DISCOVERY_UNCERTAINTY_DETAIL, kit));
+    rows.push(muted_note(
+        if any_inferred {
+            DISCOVERY_INFERRED_UNCERTAINTY_DETAIL
+        } else {
+            DISCOVERY_UNCERTAINTY_DETAIL
+        },
+        kit,
+    ));
     rows
 }
 
@@ -753,11 +771,20 @@ fn discovery_groups_strip(
         } else {
             ""
         };
-        let label = format!(
-            "{} · {} · {age}{relay_suffix}",
-            group.display_label,
-            group.member_count_label()
-        );
+        let label = if group.is_inferred() {
+            format!(
+                "{} · Inferred ({}) · {} · {age}{relay_suffix}",
+                group.display_label,
+                group.interface_summary(),
+                group.member_count_label()
+            )
+        } else {
+            format!(
+                "{} · {} · {age}{relay_suffix}",
+                group.display_label,
+                group.member_count_label()
+            )
+        };
         chips = chips.child(
             row()
                 .key(graph_group_key(&group.id))
@@ -1036,13 +1063,23 @@ fn list_discovery_group_card(
         .iter()
         .map(|m| m.primary_name.as_str())
         .collect();
-    let mut subtitle = format!(
-        "{} · {} · {} · Observed {}",
-        group.label_source.label(),
-        group.interface_name,
-        group.member_count_label(),
-        age
-    );
+    let mut subtitle = if let Some(inf) = &group.inference {
+        format!(
+            "Inferred group · {} · {} · {} · Observed {}",
+            inf.corroboration.label(),
+            group.interface_summary(),
+            group.member_count_label(),
+            age
+        )
+    } else {
+        format!(
+            "{} · {} · {} · Observed {}",
+            group.label_source.label(),
+            group.interface_name,
+            group.member_count_label(),
+            age
+        )
+    };
     if group.has_relay_member() {
         subtitle.push_str(" · active work may still use a Shaman relay");
     }
@@ -1758,51 +1795,145 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     panel = panel.child(actions);
                 }
 
-                let mut interface_detail = format!(
-                    "{} (index {})",
-                    if group.interface_name.is_empty() {
-                        "unknown"
-                    } else {
-                        group.interface_name.as_str()
-                    },
-                    group.interface_index
-                );
-                if let Some(desc) = &group.interface_description
-                    && !desc.eq_ignore_ascii_case(&group.interface_name)
-                {
-                    interface_detail.push_str(&format!(" · {desc}"));
-                }
-                if let Some(wifi) = &group.wifi_name {
-                    interface_detail.push_str(&format!(" · Wi-Fi: {wifi}"));
-                }
-
                 panel = panel
                     .child(inspector_row(
                         "Label source",
                         group.label_source.label(),
                         kit,
                     ))
-                    .child(inspector_row("Observer", "This machine", kit))
-                    .child(inspector_row("Receiving interface", &interface_detail, kit))
-                    .child(inspector_row(
-                        "Evidence",
-                        "Accepted current mDNS announcements for paired identities",
-                        kit,
-                    ))
-                    .child(inspector_row(
-                        "Evidence age",
-                        &format_elapsed_age(group.freshest_age_ms),
-                        kit,
-                    ))
-                    .child(inspector_row(
-                        "Uncertainty",
-                        DISCOVERY_UNCERTAINTY_DETAIL,
-                        kit,
-                    ));
+                    .child(inspector_row("Observer", "This machine", kit));
+
+                if let Some(inf) = &group.inference {
+                    let combined_interfaces: Vec<String> = inf
+                        .interfaces
+                        .iter()
+                        .map(|iface| {
+                            let mut part = format!(
+                                "{} (index {} · {})",
+                                if iface.interface_name.is_empty() {
+                                    "unknown"
+                                } else {
+                                    iface.interface_name.as_str()
+                                },
+                                iface.interface_index,
+                                iface.interface_kind.label()
+                            );
+                            if let Some(desc) = &iface.interface_description
+                                && !desc.eq_ignore_ascii_case(&iface.interface_name)
+                                && !desc.eq_ignore_ascii_case(iface.interface_kind.label())
+                            {
+                                part.push_str(&format!(" · {desc}"));
+                            }
+                            if let Some(wifi) = &iface.wifi_name {
+                                part.push_str(&format!(" · Wi-Fi: {wifi}"));
+                            }
+                            part
+                        })
+                        .collect();
+                    let shared_word = if inf.shared_announcement_count == 1 {
+                        "1 matching current announcement (same rotating instance, address, and ports)"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "{} matching current announcements (same rotating instance, address, and ports)",
+                            inf.shared_announcement_count
+                        )
+                    };
+                    let why_grouped = format!(
+                        "{shared_word}; compatible physical Ethernet and Wi-Fi interfaces with matching on-link prefix; corroborated by {} (observed {}).",
+                        inf.corroboration.label(),
+                        format_elapsed_age(inf.corroboration_age_ms)
+                    );
+                    panel = panel
+                        .child(inspector_row(
+                            "Grouping",
+                            "Inferred group (reversible pairwise correlation)",
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            "Combined interfaces",
+                            &combined_interfaces.join("; "),
+                            kit,
+                        ))
+                        .child(inspector_row("Why grouped", &why_grouped, kit))
+                        .child(inspector_row(
+                            "Evidence age",
+                            &format_elapsed_age(group.freshest_age_ms),
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            "Uncertainty",
+                            DISCOVERY_INFERRED_UNCERTAINTY_DETAIL,
+                            kit,
+                        ));
+                } else {
+                    let mut interface_detail = format!(
+                        "{} (index {})",
+                        if group.interface_name.is_empty() {
+                            "unknown"
+                        } else {
+                            group.interface_name.as_str()
+                        },
+                        group.interface_index
+                    );
+                    if group.interface_kind != LocalDiscoveryInterfaceKind::Unknown {
+                        interface_detail.push_str(&format!(" · {}", group.interface_kind.label()));
+                    }
+                    if let Some(desc) = &group.interface_description
+                        && !desc.eq_ignore_ascii_case(&group.interface_name)
+                        && !desc.eq_ignore_ascii_case(group.interface_kind.label())
+                    {
+                        interface_detail.push_str(&format!(" · {desc}"));
+                    }
+                    if let Some(wifi) = &group.wifi_name {
+                        interface_detail.push_str(&format!(" · Wi-Fi: {wifi}"));
+                    }
+
+                    let correlation_status = if !group.interface_kind.is_physical_lan()
+                        && group.interface_kind != LocalDiscoveryInterfaceKind::Unknown
+                    {
+                        "Separate per interface (non-physical interfaces such as WSL, bridges, tunnels, or virtual adapters are never merged)"
+                    } else {
+                        match snapshot.discovery_correlation_support {
+                            LocalDiscoveryPlatformSupport::Enabled => {
+                                "Separate per interface (merging requires matching current announcements, compatible physical interfaces, and independent corroboration)"
+                            }
+                            LocalDiscoveryPlatformSupport::PendingHardwareVerification => {
+                                "Separate per interface (Ethernet and Wi-Fi merging awaits corroborated hardware verification on this platform)"
+                            }
+                            LocalDiscoveryPlatformSupport::Unsupported => {
+                                "Separate per interface (independent corroboration is unsupported on this platform)"
+                            }
+                        }
+                    };
+
+                    panel = panel
+                        .child(inspector_row("Receiving interface", &interface_detail, kit))
+                        .child(inspector_row(
+                            "Evidence",
+                            "Accepted current mDNS announcements for paired identities",
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            "Evidence age",
+                            &format_elapsed_age(group.freshest_age_ms),
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            "Cross-interface correlation",
+                            correlation_status,
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            "Uncertainty",
+                            DISCOVERY_UNCERTAINTY_DETAIL,
+                            kit,
+                        ));
+                }
 
                 if group.has_duplicate_label {
                     panel = panel.child(muted_note(
-                        "Another receiving interface uses the same name. Groups remain separate by receiving interface.",
+                        "Another discovery group uses the same name. Names alone never merge groups.",
                         kit,
                     ));
                 }

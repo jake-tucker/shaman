@@ -5,10 +5,12 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::ManagedEvent;
 use shaman_protocol::settings::SettingGroup;
 use shaman_protocol::{
-    ActiveConnectionDetail, ListenerState, LocalDiscoveryAssociation, LocalDiscoveryInterfaceGroup,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
-    PeerGrantPreset, PostureCeiling, Remote, RemoteConnectivitySnapshot, RemoteStatus,
-    ServingPathKind, ServingStanding, StatedGrant, UdpBindStatus, Way,
+    ActiveConnectionDetail, ListenerState, LocalDiscoveryAssociation,
+    LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup,
+    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
+    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant, PeerGrantPreset,
+    PostureCeiling, Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind,
+    ServingStanding, StatedGrant, UdpBindStatus, Way,
 };
 
 use super::model::{
@@ -1010,10 +1012,13 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
     let discovery = LocalDiscoverySnapshot {
         standing: LocalDiscoveryStanding::Active,
         browse_generation: 1,
+        correlation_support: LocalDiscoveryPlatformSupport::PendingHardwareVerification,
+        inferred_groups: Vec::new(),
         groups: vec![
             LocalDiscoveryInterfaceGroup {
                 interface_index: 4,
                 interface_name: "en0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
                 interface_description: Some("Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
@@ -1037,6 +1042,7 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
             LocalDiscoveryInterfaceGroup {
                 interface_index: 9,
                 interface_name: "en1".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Studio Wi-Fi".to_owned()),
                 browse_generation: 1,
@@ -1159,10 +1165,13 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
     let discovery = LocalDiscoverySnapshot {
         standing: LocalDiscoveryStanding::Active,
         browse_generation: 1,
+        correlation_support: LocalDiscoveryPlatformSupport::PendingHardwareVerification,
+        inferred_groups: Vec::new(),
         groups: vec![
             LocalDiscoveryInterfaceGroup {
                 interface_index: 4,
                 interface_name: "en0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Office".to_owned()),
                 browse_generation: 1,
@@ -1178,6 +1187,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
             LocalDiscoveryInterfaceGroup {
                 interface_index: 5,
                 interface_name: "en1".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
                 interface_description: Some("Wi-Fi 2".to_owned()),
                 wifi_name: Some("Office".to_owned()),
                 browse_generation: 1,
@@ -1193,6 +1203,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
             LocalDiscoveryInterfaceGroup {
                 interface_index: 6,
                 interface_name: "eth0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
                 interface_description: Some("USB-C Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
@@ -1208,6 +1219,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
             LocalDiscoveryInterfaceGroup {
                 interface_index: 7,
                 interface_name: String::new(),
+                interface_kind: LocalDiscoveryInterfaceKind::Unknown,
                 interface_description: None,
                 wifi_name: None,
                 browse_generation: 1,
@@ -1307,6 +1319,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
             LocalDiscoveryInterfaceGroup {
                 interface_index: 4,
                 interface_name: "en0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
                 interface_description: Some("Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
@@ -1322,6 +1335,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
             LocalDiscoveryInterfaceGroup {
                 interface_index: 9,
                 interface_name: "en1".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Studio Wi-Fi".to_owned()),
                 browse_generation: 1,
@@ -1335,6 +1349,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
                 }],
             },
         ],
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1355,7 +1370,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
     let late_empty = LocalDiscoverySnapshot {
         standing: LocalDiscoveryStanding::Active,
         browse_generation: 1,
-        groups: Vec::new(),
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1374,6 +1389,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
         standing: LocalDiscoveryStanding::Active,
         browse_generation: 1,
         groups: vec![initial.groups[1].clone()],
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1402,7 +1418,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
     let after_wake = LocalDiscoverySnapshot {
         standing: LocalDiscoveryStanding::Active,
         browse_generation: 2,
-        groups: Vec::new(),
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1434,7 +1450,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
     let denied = LocalDiscoverySnapshot {
         standing: LocalDiscoveryStanding::DeniedOrDisabled,
         browse_generation: 3,
-        groups: Vec::new(),
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1464,6 +1480,17 @@ fn local_discovery_scenes_render_cleanly_on_mac_windows_and_linux() {
             rt.update(|w, _| w.platform = platform);
             rt.frame(1.0 / 60.0);
             assert!(rt.find(view::MAP_LIST_DISCOVERY_KEY).is_some());
+
+            crate::testing::pose(&mut rt, "network-map-discovery-inferred");
+            rt.update(|w, _| w.platform = platform);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find(view::MAP_DISCOVERY_GROUPS_KEY).is_some());
+            assert!(rt.find(view::MAP_INSPECTOR_KEY).is_some());
+
+            crate::testing::pose(&mut rt, "network-map-discovery-inferred-list");
+            rt.update(|w, _| w.platform = platform);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find(view::MAP_LIST_DISCOVERY_KEY).is_some());
         }
     }
 }
@@ -1489,6 +1516,7 @@ fn open_map_expires_local_discovery_groups_advances_age_and_refreshes_passively_
         groups: vec![LocalDiscoveryInterfaceGroup {
             interface_index: 4,
             interface_name: "en0".to_owned(),
+            interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
             interface_description: Some("Ethernet".to_owned()),
             wifi_name: None,
             browse_generation: 1,
@@ -1501,6 +1529,7 @@ fn open_map_expires_local_discovery_groups_advances_age_and_refreshes_passively_
                 expires_in_ms: 4_000,
             }],
         }],
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1595,6 +1624,7 @@ fn failed_passive_standing_refresh_withdraws_groups_while_connectivity_check_fol
         groups: vec![LocalDiscoveryInterfaceGroup {
             interface_index: 4,
             interface_name: "en0".to_owned(),
+            interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
             interface_description: Some("Ethernet".to_owned()),
             wifi_name: None,
             browse_generation: 2,
@@ -1607,6 +1637,7 @@ fn failed_passive_standing_refresh_withdraws_groups_while_connectivity_check_fol
                 expires_in_ms: 60_000,
             }],
         }],
+        ..Default::default()
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
@@ -1698,6 +1729,7 @@ fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_kee
     let eth_group = LocalDiscoveryInterfaceGroup {
         interface_index: 4,
         interface_name: "en0".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
         interface_description: Some("Ethernet".to_owned()),
         wifi_name: None,
         browse_generation: 1,
@@ -1713,6 +1745,7 @@ fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_kee
     let wifi_before = LocalDiscoveryInterfaceGroup {
         interface_index: 9,
         interface_name: "en1".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
         interface_description: Some("Wi-Fi".to_owned()),
         wifi_name: Some("Home Wi-Fi".to_owned()),
         browse_generation: 1,
@@ -1733,6 +1766,7 @@ fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_kee
                 standing: LocalDiscoveryStanding::Active,
                 browse_generation: 1,
                 groups: vec![eth_group.clone(), wifi_before],
+                ..Default::default()
             })),
             Vec::new(),
         );
@@ -1765,6 +1799,7 @@ fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_kee
     let wifi_after_roam = LocalDiscoveryInterfaceGroup {
         interface_index: 9,
         interface_name: "en1".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
         interface_description: Some("Wi-Fi".to_owned()),
         wifi_name: Some("Office Wi-Fi".to_owned()),
         browse_generation: 1,
@@ -1785,6 +1820,7 @@ fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_kee
                 standing: LocalDiscoveryStanding::Active,
                 browse_generation: 1,
                 groups: vec![eth_group, wifi_after_roam],
+                ..Default::default()
             })),
             Vec::new(),
         );
@@ -1807,4 +1843,442 @@ fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_kee
         "roamed Wi-Fi must drop the old custom label and use the new network's label"
     );
     assert_eq!(roamed_wifi.label_source, DiscoveryLabelSource::WifiName);
+}
+
+#[test]
+fn inferred_ethernet_wifi_group_explains_evidence_in_graph_list_inspector_and_respects_platform_gate()
+ {
+    let studio = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let pocket = make_remote(
+        "Pocket",
+        POCKET_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let (mut rt, mut replies) = attach_with_pairings(vec![studio, pocket], Vec::new());
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let _ = asked(&mut replies);
+
+    let relay_obs = RemoteConnectivitySnapshot {
+        remote: "Studio".to_owned(),
+        selected_work_path: Some(ServingPathKind::RelayQuic),
+        connections: vec![ActiveConnectionDetail {
+            path: ServingPathKind::RelayQuic,
+            connections: 1,
+            carrying_selected_work: true,
+            this_device_carrier: None,
+            remote_carrier: None,
+        }],
+        ..Default::default()
+    };
+
+    let base_groups = vec![
+        LocalDiscoveryInterfaceGroup {
+            interface_index: 4,
+            interface_name: "en0".to_owned(),
+            interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+            interface_description: Some("Ethernet".to_owned()),
+            wifi_name: None,
+            browse_generation: 1,
+            continuity_generation: 1,
+            freshest_age_ms: 3_000,
+            associations: vec![LocalDiscoveryAssociation {
+                fingerprint: STUDIO_FP.to_owned(),
+                remote_name: "Studio".to_owned(),
+                age_ms: 3_000,
+                expires_in_ms: 57_000,
+            }],
+        },
+        LocalDiscoveryInterfaceGroup {
+            interface_index: 9,
+            interface_name: "en1".to_owned(),
+            interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+            interface_description: Some("Wi-Fi".to_owned()),
+            wifi_name: Some("Studio Wi-Fi".to_owned()),
+            browse_generation: 1,
+            continuity_generation: 1,
+            freshest_age_ms: 5_000,
+            associations: vec![LocalDiscoveryAssociation {
+                fingerprint: STUDIO_FP.to_owned(),
+                remote_name: "Studio".to_owned(),
+                age_ms: 5_000,
+                expires_in_ms: 55_000,
+            }],
+        },
+        LocalDiscoveryInterfaceGroup {
+            interface_index: 14,
+            interface_name: "eth0".to_owned(),
+            interface_kind: LocalDiscoveryInterfaceKind::Wsl,
+            interface_description: Some("WSL".to_owned()),
+            wifi_name: None,
+            browse_generation: 1,
+            continuity_generation: 1,
+            freshest_age_ms: 8_000,
+            associations: vec![LocalDiscoveryAssociation {
+                fingerprint: POCKET_FP.to_owned(),
+                remote_name: "Pocket".to_owned(),
+                age_ms: 8_000,
+                expires_in_ms: 52_000,
+            }],
+        },
+    ];
+    let inferred_entry = LocalDiscoveryInferredGroup {
+        interface_indices: vec![4, 9],
+        corroboration: LocalDiscoveryCorroborationKind::GatewayLinkLayer,
+        corroboration_age_ms: 6_000,
+        corroboration_expires_in_ms: 54_000,
+        shared_announcement_count: 1,
+        continuity_generation: 1,
+    };
+
+    // 1. Platform gate not yet enabled (PendingHardwareVerification): groups stay separate and usable.
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                correlation_support: LocalDiscoveryPlatformSupport::PendingHardwareVerification,
+                groups: base_groups.clone(),
+                inferred_groups: vec![inferred_entry.clone()],
+            })),
+            vec![relay_obs.clone()],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.network_map.snapshot().discovery_groups.len(), 3);
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovery_groups
+            .iter()
+            .all(|g| !g.is_inferred()),
+        "merging must stay off when platform support is PendingHardwareVerification"
+    );
+
+    // 2. Platform gate enabled: Ethernet + Wi-Fi combine into one inferred group while WSL stays separate.
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                correlation_support: LocalDiscoveryPlatformSupport::Enabled,
+                groups: base_groups,
+                inferred_groups: vec![inferred_entry],
+            })),
+            vec![relay_obs],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    let snap = rt.state.network_map.snapshot();
+    assert_eq!(snap.discovery_groups.len(), 2);
+    let inferred = snap
+        .discovery_group("lan-inferred:1:4:9")
+        .expect("inferred group present");
+    assert!(inferred.is_inferred());
+    assert_eq!(inferred.display_label, "Studio Wi-Fi");
+    assert_eq!(inferred.members.len(), 1);
+    assert_eq!(inferred.members[0].fingerprint, STUDIO_FP);
+
+    // Studio remains one machine node with its active Shaman relay path untouched.
+    let studio_node = snap.machine(STUDIO_FP).unwrap();
+    assert_eq!(studio_node.discovery_associations.len(), 1);
+    assert!(studio_node.discovery_associations[0].is_inferred);
+    assert_eq!(
+        studio_node.outgoing[0].connectivity,
+        OutgoingConnectivity::Connected {
+            path_summary: "Relay · QUIC".to_owned(),
+            is_relay: true,
+        }
+    );
+
+    // Graph strip marks the group as inferred; inspector explains all three tests and uncertainty.
+    let strip_text = collect_all_text(&rt, view::MAP_DISCOVERY_GROUPS_KEY);
+    assert!(
+        strip_text.contains("Inferred (en0 + en1)"),
+        "strip: {strip_text}"
+    );
+    press(&mut rt, &view::graph_group_key("lan-inferred:1:4:9"));
+    let inspector_text = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
+    assert!(
+        inspector_text.contains("Inferred group (reversible pairwise correlation)"),
+        "inspector: {inspector_text}"
+    );
+    assert!(
+        inspector_text
+            .contains("matching current announcement (same rotating instance, address, and ports)"),
+        "inspector: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Fresh, unambiguous gateway IP and link-layer address"),
+        "inspector: {inspector_text}"
+    );
+    assert!(
+        inspector_text
+            .contains("Splits automatically on contradiction, expiry, or missing support"),
+        "inspector: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Relay · QUIC"),
+        "active Shaman relay path must stay visible: {inspector_text}"
+    );
+
+    // List view also explains the inferred group and keeps WSL separate.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .set_presentation(MapPresentation::List, &snap);
+    });
+    rt.frame(1.0 / 60.0);
+    let list_text = collect_all_text(&rt, view::MAP_LIST_KEY);
+    assert!(list_text.contains("Inferred group"), "list: {list_text}");
+    assert!(list_text.contains("WSL"), "list: {list_text}");
+    assert!(
+        asked(&mut replies).is_empty(),
+        "inspecting inferred groups must remain strictly passive"
+    );
+}
+
+#[test]
+fn inferred_group_splits_on_expiry_contradiction_and_roam_preserving_selection_and_preventing_unsafe_label_reuse()
+ {
+    let studio = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let _ = asked(&mut replies);
+
+    let eth = LocalDiscoveryInterfaceGroup {
+        interface_index: 4,
+        interface_name: "en0".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+        interface_description: Some("Ethernet".to_owned()),
+        wifi_name: None,
+        browse_generation: 1,
+        continuity_generation: 1,
+        freshest_age_ms: 2_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 2_000,
+            expires_in_ms: 60_000,
+        }],
+    };
+    let wifi = LocalDiscoveryInterfaceGroup {
+        interface_index: 9,
+        interface_name: "en1".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+        interface_description: Some("Wi-Fi".to_owned()),
+        wifi_name: Some("Office".to_owned()),
+        browse_generation: 1,
+        continuity_generation: 1,
+        freshest_age_ms: 2_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 2_000,
+            expires_in_ms: 60_000,
+        }],
+    };
+    // Conflicting name on an unmerged separate interface: must disambiguate, never merge by name.
+    let conflicting_name_iface = LocalDiscoveryInterfaceGroup {
+        interface_index: 12,
+        interface_name: "en2".to_owned(),
+        interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+        interface_description: Some("USB Wi-Fi".to_owned()),
+        wifi_name: Some("Office".to_owned()),
+        browse_generation: 1,
+        continuity_generation: 1,
+        freshest_age_ms: 3_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 3_000,
+            expires_in_ms: 60_000,
+        }],
+    };
+
+    // Start with inferred group (4 + 9) plus separate conflicting-name group (12).
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                correlation_support: LocalDiscoveryPlatformSupport::Enabled,
+                groups: vec![eth.clone(), wifi.clone(), conflicting_name_iface.clone()],
+                inferred_groups: vec![LocalDiscoveryInferredGroup {
+                    interface_indices: vec![4, 9],
+                    corroboration: LocalDiscoveryCorroborationKind::IdentifiedNetwork,
+                    corroboration_age_ms: 1_000,
+                    corroboration_expires_in_ms: 3_000,
+                    shared_announcement_count: 1,
+                    continuity_generation: 1,
+                }],
+            })),
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Conflicting "Office" names stay separate and are disambiguated.
+    let snap = rt.state.network_map.snapshot();
+    assert_eq!(snap.discovery_groups.len(), 2);
+    let inferred = snap.discovery_group("lan-inferred:1:4:9").unwrap();
+    assert!(inferred.has_duplicate_label);
+    assert!(inferred.display_label.contains("en0 + en1"));
+    let separate = snap.discovery_group("lan:1:12").unwrap();
+    assert!(separate.has_duplicate_label);
+    assert!(separate.display_label.contains("en2"));
+
+    // Select the inferred group and give it a local custom label.
+    press(&mut rt, &view::graph_group_key("lan-inferred:1:4:9"));
+    rt.update(|w, _| {
+        w.set_network_map_group_label(
+            "lan-inferred:1:4:9".to_owned(),
+            "Main studio desk".to_owned(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovery_group("lan-inferred:1:4:9")
+            .unwrap()
+            .display_label,
+        "Main studio desk"
+    );
+
+    // Advance clock past corroboration_expires_in_ms (3_000ms) while map stays open:
+    // inferred group splits immediately into separate Ethernet + Wi-Fi groups, selection
+    // transitions cleanly to a surviving constituent group with a notice, and the custom
+    // label is dropped (never silently applied to split groups).
+    rt.frame(3.5);
+    let snap = rt.state.network_map.snapshot();
+    assert_eq!(snap.discovery_groups.len(), 3);
+    assert!(snap.discovery_group("lan-inferred:1:4:9").is_none());
+    assert_eq!(
+        snap.discovery_group("lan:1:4").unwrap().display_label,
+        "Ethernet"
+    );
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::DiscoveryGroup {
+            group_id: "lan:1:4".to_owned()
+        }
+    );
+    assert!(rt.find(view::MAP_NOTICE_KEY).is_some());
+
+    // Now select the Studio machine identity and verify it survives merge, split, and roam
+    // without losing machine selection.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::Machine {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    alias: Some("Studio".to_owned()),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Re-correlate with a new continuity generation (2): previous custom label must NOT return,
+    // and Studio machine selection stays intact.
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                correlation_support: LocalDiscoveryPlatformSupport::Enabled,
+                groups: vec![eth, wifi],
+                inferred_groups: vec![LocalDiscoveryInferredGroup {
+                    interface_indices: vec![4, 9],
+                    corroboration: LocalDiscoveryCorroborationKind::IdentifiedNetwork,
+                    corroboration_age_ms: 500,
+                    corroboration_expires_in_ms: 30_000,
+                    shared_announcement_count: 1,
+                    continuity_generation: 2,
+                }],
+            })),
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let reformed = rt
+        .state
+        .network_map
+        .snapshot()
+        .discovery_group("lan-inferred:2:4:9")
+        .unwrap();
+    assert_eq!(
+        reformed.display_label, "Office",
+        "custom label from before split must never silently return after break in continuity"
+    );
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::Machine {
+            fingerprint: STUDIO_FP.to_owned(),
+            alias: Some("Studio".to_owned()),
+        }
+    );
+
+    // Full roam / restart (browse_generation = 2, empty discovery): Studio identity & selection remain intact.
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(3),
+            Some(3),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 2,
+                correlation_support: LocalDiscoveryPlatformSupport::Enabled,
+                ..Default::default()
+            })),
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.network_map.snapshot().discovery_groups.is_empty());
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::Machine {
+            fingerprint: STUDIO_FP.to_owned(),
+            alias: Some("Studio".to_owned()),
+        }
+    );
 }
