@@ -177,6 +177,7 @@ impl TestH2Server {
 // ---------------------------------------------------------------------------
 
 struct MockQuicCarrier {
+    kind: CarrierKind,
     closed: AtomicBool,
     give_up_called: Arc<AtomicBool>,
     requests_received: Arc<AtomicUsize>,
@@ -189,6 +190,7 @@ impl MockQuicCarrier {
         let reqs = Arc::new(AtomicUsize::new(0));
         (
             Arc::new(Self {
+                kind: CarrierKind::Http3DirectQuic,
                 closed: AtomicBool::new(false),
                 give_up_called: Arc::clone(&give_up),
                 requests_received: Arc::clone(&reqs),
@@ -265,7 +267,7 @@ impl CustomCarrier for MockQuicCarrier {
     }
 
     fn kind(&self) -> CarrierKind {
-        CarrierKind::Http3DirectQuic
+        self.kind
     }
 }
 
@@ -522,6 +524,7 @@ impl WslTransport for FakeWslTransport {
 }
 
 struct FakeRelayWays {
+    byte_started: Notify,
     relay_url: String,
     target_addr: SocketAddr,
     joins: AtomicUsize,
@@ -538,6 +541,7 @@ impl RelayWays for FakeRelayWays {
     }
 
     fn join(&self, _relay: String, _server: Fingerprint, _wanted: Wanted) -> RelayJoin {
+        self.byte_started.notify_one();
         self.joins.fetch_add(1, Ordering::AcqRel);
         self.join_timestamps
             .lock()
@@ -787,6 +791,258 @@ async fn quic_starts_immediately_tcp_after_head_start_and_earlier_on_quic_failur
     assert_eq!(win_c.failed_udp_keys_for_winner.len(), 1);
 }
 
+struct SlowPacketDialer {
+    attempts: AtomicUsize,
+    stall: bool,
+    relay: Arc<FakeRelayWays>,
+    server: IdentityMaterial,
+}
+
+impl DirectQuicDialer for SlowPacketDialer {
+    fn dial_packet(
+        &self,
+        request: shaman_pairing::direct_quic::PacketQuicDialRequest,
+    ) -> BoxFuture<'static, Option<DirectQuicDialSuccess>> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let stall = self.stall;
+        let relay = self.relay.clone();
+        let server = self.server.identity().clone();
+        Box::pin(async move {
+            // Release the packet handshake only when the byte fallback starts.
+            relay.byte_started.notified().await;
+            if stall {
+                std::future::pending::<()>().await;
+            }
+            let (mut carrier, _, _) = MockQuicCarrier::new("relay");
+            Arc::get_mut(&mut carrier).unwrap().kind = CarrierKind::Http3Relay;
+            Some(DirectQuicDialSuccess {
+                carrier,
+                server: AuthenticatedServerConnection::from_verified_identity(
+                    server,
+                    &request.server_pin,
+                )
+                .unwrap(),
+            })
+        })
+    }
+
+    fn dial(
+        &self,
+        _: DirectQuicDialRequest,
+    ) -> BoxFuture<'static, Result<DirectQuicDialSuccess, QuicDialError>> {
+        panic!("no direct candidates")
+    }
+}
+
+#[tokio::test]
+async fn relay_quic_can_finish_while_http2_fallback_is_connecting() {
+    assert_eq!(
+        race_slow_packet_join(false).await.carrier.kind(),
+        CarrierKind::Http3Relay
+    );
+}
+
+#[tokio::test]
+async fn relay_http2_can_win_while_packet_join_stalls() {
+    assert_eq!(
+        race_slow_packet_join(true).await.carrier.kind(),
+        CarrierKind::Http2Relay
+    );
+}
+
+struct RelayRace {
+    carrier: shaman_pairing::Carrier,
+    relay: Arc<FakeRelayWays>,
+    server: IdentityMaterial,
+    backend: TestH2Server,
+    peer: IdentityMaterial,
+}
+
+async fn race_slow_packet_join(stall: bool) -> RelayRace {
+    let server = fresh_identity();
+    let backend = TestH2Server::start(server.clone(), Duration::ZERO).await;
+    let relay = Arc::new(FakeRelayWays {
+        relay_url: "https://relay.example.test".to_owned(),
+        byte_started: Notify::new(),
+        target_addr: backend.addr,
+        joins: AtomicUsize::new(0),
+        join_timestamps: StdMutex::new(Vec::new()),
+    });
+    let given = GivenRelays::default();
+    assert!(given.set(relay.clone()).is_ok());
+    let peer = fresh_identity();
+    let tls = PinnedTls::new(server.fingerprint(), &peer, None).unwrap();
+    let mut dialer = base_dialer(
+        server.fingerprint(),
+        DirectQuicConfig::with_dialer(Arc::new(SlowPacketDialer {
+            stall,
+            attempts: AtomicUsize::new(0),
+            relay: relay.clone(),
+            server: server.clone(),
+        })),
+        DirectProxies::given("", ""),
+        given,
+        Arc::new(UnsupportedWslTransport),
+        Duration::ZERO,
+    );
+    dialer.handshake_timeout = Duration::from_millis(400);
+    let input = StagedDialInput {
+        relays: vec![relay.relay_url.clone()],
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(());
+    let start = tokio::time::Instant::now();
+    let win = dial_staged_input_with_upgrade(
+        input,
+        tls,
+        dialer,
+        Arc::new(OsHostResolver::default()),
+        DirectDialLimits::default(),
+        Wanted(rx),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(relay.joins.load(Ordering::Acquire), 1);
+    assert!(relay.join_timestamps.lock().unwrap()[0] >= start + Duration::from_millis(200));
+    assert_eq!(backend.requests_received.load(Ordering::Acquire), 0);
+    RelayRace {
+        carrier: win.winner.carrier,
+        relay,
+        server,
+        backend,
+        peer,
+    }
+}
+
+#[tokio::test]
+async fn viewing_a_byte_relay_allows_one_authenticated_packet_upgrade() {
+    check_viewed_relay_upgrade(UpgradeCase::Succeeds).await;
+}
+
+#[tokio::test]
+async fn stalled_packet_upgrade_leaves_byte_relay_standing_without_redialling() {
+    check_viewed_relay_upgrade(UpgradeCase::Stalls).await;
+}
+
+#[tokio::test]
+async fn leaving_the_view_cancels_a_pending_packet_upgrade() {
+    check_viewed_relay_upgrade(UpgradeCase::ViewClosed).await;
+}
+
+enum UpgradeCase {
+    Succeeds,
+    Stalls,
+    ViewClosed,
+}
+
+async fn check_viewed_relay_upgrade(case: UpgradeCase) {
+    use shaman_protocol::{Remote, RemoteStatus};
+    let RelayRace {
+        carrier: fallback,
+        relay,
+        server,
+        backend,
+        peer,
+    } = race_slow_packet_join(true).await;
+    let quic = Arc::new(SlowPacketDialer {
+        attempts: AtomicUsize::new(0),
+        stall: matches!(case, UpgradeCase::Stalls),
+        relay: relay.clone(),
+        server: server.clone(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let redeemer = Redeemer::new(
+        dir.path(),
+        PairingProtocol::CURRENT,
+        Arc::new(GivenIdentity(peer)),
+        RedeemerTimings {
+            direct_retry_interval: Duration::from_millis(5),
+            handshake_timeout: Duration::from_millis(100),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_direct_quic_dialer(quic.clone());
+    redeemer.reach_relays_through(relay.clone());
+    let way = Way::Relay(relay.relay_url.clone());
+    let origin = server.fingerprint().to_hex();
+    let stored = shaman_pairing::StoredRemote {
+        remote: Remote {
+            name: "desk".into(),
+            fingerprint: origin.clone(),
+            ways: vec![way.clone()],
+            status: RemoteStatus::Available,
+            icon: None,
+            capabilities: Some(vec![PeerCapability::SessionsRead]),
+            posture_ceiling: Some(PostureCeiling::Ask),
+            identity: None,
+        },
+        server_pin: server.fingerprint(),
+        answered: vec![],
+        generation: 1,
+        offer: None,
+        uncommitted: false,
+        direct_ways: Default::default(),
+    };
+    redeemer
+        .change_remotes(|v| {
+            v.push(stored.clone());
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let client = redeemer
+        .staged_pairing_client(&stored)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let route = client.over(&way);
+    route.install_standing(fallback.clone());
+    let view = |fg, viewing| redeemer.update_packet_viewing("desk", &origin, fg, viewing);
+    view(true, false);
+    view(false, true);
+    redeemer.set_low_data_mode(true);
+    view(true, true);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
+    redeemer.set_low_data_mode(false);
+    view(true, true);
+    view(true, true);
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while quic.attempts.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("active HTTP/2 fallback should retry packet QUIC");
+    assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
+    if matches!(case, UpgradeCase::ViewClosed) {
+        view(true, false);
+        relay.byte_started.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
+    } else if matches!(case, UpgradeCase::Stalls) {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        view(true, false);
+        view(true, true);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
+    } else {
+        relay.byte_started.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while route.peek_standing_kind() != Some(CarrierKind::Http3Relay) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("authenticated QUIC must replace byte fallback");
+        assert!(route.standing().unwrap().verified_health.is_some());
+    }
+    assert_eq!(quic.attempts.load(Ordering::Acquire), 1);
+    assert_eq!(relay.joins.load(Ordering::Acquire), 1);
+    assert!(!fallback.is_closed());
+    assert_eq!(backend.requests_received.load(Ordering::Acquire), 0);
+}
+
 #[tokio::test]
 async fn relays_start_independently_at_250ms_when_direct_quic_and_tcp_stall() {
     let server_id = fresh_identity();
@@ -808,6 +1064,7 @@ async fn relays_start_independently_at_250ms_when_direct_quic_and_tcp_stall() {
     );
     let relay_url = "https://relay.example.test".to_owned();
     let relay = Arc::new(FakeRelayWays {
+        byte_started: Notify::new(),
         relay_url: relay_url.clone(),
         target_addr: relay_backend.addr,
         joins: AtomicUsize::new(0),

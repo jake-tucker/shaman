@@ -998,6 +998,10 @@
       serversListeners.stream(now: currentServers())
     }
 
+    public func traversalDiagnosticsCopy() -> String {
+      "Shaman traversal diagnostics (fixture)"
+    }
+
     public func checkConnectivity(_ remote: String) async throws(ActError) {
       let exists = held.withLock { $0.contains { $0.remote == remote } }
       guard exists else {

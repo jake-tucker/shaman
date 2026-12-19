@@ -517,6 +517,7 @@ impl ClientMultipathDriver {
         let mut tick = tokio::time::interval(self.config.timings.poll_tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut conn_closed = false;
+        let mut confirmed = false;
 
         loop {
             self.publish_status();
@@ -620,8 +621,12 @@ impl ClientMultipathDriver {
                     conn_closed = true;
                 }
 
+                Ok(()) = self.conn.handshake_confirmed(), if !confirmed => {
+                    confirmed = true;
+                }
+
                 _ = tick.tick() => {
-                    self.on_tick();
+                    self.on_tick(confirmed);
                 }
             }
         }
@@ -1451,7 +1456,7 @@ impl ClientMultipathDriver {
         }
     }
 
-    fn on_tick(&mut self) {
+    fn on_tick(&mut self, confirmed: bool) {
         if self.fresh_recovery.is_some() {
             return;
         }
@@ -1610,6 +1615,13 @@ impl ClientMultipathDriver {
         }
 
         if self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        // We can already send the first health request before HANDSHAKE_DONE.
+        // Until then the server may still be receiving our authentication and
+        // cannot yet supply replacement CIDs. Let the dial deadline bound that
+        // wait instead of declaring total path loss after one slow round trip.
+        if !confirmed {
             return;
         }
         // One client clock for both routes. Application traffic and the
@@ -1782,6 +1794,9 @@ impl ClientMultipathDriver {
 
         self.active_primary = Some(target_id);
         self.promotions += 1;
+        shaman_pairing::traversal_event!(
+            "client QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
+        );
         let _ = self.event_tx.send(MultipathEvent::PathPromoted {
             from: old_primary,
             to: target_id,
@@ -1970,6 +1985,7 @@ impl ClientMultipathDriver {
             last_active_owner: self.active_owner(),
             capacity_at_failure: self.conn.multipath_capacity(),
         };
+        shaman_pairing::traversal_event!("client QUIC fenced {need:?}");
         self.active_primary = None;
         self.fresh_recovery = Some(need.clone());
         self.fail_all_waiters(MultipathError::ConnectionFenced(need.clone()));

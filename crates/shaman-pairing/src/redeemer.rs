@@ -792,8 +792,8 @@ impl Redeemer {
         })
     }
 
-    /// Report device facts to existing connections only. Never acquire a
-    /// pairing client, open a listing, or wake an idle remote to do this.
+    /// Report device facts to existing connections. A viewed byte fallback
+    /// may try one packet upgrade. Never acquire a client or wake an idle remote.
     pub fn update_packet_viewing(&self, name: &str, origin: &str, foreground: bool, viewing: bool) {
         let (Some(client), Ok(remote), Some(ways)) = (
             self.client_of(name),
@@ -815,15 +815,18 @@ impl Redeemer {
                 _ => None,
             })
         };
-        client.set_packet_demand(crate::PacketDemand {
-            relay,
-            ways: ways.clone(),
-            server: remote.server_pin,
-            viewing: viewing && !self.is_low_data_mode(),
-            foreground: foreground && !self.is_backgrounded(),
-            network: self.network_generation(),
-            changes: self.connectivity_changes.clone(),
-        });
+        client.set_packet_demand(
+            crate::PacketDemand {
+                relay,
+                ways: ways.clone(),
+                server: remote.server_pin,
+                viewing: viewing && !self.is_low_data_mode(),
+                foreground: foreground && !self.is_backgrounded(),
+                network: self.network_generation(),
+                changes: self.connectivity_changes.clone(),
+            },
+            || self.connection_upgraded_hook(&remote),
+        );
     }
 
     /// Current network generation, incremented on meaningful network changes
@@ -1140,6 +1143,7 @@ impl Redeemer {
             .filter_map(Weak::upgrade)
             .collect();
         for client in clients {
+            client.cancel_relay_upgrade();
             client.cancel_direct_retry(false);
         }
     }

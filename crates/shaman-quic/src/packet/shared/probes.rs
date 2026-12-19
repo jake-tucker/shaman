@@ -7,6 +7,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use shaman_identity::Fingerprint;
+use shaman_pairing::traversal_event;
 use shaman_pairing::{
     DirectAddressPolicy,
     probes::{LIFETIME_MS, ProbeAnswer, ProbeOffer},
@@ -122,7 +123,13 @@ impl Reflection {
             return None;
         }
         if let Some(bytes) = send {
-            self.socket.upgrade()?.send_to(bytes, target).ok()?;
+            self.socket
+                .upgrade()?
+                .send_to(bytes, target)
+                .inspect_err(|error| {
+                    traversal_event!("probe send failed remote={target} error={error}")
+                })
+                .ok()?;
         }
         Some(())
     }
@@ -148,6 +155,8 @@ pub struct Probes {
 }
 
 struct Attempt {
+    started: Instant,
+    role: &'static str,
     deadline: Instant,
     permitted: Box<dyn Fn() -> bool + Send + Sync>,
     tx: hmac::Key,
@@ -157,7 +166,34 @@ struct Attempt {
     round: usize,
 }
 
+// Emit one summary even if a network change drops the future mid-attempt.
+// Never log packet contents or per-round nonces.
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            traversal_event!(
+                "{} probe summary remote={} elapsed_ms={} rounds={} sent={} received={} auth_failed={} authenticated={} replies_sent={} return_verified={}",
+                self.role,
+                path.remote,
+                self.started.elapsed().as_millis(),
+                self.round,
+                path.sent_count,
+                path.received,
+                path.auth_failed,
+                path.authenticated,
+                path.replies_sent,
+                path.verified
+            );
+        }
+    }
+}
+
 struct Path {
+    sent_count: usize,
+    received: usize,
+    auth_failed: usize,
+    authenticated: usize,
+    replies_sent: usize,
     index: usize,
     remote: SocketAddr,
     sent: [Option<[u8; 16]>; ROUNDS],
@@ -455,6 +491,11 @@ impl Probes {
                 && s.permitted(remote, None).is_some()
             {
                 paths.push(Path {
+                    sent_count: 0,
+                    received: 0,
+                    auth_failed: 0,
+                    authenticated: 0,
+                    replies_sent: 0,
                     index,
                     remote,
                     sent: [None; ROUNDS],
@@ -465,6 +506,16 @@ impl Probes {
                 });
             }
         }
+        let role = if client { "client" } else { "server" };
+        traversal_event!(
+            "{role} probe start client={} server={} peer_v4={:?} peer_v6={:?} usable_paths={} remaining_ms={}",
+            self.client.short_hex(),
+            self.server.short_hex(),
+            remote.ipv4,
+            remote.ipv6,
+            paths.len(),
+            deadline.saturating_duration_since(now).as_millis()
+        );
         if now >= deadline || paths.is_empty() || answer.secret == [0; 32] {
             if client {
                 // Only the initiator has disclosed its candidates so far.
@@ -516,6 +567,8 @@ impl Probes {
             }
         }
         self.running = Some(Attempt {
+            started: now,
+            role,
             deadline,
             permitted: Box::new(permitted),
             tx: key(client),
@@ -545,6 +598,7 @@ impl Probes {
                     .permitted(path.remote, Some(&wire))
                     .is_some()
                 {
+                    path.sent_count += 1;
                     path.sent[a.round] = Some(nonce);
                 }
             }
@@ -599,6 +653,7 @@ impl Probes {
         }
         let a = self.running.as_mut()?;
         let path = a.paths.iter_mut().find(|p| p.remote == input.source)?;
+        path.received += 1;
         let socket = &self.sockets[path.index];
         let b: &[u8; 52] = input.bytes.as_slice().try_into().ok()?;
         let round = usize::from(b[3]);
@@ -610,7 +665,11 @@ impl Probes {
         {
             return None;
         }
-        hmac::verify(&a.rx, &b[..20], &b[20..]).ok()?;
+        if hmac::verify(&a.rx, &b[..20], &b[20..]).is_err() {
+            path.auth_failed += 1;
+            return None;
+        }
+        path.authenticated += 1;
         let nonce = b[4..20].try_into().ok()?;
         if b[1] == 0 {
             if !path.answered[round] && now >= path.next_reply {
@@ -624,15 +683,17 @@ impl Probes {
                 path.next_reply = now + self.timings.pace;
                 let reply = packet(&a.tx, path.remote, true, round, nonce);
                 socket.permitted(path.remote, Some(&reply))?;
+                path.replies_sent += 1;
             }
         } else if path.sent[round] == Some(nonce) {
+            path.verified = true;
             if self.responder.is_some() {
-                path.verified = true;
                 path.sent[round] = None;
                 if let Some((round, nonce)) = path.deferred.take() {
                     path.next_reply = now + self.timings.pace;
                     let reply = packet(&a.tx, path.remote, true, round, nonce);
                     socket.permitted(path.remote, Some(&reply))?;
+                    path.replies_sent += 1;
                 }
                 return None;
             }

@@ -73,6 +73,8 @@ enum Gate {
     Open,
     Drop,
     Hold,
+    // Delay the first protected responses, including HANDSHAKE_DONE.
+    HoldShortHeader,
     /// Allow `remaining` packets through, then switch automatically to `Hold`.
     AllowCountThenHold {
         remaining: usize,
@@ -165,7 +167,13 @@ impl SyntheticRouter {
                         };
 
                         match *gate {
-                            Gate::Open => {
+                            Gate::HoldShortHeader if buf[0] & 0x80 == 0 => {
+                                if held.len() < 128 {
+                                    held.push(buf[..n].to_vec());
+                                }
+                                false
+                            }
+                            Gate::Open | Gate::HoldShortHeader => {
                                 *counter += 1;
                                 true
                             }
@@ -416,48 +424,8 @@ impl LiveH3MultipathRig {
         initial_owner: RouteOwner,
         slot_owners: &[(usize, RouteOwner)],
     ) -> Self {
-        let client_signer: IdentitySigner =
-            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x41; 32]);
-        let server_signer: IdentitySigner =
-            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x42; 32]);
-        let policy = QuicCipherSuitePolicy::Standard;
         let h3_limits = H3Limits::default();
-
-        let pinned =
-            QuicPinnedClient::new(server_signer.fingerprint(), &client_signer, None, policy)
-                .unwrap();
-        let attempt = pinned.for_attempt().unwrap();
-        let mut client_transport = client_config.build_client_transport();
-        h3_limits
-            .apply_to_transport_config(&mut client_transport)
-            .unwrap();
-        client_transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false);
-        let (client_cfg, _verifier) =
-            attempt.into_noq_client_config_with_transport(Some(Arc::new(client_transport)));
-
-        let server_tls =
-            QuicTlsServerConfig::new(&server_signer, Arc::new(common::AllowAll), policy)
-                .expect("server TLS config");
-        let mut server_transport = server_config.build_server_transport();
-        h3_limits
-            .apply_to_transport_config(&mut server_transport)
-            .unwrap();
-        server_transport
-            .initial_mtu(1200)
-            .min_mtu(1200)
-            .mtu_discovery_config(None)
-            .enable_segmentation_offload(false);
-        let server_cfg: ServerConfig =
-            server_tls.into_noq_server_config_with_transport(Some(Arc::new(server_transport)));
-
-        let client_endpoint = Endpoint::client(common::loopback_v4()).unwrap();
-        client_endpoint.set_default_client_config(client_cfg);
-        let server_endpoint = Endpoint::server(server_cfg, common::loopback_v4()).unwrap();
-
+        let (client_endpoint, server_endpoint) = test_endpoints(&client_config, &server_config);
         let router = SyntheticRouter::start(
             slots,
             client_endpoint.local_addr().unwrap(),
@@ -2658,6 +2626,121 @@ async fn punch_protects_the_last_replacement_credit_on_a_working_relay() {
             assert_eq!(snapshot.routes[0].owner, relay);
             assert!(snapshot.fresh_recovery.is_none());
         }
+    })
+    .await
+    .unwrap();
+}
+
+fn test_endpoints(
+    client_config: &MultipathConfig,
+    server_config: &MultipathConfig,
+) -> (Endpoint, Endpoint) {
+    let client_signer: IdentitySigner =
+        deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x41; 32]);
+    let server_signer: IdentitySigner =
+        deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x42; 32]);
+    let policy = QuicCipherSuitePolicy::Standard;
+    let h3_limits = H3Limits::default();
+
+    let pinned =
+        QuicPinnedClient::new(server_signer.fingerprint(), &client_signer, None, policy).unwrap();
+    let attempt = pinned.for_attempt().unwrap();
+    let mut client_transport = client_config.build_client_transport();
+    h3_limits
+        .apply_to_transport_config(&mut client_transport)
+        .unwrap();
+    client_transport
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+    let (client_cfg, _verifier) =
+        attempt.into_noq_client_config_with_transport(Some(Arc::new(client_transport)));
+
+    let server_tls = QuicTlsServerConfig::new(&server_signer, Arc::new(common::AllowAll), policy)
+        .expect("server TLS config");
+    let mut server_transport = server_config.build_server_transport();
+    h3_limits
+        .apply_to_transport_config(&mut server_transport)
+        .unwrap();
+    server_transport
+        .initial_mtu(1200)
+        .min_mtu(1200)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+    let server_cfg: ServerConfig =
+        server_tls.into_noq_server_config_with_transport(Some(Arc::new(server_transport)));
+
+    let client_endpoint = Endpoint::client(common::loopback_v4()).unwrap();
+    client_endpoint.set_default_client_config(client_cfg);
+    let server_endpoint = Endpoint::server(server_cfg, common::loopback_v4()).unwrap();
+
+    (client_endpoint, server_endpoint)
+}
+
+#[tokio::test]
+async fn slow_relay_confirmation_preserves_the_first_health_request() {
+    timeout(TEST_TIMEOUT, async {
+        let config = fast_config(4);
+        let (client, server) = test_endpoints(&config, &config);
+        let router = SyntheticRouter::start(
+            1,
+            client.local_addr().unwrap(),
+            server.local_addr().unwrap(),
+        )
+        .await;
+        router.set_gates(0, Gate::Open, Gate::HoldShortHeader);
+        let dial = client
+            .connect(router.addr(0), SERVING_IDENTITY_NAME)
+            .unwrap();
+        let (conn, peer) = tokio::join!(async { dial.await.unwrap() }, async {
+            server
+                .accept()
+                .await
+                .unwrap()
+                .accept()
+                .unwrap()
+                .await
+                .unwrap()
+        });
+        let relay = RouteOwner::Relay {
+            association_id: 1,
+            generation: 1,
+        };
+        let (_handle, driver, _) = ClientMultipathCoordinator::attach(
+            conn.clone(),
+            RouteDescriptor::from_remote(relay, router.addr(0)),
+            RoutePolicy::default(),
+            config,
+        )
+        .unwrap();
+        let task = tokio::spawn(driver.run());
+        let (h3, driver) = H3Client::connect(conn.clone(), H3Limits::default())
+            .await
+            .unwrap();
+        let h3_task = tokio::spawn(driver.run());
+        let (h3_server, _server_handle) = H3ServerConnection::accept(peer, H3Limits::default())
+            .await
+            .unwrap();
+        let server_task =
+            tokio::spawn(h3_server.serve(SequencedSessionService::new(Duration::from_millis(10))));
+        let delayed = async {
+            sleep(Duration::from_millis(240)).await;
+            assert!(
+                conn.close_reason().is_none(),
+                "first health request lost before handshake confirmation: {:?}",
+                conn.close_reason()
+            );
+            router.release_held(0).await;
+        };
+        let req = Request::get("https://localhost/health")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let (_, result) = tokio::join!(delayed, h3.send_request(req));
+        assert_eq!(result.unwrap().status(), StatusCode::OK);
+        task.abort();
+        h3_task.abort();
+        server_task.abort();
     })
     .await
     .unwrap();

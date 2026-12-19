@@ -4,6 +4,10 @@ import Testing
 @testable import ShamanUI
 
 @Suite struct ConnectivityDetailsTests {
+  @Test func traversalCopyIsSeparateFromRedactedHistory() {
+    #expect(traversalDiagnostics().hasPrefix("Shaman traversal diagnostics (all connections, Unix milliseconds)"))
+  }
+
   @Test func serverRowsExposePassiveCarryingPathCheckAgeAndRedactedHistory() async throws {
     let core = FakeCore(.several)
     var serversIterator = core.servers().makeAsyncIterator()

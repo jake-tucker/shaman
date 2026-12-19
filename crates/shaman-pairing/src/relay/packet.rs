@@ -82,6 +82,8 @@ impl<'a> PacketDialer<'a> {
     }
 
     async fn open(&self, signer: &IdentitySigner, request: S) -> Result<(Connection, R)> {
+        use crate::traversal::join_stage;
+
         if !crate::canonical_relay(self.address) {
             return Err(Refusal::Unexpected);
         }
@@ -95,26 +97,33 @@ impl<'a> PacketDialer<'a> {
             _ => SignContext::local(),
         }
         .with_budget(self.budget);
+        join_stage("opening WebSocket");
         let mut ws = self
             .dialer
             .websocket(self.address, &signer.fingerprint(), self.budget)
             .await
             .map_err(|_| Refusal::Unavailable)?
             .socket;
+        join_stage("WebSocket connected");
         let (opening, hello) = Opening::start(signer, self.address, true);
         write(&mut ws, &hello).await?;
+        let challenge = read(&mut ws).await?;
+        join_stage("challenge received");
         let (pending, proof) = opening
-            .answer(&read(&mut ws).await?, &context)
+            .answer(&challenge, &context)
             .await
             .map_err(failure)?;
         write(&mut ws, &proof).await?;
+        join_stage("proof sent");
         let control = pending.finish(&read(&mut ws).await?).map_err(failure)?;
         if !control.packets() {
             return Err(Refusal::Unavailable);
         }
         let mut connection = Connection { ws, control };
         connection.send(request).await?;
+        join_stage("join requested");
         let reply = connection.read().await?;
+        join_stage("join reply received");
         Ok((connection, reply))
     }
 
@@ -129,11 +138,24 @@ impl<'a> PacketDialer<'a> {
     }
 
     pub async fn join(&self, signer: &IdentitySigner, server: Fingerprint) -> Result<PacketLeg> {
-        self.leg(signer, S::PacketJoin { server }).await
+        self.leg(signer, S::PacketJoin { server })
+            .await
+            .inspect(|_| crate::traversal::join_stage("packet join ready"))
+            .inspect_err(|reason| {
+                crate::traversal::join_stage("packet join failed");
+                crate::traversal_event!(
+                    "packet join failed server={} reason={reason:?}",
+                    server.short_hex()
+                );
+            })
     }
 
     pub async fn accept(&self, signer: &IdentitySigner, join: Token<32>) -> Result<PacketLeg> {
-        self.leg(signer, S::PacketAccept { join }).await
+        self.leg(signer, S::PacketAccept { join })
+            .await
+            .inspect_err(|reason| {
+                crate::traversal_event!("server packet accept failed reason={reason:?}");
+            })
     }
 
     /// Re-prove a lost leg on a fresh WebSocket using a raw recovery credential.
@@ -566,6 +588,7 @@ impl Driver {
                                 selected: format, ..
                             } => {
                                 negotiating = false;
+                                crate::traversal_event!("relay negotiated UDP format={format:?}");
                                 if format.is_none() {
                                     udp.clear();
                                 }
@@ -573,7 +596,10 @@ impl Driver {
                                     ready.send(()).map_err(|_| Refusal::Unavailable)?;
                                 }
                             }
-                            R::Withdraw { .. } => udp.clear(),
+                            R::Withdraw { .. } => {
+                                crate::traversal_event!("relay withdrew UDP");
+                                udp.clear();
+                            }
                             R::Credentials { grant } => {
                                 udp.grant(grant, 3 * self.udp.interval);
                             }

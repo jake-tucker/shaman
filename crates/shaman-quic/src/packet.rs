@@ -141,13 +141,14 @@ impl PacketPath {
 
     /// Drive one serving lease until policy cut, release, or loss without
     /// recovery. Dropping the future also releases an unclaimed route.
-    pub async fn serve(mut self) {
+    pub async fn serve(mut self, handshake_timeout: std::time::Duration) {
         if !self.routes.0.serving {
             return;
         }
-        // A caller must authenticate a QUIC connection or path promptly.
-        // Merely proving a relay login cannot hold a server slot forever.
-        let deadline = tokio::time::sleep(self.routes.0.config.timings.validation_timeout);
+        // The relay join can precede the first QUIC Initial. Give a peer the
+        // serving handshake budget to claim this lease. Path validation has
+        // its own shorter deadline once a connection exists.
+        let deadline = tokio::time::sleep(handshake_timeout);
         tokio::pin!(deadline);
         loop {
             let lost = tokio::select! {
@@ -156,7 +157,13 @@ impl PacketPath {
                     Err(_) => return,
                 },
                 () = &mut deadline, if self.claimed.get().is_none() => {
-                    if self.claimed.get().is_none() { return; }
+                    if self.claimed.get().is_none() {
+                        shaman_pairing::traversal_event!(
+                            "server unclaimed relay expired owner={:?} handshake_timeout={handshake_timeout:?}",
+                            self.route.owner
+                        );
+                        return;
+                    }
                     continue;
                 }
             };

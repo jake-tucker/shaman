@@ -92,6 +92,14 @@ pub(super) async fn coordinate(
     };
     if !available() || shaman_pairing::stated_version(request.headers()).is_none_or(|v| v < VERSION)
     {
+        shaman_pairing::traversal_event!(
+            "server probes unavailable client={} listener={} udp={} ready={} compatible={}",
+            pin.short_hex(),
+            controller.address().is_some(),
+            controller.advertised_udp_listener().is_some(),
+            paths.as_ref().is_some_and(|p| p.can_respond()),
+            eligible(&state, &connection, request.headers())
+        );
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(server) = controller.current_serving_pin() else {
@@ -117,6 +125,13 @@ pub(super) async fn coordinate(
     if !available() || !controller.is_enrolled_peer(pin) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    shaman_pairing::traversal_event!(
+        "server probe offer client={} ipv4={:?} ipv6={:?} lifetime_ms={}",
+        pin.short_hex(),
+        offer.ipv4,
+        offer.ipv6,
+        offer.lifetime_ms
+    );
     let answer = if let Some(paths) = paths {
         paths.accept_probes(pin, server, offer, permitted)
     } else {
@@ -129,8 +144,15 @@ pub(super) async fn coordinate(
         })
     };
     if let Some(answer) = answer {
+        shaman_pairing::traversal_event!(
+            "server accepted probes client={} ipv4={:?} ipv6={:?}",
+            pin.short_hex(),
+            answer.offer.ipv4,
+            answer.offer.ipv6
+        );
         return ([(header::CACHE_CONTROL, "no-store")], Json(answer)).into_response();
     }
+    shaman_pairing::traversal_event!("server declined probes client={}", pin.short_hex());
     StatusCode::NOT_FOUND.into_response()
 }
 

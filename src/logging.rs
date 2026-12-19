@@ -15,8 +15,9 @@
 //! through. Neither may the lines in which the WebSocket and HTTP clients a
 //! Server reaches its Relays with name the Relay or carry what it said — a
 //! login's code among them — nor those in which the TLS beneath them names
-//! the Relay it checks a certificate for, since nothing of a Relay reaches a
-//! Log.
+//! the Relay it checks a certificate for. Shaman's own traversal diagnostics
+//! include the UDP addresses and ports of relays, peers and local sockets.
+//! They never include packet contents, keys or login proofs.
 
 use std::{
     fs::{self, OpenOptions},

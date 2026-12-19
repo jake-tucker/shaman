@@ -938,6 +938,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             facts.enrollment_token().cloned(),
             false,
         );
+        let client = facts.peer_identity().fingerprint().short_hex();
         let path_kind = |owner: shaman_quic::RouteOwner| {
             if owner.is_relay() {
                 crate::protocol::ServingPathKind::RelayQuic
@@ -973,6 +974,9 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                         let mut udp = paths.relay_udp(owner);
                         loop {
                             let local = udp.as_mut().map(|rx| *rx.borrow_and_update());
+                            shaman_pairing::traversal_event!(
+                                "server active client={client} primary={owner:?} relay_udp={local:?}"
+                            );
                             observing
                                 .lock()
                                 .unwrap()

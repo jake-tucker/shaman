@@ -10,9 +10,22 @@ async fn packet_pairing_enrolment_health_and_stream_handoff() {
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_shutdown() {
+    shaman_pairing::traversal::enable_history();
     timeout(Duration::from_secs(12), packet_application(true, None))
         .await
         .unwrap();
+    let trace = shaman_thin_client::traversal_diagnostics();
+    for event in [
+        "client probe offer ipv4=Some(127.0.0.1:",
+        "server accepted probes",
+        "client probe summary",
+        "server probe summary",
+        "return_verified=true",
+        "client QUIC promoted",
+        "server QUIC promoted",
+    ] {
+        assert!(trace.contains(event), "missing {event}: {trace}");
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -221,12 +234,7 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         use shaman_quic::packet::shared::probes::ProbeTimings;
         let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), b);
         let server = a.server().unwrap();
-        let joins = Arc::new(TestJoins {
-            proxy: Mutex::new(None),
-            peer: peer.clone(),
-            packets: Mutex::new(None),
-            attempts: AtomicUsize::new(0),
-        });
+        let joins = test_joins(&peer);
         let mut demand = PacketDemand {
             relay: Some(address.clone()),
             ways: joins.clone(),
@@ -593,7 +601,7 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         server.snapshot().await.unwrap().active_primary,
         Some(noq::PathId::ZERO)
     );
-    let serving_task = tokio::spawn(a.serve());
+    let serving_task = tokio::spawn(a.serve(TEST_TIMEOUT));
     let lost_direct = std::time::Instant::now();
     forwarding.send_replace(false);
     timeout(TEST_TIMEOUT, async {
@@ -1040,7 +1048,16 @@ async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pair
     ));
 }
 
-struct TestJoins {
+pub(super) fn test_joins(peer: &IdentitySigner) -> Arc<TestJoins> {
+    Arc::new(TestJoins {
+        proxy: Mutex::new(None),
+        packets: Mutex::new(None),
+        peer: peer.clone(),
+        attempts: AtomicUsize::new(0),
+    })
+}
+
+pub(super) struct TestJoins {
     proxy: Mutex<Option<shaman_pairing::relay::v2::PqDialer>>,
     packets: Mutex<Option<shaman_pairing::relay::PacketLeg>>,
     peer: IdentitySigner,

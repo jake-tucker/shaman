@@ -239,7 +239,7 @@ async fn phone(scenario: Scenario) {
         }
         a
     };
-    let server = tokio::spawn(accept(&mut wait).await.serve());
+    let server = tokio::spawn(accept(&mut wait).await.serve(TEST_TIMEOUT));
     assert_eq!(joins.attempts.load(Ordering::Relaxed), 1);
     if scenario != Scenario::Viewing {
         // Own the fixture's feed so the isolated packet relay stays offered.
@@ -396,7 +396,7 @@ async fn phone(scenario: Scenario) {
         server.await.unwrap();
         assert_eq!(backup(), None);
         network.send_replace(true);
-        let server = tokio::spawn(accept(&mut wait).await.serve());
+        let server = tokio::spawn(accept(&mut wait).await.serve(TEST_TIMEOUT));
         device.report_scene_state("scene", AppSceneState::Background);
         server.await.unwrap();
         let quiet = stats(primary);
@@ -406,7 +406,7 @@ async fn phone(scenario: Scenario) {
         assert_eq!(stats(primary).frame_rx.ping, quiet.frame_rx.ping);
         redeemer.note_system_wake();
         device.report_scene_state("scene", AppSceneState::ForegroundActive);
-        let server = tokio::spawn(accept(&mut wait).await.serve());
+        let server = tokio::spawn(accept(&mut wait).await.serve(TEST_TIMEOUT));
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 3);
         // A same-address wake in the foreground has no scene transition.
         let old = responses();

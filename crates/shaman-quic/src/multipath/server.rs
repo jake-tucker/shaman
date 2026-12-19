@@ -535,6 +535,7 @@ impl ServerMultipathDriver {
         self.routes.insert(id, entry);
         self.prune_retired_routes();
 
+        shaman_pairing::traversal_event!("server QUIC validated path={id:?} owner={owner:?}");
         let _ = self.event_tx.send(MultipathEvent::PathValidatedBothEnds {
             route_id,
             path_id: id,
@@ -806,6 +807,9 @@ impl ServerMultipathDriver {
         };
 
         self.active_primary = Some(target_id);
+        shaman_pairing::traversal_event!(
+            "server QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
+        );
         self.primary.send_replace(owner);
         self.promotions += 1;
         let _ = self.event_tx.send(MultipathEvent::PathPromoted {

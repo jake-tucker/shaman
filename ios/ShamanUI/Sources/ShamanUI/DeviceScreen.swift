@@ -76,7 +76,7 @@ public struct DeviceScreen: View {
             dismiss()
           }
         case .serverDetails(let remote):
-          ServerDetailsScreen(remote: remote)
+          ServerDetailsScreen(remote: remote, device: core.device)
         }
       }
       .navigationTitle("Servers & device")
@@ -387,6 +387,7 @@ public struct DeviceScreen: View {
 /// Passive connection details, bounded redacted history, and saved identity details for a paired server.
 struct ServerDetailsScreen: View {
   let remote: ServerRow
+  let device: any DeviceCore
 
   var body: some View {
     Form {
@@ -443,6 +444,14 @@ struct ServerDetailsScreen: View {
           UIPasteboard.general.string = remote.connection.redactedHistoryCopy
         }
         .accessibilityIdentifier("server.details.copyHistory")
+      }
+      Section {
+        Button("Copy traversal diagnostics", systemImage: "network") {
+          UIPasteboard.general.string = device.traversalDiagnosticsCopy()
+        }
+        .accessibilityIdentifier("server.details.copyTraversal")
+      } footer: {
+        Text("Includes IP addresses and ports from recent connections to all servers on this device.")
       }
       Section("Identity") {
         VStack(alignment: .leading, spacing: 4) {

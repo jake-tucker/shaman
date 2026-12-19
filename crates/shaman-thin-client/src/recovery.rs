@@ -81,7 +81,9 @@ impl AppSceneState {
 /// App-level transition derived from per-scene state changes across windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneTransition {
-    /// Genuine return from background (or initial foreground activation):
+    /// The first activation, while cold-start readers are already running.
+    InitialForeground,
+    /// Genuine return from background:
     /// at least one scene became `ForegroundActive` while the app was not in
     /// the foreground.
     EnteredForeground,
@@ -353,7 +355,7 @@ impl DeviceVisibility {
     /// - Last foreground scene leaving (`Background` or `Disconnected`) returns
     ///   [`SceneTransition::LeftForeground`] and sets `backgrounded = true`.
     /// - First scene entering `ForegroundActive` while `scene_foreground ==
-    ///   false` returns [`SceneTransition::EnteredForeground`] and clears
+    ///   false` reports initial activation or return from background and clears
     ///   `backgrounded = false`.
     pub fn report_scene_state(&self, scene_id: &str, next: AppSceneState) -> SceneTransition {
         let transition = {
@@ -374,8 +376,11 @@ impl DeviceVisibility {
 
             if !state.scene_foreground && any_active {
                 state.scene_foreground = true;
-                state.backgrounded = false;
-                SceneTransition::EnteredForeground
+                if std::mem::take(&mut state.backgrounded) {
+                    SceneTransition::EnteredForeground
+                } else {
+                    SceneTransition::InitialForeground
+                }
             } else if state.scene_foreground && !any_foreground {
                 state.scene_foreground = false;
                 state.backgrounded = true;
@@ -906,6 +911,11 @@ async fn run_recovery_worker(
         ctx.reach.begin_interruption();
         ctx.reach.begin_check();
 
+        shaman_pairing::traversal_event!(
+            "phone recovery server={:.8} trigger={:?} network={round_gen} seq={round_seq}",
+            ctx.fingerprint,
+            current_signal.kind
+        );
         let round_fut = ctx.redeemer.validate_or_replace_connection(
             &ctx.name,
             Some(round_gen),
@@ -1362,7 +1372,7 @@ mod tests {
         );
         assert_eq!(
             vis.report_scene_state("scene-1", AppSceneState::ForegroundActive),
-            SceneTransition::EnteredForeground
+            SceneTransition::InitialForeground
         );
         assert!(!vis.is_backgrounded());
 

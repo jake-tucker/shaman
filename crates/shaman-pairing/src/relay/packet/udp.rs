@@ -21,6 +21,9 @@ pub trait PacketPort: Send + Sync {
     fn bind_relay(&mut self, _relay: SocketAddr, route: [u8; 11]) -> bool {
         self.bind_route(route)
     }
+    /// A previously verified leg is falling back to WebSocket until its
+    /// next full-size check. Do not offer the old address to new attempts.
+    fn missed_check(&self) {}
     /// Only called after the authenticated round trip on this specific port.
     fn reflected(&self, _observed: SocketAddr) {}
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>>;
@@ -90,6 +93,9 @@ pub(super) struct Path {
     ready: Option<oneshot::Sender<bool>>,
     unanswered: u8,
     checked: Option<Instant>,
+    // Correlate a missed check with the local probe offer when several
+    // connections share the same relay destination.
+    last_observed: Option<SocketAddr>,
     #[cfg(feature = "test-support")]
     grant_clock: (u64, u64),
 }
@@ -111,6 +117,14 @@ impl Path {
     }
 
     pub(super) fn retire(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
+        if let Some(addr) = self.relay {
+            crate::traversal_event!(
+                "relay UDP retired relay={addr} observed={:?} unanswered={} size_checked={}",
+                self.last_observed,
+                self.unanswered,
+                self.checked.is_some()
+            );
+        }
         self.clear();
         if let Some(format) = control.selected() {
             queue_control(control, queue, S::Withdraw { format })?;
@@ -152,6 +166,7 @@ impl Path {
         }
         self.remaining = Default::default();
         self.checked = None;
+        self.last_observed = None;
         self.unanswered = 0;
         let host = grant.host;
         let port = grant.port.get();
@@ -207,22 +222,33 @@ impl Path {
         queue: &mpsc::Sender<S>,
         size_recheck: Duration,
     ) -> Result<()> {
-        // Retry during setup while all work still uses WebSocket. Once
-        // carrying data, a missed round trip must not strand the stream.
-        if (self.checked.is_some() && self.unanswered != 0)
-            || (self.unanswered >= 3 && !self.next_destination())
-        {
+        // On one missed check, move writes to WebSocket and run one full-size
+        // check on the same binding. Retirement clears unused reflections,
+        // but a direct attempt already using the listener can still finish.
+        if self.checked.is_some() {
+            if self.unanswered >= 2 {
+                return self.retire(control, queue);
+            }
+        } else if self.unanswered >= 3 && !self.next_destination() {
             return self.retire(control, queue);
         }
         if let (Some(addr), Some(port)) = (self.relay, &self.port) {
             // Port replacement always withdraws the grant first.
             self.unanswered += 1;
             let now = now();
-            if self.checked.is_some_and(|at| at.elapsed() < size_recheck)
+            if self.unanswered == 1
+                && self.checked.is_some_and(|at| at.elapsed() < size_recheck)
                 && control.data_path(now) == Some(addr)
             {
                 control.begin_echo(addr, 1, now, |wire| port.send(addr, wire));
             } else {
+                if self.checked.is_some() && self.unanswered == 2 {
+                    port.missed_check();
+                    crate::traversal_event!(
+                        "relay UDP check missed relay={addr} observed={:?}, rechecking over same port",
+                        self.last_observed
+                    );
+                }
                 control.begin_size_check(addr, 1, now, |wire| port.send(addr, wire));
             }
         }
@@ -232,6 +258,7 @@ impl Path {
     pub(super) async fn recv(&mut self) -> Option<Event> {
         if let Some(lookup) = &mut self.lookup {
             self.remaining = lookup.await.into_iter();
+            crate::traversal_event!("relay UDP destinations {:?}", self.remaining.as_slice());
             self.lookup = None;
             return self.next_destination().then_some(Event::Resolved);
         }
@@ -261,9 +288,16 @@ impl Path {
         })?;
         if control.data_path(now) == Some(source) {
             if wire.len() == MAX_PACKET_LEN + 32 {
+                if self.checked.is_none() || self.unanswered > 1 {
+                    crate::traversal_event!(
+                        "relay UDP size check passed relay={source} observed={observed} bytes={}",
+                        wire.len()
+                    );
+                }
                 self.checked = Some(Instant::now());
             }
             self.unanswered = 0;
+            self.last_observed = Some(observed);
             port.reflected(observed);
             self.acknowledge();
         }
@@ -275,7 +309,7 @@ impl Path {
             return false;
         };
         let now = now();
-        if control.data_path(now) != Some(to) {
+        if self.unanswered > 1 || control.data_path(now) != Some(to) {
             return false;
         }
         control

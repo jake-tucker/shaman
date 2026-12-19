@@ -2,7 +2,7 @@
 //! fresh reflection and dispatches only demultiplexed probes.
 use super::*;
 use crate::H3PairingConnection;
-use shaman_pairing::PacketDemand;
+use shaman_pairing::{PacketDemand, traversal_event};
 use shared::{
     Received,
     probes::{ProbeTimings, Probes},
@@ -162,7 +162,10 @@ async fn attempt(
                         && observed.borrow().punch_from == Some(relay)
                         && demand.borrow().as_ref().is_some_and(eligible) && owner.has_live_leg(relay)
                         && probes.live() && permitted();
-                    paths.handle.punch(remote, Box::new(live)).await.ok()?;
+                    traversal_event!("client authenticated probe reply from {remote}, starting QUIC validation");
+                    let result = paths.handle.punch(remote, Box::new(live)).await;
+                    traversal_event!("client bilateral QUIC validation remote={remote} result={result:?}");
+                    result.ok()?;
                     return Some(());
                 }
             }
@@ -208,12 +211,22 @@ pub(crate) async fn follow<F, T>(
         let Some(current) = demand.borrow_and_update().clone() else {
             return;
         };
-        let relay = observed.borrow_and_update().punch_from.filter(|&owner| {
+        let primary = observed.borrow_and_update().punch_from;
+        let relay = primary.filter(|&owner| {
             current.server == conn.server_facts().peer_fingerprint()
                 && eligible(&current)
                 && paths.has_live_leg(owner)
         });
         let delay = retry.delay(current.network);
+        traversal_event!(
+            "client traversal server={} network={} relay={primary:?} eligible={} foreground={} viewing={} cooldown_ms={}",
+            current.server.short_hex(),
+            current.network,
+            relay.is_some(),
+            current.foreground,
+            current.viewing,
+            delay.as_millis()
+        );
         let start = Instant::now();
         let generation = demand.clone();
         let work = async {
@@ -222,9 +235,18 @@ pub(crate) async fn follow<F, T>(
                 tokio::time::sleep(delay).await;
                 return Some(());
             }
-            let (probes, input) = tokio::time::timeout(timings.window, prepare(current.network))
-                .await
-                .ok()??;
+            let (probes, input) =
+                match tokio::time::timeout(timings.window, prepare(current.network)).await {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => {
+                        traversal_event!("client reflection no longer available");
+                        return None;
+                    }
+                    Err(_) => {
+                        traversal_event!("client reflection timed out after {:?}", timings.window);
+                        return None;
+                    }
+                };
             attempt(&conn, generation, probes, input, relay).await
         };
         tokio::select! {
@@ -233,11 +255,18 @@ pub(crate) async fn follow<F, T>(
             changed = demand.changed() => if changed.is_err() { return; },
             changed = observed.changed() => if changed.is_err() { return; },
             result = work, if relay.is_some() => {
+                if result.is_none() {
+                    traversal_event!("client traversal failed elapsed_ms={} retry_after_active_ms={}",start.elapsed().as_millis(),timings.retry_cooldown.as_millis());
+                }
                 retry.remaining = if result.is_none() { timings.retry_cooldown } else { Duration::ZERO };
                 continue;
             }
         }
         if relay.is_some() {
+            traversal_event!(
+                "client traversal interrupted by demand or path change elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
             retry.spent(start.elapsed());
         }
     }

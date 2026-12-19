@@ -664,6 +664,7 @@ impl RelayController {
                 wish.departs_from(waiting).await;
                 continue;
             };
+            let handshake_timeout = layer.serving.handshake_timeout();
             let serve = async {
                 // Withdrawing this relay or stopping serving drops both
                 // unfinished accepts and the paths they have established.
@@ -691,7 +692,7 @@ impl RelayController {
                                 let result = routes.accept_demand(&packets, &signer, join).await;
                                 drop(place);
                                 if let Ok(path) = result {
-                                    path.serve().await;
+                                    path.serve(handshake_timeout).await;
                                 }
                             });
                         }

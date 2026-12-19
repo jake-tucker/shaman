@@ -67,6 +67,7 @@ pub mod reconnect;
 mod redeemer;
 pub mod relay;
 mod speaking;
+pub mod traversal;
 pub mod updates;
 pub mod wsl;
 

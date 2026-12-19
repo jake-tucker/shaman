@@ -711,36 +711,58 @@ impl H3PairingConnection {
         probes: &mut crate::packet::shared::probes::Probes,
     ) -> bool {
         use shaman_pairing::probes::{MAX_BYTES, PATH, VERSION, supported};
+        use shaman_pairing::traversal_event;
         use tokio::time::{Instant, timeout_at};
 
+        let start = Instant::now();
         // A failed preflight has not disclosed or consumed any candidates.
         if self.protocol.version < VERSION
             || !self
                 .enrolled_client
                 .is_some_and(|pin| probes.matches(pin, self.server_facts.peer_fingerprint()))
         {
+            traversal_event!("client probe preflight skipped: incompatible pairing or identity");
             return false;
         }
         let deadline = Instant::now() + probes.window();
         let Ok(Ok(H3HealthCheckOutcome::Compatible(health))) =
             timeout_at(deadline, self.check_health()).await
         else {
+            traversal_event!(
+                "client probe preflight failed elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
             return false;
         };
-        if !supported(health.protocol_version, &health.transport_support)
-            || Instant::now() >= deadline
-        {
+        let ready = supported(health.protocol_version, &health.transport_support);
+        traversal_event!(
+            "client probe preflight server_ready={ready} elapsed_ms={} window_ms={}",
+            start.elapsed().as_millis(),
+            probes.window().as_millis()
+        );
+        if !ready || Instant::now() >= deadline {
             return false;
         }
         let Some(offer) = probes.begin(Instant::now().into_std()) else {
+            traversal_event!("client could not stage probe offer");
             return false;
         };
+        traversal_event!(
+            "client probe offer ipv4={:?} ipv6={:?}",
+            offer.ipv4,
+            offer.ipv6
+        );
         let exchange = async {
             let request = Request::post(PATH)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(serde_json::to_vec(&offer).ok()?)))
                 .ok()?;
             let response = self.send_pairing_request(request).await.ok()?;
+            traversal_event!(
+                "client probe response status={} elapsed_ms={}",
+                response.status(),
+                start.elapsed().as_millis()
+            );
             if response.status() != StatusCode::OK
                 || shaman_pairing::stated_version(response.headers())? < VERSION
             {
@@ -754,11 +776,13 @@ impl H3PairingConnection {
                 .finish(answer, Instant::now().into_std())
                 .then_some(())
         };
-        if matches!(timeout_at(deadline, exchange).await, Ok(Some(()))) {
-            true
-        } else {
-            probes.cancel();
-            false
+        match timeout_at(deadline, exchange).await {
+            Ok(Some(())) => true,
+            failed => {
+                traversal_event!("client probe exchange failed timeout={}", failed.is_err());
+                probes.cancel();
+                false
+            }
         }
     }
 

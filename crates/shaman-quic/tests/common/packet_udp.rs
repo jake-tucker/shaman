@@ -9,6 +9,10 @@ struct Traffic {
     received: AtomicUsize,
     full: AtomicUsize,
     drop_first: AtomicBool,
+    miss_echo: AtomicBool,
+    missed: tokio::sync::Notify,
+    rechecking: AtomicBool,
+    reflected: tokio::sync::Notify,
     blackhole: AtomicBool,
     short_return: AtomicBool,
     retired: tokio::sync::Notify,
@@ -39,7 +43,17 @@ impl PacketPort for Observed {
         }
         packet
     }
+    fn missed_check(&self) {
+        self.1.rechecking.store(true, Ordering::Relaxed);
+    }
+    fn reflected(&self, _: SocketAddr) {
+        self.1.reflected.notify_one();
+    }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        if wire[0] != 0x10 && self.1.miss_echo.swap(false, Ordering::Relaxed) {
+            self.1.missed.notify_one();
+            return true;
+        }
         if wire[0] == 0x10 {
             self.1.sent.fetch_add(1, Ordering::Relaxed);
             if wire.len() == 1232 {
@@ -62,6 +76,65 @@ async fn udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replac
     timeout(Duration::from_secs(20), exercise(false))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn single_missed_relay_echo_keeps_the_verified_socket_for_probes() {
+    let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [52; 32]);
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
+    let (fixture, dialer) =
+        super::packet_fixture::PacketFixture::secure(server.identity(), peer.identity()).await;
+    let addr = fixture.udp.unwrap();
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
+        .with_udp_check_interval(Duration::from_millis(300));
+    let mut wait = packets.wait(&server).await.unwrap();
+    let (left, mut right) = tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
+        packets.accept(&server, wait.reach().await.unwrap()).await
+    })
+    .unwrap();
+    let mut sockets = SharedSockets::default();
+    let (_endpoint, _routes, port) = sockets
+        .open(
+            std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+            None,
+            None,
+            move |_, to| to == addr,
+        )
+        .unwrap();
+    let counts = Arc::new(Traffic::default());
+    timeout(TEST_TIMEOUT, async {
+        assert!(left.carrier().replace(Some(observe(&port, &counts))).await);
+        counts.reflected.notified().await;
+        counts.miss_echo.store(true, Ordering::Relaxed);
+        counts.missed.notified().await;
+        tokio::select! {
+            _ = counts.retired.notified() => panic!("one lost echo retired the validated port"),
+            _ = counts.reflected.notified() => {}
+        }
+        assert!(
+            counts.rechecking.load(Ordering::Relaxed),
+            "a missed echo must suspend new offers before rechecking"
+        );
+        assert!(left.try_send(b"recovered"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"recovered");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+
+        // Lose both the maintenance check and its retry. Work must already
+        // be framed while the driver waits for that second response.
+        for _ in 0..2 {
+            counts.miss_echo.store(true, Ordering::Relaxed);
+            counts.missed.notified().await;
+        }
+        assert!(left.try_send(b"framed"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"framed");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+        counts.retired.notified().await;
+    })
+    .await
+    .unwrap();
+    drop((left, right, wait));
+    fixture.listener.abort();
+    fixture.relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -348,6 +421,15 @@ pub(super) async fn exercise(_linux_mtu: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_health() {
+    automatic_udp(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn viewing_after_udp_retirement_requests_fresh_reflection_on_the_same_relay() {
+    automatic_udp(true).await;
+}
+
+async fn automatic_udp(resume_viewing: bool) {
     use shaman_pairing::CustomCarrier;
     use shaman_quic::packet::PacketRoutes;
     timeout(TEST_TIMEOUT, async {
@@ -396,6 +478,7 @@ async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_healt
         )
         .unwrap();
         let incoming = serving.install(right).unwrap();
+        let udp = left.carrier();
         let outgoing = calling.install(left).unwrap();
         let target = H3PairingDialTarget::new(
             &client,
@@ -414,6 +497,45 @@ async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_healt
             "loopback reflection is ineligible"
         );
         let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
+        if resume_viewing {
+            let mut demand = shaman_pairing::PacketDemand {
+                relay: Some(fixture.address.clone()),
+                ways: super::packet_application::test_joins(&peer),
+                server: harness.server_pin,
+                viewing: false,
+                foreground: true,
+                network: 1,
+                changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+            };
+            carrier.set_packet_demand(demand.clone());
+            let verified = async || {
+                while carrier.local_relay_udp() != Some(true) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(Duration::from_secs(2), verified())
+                .await
+                .expect("initial UDP verification");
+            // Withdraw the port while listing. The QUIC connection survives on
+            // WebSocket and the same network becomes eligible for traversal.
+            assert!(udp.replace(None).await);
+            assert_eq!(carrier.local_relay_udp(), Some(false));
+            demand.viewing = true;
+            carrier.set_packet_demand(demand);
+            timeout(Duration::from_secs(2), verified())
+                .await
+                .expect("viewing must restart retired UDP");
+            assert!(matches!(
+                conn.check_health().await.unwrap(),
+                H3HealthCheckOutcome::Compatible(_)
+            ));
+            drop((carrier, conn, outgoing, incoming, wait));
+            handle.shutdown_abrupt().await;
+            fixture.listener.abort();
+            fixture.relay.shutdown().await.unwrap();
+            harness.shutdown().await;
+            return;
+        }
         let check = async |joining: usize, serving: usize| {
             loop {
                 assert!(matches!(

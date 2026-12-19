@@ -25,6 +25,11 @@ async fn only_a_fresh_authenticated_answer_returns_a_candidate() {
     );
     reply.bytes[3] ^= 1;
     assert!(a.session.receive(&reply, start).is_none());
+    let path = &a.session.running.as_ref().unwrap().paths[0];
+    assert_eq!(
+        (path.received, path.auth_failed, path.authenticated),
+        (1, 1, 0)
+    );
     reply.bytes[3] ^= 1;
     assert_eq!(a.session.receive(&reply, start), Some(b.addr));
     assert!(a.session.receive(&reply, start).is_none());

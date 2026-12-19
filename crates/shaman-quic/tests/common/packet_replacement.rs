@@ -285,3 +285,93 @@ async fn exercise(recover: bool) {
     fixture.relay.shutdown().await.unwrap();
     harness.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packet_lease_waits_for_peer_authentication_beyond_path_validation() {
+    let harness = RealPairingHarness::start("h3-packet-claim").await;
+    let signer = harness.seam.identity_signer().await.unwrap();
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [88; 32]);
+    let fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
+    let dialer = PqDialer::new();
+    let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
+    let mut wait = packets.wait(&signer).await.unwrap();
+    let tls = QuicTlsServerConfig::new(
+        &signer,
+        harness.seam.client_eligibility(),
+        QuicCipherSuitePolicy::Standard,
+    )
+    .unwrap();
+    let config = MultipathConfig::default().with_timings(
+        MultipathTimings::default().with_validation_timeout(Duration::from_millis(20)),
+    );
+    let (server, serving) = PacketRoutes::bind(
+        std::net::UdpSocket::bind(loopback_v4()).unwrap(),
+        Some(tls.clone().into_noq_server_config()),
+        config,
+    )
+    .unwrap();
+    let handle = H3PairingServer::start(
+        server,
+        tls,
+        harness.admission.clone(),
+        Arc::new(RealServingBinder {
+            seam: harness.seam.clone(),
+        }),
+        H3PairingServerConfig::default().with_packet_routes(serving.clone()),
+    )
+    .unwrap();
+    harness
+        .enroll_peer_over_h3(
+            &Endpoint::client(loopback_v4()).unwrap(),
+            &peer,
+            PeerGrantPreset::Full.grant(),
+            "fixture",
+        )
+        .await;
+    let mut join = async || {
+        tokio::join!(packets.join(&peer, harness.server_pin), async {
+            serving
+                .accept_demand(&packets, &signer, wait.reach().await.unwrap())
+                .await
+                .unwrap()
+        })
+    };
+    let (left, right) = join().await;
+    let (client, calling) = PacketRoutes::websocket(None).unwrap();
+    let outgoing = calling.install(left.unwrap()).unwrap();
+    let target = H3PairingDialTarget::new(
+        &client,
+        harness.server_pin,
+        &peer,
+        outgoing.route().tuple.remote(),
+    )
+    .with_config(H3PairingClientConfig::default().with_packet_routes(calling));
+    // A slow relay can deliver the join before either side has authenticated QUIC.
+    let mut lease = tokio::spawn(right.serve(Duration::from_millis(800)));
+    assert!(
+        timeout(Duration::from_millis(80), &mut lease)
+            .await
+            .is_err(),
+        "server released the packet lease before the handshake budget elapsed"
+    );
+    let (conn, _) = H3PairingClient::connect_authenticated(&target)
+        .await
+        .unwrap();
+    assert!(!lease.is_finished());
+    drop((conn, outgoing));
+    lease.abort();
+    let (idle, unclaimed) = join().await;
+    let idle = idle.unwrap();
+    timeout(
+        Duration::from_millis(500),
+        unclaimed.serve(Duration::from_millis(60)),
+    )
+    .await
+    .expect("idle lease must expire");
+    drop(idle);
+    handle.shutdown_abrupt().await;
+    fixture.listener.abort();
+    drop(wait);
+    fixture.relay.shutdown().await.unwrap();
+    harness.shutdown().await;
+}

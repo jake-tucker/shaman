@@ -63,6 +63,7 @@ impl http_body::Body for H3BoxedBody {
 /// `shaman_pairing`'s transport-agnostic [`CustomCarrier`] seam.
 pub struct DirectH3Carrier {
     conn: H3PairingConnection,
+    relay_dial: Option<String>,
     closed: AtomicBool,
     /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
     /// long as this connection runs.
@@ -98,6 +99,7 @@ impl DirectH3Carrier {
         }
         Arc::new(Self {
             conn,
+            relay_dial: shaman_pairing::traversal::current_relay_dial(),
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
             _viewing: viewing,
@@ -145,6 +147,19 @@ impl DirectH3Carrier {
     }
 }
 
+impl Drop for DirectH3Carrier {
+    fn drop(&mut self) {
+        if let Some(label) = &self.relay_dial {
+            shaman_pairing::traversal_event!(
+                "{label} carrier dropped demand={} given_up={} closed={}",
+                self.demand.borrow().is_some(),
+                self.closed.load(Ordering::Acquire),
+                self.conn.quic_connection().close_reason().is_some()
+            );
+        }
+    }
+}
+
 impl CustomCarrier for DirectH3Carrier {
     fn send(
         &self,
@@ -159,9 +174,25 @@ impl CustomCarrier for DirectH3Carrier {
             });
         }
         let conn = self.conn.clone();
+        let health = self
+            .relay_dial
+            .as_ref()
+            .filter(|_| request.uri().path() == "/health" && self.demand.borrow().is_none())
+            .cloned();
         Box::pin(async move {
+            let start = tokio::time::Instant::now();
+            if let Some(label) = &health {
+                shaman_pairing::traversal_event!("{label} health request started");
+            }
             match conn.send_pairing_request(request).await {
                 Ok(mut resp) => {
+                    if let Some(label) = &health {
+                        shaman_pairing::traversal_event!(
+                            "{label} health headers status={} elapsed={:?}",
+                            resp.status(),
+                            start.elapsed()
+                        );
+                    }
                     // Normalize HTTP/3.0 to HTTP/1.1 at the transport-agnostic
                     // carrier seam so loopback HTTP/1.1 proxies (hyper's H1
                     // server encoder) never panic on `Version::HTTP_3`.
@@ -169,6 +200,14 @@ impl CustomCarrier for DirectH3Carrier {
                     Ok(resp.map(|body| Box::pin(H3BoxedBody(body)) as BoxAnswerBody))
                 }
                 Err(unanswered) => {
+                    if let Some(label) = &health {
+                        shaman_pairing::traversal_event!(
+                            "{label} health unanswered delivered={} elapsed={:?} error={:?}",
+                            unanswered.delivered,
+                            start.elapsed(),
+                            unanswered.error
+                        );
+                    }
                     let stale = !unanswered.delivered
                         && (matches!(unanswered.error, H3ClientError::DriverClosed)
                             || conn.quic_connection().close_reason().is_some());
@@ -213,6 +252,8 @@ impl CustomCarrier for DirectH3Carrier {
             if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
                 paths.refresh_ports(demand.foreground, changed);
             }
+            shaman_pairing::traversal_event!("client demand server={} network={} foreground={} viewing={} relay={} changed_network={changed}",
+                demand.server.short_hex(),demand.network,demand.foreground,demand.viewing,demand.relay.is_some());
             *current = Some(demand);
             true
         });
@@ -402,12 +443,20 @@ impl DirectQuicDialer for DirectH3Dialer {
         let mut config = self.config.clone();
         let custom = self.custom_endpoint.clone();
         Box::pin(async move {
-            let leg = request.join.await?;
+            let Some(leg) = request.join.await else {
+                shaman_pairing::traversal_event!("relay packet join unavailable");
+                return None;
+            };
             let (endpoint, routes) = match custom {
                 Some(endpoint) => (endpoint, config.packet_routes.clone()?),
-                None => PacketRoutes::websocket(None).ok()?,
+                None => PacketRoutes::websocket(None)
+                    .inspect_err(|e| shaman_pairing::traversal_event!("relay endpoint failed: {e}"))
+                    .ok()?,
             };
-            let path = routes.install(leg).ok()?;
+            let path = routes
+                .install(leg)
+                .inspect_err(|e| shaman_pairing::traversal_event!("relay path install failed: {e}"))
+                .ok()?;
             config.packet_routes = Some(routes);
             let request = DirectQuicDialRequest {
                 address: path.route().tuple.remote(),
@@ -421,6 +470,7 @@ impl DirectQuicDialer for DirectH3Dialer {
             Self::with_endpoint(endpoint, config)
                 .connect(request, Some(path))
                 .await
+                .inspect_err(|e| shaman_pairing::traversal_event!("relay handshake failed: {e}"))
                 .ok()
         })
     }

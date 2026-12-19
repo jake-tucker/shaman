@@ -1568,6 +1568,20 @@ impl Listings {
         }
     }
 
+    /// The first satisfied path describes the network the catalog readers
+    /// already started on. Racing them with recovery would check a brand new
+    /// dial against the much shorter deadline for a standing connection.
+    pub fn route_changed(&self, is_initial: bool) {
+        let recoveries = self.shared.recoveries_where(|remote| {
+            !is_initial
+                || remote.answered.sessions.is_some()
+                || *remote.reach.standing().borrow() != ConnectionStanding::Available
+        });
+        for (_, recovery) in recoveries {
+            recovery.trigger(RecoveryTriggerKind::PathOrSuspect);
+        }
+    }
+
     /// Runs genuine-return / wake recovery with visible-session priority:
     /// Remotes currently showing a visible session in a foreground window are
     /// validated/replaced and their visible sessions refreshed from
@@ -1601,14 +1615,14 @@ impl Listings {
     /// Notes whether iOS has confirmed local network access is denied for
     /// Shaman: unreachable Remotes without a Relay login issue offer Settings
     /// when relevant, while reachable Remotes over Relays or other ways stay
-    /// unaffected.
-    pub fn set_local_network_denied(&self, denied: bool) {
+    /// unaffected. Returns whether the effective restriction changed.
+    pub fn set_local_network_denied(&self, denied: bool) -> bool {
         let prev = self
             .shared
             .local_network_denied
             .swap(denied, Ordering::AcqRel);
         if prev == denied {
-            return;
+            return false;
         }
         {
             let mut state = self.shared.lock();
@@ -1617,6 +1631,7 @@ impl Listings {
             }
         }
         self.shared.render();
+        true
     }
 
     /// Notes whether the phone has a network path at all: without one
@@ -2363,9 +2378,17 @@ impl Shared {
     /// The fingerprint and per-remote recovery coordinator of every followed
     /// Remote that has one.
     fn recoveries(&self) -> Vec<(String, RemoteRecovery)> {
+        self.recoveries_where(|_| true)
+    }
+
+    fn recoveries_where(
+        &self,
+        include: impl Fn(&Followed) -> bool,
+    ) -> Vec<(String, RemoteRecovery)> {
         self.lock()
             .remotes
             .iter()
+            .filter(|remote| include(remote))
             .filter_map(|followed| {
                 Some((
                     followed.answered.fingerprint.clone(),

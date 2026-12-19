@@ -373,6 +373,9 @@ impl LanDiscoveryController {
         use crate::recovery::PathChange;
         let mut state = self.lock();
         let change = state.path_tracker.apply(&update);
+        if !matches!(change, PathChange::IgnoredStale | PathChange::NoOp) {
+            shaman_pairing::traversal_event!("phone network {update:?}");
+        }
         match &change {
             PathChange::IgnoredStale | PathChange::NoOp => {
                 return (change, self.publish_locked(&state));

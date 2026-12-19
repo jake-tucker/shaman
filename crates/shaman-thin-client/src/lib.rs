@@ -267,6 +267,12 @@ pub(crate) struct Inner {
     timings: CoreTimings,
 }
 
+/// Local, device-wide trace, deliberately separate from redacted history.
+#[uniffi::export]
+pub fn traversal_diagnostics() -> String {
+    shaman_pairing::traversal::history()
+}
+
 #[uniffi::export]
 impl ThinClient {
     /// The core kept in `directory`, made where it is absent, proving this
@@ -444,13 +450,16 @@ impl ThinClient {
     /// (ADR-0123, Spec #1168 Phase 2, #1188).
     pub fn report_scene_state(&self, scene_id: String, state: AppSceneState) {
         match self.inner.visibility.report_scene_state(&scene_id, state) {
-            recovery::SceneTransition::EnteredForeground => {
+            transition @ (recovery::SceneTransition::InitialForeground
+            | recovery::SceneTransition::EnteredForeground) => {
                 self.inner.redeemer.set_backgrounded(false);
                 let directive = self.inner.lan_discovery.on_entered_front();
                 self.inner.listing.set_local_network_denied(
                     directive.permission == LanDiscoveryPermission::Denied,
                 );
-                self.wake_check();
+                if transition == recovery::SceneTransition::EnteredForeground {
+                    self.wake_check();
+                }
             }
             recovery::SceneTransition::LeftForeground => {
                 self.inner.redeemer.set_backgrounded(true);
@@ -603,8 +612,13 @@ impl ThinClient {
     ) -> LanDiscoveryDirective {
         let directive = self.inner.lan_discovery.on_permission_changed(permission);
         let denied = directive.permission == LanDiscoveryPermission::Denied;
-        self.inner.listing.set_local_network_denied(denied);
-        if !denied && !self.inner.visibility.is_backgrounded() {
+        // Bonjour confirming access at launch need not race the listing's
+        // first dial. Retry when a previous denial has actually cleared.
+        let changed = self.inner.listing.set_local_network_denied(denied);
+        shaman_pairing::traversal_event!(
+            "phone LAN permission={permission:?} restriction_changed={changed}"
+        );
+        if changed && !denied && !self.inner.visibility.is_backgrounded() {
             self.inner
                 .listing
                 .trigger_all(recovery::RecoveryTriggerKind::ConditionChanged);
@@ -735,6 +749,7 @@ impl ThinClient {
                 }
             }
             PathChange::RouteChanged {
+                is_initial,
                 low_data_mode,
                 local_network_denied,
                 ..
@@ -747,9 +762,7 @@ impl ThinClient {
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(true);
                 if !self.inner.visibility.is_backgrounded() {
-                    self.inner
-                        .listing
-                        .trigger_all(RecoveryTriggerKind::PathOrSuspect);
+                    self.inner.listing.route_changed(is_initial);
                 }
             }
         }
@@ -875,6 +888,7 @@ impl ThinClient {
         timings: CoreTimings,
         protocol: PairingProtocol,
     ) -> Result<Arc<Self>, OpenError> {
+        shaman_pairing::traversal::enable_history();
         let dir = PathBuf::from(&directory);
         let migration = PhoneLegacyMigration::new(
             dir.clone(),

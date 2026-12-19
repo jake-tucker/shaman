@@ -1195,3 +1195,44 @@ async fn direct_http3_no_survivor_cut_fences_old_stream_and_recovers_session_sna
     phone.shutdown();
     desk.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initial_path_during_cold_start_does_not_compete_with_listing() {
+    let desk = ServingServer::start("thin-initial-path").await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let mut timings = recovery_timings(RecoveryTimings::default());
+    timings.redeemer.handshake_timeout = Duration::from_millis(800);
+    timings.check_deadline = Duration::from_millis(100);
+    let phone = Phone::with(timings);
+    pair_through(&phone, &desk, &gate, "desk").await;
+    phone
+        .listing_until(|listing| listing.waiting.is_none())
+        .await;
+    let mut before = 0;
+    let phone = phone.relaunched_after(|_| {
+        gate.cut(Cut::Silent);
+        before = gate.attempted();
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while gate.attempted() == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cold listing began a dial");
+    phone.core.network_path_updated(wifi_path(1, false, false));
+    phone
+        .core
+        .report_scene_state("main".into(), AppSceneState::ForegroundActive);
+    phone
+        .core
+        .report_lan_discovery_permission(LanDiscoveryPermission::Allowed);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        gate.attempted() - before,
+        1,
+        "the baseline path must not start a competing recovery dial"
+    );
+    phone.shutdown();
+    desk.shutdown().await;
+}

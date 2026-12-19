@@ -3,6 +3,7 @@
 use super::*;
 use shaman_identity::Fingerprint;
 use shaman_pairing::probes::{ProbeAnswer, ProbeOffer};
+use shaman_pairing::traversal_event;
 use shaman_pairing::{DirectProxies, relay::PacketPort};
 use shared::{
     Kind, Port, RelayPort, SharedSockets,
@@ -16,6 +17,7 @@ use tokio::{
 pub(super) struct SocketOwner {
     pub(super) port: Port,
     sockets: SharedSockets,
+    local: SocketAddr,
 }
 
 impl fmt::Debug for SocketOwner {
@@ -26,18 +28,43 @@ impl fmt::Debug for SocketOwner {
 
 impl SocketOwner {
     pub(super) fn new(socket: UdpSocket, serving: bool) -> io::Result<Self> {
+        let local = socket.local_addr()?;
         let sockets = SharedSockets::default();
         let proxies = DirectProxies::from_environment();
         let port = sockets.port(socket, None, true, move |kind, addr| {
             (serving && kind == Kind::Quic) || proxies.for_address(addr).is_none()
         })?;
-        Ok(Self { port, sockets })
+        Ok(Self {
+            port,
+            sockets,
+            local,
+        })
+    }
+
+    fn probes(
+        &self,
+        observation: &Arc<Observation>,
+        client: Fingerprint,
+        server: Fingerprint,
+    ) -> Option<Probes> {
+        // A new attempt needs a current relay observation. Once consumed, the
+        // reflection belongs to this attempt on the shared listener. Losing
+        // relay UDP alone must not cancel it while the answer is in flight.
+        if !*observation.udp.borrow() {
+            return None;
+        }
+        let weak = Arc::downgrade(observation);
+        Some(self.sockets.probes(client, server, move || {
+            weak.upgrade()
+                .is_some_and(|o| !o.invalidated.load(Ordering::Acquire))
+        }))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Observation {
     invalidated: AtomicBool,
+    retired: AtomicBool,
     udp: tokio::sync::watch::Sender<bool>,
     reflection: Mutex<Option<Reflection>>,
     ready: watch::Sender<bool>,
@@ -77,6 +104,7 @@ struct Negotiated {
 
 impl Drop for Negotiated {
     fn drop(&mut self) {
+        self.observation.retired.store(true, Ordering::Release);
         self.observation.clear();
     }
 }
@@ -109,7 +137,15 @@ impl PacketPort for Negotiated {
             .routes
             .upgrade()
             .and_then(|inner| PacketRoutes(inner).open_port(relay));
-        self.bind_route(route)
+        let bound = self.bind_route(route);
+        traversal_event!("relay UDP bind relay={relay} bound={bound}");
+        bound
+    }
+    fn missed_check(&self) {
+        // The relay is already sending over WebSocket. A new viewer must
+        // wait for the recheck or a fresh grant. An offer already in flight
+        // keeps its own reflection on this listener.
+        self.observation.clear();
     }
     fn reflected(&self, observed: SocketAddr) {
         if self.observation.invalidated.load(Ordering::Acquire) {
@@ -121,17 +157,34 @@ impl PacketPort for Negotiated {
                 .send_if_modified(|used| !std::mem::replace(used, true))
         };
         if matches!(self.transport, Some(Transport::RelayOnly(_))) {
-            mark();
+            if mark() {
+                traversal_event!(
+                    "relay-only reflection observed={observed} no shared socket for probes"
+                );
+            }
         } else if let Some(inner) = self.routes.upgrade()
             && let Some(listener) = &inner.listener
             && let Some(shared) = &listener.lock().unwrap().shared
             && !self.observation.invalidated.load(Ordering::Acquire)
         {
-            mark();
+            let first = mark();
             if shared::probes::eligible(observed)
                 && let Some(reflection) = shared.port.reflected(observed, Instant::now().into_std())
             {
+                if first || !*self.observation.ready.borrow() {
+                    traversal_event!(
+                        "probe reflection ready serving={} local={} observed={observed}",
+                        inner.serving,
+                        shared.local
+                    );
+                }
                 self.observation.record(reflection);
+            } else if first {
+                traversal_event!(
+                    "probe reflection ineligible serving={} local={} observed={observed}",
+                    inner.serving,
+                    shared.local
+                );
             }
         }
     }
@@ -206,11 +259,27 @@ impl PacketRoutes {
             if let Some(shared) = &listener.lock().unwrap().shared
                 && shared.port.supports(relay)
             {
+                traversal_event!(
+                    "shared UDP serving={} listener={} relay={relay}",
+                    self.0.serving,
+                    shared.local
+                );
                 return Some(Transport::Shared(shared.port.relay_port().ok()?));
             }
         }
         let socket = bind()?;
         socket.connect(relay).ok()?;
+        traversal_event!(
+            "relay-only UDP serving={} listener={:?} local={:?} relay={relay}",
+            self.0.serving,
+            self.0.listener.as_ref().and_then(|l| l
+                .lock()
+                .unwrap()
+                .shared
+                .as_ref()
+                .map(|s| s.local)),
+            socket.local_addr()
+        );
         socket.set_nonblocking(true).ok()?;
         Some(Transport::RelayOnly(
             tokio::net::UdpSocket::from_std(socket).ok()?,
@@ -248,15 +317,17 @@ impl PacketRoutes {
         let observation = self.observation(owner)?;
         let listener = self.0.listener.as_ref()?.lock().unwrap();
         let shared = listener.shared.as_ref()?;
-        let weak = Arc::downgrade(&observation);
-        let mut probes = shared.sockets.probes(client, server, move || {
-            weak.upgrade()
-                .is_some_and(|o| !o.invalidated.load(Ordering::Acquire) && *o.udp.borrow())
-        });
+        let mut probes = shared.probes(&observation, client, server)?;
         let mut staged = observation.reflection.lock().unwrap();
         if let Some(offer) = offer
             && !staged.as_ref()?.accepts(offer)
         {
+            traversal_event!(
+                "server candidate family or policy mismatch listener={} peer_v4={:?} peer_v6={:?}",
+                shared.local,
+                offer.ipv4,
+                offer.ipv6
+            );
             return None;
         }
         let reflection = staged.take()?;
@@ -330,9 +401,36 @@ impl ClientPaths {
         server: Fingerprint,
     ) -> Option<Prepared> {
         let owner = self.handle.observed.borrow().punch_from?;
-        let observation = self.routes.observation(owner)?;
+        let mut observation = self.routes.observation(owner)?;
         let mut ready = observation.ready.subscribe();
+        let mut restarted = false;
         loop {
+            if observation.invalidated.load(Ordering::Acquire) {
+                return None;
+            }
+            if observation.retired.load(Ordering::Acquire) {
+                // The leg can still carry QUIC over WebSocket after its UDP
+                // driver drops the port. Only an eligible traversal attempt
+                // can request a new grant, once within its existing deadline.
+                if restarted {
+                    return None;
+                }
+                let mut table = self.routes.0.table.lock().unwrap();
+                let entry = table.entries.values_mut().find(|entry| {
+                    entry.owner == owner && Arc::ptr_eq(&entry.observation, &observation)
+                })?;
+                let leg = entry.leg.as_ref().filter(|leg| !leg.is_closed())?;
+                observation.invalidate();
+                observation = Arc::default();
+                entry.observation = observation.clone();
+                ready = observation.ready.subscribe();
+                traversal_event!(
+                    "client requesting fresh UDP reflection after retirement owner={owner:?}"
+                );
+                self.routes.activate(leg, observation.clone());
+                restarted = true;
+                continue;
+            }
             if let Some(pair) = self.routes.prepare(owner, client, server, None) {
                 return Some(pair);
             }
@@ -437,8 +535,32 @@ impl ServerMultipathHandle {
 }
 
 #[tokio::test]
+async fn missed_echo_withdraws_unused_reflection_until_the_same_port_answers() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (_endpoint, routes) = PacketRoutes::direct_client(socket).unwrap();
+    let observation = Arc::new(Observation::default());
+    let relay = Negotiated {
+        routes: Arc::downgrade(&routes.0),
+        observation: observation.clone(),
+        transport: None,
+    };
+    let observed = "192.0.2.5:63929".parse().unwrap();
+    relay.reflected(observed);
+    assert!(*observation.ready.borrow());
+    relay.missed_check();
+    assert!(!*observation.ready.borrow(), "view opened during recheck");
+    assert!(observation.reflection.lock().unwrap().is_none());
+    assert!(!observation.retired.load(Ordering::Acquire));
+    relay.reflected(observed);
+    assert!(*observation.ready.borrow());
+    assert!(observation.reflection.lock().unwrap().is_some());
+}
+
+#[tokio::test]
 async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candidates() {
     let now = Instant::now().into_std();
+    let client_id = Fingerprint::from_bytes([1; 32]);
+    let server_id = Fingerprint::from_bytes([2; 32]);
     let open = |direct_start: bool| {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
@@ -449,26 +571,42 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
             pair.1.attach_listener(socket).unwrap();
             pair
         };
-        let probes = {
+        let observation = Arc::new(Observation::default());
+        observation.udp.send_replace(true);
+        let (probes, relay) = {
             let listener = routes.0.listener.as_ref().unwrap().lock().unwrap();
             let owner = listener.shared.as_ref().unwrap();
-            let mut probes = owner.sockets.probes(
-                Fingerprint::from_bytes([1; 32]),
-                Fingerprint::from_bytes([2; 32]),
-                || true,
-            );
+            let mut probes = owner.probes(&observation, client_id, server_id).unwrap();
             assert!(probes.stage_test_loopback(&owner.port, now));
-            probes
+            let relay = Negotiated {
+                routes: Arc::downgrade(&routes.0),
+                observation,
+                transport: Some(Transport::Shared(owner.port.relay_port().unwrap())),
+            };
+            (probes, relay)
         };
-        (endpoint, routes, addr, dispatch(probes))
+        (endpoint, routes, relay, addr, dispatch(probes))
     };
-    let (_client, calling, local, (mut client, mut replies)) = open(true);
-    let (_server, serving, remote, (mut server, mut requests)) = open(false);
+    let (_client, calling, relay, local, (mut client, mut replies)) = open(true);
+    let (_server, serving, responder, remote, (mut server, mut requests)) = open(false);
     server.bind_responder(&serving).unwrap();
     let answer = server
         .accept(client.begin(now).unwrap(), now, || true)
         .unwrap();
-    assert!(client.finish(answer, now));
+    // The relay switches to WebSocket before the answer arrives. Only
+    // its UDP subscription goes away. The direct listener is still open.
+    let observation = relay.observation.clone();
+    drop(relay);
+    {
+        let listener = calling.0.listener.as_ref().unwrap().lock().unwrap();
+        let owner = listener.shared.as_ref().unwrap();
+        assert!(owner.probes(&observation, client_id, server_id).is_none());
+    }
+    let now = now + std::time::Duration::from_millis(2001);
+    assert!(
+        client.finish(answer, now),
+        "relay UDP loss cancelled the pending direct offer"
+    );
     server.tick(now).unwrap();
     client.tick(now).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -482,6 +620,9 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
                         assert!(live());
                         calling.detach_listener();
                         assert!(!live());
+                        assert!(server.live());
+                        responder.observation.invalidate();
+                        assert!(!server.live());
                         break;
                     }
                 }

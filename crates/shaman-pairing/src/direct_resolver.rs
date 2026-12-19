@@ -1800,83 +1800,110 @@ async fn dial_one_direct_target(
     }
 }
 
+pub(crate) async fn dial_packet_relay(
+    relay: &str,
+    dialer: &WayDialer,
+    tls: &PinnedTls,
+    wanted: Wanted,
+    trace: &crate::traversal::RelayDial,
+) -> Option<Carrier> {
+    let quic = dialer.direct_quic.dialer()?;
+    let relays = dialer.relays.get()?;
+    if !relays.chosen(relay) {
+        return None;
+    }
+    let request = crate::direct_quic::PacketQuicDialRequest {
+        join: relays.join_packet(relay.to_owned(), dialer.server, wanted.clone()),
+        identity: tls.identity().clone(),
+        server_pin: dialer.server,
+        enrollment_token: tls.enrollment_token().cloned(),
+        timeout: dialer.handshake_timeout,
+        wanted,
+    };
+    trace.event("QUIC started");
+    let success = trace.track_packet(quic.dial_packet(request)).await;
+    if success.is_none() {
+        trace.event("QUIC failed");
+    }
+    success.map(|s| Carrier::from_custom(s.carrier, s.server))
+}
+
 async fn dial_relay_side(relay_ways: Vec<String>, ctx: &DialContext) -> Option<StagedDialResult> {
-    for relay in relay_ways {
-        let interest = ctx.dial_interest.subscribe();
-        // This runs inside the ordinary direct-first race. Never teach
-        // UDP suppression about WebSocket loss. Leave time for a byte join.
-        if let Some(quic) = ctx.dialer.direct_quic.dialer()
-            && let Some(relays) = ctx.dialer.relays.get()
-            && relays.chosen(&relay)
-        {
-            let wanted = Wanted(interest.clone());
-            let budget = ctx.dialer.handshake_timeout / 2;
-            let request = crate::direct_quic::PacketQuicDialRequest {
-                join: relays.join_packet(relay.clone(), ctx.dialer.server, wanted.clone()),
-                identity: ctx.tls.identity().clone(),
-                server_pin: ctx.dialer.server,
-                enrollment_token: ctx.tls.enrollment_token().cloned(),
-                timeout: budget,
-                wanted,
-            };
-            if let Ok(Some(success)) = tokio::time::timeout(budget, quic.dial_packet(request)).await
-            {
-                return Some(StagedDialResult {
-                    winner: StagedDialWinner {
-                        way: StagedWay::Relay(relay),
-                        resolved_address: None,
-                        lan_candidate: None,
-                        carrier: Carrier::from_custom(success.carrier, success.server),
-                    },
-                    failed_udp_keys_for_winner: Vec::new(),
-                    late_upgrade: None,
-                });
-            }
-        }
-        let way = Way::Relay(relay.clone());
-        match open_connection(&way, &ctx.dialer, Wanted(interest.clone()))
+    let mut relays = relay_ways.into_iter();
+    while let Some(relay) = relays.next() {
+        let mut trace = crate::traversal::RelayDial::start(ctx.dialer.server);
+        // Give QUIC the same head start as before. A slow packet join can
+        // still finish while the byte join authenticates. The enclosing race
+        // bounds both handshakes and drops the loser before sending any work.
+        let packet = async {
+            dial_packet_relay(
+                &relay,
+                &ctx.dialer,
+                &ctx.tls,
+                Wanted(ctx.dial_interest.subscribe()),
+                &trace,
+            )
             .await
-            .map_err(ConnectFailure::from_open_error)
-        {
-            Ok(stream) => {
-                match upgrade_stream_to_carrier(
-                    stream,
-                    &ctx.tls,
-                    &ctx.dialer,
-                    interest,
-                    crate::CarrierKind::Http2Relay,
-                )
-                .await
-                {
-                    Ok(carrier) => {
-                        return Some(StagedDialResult {
-                            winner: StagedDialWinner {
-                                way: StagedWay::Relay(relay),
-                                resolved_address: None,
-                                lan_candidate: None,
-                                carrier,
-                            },
-                            failed_udp_keys_for_winner: Vec::new(),
-                            late_upgrade: None,
-                        });
-                    }
-                    Err(failure) => {
-                        ctx.failures
-                            .lock()
-                            .expect("failures lock not poisoned")
-                            .record_failure(false, &failure.kind);
-                    }
-                }
-            }
-            Err(failure) => {
+            .map(Ok)
+        };
+        let byte = async {
+            trace.event("HTTP/2 started");
+            let result = dial_byte_relay(&relay, ctx).await;
+            if let Err(failure) = &result {
+                trace.event("HTTP/2 failed");
                 ctx.failures
                     .lock()
                     .expect("failures lock not poisoned")
                     .record_failure(false, &failure.kind);
+                // Don't strand another relay behind a stalled packet join.
+                // On the last relay we can still wait for QUIC.
+                if relays.len() == 0 {
+                    return None;
+                }
             }
-        }
+            Some(result)
+        };
+        let result = race(packet, byte, ctx.dialer.handshake_timeout / 2).await;
+        let Some(Ok(carrier)) = result else {
+            trace.finish("failed");
+            continue;
+        };
+        trace.finish(if carrier.kind() == crate::CarrierKind::Http2Relay {
+            "HTTP/2 connected"
+        } else {
+            "QUIC connected"
+        });
+        return Some(StagedDialResult {
+            winner: StagedDialWinner {
+                way: StagedWay::Relay(relay),
+                resolved_address: None,
+                lan_candidate: None,
+                carrier,
+            },
+            failed_udp_keys_for_winner: Vec::new(),
+            late_upgrade: None,
+        });
     }
     None
+}
+
+async fn dial_byte_relay(relay: &str, ctx: &DialContext) -> Result<Carrier, ConnectFailure> {
+    let interest = ctx.dial_interest.subscribe();
+    let stream = open_connection(
+        &Way::Relay(relay.to_owned()),
+        &ctx.dialer,
+        Wanted(interest.clone()),
+    )
+    .await
+    .map_err(ConnectFailure::from_open_error)?;
+    upgrade_stream_to_carrier(
+        stream,
+        &ctx.tls,
+        &ctx.dialer,
+        interest,
+        crate::CarrierKind::Http2Relay,
+    )
+    .await
 }
 
 #[cfg(test)]

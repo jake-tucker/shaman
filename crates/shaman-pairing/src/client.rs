@@ -1113,6 +1113,7 @@ pub struct PairingHttpClient {
     pub interest: watch::Sender<()>,
     /// How the direct ways are being tried again in the background.
     pub direct_retry: Arc<StdMutex<DirectRetry>>,
+    pub(crate) relay_upgrade: StdMutex<Option<RelayUpgrade>>,
     /// Coalesced bounded active direct retry triggered by changed
     /// `PairingUpdate` offers during active Relay use (Spec #1168, #507).
     pub changed_offer_retry: Arc<StdMutex<ChangedOfferRetry>>,
@@ -1325,6 +1326,14 @@ pub fn next_observation(counter: &AtomicU64) -> u64 {
     counter.fetch_add(1, Ordering::AcqRel) + 1
 }
 
+/// One packet retry per HTTP/2 connection and network. The stream permits
+/// identify the exact byte connection without keeping it alive.
+pub(crate) struct RelayUpgrade {
+    fallback: Weak<tokio::sync::Semaphore>,
+    network: u64,
+    cancel: watch::Sender<()>,
+}
+
 impl PairingHttpClient {
     /// Notes which carrier kind is actively carrying selected work for this
     /// remote so [`Self::active_connections`] marks the true active path rather
@@ -1369,12 +1378,140 @@ impl PairingHttpClient {
         live
     }
 
-    pub(crate) fn set_packet_demand(&self, demand: crate::PacketDemand) {
-        for carrier in self.live_carriers() {
-            if let CarrierSender::Custom(custom) = carrier.sender {
+    pub(crate) fn set_packet_demand(
+        self: &Arc<Self>,
+        demand: crate::PacketDemand,
+        upgrade_hook: impl FnOnce() -> ConnectionUpgradedHook,
+    ) {
+        let live = self.live_carriers();
+        for carrier in &live {
+            if let CarrierSender::Custom(custom) = &carrier.sender {
                 custom.set_packet_demand(demand.clone());
             }
         }
+
+        // HTTP/2 cannot coordinate probes. Give a viewed byte fallback one
+        // packet-only retry after the initial race, keeping HTTP/2 in use
+        // until the new connection proves both its identity and its health.
+        let ([only], Some(relay)) = (
+            live.as_slice(),
+            demand.relay.filter(|_| {
+                demand.foreground
+                    && demand.viewing
+                    && self.speculative_upgrades_allowed()
+                    && self.tls.enrollment_token().is_none()
+            }),
+        ) else {
+            self.cancel_relay_upgrade();
+            return;
+        };
+        if only.kind() != CarrierKind::Http2Relay
+            || self
+                .over_ways
+                .lock()
+                .unwrap()
+                .get(&Way::Relay(relay.clone()))
+                .and_then(|shared| shared.peek_standing())
+                .is_none_or(|standing| !Arc::ptr_eq(&only.places, &standing.places))
+        {
+            self.cancel_relay_upgrade();
+            return;
+        }
+        let fallback = Arc::downgrade(&only.places);
+        let mut slot = self.relay_upgrade.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|old| old.network == demand.network && old.fallback.ptr_eq(&fallback))
+        {
+            return;
+        }
+        let (cancel, mut cancelled) = watch::channel(());
+        *slot = Some(RelayUpgrade {
+            fallback: fallback.clone(),
+            network: demand.network,
+            cancel,
+        });
+        drop(slot);
+
+        let weak = Arc::downgrade(self);
+        let on_upgraded = upgrade_hook();
+        let delay = self.dialer.direct_retry_interval;
+        tokio::spawn(async move {
+            let wanted = Wanted(cancelled.clone());
+            let retry = async {
+                tokio::time::sleep(delay).await;
+                let Some(client) = weak.upgrade() else { return };
+                let current = || {
+                    wanted.still()
+                        && client.speculative_upgrades_allowed()
+                        && demand.ways.packet_login(&relay)
+                        && matches!(client.live_carriers().as_slice(), [only] if fallback.ptr_eq(&Arc::downgrade(&only.places)))
+                };
+                if !current() {
+                    return;
+                }
+                let mut trace = crate::traversal::RelayDial::start(demand.server);
+                trace.event("retrying QUIC from HTTP/2");
+                let connect = client.verified_packet_relay(&relay, wanted.clone(), &trace);
+                let Ok(Some(carrier)) =
+                    tokio::time::timeout(client.dialer.handshake_timeout, connect).await
+                else {
+                    trace.finish("packet retry failed, retaining HTTP/2");
+                    return;
+                };
+                if !current() {
+                    carrier.give_up();
+                    return;
+                }
+                let winner = StagedDialWinner {
+                    way: StagedWay::Relay(relay),
+                    carrier,
+                    resolved_address: None,
+                    lan_candidate: None,
+                };
+                if on_upgraded(&client, winner).is_some() {
+                    trace.finish("upgraded HTTP/2 to QUIC");
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => {},
+                _ = retry => {},
+            }
+        });
+    }
+
+    pub(crate) fn cancel_relay_upgrade(&self) {
+        // Keep a completed attempt recorded across visibility updates.
+        self.relay_upgrade
+            .lock()
+            .unwrap()
+            .take_if(|attempt| !attempt.cancel.is_closed());
+    }
+
+    async fn verified_packet_relay(
+        &self,
+        relay: &str,
+        wanted: Wanted,
+        trace: &crate::traversal::RelayDial,
+    ) -> Option<Carrier> {
+        let protocol = self.health_protocol?;
+        let mut carrier = crate::direct_resolver::dial_packet_relay(
+            relay,
+            &self.dialer,
+            &self.tls,
+            wanted,
+            trace,
+        )
+        .await?;
+        let ConnectionHealthResult::Compatible(health) =
+            verify_connection_health(&carrier, protocol, self.dialer.handshake_timeout).await
+        else {
+            carrier.give_up();
+            return None;
+        };
+        carrier.verified_health = Some(Arc::new(*health));
+        Some(carrier)
     }
 
     pub(crate) fn backup_answered_since(&self, start: std::time::Instant) -> bool {
@@ -1722,6 +1859,7 @@ impl PairingHttpClient {
     pub fn give_up_all_standing(&self) {
         self.fence_pairing_feed();
         self.abandon_in_flight_dial();
+        self.cancel_relay_upgrade();
         self.cancel_direct_retry(false);
         if let Some((_, _, carrier)) = self
             .standing_direct_hostname
@@ -5695,6 +5833,7 @@ impl PairingHttpClient {
             remote_dials_coalesced: AtomicU64::default(),
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
+            relay_upgrade: StdMutex::default(),
             changed_offer_retry: Arc::default(),
             late_upgrade_cancel: Arc::default(),
             direct_retries_started: AtomicU64::default(),
