@@ -48,6 +48,7 @@ pub struct SharedSockets {
 }
 
 pub struct Received {
+    destination: Option<IpAddr>,
     epoch: u64,
     pub kind: Kind,
     pub source: SocketAddr,
@@ -70,6 +71,7 @@ pub(super) struct Binding {
     epoch: u64,
     local: IpAddr,
     interface: Option<u32>,
+    sender: Option<udp::UdpSocketState>,
     policy: Box<dyn Fn(Kind, SocketAddr) -> bool + Send + Sync>,
     access: Mutex<Option<Access>>,
 }
@@ -150,6 +152,11 @@ impl SharedSockets {
             epoch,
             local,
             interface,
+            sender: if local == std::net::Ipv6Addr::UNSPECIFIED {
+                Some(udp::UdpSocketState::new((&socket).into())?)
+            } else {
+                None
+            },
             policy: Box::new(policy),
             access: Mutex::new(Some(Access {
                 direct: direct.then(Arc::default),
@@ -182,6 +189,33 @@ impl Drop for SharedSockets {
 }
 
 impl Binding {
+    fn send_from(
+        &self,
+        socket: &UdpSocket,
+        source: Option<IpAddr>,
+        destination: SocketAddr,
+        contents: &[u8],
+    ) -> io::Result<()> {
+        if let Some(ip) = source {
+            let sender = self
+                .sender
+                .as_ref()
+                .ok_or(io::ErrorKind::AddrNotAvailable)?;
+            sender.try_send(
+                socket.into(),
+                &udp::Transmit {
+                    destination,
+                    contents,
+                    src_ip: Some(ip),
+                    ecn: None,
+                    segment_size: None,
+                },
+            )
+        } else {
+            socket.send_to(contents, destination).map(|_| ())
+        }
+    }
+
     fn permitted(&self, access: &Access, kind: Kind, addr: SocketAddr) -> bool {
         (access.direct.is_some() || kind == Kind::Relay)
             && !virtual_remote(addr)
@@ -192,6 +226,7 @@ impl Binding {
     pub(super) fn receive(&self, buf: &mut [u8], meta: &mut udp::RecvMeta) {
         let access = self.access.lock().unwrap();
         let source = meta.addr;
+        let destination = meta.dst_ip;
         if (!self.local.is_unspecified() && meta.dst_ip.is_some_and(|ip| ip != self.local))
             || self
                 .interface
@@ -218,6 +253,7 @@ impl Binding {
                         && let Ok(slot) = tx.try_reserve()
                     {
                         slot.send(Received {
+                            destination,
                             epoch: self.epoch,
                             kind,
                             source,
@@ -236,6 +272,7 @@ impl Binding {
             };
             if let Ok(slot) = inbox.try_reserve() {
                 slot.send(Received {
+                    destination,
                     epoch: self.epoch,
                     kind,
                     source,
@@ -363,6 +400,8 @@ pub struct RelayPort {
     socket: Weak<UdpSocket>,
     inbox: mpsc::Receiver<Received>,
     route: Option<[u8; 11]>,
+    pub(super) network: Option<Weak<automatic::Network>>,
+    pub(super) sources: std::vec::IntoIter<IpAddr>,
     pub(super) observation: Option<Weak<automatic::Observation>>,
 }
 
@@ -388,8 +427,16 @@ impl Port {
             socket: Arc::downgrade(&self.socket),
             inbox: mpsc::channel(1).1,
             route: None,
+            network: None,
+            sources: Default::default(),
             observation: None,
         })
+    }
+}
+
+impl RelayPort {
+    pub(super) fn source(&self) -> Option<IpAddr> {
+        self.sources.as_slice().first().copied()
     }
 }
 
@@ -434,7 +481,17 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
                 return Poll::Ready(None);
             };
             let access = self.binding.access.lock().unwrap();
+            if self
+                .network
+                .as_ref()
+                .is_some_and(|network| network.strong_count() == 0)
+            {
+                return Poll::Ready(None);
+            }
             if packet.kind == Kind::Relay
+                && self
+                    .source()
+                    .is_none_or(|ip| packet.destination == Some(ip))
                 && access
                     .as_ref()
                     .is_some_and(|a| self.binding.permitted(a, packet.kind, packet.source))
@@ -445,15 +502,20 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
         let access = self.binding.access.lock().unwrap();
-        self.route
-            .is_some_and(|route| wire.get(1..12) == Some(&route[..]))
+        self.network
+            .as_ref()
+            .is_none_or(|network| network.strong_count() != 0)
+            && self
+                .route
+                .is_some_and(|route| wire.get(1..12) == Some(&route[..]))
             && access
                 .as_ref()
                 .is_some_and(|a| self.binding.permitted(a, Kind::Relay, to))
-            && self
-                .socket
-                .upgrade()
-                .is_some_and(|socket| socket.send_to(wire, to).is_ok_and(|n| n == wire.len()))
+            && self.socket.upgrade().is_some_and(|socket| {
+                self.binding
+                    .send_from(&socket, self.source(), to, wire)
+                    .is_ok()
+            })
     }
 }
 
@@ -547,6 +609,7 @@ mod tests {
             epoch: 1,
             local: "192.0.2.1".parse().unwrap(),
             interface: Some(7),
+            sender: None,
             policy: Box::new(|kind, _| kind != Kind::Probe),
             access: Mutex::new(Some(Access {
                 direct: Some(Arc::default()),

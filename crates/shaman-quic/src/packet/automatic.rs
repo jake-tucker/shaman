@@ -1,6 +1,8 @@
 //! Connect a proven leg to the packet endpoint. Keep the WebSocket alive
 //! while the optional port negotiates, validates, or disappears.
 use super::*;
+use std::net::{IpAddr, Ipv6Addr};
+
 use shaman_identity::Fingerprint;
 use shaman_pairing::probes::{ProbeAnswer, ProbeOffer};
 use shaman_pairing::traversal_event;
@@ -14,8 +16,57 @@ use tokio::{
     time::Instant,
 };
 
+#[derive(Clone, PartialEq, Eq)]
+struct Sources {
+    default: Ipv6Addr,
+    interface: Option<(String, Option<u32>)>,
+    alternatives: Vec<Ipv6Addr>,
+}
+
+impl Sources {
+    fn discover(default: Ipv6Addr, relay: SocketAddr) -> Option<Self> {
+        let mut sources = Self {
+            default,
+            interface: None,
+            alternatives: vec![],
+        };
+        if !shared::probes::eligible((default, relay.port()).into()) {
+            return None;
+        }
+        if let Ok(interfaces) = if_addrs::get_if_addrs()
+            && let Some(selected) = interfaces.iter().find(|i| i.ip() == default)
+        {
+            sources.interface = Some((selected.name.clone(), selected.index));
+            for entry in &interfaces {
+                if entry.is_oper_up()
+                    && entry.name == selected.name
+                    && entry.index == selected.index
+                    && let IpAddr::V6(ip) = entry.ip()
+                    && ip != default
+                    && shared::probes::eligible((ip, relay.port()).into())
+                {
+                    sources.alternatives.push(ip);
+                }
+            }
+            sources.alternatives.sort_unstable();
+            sources.alternatives.dedup();
+        }
+        Some(sources)
+    }
+}
+
+// A grant may finish after a different leg discovered a new network.
+// Only grants sharing this snapshot may update its preference.
+pub(super) struct Network {
+    sources: Sources,
+    preferred: Mutex<Option<IpAddr>>,
+}
+
 pub(super) struct SocketOwner {
+    network: Option<Arc<Network>>,
     pub(super) port: Port,
+    #[cfg(any(test, feature = "test-support"))]
+    test_sources: Option<Sources>,
     sockets: SharedSockets,
     local: SocketAddr,
 }
@@ -35,10 +86,20 @@ impl SocketOwner {
             (serving && kind == Kind::Quic) || proxies.for_address(addr).is_none()
         })?;
         Ok(Self {
+            network: None,
             port,
+            #[cfg(any(test, feature = "test-support"))]
+            test_sources: None,
             sockets,
             local,
         })
+    }
+
+    fn test_loopback(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.test_sources.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        false
     }
 
     fn probes(
@@ -54,10 +115,17 @@ impl SocketOwner {
             return None;
         }
         let weak = Arc::downgrade(observation);
-        Some(self.sockets.probes(client, server, move || {
+        let probes = self.sockets.probes(client, server, move || {
             weak.upgrade()
                 .is_some_and(|o| !o.invalidated.load(Ordering::Acquire))
-        }))
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        let probes = {
+            let mut probes = probes;
+            probes.loopback = self.test_loopback();
+            probes
+        };
+        Some(probes)
     }
 }
 
@@ -141,6 +209,13 @@ impl PacketPort for Negotiated {
         traversal_event!("relay UDP bind relay={relay} bound={bound}");
         bound
     }
+    fn retry_source(&mut self) {
+        if let Some(Transport::Shared(port)) = &mut self.transport
+            && port.sources.len() > 1
+        {
+            port.sources.next();
+        }
+    }
     fn missed_check(&self) {
         // The relay is already sending over WebSocket. A new viewer must
         // wait for the recheck or a fresh grant. An offer already in flight
@@ -167,10 +242,29 @@ impl PacketPort for Negotiated {
             && let Some(shared) = &listener.lock().unwrap().shared
             && !self.observation.invalidated.load(Ordering::Acquire)
         {
+            let source = match &self.transport {
+                Some(Transport::Shared(port)) => {
+                    if let Some(network) = &port.network {
+                        let Some(network) = network.upgrade() else {
+                            return;
+                        };
+                        *network.preferred.lock().unwrap() = port.source();
+                    }
+                    port.source()
+                }
+                _ => None,
+            };
             let first = mark();
-            if shared::probes::eligible(observed)
-                && let Some(reflection) = shared.port.reflected(observed, Instant::now().into_std())
+            if (shared::probes::eligible(observed)
+                || (shared.test_loopback() && observed.ip().is_loopback()))
+                && let Some(mut reflection) =
+                    shared.port.reflected(observed, Instant::now().into_std())
             {
+                if let Some(ip) = source
+                    && let Some(network) = &shared.network
+                {
+                    reflection.source = Some((ip, Arc::downgrade(network)));
+                }
                 if first || !*self.observation.ready.borrow() {
                     traversal_event!(
                         "probe reflection ready serving={} local={} observed={observed}",
@@ -237,6 +331,16 @@ impl PacketRoutes {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_sources(&self, default: Ipv6Addr, alternatives: Vec<Ipv6Addr>) {
+        let mut listener = self.0.listener.as_ref().unwrap().lock().unwrap();
+        listener.shared.as_mut().unwrap().test_sources = Some(Sources {
+            default,
+            interface: None,
+            alternatives,
+        });
+    }
+
     fn open_port(&self, relay: SocketAddr) -> Option<Transport> {
         let bind = || {
             UdpSocket::bind(if relay.is_ipv4() {
@@ -247,16 +351,33 @@ impl PacketRoutes {
             .ok()
         };
         if let Some(listener) = &self.0.listener {
-            if !self.0.serving && listener.lock().unwrap().shared.is_none() {
-                // Ask the OS which source address reaches this grant. The
-                // actual port stays unconnected for probes and QUIC.
+            // Resolve the route before attaching a client socket so an
+            // unreachable IPv6 destination cannot take the IPv4 listener.
+            let local = listener
+                .lock()
+                .unwrap()
+                .shared
+                .as_ref()
+                .map(|s| s.local.ip());
+            let attach = !self.0.serving && local.is_none();
+            let mut sources = None;
+            if attach || (relay.is_ipv6() && local == Some(Ipv6Addr::UNSPECIFIED.into())) {
                 let route = bind()?;
                 route.connect(relay).ok()?;
-                let local = route.local_addr().ok()?.ip();
-                self.attach_listener(UdpSocket::bind((local, 0)).ok()?)
-                    .ok()?;
+                let ip = route.local_addr().ok()?.ip();
+                if let IpAddr::V6(default) = ip {
+                    sources = Sources::discover(default, relay);
+                }
+                if attach {
+                    let socket = if sources.is_some() {
+                        bind()?
+                    } else {
+                        UdpSocket::bind((ip, 0)).ok()?
+                    };
+                    self.attach_listener(socket).ok()?;
+                }
             }
-            if let Some(shared) = &listener.lock().unwrap().shared
+            if let Some(shared) = &mut listener.lock().unwrap().shared
                 && shared.port.supports(relay)
             {
                 traversal_event!(
@@ -264,7 +385,33 @@ impl PacketRoutes {
                     self.0.serving,
                     shared.local
                 );
-                return Some(Transport::Shared(shared.port.relay_port().ok()?));
+                let mut port = shared.port.relay_port().ok()?;
+                #[cfg(any(test, feature = "test-support"))]
+                let sources = shared.test_sources.clone().or(sources);
+                if let Some(sources) = sources.filter(|_| shared.local.ip().is_unspecified()) {
+                    if shared.network.as_ref().is_none_or(|n| n.sources != sources) {
+                        shared.network = Some(Arc::new(Network {
+                            sources,
+                            preferred: Mutex::default(),
+                        }));
+                    }
+                    let network = shared.network.as_ref()?;
+                    let preferred = *network.preferred.lock().unwrap();
+                    let sources = &network.sources;
+                    let candidates = std::iter::once(sources.default)
+                        .chain(sources.alternatives.iter().copied())
+                        .map(IpAddr::V6);
+                    port.sources = preferred
+                        .into_iter()
+                        .chain(candidates.filter(|ip| Some(*ip) != preferred))
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .into_iter();
+                    port.network = Some(Arc::downgrade(network));
+                } else {
+                    shared.network = None;
+                }
+                return Some(Transport::Shared(port));
             }
         }
         let socket = bind()?;
@@ -347,15 +494,14 @@ impl ClientPaths {
             return;
         }
         let mut table = self.routes.0.table.lock().unwrap();
-        if network_changed
-            && self
-                .routes
-                .0
-                .listener
-                .as_ref()
-                .is_some_and(|l| l.lock().unwrap().fixed.is_none())
-        {
-            self.routes.detach_listener();
+        if network_changed && let Some(listener) = &self.routes.0.listener {
+            let mut current = listener.lock().unwrap();
+            if current.fixed.is_none() {
+                drop(current);
+                self.routes.detach_listener();
+            } else if let Some(shared) = &mut current.shared {
+                shared.network = None;
+            }
         }
         for entry in table.entries.values_mut() {
             if !entry
@@ -513,10 +659,22 @@ impl ServerMultipathHandle {
                 return probes.accept(offer, now, permitted);
             }
         }
-        if !permitted() || !Probes::valid_offer(&offer, false) {
+        let routes = PacketRoutes(slot.routes.upgrade()?);
+        #[cfg(any(test, feature = "test-support"))]
+        let loopback = routes
+            .0
+            .listener
+            .as_ref()?
+            .lock()
+            .unwrap()
+            .shared
+            .as_ref()?
+            .test_loopback();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let loopback = false;
+        if !permitted() || !Probes::valid_offer(&offer, loopback) {
             return None;
         }
-        let routes = PacketRoutes(slot.routes.upgrade()?);
         let primary = *self.primary().borrow();
         let (mut probes, input) = routes.prepare(primary, client, server, Some(&offer))?;
         probes.bind_responder(&routes)?;
@@ -615,7 +773,7 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
                 Some(packet)=requests.recv()=> {server.receive(&packet,now);}
                 Some(packet)=replies.recv()=> {
                     if let Some((candidate,live))=client.candidate(&calling,&packet,now) {
-                        assert_eq!(candidate,remote);
+                        assert_eq!(candidate.remote(),remote);
                         assert!(server.claim(local,now));
                         assert!(live());
                         calling.detach_listener();
@@ -631,4 +789,60 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn ipv6_shared_reflection_retries_another_source_without_rebinding() {
+    let Ok(reflector) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    let relay = reflector.local_addr().unwrap();
+    let socket = UdpSocket::bind("[::]:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (_endpoint, routes) = PacketRoutes::websocket(None).unwrap();
+    routes.attach_listener(socket).unwrap();
+    // Model an unavailable default address without changing host networking.
+    let default = "2001:db8::1".parse().unwrap();
+    let local = std::net::Ipv6Addr::LOCALHOST;
+    routes.set_test_sources(default, vec![local]);
+    let mut leg = Negotiated {
+        routes: Arc::downgrade(&routes.0),
+        observation: Arc::default(),
+        transport: None,
+    };
+    let wire = [1; 72];
+    assert!(leg.bind_relay(relay, [1; 11]));
+    assert!(!leg.send(relay, &wire));
+    leg.retry_source();
+    assert!(leg.send(relay, &wire));
+    let mut buf = [0; 72];
+    let (_, from) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        reflector.recv_from(&mut buf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(from, SocketAddr::from((local, port)));
+    // A translated public address is not a local source.
+    leg.reflected("[2001:db8::ffff]:31220".parse().unwrap());
+    assert!(leg.bind_relay(relay, [1; 11]));
+    assert!(leg.send(relay, &wire), "reuse the validated local address");
+    let old = leg;
+    let mut leg = Negotiated {
+        routes: Arc::downgrade(&routes.0),
+        observation: Arc::default(),
+        transport: None,
+    };
+    routes.set_test_sources(default, vec![local, "2001:db8::2".parse().unwrap()]);
+    assert!(leg.bind_relay(relay, [2; 11]));
+    assert!(
+        !leg.send(relay, &[2; 72]),
+        "new address set starts with the OS choice"
+    );
+    old.reflected("[2001:db8::ffff]:31220".parse().unwrap());
+    assert!(
+        !old.send(relay, &wire),
+        "the retired route must stop sending"
+    );
 }

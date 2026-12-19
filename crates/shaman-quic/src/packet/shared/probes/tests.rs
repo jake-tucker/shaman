@@ -394,7 +394,7 @@ async fn authenticated_hint_cannot_cross_a_socket_or_outlive_admission() {
         .session
         .candidate(&client._routes, &reply, now)
         .unwrap();
-    assert_eq!(remote, server.addr);
+    assert_eq!(remote.remote(), server.addr);
     assert!(permitted());
     client.port.set_direct(false);
     client.port.set_direct(true);

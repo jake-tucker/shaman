@@ -155,16 +155,16 @@ async fn attempt(
             _ = tokio::time::sleep_until(next.into()) => {},
             packet = input.recv() => {
                 let packet = packet?;
-                if let Some((remote, permitted)) = probes.candidate(&paths.routes, &packet, Instant::now().into_std()) {
+                if let Some((tuple, permitted)) = probes.candidate(&paths.routes, &packet, Instant::now().into_std()) {
                     let owner = paths.clone();
                     let live = move || matches!(demand.has_changed(), Ok(false))
                         && matches!(observed.has_changed(), Ok(false))
                         && observed.borrow().punch_from == Some(relay)
                         && demand.borrow().as_ref().is_some_and(eligible) && owner.has_live_leg(relay)
                         && probes.live() && permitted();
-                    traversal_event!("client authenticated probe reply from {remote}, starting QUIC validation");
-                    let result = paths.handle.punch(remote, Box::new(live)).await;
-                    traversal_event!("client bilateral QUIC validation remote={remote} result={result:?}");
+                    traversal_event!("client authenticated probe reply from {tuple}, starting QUIC validation");
+                    let result = paths.handle.punch(tuple, Box::new(live)).await;
+                    traversal_event!("client bilateral QUIC validation tuple={tuple} result={result:?}");
                     result.ok()?;
                     return Some(());
                 }

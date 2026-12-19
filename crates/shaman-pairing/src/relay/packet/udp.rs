@@ -21,6 +21,8 @@ pub trait PacketPort: Send + Sync {
     fn bind_relay(&mut self, _relay: SocketAddr, route: [u8; 11]) -> bool {
         self.bind_route(route)
     }
+    /// Another initial size check on this destination. Keep the socket and grant.
+    fn retry_source(&mut self) {}
     /// A previously verified leg is falling back to WebSocket until its
     /// next full-size check. Do not offer the old address to new attempts.
     fn missed_check(&self) {}
@@ -232,7 +234,10 @@ impl Path {
         } else if self.unanswered >= 3 && !self.next_destination() {
             return self.retire(control, queue);
         }
-        if let (Some(addr), Some(port)) = (self.relay, &self.port) {
+        if let (Some(addr), Some(port)) = (self.relay, &mut self.port) {
+            if self.checked.is_none() && self.unanswered > 0 {
+                port.retry_source();
+            }
             // Port replacement always withdraws the grant first.
             self.unanswered += 1;
             let now = now();

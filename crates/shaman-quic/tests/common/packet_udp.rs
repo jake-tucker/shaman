@@ -421,15 +421,29 @@ pub(super) async fn exercise(_linux_mtu: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_health() {
-    automatic_udp(false).await;
+    automatic_udp(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn viewing_after_udp_retirement_requests_fresh_reflection_on_the_same_relay() {
-    automatic_udp(true).await;
+    automatic_udp(true, false).await;
 }
 
-async fn automatic_udp(resume_viewing: bool) {
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv6_punch_keeps_the_reflected_tuple_and_wildcard_listener() {
+    if std::net::UdpSocket::bind("[::1]:0").is_ok()
+        && tokio::net::lookup_host(("localhost", 0))
+            .await
+            .unwrap()
+            .any(|a| a.is_ipv6())
+    {
+        shaman_pairing::traversal::enable_history();
+        automatic_udp(false, true).await;
+    }
+}
+
+async fn automatic_udp(resume_viewing: bool, ipv6: bool) {
     use shaman_pairing::CustomCarrier;
     use shaman_quic::packet::PacketRoutes;
     timeout(TEST_TIMEOUT, async {
@@ -444,8 +458,12 @@ async fn automatic_udp(resume_viewing: bool) {
                 "fixture",
             )
             .await;
-        let (fixture, dialer) =
-            super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
+        let (fixture, dialer) = super::packet_fixture::PacketFixture::secure_udp(
+            signer.identity(),
+            peer.identity(),
+            ipv6.then(|| "[::1]:0".parse().unwrap()),
+        )
+        .await;
         let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
             // The relay allows eight echo inputs per second, two per round
             // trip. Include the initial validation even on a busy runner.
@@ -465,9 +483,33 @@ async fn automatic_udp(resume_viewing: bool) {
         let (client, calling) = PacketRoutes::websocket(None).unwrap();
         let (server, serving) =
             PacketRoutes::websocket(Some(tls.clone().into_noq_server_config())).unwrap();
-        serving
-            .attach_listener(std::net::UdpSocket::bind(loopback_v4()).unwrap())
+        let bind = || {
+            let socket = std::net::UdpSocket::bind(if ipv6 {
+                "[::]:0".parse().unwrap()
+            } else {
+                loopback_v4()
+            })
             .unwrap();
+            let port = socket.local_addr().unwrap().port();
+            (
+                socket,
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+            )
+        };
+        let (listener, _server_addr) = bind();
+        serving.attach_listener(listener).unwrap();
+        #[cfg(feature = "test-support")]
+        let client_addr = ipv6.then(|| {
+            let (socket, addr) = bind();
+            calling.attach_listener(socket).unwrap();
+            for routes in [&calling, &serving] {
+                routes.set_test_sources(
+                    "2001:db8::1".parse().unwrap(),
+                    vec![std::net::Ipv6Addr::LOCALHOST],
+                );
+            }
+            addr
+        });
         let (binder, _cut) = harness.seam.multipath_h3_binder();
         let handle = H3PairingServer::start(
             server,
@@ -490,6 +532,66 @@ async fn automatic_udp(resume_viewing: bool) {
         let (conn, health) = H3PairingClient::connect_authenticated(&target)
             .await
             .unwrap();
+        #[cfg(feature = "test-support")]
+        if let Some(local) = client_addr {
+            let server = incoming.server().unwrap();
+            while !server.can_respond() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), outgoing);
+            carrier.set_packet_demand(shaman_pairing::PacketDemand {
+                relay: Some(fixture.address.clone()),
+                ways: super::packet_application::test_joins(&peer),
+                server: harness.server_pin,
+                viewing: true,
+                foreground: true,
+                network: 1,
+                changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+            });
+            while !carrier.has_validated_backup() || !server.primary().borrow().is_punched_direct()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let other = Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+            let direct = H3PairingDialTarget::new(&other, harness.server_pin, &peer, _server_addr);
+            let (independent, _) = H3PairingClient::connect_authenticated(&direct)
+                .await
+                .unwrap();
+            for connection in [&conn, &independent, &conn] {
+                assert!(matches!(
+                    connection.check_health().await.unwrap(),
+                    H3HealthCheckOutcome::Compatible(_)
+                ));
+            }
+            let snapshot = server.snapshot().await.unwrap();
+            let path = snapshot.active_primary.unwrap();
+            let remote = snapshot.routes.iter().find(|r| r.path_id == path).unwrap();
+            assert!(remote.owner.is_punched_direct());
+            assert_eq!(
+                remote.tuple,
+                noq::FourTuple::new(local, Some(_server_addr.ip()))
+            );
+            let opened = conn.paths().unwrap().handle.snapshot().await.unwrap();
+            let selected = opened.routes.iter().find(|r| r.path_id == path).unwrap();
+            assert_eq!(
+                selected.tuple,
+                noq::FourTuple::new(_server_addr, Some(local.ip())),
+                "pin the source before QUIC sends the first challenge"
+            );
+            let tuple = conn
+                .quic_connection()
+                .path(path)
+                .unwrap()
+                .network_path()
+                .unwrap();
+            assert_eq!(tuple, noq::FourTuple::new(_server_addr, Some(local.ip())));
+            drop((independent, carrier, conn, incoming, wait));
+            handle.shutdown_abrupt().await;
+            fixture.listener.abort();
+            fixture.relay.shutdown().await.unwrap();
+            harness.shutdown().await;
+            return;
+        }
         assert!(
             !health
                 .transport_support
@@ -657,5 +759,5 @@ async fn automatic_udp(resume_viewing: bool) {
         harness.shutdown().await;
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("{}", shaman_pairing::traversal::history()));
 }

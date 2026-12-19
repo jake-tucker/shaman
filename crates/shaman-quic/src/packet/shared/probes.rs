@@ -42,6 +42,9 @@ impl Default for ProbeTimings {
 
 /// Linear proof of reflection. Does not keep a port or admission alive.
 pub struct Reflection {
+    // The local source of the authenticated exchange. The public observation
+    // may be translated and must never be used for source selection.
+    pub(in crate::packet) source: Option<(IpAddr, Weak<automatic::Network>)>,
     observed: SocketAddr,
     recorded_at: Instant,
     binding: Weak<Binding>,
@@ -82,6 +85,7 @@ impl Port {
         let access = self.binding.access.lock().unwrap();
         let admission = access.as_ref()?.direct.as_ref()?;
         (observed.is_ipv4() == self.binding.local.is_ipv4()).then(|| Reflection {
+            source: None,
             observed,
             recorded_at: now,
             binding: Arc::downgrade(&self.binding),
@@ -110,6 +114,10 @@ impl Reflection {
         now.checked_duration_since(self.recorded_at)
             .is_some_and(|age| age < ttl)
             && self.admission.upgrade().is_some()
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|(_, n)| n.upgrade().is_some())
     }
 
     // Keep the same lock as network and listener cuts through the write.
@@ -117,15 +125,22 @@ impl Reflection {
         let binding = self.binding.upgrade()?;
         let access = binding.access.lock().unwrap();
         self.admission.upgrade()?;
+        if let Some((_, network)) = &self.source {
+            network.upgrade()?;
+        }
         if !binding.permitted(access.as_ref()?, Kind::Probe, target)
             || !binding.permitted(access.as_ref()?, Kind::Quic, target)
         {
             return None;
         }
         if let Some(bytes) = send {
-            self.socket
-                .upgrade()?
-                .send_to(bytes, target)
+            binding
+                .send_from(
+                    self.socket.upgrade()?.as_ref(),
+                    self.source.as_ref().map(|s| s.0),
+                    target,
+                    bytes,
+                )
                 .inspect_err(|error| {
                     traversal_event!("probe send failed remote={target} error={error}")
                 })
@@ -151,7 +166,7 @@ pub struct Probes {
     pub(crate) ready: Arc<tokio::sync::Notify>,
 
     #[cfg(any(test, feature = "test-support"))]
-    loopback: bool,
+    pub(in crate::packet) loopback: bool,
 }
 
 struct Attempt {
@@ -619,7 +634,7 @@ impl Probes {
         routes: &PacketRoutes,
         input: &Received,
         now: Instant,
-    ) -> Option<(SocketAddr, impl Fn() -> bool + use<>)> {
+    ) -> Option<(noq::FourTuple, impl Fn() -> bool + use<>)> {
         let binding = routes.binding()?;
         if input.epoch != binding.epoch {
             return None;
@@ -627,10 +642,18 @@ impl Probes {
         let deadline = self.running.as_ref()?.deadline;
         let admission = binding.access.lock().unwrap().as_ref()?.direct.clone()?;
         let admission = Arc::downgrade(&admission);
+        let source = self
+            .sockets
+            .iter()
+            .find(|s| s.observed.is_ipv6() == input.source.is_ipv6())?
+            .source
+            .clone();
         let remote = self.receive(input, now)?;
+        let tuple = noq::FourTuple::new(remote, source.as_ref().map(|s| s.0));
         let binding = Arc::downgrade(&binding);
-        Some((remote, move || {
-            tokio::time::Instant::now().into_std() < deadline
+        Some((tuple, move || {
+            source.as_ref().is_none_or(|(_, n)| n.upgrade().is_some())
+                && tokio::time::Instant::now().into_std() < deadline
                 && binding.upgrade().is_some_and(|b| {
                     b.access.lock().unwrap().as_ref().is_some_and(|a| {
                         admission.upgrade().is_some()
@@ -657,7 +680,11 @@ impl Probes {
         let socket = &self.sockets[path.index];
         let b: &[u8; 52] = input.bytes.as_slice().try_into().ok()?;
         let round = usize::from(b[3]);
-        if input.epoch != socket.binding.upgrade()?.epoch
+        if socket
+            .source
+            .as_ref()
+            .is_some_and(|(ip, _)| input.destination != Some(*ip))
+            || input.epoch != socket.binding.upgrade()?.epoch
             || b[0] != 0x20
             || b[1] > 1
             || b[2] != family(path.remote)

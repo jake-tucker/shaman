@@ -133,17 +133,17 @@ impl ClientMultipathHandle {
     /// The driver rechecks demand in the same turn as bilateral promotion.
     pub(crate) async fn punch(
         &self,
-        remote: std::net::SocketAddr,
+        tuple: noq::FourTuple,
         guard: PunchGuard,
     ) -> Result<PathId, MultipathError> {
-        let route = RouteDescriptor::from_remote(RouteOwner::PunchedDirect, remote);
+        let route = RouteDescriptor::new(RouteOwner::PunchedDirect, tuple);
         let (id, _) = self.open_route(route, true, false, Some(guard)).await?;
         self.wait_validated_both_ends(id).await
     }
 
     #[cfg(feature = "test-support")]
     pub async fn test_punch(&self, remote: std::net::SocketAddr) -> Result<PathId, MultipathError> {
-        self.punch(remote, Box::new(|| true)).await
+        self.punch(remote.into(), Box::new(|| true)).await
     }
 
     async fn open_route(

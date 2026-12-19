@@ -20,6 +20,7 @@ h3 = { version = "=0.0.9", default-features = false }
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
+if-addrs = "0.15.0"
 noq = { version = "=1.7.0", default-features = false, features = ["runtime-tokio", "ring", "bloom"] }
 noq-proto = { version = "=1.7.0", default-features = false, features = ["ring", "bloom"] }
 ring = "0.17.14"
