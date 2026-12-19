@@ -1,5 +1,6 @@
 //! One live HTTP/3 subscription across independently negotiated legs.
 use super::*;
+use shaman_pairing::RelayStandby;
 use shaman_pairing::relay::{PacketDialer, PacketLeg, PacketPort};
 use shaman_quic::packet::shared::{Port, RelayPort, SharedSockets};
 use shaman_relay_protocol::v3::{FULL_UDP_LEN, UDP_DATA};
@@ -515,9 +516,8 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         relay: Some(fixture.address.clone()),
         ways: super::packet_application::test_joins(&peer),
         server: harness.server_pin,
-        proactive_standby: true,
         upgrades: false,
-        viewing: false,
+        standby: RelayStandby::Disabled,
         foreground: true,
         network: 1,
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -858,9 +858,8 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
         relay: Some(fixture.address.clone()),
         ways: super::packet_application::test_joins(peer),
         server: harness.server_pin,
-        proactive_standby: true,
         upgrades: true,
-        viewing: true,
+        standby: RelayStandby::Proactive,
         foreground: true,
         network: 1,
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -917,9 +916,8 @@ async fn check_resume(pair: AutomaticPair<'_>) {
         relay: Some(fixture.address.clone()),
         ways: super::packet_application::test_joins(peer),
         server: harness.server_pin,
-        proactive_standby: true,
         upgrades: false,
-        viewing: false,
+        standby: RelayStandby::Disabled,
         foreground: true,
         network: 1,
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),

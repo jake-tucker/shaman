@@ -96,9 +96,15 @@ impl DirectH3Carrier {
         packet: Option<crate::packet::PacketPath>,
     ) -> Arc<Self> {
         let (demand, rx) = tokio::sync::watch::channel(None);
+        let (traversal_demand, upgrades) = tokio::sync::watch::channel(None);
         let mut viewing = tokio::task::JoinSet::new();
         if let Some(paths) = conn.paths() {
-            viewing.spawn(crate::packet::follow_viewing(paths.clone(), rx, packet));
+            viewing.spawn(crate::packet::follow_viewing(
+                paths.clone(),
+                rx,
+                upgrades,
+                packet,
+            ));
         }
         Arc::new(Self {
             conn,
@@ -106,7 +112,7 @@ impl DirectH3Carrier {
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
             _viewing: viewing,
-            traversal_demand: tokio::sync::watch::Sender::new(None),
+            traversal_demand,
             traversal: Default::default(),
             demand,
         })
@@ -244,7 +250,7 @@ impl CustomCarrier for DirectH3Carrier {
                 && old.foreground == demand.foreground
                 && old.upgrades == demand.upgrades
             {
-                if old.viewing == demand.viewing && old.proactive_standby == demand.proactive_standby {
+                if old.standby == demand.standby {
                     return false;
                 }
                 *current = Some(demand);
@@ -256,8 +262,8 @@ impl CustomCarrier for DirectH3Carrier {
             if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
                 paths.refresh_ports(demand.foreground, changed);
             }
-            shaman_pairing::traversal_event!("client demand server={} network={} foreground={} upgrades={} viewing={} relay={} changed_network={changed}",
-                demand.server.short_hex(),demand.network,demand.foreground,demand.upgrades,demand.viewing,demand.relay.is_some());
+            shaman_pairing::traversal_event!("client demand server={} network={} foreground={} upgrades={} standby={:?} relay={} changed_network={changed}",
+                demand.server.short_hex(),demand.network,demand.foreground,demand.upgrades,demand.standby,demand.relay.is_some());
             self.traversal_demand.send_replace(Some(demand.clone()));
             *current = Some(demand);
             true

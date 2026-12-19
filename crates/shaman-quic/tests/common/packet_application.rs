@@ -1,5 +1,6 @@
 //! Real, isolated two-WebSocket relay and the ordinary pairing application.
 use super::*;
+use shaman_pairing::RelayStandby;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn packet_pairing_enrolment_health_and_stream_handoff() {
     timeout(
@@ -352,9 +353,8 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
             relay: Some(address.clone()),
             ways: joins.clone(),
             server: harness.server_pin,
-            proactive_standby: false,
+            standby: RelayStandby::RetainExisting,
             upgrades: true,
-            viewing: true,
             foreground: true,
             network: 1,
             changes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -524,7 +524,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
                         .is_some()
                 );
                 demand.upgrades = false;
-                demand.viewing = false;
+                demand.standby = RelayStandby::Disabled;
                 carrier.set_packet_demand(demand);
             }
             assert!(matches!(
@@ -632,7 +632,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
         // Traversal above used the existing primary without standby rights.
         // Now exercise a phone preparing new backups after each release.
-        demand.proactive_standby = true;
+        demand.standby = RelayStandby::Proactive;
         let mut lease = a;
         // Foreground idle and Low Data Mode both withdraw viewing demand.
         for (foreground, viewing, login) in [
@@ -642,7 +642,11 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         ] {
             carrier.set_packet_demand(PacketDemand {
                 foreground,
-                viewing,
+                standby: if viewing {
+                    RelayStandby::Proactive
+                } else {
+                    RelayStandby::Disabled
+                },
                 relay: login.then(|| address.clone()),
                 ..demand.clone()
             });
@@ -755,6 +759,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     let c = client.local_addr().unwrap();
     let s = target.addr;
     let (forwarding, enabled) = tokio::sync::watch::channel(true);
+    let (hold, mut held) = tokio::sync::watch::channel(false);
     let forward = tokio::spawn(async move {
         let mut buf = [0; 1500];
         loop {
@@ -762,6 +767,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
             if !*enabled.borrow() {
                 continue;
             }
+            held.wait_for(|blocked| !blocked).await.unwrap();
             udp.send_to(&buf[..n], if addr == c { s } else { c })
                 .await
                 .unwrap();
@@ -834,9 +840,8 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         relay: Some(address.clone()),
         ways: joins.clone(),
         server: harness.server_pin,
-        proactive_standby: true,
         upgrades: true,
-        viewing: true,
+        standby: RelayStandby::Proactive,
         foreground: true,
         network: 1,
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -844,7 +849,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     check_traversal_demand(&probe, &demand, &_client_port).await;
     let before = joins.attempts.load(Ordering::Relaxed);
     carrier.set_packet_demand(PacketDemand {
-        viewing: false,
+        standby: RelayStandby::Disabled,
         ..demand.clone()
     });
     tokio::task::yield_now().await;
@@ -930,7 +935,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     drop_primary.send(()).unwrap();
     blocked.await.unwrap();
     carrier.set_packet_demand(PacketDemand {
-        viewing: false,
+        standby: RelayStandby::Disabled,
         ..demand.clone()
     });
     sleep(Duration::from_millis(20)).await;
@@ -956,10 +961,57 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         H3HealthCheckOutcome::Compatible(_)
     ));
     carrier.set_packet_demand(demand.clone());
+    // Wait for the coordinator to own the switch, with direct proof still
+    // unavailable. Withdrawing upgrade permission must cancel that work.
+    let revalidating = async || {
+        paths
+            .handle
+            .snapshot()
+            .await
+            .unwrap()
+            .routes
+            .iter()
+            .any(|route| {
+                route.owner.is_direct() && route.role == shaman_quic::PathRole::Revalidating
+            })
+    };
+    demand.network += 1;
+    carrier.set_packet_demand(demand.clone());
+    while !revalidating().await {
+        sleep(Duration::from_millis(2)).await;
+    }
+    carrier.set_packet_demand(PacketDemand {
+        upgrades: false,
+        standby: RelayStandby::Disabled,
+        ..demand.clone()
+    });
+    timeout(Duration::from_millis(120), async {
+        while revalidating().await {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("cancel switch-back before the validation timeout");
+    assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
+
+    // On the next network, hold the proof until the reader has left
+    // and returned. Navigation must not discard this network's switch.
     let available = std::time::Instant::now();
+    hold.send_replace(true);
     forwarding.send_replace(true);
     demand.network += 1;
     carrier.set_packet_demand(demand.clone());
+    while !revalidating().await {
+        sleep(Duration::from_millis(2)).await;
+    }
+    carrier.set_packet_demand(PacketDemand {
+        standby: RelayStandby::Disabled,
+        ..demand.clone()
+    });
+    sleep(Duration::from_millis(45)).await;
+    assert!(revalidating().await, "listing still wants the direct path");
+    carrier.set_packet_demand(demand.clone());
+    hold.send_replace(false);
     while server.snapshot().await.unwrap().active_primary != Some(noq::PathId::ZERO)
         || !carrier.has_validated_backup()
     {
@@ -1109,7 +1161,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         (tasks, owner, reflection)
     };
     carrier.set_packet_demand(PacketDemand {
-        viewing: false,
+        standby: RelayStandby::Disabled,
         ..demand.clone()
     });
     while carrier.has_validated_backup() {
@@ -1294,7 +1346,11 @@ async fn check_traversal_demand(
     let report = |network| {
         carrier.set_packet_demand(shaman_pairing::PacketDemand {
             upgrades: !device.is_low_data_mode(),
-            viewing: device.wants_backup("desk", true),
+            standby: if device.wants_backup("desk", true) {
+                RelayStandby::Proactive
+            } else {
+                RelayStandby::Disabled
+            },
             foreground: !device.is_backgrounded(),
             network,
             ..demand.clone()

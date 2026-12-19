@@ -337,6 +337,7 @@ impl ClientMultipathHandle {
 }
 
 struct PendingRevalidation {
+    previous_role: PathRole,
     baseline_responses: u64,
     started_at: Instant,
     waiters: Vec<oneshot::Sender<Result<PathId, MultipathError>>>,
@@ -967,6 +968,27 @@ impl ClientMultipathDriver {
         Ok(path_id)
     }
 
+    // Dropping a caller after enqueue closes only its reply channel.
+    // Discard a switch once no caller still wants it, including before
+    // another network can join a previous network's proof.
+    fn discard_abandoned_switch(&mut self, path_id: PathId) {
+        let Some(entry) = self.routes.get_mut(&path_id) else {
+            return;
+        };
+        if let Some(pending) = &mut entry.revalidation {
+            pending.waiters.retain(|reply| !reply.is_closed());
+            if pending.waiters.is_empty() {
+                if let Some(path) = self.conn.path(path_id) {
+                    let _ = path.cancel_probe();
+                }
+                if entry.meta.role == PathRole::Revalidating {
+                    entry.meta.role = pending.previous_role;
+                }
+                entry.revalidation = None;
+            }
+        }
+    }
+
     fn handle_revalidate_and_switch_back(
         &mut self,
         route_id: RouteId,
@@ -980,6 +1002,10 @@ impl ClientMultipathDriver {
             let _ = reply.send(Err(MultipathError::UnknownRoute(route_id.to_string())));
             return;
         };
+        if reply.is_closed() {
+            return;
+        }
+        self.discard_abandoned_switch(path_id);
         let Some(entry) = self.routes.get(&path_id) else {
             let _ = reply.send(Err(MultipathError::UnknownRoute(route_id.to_string())));
             return;
@@ -1018,11 +1044,13 @@ impl ClientMultipathDriver {
 
         let now = Instant::now();
         if let Some(entry) = self.routes.get_mut(&path_id) {
+            let previous_role = entry.meta.role;
             entry.meta.role = PathRole::Revalidating;
             match entry.revalidation.as_mut() {
                 Some(existing) => existing.waiters.push(reply),
                 None => {
                     entry.revalidation = Some(PendingRevalidation {
+                        previous_role,
                         baseline_responses,
                         started_at: now,
                         waiters: vec![reply],
@@ -1525,6 +1553,7 @@ impl ClientMultipathDriver {
             .collect();
 
         for pid in revalidating {
+            self.discard_abandoned_switch(pid);
             let progress = self.conn.path_progress(pid);
             let mut succeeded = false;
             let mut expired = false;

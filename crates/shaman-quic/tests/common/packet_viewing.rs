@@ -509,7 +509,7 @@ impl CustomCarrier for StreamCarrier {
     }
 
     fn set_packet_demand(&self, report: shaman_pairing::PacketDemand) {
-        assert!(!report.viewing);
+        assert_eq!(report.standby, shaman_pairing::RelayStandby::Disabled);
         self.upgrades
             .store(report.upgrades && report.foreground, Ordering::Release);
     }
@@ -664,7 +664,7 @@ async fn loopback_apps_share_upgrades_independently_of_session_streams() {
             .get(format!("{}/v1/events", descriptor.base_url))
             .bearer_auth(&descriptor.token);
         if app {
-            req = req.header("x-shaman-app", "1");
+            req = req.header(shaman_protocol::APP_EVENTS_HEADER, "1");
         }
         req.send().await.unwrap().error_for_status().unwrap()
     };

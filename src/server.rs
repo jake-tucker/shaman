@@ -3505,7 +3505,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
     };
 
     let app = headers
-        .get("x-shaman-app")
+        .get(crate::protocol::APP_EVENTS_HEADER)
         .is_some_and(|value| value == "1")
         .then(|| state.serving.redeemer().open_app(state.relays.subscribe()));
     Sse::new(

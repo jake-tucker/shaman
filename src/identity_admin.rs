@@ -595,18 +595,19 @@ impl IdentityAdmin {
             .await?;
         let warning = replacement.warning().map(str::to_owned);
         let mut pause = inner.serving.pause_for_identity().await;
-        let (remote_withdrawals_attempted, relay_forgets_attempted) =
+        let (remote_withdrawals_attempted, relay_forgets_attempted, _withdrawing) =
             if inner.run.settings.is_some() {
                 let budget = inner.run.forget_budget;
-                tokio::join!(
+                let ((count, guard), logins) = tokio::join!(
                     inner
                         .serving
                         .redeemer()
                         .ask_every_remote_to_withdraw(budget),
                     inner.relays.ask_every_relay_to_forget(budget),
-                )
+                );
+                (count, logins, Some(guard))
             } else {
-                (0, 0)
+                (0, 0, None)
             };
         let ended = match self.end_everything(&mut pause).await {
             Ok(ended) => ended,

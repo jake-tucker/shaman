@@ -177,7 +177,8 @@ impl TestH2Server {
 // ---------------------------------------------------------------------------
 
 struct MockQuicCarrier {
-    viewing: Arc<AtomicBool>,
+    upgrades: Arc<AtomicBool>,
+    relay_permitted: AtomicBool,
     kind: CarrierKind,
     closed: AtomicBool,
     give_up_called: Arc<AtomicBool>,
@@ -191,7 +192,8 @@ impl MockQuicCarrier {
         let reqs = Arc::new(AtomicUsize::new(0));
         (
             Arc::new(Self {
-                viewing: Arc::default(),
+                upgrades: Arc::default(),
+                relay_permitted: AtomicBool::default(),
                 kind: CarrierKind::Http3DirectQuic,
                 closed: AtomicBool::new(false),
                 give_up_called: Arc::clone(&give_up),
@@ -206,7 +208,9 @@ impl MockQuicCarrier {
 
 impl CustomCarrier for MockQuicCarrier {
     fn set_packet_demand(&self, demand: shaman_pairing::PacketDemand) {
-        self.viewing.store(
+        self.relay_permitted
+            .store(demand.relay.is_some(), Ordering::Release);
+        self.upgrades.store(
             demand.upgrades && demand.foreground && demand.relay.is_some(),
             Ordering::Release,
         );
@@ -227,6 +231,9 @@ impl CustomCarrier for MockQuicCarrier {
         let path = request.uri().path().to_owned();
         if path != "/health" {
             self.requests_received.fetch_add(1, Ordering::AcqRel);
+        }
+        if path == shaman_pairing::PAIRING_WITHDRAWAL_PATH {
+            return Box::pin(std::future::pending());
         }
         let tag = self.tag;
         Box::pin(async move {
@@ -801,7 +808,7 @@ async fn quic_starts_immediately_tcp_after_head_start_and_earlier_on_quic_failur
 }
 
 struct SlowPacketDialer {
-    viewing: Arc<AtomicBool>,
+    upgrades: Arc<AtomicBool>,
     attempts: AtomicUsize,
     stall: bool,
     relay: Arc<FakeRelayWays>,
@@ -814,7 +821,7 @@ impl DirectQuicDialer for SlowPacketDialer {
         request: shaman_pairing::direct_quic::PacketQuicDialRequest,
     ) -> BoxFuture<'static, Option<DirectQuicDialSuccess>> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
-        let viewing = self.viewing.clone();
+        let upgrades = self.upgrades.clone();
         let stall = self.stall;
         let relay = self.relay.clone();
         let server = self.server.identity().clone();
@@ -825,7 +832,7 @@ impl DirectQuicDialer for SlowPacketDialer {
                 std::future::pending::<()>().await;
             }
             let (mut carrier, _, _) = MockQuicCarrier::new("relay");
-            Arc::get_mut(&mut carrier).unwrap().viewing = viewing;
+            Arc::get_mut(&mut carrier).unwrap().upgrades = upgrades;
             Arc::get_mut(&mut carrier).unwrap().kind = CarrierKind::Http3Relay;
             Some(DirectQuicDialSuccess {
                 carrier,
@@ -887,7 +894,7 @@ async fn race_slow_packet_join(stall: bool) -> RelayRace {
     let mut dialer = base_dialer(
         server.fingerprint(),
         DirectQuicConfig::with_dialer(Arc::new(SlowPacketDialer {
-            viewing: Arc::default(),
+            upgrades: Arc::default(),
             stall,
             attempts: AtomicUsize::new(0),
             relay: relay.clone(),
@@ -930,20 +937,20 @@ async fn race_slow_packet_join(stall: bool) -> RelayRace {
 
 #[tokio::test]
 async fn foreground_listing_allows_one_authenticated_packet_upgrade() {
-    check_viewed_relay_upgrade(UpgradeCase::Succeeds).await;
+    check_phone_relay_upgrade(UpgradeCase::Succeeds).await;
 }
 
 #[tokio::test]
 async fn stalled_packet_upgrade_leaves_byte_relay_standing_without_redialling() {
-    check_viewed_relay_upgrade(UpgradeCase::Stalls).await;
+    check_phone_relay_upgrade(UpgradeCase::Stalls).await;
 }
 
 #[tokio::test]
 async fn backgrounding_cancels_a_pending_packet_upgrade() {
-    check_viewed_relay_upgrade(UpgradeCase::Background).await;
+    check_phone_relay_upgrade(UpgradeCase::Background).await;
 }
 
-struct ViewedRelay {
+struct RelayFixture {
     redeemer: Redeemer,
     client: shaman_pairing::StrongClient,
     quic: Arc<SlowPacketDialer>,
@@ -955,7 +962,7 @@ struct ViewedRelay {
     logins: watch::Sender<shaman_protocol::RelayListing>,
 }
 
-impl ViewedRelay {
+impl RelayFixture {
     async fn start(stall: bool) -> Self {
         use shaman_protocol::{Remote, RemoteStatus};
         let RelayRace {
@@ -966,7 +973,7 @@ impl ViewedRelay {
             peer,
         } = race_slow_packet_join(true).await;
         let quic = Arc::new(SlowPacketDialer {
-            viewing: Arc::default(),
+            upgrades: Arc::default(),
             attempts: AtomicUsize::new(0),
             stall,
             relay: relay.clone(),
@@ -1038,7 +1045,7 @@ impl ViewedRelay {
 
     fn direct_carrier(&self) -> (shaman_pairing::Carrier, Arc<AtomicBool>) {
         let (transport, _, _) = MockQuicCarrier::new("direct");
-        let viewing = transport.viewing.clone();
+        let upgrades = transport.upgrades.clone();
         let facts = AuthenticatedServerConnection::from_verified_identity(
             self.server.identity().clone(),
             &self.server.fingerprint(),
@@ -1046,7 +1053,7 @@ impl ViewedRelay {
         .unwrap();
         (
             shaman_pairing::Carrier::from_custom(transport, facts),
-            viewing,
+            upgrades,
         )
     }
 
@@ -1056,8 +1063,54 @@ impl ViewedRelay {
 }
 
 #[tokio::test]
+async fn pending_withdrawals_pause_upgrades_without_cutting_the_authenticated_relay() {
+    let fixture = RelayFixture::start(false).await;
+    let (mut transport, _, received) = MockQuicCarrier::new("relay");
+    Arc::get_mut(&mut transport).unwrap().kind = CarrierKind::Http3Relay;
+    let facts = AuthenticatedServerConnection::from_verified_identity(
+        fixture.server.identity().clone(),
+        &fixture.server.fingerprint(),
+    )
+    .unwrap();
+    fixture
+        .client
+        .install_replaced_winner(shaman_pairing::StagedDialWinner {
+            way: StagedWay::Relay(fixture.relay.relay_url.clone()),
+            resolved_address: None,
+            lan_candidate: None,
+            carrier: shaman_pairing::Carrier::from_custom(transport.clone(), facts),
+        });
+    let _app = fixture.app();
+    wait_for_upgrades(&transport.upgrades).await;
+    let mut one = Box::pin(fixture.redeemer.remove_remote("desk"));
+    assert!(futures_util::poll!(&mut one).is_pending());
+    tokio::time::timeout(Duration::from_millis(250), async {
+        while transport.upgrades.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("withdrawal should stop upgrades before its response");
+    assert!(transport.relay_permitted.load(Ordering::Acquire));
+    assert_eq!(received.load(Ordering::Acquire), 1);
+
+    let mut all = Box::pin(
+        fixture
+            .redeemer
+            .ask_every_remote_to_withdraw(Duration::from_millis(500)),
+    );
+    assert!(futures_util::poll!(&mut all).is_pending());
+    drop(one);
+    tokio::task::yield_now().await;
+    assert!(!transport.upgrades.load(Ordering::Acquire));
+    assert_eq!(received.load(Ordering::Acquire), 2);
+    drop(all);
+    wait_for_upgrades(&transport.upgrades).await;
+}
+
+#[tokio::test]
 async fn apps_keep_the_relay_upgrade_wanted_until_the_last_app_leaves() {
-    let fixture = ViewedRelay::start(false).await;
+    let fixture = RelayFixture::start(false).await;
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(fixture.quic.attempts.load(Ordering::Acquire), 0);
     let first = fixture.app();
@@ -1084,15 +1137,15 @@ async fn apps_keep_the_relay_upgrade_wanted_until_the_last_app_leaves() {
 
 #[tokio::test]
 async fn app_demand_follows_a_replacement_carrier() {
-    let fixture = ViewedRelay::start(false).await;
+    let fixture = RelayFixture::start(false).await;
     let first = fixture.app();
     let second = fixture.app();
     fixture.relay.byte_started.notify_one();
-    wait_for_view(&fixture.quic.viewing).await;
+    wait_for_upgrades(&fixture.quic.upgrades).await;
     drop(first);
-    assert!(fixture.quic.viewing.load(Ordering::Acquire));
+    assert!(fixture.quic.upgrades.load(Ordering::Acquire));
     drop(second);
-    assert!(!fixture.quic.viewing.load(Ordering::Acquire));
+    assert!(!fixture.quic.upgrades.load(Ordering::Acquire));
     assert_eq!(
         fixture
             .client
@@ -1104,9 +1157,9 @@ async fn app_demand_follows_a_replacement_carrier() {
 
 #[tokio::test]
 async fn app_demand_reaches_a_newly_installed_lan_carrier() {
-    let fixture = ViewedRelay::start(true).await;
+    let fixture = RelayFixture::start(true).await;
     let app = fixture.app();
-    let (carrier, viewing) = fixture.direct_carrier();
+    let (carrier, upgrades) = fixture.direct_carrier();
     fixture.client.install_standing_lan(
         shaman_pairing::DiscoveryCandidateKey::new(
             1,
@@ -1115,16 +1168,16 @@ async fn app_demand_reaches_a_newly_installed_lan_carrier() {
         ),
         carrier,
     );
-    wait_for_view(&viewing).await;
+    wait_for_upgrades(&upgrades).await;
     drop(app);
-    assert!(!viewing.load(Ordering::Acquire));
+    assert!(!upgrades.load(Ordering::Acquire));
 }
 
 #[tokio::test]
 async fn app_demand_reaches_a_winner_installed_after_health() {
-    let fixture = ViewedRelay::start(true).await;
+    let fixture = RelayFixture::start(true).await;
     let app = fixture.app();
-    let (carrier, viewing) = fixture.direct_carrier();
+    let (carrier, upgrades) = fixture.direct_carrier();
     fixture
         .client
         .install_staged_winner(shaman_pairing::StagedDialWinner {
@@ -1133,14 +1186,14 @@ async fn app_demand_reaches_a_winner_installed_after_health() {
             lan_candidate: None,
             carrier,
         });
-    wait_for_view(&viewing).await;
+    wait_for_upgrades(&upgrades).await;
     drop(app);
-    assert!(!viewing.load(Ordering::Acquire));
+    assert!(!upgrades.load(Ordering::Acquire));
 }
 
-async fn wait_for_view(viewing: &AtomicBool) {
+async fn wait_for_upgrades(upgrades: &AtomicBool) {
     tokio::time::timeout(Duration::from_millis(500), async {
-        while !viewing.load(Ordering::Acquire) {
+        while !upgrades.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })
@@ -1154,8 +1207,8 @@ enum UpgradeCase {
     Background,
 }
 
-async fn check_viewed_relay_upgrade(case: UpgradeCase) {
-    let ViewedRelay {
+async fn check_phone_relay_upgrade(case: UpgradeCase) {
+    let RelayFixture {
         redeemer,
         client,
         quic,
@@ -1165,18 +1218,19 @@ async fn check_viewed_relay_upgrade(case: UpgradeCase) {
         server,
         _dir,
         ..
-    } = ViewedRelay::start(matches!(case, UpgradeCase::Stalls)).await;
+    } = RelayFixture::start(matches!(case, UpgradeCase::Stalls)).await;
     let origin = server.fingerprint().to_hex();
     let route = client.over(&Way::Relay(relay.relay_url.clone()));
-    let view = |fg, viewing| redeemer.update_packet_viewing("desk", &origin, fg, viewing, false);
-    view(false, true);
+    use shaman_pairing::PhonePacketDemand::{Listing, Suspended, Viewing};
+    let report = |demand| redeemer.update_phone_demand("desk", &origin, demand);
+    report(Suspended);
     redeemer.set_low_data_mode(true);
-    view(true, true);
+    report(Viewing);
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
     redeemer.set_low_data_mode(false);
-    view(true, false);
-    view(true, false);
+    report(Listing);
+    report(Listing);
     tokio::time::timeout(Duration::from_millis(500), async {
         while quic.attempts.load(Ordering::Acquire) == 0 {
             tokio::task::yield_now().await;
@@ -1186,14 +1240,14 @@ async fn check_viewed_relay_upgrade(case: UpgradeCase) {
     .expect("active HTTP/2 fallback should retry packet QUIC");
     assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
     if matches!(case, UpgradeCase::Background) {
-        view(false, false);
+        report(Suspended);
         relay.byte_started.notify_one();
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
     } else if matches!(case, UpgradeCase::Stalls) {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        view(true, false);
-        view(true, true);
+        report(Listing);
+        report(Viewing);
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
     } else {

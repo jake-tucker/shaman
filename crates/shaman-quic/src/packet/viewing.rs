@@ -1,7 +1,7 @@
 //! One owner per packet connection. A change of viewer never transfers
 //! subscription ownership. Only the multipath coordinator changes schedulers.
 use super::{ClientPaths, PacketPath};
-use shaman_pairing::{PacketDemand, Wanted};
+use shaman_pairing::{PacketDemand, RelayStandby, Wanted};
 use tokio::sync::watch;
 
 fn notify(demand: &Option<PacketDemand>) {
@@ -14,7 +14,7 @@ fn permitted(demand: &Option<PacketDemand>, addr: &str, promoted: bool) -> bool 
     let Some(demand) = demand else {
         return promoted;
     };
-    (promoted || (demand.foreground && demand.viewing))
+    (promoted || (demand.foreground && demand.standby != RelayStandby::Disabled))
         && demand.relay.as_deref() == Some(addr)
         && demand.ways.packet_login(addr)
 }
@@ -35,14 +35,20 @@ async fn prepare(paths: &ClientPaths, demand: &PacketDemand, relay: String) -> O
 pub(crate) async fn follow_viewing(
     paths: ClientPaths,
     mut demand: watch::Receiver<Option<PacketDemand>>,
+    mut upgrades: watch::Receiver<Option<PacketDemand>>,
     mut lease: Option<PacketPath>,
 ) {
     let mut observed = paths.handle.observed.clone();
     let mut network = None;
     loop {
-        let current = demand.borrow_and_update().clone();
+        let current = {
+            // The adapter publishes both reports under the demand write
+            // lock. Observe the matching upgrade generation before awaiting.
+            let report = demand.borrow_and_update();
+            upgrades.mark_unchanged();
+            report.clone()
+        };
         let promoted = observed.borrow_and_update().relay_primary;
-        let viewing = current.as_ref().is_some_and(|d| d.viewing && d.foreground);
         if lease
             .as_ref()
             .is_some_and(|path| !permitted(&current, &path.relay, promoted))
@@ -68,17 +74,18 @@ pub(crate) async fn follow_viewing(
                     .find(|r| r.owner.is_direct() && r.is_validated_permitted_survivor())
             {
                 tokio::select! {
+                    biased;
+                    changed = upgrades.changed() => if changed.is_err() { return; } else { continue; },
                     _ = paths.handle.revalidate_and_switch_back(direct.route_id) => {},
-                    changed = demand.changed() => if changed.is_err() { return; } else { continue; }
                 }
             }
         }
-        if viewing
-            && !promoted
+        if !promoted
             && lease.is_none()
             && !paths.has_validated_backup()
             && let Some(report) = &current
-            && report.proactive_standby
+            && report.foreground
+            && report.standby == RelayStandby::Proactive
             && let Some(addr) = report.relay.clone()
         {
             tokio::select! {

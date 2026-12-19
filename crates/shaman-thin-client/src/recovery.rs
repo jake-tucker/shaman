@@ -790,13 +790,15 @@ pub async fn follow_packet_viewing(
     let mut offers = redeemer.told_changes();
     loop {
         let online = *network.borrow_and_update();
-        redeemer.update_packet_viewing(
-            name,
-            origin,
-            online && !device.is_backgrounded(),
-            device.is_actively_viewing(origin),
-            device.is_low_data_mode(),
-        );
+        use shaman_pairing::PhonePacketDemand;
+        let demand = match device.viewing_mode(origin) {
+            RemoteViewingMode::Background => PhonePacketDemand::Suspended,
+            _ if !online => PhonePacketDemand::Suspended,
+            _ if device.is_low_data_mode() => PhonePacketDemand::LowData,
+            RemoteViewingMode::ForegroundIdle => PhonePacketDemand::Listing,
+            RemoteViewingMode::ActiveViewing => PhonePacketDemand::Viewing,
+        };
+        redeemer.update_phone_demand(name, origin, demand);
         let changed = tokio::select! {
             res = visibility.changed() => res,
             res = network.changed() => res,

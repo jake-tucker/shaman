@@ -88,6 +88,15 @@ pub struct CustomUnanswered {
     pub stale: bool,
 }
 
+/// What to do with a relay leg while direct QUIC carries the work.
+/// A promoted primary remains usable under every standby policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayStandby {
+    Disabled,
+    RetainExisting,
+    Proactive,
+}
+
 /// Device facts for one authenticated connection. Only a packet
 /// endpoint can act on these. A foreground listing never requests a backup.
 #[derive(Clone)]
@@ -97,10 +106,7 @@ pub struct PacketDemand {
     pub server: Fingerprint,
     /// App interest in improving a live connection, independent of standby.
     pub upgrades: bool,
-    pub viewing: bool,
-    /// May open a new speculative relay leg while direct carries the work
-    /// (phones only, ADR-0122). Independent of traversal on a live relay.
-    pub proactive_standby: bool,
+    pub standby: RelayStandby,
     pub foreground: bool,
     pub network: u64,
     pub changes: Arc<tokio::sync::watch::Sender<u64>>,

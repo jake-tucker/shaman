@@ -66,7 +66,7 @@ impl Redeemer {
                 continue;
             }
             let interested = apps.count != 0 && client.has_live_carrier();
-            self.apply_packet_viewing(
+            self.apply_packet_demand(
                 &client,
                 &remote,
                 ways,

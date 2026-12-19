@@ -97,7 +97,7 @@ pub use direct_quic::{
     BoxAnswerBody, CarrierKind, CustomCarrier, CustomUnanswered, DEFAULT_LATE_UPGRADE_TIMEOUT,
     DEFAULT_QUIC_TCP_HEAD_START, DEFAULT_UDP_SUPPRESSION_THRESHOLD, DEFAULT_UDP_SUPPRESSION_WINDOW,
     DirectQuicConfig, DirectQuicDialRequest, DirectQuicDialSuccess, DirectQuicDialer,
-    MAX_UDP_SUPPRESSION_ENTRIES, PacketDemand, QuicDialError, QuicDialFailureKind,
+    MAX_UDP_SUPPRESSION_ENTRIES, PacketDemand, QuicDialError, QuicDialFailureKind, RelayStandby,
     UdpSuppressionDecision, UdpSuppressionKey, UdpSuppressionTable,
 };
 pub use direct_resolver::{
@@ -128,8 +128,9 @@ pub use reconnect::{
 pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionCheckOrReplaceOutcome, ConnectionRecoveryOutcome,
     ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome,
-    PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks,
-    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
+    PairingUpdateApplyOutcome, PairingUpdateFence, PhonePacketDemand, REMOTES_FILE, Redeemer,
+    RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote,
+    WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{

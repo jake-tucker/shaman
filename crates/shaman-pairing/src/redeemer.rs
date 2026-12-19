@@ -16,15 +16,6 @@
 //! thin Client passes none.
 
 mod viewing;
-enum PacketInterest {
-    Local(bool),
-    Phone {
-        foreground: bool,
-        viewing: bool,
-        constrained: bool,
-    },
-}
-
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -113,30 +104,55 @@ impl PairingKey {
     }
 }
 
+/// App activity for one pairing across all phone windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhonePacketDemand {
+    Suspended,
+    LowData,
+    Listing,
+    Viewing,
+}
+
+enum PacketInterest {
+    Local(bool),
+    Phone(PhonePacketDemand),
+}
+
 /// A Remote this Server is removing, from asking it to withdraw until its
 /// record has gone, however that ends. Keyed by [`PairingKey`] with a
 /// reference count so overlapping removals or a replacement pairing cannot
 /// interfere with each other.
 struct Withdrawing<'a> {
-    withdrawing: &'a StdMutex<HashMap<PairingKey, usize>>,
+    owner: &'a Redeemer,
     key: PairingKey,
 }
 
 impl<'a> Withdrawing<'a> {
-    fn begin(withdrawing: &'a StdMutex<HashMap<PairingKey, usize>>, remote: &StoredRemote) -> Self {
+    fn begin(owner: &'a Redeemer, remote: &StoredRemote) -> Self {
         let key = PairingKey::of(remote);
-        *withdrawing
+        let mut active = owner
+            .withdrawing
             .lock()
-            .expect("withdrawing Remote lock is not poisoned")
-            .entry(key)
-            .or_default() += 1;
-        Self { withdrawing, key }
+            .expect("withdrawing Remote lock is not poisoned");
+        let count = active.entry(key).or_default();
+        *count += 1;
+        if *count == 1 {
+            drop(active);
+            if let Some(client) = owner.client_of(&remote.remote.name)
+                && client.pins(remote.server_pin, remote.generation)
+            {
+                client.cancel_relay_upgrade();
+            }
+            owner.packet_changes.send_replace(());
+        }
+        Self { owner, key }
     }
 }
 
 impl Drop for Withdrawing<'_> {
     fn drop(&mut self) {
         let mut active = self
+            .owner
             .withdrawing
             .lock()
             .expect("withdrawing Remote lock is not poisoned");
@@ -144,6 +160,10 @@ impl Drop for Withdrawing<'_> {
             *count -= 1;
             if *count == 0 {
                 active.remove(&self.key);
+                drop(active);
+                // A cancelled removal may leave this exact pairing live.
+                // Followers reread the record and current app policy.
+                self.owner.packet_changes.send_replace(());
             }
         }
     }
@@ -819,14 +839,7 @@ impl Redeemer {
 
     /// Report device facts to existing connections. An eligible byte fallback
     /// may try one packet upgrade. Never acquire a client or wake an idle remote.
-    pub fn update_packet_viewing(
-        &self,
-        name: &str,
-        origin: &str,
-        foreground: bool,
-        viewing: bool,
-        constrained: bool,
-    ) {
+    pub fn update_phone_demand(&self, name: &str, origin: &str, demand: PhonePacketDemand) {
         let (Some(client), Ok(remote), Some(ways)) = (
             self.client_of(name),
             self.stored_remote(name),
@@ -838,37 +851,37 @@ impl Redeemer {
         {
             return;
         }
-        self.apply_packet_viewing(
-            &client,
-            &remote,
-            ways,
-            PacketInterest::Phone {
-                foreground,
-                viewing,
-                constrained,
-            },
-        );
+        self.apply_packet_demand(&client, &remote, ways, PacketInterest::Phone(demand));
     }
 
-    fn apply_packet_viewing(
+    fn apply_packet_demand(
         &self,
         client: &StrongClient,
         remote: &StoredRemote,
         ways: &Arc<dyn crate::RelayWays>,
         interest: PacketInterest,
     ) {
-        let (foreground, upgrades, viewing) = match interest {
-            PacketInterest::Local(open) => (true, open, false),
-            PacketInterest::Phone {
-                foreground,
-                viewing,
-                constrained,
-            } => (foreground, !constrained, viewing),
-        };
-        let foreground = foreground && !self.is_backgrounded();
-        let upgrades = foreground && upgrades && !self.is_low_data_mode();
-        let relay = if self.is_withdrawing(remote) || remote.remote.status == RemoteStatus::Revoked
-        {
+        let foreground = !matches!(
+            interest,
+            PacketInterest::Phone(PhonePacketDemand::Suspended)
+        ) && !self.is_backgrounded();
+        let requested = matches!(
+            interest,
+            PacketInterest::Local(true)
+                | PacketInterest::Phone(PhonePacketDemand::Listing | PhonePacketDemand::Viewing)
+        );
+        // Withdrawal still needs the authenticated primary, even though
+        // speculative work must stop before the peer answers.
+        let paired = !matches!(
+            self.current_pairing_status(remote),
+            None | Some(RemoteStatus::Revoked)
+        );
+        let upgrades = foreground
+            && requested
+            && paired
+            && !self.is_low_data_mode()
+            && !self.is_withdrawing(remote);
+        let relay = if !paired {
             None
         } else {
             remote.remote.ways.iter().find_map(|way| match way {
@@ -881,9 +894,14 @@ impl Redeemer {
                 relay,
                 ways: ways.clone(),
                 server: remote.server_pin,
-                proactive_standby: upgrades && viewing,
+                standby: if upgrades
+                    && matches!(interest, PacketInterest::Phone(PhonePacketDemand::Viewing))
+                {
+                    crate::RelayStandby::Proactive
+                } else {
+                    crate::RelayStandby::Disabled
+                },
                 upgrades,
-                viewing: upgrades && viewing,
                 foreground,
                 network: self.network_generation(),
                 changes: self.connectivity_changes.clone(),
@@ -4133,7 +4151,7 @@ impl Redeemer {
         name: &str,
     ) -> std::result::Result<RemoteRemoval, PairingFailure> {
         let remote = self.stored_remote(name)?;
-        let _withdrawing = Withdrawing::begin(&self.withdrawing, &remote);
+        let _withdrawing = Withdrawing::begin(self, &remote);
         let acknowledged = self.ask_remote_to_withdraw(&remote).await;
         self.delete_remote(name)?;
         if acknowledged {
@@ -4149,8 +4167,12 @@ impl Redeemer {
     /// of this Server, all at once and all within `budget`, as a Server
     /// about to give up its identity key does while the Pairings that
     /// authenticate the asking still stand. Nothing here changes, whatever
-    /// they answer. Answers how many were asked.
-    pub async fn ask_every_remote_to_withdraw(&self, budget: tokio::time::Duration) -> usize {
+    /// they answer. Keep the returned guard through local removal, even
+    /// if the relay logins take longer to withdraw than the pairings.
+    pub async fn ask_every_remote_to_withdraw(
+        &self,
+        budget: tokio::time::Duration,
+    ) -> (usize, impl Drop + '_) {
         let remotes = self
             .remotes
             .read()
@@ -4159,9 +4181,9 @@ impl Redeemer {
             .filter(|stored| !stored.uncommitted)
             .cloned()
             .collect::<Vec<_>>();
-        let _withdrawing = remotes
+        let withdrawing = remotes
             .iter()
-            .map(|remote| Withdrawing::begin(&self.withdrawing, remote))
+            .map(|remote| Withdrawing::begin(self, remote))
             .collect::<Vec<_>>();
         let asking = futures_util::future::join_all(
             remotes
@@ -4169,7 +4191,7 @@ impl Redeemer {
                 .map(|remote| self.ask_remote_to_withdraw(remote)),
         );
         let _ = tokio::time::timeout(budget, asking).await;
-        remotes.len()
+        (remotes.len(), withdrawing)
     }
 
     /// Forgets every Remote here, asking nothing of any, as a Server giving

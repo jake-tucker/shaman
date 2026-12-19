@@ -21,7 +21,7 @@ pub(super) async fn open(
 ) -> reqwest::Result<reqwest::Response> {
     let mut request = http.get(format!("{}/v1/events", descriptor.base_url));
     if app {
-        request = request.header("x-shaman-app", "1");
+        request = request.header(crate::protocol::APP_EVENTS_HEADER, "1");
     }
     request
         .bearer_auth(&descriptor.token)

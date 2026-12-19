@@ -134,7 +134,7 @@ async fn attach(config: &ManagedClientConfig, registration: Registration) -> Res
     let http = crate::loopback_http_client();
     let stream = tokio::time::timeout(
         config.health_check_timeout,
-        event_stream::open(&http, &descriptor, false),
+        event_stream::open(&http, &descriptor, config.app),
     )
     .await
     .map_err(|_| anyhow!("the server's event stream did not open"))?
@@ -142,7 +142,10 @@ async fn attach(config: &ManagedClientConfig, registration: Registration) -> Res
     let (events_tx, events) = mpsc::channel(32);
     let instance_id = descriptor.identity.instance_id;
     tokio::spawn(async move {
-        let _ = event_stream::consume(stream, &events_tx, instance_id).await;
+        tokio::select! {
+            _ = events_tx.closed() => {},
+            _ = event_stream::consume(stream, &events_tx, instance_id) => {},
+        }
     });
     let (descriptor_tx, descriptor) = watch::channel(descriptor);
     let client = client_of(

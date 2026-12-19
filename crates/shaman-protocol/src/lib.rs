@@ -201,6 +201,10 @@ pub use standing::{SessionStanding, StandingReading, Waiting};
 pub use usage_metrics::*;
 pub use visual_preview::*;
 pub use workflows::*;
+
+/// Set to "1" on an authenticated local event stream held by an open app.
+pub const APP_EVENTS_HEADER: &str = "x-shaman-app";
+
 /// The response header naming a [`SessionError`]'s code beside its body, so
 /// an answer that carries no body, such as one to a `HEAD`, still says why it
 /// was refused.
