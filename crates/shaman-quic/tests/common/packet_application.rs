@@ -2,18 +2,24 @@
 use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn packet_pairing_enrolment_health_and_stream_handoff() {
-    timeout(Duration::from_secs(20), packet_application(false, None))
-        .await
-        .unwrap();
+    timeout(
+        Duration::from_secs(20),
+        packet_application(PacketCase::Handoff, None),
+    )
+    .await
+    .unwrap();
 }
 
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_shutdown() {
     shaman_pairing::traversal::enable_history();
-    timeout(Duration::from_secs(12), packet_application(true, None))
-        .await
-        .unwrap();
+    timeout(
+        Duration::from_secs(12),
+        packet_application(PacketCase::Retry, None),
+    )
+    .await
+    .unwrap();
     let trace = shaman_thin_client::traversal_diagnostics();
     for event in [
         "client probe offer ipv4=Some(127.0.0.1:",
@@ -51,7 +57,7 @@ async fn linux_nat_stream_handoffs() {
         eprintln!("network {case}");
         timeout(
             Duration::from_secs(30),
-            packet_application(false, Some((case, expected))),
+            packet_application(PacketCase::Handoff, Some((case, expected))),
         )
         .await
         .unwrap();
@@ -62,7 +68,106 @@ async fn linux_nat_stream_handoffs() {
         .unwrap();
 }
 
-async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) {
+#[derive(Clone, Copy, PartialEq)]
+enum PacketCase {
+    Handoff,
+    #[cfg(feature = "test-support")]
+    Retry,
+    Denied,
+    Exchange,
+    #[cfg(feature = "test-support")]
+    Superseded,
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_traversal_stops_when_client_policy_denies_the_answer() {
+    timeout(TEST_TIMEOUT, packet_application(PacketCase::Denied, None))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_traversal_retries_transient_http_failures_with_fresh_offers() {
+    timeout(TEST_TIMEOUT, packet_application(PacketCase::Exchange, None))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_traversal_reassesses_supersession_immediately_only_once() {
+    timeout(
+        TEST_TIMEOUT,
+        packet_application(PacketCase::Superseded, None),
+    )
+    .await
+    .unwrap();
+}
+
+// Inject HTTP failures only after enrolment and the initial authenticated health.
+struct ProbeFaults {
+    seam: ServingTransportSeam,
+    step: Arc<AtomicUsize>,
+}
+
+impl H3PairingBinder for ProbeFaults {
+    type Service = MapRequestBody<axum::Router, fn(H3RequestBody) -> AxumBody>;
+    type ResBody = AxumBody;
+
+    fn bind_peer(&self, facts: CompletedQuicPeerFacts) -> H3BoundPeerService<Self::Service> {
+        use axum::response::IntoResponse;
+        let verified = VerifiedPeerFacts::new(
+            facts.peer_identity().clone(),
+            facts.enrollment_token().cloned(),
+            false,
+        );
+        let (router, cut, activity) = self.seam.bind_connection(verified).into_parts();
+        let step = self.step.clone();
+        let offers = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let layer = axum::middleware::from_fn(
+            move |req: Request<AxumBody>, next: axum::middleware::Next| {
+                let step = step.clone();
+                let offers = offers.clone();
+                async move {
+                    if req.uri().path() == "/health"
+                        && step
+                            .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if req.uri().path() == shaman_pairing::probes::PATH {
+                        let body = axum::body::to_bytes(
+                            req.into_body(),
+                            shaman_pairing::probes::MAX_BYTES,
+                        )
+                        .await
+                        .unwrap();
+                        let offer: shaman_pairing::probes::ProbeOffer =
+                            serde_json::from_slice(&body).unwrap();
+                        assert!(offers.lock().unwrap().insert(offer.attempt));
+                        return match step.fetch_add(1, Ordering::SeqCst) {
+                            2 => StatusCode::BAD_REQUEST,
+                            3 => StatusCode::SERVICE_UNAVAILABLE,
+                            _ => StatusCode::FORBIDDEN,
+                        }
+                        .into_response();
+                    }
+                    next.run(req).await
+                }
+            },
+        );
+        H3BoundPeerService::new(
+            MapRequestBody::new(router.layer(layer), AxumBody::new),
+            Box::pin(async move { cut.revoked().await }),
+            Box::new(activity),
+        )
+    }
+}
+
+async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     use super::packet_fixture::PacketFixture;
     use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
     use shaman_quic::{MultipathConfig, packet::shared::SharedSockets};
@@ -106,20 +211,28 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
     server_port.set_direct(true);
     let (binder, cut_listener) = harness.seam.multipath_h3_binder();
     let admission = harness.seam.handshake_admission();
-    let handle = H3PairingServer::start(
-        server,
-        tls,
-        admission.clone(),
-        Arc::new(binder),
-        H3PairingServerConfig::default().with_packet_routes(serving.clone()),
-    )
+    let step = Arc::new(AtomicUsize::new(0));
+    let config = H3PairingServerConfig::default().with_packet_routes(serving.clone());
+    let handle = if case == PacketCase::Exchange {
+        let faults = ProbeFaults {
+            seam: harness.seam.clone(),
+            step: step.clone(),
+        };
+        H3PairingServer::start(server, tls, admission.clone(), Arc::new(faults), config)
+    } else {
+        H3PairingServer::start(server, tls, admission.clone(), Arc::new(binder), config)
+    }
     .unwrap();
     let (client, calling, _client_port) = clients
         .open_with_config(
             std::net::UdpSocket::bind(loopback_v4()).unwrap(),
             None,
             None,
-            |_, addr| addr.ip().is_loopback(),
+            move |kind, addr| {
+                addr.ip().is_loopback()
+                    && (case != PacketCase::Denied
+                        || kind != shaman_quic::packet::shared::Kind::Quic)
+            },
             mp,
         )
         .unwrap();
@@ -229,7 +342,7 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         .unwrap();
     assert_eq!(health.protocol_version, PROTOCOL_VERSION);
     #[cfg(feature = "test-support")]
-    if _relay_start {
+    if case != PacketCase::Handoff {
         use shaman_pairing::{CustomCarrier, PacketDemand, TransportFeature, TransportSupport};
         use shaman_quic::packet::shared::probes::ProbeTimings;
         let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), b);
@@ -283,6 +396,145 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
             assert!(probes.stage_test_loopback(&_client_port, std::time::Instant::now()));
             probes
         };
+        if case != PacketCase::Retry {
+            harness
+                .seam
+                .set_staged_transport_support(TransportSupport::from_features([
+                    TransportFeature::DirectProbes,
+                ]));
+            step.store(1, Ordering::SeqCst);
+            let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            assert!(carrier.start_traversal(
+                ProbeTimings {
+                    exchange_retry: Duration::from_millis(80),
+                    readiness_retry: Duration::from_millis(600),
+                    ..timing
+                },
+                move |_| {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    tx.send(send).unwrap();
+                    async move { receive.await.ok() }
+                }
+            ));
+            if case == PacketCase::Exchange {
+                for expected in 1..=4 {
+                    let send = timeout(Duration::from_millis(500), attempts.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(step.load(Ordering::SeqCst), expected);
+                    let (client, inbox) = tokio::sync::mpsc::channel(1);
+                    assert!(send.send((prepare(), inbox)).is_ok());
+                    client.closed().await;
+                    if expected < 4 {
+                        assert!(
+                            timeout(Duration::from_millis(25), attempts.recv())
+                                .await
+                                .is_err()
+                        );
+                    }
+                }
+                assert!(
+                    timeout(Duration::from_millis(300), attempts.recv())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(step.load(Ordering::SeqCst), 5);
+            } else if case == PacketCase::Denied {
+                let send = attempts.recv().await.unwrap();
+                let (client, inbox) = tokio::sync::mpsc::channel(1);
+                assert!(send.send((prepare(), inbox)).is_ok());
+                // The responder sent a probe, but local policy rules out direct QUIC.
+                let mut port = _client_port;
+                timeout(Duration::from_secs(1), port.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                client.closed().await;
+                assert!(
+                    timeout(Duration::from_millis(300), attempts.recv())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                let handle = &conn.paths().unwrap().handle;
+                let mut events = handle.subscribe_events();
+                let mut port = _client_port;
+                let local = client.local_addr().unwrap();
+                let remote = target.addr;
+                for _ in 0..2 {
+                    let send = timeout(Duration::from_millis(300), attempts.recv())
+                        .await
+                        .expect("first supersession retries immediately")
+                        .unwrap();
+                    // Relay only probe packets across a fresh loopback mapping.
+                    // Hold QUIC validation open for a deterministic cancellation.
+                    let proxy = tokio::net::UdpSocket::bind(loopback_v4()).await.unwrap();
+                    let alias = proxy.local_addr().unwrap();
+                    tasks.spawn(async move {
+                        let mut buf = [0; 1500];
+                        while let Ok((len, from)) = proxy.recv_from(&mut buf).await {
+                            if len == 52 && buf[0] == 0x20 {
+                                let to = if from == local { remote } else { local };
+                                proxy.send_to(&buf[..len], to).await.unwrap();
+                            }
+                        }
+                    });
+                    let mut caller = clients
+                        .probes(peer.fingerprint(), harness.server_pin, || true)
+                        .with_timings(timing)
+                        .unwrap();
+                    let now = std::time::Instant::now();
+                    assert!(caller.stage_test_alias(&port, alias, now));
+                    {
+                        let mut responder = owner.lock().unwrap();
+                        responder.cancel();
+                        assert!(responder.stage_test_alias(&server_port, alias, now));
+                    }
+                    let (to_client, inbox) = tokio::sync::mpsc::channel(16);
+                    assert!(send.send((caller, inbox)).is_ok());
+                    loop {
+                        tokio::select! {
+                            Some(packet) = port.recv() => { let _ = to_client.try_send(packet); }
+                            Some(packet) = server_port.recv() => { let _ = to_server.try_send(packet); }
+                            event = events.recv() => {
+                                if let shaman_quic::MultipathEvent::PathOpened { route_id, owner, .. } = event.unwrap() && owner.is_punched_direct() {
+                                    handle.cancel_validation(route_id).await.unwrap();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // The responder spaces starts even across cancellation.
+                    sleep(timing.pace).await;
+                }
+                assert!(
+                    timeout(Duration::from_millis(150), attempts.recv())
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    timeout(Duration::from_millis(800), attempts.recv())
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                demand.viewing = false;
+                carrier.set_packet_demand(demand);
+            }
+            assert!(matches!(
+                conn.check_health().await.unwrap(),
+                H3HealthCheckOutcome::Compatible(_)
+            ));
+            drop((carrier, tasks, wait));
+            handle.shutdown_abrupt().await;
+            listener.abort();
+            relay.shutdown().await.unwrap();
+            harness.shutdown().await;
+            return;
+        }
         let (unready, pending) = tokio::sync::mpsc::channel(1);
         let (early, before_ready) = tokio::sync::oneshot::channel();
         assert!(early.send((prepare(), pending)).is_ok());
@@ -581,7 +833,7 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         network: 1,
         changes: Arc::new(tokio::sync::watch::Sender::new(0)),
     };
-    check_traversal_demand(&probe, &demand).await;
+    check_traversal_demand(&probe, &demand, &_client_port).await;
     let before = joins.attempts.load(Ordering::Relaxed);
     carrier.set_packet_demand(PacketDemand {
         viewing: false,
@@ -1021,7 +1273,11 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
 
 // A second connection starts on the relay. No reflected candidates are
 // available. Failed preparation must leave the authenticated pairing useful.
-async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pairing::PacketDemand) {
+async fn check_traversal_demand(
+    conn: &H3PairingConnection,
+    demand: &shaman_pairing::PacketDemand,
+    _port: &shaman_quic::packet::shared::Port,
+) {
     use shaman_pairing::CustomCarrier;
     use shaman_quic::packet::shared::probes::ProbeTimings;
     use shaman_thin_client::{AppSceneState, DeviceVisibility};
@@ -1039,7 +1295,19 @@ async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pair
     device.bind_window_scene(1, "scene".into());
     report(1);
     let (tx, mut attempts) = tokio::sync::mpsc::channel(4);
-    let cooldown = Duration::from_millis(100);
+    let cooldown = Duration::from_millis(200);
+    #[cfg(feature = "test-support")]
+    let reflect = || {
+        let evidence = _port
+            .test_reflection("192.0.2.5:4001".parse().unwrap(), std::time::Instant::now())
+            .unwrap();
+        conn.paths()
+            .unwrap()
+            .record_test_reflection(evidence)
+            .unwrap();
+    };
+    #[cfg(feature = "test-support")]
+    reflect();
     assert_eq!(
         ProbeTimings::default().punch_retry,
         [10, 30, 60, 300].map(Duration::from_secs)
@@ -1073,6 +1341,23 @@ async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pair
         timeout(cooldown * 3, attempts.recv()).await.unwrap(),
         Some(1)
     );
+    #[cfg(feature = "test-support")]
+    {
+        // A stale ready flag must not skip the delay, even on resubscription.
+        assert!(timeout(quiet, attempts.recv()).await.is_err());
+        device.set_low_data_mode(true);
+        report(1);
+        assert!(timeout(quiet, attempts.recv()).await.is_err());
+        reflect();
+        assert!(timeout(quiet, attempts.recv()).await.is_err());
+        device.set_low_data_mode(false);
+        report(1);
+        assert_eq!(
+            timeout(cooldown / 2, attempts.recv()).await.unwrap(),
+            Some(1)
+        );
+        assert!(timeout(quiet, attempts.recv()).await.is_err());
+    }
     report(2);
     assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(2));
     assert!(matches!(

@@ -125,13 +125,7 @@ impl DirectH3Carrier {
             > + Send
             + 'static,
     {
-        if self.demand.borrow().is_none()
-            || timings.punch_retry.iter().any(std::time::Duration::is_zero)
-            || timings.exchange_retry.is_zero()
-            || timings.readiness_retry.is_zero()
-            || timings.window.is_zero()
-            || self.traversal.set(()).is_err()
-        {
+        if self.demand.borrow().is_none() || !timings.valid() || self.traversal.set(()).is_err() {
             return false;
         }
         tokio::spawn(crate::packet::traversal::follow(

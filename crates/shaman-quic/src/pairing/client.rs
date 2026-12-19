@@ -253,6 +253,8 @@ pub enum H3PairingClientError {
     Unanswered(H3Unanswered),
     /// Response body read or budget failed.
     Body(String),
+    /// Authenticated health returned an unexpected HTTP status.
+    HealthStatus(StatusCode),
     /// Server returned an unexpected HTTP status or unreadable payload.
     Protocol(String),
 }
@@ -262,6 +264,7 @@ impl fmt::Display for H3PairingClientError {
         match self {
             Self::Unanswered(err) => write!(f, "{err}"),
             Self::Body(msg) => write!(f, "failed reading pairing response body: {msg}"),
+            Self::HealthStatus(status) => write!(f, "unexpected /health status {status}"),
             Self::Protocol(msg) => write!(f, "invalid pairing response: {msg}"),
         }
     }
@@ -682,19 +685,19 @@ impl H3PairingConnection {
             .await
             .map_err(H3PairingClientError::Unanswered)?;
         let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = read_bounded_body(response.into_body(), self.max_answer_bytes).await?;
-
         if status == StatusCode::UNAUTHORIZED {
             return Ok(H3HealthCheckOutcome::Revoked);
         }
+        if status != StatusCode::OK && status != StatusCode::CONFLICT {
+            return Err(H3PairingClientError::HealthStatus(status));
+        }
+        let headers = response.headers().clone();
+        let bytes = read_bounded_body(response.into_body(), self.max_answer_bytes).await?;
         if let Some(behind) = classify_behind_response(status, &headers, &bytes, self.protocol) {
             return Ok(H3HealthCheckOutcome::Incompatible(behind));
         }
         if status != StatusCode::OK {
-            return Err(H3PairingClientError::Protocol(format!(
-                "unexpected /health status {status}"
-            )));
+            return Err(H3PairingClientError::HealthStatus(status));
         }
         let health: PairingHealth = serde_json::from_slice(&bytes)
             .map_err(|err| H3PairingClientError::Protocol(format!("decode /health JSON: {err}")))?;
@@ -706,6 +709,7 @@ impl H3PairingConnection {
 
     /// One bounded exchange on this same authenticated connection. No
     /// redial, forwarding, error payload or retry on possible delivery.
+    #[cfg(feature = "test-support")]
     pub async fn coordinate_probes(
         &self,
         probes: &mut crate::packet::shared::probes::Probes,
@@ -717,7 +721,7 @@ impl H3PairingConnection {
         &self,
         probes: &mut crate::packet::shared::probes::Probes,
     ) -> Result<(), crate::packet::traversal::Failure> {
-        use crate::packet::traversal::Failure;
+        use crate::packet::{shared::probes::ProbeError, traversal::Failure};
         use shaman_pairing::probes::{MAX_BYTES, PATH, VERSION, supported};
         use shaman_pairing::traversal_event;
         use tokio::time::{Instant, timeout_at};
@@ -739,7 +743,10 @@ impl H3PairingConnection {
             {
                 health
             }
-            Ok(Ok(_)) | Ok(Err(H3PairingClientError::Protocol(_))) => return Err(Failure::Denied),
+            Ok(Ok(_)) => return Err(Failure::Denied),
+            Ok(Err(H3PairingClientError::HealthStatus(status))) if denies_traversal(status) => {
+                return Err(Failure::Denied);
+            }
             _ => return Err(Failure::Exchange),
         };
         let ready = supported(health.protocol_version, &health.transport_support);
@@ -779,23 +786,40 @@ impl H3PairingConnection {
                 response.status(),
                 start.elapsed().as_millis()
             );
-            if response.status() == StatusCode::NOT_FOUND {
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
                 return Err(Failure::NotReady);
             }
-            if response.status() != StatusCode::OK
-                || shaman_pairing::stated_version(response.headers())
-                    .is_none_or(|version| version < VERSION)
+            if denies_traversal(status) {
+                return Err(Failure::Denied);
+            }
+            // A request-body timeout also returns 400. Never replay the
+            // offer, even when this exchange is eligible for a fresh try.
+            if status != StatusCode::OK && status != StatusCode::CONFLICT {
+                return Err(Failure::Exchange);
+            }
+            let (parts, body) = response.into_parts();
+            let bytes = read_bounded_body(body, MAX_BYTES)
+                .await
+                .map_err(|_| Failure::Exchange)?;
+            if classify_behind_response(status, &parts.headers, &bytes, self.protocol).is_some() {
+                return Err(Failure::Denied);
+            }
+            if status != StatusCode::OK {
+                return Err(Failure::Exchange);
+            }
+            if shaman_pairing::stated_version(&parts.headers)
+                .is_none_or(|version| version < VERSION)
             {
                 return Err(Failure::Denied);
             }
-            let bytes = read_bounded_body(response.into_body(), MAX_BYTES)
-                .await
-                .map_err(|_| Failure::Exchange)?;
             let answer = serde_json::from_slice(&bytes).map_err(|_| Failure::Exchange)?;
             probes
                 .finish(answer, Instant::now().into_std())
-                .then_some(())
-                .ok_or(Failure::Exchange)
+                .map_err(|error| match error {
+                    ProbeError::Denied => Failure::Denied,
+                    ProbeError::Unavailable => Failure::Exchange,
+                })
         };
         let result = timeout_at(deadline, exchange).await;
         if !matches!(result, Ok(Ok(()))) {
@@ -996,6 +1020,12 @@ impl H3PairingClient {
             Err(H3PairingClientError::Unanswered(unanswered)) => {
                 conn.close(H3ErrorCode::H3_NO_ERROR, b"health unanswered");
                 Err(H3PairingConnectError::Http3(unanswered.error))
+            }
+            Err(err @ H3PairingClientError::HealthStatus(_)) => {
+                conn.close(H3ErrorCode::H3_NO_ERROR, b"invalid health");
+                Err(H3PairingConnectError::InvalidHealthResponse(
+                    err.to_string(),
+                ))
             }
             Err(H3PairingClientError::Body(msg) | H3PairingClientError::Protocol(msg)) => {
                 conn.close(H3ErrorCode::H3_NO_ERROR, b"invalid health");
@@ -1271,6 +1301,13 @@ where
         .await
         .map(|collected| collected.to_bytes())
         .map_err(|err| H3PairingClientError::Body(err.to_string()))
+}
+
+fn denies_traversal(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::UPGRADE_REQUIRED
+    )
 }
 
 fn classify_behind_response(

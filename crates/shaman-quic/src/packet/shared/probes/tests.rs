@@ -9,7 +9,7 @@ async fn only_a_fresh_authenticated_answer_returns_a_candidate() {
     assert!(a.session.tick(start).is_none());
     let ready = b.session.accept(offer.clone(), start, || true).unwrap();
     assert!(b.session.accept(offer, start, || true).is_none());
-    assert!(a.session.finish(ready, start));
+    assert!(a.session.finish(ready, start).is_ok());
     a.session.tick(start).unwrap();
     let challenge = b.recv().await;
     // Direction reflection and forged replies cannot finish an attempt.
@@ -111,7 +111,7 @@ async fn expired_or_invalidated_sockets_cannot_start_from_a_late_reply() {
             3 => a.active.store(false, Ordering::Release),
             _ => a.allowed.store(false, Ordering::Release),
         }
-        assert!(!a.session.finish(reply, now));
+        assert!(a.session.finish(reply, now).is_err());
         assert!(a.session.tick(now).is_none());
     }
 }
@@ -124,7 +124,7 @@ async fn simultaneous_hairpin_attempts_are_paced_and_stop_on_a_cut() {
         let now = Instant::now();
         let request = a.session.begin(now).unwrap();
         let reply = b.session.accept(request, now, || true).unwrap();
-        assert!(a.session.finish(reply, now));
+        assert!(a.session.finish(reply, now).is_ok());
         for round in 0..12 {
             let instant = now + PACE * round;
             for side in [&mut a, &mut b] {
@@ -205,7 +205,7 @@ async fn both_families_share_one_attempt_and_an_answer_stops_both() {
     let (_be, _br, mut b6, addr_b6) = add_v6(&mut b);
     let offer = a.session.begin(now).unwrap();
     let answer = b.session.accept(offer, now, || true).unwrap();
-    assert!(a.session.finish(answer, now));
+    assert!(a.session.finish(answer, now).is_ok());
     a.session.tick(now).unwrap();
     b.session.tick(now).unwrap();
     // Drop the first round on IPv4. Both IPv6 directions still succeed.
@@ -273,13 +273,13 @@ async fn unequal_lifetimes_authenticate_and_a_late_answer_cannot_restart_the_clo
         let answer = b.session.accept(request, start, || true).unwrap();
         assert_eq!(answer.offer.lifetime_ms, 17);
         if late {
-            assert!(!a.session.finish(answer, end));
+            assert!(a.session.finish(answer, end).is_err());
             assert!(a.session.tick(end).is_none());
             continue;
         }
 
         let received = start + Duration::from_millis(2);
-        assert!(a.session.finish(answer, received));
+        assert!(a.session.finish(answer, received).is_ok());
         assert_eq!(a.session.tick(received), Some(received + timings.pace));
         let challenge = b.recv().await;
         b.session.receive(&challenge, received);
@@ -307,7 +307,7 @@ async fn no_shared_family_preserves_reflections_and_only_a_live_attempt_arms_ret
         .session
         .accept(v4.session.begin(start).unwrap(), start, || true)
         .unwrap();
-    assert!(v4.session.finish(answer, start));
+    assert!(v4.session.finish(answer, start).is_ok());
     v4.session.cancel();
     let retry = start + timings.pace;
     let early = retry - Duration::from_nanos(1);
@@ -336,7 +336,7 @@ async fn changing_either_exchanged_lifetime_breaks_authentication() {
         if !change_request {
             answer.offer.lifetime_ms -= 1;
         }
-        assert!(a.session.finish(answer, now));
+        assert!(a.session.finish(answer, now).is_ok());
         a.session.tick(now).unwrap();
         let challenge = b.recv().await;
         b.session.receive(&challenge, now);
@@ -356,7 +356,7 @@ async fn responder_requires_its_own_authenticated_return_before_releasing_the_cl
     server.session.bind_responder(&server._routes).unwrap();
     let offer = client.session.begin(now).unwrap();
     let answer = server.session.accept(offer, now, || true).unwrap();
-    assert!(client.session.finish(answer, now));
+    assert!(client.session.finish(answer, now).is_ok());
     client.session.tick(now).unwrap();
     let challenge = server.recv().await;
     server.session.receive(&challenge, now);
@@ -389,7 +389,7 @@ async fn authenticated_hint_cannot_cross_a_socket_or_outlive_admission() {
     let now = Instant::now();
     let offer = client.session.begin(now).unwrap();
     let answer = server.session.accept(offer, now, || true).unwrap();
-    assert!(client.session.finish(answer, now));
+    assert!(client.session.finish(answer, now).is_ok());
     client.session.tick(now).unwrap();
     let challenge = server.recv().await;
     server.session.receive(&challenge, now);
@@ -504,7 +504,7 @@ async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
             }
             let offer = a.session.begin(now).unwrap();
             let answer = b.session.accept(offer, now, || true).unwrap();
-            assert!(a.session.finish(answer, now));
+            assert!(a.session.finish(answer, now).is_ok());
             let mut state = seed;
             let mut draw = || {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);

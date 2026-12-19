@@ -107,9 +107,11 @@ impl Observation {
     }
 
     fn record(&self, reflection: Reflection) {
-        *self.reflection.lock().unwrap() = Some(reflection);
-        self.ready
-            .send_if_modified(|ready| !std::mem::replace(ready, true));
+        let mut staged = self.reflection.lock().unwrap();
+        *staged = Some(reflection);
+        // Each echo advances the watch version even if the previous
+        // reflection was never consumed.
+        self.ready.send_replace(true);
     }
 }
 
@@ -487,11 +489,41 @@ impl ClientPaths {
             .then_some(first)
     }
 
-    pub(super) async fn reflection_ready(&self, owner: RouteOwner) {
-        if let Some(observation) = self.routes.observation(owner) {
-            let mut ready = observation.ready.subscribe();
-            if ready.wait_for(|ready| *ready).await.is_ok() {
+    #[cfg(feature = "test-support")]
+    pub fn record_test_reflection(&self, reflection: Reflection) -> Option<()> {
+        let owner = self.handle.observed.borrow().punch_from?;
+        self.routes.observation(owner)?.record(reflection);
+        Some(())
+    }
+
+    pub(super) fn reflection_watch(&self, owner: RouteOwner) -> Option<watch::Receiver<bool>> {
+        let mut observation = self.routes.observation(owner)?;
+        loop {
+            let ready = observation.ready.subscribe();
+            if !observation.invalidated.load(Ordering::Acquire) {
+                return Some(ready);
+            }
+            // Replacement can invalidate the old observation between
+            // lookup and subscription. A detached listener may have no successor.
+            let current = self.routes.observation(owner)?;
+            if Arc::ptr_eq(&observation, &current) {
+                return None;
+            }
+            observation = current;
+        }
+    }
+
+    pub(super) async fn reflection_ready(&self, owner: RouteOwner, failed: &watch::Receiver<bool>) {
+        // Keep the failed attempt's cursor untouched across cancellation.
+        // Invalidation wakes us to subscribe to the replacement observation.
+        while let Some(mut ready) = self.reflection_watch(owner) {
+            if *ready.borrow_and_update()
+                && (!ready.same_channel(failed) || failed.has_changed().unwrap_or(false))
+            {
                 return;
+            }
+            if ready.changed().await.is_err() {
+                break;
             }
         }
         std::future::pending().await
@@ -720,7 +752,7 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
     }
     let now = now + std::time::Duration::from_millis(2001);
     assert!(
-        client.finish(answer, now),
+        client.finish(answer, now).is_ok(),
         "relay UDP loss cancelled the pending direct offer"
     );
     server.tick(now).unwrap();

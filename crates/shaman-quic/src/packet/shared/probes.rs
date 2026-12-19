@@ -30,6 +30,21 @@ pub struct ProbeTimings {
     pub reflection_ttl: Duration,
 }
 
+impl ProbeTimings {
+    pub(crate) fn valid(&self) -> bool {
+        !(self.window.is_zero()
+            || self.window > WINDOW
+            || !self.window.subsec_nanos().is_multiple_of(1_000_000)
+            || self.pace.is_zero()
+            || self.pace > WINDOW
+            || !(1..=ROUNDS).contains(&self.rounds)
+            || self.reflection_ttl.is_zero()
+            || self.readiness_retry.is_zero()
+            || self.exchange_retry.is_zero()
+            || self.punch_retry.iter().any(Duration::is_zero))
+    }
+}
+
 impl Default for ProbeTimings {
     fn default() -> Self {
         Self {
@@ -104,6 +119,12 @@ pub(in crate::packet) fn eligible(addr: SocketAddr) -> bool {
     !virtual_remote(addr) && DirectAddressPolicy::STANDARD.normalize_socket_addr(addr) == Ok(addr)
 }
 
+#[derive(Debug)]
+pub(crate) enum ProbeError {
+    Unavailable,
+    Denied,
+}
+
 impl Reflection {
     pub(in crate::packet) fn accepts(&self, offer: &ProbeOffer) -> bool {
         let target = if self.observed.is_ipv4() {
@@ -111,7 +132,7 @@ impl Reflection {
         } else {
             offer.ipv6.map(SocketAddr::V6)
         };
-        target.is_some_and(|addr| self.permitted(addr, None).is_some())
+        target.is_some_and(|addr| self.permitted(addr, None).is_ok())
     }
 
     fn fresh(&self, now: Instant, ttl: Duration) -> bool {
@@ -122,22 +143,27 @@ impl Reflection {
     }
 
     // Keep the same lock as network and listener cuts through the write.
-    fn permitted(&self, target: SocketAddr, send: Option<&[u8]>) -> Option<()> {
-        let binding = self.binding.upgrade()?;
+    fn permitted(&self, target: SocketAddr, send: Option<&[u8]>) -> Result<(), ProbeError> {
+        use ProbeError::{Denied, Unavailable};
+        let binding = self.binding.upgrade().ok_or(Unavailable)?;
         let access = binding.access.lock().unwrap();
-        self.admission.upgrade()?;
+        self.admission.upgrade().ok_or(Unavailable)?;
         if self.source.as_ref().is_some_and(|s| !s.is_live()) {
-            return None;
+            return Err(Unavailable);
         }
-        if !binding.permitted(access.as_ref()?, Kind::Probe, target)
-            || !binding.permitted(access.as_ref()?, Kind::Quic, target)
+        let access = access.as_ref().ok_or(Unavailable)?;
+        if access.direct.is_none() || binding.local.is_ipv4() != target.is_ipv4() {
+            return Err(Unavailable);
+        }
+        if !binding.permitted(access, Kind::Probe, target)
+            || !binding.permitted(access, Kind::Quic, target)
         {
-            return None;
+            return Err(Denied);
         }
         if let Some(bytes) = send {
             binding
                 .send_from(
-                    self.socket.upgrade()?.as_ref(),
+                    self.socket.upgrade().ok_or(Unavailable)?.as_ref(),
                     self.source.as_ref(),
                     target,
                     bytes,
@@ -145,9 +171,9 @@ impl Reflection {
                 .inspect_err(|error| {
                     traversal_event!("probe send failed remote={target} error={error}")
                 })
-                .ok()?;
+                .map_err(|_| Unavailable)?;
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -252,16 +278,7 @@ impl SharedSockets {
 impl Probes {
     /// Configure before staging. Windows must be representable on the wire.
     pub fn with_timings(mut self, timings: ProbeTimings) -> Option<Self> {
-        if !self.sockets.is_empty()
-            || self.retry.is_some()
-            || timings.window.is_zero()
-            || timings.window > WINDOW
-            || !timings.window.subsec_nanos().is_multiple_of(1_000_000)
-            || timings.pace.is_zero()
-            || timings.pace > WINDOW
-            || !(1..=ROUNDS).contains(&timings.rounds)
-            || timings.reflection_ttl.is_zero()
-        {
+        if !self.sockets.is_empty() || self.retry.is_some() || !timings.valid() {
             return None;
         }
         self.timings = timings;
@@ -374,7 +391,7 @@ impl Probes {
                     || !(a.permitted)()
                     || a.paths
                         .iter()
-                        .any(|p| self.sockets[p.index].permitted(p.remote, None).is_none())
+                        .any(|p| self.sockets[p.index].permitted(p.remote, None).is_err())
             })
         {
             self.cancel();
@@ -449,11 +466,11 @@ impl Probes {
         let mut answer = ProbeAnswer::default();
         SystemRandom::new().fill(&mut answer.secret).ok()?;
         answer.offer = self.offer(request.attempt, now)?;
-        self.start(&request, &answer, None, now, permitted)
-            .then_some(answer)
+        self.start(&request, &answer, None, now, permitted).ok()?;
+        Some(answer)
     }
 
-    pub(crate) fn finish(&mut self, answer: ProbeAnswer, now: Instant) -> bool {
+    pub(crate) fn finish(&mut self, answer: ProbeAnswer, now: Instant) -> Result<(), ProbeError> {
         if !self.current(now)
             || !self.valid(&answer.offer)
             || self
@@ -461,7 +478,7 @@ impl Probes {
                 .as_ref()
                 .is_none_or(|(o, _)| o.attempt != answer.offer.attempt)
         {
-            return false;
+            return Err(ProbeError::Unavailable);
         }
         let (request, started) = self.pending.take().unwrap();
         self.start(&request, &answer, Some(started), now, || true)
@@ -498,13 +515,21 @@ impl Probes {
         initiated_at: Option<Instant>,
         now: Instant,
         permitted: impl Fn() -> bool + Send + Sync + 'static,
-    ) -> bool {
+    ) -> Result<(), ProbeError> {
         // Time spent awaiting the answer counts against the shorter window.
         let client = initiated_at.is_some();
         let lifetime = request.lifetime_ms.min(answer.offer.lifetime_ms);
         let deadline = initiated_at.unwrap_or(now) + Duration::from_millis(lifetime.into());
         let remote = if client { &answer.offer } else { request };
+        if now >= deadline || answer.secret == [0; 32] {
+            if client {
+                self.cancel();
+            }
+            return Err(ProbeError::Unavailable);
+        }
         let mut paths = vec![];
+        let mut denied = false;
+        let mut unavailable = false;
         for (index, s) in self.sockets.iter().enumerate() {
             let target = if s.observed.is_ipv4() {
                 remote.ipv4.map(SocketAddr::V4)
@@ -515,8 +540,18 @@ impl Probes {
                 && self
                     .responder
                     .is_none_or(|epoch| s.binding.upgrade().is_some_and(|b| b.epoch == epoch))
-                && s.permitted(remote, None).is_some()
             {
+                match s.permitted(remote, None) {
+                    Ok(()) => {}
+                    Err(ProbeError::Denied) => {
+                        denied = true;
+                        continue;
+                    }
+                    Err(ProbeError::Unavailable) => {
+                        unavailable = true;
+                        continue;
+                    }
+                }
                 paths.push(Path {
                     sent_count: 0,
                     received: 0,
@@ -543,12 +578,16 @@ impl Probes {
             paths.len(),
             deadline.saturating_duration_since(now).as_millis()
         );
-        if now >= deadline || paths.is_empty() || answer.secret == [0; 32] {
+        if paths.is_empty() {
             if client {
                 // Only the initiator has disclosed its candidates so far.
                 self.cancel();
             }
-            return false;
+            return Err(if denied && !unavailable {
+                ProbeError::Denied
+            } else {
+                ProbeError::Unavailable
+            });
         }
         let key = |from_client: bool| {
             let root = hmac::Key::new(hmac::HMAC_SHA256, &answer.secret);
@@ -600,7 +639,7 @@ impl Probes {
             next: now,
             round: 0,
         });
-        true
+        Ok(())
     }
 
     /// Drive once on readiness and at each returned instant. No catch-up
@@ -619,7 +658,7 @@ impl Probes {
                 let wire = packet(&a.tx, path.remote, false, a.round, nonce);
                 if self.sockets[path.index]
                     .permitted(path.remote, Some(&wire))
-                    .is_some()
+                    .is_ok()
                 {
                     path.sent_count += 1;
                     path.sent[a.round] = Some(nonce);
@@ -717,7 +756,7 @@ impl Probes {
                 }
                 path.next_reply = now + self.timings.pace;
                 let reply = packet(&a.tx, path.remote, true, round, nonce);
-                socket.permitted(path.remote, Some(&reply))?;
+                socket.permitted(path.remote, Some(&reply)).ok()?;
                 path.replies_sent += 1;
             }
         } else if path.sent[round] == Some(nonce) {
@@ -727,7 +766,7 @@ impl Probes {
                 if let Some((round, nonce)) = path.deferred.take() {
                     path.next_reply = now + self.timings.pace;
                     let reply = packet(&a.tx, path.remote, true, round, nonce);
-                    socket.permitted(path.remote, Some(&reply))?;
+                    socket.permitted(path.remote, Some(&reply)).ok()?;
                     path.replies_sent += 1;
                 }
                 return None;

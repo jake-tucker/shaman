@@ -193,8 +193,8 @@ async fn attempt(
 struct Retry {
     network: u64,
     remaining: Duration,
-    missing: bool,
-    failures: usize,
+    awaiting_reflection: Option<watch::Receiver<bool>>,
+    punch_failures: usize,
     reassessed: bool,
 }
 
@@ -210,7 +210,7 @@ impl Retry {
     }
 
     fn schedule(&mut self, failure: Failure, timings: ProbeTimings) -> Option<()> {
-        self.missing = matches!(failure, Failure::Reflection);
+        self.awaiting_reflection = None;
         let delay = match failure {
             Failure::Superseded if !self.reassessed => Duration::ZERO,
             Failure::Reflection | Failure::NotReady | Failure::Superseded => {
@@ -218,8 +218,8 @@ impl Retry {
             }
             Failure::Exchange => timings.exchange_retry,
             Failure::Punch => {
-                let delay = timings.punch_retry[self.failures];
-                self.failures = (self.failures + 1).min(timings.punch_retry.len() - 1);
+                let delay = timings.punch_retry[self.punch_failures];
+                self.punch_failures = (self.punch_failures + 1).min(timings.punch_retry.len() - 1);
                 delay
             }
             Failure::Denied => return None,
@@ -285,8 +285,8 @@ pub(crate) async fn follow<F, T>(
         let start = Instant::now();
         let generation = demand.clone();
         let reflection = async {
-            if let Some(owner) = relay {
-                paths.reflection_ready(owner).await;
+            if let (Some(owner), Some(failed)) = (relay, &retry.awaiting_reflection) {
+                paths.reflection_ready(owner, failed).await;
             }
         };
         let work = async {
@@ -314,15 +314,19 @@ pub(crate) async fn follow<F, T>(
                 retry.remaining = Duration::ZERO;
                 continue;
             }
-            _ = reflection, if relay.is_some() && retry.missing && !delay.is_zero() => {
+            _ = reflection, if relay.is_some() && retry.awaiting_reflection.is_some() && !delay.is_zero() => {
                 retry.remaining = Duration::ZERO;
                 continue;
             }
             result = work, if relay.is_some() && delay.is_zero() => {
                 if let Err(failure) = result {
                     traversal_event!("client traversal failed reason={failure:?}");
+                    let missing_reflection = matches!(failure, Failure::Reflection);
                     if retry.schedule(failure, timings).is_none() {
                         return;
+                    }
+                    if missing_reflection {
+                        retry.awaiting_reflection = relay.and_then(|owner| paths.reflection_watch(owner));
                     }
                 } else {
                     retry = Retry::default();

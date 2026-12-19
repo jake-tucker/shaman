@@ -147,7 +147,7 @@ async fn ipv6_shared_server_claim_requires_the_verified_local_destination() {
     let answer = server
         .accept(client.begin(now).unwrap(), now, || true)
         .unwrap();
-    assert!(client.finish(answer, now));
+    assert!(client.finish(answer, now).is_ok());
     server.tick(now).unwrap();
     client.tick(now).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
