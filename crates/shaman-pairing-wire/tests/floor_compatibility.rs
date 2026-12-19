@@ -854,3 +854,70 @@ fn direct_probes_require_both_a_new_enough_pairing_and_explicit_support() {
     let answer: ProbeAnswer = serde_json::from_value(json!({"future":true})).unwrap();
     assert!(!request.ready && !answer.offer.ready);
 }
+
+#[test]
+fn network_read_capability_is_additive_across_both_upgrade_orders() {
+    // 1. Newer server (155) -> newer client: `network:read` round-trips cleanly
+    //    over EnrollmentResponse, PairingHealth, PairingUpdate, and SessionError.
+    let health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": PROTOCOL_VERSION,
+        "capabilities": ["sessions:read", "network:read"],
+        "posture_ceiling": "routine"
+    }))
+    .expect("PairingHealth with network:read parses");
+    let grant = health
+        .grant
+        .grant_spoken_at(health.protocol_version)
+        .unwrap();
+    assert!(grant.allows(PeerCapability::NetworkRead));
+    assert!(grant.reads_network());
+
+    let refusal: SessionError = serde_json::from_value(json!({
+        "code": "peer_capability_required",
+        "message": PeerCapability::NetworkRead.refusal(),
+        "required_capability": "network:read"
+    }))
+    .expect("SessionError with network:read parses");
+    assert_eq!(
+        refusal.required_capability,
+        Some(PeerCapability::NetworkRead)
+    );
+
+    // 2. Older server (floor..154) -> newer client: omitting `network:read`
+    //    never synthesizes it; missing support stays private.
+    let old_health: PairingHealth = serde_json::from_value(json!({
+        "protocol_version": PROTOCOL_FLOOR,
+        "capabilities": [
+            "sessions:read",
+            "sessions:operate",
+            "filesystem:read",
+            "usage:read",
+            "forge:read",
+            "forge:write",
+            "agents:remote"
+        ],
+        "posture_ceiling": "unrestricted"
+    }))
+    .expect("pre-network:read PairingHealth parses");
+    let old_grant = old_health
+        .grant
+        .grant_spoken_at(old_health.protocol_version)
+        .unwrap();
+    assert!(!old_grant.allows(PeerCapability::NetworkRead));
+    assert!(!old_grant.reads_network());
+
+    // 3. Future unknown capability alongside `network:read` is dropped cleanly
+    //    by `StatedGrant::grant()` without breaking ordinary access.
+    let future_enroll: EnrollmentResponse = serde_json::from_value(json!({
+        "hostname": "studio",
+        "protocol_version": PROTOCOL_VERSION,
+        "capabilities": ["sessions:read", "network:read", "future:cap"],
+        "posture_ceiling": "ask"
+    }))
+    .expect("EnrollmentResponse with unknown capability parses");
+    let future_grant = future_enroll.grant.grant().unwrap();
+    assert_eq!(
+        future_grant.capabilities(),
+        &[PeerCapability::SessionsRead, PeerCapability::NetworkRead]
+    );
+}

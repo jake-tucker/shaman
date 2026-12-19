@@ -1070,7 +1070,8 @@ impl PairBack {
                 bound_to: Some(pin),
                 // As much as an Invite grants where nothing is said of it: the
                 // reader accepted being reached, and was asked nothing more.
-                grant: crate::protocol::PeerGrantPreset::Operate.grant(),
+                // Unreviewed pair-back excludes `network:read` (#1290).
+                grant: crate::protocol::PeerGrantPreset::Operate.unreviewed_grant(),
             });
         }
         // A withdrawal stores itself and then ends what is out, so one that

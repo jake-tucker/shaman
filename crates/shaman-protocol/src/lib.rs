@@ -119,7 +119,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 154;
+pub const PROTOCOL_VERSION: u32 = 155;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -131,6 +131,11 @@ pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 145;
 /// `forge:write`: a Server speaking an older one serves nothing of GitHub, and
 /// what it grants is read by [`StatedGrant::grant_spoken_at`].
 pub const FORGE_CAPABILITIES_SINCE: u32 = 145;
+
+/// The first protocol version whose Grants know `network:read` (Spec #1276
+/// Phase 3, #1290): a Server speaking an older one neither grants nor serves
+/// network observations, and missing support stays private.
+pub const NETWORK_READ_CAPABILITY_SINCE: u32 = 155;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -3701,9 +3706,13 @@ impl Remote {
     }
 
     /// Whether the Remote, as it last said, lets this Server do what
-    /// `capability` allows.
+    /// `capability` allows. Missing support or missing consent for
+    /// [`PeerCapability::NetworkRead`] always stays private.
     pub fn allows(&self, capability: PeerCapability) -> bool {
-        self.grant().is_none_or(|grant| grant.allows(capability))
+        match self.grant() {
+            Some(grant) => grant.allows(capability),
+            None => capability != PeerCapability::NetworkRead,
+        }
     }
 }
 

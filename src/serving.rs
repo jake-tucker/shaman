@@ -2341,7 +2341,7 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
-        let grant = granted(PeerGrantPreset::Operate.grant(), &request.grant)?;
+        let grant = granted(PeerGrantPreset::Operate.unreviewed_grant(), &request.grant)?;
         {
             let mut active = self.active.lock().await;
             if active.is_none() {
@@ -4252,7 +4252,13 @@ fn edited(
     }
     let (added, removed) = (&request.add_capabilities, &request.remove_capabilities);
     if added.is_empty() && removed.is_empty() {
-        return granted(held, &request.grant);
+        let after = granted(held.clone(), &request.grant)?;
+        if held.is_paused() && after.capabilities() == [PeerCapability::NetworkRead] {
+            return refused(
+                "This peer is paused; resume its access before granting Read network observations",
+            );
+        }
+        return Ok(after);
     }
     if request.grant.capabilities.is_some() {
         return refused("Capabilities are either given whole, or added and removed");
@@ -4274,7 +4280,13 @@ fn edited(
         capabilities: Some(capabilities),
         posture_ceiling: request.grant.posture_ceiling,
     };
-    granted(held, &asked)
+    let after = granted(held.clone(), &asked)?;
+    if held.is_paused() && after.capabilities() == [PeerCapability::NetworkRead] {
+        return refused(
+            "This peer is paused; resume its access before granting Read network observations",
+        );
+    }
+    Ok(after)
 }
 
 fn saved_identity_details(identity: &CanonicalIdentity) -> SavedIdentityDetails {
@@ -11315,6 +11327,145 @@ mod tests {
             "expected 64-address limit in error: {}",
             overflow_err.message
         );
+
+        serving.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn network_read_preserves_upgraded_grants_stays_off_for_unreviewed_invites_and_never_resumes_paused_peers()
+     {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        // 1. Upgrading existing peers.json (including pre-1290 Full and pre-grants)
+        //    never adds `network:read`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let peers_file = tmp.path().join("peers.json");
+        let old_full_pin = "11".repeat(32);
+        let pre_grants_pin = "22".repeat(32);
+        let existing_json = serde_json::json!([
+            {
+                "id": old_full_pin,
+                "pin": old_full_pin,
+                "name": "studio-full",
+                "capabilities": [
+                    "sessions:read",
+                    "sessions:operate",
+                    "filesystem:read",
+                    "usage:read",
+                    "forge:read",
+                    "forge:write",
+                    "agents:remote"
+                ],
+                "posture_ceiling": "unrestricted"
+            },
+            {
+                "id": pre_grants_pin,
+                "pin": pre_grants_pin,
+                "name": "legacy-peer"
+            }
+        ]);
+        std::fs::write(&peers_file, serde_json::to_vec(&existing_json).unwrap()).unwrap();
+        let loaded = read_peers(&peers_file).expect("read upgraded peers.json");
+        assert_eq!(loaded.len(), 2);
+        assert!(
+            !loaded[0].grant().allows(PeerCapability::NetworkRead),
+            "existing Full grant must stay unchanged on upgrade"
+        );
+        assert!(
+            !loaded[1].grant().allows(PeerCapability::NetworkRead),
+            "pre-grants peer must not gain network:read on upgrade"
+        );
+
+        // 2. Unreviewed default invite excludes `network:read`.
+        let serving_dir = tempfile::tempdir().expect("serving dir");
+        let serving = ServingController::for_tests(
+            serving_dir.path(),
+            IdentityKey::new(serving_dir.path()),
+            "http://127.0.0.1:9",
+        );
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: Ipv4Addr::UNSPECIFIED.into(),
+                relays: Vec::new(),
+                ..ServingSettings::default()
+            })
+            .await
+            .unwrap();
+        let port = match *serving.listener().borrow() {
+            ListenerState::Open { address } => address.port(),
+            ref other => panic!("expected open listener, got {other:?}"),
+        };
+        let (_invite, default_grant) = serving
+            .issue_invite_granting(IssueInviteRequest {
+                ways: vec![Way::Direct(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port,
+                ))],
+                configured_hostnames: Vec::new(),
+                invite_only_hostnames: Vec::new(),
+                manual_addresses: Vec::new(),
+                grant: Default::default(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("default invite issues: {}", e.message));
+        assert_eq!(default_grant, PeerGrantPreset::Operate.unreviewed_grant());
+        assert!(!default_grant.reads_network());
+
+        // 3. Paused peer cannot read network observations and editing network:read
+        //    alone is refused and never resumes it.
+        let peer_pin = Fingerprint::from_bytes([0x44; 32]);
+        let paused_grant = PeerGrant::new([], PostureCeiling::Routine);
+        let _ = enroll_test_peer(&serving, peer_pin, "paused-peer", paused_grant.clone()).await;
+        let peer_id = peer_pin.to_hex();
+
+        let err = serving
+            .update_peer(
+                &peer_id,
+                &UpdatePeerRequest {
+                    grant: StatedGrant::default(),
+                    add_capabilities: vec![PeerCapability::NetworkRead],
+                    remove_capabilities: Vec::new(),
+                },
+            )
+            .expect_err("adding network:read alone to a paused peer must be refused");
+        assert_eq!(err.code, SessionErrorCode::InvalidCommand);
+
+        let err_whole = serving
+            .update_peer(
+                &peer_id,
+                &UpdatePeerRequest::holding([PeerCapability::NetworkRead]),
+            )
+            .expect_err("replacing paused grant with network:read alone must be refused");
+        assert_eq!(err_whole.code, SessionErrorCode::InvalidCommand);
+
+        let listed = serving
+            .list_peers()
+            .into_iter()
+            .find(|p| p.id == peer_id)
+            .expect("paused peer still listed");
+        assert!(listed.grant.grant().unwrap().is_paused());
+        assert!(!listed.grant.grant().unwrap().reads_network());
+
+        // 4. Explicitly granting network:read on an active peer stores and reports it.
+        let resumed = serving
+            .update_peer(
+                &peer_id,
+                &UpdatePeerRequest {
+                    grant: PeerGrantPreset::Operate.grant().into(),
+                    add_capabilities: Vec::new(),
+                    remove_capabilities: Vec::new(),
+                },
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "explicitly applying Operate with network:read succeeds: {}",
+                    e.message
+                )
+            });
+        assert!(resumed.grant.grant().unwrap().reads_network());
 
         serving.shutdown().await;
     }

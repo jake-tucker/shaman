@@ -543,7 +543,7 @@ impl Default for Choice {
             error: None,
             relay_note: None,
             turned_serving_on: false,
-            grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
+            grant: GrantDraft::new(PeerGrantPreset::Operate.unreviewed_grant()),
             granting: None,
             adding_extra: None,
         }
@@ -1949,6 +1949,10 @@ impl ServeOverlay {
                 editing: Some((edit, _)),
                 ..
             }) => {
+                if edit.needs_network_read_review() {
+                    edit.confirm_network_read_review();
+                    return None;
+                }
                 if let Some(update) = edit.save(request.0) {
                     return Some(SavedGrant {
                         request,

@@ -626,6 +626,34 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     })
     .wrap();
 
+    let network_access_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .wrap()
+        .child(
+            text(format!(
+                "Network read: {}",
+                details.access.network_read_label
+            ))
+            .key(remote_part_key(&remote.name, "network-read"))
+            .font(kit.ty.small)
+            .color(if is_paused {
+                theme::role(kit, StatusRole::Warning)
+            } else {
+                c.text_muted
+            }),
+        )
+        .child(
+            text(format!(
+                "Connection disclosure: {}",
+                details.access.disclosure_label
+            ))
+            .key(remote_part_key(&remote.name, "disclosure"))
+            .font(kit.ty.small)
+            .color(c.text_faint),
+        );
+
     let mut card = col()
         .key(remote_row_key(&remote.name))
         .w_full()
@@ -636,7 +664,8 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .fill(c.bg_base)
         .border(1.0, c.border_base)
         .child(header)
-        .child(status_line);
+        .child(status_line)
+        .child(network_access_row);
 
     if is_paused {
         card = card.child(

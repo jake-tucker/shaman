@@ -1,5 +1,5 @@
 {
-  "protocol_version": 154,
+  "protocol_version": 155,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -10285,6 +10285,10 @@
         {
           "type": "string",
           "const": "forge:write"
+        },
+        {
+          "type": "string",
+          "const": "network:read"
         },
         {
           "type": "string",

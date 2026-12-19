@@ -278,10 +278,18 @@ impl RemoteAccess {
     }
 
     /// Whether the Remote, as it last said, allows what takes `capability`.
+    /// Missing support or missing consent for [`PeerCapability::NetworkRead`]
+    /// always stays private.
     pub fn allows(&self, capability: PeerCapability) -> bool {
-        self.grant
-            .as_ref()
-            .is_none_or(|grant| grant.allows(capability))
+        match &self.grant {
+            Some(grant) => grant.allows(capability),
+            None => capability != PeerCapability::NetworkRead,
+        }
+    }
+
+    /// Whether the Remote has granted `network:read` to this machine.
+    pub fn reads_network(&self) -> bool {
+        self.allows(PeerCapability::NetworkRead)
     }
 
     /// Whether its Sessions may be read.
@@ -509,6 +517,9 @@ impl RemoteAccess {
             }
             (_, PeerCapability::ForgeWrite) => {
                 format!("Changing GitHub is not allowed on {named}")
+            }
+            (_, PeerCapability::NetworkRead) => {
+                format!("Reading network observations is not allowed on {named}")
             }
             (_, PeerCapability::AgentsRemote) => {
                 format!("Agents here are not allowed to act on {named}")

@@ -11,8 +11,9 @@
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedControl};
 use shaman_client_model::paired_peers::{
-    ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, POSTURE_LIMIT, PRESET,
-    PeerEdit, PeerEditAnswered, PeerReading, RemovalWords, capability_words, ceiling_words,
+    ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, PAUSED_NETWORK_READ_NOTE,
+    POSTURE_LIMIT, PRESET, PeerEdit, PeerEditAnswered, PeerNetworkReadRight, PeerReading,
+    RemovalWords, capability_words, ceiling_words,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{Peer, PeerCapability, PostureCeiling};
@@ -57,6 +58,8 @@ pub(crate) const REMOVE_ALL_KEY: &str = "settings-peers-remove-all";
 pub(crate) const PRESETS_KEY: &str = "settings-peer-presets";
 pub(crate) const CEILINGS_KEY: &str = "settings-peer-ceilings";
 pub(crate) const WARNING_KEY: &str = "settings-peer-warning";
+pub(crate) const NETWORK_REVIEW_KEY: &str = "settings-peer-network-review";
+pub(crate) const NETWORK_REVIEW_CONFIRM_KEY: &str = "settings-peer-network-review-confirm";
 pub(crate) const REFUSAL_KEY: &str = "settings-peer-refusal";
 pub(crate) const SAVE_KEY: &str = "settings-peer-save";
 pub(crate) const CANCEL_KEY: &str = "settings-peer-cancel";
@@ -160,6 +163,14 @@ impl Window {
             .and_then(PeerEdit::draft_mut)
         {
             change(draft);
+        }
+    }
+
+    /// Toggles the owner's deliberate review confirmation for granting
+    /// `network:read` in the open Peer editor.
+    fn toggle_peer_network_read_review(&mut self) {
+        if let Some(edit) = self.settings.peers.edit.as_mut() {
+            edit.set_network_read_reviewed(!edit.network_read_reviewed());
         }
     }
 
@@ -484,6 +495,23 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             said.access
                 .map(|access| crate::restricted::pill(access, kit).key(key("access"))),
         )
+        .children(said.network_read.map(|right| {
+            text(right.label())
+                .key(key("network-read"))
+                .font(kit.ty.small)
+                .color(match right {
+                    PeerNetworkReadRight::Paused => theme::role(kit, StatusRole::Warning),
+                    PeerNetworkReadRight::Allowed | PeerNetworkReadRight::NotAllowed => {
+                        c.text_muted
+                    }
+                })
+        }))
+        .child(
+            text(said.disclosure)
+                .key(key("disclosure"))
+                .font(kit.ty.small)
+                .color(c.text_faint),
+        )
         .children((!said.active_paths.is_empty()).then(|| {
             text(said.active_paths.join(" · "))
                 .key(key("paths"))
@@ -678,29 +706,30 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .gap(6.0);
     for capability in PeerCapability::ALL {
         let words = capability_words(capability);
+        let can_toggle = draft.can_toggle(capability);
+        let about = if capability == PeerCapability::NetworkRead && !can_toggle {
+            PAUSED_NETWORK_READ_NOTE
+        } else {
+            words.about
+        };
         allowed = allowed.child(
             Checkbox::new(draft.allows(capability))
                 .label(words.label)
                 .hide_label()
-                .disabled(saving)
+                .disabled(saving || !can_toggle)
                 .on_toggle(move |window: &mut Window| {
                     window.change_peer_grant(|draft| draft.toggle(capability));
                 })
                 .build(kit)
                 .key(capability_key(capability))
-                .description(words.about)
+                .description(about)
                 .child(
                     col()
                         .shrink()
                         .min_w(0.0)
                         .a11y_hidden()
                         .child(text(words.label).font(kit.ty.ui).color(c.text_base))
-                        .child(
-                            text(words.about)
-                                .font(kit.ty.small)
-                                .color(c.text_faint)
-                                .wrap(),
-                        ),
+                        .child(text(about).font(kit.ty.small).color(c.text_faint).wrap()),
                 )
                 .gap(8.0)
                 .tab_index(MAIN_TAB_INDEX)
@@ -748,6 +777,49 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         .child(labelled(PRESET, presets))
         .child(labelled(ALLOWED, allowed))
         .child(labelled(POSTURE_LIMIT, ceilings));
+    if let Some(review) = draft.network_read_review() {
+        panel = panel.child(
+            col()
+                .key(NETWORK_REVIEW_KEY)
+                .role("region")
+                .label(review.heading)
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(6.0)
+                .radius(kit.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(
+                    text(review.heading)
+                        .font(kit.ty.small_medium)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(review.explanation)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    text(review.disclosure_note)
+                        .font(kit.ty.small)
+                        .color(c.text_faint)
+                        .wrap(),
+                )
+                .child(
+                    Checkbox::new(edit.network_read_reviewed())
+                        .label(review.confirm_label)
+                        .disabled(saving)
+                        .on_toggle(Window::toggle_peer_network_read_review)
+                        .build(kit)
+                        .key(NETWORK_REVIEW_CONFIRM_KEY)
+                        .tab_index(MAIN_TAB_INDEX)
+                        .on_key(|_: &mut Window, _, _| false),
+                ),
+        );
+    }
     if let Some(warning) = draft.warning() {
         panel = panel.child(
             text(warning)
@@ -777,7 +849,7 @@ fn editor(edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
             Button::new(SAVE)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
-                .disabled(draft.request().is_none())
+                .disabled(!edit.can_save())
                 .on_press(Window::save_peer_edit)
                 .build(kit)
                 .key(SAVE_KEY),

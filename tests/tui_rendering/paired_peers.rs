@@ -190,25 +190,25 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
             addresses_unavailable: None,
         })
         .expect("load the ways");
-    assert_says(&application, "Whoever redeems it gets: Operate · routine");
+    assert_says(&application, "Whoever redeems it gets: Custom · routine");
 
     // Let go of, what was changed there changes nothing.
     press_each(
         &mut application,
         [KeyCode::Char('g'), KeyCode::Right, KeyCode::Esc],
     );
-    assert_says(&application, "Whoever redeems it gets: Operate · routine");
+    assert_says(&application, "Whoever redeems it gets: Custom · routine");
 
     press_each(&mut application, [KeyCode::Char('g')]);
     assert_says(&application, "What whoever redeems the invite may do here");
-    assert_says(&application, "› Preset  ‹ Operate ›");
-    press_each(&mut application, [KeyCode::Left]);
+    assert_says(&application, "› Preset  ‹ Custom ›");
+    press_each(&mut application, [KeyCode::Right]);
     assert_says(&application, "[x] Read sessions [ ] Operate sessions");
     // Reading what agents used, and work up to the contained limit, besides.
     press_each(&mut application, [KeyCode::Down; 4]);
     press_each(&mut application, [KeyCode::Char(' ')]);
-    // Past reading and changing GitHub and letting its agents act.
-    press_each(&mut application, [KeyCode::Down; 4]);
+    // Past reading and changing GitHub, network read, and letting its agents act.
+    press_each(&mut application, [KeyCode::Down; 5]);
     press_each(&mut application, [KeyCode::Right; 2]);
     press_each(&mut application, [KeyCode::Enter]);
     assert_says(&application, "Whoever redeems it gets: Custom · contained");
@@ -317,9 +317,9 @@ fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
         assert_says(&application, "[x] Let its agents act here");
         assert_says(&application, "‹ Unrestricted ›");
 
-        // Down to letting its Agents act, past GitHub's two, and then to the
-        // limit.
-        press_each(&mut application, [KeyCode::Down; 7]);
+        // Down to letting its Agents act, past GitHub's two and network read,
+        // and then to the limit.
+        press_each(&mut application, [KeyCode::Down; 8]);
         press_each(&mut application, [KeyCode::Char(' ')]);
         assert_says(&application, "[ ] Let its agents act here");
         assert_says(

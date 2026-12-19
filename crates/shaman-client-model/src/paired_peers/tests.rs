@@ -148,6 +148,7 @@ fn a_preset_chosen_is_asked_for_whole() {
                 PeerCapability::UsageRead,
                 PeerCapability::ForgeRead,
                 PeerCapability::ForgeWrite,
+                PeerCapability::NetworkRead,
                 PeerCapability::AgentsRemote
             ],
             Some(PostureCeiling::Ask)
@@ -175,6 +176,7 @@ fn pausing_allows_nothing_and_leaves_the_ceiling_to_be_found_again() {
                 PeerCapability::UsageRead,
                 PeerCapability::ForgeRead,
                 PeerCapability::ForgeWrite,
+                PeerCapability::NetworkRead,
                 PeerCapability::AgentsRemote
             ],
             None
@@ -340,4 +342,84 @@ fn no_words_for_access_name_a_version_or_a_floor() {
             );
         }
     }
+}
+
+#[test]
+fn incoming_peer_reading_shows_effective_network_read_right_separate_from_disclosure() {
+    use super::{DISCLOSURE_DISABLED_NOTE, PeerNetworkReadRight};
+
+    let allowed = operating();
+    let reading = PeerReading::of(&allowed, NOW);
+    assert_eq!(reading.network_read, Some(PeerNetworkReadRight::Allowed));
+    assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
+
+    let upgraded_full = laptop(PeerGrantPreset::Full.unreviewed_grant());
+    let reading = PeerReading::of(&upgraded_full, NOW);
+    assert_eq!(reading.network_read, Some(PeerNetworkReadRight::NotAllowed));
+    assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
+
+    let paused = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    let reading = PeerReading::of(&paused, NOW);
+    assert_eq!(reading.network_read, Some(PeerNetworkReadRight::Paused));
+    assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
+}
+
+#[test]
+fn expanding_network_read_requires_deliberate_review_and_withdrawing_does_not() {
+    // An upgraded Full peer without network:read requires review when Full or
+    // network:read is applied.
+    let upgraded_full = laptop(PeerGrantPreset::Full.unreviewed_grant());
+    let mut edit = editing(&upgraded_full);
+    assert!(!edit.needs_network_read_review());
+
+    edit.draft_mut()
+        .unwrap()
+        .choose(GrantChoice::Preset(PeerGrantPreset::Full));
+    assert!(edit.draft().expands_network_read());
+    assert!(edit.needs_network_read_review());
+    assert!(!edit.can_save());
+    assert_eq!(edit.save(1), None, "cannot save before deliberate review");
+
+    edit.confirm_network_read_review();
+    assert!(!edit.needs_network_read_review());
+    assert!(edit.can_save());
+
+    // Changing the draft again resets review confirmation so the final state is reviewed.
+    edit.draft_mut().unwrap().toggle(PeerCapability::UsageRead);
+    assert!(edit.needs_network_read_review());
+    assert_eq!(edit.save(2), None);
+
+    edit.confirm_network_read_review();
+    let saved = edit.save(3).expect("reviewed expansion saves");
+    assert!(
+        saved
+            .add_capabilities
+            .contains(&PeerCapability::NetworkRead)
+    );
+
+    // Withdrawing network:read needs no review confirmation.
+    let mut active = editing(&operating());
+    active
+        .draft_mut()
+        .unwrap()
+        .toggle(PeerCapability::NetworkRead);
+    assert!(!active.draft().expands_network_read());
+    assert!(!active.needs_network_read_review());
+    assert!(active.can_save());
+    let withdrew = active.save(4).expect("withdrawal saves immediately");
+    assert_eq!(
+        withdrew.remove_capabilities,
+        vec![PeerCapability::NetworkRead]
+    );
+}
+
+#[test]
+fn toggling_network_read_never_resumes_a_paused_peer() {
+    let paused = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    let mut draft = GrantDraft::new(paused.grant.grant().unwrap());
+    assert!(!draft.can_toggle(PeerCapability::NetworkRead));
+    draft.toggle(PeerCapability::NetworkRead);
+    assert!(draft.grant().is_paused());
+    assert!(!draft.allows(PeerCapability::NetworkRead));
+    assert_eq!(draft.request(), None);
 }

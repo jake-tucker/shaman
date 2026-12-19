@@ -83,10 +83,10 @@ async fn what_a_server_lets_the_phone_do_is_heard_as_they_pair_and_live_and_kept
     let server = ServingServer::start("thin-access-kept").await;
     let phone = Phone::new();
     pair_by(&phone, server.invite_as_issued().await, "desk").await;
-    // As the Server answered the pairing itself.
+    // As the Server answered the pairing itself (unreviewed invite excludes network:read).
     assert_eq!(
         phone.servers().await.remotes[0].access.as_deref(),
-        Some("Operate · routine")
+        Some("Custom · routine")
     );
 
     // Told live, over the stream it tells its Relays by.
@@ -201,6 +201,7 @@ fn newer(kept: &mut serde_json::Value) {
                     "usage:read",
                     "forge:read",
                     "forge:write",
+                    "network:read",
                     "terminal:open",
                 ]);
             }

@@ -23,6 +23,75 @@ use crate::identity_copy::{SavedIdentityDisplay, describe_saved_identity};
 #[cfg(test)]
 mod tests;
 
+/// Effective right of an incoming Peer to read this machine's network
+/// observations, kept separate from ordinary access and from per-pairing
+/// connection disclosure (Spec #1276 Phase 3, #1249, #1274, #1290).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerNetworkReadRight {
+    /// This Peer holds `network:read` and is not paused.
+    Allowed,
+    /// This Peer is paused (`capabilities: []`), so it cannot read network
+    /// observations until resumed.
+    Paused,
+    /// This Peer does not hold `network:read`.
+    NotAllowed,
+}
+
+impl PeerNetworkReadRight {
+    /// The effective network read right of `grant`.
+    pub fn of(grant: &PeerGrant) -> Self {
+        if grant.is_paused() {
+            Self::Paused
+        } else if grant.reads_network() {
+            Self::Allowed
+        } else {
+            Self::NotAllowed
+        }
+    }
+
+    /// Short status label shown on an incoming Peer row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "Network read: allowed",
+            Self::Paused => "Network read: paused",
+            Self::NotAllowed => "Network read: off",
+        }
+    }
+}
+
+/// Shown beside network read status while per-pairing disclosure review is not
+/// yet enabled (Spec #1276 Phase 3, #1290).
+pub const DISCLOSURE_DISABLED_NOTE: &str = "Connection disclosure: off";
+
+/// Explanation shown when a Peer is paused and `network:read` cannot be toggled
+/// on without first resuming ordinary access (#1290).
+pub const PAUSED_NETWORK_READ_NOTE: &str =
+    "Paused peers cannot read network observations. Resume access first to grant it.";
+
+/// What the owner reviews before expanding `network:read` to a Peer that does
+/// not already hold it (Spec #1276 Phase 3, #1274, #1290).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NetworkReadReview {
+    pub heading: &'static str,
+    pub explanation: &'static str,
+    pub disclosure_note: &'static str,
+    pub confirm_label: &'static str,
+}
+
+/// The deliberate review copy shown before granting `network:read`.
+pub const NETWORK_READ_REVIEW: NetworkReadReview = NetworkReadReview {
+    heading: "Review network read access",
+    explanation: "Allows this peer to read permitted network observations from this machine, \
+                  including machines it has never paired with, machine names, full identity \
+                  fingerprints, pairing directions, connection state, paths, and permitted recent \
+                  changes (including earlier permitted events). Credentials, session content and \
+                  activity, grants, and administration are never included.",
+    disclosure_note: "Reading is separate from connection disclosure. Until per-pairing \
+                      disclosure is supported and agreed at both ends, no connection details are \
+                      disclosed.",
+    confirm_label: "I understand this peer may read permitted network observations",
+};
+
 /// What a listing says of one Peer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerReading<'a> {
@@ -44,6 +113,10 @@ pub struct PeerReading<'a> {
     pub behind: Option<&'static str>,
     /// Its Grant in a few words: "Operate · routine".
     pub access: Option<String>,
+    /// Effective right to read network observations, separate from disclosure.
+    pub network_read: Option<PeerNetworkReadRight>,
+    /// Current connection disclosure standing, kept separate from read access.
+    pub disclosure: &'static str,
     /// Saved authenticated identity details (algorithm and attributed storage
     /// claim) for Peer details views; kept out of ordinary list summaries.
     pub identity: Option<SavedIdentityDisplay>,
@@ -53,6 +126,7 @@ impl<'a> PeerReading<'a> {
     /// What is said of `peer` as of `now`. Only its coming and going is told
     /// as it happens, so a Client reads this again as time passes.
     pub fn of(peer: &'a Peer, now: SessionTimestamp) -> Self {
+        let grant = peer.grant.grant();
         Self {
             name: &peer.name,
             fingerprint: short_fingerprint(&peer.fingerprint),
@@ -71,7 +145,9 @@ impl<'a> PeerReading<'a> {
             },
             paired: peer.paired_at.map(|at| format!("Paired {}", ago(at, now))),
             behind: peer.behind.then_some("Too old · update Shaman there"),
-            access: peer.grant.grant().map(|grant| grant.summary()),
+            access: grant.as_ref().map(PeerGrant::summary),
+            network_read: grant.as_ref().map(PeerNetworkReadRight::of),
+            disclosure: DISCLOSURE_DISABLED_NOTE,
             identity: peer.identity.as_ref().map(describe_saved_identity),
         }
     }
@@ -118,6 +194,11 @@ pub const fn capability_words(capability: PeerCapability) -> ChoiceWords {
             "Change GitHub",
             "File, edit, comment on, review and merge, and push and open pull requests, as this \
              machine is signed in to GitHub",
+        ),
+        PeerCapability::NetworkRead => (
+            "Read network observations",
+            "Read this machine's permitted network observations; separate from connection \
+             disclosure",
         ),
         PeerCapability::AgentsRemote => (
             "Let its agents act here",
@@ -256,9 +337,34 @@ impl GrantDraft {
         };
     }
 
+    /// Whether `capability` may be toggled in this draft. Toggling
+    /// `network:read` on a paused draft is disallowed so editing network read
+    /// access never resumes a paused Peer (#1290).
+    pub fn can_toggle(&self, capability: PeerCapability) -> bool {
+        !(capability == PeerCapability::NetworkRead && self.grant().is_paused())
+    }
+
+    /// Whether this draft newly grants `network:read` to a Peer that does not
+    /// already hold it (either directly or via a Preset such as Operate or
+    /// Full).
+    pub fn expands_network_read(&self) -> bool {
+        !self.held.allows(PeerCapability::NetworkRead) && self.allows(PeerCapability::NetworkRead)
+    }
+
+    /// The deliberate review required before saving this draft, where it
+    /// expands `network:read`.
+    pub fn network_read_review(&self) -> Option<NetworkReadReview> {
+        self.expands_network_read().then_some(NETWORK_READ_REVIEW)
+    }
+
     /// Allows `capability`, or allows it no longer. Back as the Peer holds it,
-    /// it is something the reader has said nothing of.
+    /// it is something the reader has said nothing of. Toggling `network:read`
+    /// while the draft is paused is ignored so editing never resumes a paused
+    /// Peer.
     pub fn toggle(&mut self, capability: PeerCapability) {
+        if !self.can_toggle(capability) {
+            return;
+        }
         let allowed = !self.allows(capability);
         if allowed == self.held.allows(capability) {
             self.capabilities.remove(&capability);
@@ -326,6 +432,9 @@ pub enum PeerEditAnswered {
 pub struct PeerEdit {
     peer_id: String,
     draft: GrantDraft,
+    /// Whether the owner has explicitly confirmed the deliberate review for
+    /// expanding `network:read` in the current draft.
+    network_read_reviewed: bool,
     /// The request that saves it, while it is awaited.
     saving: Option<u64>,
     refusal: Option<String>,
@@ -338,6 +447,7 @@ impl PeerEdit {
         Some(Self {
             peer_id: peer.id.clone(),
             draft: GrantDraft::new(peer.grant.grant()?),
+            network_read_reviewed: false,
             saving: None,
             refusal: None,
         })
@@ -351,9 +461,47 @@ impl PeerEdit {
         &self.draft
     }
 
-    /// The draft, to change; none while it is being saved.
+    /// The draft, to change; none while it is being saved. Changing the draft
+    /// clears any prior `network:read` expansion confirmation so the final
+    /// expansion is always reviewed deliberately.
     pub fn draft_mut(&mut self) -> Option<&mut GrantDraft> {
-        self.saving.is_none().then_some(&mut self.draft)
+        if self.saving.is_some() {
+            return None;
+        }
+        self.network_read_reviewed = false;
+        Some(&mut self.draft)
+    }
+
+    /// Whether the current draft expands `network:read` and still awaits
+    /// deliberate review confirmation before saving.
+    pub fn needs_network_read_review(&self) -> bool {
+        self.draft.expands_network_read() && !self.network_read_reviewed
+    }
+
+    /// Whether the owner has confirmed the deliberate review for the current
+    /// `network:read` expansion.
+    pub fn network_read_reviewed(&self) -> bool {
+        self.draft.expands_network_read() && self.network_read_reviewed
+    }
+
+    /// Sets whether the owner has confirmed the deliberate review for
+    /// expanding `network:read`. Ignored while saving or when the draft does
+    /// not expand `network:read`.
+    pub fn set_network_read_reviewed(&mut self, reviewed: bool) {
+        if self.saving.is_none() && self.draft.expands_network_read() {
+            self.network_read_reviewed = reviewed;
+        }
+    }
+
+    /// Confirms the deliberate review for expanding `network:read`.
+    pub fn confirm_network_read_review(&mut self) {
+        self.set_network_read_reviewed(true);
+    }
+
+    /// Whether this edit is ready to save (has changes and any required
+    /// `network:read` review has been confirmed).
+    pub fn can_save(&self) -> bool {
+        self.saving.is_none() && self.draft.request().is_some() && !self.needs_network_read_review()
     }
 
     pub const fn is_saving(&self) -> bool {
@@ -374,16 +522,20 @@ impl PeerEdit {
         };
         if let Some(held) = peer.grant.grant() {
             self.draft.held = held;
+            if !self.draft.expands_network_read() {
+                self.network_read_reviewed = false;
+            }
         }
         true
     }
 
     /// What to ask the Server for, of the Peer [`Self::peer_id`], to save it,
     /// as the Client's own request `request_id`: it is being saved from then
-    /// on, until that is [`Self::answered`]. None where it is already, or
-    /// where nothing is changed.
+    /// on, until that is [`Self::answered`]. None where it is already, where
+    /// nothing is changed, or where a `network:read` expansion has not yet
+    /// been deliberately reviewed.
     pub fn save(&mut self, request_id: u64) -> Option<UpdatePeerRequest> {
-        if self.saving.is_some() {
+        if !self.can_save() {
             return None;
         }
         let request = self.draft.request()?;

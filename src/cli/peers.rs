@@ -65,7 +65,7 @@ impl InviteGrantArguments {
     /// What was asked for and nothing else: a preset says both parts, and a
     /// part nothing says is the Server's to give.
     pub(super) fn stated(&self) -> StatedGrant {
-        let preset = self.preset.map(PeerGrantPreset::grant);
+        let preset = self.preset.map(PeerGrantPreset::unreviewed_grant);
         let named = (!self.capability.is_empty()).then(|| self.capability.clone());
         StatedGrant {
             capabilities: named.or(preset.as_ref().map(|grant| grant.capabilities().to_vec())),
@@ -181,7 +181,7 @@ impl UpdateArguments {
         let (added, removed) = (&self.add_capability, &self.remove_capability);
         if let Some(preset) = self.preset {
             let capabilities = preset
-                .capabilities()
+                .unreviewed_capabilities()
                 .iter()
                 .chain(added)
                 .filter(|capability| !removed.contains(capability))
@@ -695,6 +695,7 @@ mod tests {
                             "usage:read",
                             "forge:read",
                             "forge:write",
+                            "network:read",
                         ],
                         "posture_ceiling": "routine",
                         "paired_at": "2023-11-14T22:13:20.123Z",

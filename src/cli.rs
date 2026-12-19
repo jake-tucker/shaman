@@ -1512,6 +1512,7 @@ mod tests {
                     "usage:read",
                     "forge:read",
                     "forge:write",
+                    "network:read",
                 ],
                 "posture_ceiling": "routine",
             })

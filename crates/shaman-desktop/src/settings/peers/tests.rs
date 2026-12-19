@@ -486,3 +486,175 @@ fn peer_details_reveal_full_fingerprint_and_attributed_storage_claim_without_lis
         "Update Shaman on this machine to recognise this identity."
     );
 }
+
+#[test]
+fn network_read_access_shows_effective_rights_requires_review_and_never_resumes_paused_peers() {
+    let upgraded_full = fixtures::peer(
+        "studio",
+        "aa11bb22",
+        PeerGrantPreset::Full.unreviewed_grant(),
+    );
+    let paused = fixtures::peer(
+        "tablet",
+        "cc33dd44",
+        PeerGrant::new([], PostureCeiling::Ask),
+    );
+    let reader = phone(); // Operate includes network:read
+
+    let (Opened { mut rt, .. }, mut replies) =
+        on_paired_peers(&[reader.clone(), upgraded_full.clone(), paused.clone()]);
+
+    // Each incoming peer shows its effective network read right and separate disclosure state.
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "network-read")),
+        "Network read: allowed"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&reader.id, "disclosure")),
+        "Connection disclosure: off"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&upgraded_full.id, "network-read")),
+        "Network read: off"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&paused.id, "network-read")),
+        "Network read: paused"
+    );
+
+    // Expanding network:read via Full preset on an upgraded Full peer requires deliberate review.
+    press(&mut rt, &part_key(&upgraded_full.id, "edit"));
+    settled(&mut rt);
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_none());
+
+    pick(&mut rt, PRESETS_KEY, "Full");
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_some());
+    let tree = rt.accessibility_json();
+    assert!(
+        a11y_states(a11y_node(&tree, SAVE_KEY).unwrap()).contains(&"disabled"),
+        "Save must stay disabled until network:read expansion is reviewed"
+    );
+    press(&mut rt, SAVE_KEY);
+    settled(&mut rt);
+    assert_eq!(requests(&mut replies), []);
+
+    // Confirming the review enables Save and sends the explicit network:read addition.
+    press(&mut rt, NETWORK_REVIEW_CONFIRM_KEY);
+    settled(&mut rt);
+    press(&mut rt, SAVE_KEY);
+    let asked_for = requests(&mut replies);
+    let [
+        PeersRequest::Update {
+            request_id,
+            peer_id,
+            request,
+        },
+    ] = &asked_for[..]
+    else {
+        panic!("expected one Update request after review confirmation: {asked_for:?}");
+    };
+    assert_eq!(*peer_id, upgraded_full.id);
+    assert!(
+        request
+            .add_capabilities
+            .contains(&PeerCapability::NetworkRead)
+    );
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Updated {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+
+    // Withdrawing network:read requires no confirmation.
+    press(&mut rt, &part_key(&reader.id, "edit"));
+    settled(&mut rt);
+    press(&mut rt, &capability_key(PeerCapability::NetworkRead));
+    settled(&mut rt);
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_none());
+    press(&mut rt, SAVE_KEY);
+    let withdrew = requests(&mut replies);
+    let [
+        PeersRequest::Update {
+            request_id,
+            request,
+            ..
+        },
+    ] = &withdrew[..]
+    else {
+        panic!("expected withdrawal request without review confirmation: {withdrew:?}");
+    };
+    assert_eq!(
+        request.remove_capabilities,
+        vec![PeerCapability::NetworkRead]
+    );
+    hand_own(
+        &mut rt,
+        OwnAnswer::Peers(PeersAnswer::Updated {
+            request_id: *request_id,
+            result: Ok(()),
+        }),
+    );
+    settled(&mut rt);
+
+    // Editing a paused peer disables Read network observations so it can never resume it.
+    press(&mut rt, &part_key(&paused.id, "edit"));
+    settled(&mut rt);
+    let tree = rt.accessibility_json();
+    assert!(
+        a11y_states(a11y_node(&tree, &capability_key(PeerCapability::NetworkRead)).unwrap())
+            .contains(&"disabled"),
+        "Read network observations must be disabled for a paused peer"
+    );
+    press(&mut rt, &capability_key(PeerCapability::NetworkRead));
+    settled(&mut rt);
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_none());
+    assert_eq!(requests(&mut replies), []);
+}
+
+#[test]
+fn paired_remotes_show_received_network_read_grant_separate_from_disclosure() {
+    use crate::settings::serving::remote_part_key;
+    use shaman_protocol::{Remote, RemoteStatus};
+
+    let make_remote = |name: &str, grant: Option<PeerGrant>| Remote {
+        name: name.to_owned(),
+        fingerprint: "1234567890abcdef".repeat(4),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: grant.as_ref().map(|g| g.capabilities().to_vec()),
+        posture_ceiling: grant.as_ref().map(PeerGrant::posture_ceiling),
+        identity: None,
+    };
+
+    let granted = make_remote("studio", Some(PeerGrantPreset::Operate.grant()));
+    let not_granted = make_remote("mini", Some(PeerGrantPreset::Full.unreviewed_grant()));
+    let paused = make_remote("nas", Some(PeerGrant::new([], PostureCeiling::Ask)));
+
+    let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![granted, not_granted, paused])),
+    );
+    settled(&mut rt);
+
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "network-read")),
+        "Network read: Granted"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("studio", "disclosure")),
+        "Connection disclosure: Private (not enabled)"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("mini", "network-read")),
+        "Network read: Not granted"
+    );
+    assert_eq!(
+        text_of(&rt, &remote_part_key("nas", "network-read")),
+        "Network read: Paused"
+    );
+}

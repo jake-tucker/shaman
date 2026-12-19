@@ -709,6 +709,39 @@ impl RemoteConnectionState {
     }
 }
 
+/// What an outgoing paired Server has granted this machine for reading its
+/// network observations, shown separately from ordinary access and from
+/// connection disclosure (Spec #1276 Phase 3, #1290).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceivedNetworkReadGrant {
+    /// The paired Server granted `network:read` to this machine.
+    Granted,
+    /// This machine's access on that Server is paused, so it cannot read
+    /// network observations.
+    Paused,
+    /// The paired Server has not granted `network:read` (either withheld or
+    /// unsupported).
+    NotGranted,
+}
+
+impl ReceivedNetworkReadGrant {
+    pub fn of(remote: &Remote) -> Self {
+        match remote.grant() {
+            Some(grant) if grant.is_paused() => Self::Paused,
+            Some(grant) if grant.reads_network() => Self::Granted,
+            _ => Self::NotGranted,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Granted => "Granted",
+            Self::Paused => "Paused",
+            Self::NotGranted => "Not granted",
+        }
+    }
+}
+
 /// Access standing of a paired Remote, shown independently of whether the
 /// connection is up (so "Connected" and "Access paused" coexist cleanly).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -716,16 +749,28 @@ pub struct PresentedAccess {
     pub label: String,
     pub paused: bool,
     pub remedy: Option<String>,
+    /// Received `network:read` grant from this outgoing paired Server.
+    pub network_read: ReceivedNetworkReadGrant,
+    /// Human-readable label for the received `network:read` grant.
+    pub network_read_label: &'static str,
+    /// Connection disclosure standing, kept separate from reading.
+    pub disclosure_label: &'static str,
 }
 
 impl PresentedAccess {
     pub fn of(remote: &Remote) -> Self {
         let access = RemoteAccess::of(remote);
+        let network_read = ReceivedNetworkReadGrant::of(remote);
+        let network_read_label = network_read.label();
+        let disclosure_label = "Private (not enabled)";
         match access.barred() {
             Some(Barred::Paused) => Self {
                 label: "Access paused".to_owned(),
                 paused: true,
                 remedy: Some(PAUSED_ACCESS_REMEDY.to_owned()),
+                network_read,
+                network_read_label,
+                disclosure_label,
             },
             _ => Self {
                 label: access
@@ -733,6 +778,9 @@ impl PresentedAccess {
                     .unwrap_or_else(|| "Access unknown".to_owned()),
                 paused: false,
                 remedy: None,
+                network_read,
+                network_read_label,
+                disclosure_label,
             },
         }
     }
@@ -831,6 +879,10 @@ impl PassiveRemoteDetails {
             self.name,
             self.connection.label(),
             self.access.label
+        ));
+        lines.push(format!(
+            "  Network read: {} · Connection disclosure: {}",
+            self.access.network_read_label, self.access.disclosure_label
         ));
         let carrying = self
             .selected_work_path
@@ -1339,5 +1391,40 @@ mod tests {
         assert!(details.redacted_history_copy.contains("UDP didn't answer"));
         assert!(!details.redacted_history_copy.contains("studio"));
         assert!(!details.redacted_history_copy.contains("192.168."));
+    }
+
+    #[test]
+    fn outgoing_remote_shows_received_network_read_grant_separate_from_disclosure() {
+        let mut granted = sample_remote(RemoteStatus::Available, false);
+        granted.capabilities = Some(vec![
+            shaman_protocol::PeerCapability::SessionsRead,
+            shaman_protocol::PeerCapability::NetworkRead,
+        ]);
+        let access = PresentedAccess::of(&granted);
+        assert_eq!(access.network_read, ReceivedNetworkReadGrant::Granted);
+        assert_eq!(access.network_read_label, "Granted");
+        assert_eq!(access.disclosure_label, "Private (not enabled)");
+
+        let mut not_granted = sample_remote(RemoteStatus::Available, false);
+        not_granted.capabilities = Some(
+            shaman_protocol::PeerGrantPreset::Full
+                .unreviewed_capabilities()
+                .to_vec(),
+        );
+        let access = PresentedAccess::of(&not_granted);
+        assert_eq!(access.network_read, ReceivedNetworkReadGrant::NotGranted);
+        assert_eq!(access.network_read_label, "Not granted");
+
+        let mut older_server = sample_remote(RemoteStatus::Available, false);
+        older_server.capabilities = None;
+        older_server.posture_ceiling = None;
+        let access = PresentedAccess::of(&older_server);
+        assert_eq!(access.network_read, ReceivedNetworkReadGrant::NotGranted);
+
+        let paused = sample_remote(RemoteStatus::Available, true);
+        let access = PresentedAccess::of(&paused);
+        assert_eq!(access.network_read, ReceivedNetworkReadGrant::Paused);
+        assert_eq!(access.network_read_label, "Paused");
+        assert!(access.paused);
     }
 }

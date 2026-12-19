@@ -740,11 +740,14 @@ async fn an_invite_grants_what_it_says_and_operating_where_it_says_nothing() {
         .redeem_as(invite.invite, REMOTE)
         .await
         .expect("pair");
-    assert_eq!(servers.peer().await.grant.grant(), Some(operate()));
+    assert_eq!(
+        servers.peer().await.grant.grant(),
+        Some(PeerGrantPreset::Operate.unreviewed_grant())
+    );
     assert_eq!(
         servers.held_by_the_laptop().await,
-        Some(operate()),
-        "the laptop is told as it enrolls"
+        Some(PeerGrantPreset::Operate.unreviewed_grant()),
+        "the laptop is told as it enrolls, without implicit network:read"
     );
 
     // Enrolled again by another Invite, it holds what that one grants, wider
@@ -1024,7 +1027,10 @@ async fn a_server_paired_back_may_operate_whatever_the_first_pairing_granted() {
     })
     .await
     .expect("the workstation pairs back");
-    assert_eq!(enrolled.grant.grant(), Some(operate()));
+    assert_eq!(
+        enrolled.grant.grant(),
+        Some(PeerGrantPreset::Operate.unreviewed_grant())
+    );
     assert_eq!(servers.peer().await.grant.grant(), Some(full()));
     servers.shutdown().await;
 }
@@ -1060,7 +1066,10 @@ async fn losing_a_capability_ends_the_streams_that_take_it_and_nothing_else() {
         }
         serde_json::from_slice(&line).unwrap()
     };
-    assert_eq!(told().await["capabilities"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        told().await["capabilities"].as_array().unwrap().len(),
+        PeerCapability::ALL.len()
+    );
 
     // One that takes something else goes on past an edit, which is told.
     servers
