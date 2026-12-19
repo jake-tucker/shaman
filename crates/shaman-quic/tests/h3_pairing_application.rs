@@ -3745,6 +3745,10 @@ async fn http2_and_http3_attribution_parity_forged_headers_and_sidekick_gating()
     harness.shutdown().await;
 }
 
+#[cfg(feature = "test-support")]
+#[path = "common/nat_lab.rs"]
+mod nat_lab;
+
 #[path = "common/packet_application.rs"]
 mod packet_application;
 

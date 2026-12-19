@@ -59,7 +59,9 @@ fn observe(port: &Port, counts: &Arc<Traffic>) -> Box<dyn PacketPort> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replacement() {
-    timeout(Duration::from_secs(20), exercise()).await.unwrap();
+    timeout(Duration::from_secs(20), exercise(false))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -142,7 +144,7 @@ async fn hostname_udp_resolves_both_families_with_a_proxied_websocket() {
     }
 }
 
-async fn exercise() {
+pub(super) async fn exercise(_linux_mtu: bool) {
     let harness = RealPairingHarness::start("packet-udp").await;
     let signer = harness.seam.identity_signer().await.unwrap();
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [42; 32]);
@@ -249,8 +251,13 @@ async fn exercise() {
                 // A reduced MTU on just the return path still passes small echoes.
                 // A replacement has dropped the original observer already.
                 s.retired.notified().await;
-                s.short_return.store(true, Ordering::Relaxed);
-                s.retired.notified().await;
+                if _linux_mtu {
+                    #[cfg(feature = "test-support")]
+                    super::nat_lab::reject_oversized_return(&serve, addr).await;
+                } else {
+                    s.short_return.store(true, Ordering::Relaxed);
+                    s.retired.notified().await;
+                }
             }
             _ => {
                 assert!(serve.replace(Some(observe(&served, &s))).await);

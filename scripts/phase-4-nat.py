@@ -2,6 +2,7 @@
 """Isolated Linux packet lab. Run with unshare -Urn, Python 3.12, iproute2 and nftables.
 All interfaces, routes, sysctls and rules live in anonymous, process-owned namespaces.
 """
+import errno
 import os
 import select
 import socket
@@ -70,9 +71,16 @@ def frame(length):
     return buf
 
 
-def bridge(a, b, left, right):
+def fragmentation_failures():
+    # Read the router namespace, not the client's cached path MTU.
+    names, values = Path("/proc/net/snmp").read_text().splitlines()[:2]
+    return int(values.split()[names.split().index("FragFails")])
+
+
+def bridge(a, b, left, right, mtu):
     """Carry opaque test datagrams through the actual mappings in both directions."""
     peers = {a: (right, 0), b: (left, 1)}
+    failed = fragmentation_failures() if mtu else None
     print("ready", flush=True)
     while True:
         readable, _, _ = select.select([a, b, 0], [], [])
@@ -81,7 +89,18 @@ def bridge(a, b, left, right):
                 header = frame(3)
                 packet = frame(int.from_bytes(header[1:], "big"))
                 if header[0] == 0:
-                    a.sendto(packet, right)
+                    try:
+                        a.sendto(packet, right)
+                    except OSError as error:
+                        # Subsequent sends can hit the cached PMTU locally.
+                        if not mtu or error.errno != errno.EMSGSIZE:
+                            raise
+                    if (failed is not None and len(packet) + 28 > mtu
+                            and fragmentation_failures() > failed):
+                        # A separate control record, never delivered to either socket.
+                        sys.stdout.buffer.write(b"\x02" + len(packet).to_bytes(2, "big"))
+                        sys.stdout.buffer.flush()
+                        failed = None
                 else:
                     b.sendto(packet, left)
             else:
@@ -166,8 +185,16 @@ table ip lab {{
         # Use a new external port and retire the old port before the next probe.
         run(f"nft insert rule ip lab outbound ip saddr 10.0.1.2 udp sport 4000 snat to {public}:7002")
         run("nft insert rule ip lab ingress udp dport 6001 drop")
-    if name == "mtu":
-        run("ip route add 10.0.2.2/32 dev lan2 mtu 1250")
+    mtu = {"mtu": 1220, "relay-mtu": 1250}.get(name)
+    if mtu:
+        run(f"ip route add 10.0.2.2/32 dev lan2 mtu {mtu}")
+        # Keep the smaller direction usable for short probes. The relay
+        # case admits an inner QUIC packet but not its 32-byte envelope.
+        small = bytes(1200 if name == "relay-mtu" else 64)
+        a.sendto(small, (other, 6002))
+        check(receive(b) == (small, (public, 6001)), "below MTU")
+        marker = bytes(1200 if name == "mtu" else 1232)
+        before = fragmentation_failures()
     if name == "netem":
         run("tc qdisc add dev lan2 root netem delay 10ms loss 10% reorder 50%")
     if tunnel:
@@ -177,7 +204,7 @@ table ip lab {{
             # before the first outbound probe, bypassing the SNAT rule.
             a.sendto(b"map", (other, 6002))
             check(receive(b) == (b"map", (public, 7001)), "peer mapping")
-        bridge(a, b, (public, 6001), (other, 6002))
+        bridge(a, b, (public, 6001), (other, 6002), mtu)
         return
     count = 100 if name == "netem" else 1
     start = time.monotonic()
@@ -199,7 +226,9 @@ table ip lab {{
     back = receive(a)[0] == marker
     if name == "hairpin-off":
         check(not arrivals and not back, "hairpin disabled")
-    if name in ("mtu", "one-way"):
+    if mtu:
+        check(fragmentation_failures() > before, "no router MTU drop")
+    if mtu or name == "one-way":
         check(not arrivals and back, "asymmetric delivery")
     usable = any(source == (public, 6001) for _, source, _ in arrivals) and back
     check(usable == (name in ("independent", "filter", "hairpin-on", "expiry", "netem")), "same tuples")
@@ -216,5 +245,5 @@ if __name__ == "__main__":
         scenario(sys.argv[2], tunnel=True)
         sys.exit()
     for case in ("independent", "filter", "mapping", "mapping-filter", "hairpin-on",
-                 "hairpin-off", "expiry", "rebind", "netem", "mtu", "one-way"):
+                 "hairpin-off", "expiry", "rebind", "netem", "mtu", "relay-mtu", "one-way"):
         scenario(case)

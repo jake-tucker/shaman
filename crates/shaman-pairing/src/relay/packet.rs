@@ -492,7 +492,7 @@ impl Driver {
             loop {
                 if !releasing
                     && udp.enabled()
-                    && let Some(serial) = control.udp_rekey_due(udp::now())
+                    && let Some(serial) = control.udp_rekey_due(udp.rekey_time())
                 {
                     queue_control(&mut control, &replies, S::Rekey { serial })?;
                 }

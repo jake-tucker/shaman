@@ -16,7 +16,7 @@
 | Field | Observation |
 | --- | --- |
 | Source | Phase 4 integration `6fff967b3` plus the verification changes alongside this report. Phase 3 `fc865a46d` has the same shipping sources as `f85b1d8b8`. |
-| Platform | Windows x86_64, Rust 1.99.1, 2026-12-18 UTC. Linux 6.18 under WSL 2 for packet forwarding. |
+| Platform | Windows x86_64, Rust 1.99.1, 2026-12-18 and 2026-12-19 UTC. Linux 6.18 under WSL 2 for packet forwarding. |
 | Profiles | Locked release binaries and examples. Unoptimized nextest binaries with incremental compilation and dev debug info disabled. |
 | Protocol | Exact `unstable-3`, optional format 1. Pairing 154, floor 151. No change to either wire in this verification. |
 
@@ -24,7 +24,7 @@
 
 The [Linux lab](../../scripts/phase-4-nat.py) creates a router, two clients and a reflector in anonymous network namespaces. Each client has its own veth link and default route. One router implements the two translation policies using nftables and conntrack. Hairpin cases share a public alias. The process releases the interfaces, routes and rules on exit.
 
-The standalone run checks the observed source at two destinations, unsolicited traffic from a third port, full-sized UDP delivery and a request and reply on the TCP connection opened before impairment. The separate [application test](../../crates/shaman-quic/tests/common/packet_application.rs) runs the production probe, QUIC and HTTP/3 implementations. Two loopback aliases represent the reflected tuples. A [pipe bridge](../../crates/shaman-quic/tests/common/nat_lab.rs) carries datagrams to and from Linux sockets. Only datagrams arriving through the namespace network from the expected tuple reach the opposite alias. The relay stays on loopback. This isolates traversal from the separate authenticated reflection tests. No public DNS, physical router, radio or production proxy is involved.
+The standalone run checks the observed source at two destinations, unsolicited traffic from a third port, full-sized UDP delivery and a request and reply on the TCP connection opened before impairment. The separate [application test](../../crates/shaman-quic/tests/common/packet_application.rs) runs the production probe, QUIC and HTTP/3 implementations. Two loopback aliases represent the reflected tuples. A [pipe bridge](../../crates/shaman-quic/tests/common/nat_lab.rs) carries datagrams to and from Linux sockets. Only datagrams arriving through the namespace network from the expected tuple reach the opposite alias. The relay stays on loopback during traversal. A separate relay MTU case maps the UDP listener through the same bridge. The authenticated reflection tests run separately. No public DNS, physical router, radio or production proxy is involved.
 
 ## 4. Reproducible commands (placeholders)
 
@@ -37,7 +37,7 @@ cargo run --locked --bin shaman-pairing-wire -- check
 cargo run --locked --bin shaman-pairing-wire -- check-floor
 cargo nextest run --locked --tests --no-fail-fast -j 4 -E 'package(/^(shaman-relay|shaman-relay-protocol|shaman-relay-address|shaman-quic|shaman-pairing|shaman-thin-client)$/) | test(/relay|discovery|handoff|recovery|pairing/)'
 cargo nextest run --locked --test h3_pairing_application --test strategy_suite_matrix --test relay_control --no-fail-fast -j 4
-cargo nextest run --locked --lib -E 'test(seeded_nat_delivery)' --success-output immediate
+cargo nextest run --locked --lib --success-output immediate -E 'test(seeded_nat_delivery) | (package(shaman-relay) & test(udp_))'
 cargo nextest run --locked --test strategy_suite_matrix --stress-count 100 -E 'test(ordered)'
 cargo nextest run --locked --test h3_pairing_application --stress-count 100 --success-output immediate -E 'test(packet_pairing_enrolment_health_and_stream_handoff) | test(udp_and_framed)'
 # Standalone packet checks from a Linux shell
@@ -80,25 +80,30 @@ The Phase 4 driver exercises both 153 ↔ 154 peer/server directions. It runs th
 
 ### 6.1 Linux and seeded delivery
 
-11/11 standalone cases retained the original TCP stream. In the application run, a title change and returned event had to match the original connection and SSE stream. Times are individual observations from the final eleven-case run. Direct timing includes traversal and bilateral validation. Fallback timing starts at a new control request after the probe consumer exited. The test also requires a successful change during the attempt.
+12/12 standalone cases retained the original TCP stream. All 12 application cases passed in 52.643 s. The first eleven require a title change and returned event on the original connection and SSE stream. Each time is one observation. Direct timing includes traversal and bilateral validation. Fallback timing starts at a new control request after the probe consumer exits. The test also requires a successful change during the attempt. The final row uses a separate live grant subscription. Its timer includes Linux setup, port replacement, size-check retries and fallback through the grant update and eight concurrent health checks.
 
 | Linux case | Result | Control / useful output (ms) |
 | --- | --- | ---: |
-| Independent mapping and filtering | Direct | 16.291 / 16.301 |
-| Destination-dependent filtering | Direct | 318.849 / 318.862 |
-| Destination-dependent mapping | Relay | 1.376 / 1.392 |
-| Both destination-dependent | Relay | 1.526 / 1.536 |
-| Hairpin enabled | Direct | 16.698 / 16.709 |
-| Hairpin disabled | Relay | 1.431 / 1.444 |
-| Expired binding, fresh outbound mapping | Direct | 272.007 / 272.020 |
-| Port rebinding | Relay | 1.221 / 1.232 |
-| One-way loss | Relay | 1.563 / 1.580 |
-| 10 ms delay, 10% loss, 50% reordering on one egress | Direct | 112.609 / 112.620 |
-| Asymmetric route MTU | Direct. The route allowed 1,200 bytes. Standalone, 1,232 bytes with fragmentation disabled failed one way and arrived intact in reverse. | 16.490 / 16.499 |
+| Independent mapping and filtering | Direct | 32.199 / 32.212 |
+| Destination-dependent filtering | Direct | 260.595 / 260.606 |
+| Destination-dependent mapping | Relay | 1.484 / 1.500 |
+| Both destination-dependent | Relay | 1.405 / 1.418 |
+| Hairpin enabled | Direct | 7.595 / 7.605 |
+| Hairpin disabled | Relay | 1.384 / 1.393 |
+| Expired binding, fresh outbound mapping | Direct | 320.637 / 320.650 |
+| Port rebinding | Relay | 1.453 / 1.467 |
+| One-way loss | Relay | 1.471 / 1.486 |
+| Direct QUIC, asymmetric MTU 1,220 | Relay | 1.927 / 1.936 |
+| 10 ms delay, 10% loss, 50% reordering on one egress | Direct | 337.577 / 337.592 |
+| Relay UDP, asymmetric MTU 1,250 | Serving leg framed, caller UDP | 1,781.624 / 1,781.032 |
 
-The initial mapping fixture allowed the reverse flow to allocate a mapping first. Two runs promoted direct. The fixture now allocates and verifies the destination-specific mapping before bridging. With that correction one run delivered all ten handoff markers but timed out after promotion and disabling advertising in the netem case. A same-build repeat passed all ten in 63.92 s. The final eleven-case run including asymmetric MTU passed in 54.16 s. Negative cases inject a 400 ms probe window. Netem loss is stochastic. Keep the later timeout open.
+The earlier 1,250-byte route admitted direct QUIC. In the revised lab, the 1,220-byte route passes short probes and drops the 1,200-byte direct datagram (1,228 IP bytes). The 1,250-byte route passes 1,200 bytes and drops the relay's 1,232-byte size-check response (1,260 IP bytes). Both standalone cases require the full payload in reverse and a request and response on the original TCP stream. Both application cases require a rise in the isolated router's fragmentation failure counter and the expected dropped payload length. The [relay case](../../crates/shaman-quic/tests/common/packet_udp.rs) also checks the original connection, one live association, the changed grant and data counters on both legs.
 
-The Rust test ran 5,000 deterministic schedules per family through real shared sockets and the probe state machines with virtual time. Seeds 0–4,999 per family vary filtering, shared-address forwarding, source remapping, one-way and random drops, delay, reordering, duplication and arrival one nanosecond either side of expiry or exactly at expiry. All 10,000 schedules matched the acceptance predicate, with 1,110 authenticated hints and no accepted duplicates. A hint alone cannot promote a route.
+The initial mapping fixture allowed the reverse flow to allocate a mapping first. Two runs promoted direct. The fixture now allocates and verifies the destination-specific mapping before bridging. With that correction one run delivered all ten handoff markers but timed out after promotion and disabling advertising in the netem case. A same-build repeat passed all ten in 63.92 s. Negative cases inject a 400 ms probe window. Netem loss is stochastic. Keep the later timeout open.
+
+The Rust test ran 5,000 deterministic schedules per family through real shared sockets and the probe state machines with virtual time. Seeds 0–4,999 per family vary filtering, shared-address forwarding, source remapping, one-way and random drops, delay, reordering, duplication and arrival one nanosecond either side of expiry or exactly at expiry. All 10,000 schedules matched the acceptance predicate. The simulation refreshes the mapping on each outbound probe. Half the schedules use an independent 300–599 ms idle limit. In 228 schedules the binding expired before an otherwise valid reply arrived within the probe window.
+
+Of 882 authenticated hints, 256 failed the outbound size check and 230 failed the return size check. The simulator budgets 28 bytes of IPv4 or 48 bytes of IPv6 and UDP headers, admits a 1,200-byte marker at the exact threshold and drops it one byte below. It sends permitted markers through the shared sockets. Only 396 schedules delivered the full size in both directions. For all 9,604 failures, a distinct request and response crossed the same real WebSocket relay association opened before the first seed. This checks fallback availability. The Linux application test separately checks the HTTP/3 stream and route selection.
 
 ### 6.2 Earlier guarantees
 
@@ -167,22 +172,26 @@ The [matched Phase 3](baselines/phase-3-matched-udp-windows-x86_64.json) and [Ph
 
 ### 8.2 Mixed release workload
 
-The [Phase 4 driver](../../examples/support/phase_4_verification.rs) reuses the [two-shard TLS proxy](../../examples/support/phase_3_verification.rs). The final full run passed both endpoint directions and the previous-relay check. The three groups of eight promoted backups had health p95 of 1.412, 1.242 and 1.485 ms. With one verifier, 48/48 proofs passed, peak queue 40, maximum wait 4.351 ms and maximum verification 0.210 ms. The wrong shard acquired no association.
+The [Phase 4 driver](../../examples/support/phase_4_verification.rs) reuses the [two-shard TLS proxy](../../examples/support/phase_3_verification.rs). The full run with live rekey passed both endpoint directions and the previous-relay check. The three groups of eight promoted backups had health p95 of 1.421, 1.311 and 1.289 ms. With one verifier, 48/48 proofs passed, peak queue 41, maximum wait 4.376 ms and maximum verification 0.307 ms. The wrong shard acquired no association.
 
 | Operation (ms) | n | p50 | p95 | p99 | Worst |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Caller tunnel cut through reproof and round trip | 100 | 2.551 | 16.036 | 24.605 | 31.556 |
-| Serving tunnel cut through reproof and round trip | 100 | 2.745 | 16.501 | 27.363 | 27.717 |
-| Additional joins from start of each batch of up to 16 | 254 | 33.805 | 42.326 | 43.251 | 48.119 |
-| Concurrent withdrawal through framed round trip | 255 | 21.296 | 22.154 | 22.208 | 22.221 |
+| Caller tunnel cut through reproof and round trip | 100 | 2.375 | 2.928 | 3.196 | 3.357 |
+| Serving tunnel cut through reproof and round trip | 100 | 2.406 | 3.012 | 3.696 | 16.839 |
+| Additional joins from start of each batch of up to 16 | 254 | 34.437 | 45.768 | 46.324 | 46.336 |
+| Concurrent withdrawal through framed round trip | 255 | 21.910 | 22.985 | 23.629 | 23.963 |
 
-At the account limit, one byte join and 255 packet associations were live. Join 257 was refused. Initially 64 pairs requested both UDP legs, 64 caller only, 64 serving only and 63 framed only. The driver cut both tunnels on the first pair together during traffic. Both stale senders failed. Both fresh credentials advanced one generation on the original association. Its first round trip completed in 4.977 ms and the independent four-byte marker arrived in 0.372 ms.
+At the account limit, one byte join and 255 packet associations were live. Join 257 was refused. Initially 64 pairs requested both UDP legs, 64 caller only, 64 serving only and 63 framed only. The driver cut both tunnels on the first pair together during traffic. Both stale senders failed. Both fresh credentials advanced one generation on the original association. Its first round trip completed in 4.581 ms and the independent four-byte marker arrived in 0.506 ms.
 
-Each pair sent 100 numbered 1,200-byte packets each way. The 254 background pairs staggered exchanges on a 100 ms schedule and repeated a missing direction after 60 ms, up to 40 attempts. The run delivered 61,200,000 useful bytes in 10.009907 s (5.83 MiB/s, paced). There were 1,201 repeat timers and 1,463 relay UDP drops counted since startup. These counts need not match. The relay also handles probes and the driver ignores late duplicates.
+**Live rekey under load.** At the first scheduled exchange on a caller-only UDP pair, the test port held a newly sealed one-byte marker. A [test-only clock input](../../crates/shaman-pairing/src/relay/packet/udp.rs) advanced just that endpoint's rotation poll to one second before grant expiry. The normal driver sent `Rekey` over the live tunnel to the release relay. Serial 1 advanced to 2 on the same association and generation, with the recovery credential unchanged. The [control state machine](../../crates/shaman-relay-protocol/src/v3/formats.rs) requires the next serial and rejects reuse of either directional key.
 
-**UDP did not persist under this load.** At 150 ms, the last ingress was UDP for 118 caller and 113 serving legs. At completion both counts were zero. Two earlier runs delivered every marker but failed the original end-of-run UDP assertion, also with zero on both sides (811 and 1,168 repeat timers, 1,021 and 1,429 drops). The driver now requires UDP ingress on each side during transfer, records the final mix separately and requires fresh validation. After explicit withdrawal, all 255 framed exchanges passed. The recovered pair then passed framed, caller-only, both UDP, serving-only and framed again while still at capacity. The short two-round repeat ended at 126 and 125. These are last-ingress observations. They establish fallback and re-entry, leaving sustained UDP performance and the cause of retirement open.
+After full-size validation of the new grant, the harness sent the held datagram from the original socket. It had never reached the relay before rotation. The receiving leg saw only numbered workload markers through withdrawal. The observer required fresh UDP data on both send and receive. Rotation through the next completed round trip took 1.639 ms in the full run and 2.623 ms in the two-round smoke run. These are individual observations. The other pairs continued their scheduled exchanges.
 
-Relay samples at idle, full and after traffic were 12,685,312 / 99,373,056 / 101,027,840 resident bytes, 163 / 723 / 739 handles and 46 / 921 / 4,468 cumulative CPU ms. At full occupancy 715/715 proofs had succeeded. Release left zero active and pending joins, with 256 completion records and no log failure. The other shard shed one connection at 8,192 sockets, using 42,934,272 resident bytes and 8,614 handles.
+Each pair sent 100 numbered 1,200-byte packets each way. The 254 background pairs staggered exchanges on a 100 ms schedule and repeated a missing direction after 60 ms, up to 40 attempts. The run delivered 61,200,000 useful bytes in 10.013281 s (5.83 MiB/s, paced). There were 1,176 repeat timers and 1,436 relay UDP drops counted since startup. These counts need not match. The relay also handles probes and the driver ignores late duplicates.
+
+**UDP did not persist under this load.** At 150 ms, the last ingress was UDP for 117 caller and 110 serving legs. At completion both counts were zero. Two earlier runs delivered every marker but failed the original end-of-run UDP assertion, also with zero on both sides (811 and 1,168 repeat timers, 1,021 and 1,429 drops). The driver now requires UDP ingress on each side during transfer, records the final mix separately and requires fresh validation. After explicit withdrawal, all 255 framed exchanges passed. The recovered pair then passed framed, caller-only, both UDP, serving-only and framed again while still at capacity. The short two-round repeat ended at 125 and 125. These are last-ingress observations. They establish fallback and re-entry, leaving sustained UDP performance and the cause of retirement open.
+
+Relay samples at idle, full and after traffic were 12,664,832 / 98,541,568 / 100,089,856 resident bytes, 163 / 721 / 739 handles and 15 / 875 / 4,546 cumulative CPU ms. At full occupancy 715/715 proofs had succeeded. Release left zero active and pending joins, with 256 completion records and no log failure. The other shard shed one connection at 8,192 sockets, using 42,889,216 resident bytes and 8,612 handles.
 
 ## 9. Maintainer review package and signer checks
 

@@ -16,8 +16,7 @@ async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_sh
 }
 
 #[cfg(feature = "test-support")]
-#[path = "nat_lab.rs"]
-mod nat_lab;
+use super::nat_lab;
 
 #[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -33,7 +32,7 @@ async fn linux_nat_stream_handoffs() {
         ("expiry", true),
         ("rebind", false),
         ("one-way", false),
-        ("mtu", true),
+        ("mtu", false),
         ("netem", true),
     ] {
         eprintln!("network {case}");
@@ -44,6 +43,10 @@ async fn linux_nat_stream_handoffs() {
         .await
         .unwrap();
     }
+    eprintln!("network relay-mtu");
+    timeout(Duration::from_secs(30), super::packet_udp::exercise(true))
+        .await
+        .unwrap();
 }
 
 async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) {
@@ -672,10 +675,10 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         use shaman_pairing::{TransportFeature, TransportSupport};
         use shaman_quic::packet::shared::{Port, probes::ProbeTimings};
         let mut tasks = tokio::task::JoinSet::new();
-        let ([caller_addr, server_addr], attempted) = if let Some((case, _)) = _network {
+        let ([caller_addr, server_addr], lab) = if let Some((case, _)) = _network {
             nat_lab::start(case, [c, s], &mut tasks).await
         } else {
-            ([c, s], Arc::new(AtomicUsize::new(0)))
+            ([c, s], Arc::default())
         };
         let mut dispatch = |mut port: Port| {
             let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -742,17 +745,24 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         assert!(carrier.start_traversal(timing, move |_| std::future::ready(prepared.take())));
         if matches!(_network, Some((_, false))) {
             timeout(Duration::from_secs(2), async {
-                while attempted.load(Ordering::Relaxed) == 0 {
+                while lab.sent.load(Ordering::Relaxed) == 0 {
                     sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .unwrap();
             checkpoint("nat-during-attempt", started).await;
-            timeout(Duration::from_secs(2), attempt.closed())
+            timeout(TEST_TIMEOUT, attempt.closed())
                 .await
                 .expect("probe consumer exits at expiry");
             assert!(tasks.try_join_next().is_none(), "network lab exited");
+            if matches!(_network, Some(("mtu", _))) {
+                assert_eq!(
+                    lab.dropped_size.load(Ordering::Relaxed),
+                    1200,
+                    "no direct QUIC MTU drop"
+                );
+            }
             assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
             assert!(!server.primary().borrow().is_punched_direct());
             checkpoint("nat-fallback", std::time::Instant::now()).await;

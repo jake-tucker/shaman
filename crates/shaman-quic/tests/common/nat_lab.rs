@@ -15,11 +15,17 @@ use tokio::{
     task::JoinSet,
 };
 
+#[derive(Default)]
+pub(super) struct Observations {
+    pub sent: AtomicUsize,
+    pub dropped_size: AtomicUsize,
+}
+
 pub(super) async fn start(
     case: &str,
     endpoints: [SocketAddr; 2],
     tasks: &mut JoinSet<()>,
-) -> ([SocketAddr; 2], Arc<AtomicUsize>) {
+) -> ([SocketAddr; 2], Arc<Observations>) {
     let mut command = if cfg!(windows) {
         let mut wsl = Command::new("wsl.exe");
         wsl.args(["--", "unshare"]);
@@ -50,8 +56,8 @@ pub(super) async fn start(
     let bind = async || Arc::new(UdpSocket::bind(super::loopback_v4()).await.unwrap());
     let aliases = [bind().await, bind().await];
     let addresses = aliases.each_ref().map(|s| s.local_addr().unwrap());
-    let sent = Arc::new(AtomicUsize::default());
-    let count = sent.clone();
+    let observations = Arc::new(Observations::default());
+    let count = observations.clone();
     let sockets = aliases.clone();
     tasks.spawn(async move {
         let mut a = [0; 2048];
@@ -65,15 +71,20 @@ pub(super) async fn start(
             input.write_u8(index as u8).await.unwrap();
             input.write_u16(packet.len() as u16).await.unwrap();
             input.write_all(packet).await.unwrap();
-            count.fetch_add(1, Ordering::Relaxed);
+            count.sent.fetch_add(1, Ordering::Relaxed);
         }
     });
+    let count = observations.clone();
     tasks.spawn(async move {
         let _child = child;
         let mut buf = [0; 2048];
         loop {
             let dest = usize::from(output.read_u8().await.unwrap());
             let n = usize::from(output.read_u16().await.unwrap());
+            if dest == 2 {
+                count.dropped_size.store(n, Ordering::Relaxed);
+                continue;
+            }
             output.read_exact(&mut buf[..n]).await.unwrap();
             aliases[1 - dest]
                 .send_to(&buf[..n], endpoints[dest])
@@ -81,5 +92,58 @@ pub(super) async fn start(
                 .unwrap();
         }
     });
-    (addresses, sent)
+    (addresses, observations)
+}
+
+// Map only the fixture relay to its namespace alias. The actual relay
+// sends its full size-check response through the smaller router egress.
+pub(super) async fn reject_oversized_return(
+    carrier: &shaman_pairing::relay::PacketCarrier,
+    relay: SocketAddr,
+) {
+    use shaman_pairing::relay::PacketPort;
+    use shaman_quic::packet::shared::{RelayPort, SharedSockets};
+    use std::task::{Context, Poll};
+
+    struct ViaNat(RelayPort, SocketAddr, SocketAddr);
+    impl PacketPort for ViaNat {
+        fn bind_route(&mut self, route: [u8; 11]) -> bool {
+            self.0.bind_route(route)
+        }
+
+        fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+            assert_eq!(to, self.1);
+            self.0.send(self.2, wire)
+        }
+
+        fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
+            self.0.poll_recv(cx).map(|packet| {
+                packet.map(|(from, wire)| {
+                    assert_eq!(from, self.2);
+                    (self.1, wire)
+                })
+            })
+        }
+    }
+
+    let socket = std::net::UdpSocket::bind(super::loopback_v4()).unwrap();
+    let mut tasks = JoinSet::new();
+    let ([alias, _], lab) = start(
+        "relay-mtu",
+        [relay, socket.local_addr().unwrap()],
+        &mut tasks,
+    )
+    .await;
+    let mut sockets = SharedSockets::default();
+    let (_endpoint, _routes, port) = sockets
+        .open(socket, None, None, move |_, to| to == alias)
+        .unwrap();
+    let test_port = ViaNat(port.relay_port().unwrap(), relay, alias);
+    assert!(!carrier.replace(Some(Box::new(test_port))).await);
+    assert_eq!(
+        lab.dropped_size.load(Ordering::Relaxed),
+        1232,
+        "no relay MTU drop"
+    );
+    assert!(tasks.try_join_next().is_none(), "network lab exited");
 }
