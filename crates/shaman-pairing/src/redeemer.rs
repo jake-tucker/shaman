@@ -1154,6 +1154,23 @@ impl Redeemer {
             .collect()
     }
 
+    /// Passively reads a coherent snapshot of this observer's accepted, current
+    /// per-interface local discovery groups without initiating discovery,
+    /// prompts, probes, or dials (`#1286`).
+    pub fn local_discovery_snapshot(&self) -> shaman_protocol::LocalDiscoverySnapshot {
+        self.local_discovery_snapshot_at(tokio::time::Instant::now())
+    }
+
+    /// Like [`Self::local_discovery_snapshot`], using an explicit timestamp for
+    /// deterministic expiry and age tests.
+    pub fn local_discovery_snapshot_at(
+        &self,
+        now: tokio::time::Instant,
+    ) -> shaman_protocol::LocalDiscoverySnapshot {
+        self.lan_discovery_cache
+            .snapshot_at(&self.direct_proxies, now)
+    }
+
     /// Enables or disables LAN discovery policy (evicting all cached candidates
     /// and bumping `browse_generation` on change).
     pub fn set_lan_discovery_policy_enabled(&self, enabled: bool) -> (u64, usize) {

@@ -648,6 +648,91 @@ impl RemoteConnectivitySnapshot {
     }
 }
 
+/// Passive standing of local mDNS/DNS-SD discovery on this observer (local
+/// loopback administration only; never crosses the Pairing wire; `#1286`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDiscoveryStanding {
+    /// Local discovery browsing is active and accepting matched paired announcements.
+    Active,
+    /// Local discovery policy is disabled or OS local-network permission was denied.
+    DeniedOrDisabled,
+    /// Local discovery evidence has not been reported yet or is unavailable.
+    #[default]
+    Unavailable,
+}
+
+/// One accepted, current local discovery observation for a paired identity
+/// scoped to this observer and one receiving interface (local loopback
+/// administration only; never persisted or included in redacted diagnostic
+/// copies; `#1286`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LocalDiscoveryAssociation {
+    /// Full identity fingerprint of the paired machine that announced itself.
+    pub fingerprint: String,
+    /// Local remote alias matched by the accepted announcement.
+    pub remote_name: String,
+    /// Elapsed age in milliseconds since the latest accepted announcement for
+    /// this identity on this interface.
+    pub age_ms: u64,
+    /// Remaining TTL in milliseconds before this observation expires if not
+    /// refreshed.
+    pub expires_in_ms: u64,
+}
+
+/// One independent per-interface local discovery group on this observer
+/// (`#1286`, Phase 2a: one group per receiving interface; cross-interface
+/// correlation belongs to `#1287`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LocalDiscoveryInterfaceGroup {
+    /// Nonzero OS interface index on this observer.
+    pub interface_index: u32,
+    /// OS interface name (e.g. `en0`, `eth0`, `Ethernet`).
+    pub interface_name: String,
+    /// Passively available human-readable interface description, if any (never
+    /// triggers a permission prompt or subprocess).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_description: Option<String>,
+    /// Already available Wi-Fi network name (SSID) if passively known without
+    /// prompting for OS permission; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_name: Option<String>,
+    /// Monotonic browse generation that produced these observations, used to
+    /// fence late snapshots and scope local group labels to continuity.
+    pub browse_generation: u64,
+    /// Elapsed age in milliseconds since the freshest accepted announcement in
+    /// this interface group.
+    pub freshest_age_ms: u64,
+    /// Accepted, current paired-identity associations observed on this
+    /// receiving interface (deduplicated per full fingerprint).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associations: Vec<LocalDiscoveryAssociation>,
+}
+
+/// Coherent passive snapshot of this observer's current accepted local
+/// discovery groups (`#1286`). Strictly memory-only and local administration
+/// only; never persisted, never shared across pairings, and never included in
+/// redacted diagnostic copies.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LocalDiscoverySnapshot {
+    /// Passive standing of local discovery on this observer.
+    #[serde(default)]
+    pub standing: LocalDiscoveryStanding,
+    /// Monotonic browse generation of the observer's `LanDiscoveryCache`.
+    /// Bumps on wake, roam/network change, policy denial/change, or identity
+    /// replacement so late observations are rejected cleanly.
+    #[serde(default)]
+    pub browse_generation: u64,
+    /// Independent per-interface local discovery groups with at least one
+    /// accepted, current paired-identity announcement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<LocalDiscoveryInterfaceGroup>,
+}
+
 /// Bounded in-memory connectivity history store enforcing 15-minute retention,
 /// 32 events per remote, 512 events total, repeat-count coalescing, immediate
 /// clearing on removal or identity replacement, and strictly anonymous

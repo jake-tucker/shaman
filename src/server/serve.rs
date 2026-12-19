@@ -53,6 +53,7 @@ async fn serving_standing(State(state): State<AppState>, headers: HeaderMap) -> 
             .reachable_by_others(),
         udp_listener: state.serving.udp_bind_status(),
         forwarding_warnings: state.serving.protocol_forwarding_warnings(),
+        local_discovery: state.serving.redeemer().local_discovery_snapshot(),
     })
     .into_response()
 }

@@ -772,11 +772,11 @@ impl Window {
                 return Vec::new();
             }
             OwnAnswer::PassiveServingDiagnosticsRead {
-                request_id: _,
+                request_id,
                 standing,
                 connectivity,
             } => {
-                self.land_passive_serving_diagnostics(standing, connectivity);
+                self.land_passive_serving_diagnostics(request_id, standing, connectivity);
                 return Vec::new();
             }
         };

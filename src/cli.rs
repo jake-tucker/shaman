@@ -1895,6 +1895,7 @@ mod tests {
             opens_network_listener: true,
             udp_listener: crate::protocol::UdpBindStatus::Off,
             forwarding_warnings: Vec::new(),
+            local_discovery: crate::protocol::LocalDiscoverySnapshot::default(),
         };
         let (mut out3, mut err3) = (Vec::new(), Vec::new());
         let pre = disclose_before_invite(&starting_off_with_network_listener, &mut err3);
@@ -1933,6 +1934,7 @@ mod tests {
             opens_network_listener: false,
             udp_listener: crate::protocol::UdpBindStatus::Off,
             forwarding_warnings: Vec::new(),
+            local_discovery: crate::protocol::LocalDiscoverySnapshot::default(),
         };
         let (mut out4, mut err4) = (Vec::new(), Vec::new());
         let pre4 = disclose_before_invite(&listener_opted_out, &mut err4);

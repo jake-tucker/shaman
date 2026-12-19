@@ -6,10 +6,12 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, NodeGraph, NodeGraphChange, PortTone, SegmentedControl,
 };
 use shaman_client_model::status::StatusRole;
+use shaman_protocol::{LocalDiscoveryStanding, format_elapsed_age};
 
 use super::model::{
-    EvidenceStanding, IncomingPairing, MachineNode, MapFilter, MapPresentation, MapSelection,
-    NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing, THIS_MACHINE_NODE_ID, short_fingerprint,
+    DiscoveryGroupNode, DiscoveryLabelSource, EvidenceStanding, IncomingPairing, MachineNode,
+    MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
+    OutgoingPairing, THIS_MACHINE_NODE_ID, short_fingerprint,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
@@ -36,6 +38,34 @@ pub(crate) const MAP_NOTICE_KEY: &str = "network-map-notice";
 pub(crate) const MAP_INSPECTOR_KEY: &str = "network-map-inspector";
 pub(crate) const MAP_INSPECTOR_TITLE_KEY: &str = "network-map-inspector-title";
 pub(crate) const MAP_INSPECTOR_TOGGLE_KEY: &str = "network-map-inspector-toggle";
+pub(crate) const MAP_DISCOVERY_GROUPS_KEY: &str = "network-map-discovery-groups";
+pub(crate) const MAP_DISCOVERY_DENIED_KEY: &str = "network-map-discovery-denied";
+pub(crate) const MAP_LIST_DISCOVERY_KEY: &str = "network-map-list-discovery-groups";
+pub(crate) const MAP_GROUP_RENAME_BTN_KEY: &str = "network-map-group-rename";
+pub(crate) const MAP_GROUP_RENAME_INPUT_KEY: &str = "network-map-group-rename-input";
+pub(crate) const MAP_GROUP_RENAME_SAVE_KEY: &str = "network-map-group-rename-save";
+pub(crate) const MAP_GROUP_RENAME_CANCEL_KEY: &str = "network-map-group-rename-cancel";
+pub(crate) const MAP_GROUP_RENAME_RESET_KEY: &str = "network-map-group-rename-reset";
+
+pub(crate) const DISCOVERY_UNCERTAINTY_SHORT: &str =
+    "Per-interface announcements only · does not establish physical LAN membership or active route";
+pub(crate) const DISCOVERY_UNCERTAINTY_DETAIL: &str = "Per-interface discovery only. Does not establish physical LAN membership, reachability, or which path carries work.";
+
+pub(crate) fn graph_group_key(group_id: &str) -> String {
+    format!("network-map-graph-group-{group_id}")
+}
+
+pub(crate) fn list_group_key(group_id: &str) -> String {
+    format!("network-map-list-group-{group_id}")
+}
+
+pub(crate) fn inspector_group_member_key(group_id: &str, fingerprint: &str) -> String {
+    format!("network-map-inspect-group-member-{group_id}-{fingerprint}")
+}
+
+pub(crate) fn inspector_machine_group_key(fingerprint: &str, group_id: &str) -> String {
+    format!("network-map-inspect-machine-group-{fingerprint}-{group_id}")
+}
 
 pub(crate) fn filter_key(filter: MapFilter) -> String {
     format!("network-map-filter-{}", filter.key_suffix())
@@ -340,8 +370,8 @@ fn toolbar(
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |w: &mut Window, tx: &mut Tx| {
-                        mutate_target(w, &focus_target, tx, |m, _, tx| {
-                            m.focus_selection(tx);
+                        mutate_target(w, &focus_target, tx, |m, snap, tx| {
+                            m.focus_selection(snap, tx);
                         });
                     })
                     .build(kit)
@@ -429,15 +459,43 @@ fn graph_surface(
 ) -> El {
     let graph_kit = theme::network_map_kit(kit);
     let selected_fp = map.selection.fingerprint().map(str::to_owned);
+    let selected_group_id = map.selection.group_id().map(str::to_owned);
+    let selected_group_members: std::collections::HashSet<String> = selected_group_id
+        .as_deref()
+        .and_then(|gid| snapshot.discovery_group(gid))
+        .map(|g| g.members.iter().map(|m| m.fingerprint.clone()).collect())
+        .unwrap_or_default();
     let this_selected = matches!(map.selection, MapSelection::ThisMachine);
     let selected_remote_name = snapshot.this_machine.selected_remote.clone();
-    let machines_summary: std::collections::HashMap<String, (PortTone, bool, usize)> = snapshot
+    let machines_summary: std::collections::HashMap<
+        String,
+        (PortTone, bool, usize, Option<String>),
+    > = snapshot
         .machines
         .iter()
         .map(|m| {
+            let discovery_badge = if m.discovery_associations.is_empty() {
+                None
+            } else {
+                let labels: Vec<&str> = m
+                    .discovery_associations
+                    .iter()
+                    .map(|a| a.group_label.as_str())
+                    .collect();
+                let age = m
+                    .freshest_discovery_age_ms()
+                    .map(format_elapsed_age)
+                    .unwrap_or_else(|| "just now".to_owned());
+                Some(format!("Discovered: {} · {age}", labels.join(", ")))
+            };
             (
                 m.fingerprint.clone(),
-                (m.tone(), m.is_selected_remote, m.aliases.len()),
+                (
+                    m.tone(),
+                    m.is_selected_remote,
+                    m.aliases.len(),
+                    discovery_badge,
+                ),
             )
         })
         .collect();
@@ -466,15 +524,23 @@ fn graph_surface(
             } else {
                 selected_fp.as_deref() == Some(id)
             };
-            let (tone, is_outlook_remote, alias_count) = if is_this {
-                (PortTone::Info, false, 0)
+            let (tone, is_outlook_remote, alias_count, discovery_badge) = if is_this {
+                (PortTone::Info, false, 0, None)
             } else {
                 machines_summary
                     .get(id)
-                    .copied()
-                    .unwrap_or((PortTone::Neutral, false, 0))
+                    .cloned()
+                    .unwrap_or((PortTone::Neutral, false, 0, None))
             };
+            let in_selected_group = !is_this && selected_group_members.contains(id);
             let ink = tone_ink(k, tone);
+            let border_color = if is_selected {
+                ink
+            } else if in_selected_group {
+                k.c.info.fg
+            } else {
+                ink.alpha(0.6)
+            };
             let mut card = col()
                 .items_center()
                 .justify_center()
@@ -484,8 +550,12 @@ fn graph_surface(
                 .radius(k.radius.lg)
                 .fill(k.c.layer_01)
                 .border(
-                    if is_selected { 2.5 } else { 1.0 },
-                    if is_selected { ink } else { ink.alpha(0.6) },
+                    if is_selected || in_selected_group {
+                        2.5
+                    } else {
+                        1.0
+                    },
+                    border_color,
                 )
                 .child(
                     text(node.title.clone())
@@ -499,7 +569,18 @@ fn graph_surface(
                         .color(ink)
                         .nowrap(),
                 );
-            if is_outlook_remote {
+            if let Some(badge) = discovery_badge {
+                card = card.child(
+                    text(badge)
+                        .font(TextStyle {
+                            size: 10.0,
+                            line_height: 13.0,
+                            ..k.ty.small_medium
+                        })
+                        .color(k.c.info.fg)
+                        .nowrap(),
+                );
+            } else if is_outlook_remote {
                 card = card.child(
                     text("Selected remote")
                         .font(TextStyle {
@@ -568,18 +649,141 @@ fn graph_surface(
             }
         });
 
-    let mut container = col()
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(graph_el);
+    let mut container = col().w_full().h_full().min_w(0.0).min_h(0.0);
+
+    if let Some(strip) = discovery_groups_strip(snapshot, map, target, kit) {
+        container = container.child(strip);
+    }
+
+    container = container.child(graph_el);
 
     if snapshot.is_empty() && snapshot.evidence == EvidenceStanding::Complete {
         container = container.child(empty_pairings_strip(kit));
     }
 
     container
+}
+
+fn discovery_groups_strip(
+    snapshot: &NetworkMapSnapshot,
+    map: &NetworkMapWindow,
+    target: &MapTarget,
+    kit: &Kit,
+) -> Option<El> {
+    let c = &kit.c;
+    if snapshot.discovery_standing == LocalDiscoveryStanding::DeniedOrDisabled {
+        return Some(
+            row()
+                .key(MAP_DISCOVERY_DENIED_KEY)
+                .role("status")
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .fill(c.layer_01)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+                .child(
+                    text("Local discovery unavailable · turned off or permission denied. Working connections are unaffected.")
+                        .font(kit.ty.small)
+                        .color(theme::role(kit, StatusRole::Warning))
+                        .wrap(),
+                ),
+        );
+    }
+
+    let matching_groups: Vec<&DiscoveryGroupNode> = snapshot
+        .discovery_groups
+        .iter()
+        .filter(|g| g.matches_query(&map.search.text))
+        .collect();
+    if matching_groups.is_empty() {
+        return None;
+    }
+
+    let mut chips = row().w_full().min_w(0.0).gap(8.0).center_y().wrap();
+    for group in matching_groups {
+        let selected = map.selection.group_id() == Some(group.id.as_str());
+        let gid = group.id.clone();
+        let g_target = target.clone();
+        let age = format_elapsed_age(group.freshest_age_ms);
+        let relay_suffix = if group.has_relay_member() {
+            " · relay active"
+        } else {
+            ""
+        };
+        let label = format!(
+            "{} · {} · {age}{relay_suffix}",
+            group.display_label,
+            group.member_count_label()
+        );
+        chips = chips.child(
+            row()
+                .key(graph_group_key(&group.id))
+                .role("button")
+                .label(format!("Local discovery group {label}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(10.0)
+                .py(5.0)
+                .radius(kit.radius.md)
+                .fill(if selected { c.layer_03 } else { c.bg_base })
+                .border(
+                    if selected { 1.5 } else { 1.0 },
+                    if selected {
+                        c.border_focus
+                    } else {
+                        c.border_base
+                    },
+                )
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    let sel = MapSelection::DiscoveryGroup {
+                        group_id: gid.clone(),
+                    };
+                    mutate_target(w, &g_target, tx, |m, snap, _| {
+                        m.select(sel, snap);
+                    });
+                })
+                .child(
+                    text(label)
+                        .font(kit.ty.small_medium)
+                        .color(c.text_base)
+                        .nowrap(),
+                ),
+        );
+    }
+
+    Some(
+        col()
+            .key(MAP_DISCOVERY_GROUPS_KEY)
+            .role("region")
+            .label("Local discovery groups")
+            .w_full()
+            .min_w(0.0)
+            .px(16.0)
+            .py(8.0)
+            .gap(6.0)
+            .fill(c.layer_01)
+            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Local discovery")
+                            .font(kit.ty.small_medium)
+                            .color(c.text_base)
+                            .nowrap(),
+                    )
+                    .child(
+                        text(DISCOVERY_UNCERTAINTY_SHORT)
+                            .font(kit.ty.small)
+                            .color(c.text_muted)
+                            .wrap(),
+                    ),
+            )
+            .child(chips),
+    )
 }
 
 fn empty_pairings_strip(kit: &Kit) -> El {
@@ -678,6 +882,51 @@ fn list_surface(
             ),
     );
 
+    if snapshot.discovery_standing == LocalDiscoveryStanding::DeniedOrDisabled {
+        list = list.child(
+            col()
+                .key(MAP_DISCOVERY_DENIED_KEY)
+                .role("status")
+                .w_full()
+                .padding(12.0)
+                .radius(kit.radius.lg)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(
+                    text("Local discovery unavailable · turned off or permission denied. Working connections are unaffected.")
+                        .font(kit.ty.small)
+                        .color(theme::role(kit, StatusRole::Warning))
+                        .wrap(),
+                ),
+        );
+    } else {
+        let matching_groups: Vec<&DiscoveryGroupNode> = snapshot
+            .discovery_groups
+            .iter()
+            .filter(|g| g.matches_query(&map.search.text))
+            .collect();
+        if !matching_groups.is_empty() {
+            let mut groups_section = col()
+                .key(MAP_LIST_DISCOVERY_KEY)
+                .role("region")
+                .label("Local discovery groups")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    text(format!("Local discovery · {DISCOVERY_UNCERTAINTY_SHORT}"))
+                        .font(kit.ty.small_medium)
+                        .color(c.text_muted)
+                        .wrap(),
+                );
+            for group in matching_groups {
+                groups_section =
+                    groups_section.child(list_discovery_group_card(group, map, target, kit));
+            }
+            list = list.child(groups_section);
+        }
+    }
+
     if snapshot.is_empty() {
         let empty_words = if snapshot.evidence.is_unavailable() {
             "Local pairing evidence is currently unavailable."
@@ -730,6 +979,78 @@ fn list_surface(
     }
 
     list
+}
+
+fn list_discovery_group_card(
+    group: &DiscoveryGroupNode,
+    map: &NetworkMapWindow,
+    target: &MapTarget,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let selected = map.selection.group_id() == Some(group.id.as_str());
+    let gid = group.id.clone();
+    let g_target = target.clone();
+    let age = format_elapsed_age(group.freshest_age_ms);
+    let member_names: Vec<&str> = group
+        .members
+        .iter()
+        .map(|m| m.primary_name.as_str())
+        .collect();
+    let mut subtitle = format!(
+        "{} · {} · {} · Observed {}",
+        group.label_source.label(),
+        group.interface_name,
+        group.member_count_label(),
+        age
+    );
+    if group.has_relay_member() {
+        subtitle.push_str(" · active work may still use a Shaman relay");
+    }
+
+    col()
+        .key(list_group_key(&group.id))
+        .role("button")
+        .label(format!(
+            "Local discovery group {} · {}",
+            group.display_label, subtitle
+        ))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(4.0)
+        .radius(kit.radius.lg)
+        .fill(if selected { c.layer_02 } else { c.layer_01 })
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected {
+                c.border_focus
+            } else {
+                c.border_base
+            },
+        )
+        .on_press(move |w: &mut Window, tx: &mut Tx| {
+            let sel = MapSelection::DiscoveryGroup {
+                group_id: gid.clone(),
+            };
+            mutate_target(w, &g_target, tx, |m, snap, _| {
+                m.select(sel, snap);
+            });
+        })
+        .child(
+            text(group.display_label.clone())
+                .font(kit.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(text(subtitle).font(kit.ty.small).color(c.text_muted).wrap())
+        .child(
+            text(format!("Discovered machines: {}", member_names.join(", ")))
+                .font(kit.ty.small)
+                .color(c.text_base)
+                .wrap(),
+        )
 }
 
 fn list_machine_card(
@@ -816,6 +1137,23 @@ fn list_machine_card(
             },
         )
         .child(header);
+
+    if !machine.discovery_associations.is_empty() {
+        let assoc_summary = machine
+            .discovery_associations
+            .iter()
+            .map(|a| format!("{} ({})", a.group_label, format_elapsed_age(a.age_ms)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        card = card.child(
+            text(format!(
+                "Discovered locally: {assoc_summary} · per-interface only"
+            ))
+            .font(kit.ty.small)
+            .color(c.info.fg)
+            .wrap(),
+        );
+    }
 
     for out in &machine.outgoing {
         card = card.child(list_outgoing_row(out, map, target, kit));
@@ -981,6 +1319,33 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 })
                 .sum();
 
+            let discovery_summary = match snapshot.discovery_standing {
+                LocalDiscoveryStanding::Active if snapshot.discovery_groups.is_empty() => {
+                    "No current announcements".to_owned()
+                }
+                LocalDiscoveryStanding::Active => {
+                    let group_count = snapshot.discovery_groups.len();
+                    let assoc_count: usize = snapshot
+                        .discovery_groups
+                        .iter()
+                        .map(|g| g.members.len())
+                        .sum();
+                    format!(
+                        "{group_count} interface {} · {assoc_count} {}",
+                        if group_count == 1 { "group" } else { "groups" },
+                        if assoc_count == 1 {
+                            "association"
+                        } else {
+                            "associations"
+                        }
+                    )
+                }
+                LocalDiscoveryStanding::DeniedOrDisabled => {
+                    "Turned off or permission denied".to_owned()
+                }
+                LocalDiscoveryStanding::Unavailable => "Unavailable".to_owned(),
+            };
+
             panel = panel
                 .child(inspector_heading("This machine", kit))
                 .child(inspector_row(
@@ -993,6 +1358,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     kit,
                 ))
                 .child(inspector_row("Evidence", snapshot.evidence.label(), kit))
+                .child(inspector_row("Local discovery", &discovery_summary, kit))
                 .child(inspector_row(
                     "Selected outlook",
                     snapshot
@@ -1045,6 +1411,48 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         .collect::<Vec<_>>()
                         .join(", ");
                     panel = panel.child(inspector_row("Aliases", &alias_list, kit));
+                }
+
+                panel = panel.child(section_label("Local discovery", kit));
+                if !machine.discovery_associations.is_empty() {
+                    for assoc in &machine.discovery_associations {
+                        let gid = assoc.group_id.clone();
+                        let t = target.clone();
+                        panel = panel.child(
+                            Button::new(format!(
+                                "{} · {} · {}",
+                                assoc.group_label,
+                                assoc.interface_name,
+                                format_elapsed_age(assoc.age_ms)
+                            ))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::DiscoveryGroup {
+                                    group_id: gid.clone(),
+                                };
+                                mutate_target(w, &t, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key(inspector_machine_group_key(
+                                &machine.fingerprint,
+                                &assoc.group_id,
+                            )),
+                        );
+                    }
+                    panel = panel.child(muted_note(DISCOVERY_UNCERTAINTY_DETAIL, kit));
+                } else if snapshot.discovery_standing == LocalDiscoveryStanding::DeniedOrDisabled {
+                    panel = panel.child(muted_note(
+                        "Local discovery is turned off or permission was denied.",
+                        kit,
+                    ));
+                } else {
+                    panel = panel.child(muted_note(
+                        "No current local discovery announcements for this machine. Silence does not prove a separate network.",
+                        kit,
+                    ));
                 }
 
                 panel = panel.child(section_label("Outgoing pairings", kit));
@@ -1135,6 +1543,40 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     panel = panel.child(inspector_row("Outlook", "Selected remote", kit));
                 }
 
+                if let Some(machine) = snapshot.machine(&out.fingerprint)
+                    && !machine.discovery_associations.is_empty()
+                {
+                    panel = panel.child(section_label("Local discovery", kit));
+                    for assoc in &machine.discovery_associations {
+                        let gid = assoc.group_id.clone();
+                        let t = target.clone();
+                        panel = panel.child(
+                            Button::new(format!(
+                                "{} · {} · {}",
+                                assoc.group_label,
+                                assoc.interface_name,
+                                format_elapsed_age(assoc.age_ms)
+                            ))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::DiscoveryGroup {
+                                    group_id: gid.clone(),
+                                };
+                                mutate_target(w, &t, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key(inspector_machine_group_key(
+                                &out.fingerprint,
+                                &assoc.group_id,
+                            )),
+                        );
+                    }
+                    panel = panel.child(muted_note(DISCOVERY_UNCERTAINTY_DETAIL, kit));
+                }
+
                 panel = panel.child(section_label("Saved ways (not live connections)", kit));
                 if out.saved_ways.is_empty() {
                     panel = panel.child(muted_note("No saved ways recorded.", kit));
@@ -1207,6 +1649,192 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         .build(kit)
                         .key("network-map-inspect-machine"),
                 );
+            }
+        }
+        MapSelection::DiscoveryGroup { group_id } => {
+            if let Some(group) = snapshot.discovery_group(group_id) {
+                panel = panel.child(inspector_heading(&group.display_label, kit));
+
+                let editing = map
+                    .group_rename
+                    .as_ref()
+                    .filter(|draft| draft.group_id == group.id);
+                if let Some(draft) = editing {
+                    let edit_target = target.clone();
+                    let save_target = target.clone();
+                    let save_gid = group.id.clone();
+                    let cancel_target = target.clone();
+                    let rename_field = text_input(&draft.input, kit.ty.small)
+                        .key(MAP_GROUP_RENAME_INPUT_KEY)
+                        .label("Local group label")
+                        .placeholder("Enter a local label", c.text_faint)
+                        .color(c.text_base)
+                        .w_full()
+                        .h(28.0)
+                        .px(8.0)
+                        .radius(kit.radius.md)
+                        .fill(c.layer_01)
+                        .border(1.0, c.border_focus)
+                        .on_edit(move |w: &mut Window| {
+                            &mut w
+                                .network_map
+                                .window_mut(&edit_target)
+                                .expect("network map target exists during group rename")
+                                .group_rename
+                                .as_mut()
+                                .expect("group rename draft exists during edit")
+                                .input
+                        });
+                    panel = panel.child(
+                        col().w_full().gap(6.0).child(rename_field).child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    Button::new("Save label")
+                                        .variant(ButtonVariant::Outline)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                            let value = w
+                                                .network_map
+                                                .window_mut(&save_target)
+                                                .and_then(|m| m.group_rename.take())
+                                                .map(|d| d.input.text.clone())
+                                                .unwrap_or_default();
+                                            w.set_network_map_group_label(save_gid.clone(), value);
+                                            if matches!(save_target, MapTarget::Detached(_)) {
+                                                tx.local_only();
+                                            }
+                                        })
+                                        .build(kit)
+                                        .key(MAP_GROUP_RENAME_SAVE_KEY),
+                                )
+                                .child(
+                                    Button::new("Cancel")
+                                        .variant(ButtonVariant::Ghost)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                            mutate_target(w, &cancel_target, tx, |m, _, _| {
+                                                m.cancel_group_rename();
+                                            });
+                                        })
+                                        .build(kit)
+                                        .key(MAP_GROUP_RENAME_CANCEL_KEY),
+                                ),
+                        ),
+                    );
+                } else {
+                    let rename_target = target.clone();
+                    let group_for_rename = group.clone();
+                    let mut actions = row().w_full().gap(6.0).child(
+                        Button::new("Rename locally")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                mutate_target(w, &rename_target, tx, |m, _, tx| {
+                                    m.begin_group_rename(&group_for_rename);
+                                    tx.focus(MAP_GROUP_RENAME_INPUT_KEY, false);
+                                });
+                            })
+                            .build(kit)
+                            .key(MAP_GROUP_RENAME_BTN_KEY),
+                    );
+                    if group.label_source == DiscoveryLabelSource::LocalLabel {
+                        let reset_gid = group.id.clone();
+                        let reset_target = target.clone();
+                        actions = actions.child(
+                            Button::new("Reset label")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                    w.clear_network_map_group_label(&reset_gid);
+                                    if matches!(reset_target, MapTarget::Detached(_)) {
+                                        tx.local_only();
+                                    }
+                                })
+                                .build(kit)
+                                .key(MAP_GROUP_RENAME_RESET_KEY),
+                        );
+                    }
+                    panel = panel.child(actions);
+                }
+
+                let mut interface_detail = format!(
+                    "{} (index {})",
+                    if group.interface_name.is_empty() {
+                        "unknown"
+                    } else {
+                        group.interface_name.as_str()
+                    },
+                    group.interface_index
+                );
+                if let Some(desc) = &group.interface_description
+                    && !desc.eq_ignore_ascii_case(&group.interface_name)
+                {
+                    interface_detail.push_str(&format!(" · {desc}"));
+                }
+                if let Some(wifi) = &group.wifi_name {
+                    interface_detail.push_str(&format!(" · Wi-Fi: {wifi}"));
+                }
+
+                panel = panel
+                    .child(inspector_row(
+                        "Label source",
+                        group.label_source.label(),
+                        kit,
+                    ))
+                    .child(inspector_row("Observer", "This machine", kit))
+                    .child(inspector_row("Receiving interface", &interface_detail, kit))
+                    .child(inspector_row(
+                        "Evidence",
+                        "Accepted current mDNS announcements for paired identities",
+                        kit,
+                    ))
+                    .child(inspector_row(
+                        "Evidence age",
+                        &format_elapsed_age(group.freshest_age_ms),
+                        kit,
+                    ))
+                    .child(inspector_row(
+                        "Uncertainty",
+                        DISCOVERY_UNCERTAINTY_DETAIL,
+                        kit,
+                    ));
+
+                if group.has_duplicate_label {
+                    panel = panel.child(muted_note(
+                        "Another receiving interface uses the same name. Groups remain separate by receiving interface.",
+                        kit,
+                    ));
+                }
+
+                panel = panel.child(section_label("Discovered machines", kit));
+                for member in &group.members {
+                    let fp = member.fingerprint.clone();
+                    let name = member.primary_name.clone();
+                    let t = target.clone();
+                    let age = format_elapsed_age(member.age_ms);
+                    let label = match &member.active_outgoing_path {
+                        Some(path) => format!("{} · Observed {age} · {path}", member.primary_name),
+                        None => format!("{} · Observed {age}", member.primary_name),
+                    };
+                    panel = panel.child(
+                        Button::new(label)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::Machine {
+                                    fingerprint: fp.clone(),
+                                    alias: Some(name.clone()),
+                                };
+                                mutate_target(w, &t, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key(inspector_group_member_key(&group.id, &member.fingerprint)),
+                    );
+                }
             }
         }
     }

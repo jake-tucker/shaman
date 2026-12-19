@@ -23,8 +23,8 @@ use rune_kit::{
 };
 use shaman_client_model::client::ClientModel;
 use shaman_protocol::{
-    Outlook, Peer, PeerActivePath, PeerGrant, Remote, RemoteConnectivitySnapshot, RemoteStatus,
-    SessionTimestamp, Way,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
+    Remote, RemoteConnectivitySnapshot, RemoteStatus, SessionTimestamp, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -316,6 +316,103 @@ pub(crate) struct MachineAlias {
     pub(crate) is_selected_remote: bool,
 }
 
+/// How a local discovery group's display label was chosen (`#1286`, `#1247`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DiscoveryLabelSource {
+    /// Custom label entered locally by the user for this group's continuity.
+    LocalLabel,
+    /// Already available Wi-Fi network name (never prompted for permission).
+    WifiName,
+    /// Receiving interface description or OS interface name.
+    InterfaceDescription,
+    /// Safe generic fallback (`Local network 1`, `Local network 2`, ...).
+    Fallback,
+}
+
+impl DiscoveryLabelSource {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::LocalLabel => "Local label",
+            Self::WifiName => "Wi-Fi name",
+            Self::InterfaceDescription => "Interface description",
+            Self::Fallback => "Fallback label",
+        }
+    }
+}
+
+/// One paired machine observed in a per-interface local discovery group.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DiscoveryGroupMember {
+    pub(crate) fingerprint: String,
+    pub(crate) primary_name: String,
+    pub(crate) age_ms: u64,
+    pub(crate) expires_in_ms: u64,
+    /// Current active outgoing path summary if connected (e.g. `Relay · QUIC`),
+    /// shown beside local discovery so relay carriage is never hidden.
+    pub(crate) active_outgoing_path: Option<String>,
+    pub(crate) uses_relay: bool,
+}
+
+/// One independent per-interface local discovery group on this observer (`#1286`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DiscoveryGroupNode {
+    /// Continuity-scoped ID (`lan:<browse_generation>:<interface_index>`).
+    pub(crate) id: String,
+    pub(crate) interface_index: u32,
+    pub(crate) interface_name: String,
+    pub(crate) interface_description: Option<String>,
+    pub(crate) wifi_name: Option<String>,
+    pub(crate) browse_generation: u64,
+    /// Resolved label before duplicate-name disambiguation.
+    pub(crate) base_label: String,
+    /// Display label shown in graph, list, and inspector.
+    pub(crate) display_label: String,
+    pub(crate) label_source: DiscoveryLabelSource,
+    pub(crate) has_duplicate_label: bool,
+    pub(crate) freshest_age_ms: u64,
+    pub(crate) members: Vec<DiscoveryGroupMember>,
+}
+
+impl DiscoveryGroupNode {
+    pub(crate) fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if self.display_label.to_ascii_lowercase().contains(&q)
+            || self.base_label.to_ascii_lowercase().contains(&q)
+            || self.interface_name.to_ascii_lowercase().contains(&q)
+        {
+            return true;
+        }
+        self.members.iter().any(|m| {
+            m.primary_name.to_ascii_lowercase().contains(&q)
+                || m.fingerprint.to_ascii_lowercase().contains(&q)
+        })
+    }
+
+    pub(crate) fn has_relay_member(&self) -> bool {
+        self.members.iter().any(|m| m.uses_relay)
+    }
+
+    pub(crate) fn member_count_label(&self) -> String {
+        match self.members.len() {
+            1 => "1 machine".to_owned(),
+            n => format!("{n} machines"),
+        }
+    }
+}
+
+/// One local discovery group association carried on a `MachineNode`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MachineDiscoveryAssociation {
+    pub(crate) group_id: String,
+    pub(crate) group_label: String,
+    pub(crate) interface_name: String,
+    pub(crate) interface_index: u32,
+    pub(crate) age_ms: u64,
+}
+
 /// One machine identity on the map, grouped strictly by full fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MachineNode {
@@ -325,6 +422,7 @@ pub(crate) struct MachineNode {
     pub(crate) is_selected_remote: bool,
     pub(crate) outgoing: Vec<OutgoingPairing>,
     pub(crate) incoming: Vec<IncomingPairing>,
+    pub(crate) discovery_associations: Vec<MachineDiscoveryAssociation>,
 }
 
 impl MachineNode {
@@ -371,6 +469,14 @@ impl MachineNode {
         self.aliases
             .iter()
             .any(|a| a.name.to_ascii_lowercase().contains(&q))
+            || self.discovery_associations.iter().any(|a| {
+                a.group_label.to_ascii_lowercase().contains(&q)
+                    || a.interface_name.to_ascii_lowercase().contains(&q)
+            })
+    }
+
+    pub(crate) fn freshest_discovery_age_ms(&self) -> Option<u64> {
+        self.discovery_associations.iter().map(|a| a.age_ms).min()
     }
 
     pub(crate) fn matches_filter(&self, filter: MapFilter) -> bool {
@@ -433,6 +539,9 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) this_machine: LocalMachineNode,
     pub(crate) machines: Vec<MachineNode>,
     pub(crate) evidence: EvidenceStanding,
+    pub(crate) discovery_standing: LocalDiscoveryStanding,
+    pub(crate) discovery_browse_generation: u64,
+    pub(crate) discovery_groups: Vec<DiscoveryGroupNode>,
 }
 
 impl NetworkMapSnapshot {
@@ -441,6 +550,8 @@ impl NetworkMapSnapshot {
         model: &ClientModel,
         passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
         passive_loaded: bool,
+        local_discovery: &LocalDiscoverySnapshot,
+        local_group_labels: &HashMap<String, String>,
     ) -> Self {
         let remotes_heard = model.remotes().heard();
         let peers_heard = model.peers_heard();
@@ -464,9 +575,12 @@ impl NetworkMapSnapshot {
             passive_connectivity,
             passive_loaded,
             evidence,
+            local_discovery,
+            local_group_labels,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         own_fingerprint: Option<String>,
         selected_remote: Option<String>,
@@ -475,6 +589,8 @@ impl NetworkMapSnapshot {
         passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
         passive_loaded: bool,
         evidence: EvidenceStanding,
+        local_discovery: &LocalDiscoverySnapshot,
+        local_group_labels: &HashMap<String, String>,
     ) -> Self {
         let mut by_fp: BTreeMap<String, (Vec<&Remote>, Vec<&Peer>)> = BTreeMap::new();
         for remote in remotes {
@@ -563,6 +679,7 @@ impl NetworkMapSnapshot {
                 is_selected_remote,
                 outgoing,
                 incoming,
+                discovery_associations: Vec::new(),
             });
         }
 
@@ -579,6 +696,9 @@ impl NetworkMapSnapshot {
                 .then_with(|| a.fingerprint.cmp(&b.fingerprint))
         });
 
+        let discovery_groups =
+            build_discovery_groups(&mut machines, local_discovery, local_group_labels);
+
         Self {
             this_machine: LocalMachineNode {
                 fingerprint: own_fingerprint,
@@ -586,7 +706,14 @@ impl NetworkMapSnapshot {
             },
             machines,
             evidence,
+            discovery_standing: local_discovery.standing,
+            discovery_browse_generation: local_discovery.browse_generation,
+            discovery_groups,
         }
+    }
+
+    pub(crate) fn discovery_group(&self, group_id: &str) -> Option<&DiscoveryGroupNode> {
+        self.discovery_groups.iter().find(|g| g.id == group_id)
     }
 
     pub(crate) fn machine(&self, fingerprint: &str) -> Option<&MachineNode> {
@@ -668,6 +795,200 @@ fn format_peer_active_path(path: &PeerActivePath) -> String {
     path.label()
 }
 
+/// Builds independent per-interface local discovery groups from `local_discovery`
+/// for paired identities present in `machines`, attaching all supported associations
+/// onto each single `MachineNode` (`#1286`).
+fn build_discovery_groups(
+    machines: &mut [MachineNode],
+    local_discovery: &LocalDiscoverySnapshot,
+    local_group_labels: &HashMap<String, String>,
+) -> Vec<DiscoveryGroupNode> {
+    if local_discovery.standing != LocalDiscoveryStanding::Active {
+        return Vec::new();
+    }
+
+    let machine_lookup: HashMap<String, (String, Option<String>, bool)> = machines
+        .iter()
+        .map(|m| {
+            let active_out = m.outgoing.iter().find_map(|o| match &o.connectivity {
+                OutgoingConnectivity::Connected { path_summary } => Some(path_summary.clone()),
+                _ => None,
+            });
+            let uses_relay = active_out
+                .as_deref()
+                .is_some_and(|summary| summary.contains("Relay"));
+            (
+                m.fingerprint.clone(),
+                (m.primary_name.clone(), active_out, uses_relay),
+            )
+        })
+        .collect();
+
+    let mut raw_groups: Vec<DiscoveryGroupNode> = Vec::new();
+    let mut fallback_ordinal = 1usize;
+
+    for raw in &local_discovery.groups {
+        let mut members = Vec::new();
+        for assoc in &raw.associations {
+            let Some((primary_name, active_outgoing_path, uses_relay)) =
+                machine_lookup.get(&assoc.fingerprint)
+            else {
+                // Only show accepted announcements for paired identities present on the map.
+                continue;
+            };
+            members.push(DiscoveryGroupMember {
+                fingerprint: assoc.fingerprint.clone(),
+                primary_name: primary_name.clone(),
+                age_ms: assoc.age_ms,
+                expires_in_ms: assoc.expires_in_ms,
+                active_outgoing_path: active_outgoing_path.clone(),
+                uses_relay: *uses_relay,
+            });
+        }
+        if members.is_empty() {
+            continue;
+        }
+        members.sort_by(|a, b| {
+            a.primary_name
+                .to_ascii_lowercase()
+                .cmp(&b.primary_name.to_ascii_lowercase())
+                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+        });
+        let freshest_age_ms = members
+            .iter()
+            .map(|m| m.age_ms)
+            .min()
+            .unwrap_or(raw.freshest_age_ms);
+
+        let id = format!("lan:{}:{}", raw.browse_generation, raw.interface_index);
+        let (base_label, label_source) = resolve_group_label(
+            local_group_labels.get(&id).map(String::as_str),
+            raw.wifi_name.as_deref(),
+            raw.interface_description.as_deref(),
+            &raw.interface_name,
+            &mut fallback_ordinal,
+        );
+
+        raw_groups.push(DiscoveryGroupNode {
+            id,
+            interface_index: raw.interface_index,
+            interface_name: raw.interface_name.clone(),
+            interface_description: raw.interface_description.clone(),
+            wifi_name: raw.wifi_name.clone(),
+            browse_generation: raw.browse_generation,
+            display_label: base_label.clone(),
+            base_label,
+            label_source,
+            has_duplicate_label: false,
+            freshest_age_ms,
+            members,
+        });
+    }
+
+    // Detect duplicate base labels across distinct receiving interfaces and
+    // disambiguate them without ever merging separate interface groups.
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for group in &raw_groups {
+        *label_counts
+            .entry(group.base_label.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    for group in &mut raw_groups {
+        let count = label_counts
+            .get(&group.base_label.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0);
+        if count > 1 {
+            group.has_duplicate_label = true;
+            let iface = group.interface_name.trim();
+            if !iface.is_empty() && !iface.eq_ignore_ascii_case(&group.base_label) {
+                group.display_label = format!(
+                    "{} ({}, #{})",
+                    group.base_label, iface, group.interface_index
+                );
+            } else {
+                group.display_label = format!(
+                    "{} (interface #{})",
+                    group.base_label, group.interface_index
+                );
+            }
+        }
+    }
+
+    raw_groups.sort_by(|a, b| {
+        a.display_label
+            .to_ascii_lowercase()
+            .cmp(&b.display_label.to_ascii_lowercase())
+            .then_with(|| a.interface_index.cmp(&b.interface_index))
+    });
+
+    // Attach all supported group associations to each single `MachineNode`.
+    for group in &raw_groups {
+        for member in &group.members {
+            if let Some(machine) = machines
+                .iter_mut()
+                .find(|m| m.fingerprint == member.fingerprint)
+            {
+                machine
+                    .discovery_associations
+                    .push(MachineDiscoveryAssociation {
+                        group_id: group.id.clone(),
+                        group_label: group.display_label.clone(),
+                        interface_name: group.interface_name.clone(),
+                        interface_index: group.interface_index,
+                        age_ms: member.age_ms,
+                    });
+            }
+        }
+    }
+    for machine in machines {
+        machine.discovery_associations.sort_by(|a, b| {
+            a.group_label
+                .to_ascii_lowercase()
+                .cmp(&b.group_label.to_ascii_lowercase())
+                .then_with(|| a.interface_index.cmp(&b.interface_index))
+        });
+    }
+
+    raw_groups
+}
+
+/// Label precedence (`#1286`, `#1247`):
+/// 1. Local user label
+/// 2. Already available Wi-Fi name
+/// 3. Interface description (or OS interface name)
+/// 4. Safe fallback (`Local network 1`, `Local network 2`, ...)
+fn resolve_group_label(
+    local_label: Option<&str>,
+    wifi_name: Option<&str>,
+    interface_description: Option<&str>,
+    interface_name: &str,
+    fallback_ordinal: &mut usize,
+) -> (String, DiscoveryLabelSource) {
+    if let Some(label) = local_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return (label.to_owned(), DiscoveryLabelSource::LocalLabel);
+    }
+    if let Some(wifi) = wifi_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return (wifi.to_owned(), DiscoveryLabelSource::WifiName);
+    }
+    if let Some(desc) = interface_description
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (desc.to_owned(), DiscoveryLabelSource::InterfaceDescription);
+    }
+    let iface = interface_name.trim();
+    if !iface.is_empty() {
+        return (iface.to_owned(), DiscoveryLabelSource::InterfaceDescription);
+    }
+    let ordinal = *fallback_ordinal;
+    *fallback_ordinal += 1;
+    (
+        format!("Local network {ordinal}"),
+        DiscoveryLabelSource::Fallback,
+    )
+}
+
 /// Short readable form of a fingerprint for compact badges.
 pub(crate) fn short_fingerprint(fp: &str) -> String {
     let trimmed = fp.trim();
@@ -735,17 +1056,33 @@ pub(crate) enum MapSelection {
         fingerprint: String,
         peer_id: String,
     },
+    DiscoveryGroup {
+        group_id: String,
+    },
 }
 
 impl MapSelection {
     pub(crate) fn fingerprint(&self) -> Option<&str> {
         match self {
-            Self::ThisMachine => None,
+            Self::ThisMachine | Self::DiscoveryGroup { .. } => None,
             Self::Machine { fingerprint, .. }
             | Self::Outgoing { fingerprint, .. }
             | Self::Incoming { fingerprint, .. } => Some(fingerprint.as_str()),
         }
     }
+
+    pub(crate) fn group_id(&self) -> Option<&str> {
+        match self {
+            Self::DiscoveryGroup { group_id } => Some(group_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Inline rename draft for one local discovery group in a network map window.
+pub(crate) struct GroupRenameDraft {
+    pub(crate) group_id: String,
+    pub(crate) input: TextEdit,
 }
 
 /// One entry in a window's independent Back/Forward navigation history.
@@ -769,6 +1106,7 @@ pub(crate) struct NetworkMapWindow {
     pub(crate) manual_positions: HashMap<String, [f32; 2]>,
     pub(crate) viewport: [f32; 2],
     pub(crate) notice: Option<String>,
+    pub(crate) group_rename: Option<GroupRenameDraft>,
 }
 
 impl Default for NetworkMapWindow {
@@ -790,6 +1128,7 @@ impl Default for NetworkMapWindow {
             manual_positions: HashMap::new(),
             viewport: [880.0, 560.0],
             notice: None,
+            group_rename: None,
         }
     }
 }
@@ -861,9 +1200,27 @@ impl NetworkMapWindow {
         if self.selection != selection {
             self.selection = selection;
             self.notice = None;
+            if self
+                .group_rename
+                .as_ref()
+                .is_some_and(|draft| self.selection.group_id() != Some(draft.group_id.as_str()))
+            {
+                self.group_rename = None;
+            }
             self.push_history();
             self.rebuild_graph(snapshot);
         }
+    }
+
+    pub(crate) fn begin_group_rename(&mut self, group: &DiscoveryGroupNode) {
+        self.group_rename = Some(GroupRenameDraft {
+            group_id: group.id.clone(),
+            input: TextEdit::new(&group.base_label),
+        });
+    }
+
+    pub(crate) fn cancel_group_rename(&mut self) {
+        self.group_rename = None;
     }
 
     pub(crate) fn set_presentation(
@@ -946,12 +1303,12 @@ impl NetworkMapWindow {
 
     pub(crate) fn centre_on_this_machine(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
         self.select(MapSelection::ThisMachine, snapshot);
-        self.focus_selection(tx);
+        self.focus_selection(snapshot, tx);
     }
 
-    pub(crate) fn focus_selection(&mut self, tx: &mut Tx) {
+    pub(crate) fn focus_selection(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
         self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
-        if let Some(bounds) = self.selection_world_bounds() {
+        if let Some(bounds) = self.selection_world_bounds(snapshot) {
             self.graph.camera_mut().fit_rect(bounds, tx);
         } else {
             self.graph.fit_graph(tx);
@@ -959,7 +1316,7 @@ impl NetworkMapWindow {
         self.snapshot_current_viewport();
     }
 
-    fn selection_world_bounds(&self) -> Option<[f32; 4]> {
+    fn selection_world_bounds(&self, snapshot: &NetworkMapSnapshot) -> Option<[f32; 4]> {
         let pad = 64.0;
         let node_rect = |id: &str| -> Option<[f32; 4]> {
             let pos = self.graph.world_position(&GraphNodeId::from(id))?;
@@ -982,6 +1339,20 @@ impl NetworkMapWindow {
                 let max_x = (a[0] + a[2]).max(b[0] + b[2]);
                 let max_y = (a[1] + a[3]).max(b[1] + b[3]);
                 Some([min_x, min_y, max_x - min_x, max_y - min_y])
+            }
+            MapSelection::DiscoveryGroup { group_id } => {
+                let group = snapshot.discovery_group(group_id)?;
+                let mut bounds = node_rect(THIS_MACHINE_NODE_ID)?;
+                for member in &group.members {
+                    if let Some(r) = node_rect(&member.fingerprint) {
+                        let min_x = bounds[0].min(r[0]);
+                        let min_y = bounds[1].min(r[1]);
+                        let max_x = (bounds[0] + bounds[2]).max(r[0] + r[2]);
+                        let max_y = (bounds[1] + bounds[3]).max(r[1] + r[3]);
+                        bounds = [min_x, min_y, max_x - min_x, max_y - min_y];
+                    }
+                }
+                Some(bounds)
             }
         }
     }
@@ -1057,6 +1428,25 @@ impl NetworkMapWindow {
                     self.notice = Some("Incoming pairing was removed.".to_owned());
                 }
             }
+            MapSelection::DiscoveryGroup { group_id } => {
+                if snapshot.discovery_group(&group_id).is_none() {
+                    self.selection = MapSelection::ThisMachine;
+                    self.group_rename = None;
+                    self.notice = Some(
+                        if snapshot.discovery_standing == LocalDiscoveryStanding::DeniedOrDisabled {
+                            "Local discovery was turned off or permission was denied.".to_owned()
+                        } else {
+                            "Selected local discovery group is no longer current.".to_owned()
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(draft) = &self.group_rename
+            && snapshot.discovery_group(&draft.group_id).is_none()
+        {
+            self.group_rename = None;
         }
 
         self.rebuild_graph(snapshot);

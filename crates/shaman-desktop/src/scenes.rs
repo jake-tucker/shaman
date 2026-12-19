@@ -2663,6 +2663,14 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-unavailable", |w| {
         pose_network_map_unavailable(w);
     }),
+    // Desktop network map with per-interface local discovery groups alongside a Shaman relay path.
+    ("network-map-discovery", |w| {
+        pose_network_map_discovery(w, crate::network_map::model::MapPresentation::Graph);
+    }),
+    // Desktop network map list view with per-interface local discovery groups.
+    ("network-map-discovery-list", |w| {
+        pose_network_map_discovery(w, crate::network_map::model::MapPresentation::List);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6305,5 +6313,82 @@ fn pose_network_map_unavailable(w: &mut Window) {
     w.pose_network_map(
         crate::network_map::model::MapSelection::ThisMachine,
         crate::network_map::model::MapPresentation::Graph,
+    );
+}
+
+fn pose_network_map_discovery(
+    w: &mut Window,
+    presentation: crate::network_map::model::MapPresentation,
+) {
+    use shaman_protocol::{
+        ActiveConnectionDetail, LocalDiscoveryAssociation, LocalDiscoveryInterfaceGroup,
+        LocalDiscoverySnapshot, LocalDiscoveryStanding, RemoteConnectivitySnapshot,
+        ServingPathKind,
+    };
+
+    pose_network_map_scene(w, presentation);
+    let studio_fp = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000".to_owned();
+    let pocket_fp = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned();
+    let relay_obs = RemoteConnectivitySnapshot {
+        remote: "Studio".to_owned(),
+        selected_work_path: Some(ServingPathKind::RelayQuic),
+        connections: vec![ActiveConnectionDetail {
+            path: ServingPathKind::RelayQuic,
+            connections: 1,
+            carrying_selected_work: true,
+            this_device_carrier: None,
+            remote_carrier: None,
+        }],
+        ..Default::default()
+    };
+    let discovery = LocalDiscoverySnapshot {
+        standing: LocalDiscoveryStanding::Active,
+        browse_generation: 1,
+        groups: vec![
+            LocalDiscoveryInterfaceGroup {
+                interface_index: 4,
+                interface_name: "en0".to_owned(),
+                interface_description: Some("Ethernet".to_owned()),
+                wifi_name: None,
+                browse_generation: 1,
+                freshest_age_ms: 4_000,
+                associations: vec![
+                    LocalDiscoveryAssociation {
+                        fingerprint: studio_fp.clone(),
+                        remote_name: "Studio".to_owned(),
+                        age_ms: 4_000,
+                        expires_in_ms: 56_000,
+                    },
+                    LocalDiscoveryAssociation {
+                        fingerprint: pocket_fp,
+                        remote_name: "Pocket".to_owned(),
+                        age_ms: 9_000,
+                        expires_in_ms: 51_000,
+                    },
+                ],
+            },
+            LocalDiscoveryInterfaceGroup {
+                interface_index: 9,
+                interface_name: "en1".to_owned(),
+                interface_description: Some("Wi-Fi".to_owned()),
+                wifi_name: Some("Studio Wi-Fi".to_owned()),
+                browse_generation: 1,
+                freshest_age_ms: 7_000,
+                associations: vec![LocalDiscoveryAssociation {
+                    fingerprint: studio_fp,
+                    remote_name: "Studio".to_owned(),
+                    age_ms: 7_000,
+                    expires_in_ms: 53_000,
+                }],
+            },
+        ],
+    };
+    w.settings.serving.set_local_discovery_for_test(discovery);
+    w.land_passive_serving_diagnostics(1, None, vec![relay_obs]);
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::DiscoveryGroup {
+            group_id: "lan:1:4".to_owned(),
+        },
+        presentation,
     );
 }

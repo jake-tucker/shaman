@@ -10,7 +10,7 @@ pub(crate) mod model;
 mod tests;
 pub(crate) mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rune::{Cx, El, Icon, Key, KeyEvent, SharedWindowSpec, Tx, col, el, row};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
@@ -68,10 +68,16 @@ pub(crate) struct NetworkMapHost {
     next_window_id: u64,
     return_to: Option<ReturnTarget>,
     snapshot: NetworkMapSnapshot,
+    /// Local user-entered group labels keyed by continuity-scoped `group_id`
+    /// (`lan:<browse_generation>:<interface_index>`). Memory-only and pruned
+    /// whenever a group disappears on expiry, denial, roam, or wake (`#1286`).
+    local_group_labels: HashMap<String, String>,
 }
 
 impl Default for NetworkMapHost {
     fn default() -> Self {
+        let empty_discovery = shaman_protocol::LocalDiscoverySnapshot::default();
+        let empty_labels = HashMap::new();
         Self {
             in_place: None,
             detached: BTreeMap::new(),
@@ -82,10 +88,13 @@ impl Default for NetworkMapHost {
                 None,
                 &[],
                 &[],
-                &std::collections::HashMap::new(),
+                &HashMap::new(),
                 false,
                 model::EvidenceStanding::Unavailable,
+                &empty_discovery,
+                &empty_labels,
             ),
+            local_group_labels: HashMap::new(),
         }
     }
 }
@@ -123,6 +132,8 @@ impl NetworkMapHost {
     }
 
     fn refresh_snapshot(&mut self, snapshot: NetworkMapSnapshot) {
+        self.local_group_labels
+            .retain(|group_id, _| snapshot.discovery_group(group_id).is_some());
         self.snapshot = snapshot;
         if let Some(in_place) = &mut self.in_place {
             in_place.reconcile(&self.snapshot);
@@ -252,6 +263,15 @@ fn detached_on_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
     if ev.key == Key::Escape {
+        let target = MapTarget::Detached(key.clone());
+        if window
+            .network_map
+            .window_mut(&target)
+            .is_some_and(|m| m.group_rename.take().is_some())
+        {
+            tx.local_only();
+            return true;
+        }
         tx.close_window();
         return true;
     }
@@ -278,8 +298,31 @@ impl Window {
             &self.model,
             self.settings.serving.passive_connectivity(),
             self.settings.serving.passive_diagnostics_loaded(),
+            self.settings.serving.passive_local_discovery(),
+            &self.network_map.local_group_labels,
         );
         self.network_map.refresh_snapshot(snapshot);
+    }
+
+    /// Sets or clears a local user label for one current local discovery group without prompting
+    /// for OS permission or initiating network traffic (`#1286`).
+    pub(crate) fn set_network_map_group_label(&mut self, group_id: String, label: String) {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            self.network_map.local_group_labels.remove(&group_id);
+        } else {
+            self.network_map
+                .local_group_labels
+                .insert(group_id, trimmed.to_owned());
+        }
+        self.reconcile_network_map();
+    }
+
+    /// Clears a local user label for one local discovery group so it falls back to the automatic
+    /// Wi-Fi name, interface description, or safe fallback label (`#1286`).
+    pub(crate) fn clear_network_map_group_label(&mut self, group_id: &str) {
+        self.network_map.local_group_labels.remove(group_id);
+        self.reconcile_network_map();
     }
 
     /// Reads a fresh passive local loopback serving/connectivity snapshot whenever a network map
@@ -288,11 +331,15 @@ impl Window {
         self.read_passive_serving_diagnostics();
     }
 
-    /// Whether the search input inside `target` currently holds keyboard focus.
+    /// Whether a text input inside `target` (search or inline group rename) currently holds
+    /// keyboard focus.
     pub(crate) fn network_map_search_focused(&self, target: &MapTarget) -> bool {
-        self.network_map
-            .window(target)
-            .is_some_and(|m| m.search.focused)
+        self.network_map.window(target).is_some_and(|m| {
+            m.search.focused
+                || m.group_rename
+                    .as_ref()
+                    .is_some_and(|draft| draft.input.focused)
+        })
     }
 
     /// Opens the network map in place, preserving the active Outlook, open Session, and return
@@ -454,6 +501,13 @@ impl Window {
             return false;
         }
         if ev.key == Key::Escape {
+            if self
+                .network_map
+                .window_mut(&MapTarget::InPlace)
+                .is_some_and(|m| m.group_rename.take().is_some())
+            {
+                return true;
+            }
             self.close_network_map(tx);
             return true;
         }

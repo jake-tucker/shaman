@@ -24,7 +24,7 @@
 //!   rotation, or local identity replacement.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     num::NonZeroU16,
     sync::Mutex as StdMutex,
@@ -32,6 +32,10 @@ use std::{
 };
 
 use shaman_identity::Fingerprint;
+use shaman_protocol::{
+    LocalDiscoveryAssociation, LocalDiscoveryInterfaceGroup, LocalDiscoverySnapshot,
+    LocalDiscoveryStanding,
+};
 
 use crate::{
     DirectAddressPolicy, DirectPorts, DirectProxies, MatchedRemoteDiscovery, redeemer::PairingKey,
@@ -371,12 +375,24 @@ pub struct LanDiscoveryIngestOutcome {
     pub rejected: Option<LanCandidateRejection>,
 }
 
+/// Passively available human-readable metadata for one receiving interface
+/// (never obtained via OS permission prompts or subprocesses; `#1286`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DiscoveryInterfaceMetadata {
+    /// Human-readable interface description, when passively known.
+    pub description: Option<String>,
+    /// Already available Wi-Fi network name (SSID), when passively known
+    /// without prompting for permission.
+    pub wifi_name: Option<String>,
+}
+
 struct CacheState {
     browse_generation: u64,
     policy_enabled: bool,
     min_ttl: Duration,
     max_ttl: Duration,
     entries: HashMap<PairingKey, Vec<LanDiscoveryCandidate>>,
+    interface_metadata: HashMap<u32, DiscoveryInterfaceMetadata>,
 }
 
 /// Memory-only, interface-scoped LAN discovery candidate cache shared by
@@ -424,6 +440,7 @@ impl LanDiscoveryCache {
                 min_ttl,
                 max_ttl,
                 entries: HashMap::new(),
+                interface_metadata: HashMap::new(),
             }),
         }
     }
@@ -449,6 +466,7 @@ impl LanDiscoveryCache {
         }
         state.policy_enabled = enabled;
         state.browse_generation = state.browse_generation.saturating_add(1);
+        state.interface_metadata.clear();
         let evicted = clear_all_entries(&mut state.entries);
         (state.browse_generation, evicted)
     }
@@ -670,6 +688,135 @@ impl LanDiscoveryCache {
         out
     }
 
+    /// Records passively available human-readable metadata (description and/or
+    /// already available Wi-Fi name) for one receiving interface (`#1286`).
+    /// Never initiates discovery or prompts for OS permission.
+    pub fn set_interface_metadata(
+        &self,
+        interface_index: u32,
+        metadata: DiscoveryInterfaceMetadata,
+    ) {
+        if interface_index == 0 {
+            return;
+        }
+        let mut state = self.lock_state();
+        if metadata.description.is_none() && metadata.wifi_name.is_none() {
+            state.interface_metadata.remove(&interface_index);
+        } else {
+            state.interface_metadata.insert(interface_index, metadata);
+        }
+    }
+
+    /// Passively builds a coherent snapshot of accepted, current per-interface
+    /// local discovery groups at `now` (`#1286`).
+    ///
+    /// Lazily evicts expired candidates, filters out proxied candidates, groups
+    /// strictly by receiving `interface_index` (never merging overlapping
+    /// prefixes or duplicate names), and deduplicates multiple addresses for
+    /// the same full identity fingerprint within one interface group.
+    pub fn snapshot_at(
+        &self,
+        proxies: &DirectProxies,
+        now: tokio::time::Instant,
+    ) -> LocalDiscoverySnapshot {
+        let mut state = self.lock_state();
+        evict_expired_locked(&mut state.entries, now);
+        let browse_generation = state.browse_generation;
+        if !state.policy_enabled {
+            return LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::DeniedOrDisabled,
+                browse_generation,
+                groups: Vec::new(),
+            };
+        }
+
+        // Group strictly by receiving `interface_index` so overlapping subnets
+        // and duplicate names stay completely independent.
+        struct GroupAccum {
+            interface_name: String,
+            by_fingerprint: HashMap<String, LocalDiscoveryAssociation>,
+        }
+
+        let mut grouped: BTreeMap<u32, GroupAccum> = BTreeMap::new();
+        for list in state.entries.values() {
+            for candidate in list {
+                if !candidate.is_fresh(now)
+                    || proxies.for_address(candidate.tcp_socket_addr()).is_some()
+                {
+                    continue;
+                }
+                let age_ms = now
+                    .saturating_duration_since(candidate.observed_at)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                let expires_in_ms = candidate
+                    .expires_at
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                let fp = candidate.server_pin.to_string();
+
+                let accum =
+                    grouped
+                        .entry(candidate.interface_index)
+                        .or_insert_with(|| GroupAccum {
+                            interface_name: candidate.interface_name.clone(),
+                            by_fingerprint: HashMap::new(),
+                        });
+                accum
+                    .by_fingerprint
+                    .entry(fp.clone())
+                    .and_modify(|existing| {
+                        if age_ms < existing.age_ms {
+                            existing.age_ms = age_ms;
+                            existing.remote_name = candidate.remote_name.clone();
+                        }
+                        if expires_in_ms > existing.expires_in_ms {
+                            existing.expires_in_ms = expires_in_ms;
+                        }
+                    })
+                    .or_insert_with(|| LocalDiscoveryAssociation {
+                        fingerprint: fp,
+                        remote_name: candidate.remote_name.clone(),
+                        age_ms,
+                        expires_in_ms,
+                    });
+            }
+        }
+
+        let mut groups = Vec::with_capacity(grouped.len());
+        for (interface_index, accum) in grouped {
+            let mut associations: Vec<LocalDiscoveryAssociation> =
+                accum.by_fingerprint.into_values().collect();
+            if associations.is_empty() {
+                continue;
+            }
+            associations.sort_by(|a, b| {
+                a.remote_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.remote_name.to_ascii_lowercase())
+                    .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+            });
+            let freshest_age_ms = associations.iter().map(|a| a.age_ms).min().unwrap_or(0);
+            let meta = state.interface_metadata.get(&interface_index);
+            groups.push(LocalDiscoveryInterfaceGroup {
+                interface_index,
+                interface_name: accum.interface_name,
+                interface_description: meta.and_then(|m| m.description.clone()),
+                wifi_name: meta.and_then(|m| m.wifi_name.clone()),
+                browse_generation,
+                freshest_age_ms,
+                associations,
+            });
+        }
+
+        LocalDiscoverySnapshot {
+            standing: LocalDiscoveryStanding::Active,
+            browse_generation,
+            groups,
+        }
+    }
+
     /// Evicts all expired candidates at `now`, returning the number evicted.
     pub fn evict_expired(&self, now: tokio::time::Instant) -> usize {
         let mut state = self.lock_state();
@@ -698,6 +845,7 @@ impl LanDiscoveryCache {
     /// goes down or disappears.
     pub fn on_interface_removed(&self, interface_index: u32) -> usize {
         let mut state = self.lock_state();
+        state.interface_metadata.remove(&interface_index);
         let mut evicted = 0usize;
         state.entries.retain(|_, list| {
             let before = list.len();
@@ -774,6 +922,7 @@ impl LanDiscoveryCache {
     fn bump_and_clear(&self) -> (u64, usize) {
         let mut state = self.lock_state();
         state.browse_generation = state.browse_generation.saturating_add(1);
+        state.interface_metadata.clear();
         let evicted = clear_all_entries(&mut state.entries);
         (state.browse_generation, evicted)
     }
@@ -1337,5 +1486,281 @@ mod tests {
                 .is_empty(),
             "upper safety TTL bound still evicts stale candidates if ServiceRemoved is missed"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_groups_per_interface_independently_with_overlapping_prefixes_and_deduplicates_per_identity()
+     {
+        let cache = LanDiscoveryCache::new();
+        let no_proxy = DirectProxies::given("", "");
+        let gen0 = cache.browse_generation();
+        let studio = matched_remote("Studio", 0x11, 1);
+        let pocket = matched_remote("Pocket", 0x22, 1);
+
+        // Two distinct physical interfaces with overlapping 192.168.1.0/24 prefixes
+        // and duplicate friendly names stay strictly separate per-interface groups.
+        let eth = test_interface(4, "en0", ("192.168.1.0", 24));
+        let wifi = test_interface(9, "en1", ("192.168.1.0", 24));
+        cache.set_interface_metadata(
+            4,
+            DiscoveryInterfaceMetadata {
+                description: Some("Ethernet".to_owned()),
+                wifi_name: None,
+            },
+        );
+        cache.set_interface_metadata(
+            9,
+            DiscoveryInterfaceMetadata {
+                description: Some("Wi-Fi".to_owned()),
+                wifi_name: Some("Studio Wi-Fi".to_owned()),
+            },
+        );
+
+        let t0 = tokio::time::Instant::now();
+        // Studio announces on both Ethernet and Wi-Fi with identical overlapping IP,
+        // plus a second address on Ethernet so per-identity deduplication is verified.
+        let eth_multi = DiscoveryInterface {
+            index: 4,
+            name: "en0".to_owned(),
+            on_link_prefixes: vec![
+                IpPrefix::v4(Ipv4Addr::new(192, 168, 1, 0), 24).unwrap(),
+                IpPrefix::v6("fd00:1::".parse().unwrap(), 64).unwrap(),
+            ],
+        };
+        assert_eq!(
+            cache
+                .ingest_matched(
+                    &ObservedLanService {
+                        instance_name: "inst-studio-eth".to_owned(),
+                        tcp_port: 7443,
+                        udp_port: None,
+                        addresses: vec![
+                            "192.168.1.42".parse().unwrap(),
+                            "fd00:1::42".parse().unwrap(),
+                        ],
+                        interface: eth_multi,
+                        ttl: Duration::from_secs(60),
+                        browse_generation: gen0,
+                    },
+                    std::slice::from_ref(&studio),
+                    DirectAddressPolicy::STANDARD,
+                    &no_proxy,
+                    t0,
+                )
+                .admitted,
+            2
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let t1 = tokio::time::Instant::now();
+        assert_eq!(
+            cache
+                .ingest_matched(
+                    &ObservedLanService {
+                        instance_name: "inst-studio-wifi".to_owned(),
+                        tcp_port: 7443,
+                        udp_port: None,
+                        addresses: vec!["192.168.1.42".parse().unwrap()],
+                        interface: wifi.clone(),
+                        ttl: Duration::from_secs(60),
+                        browse_generation: gen0,
+                    },
+                    std::slice::from_ref(&studio),
+                    DirectAddressPolicy::STANDARD,
+                    &no_proxy,
+                    t1,
+                )
+                .admitted,
+            1
+        );
+        assert_eq!(
+            cache
+                .ingest_matched(
+                    &ObservedLanService {
+                        instance_name: "inst-pocket-eth".to_owned(),
+                        tcp_port: 7443,
+                        udp_port: None,
+                        addresses: vec!["192.168.1.50".parse().unwrap()],
+                        interface: eth,
+                        ttl: Duration::from_secs(60),
+                        browse_generation: gen0,
+                    },
+                    std::slice::from_ref(&pocket),
+                    DirectAddressPolicy::STANDARD,
+                    &no_proxy,
+                    t1,
+                )
+                .admitted,
+            1
+        );
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let t2 = tokio::time::Instant::now();
+        let snap = cache.snapshot_at(&no_proxy, t2);
+        assert_eq!(
+            snap.standing,
+            shaman_protocol::LocalDiscoveryStanding::Active
+        );
+        assert_eq!(snap.browse_generation, gen0);
+        assert_eq!(
+            snap.groups.len(),
+            2,
+            "overlapping prefixes must never merge"
+        );
+
+        let g_eth = &snap.groups[0];
+        assert_eq!(g_eth.interface_index, 4);
+        assert_eq!(g_eth.interface_name, "en0");
+        assert_eq!(g_eth.interface_description.as_deref(), Some("Ethernet"));
+        assert_eq!(g_eth.wifi_name, None);
+        assert_eq!(g_eth.freshest_age_ms, 3_000);
+        assert_eq!(
+            g_eth.associations.len(),
+            2,
+            "Studio deduplicated across v4+v6"
+        );
+        assert_eq!(g_eth.associations[0].remote_name, "Pocket");
+        assert_eq!(g_eth.associations[0].age_ms, 3_000);
+        assert_eq!(g_eth.associations[1].remote_name, "Studio");
+        assert_eq!(g_eth.associations[1].age_ms, 8_000);
+
+        let g_wifi = &snap.groups[1];
+        assert_eq!(g_wifi.interface_index, 9);
+        assert_eq!(g_wifi.interface_name, "en1");
+        assert_eq!(g_wifi.wifi_name.as_deref(), Some("Studio Wi-Fi"));
+        assert_eq!(g_wifi.freshest_age_ms, 3_000);
+        assert_eq!(g_wifi.associations.len(), 1);
+        assert_eq!(
+            g_wifi.associations[0].fingerprint,
+            studio.server_pin.to_string()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_invalidates_on_expiry_denial_roam_wake_rejects_late_and_preserves_independent_interface()
+     {
+        let cache = LanDiscoveryCache::new();
+        let no_proxy = DirectProxies::given("", "");
+        let gen0 = cache.browse_generation();
+        let studio = matched_remote("Studio", 0x33, 1);
+        let eth = test_interface(4, "en0", ("192.168.1.0", 24));
+        let wifi = test_interface(9, "en1", ("10.0.0.0", 24));
+
+        let t0 = tokio::time::Instant::now();
+        // Short TTL on Ethernet (10s), longer TTL on Wi-Fi (60s).
+        cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-eth".to_owned(),
+                tcp_port: 7443,
+                udp_port: None,
+                addresses: vec!["192.168.1.10".parse().unwrap()],
+                interface: eth.clone(),
+                ttl: Duration::from_secs(10),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t0,
+        );
+        cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-wifi".to_owned(),
+                tcp_port: 7443,
+                udp_port: None,
+                addresses: vec!["10.0.0.10".parse().unwrap()],
+                interface: wifi.clone(),
+                ttl: Duration::from_secs(60),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t0,
+        );
+
+        // Expiry: after 10s, Ethernet expires while independent Wi-Fi evidence survives.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let snap = cache.snapshot_at(&no_proxy, tokio::time::Instant::now());
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].interface_index, 9);
+
+        // Re-add Ethernet, then remove only Wi-Fi interface: Ethernet survives independently.
+        let t1 = tokio::time::Instant::now();
+        cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-eth-2".to_owned(),
+                tcp_port: 7443,
+                udp_port: None,
+                addresses: vec!["192.168.1.10".parse().unwrap()],
+                interface: eth.clone(),
+                ttl: Duration::from_secs(60),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t1,
+        );
+        cache.on_interface_removed(9);
+        let snap = cache.snapshot_at(&no_proxy, t1);
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].interface_index, 4);
+
+        // Wake invalidates all groups and bumps browse_generation; late observation is rejected.
+        let (gen_wake, _) = cache.on_wake();
+        assert!(gen_wake > gen0);
+        assert!(cache.snapshot_at(&no_proxy, t1).groups.is_empty());
+        let late = cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-late".to_owned(),
+                tcp_port: 7443,
+                udp_port: None,
+                addresses: vec!["192.168.1.10".parse().unwrap()],
+                interface: eth.clone(),
+                ttl: Duration::from_secs(60),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t1,
+        );
+        assert_eq!(
+            late.rejected,
+            Some(LanCandidateRejection::StaleBrowseGeneration)
+        );
+        assert!(cache.snapshot_at(&no_proxy, t1).groups.is_empty());
+
+        // Roam (network change) invalidates fresh observations too.
+        cache.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-post-wake".to_owned(),
+                tcp_port: 7443,
+                udp_port: None,
+                addresses: vec!["192.168.1.10".parse().unwrap()],
+                interface: eth.clone(),
+                ttl: Duration::from_secs(60),
+                browse_generation: gen_wake,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t1,
+        );
+        assert_eq!(cache.snapshot_at(&no_proxy, t1).groups.len(), 1);
+        let (gen_roam, _) = cache.on_network_change();
+        assert!(gen_roam > gen_wake);
+        assert!(cache.snapshot_at(&no_proxy, t1).groups.is_empty());
+
+        // Denial sets standing to DeniedOrDisabled and clears groups.
+        let (gen_denied, _) = cache.set_policy_enabled(false);
+        assert!(gen_denied > gen_roam);
+        let denied_snap = cache.snapshot_at(&no_proxy, t1);
+        assert_eq!(
+            denied_snap.standing,
+            shaman_protocol::LocalDiscoveryStanding::DeniedOrDisabled
+        );
+        assert!(denied_snap.groups.is_empty());
     }
 }

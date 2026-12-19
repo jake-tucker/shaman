@@ -23,8 +23,8 @@ use shaman_client_model::{
     status::StatusRole,
 };
 use shaman_protocol::{
-    Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus, ServingForwardingWarning,
-    UdpBindStatus, UnreachableReason, Way,
+    LocalDiscoverySnapshot, Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus,
+    ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
@@ -92,6 +92,12 @@ pub(crate) struct ServingView {
     /// overlapping connections, validated backup, attempts, check age,
     /// repeated fallback diagnostics, and bounded redacted history).
     connectivity: HashMap<String, RemoteConnectivitySnapshot>,
+    /// Passive snapshot of accepted, current per-interface local discovery
+    /// groups on this observer (`#1286`).
+    local_discovery: LocalDiscoverySnapshot,
+    /// Latest passive diagnostics request ID applied so late out-of-order
+    /// loopback replies are rejected cleanly (`#1286`).
+    latest_passive_request_id: u64,
     /// Whether passive loopback serving diagnostics have been read at least once
     /// during this connection.
     passive_diagnostics_loaded: bool,
@@ -106,6 +112,8 @@ impl ServingView {
         *self = Self {
             next_request_id: self.next_request_id,
             connectivity: std::mem::take(&mut self.connectivity),
+            local_discovery: std::mem::take(&mut self.local_discovery),
+            latest_passive_request_id: self.latest_passive_request_id,
             passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
@@ -116,10 +124,13 @@ impl ServingView {
         self.next_request_id
     }
 
-    /// Resets cached passive loopback connectivity snapshots (e.g. on server reconnect) so stale
-    /// live claims are never carried across connections.
+    /// Resets cached passive loopback connectivity and local discovery snapshots
+    /// (e.g. on server reconnect) so stale live claims are never carried across
+    /// connections.
     pub(crate) fn reset_passive_connectivity(&mut self) {
         self.connectivity.clear();
+        self.local_discovery = LocalDiscoverySnapshot::default();
+        self.latest_passive_request_id = 0;
         self.passive_diagnostics_loaded = false;
     }
 
@@ -128,9 +139,20 @@ impl ServingView {
         &self.connectivity
     }
 
+    /// Read-only view of the latest passive loopback local discovery snapshot.
+    pub(crate) fn passive_local_discovery(&self) -> &LocalDiscoverySnapshot {
+        &self.local_discovery
+    }
+
     /// Whether passive loopback serving diagnostics have been received at least once.
     pub(crate) fn passive_diagnostics_loaded(&self) -> bool {
         self.passive_diagnostics_loaded
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn set_local_discovery_for_test(&mut self, snapshot: LocalDiscoverySnapshot) {
+        self.local_discovery = snapshot;
+        self.passive_diagnostics_loaded = true;
     }
 
     #[cfg(test)]
@@ -166,15 +188,29 @@ impl Window {
         })]);
     }
 
-    /// Applies a passive loopback serving/connectivity snapshot answer.
+    /// Applies a passive loopback serving/connectivity snapshot answer,
+    /// rejecting late out-of-order replies and older discovery browse
+    /// generations (`#1286`).
     pub(crate) fn land_passive_serving_diagnostics(
         &mut self,
+        request_id: u64,
         standing: Option<shaman_protocol::ServingStanding>,
         connectivity: Vec<RemoteConnectivitySnapshot>,
     ) {
+        if request_id != 0 && request_id < self.settings.serving.latest_passive_request_id {
+            return;
+        }
+        if request_id > self.settings.serving.latest_passive_request_id {
+            self.settings.serving.latest_passive_request_id = request_id;
+        }
         if let Some(standing) = standing {
             self.settings.serving.udp_listener = standing.udp_listener;
             self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
+            let incoming_gen = standing.local_discovery.browse_generation;
+            let current_gen = self.settings.serving.local_discovery.browse_generation;
+            if incoming_gen >= current_gen {
+                self.settings.serving.local_discovery = standing.local_discovery;
+            }
         }
         self.settings.serving.connectivity.clear();
         for snapshot in connectivity {
