@@ -72,7 +72,10 @@ struct Entry {
     claimed: Claim,
 }
 
-type Claim = Arc<OnceLock<(Arc<()>, Scheduler)>>;
+// Pointer identity still fences the claim. The weak handle lets a suspect
+// leg distinguish application traffic from transport-only keepalives.
+type ConnectionId = Arc<noq::WeakConnectionHandle>;
+type Claim = Arc<OnceLock<(ConnectionId, Scheduler)>>;
 
 #[derive(Clone)]
 enum Scheduler {
@@ -495,7 +498,12 @@ impl PacketRoutes {
 
     // Called after the full handshake or a locally authenticated QUIC path
     // event. A relay-supplied token or a CID by itself never claims a peer.
-    fn claim(&self, remote: SocketAddr, id: Arc<()>, scheduler: Scheduler) -> Option<RouteOwner> {
+    fn claim(
+        &self,
+        remote: SocketAddr,
+        id: ConnectionId,
+        scheduler: Scheduler,
+    ) -> Option<RouteOwner> {
         if !virtual_remote(remote) {
             return Some(RouteOwner::Direct);
         }
@@ -514,7 +522,7 @@ impl PacketRoutes {
     fn drive(
         &self,
         conn: &noq::Connection,
-        id: Arc<()>,
+        id: ConnectionId,
         driver: impl Future<Output = ()> + Send + 'static,
     ) {
         let conn = conn.clone();
@@ -562,7 +570,7 @@ impl PacketRoutes {
         // The server still monitors ACK progress for outstanding data.
         driver.initiate_idle_ping = false;
         handle.probes = Some(Arc::new(traversal::Responder::new(self)));
-        let id = Arc::new(());
+        let id = Arc::new(conn.weak_handle());
         self.claim(remote, id.clone(), Scheduler::Server(handle.clone()))?;
         let routes = self.clone();
         let scheduler = handle.clone();
@@ -595,7 +603,7 @@ impl PacketRoutes {
             RoutePolicy::default(),
             self.0.config.clone(),
         )?;
-        let id = Arc::new(());
+        let id = Arc::new(conn.weak_handle());
         self.claim(remote, id.clone(), Scheduler::Client(handle.clone()))
             .ok_or(MultipathError::PolicyDenied(owner))?;
         self.drive(conn, id.clone(), driver.run());
@@ -610,7 +618,7 @@ impl PacketRoutes {
 #[derive(Clone)]
 pub struct ClientPaths {
     routes: PacketRoutes,
-    id: Arc<()>,
+    id: ConnectionId,
     pub handle: ClientMultipathHandle,
 }
 impl ClientPaths {
@@ -625,6 +633,10 @@ impl ClientPaths {
     }
 
     fn has_live_leg(&self, owner: RouteOwner) -> bool {
+        self.live_carrier(owner).is_some()
+    }
+
+    fn live_carrier(&self, owner: RouteOwner) -> Option<shaman_pairing::relay::PacketCarrier> {
         self.routes
             .0
             .table
@@ -632,13 +644,16 @@ impl ClientPaths {
             .unwrap()
             .entries
             .values()
-            .any(|e| {
+            .find(|e| {
                 e.owner == owner
                     && e.leg.as_ref().is_some_and(|leg| !leg.is_closed())
                     && e.claimed
                         .get()
                         .is_some_and(|(id, _)| Arc::ptr_eq(id, &self.id))
-            })
+            })?
+            .leg
+            .as_ref()
+            .map(PacketLeg::carrier)
     }
 
     pub async fn install(&self, leg: PacketLeg) -> io::Result<PacketPath> {

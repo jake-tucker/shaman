@@ -272,6 +272,11 @@ pub(crate) async fn follow<F, T>(
                 && eligible(&current)
                 && paths.has_live_leg(owner)
         });
+        // Hold demand through both preparation and traversal backoff. A new
+        // viewer wakes an idle driver without replacing its observation.
+        let _viewer = relay
+            .and_then(|owner| paths.live_carrier(owner))
+            .map(|leg| leg.watch_udp());
         let delay = retry.delay(current.network);
         traversal_event!(
             "client traversal server={} network={} relay={primary:?} eligible={} foreground={} viewing={} cooldown_ms={}",

@@ -199,20 +199,29 @@ Neither counts these packets or any envelope bytes as QUIC input.
 
 Expire size evidence at five seconds. A short exchange cannot renew it.
 Discard it on a changed validated tuple, network, owner or grant. Keep
-using WebSocket during initial checks. The endpoint retries up to
-three times, then withdraws. On a working leg it checks reachability
-every 500 ms, repeating the full check every two seconds. On a missed
-round trip, send over WebSocket and stop offering the old reflection.
-Repeat full checks on the verified binding after one second, then two,
-then every four seconds while eligible. Rotation at the same destination
-can retain this retry policy but requires fresh proof under the new grant.
-The relay answers framed traffic on that leg over WebSocket until it
-receives authenticated UDP data again. The other leg chooses independently.
+using WebSocket during initial checks. Try up to three full checks per
+approved destination, including alternate local sources, on each new
+grant. Without a previously working destination, withdraw on exhaustion.
 
-Explicit withdrawal uses an ordered ping and pong
-to confirm retirement. Replacement requires a new offer and fresh keys.
-The staging adapter accepts only literal grant addresses permitted by
-the shared socket's policy.
+On a working leg, check reachability every 500 ms and repeat the full
+check every two seconds. After one missed round trip, send over WebSocket
+and stop offering the old reflection. Give the same binding four seconds
+for full checks at the start of the round and one and three seconds in.
+Then try the other approved family from the grant, if available. If both
+fail, return to the previously working destination. While viewing on this
+relay or carrying application traffic, wait four seconds between rounds.
+Otherwise withdraw the grant and stop checking. New work or a viewer can
+wake the same leg with a fresh offer. Recheck policy and require a new
+full observation on every grant, including rotation at the same address.
+
+A joined endpoint can request framed replies with ping ID
+`0x5348414d414e0001` and allow validated UDP again with
+`0x5348414d414e0002`. These ordered hints apply to that leg alone. Data
+arrival order does not override them. Neither hint establishes a path.
+An older relay simply echoes the ID and its usual size expiry still
+applies. Coalesce changes while a ping is outstanding. Use a separate
+ordered ping and pong to confirm explicit withdrawal. Replacement requires
+a new offer and fresh keys.
 
 A relay reader submits only whole inner datagrams to the association.
 Check live ownership, standing, listener namespace and destination leg

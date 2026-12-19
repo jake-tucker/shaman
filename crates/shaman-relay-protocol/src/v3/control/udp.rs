@@ -10,6 +10,7 @@ use std::{
 mod echo;
 mod envelope;
 use envelope::{Binding, Cipher, header};
+pub use envelope::{DATA as UDP_DATA, FULL_UDP_LEN};
 
 const LIFETIME: u64 = 600;
 const REKEY_MARGIN: u64 = 60;

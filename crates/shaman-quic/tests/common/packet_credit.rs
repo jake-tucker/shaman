@@ -22,7 +22,7 @@ struct Link {
 }
 
 impl PacketPort for Link {
-    fn missed_check(&self) {
+    fn suspend_reflection(&self) {
         self.counts.rechecking.notify_one();
     }
 

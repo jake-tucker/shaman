@@ -251,6 +251,7 @@ impl<'a> PacketDialer<'a> {
             let terminated = Arc::new(AtomicBool::new(false));
             let (carrier, changes) = udp::channel(self.address);
             let driver = Driver {
+                viewers: carrier.viewers(),
                 changes,
                 udp: self.udp,
                 terminated: terminated.clone(),
@@ -482,6 +483,7 @@ impl Drop for PacketLeg {
 }
 
 struct Driver {
+    viewers: tokio::sync::watch::Receiver<usize>,
     changes: udp::Changes,
     udp: UdpTimings,
     terminated: Arc<AtomicBool>,
@@ -500,7 +502,9 @@ impl Driver {
         let (replies, mut priority) = mpsc::channel(8);
         let (frames, mut websocket) = mpsc::channel(CAPACITY);
         let mut changes = self.changes;
+        let mut viewers = self.viewers;
         let mut udp = udp::Path::default();
+        let mut return_path = udp::ReturnPath::default();
         let mut negotiating = true;
         let mut refresh = tokio::time::interval(self.udp.interval);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -512,12 +516,16 @@ impl Driver {
             let mut selected = Some(selected);
             let mut releasing = false;
             loop {
+                if !releasing {
+                    return_path.update(&udp, &mut control, &replies)?;
+                }
                 if !releasing
                     && udp.enabled()
                     && let Some(serial) = control.udp_rekey_due(udp.rekey_time())
                 {
                     queue_control(&mut control, &replies, S::Rekey { serial })?;
                 }
+                let viewing = *viewers.borrow_and_update() != 0;
                 enum Input {
                     WebSocket(Message),
                     Udp(Option<udp::Event>),
@@ -538,11 +546,15 @@ impl Driver {
                         negotiating = true;
                         continue;
                     }
+                    _ = std::future::ready(()), if udp.should_resume(viewing) && !negotiating && !releasing => {
+                        udp.resume(&mut control, &replies)?;
+                        negotiating = true;
+                        continue;
+                    }
+                    Ok(()) = viewers.changed(), if udp.idle() && !releasing => continue,
                     _ = refresh.tick(), if udp.enabled() && !releasing => {
-                        udp.check(&mut control, &replies, self.udp.size_recheck)?;
-                        if let Some(delay) = udp.retry_delay(self.udp.interval) {
-                            refresh.reset_after(delay);
-                        }
+                        udp.check(&mut control, &replies, self.udp, viewing)?;
+                        refresh.reset_after(udp.delay(self.udp.interval));
                         continue;
                     }
                     input = async {
@@ -562,15 +574,15 @@ impl Driver {
                     }
                     Input::Udp(Some(udp::Event::Resolved)) => {
                         refresh.reset();
-                        udp.check(&mut control, &replies, self.udp.size_recheck)?;
+                        udp.check(&mut control, &replies, self.udp, viewing)?;
                         continue;
                     }
                     Input::Udp(Some(udp::Event::Datagram(packet))) => {
-                        let retrying = udp.retrying();
+                        let verified = udp.verified();
                         if let Some(bytes) = udp.receive(&mut control, packet) {
                             let _ = self.incoming.try_send((Instant::now(), bytes));
                         }
-                        if retrying && !udp.retrying() {
+                        if !verified && udp.verified() {
                             refresh.reset();
                         }
                         tokio::task::yield_now().await;
@@ -578,6 +590,7 @@ impl Driver {
                     }
                     Input::Outbound((at, bytes)) => {
                         if at.elapsed() < self.age && !udp.send(&mut control, &bytes) {
+                            udp.traffic();
                             let _ = frames.try_send((at, bytes));
                         }
                         tokio::task::yield_now().await;
@@ -610,9 +623,11 @@ impl Driver {
                             R::Credentials { grant } => {
                                 udp.grant(grant, 3 * self.udp.interval);
                             }
-                            R::Pong { .. } => {
-                                negotiating = false;
-                                udp.acknowledge();
+                            R::Pong { id } => {
+                                if return_path.pong(id) {
+                                    negotiating = false;
+                                    udp.acknowledge();
+                                }
                             }
                             R::Ping { id } => {
                                 queue_control(&mut control, &replies, S::Pong { id })?
@@ -628,6 +643,7 @@ impl Driver {
                         if !control.permits_binary(bytes.len()) {
                             return Err(Refusal::Unexpected);
                         }
+                        udp.traffic();
                         if let Ok(slot) = self.incoming.try_reserve() {
                             slot.send((Instant::now(), Bytes::copy_from_slice(&bytes)));
                         }

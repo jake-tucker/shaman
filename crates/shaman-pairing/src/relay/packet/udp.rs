@@ -1,7 +1,9 @@
 //! Optional per-owner carrier. Only the socket driver owns the control,
 //! grant and port. QUIC continues to see the original bounded queues.
 use super::*;
-use shaman_relay_protocol::v3::Credentials;
+use shaman_relay_protocol::v3::{
+    Credentials, FULL_UDP_LEN, PING_ALLOW_UDP, PING_PREFER_FRAMED, UDP_DATA,
+};
 use std::{
     net::SocketAddr,
     task::{Context, Poll},
@@ -29,7 +31,12 @@ pub trait PacketPort: Send + Sync {
     }
     /// A previously verified leg is falling back to WebSocket until its
     /// next full-size check. Do not offer the old address to new attempts.
-    fn missed_check(&self) {}
+    fn suspend_reflection(&self) {}
+    /// Called only during loss. A shared endpoint can distinguish application
+    /// traffic on its primary path from QUIC maintenance and standby packets.
+    fn application_active(&self) -> bool {
+        true
+    }
     /// Only called after the authenticated round trip on this specific port.
     fn reflected(&self, _observed: SocketAddr) {}
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>>;
@@ -54,6 +61,7 @@ pub(super) type Changes = mpsc::Receiver<Change>;
 pub struct PacketCarrier {
     secure: bool,
     tx: mpsc::Sender<Change>,
+    viewers: tokio::sync::watch::Sender<usize>,
 }
 
 pub(super) fn channel(address: &str) -> (PacketCarrier, Changes) {
@@ -62,12 +70,30 @@ pub(super) fn channel(address: &str) -> (PacketCarrier, Changes) {
         PacketCarrier {
             secure: address.starts_with("https://"),
             tx,
+            viewers: Default::default(),
         },
         rx,
     )
 }
 
 impl PacketCarrier {
+    pub(super) fn viewers(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.viewers.subscribe()
+    }
+
+    /// Keep recovery eligible while a viewer needs this primary relay,
+    /// even if the subscription has no new output. Dropping cancels demand.
+    pub fn watch_udp(&self) -> impl Drop + use<> {
+        struct Viewer(tokio::sync::watch::Sender<usize>);
+        impl Drop for Viewer {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n -= 1);
+            }
+        }
+        self.viewers.send_modify(|n| *n += 1);
+        Viewer(self.viewers.clone())
+    }
+
     /// Replace or withdraw the port. Completion means a full-sized check
     /// succeeded (or withdrawal was acknowledged), never end-to-end validation.
     pub async fn replace(&self, port: Option<Box<dyn PacketPort>>) -> bool {
@@ -89,6 +115,27 @@ impl PacketCarrier {
     }
 }
 
+const INITIAL_CHECKS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Phase {
+    #[default]
+    Unbound,
+    Discovering {
+        sent: u8,
+    },
+    Verified {
+        sized: Instant,
+        pending: bool,
+    },
+    Rechecking {
+        deadline: Instant,
+        delay: Duration,
+    },
+    Cooling,
+    Idle,
+}
+
 #[derive(Default)]
 pub(super) struct Path {
     port: Option<Box<dyn PacketPort>>,
@@ -97,12 +144,13 @@ pub(super) struct Path {
     route: [u8; 11],
     remaining: std::vec::IntoIter<SocketAddr>,
     ready: Option<oneshot::Sender<bool>>,
-    unanswered: u8,
+    phase: Phase,
+    activity: bool,
+    destinations: Vec<SocketAddr>,
     echo_network: u64,
     // Retry eligibility can survive rotation at the same destination.
-    // Only checked records size evidence for the current grant.
+    // Only Phase::Verified proves this grant and binding.
     verified_destination: Option<SocketAddr>,
-    checked: Option<Instant>,
     // Correlate a missed check with the local probe offer when several
     // connections share the same relay destination.
     last_observed: Option<SocketAddr>,
@@ -129,10 +177,9 @@ impl Path {
     pub(super) fn retire(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
         if let Some(addr) = self.relay {
             crate::traversal_event!(
-                "relay UDP retired relay={addr} observed={:?} unanswered={} size_checked={}",
+                "relay UDP retired relay={addr} observed={:?} phase={:?}",
                 self.last_observed,
-                self.unanswered,
-                self.checked.is_some()
+                self.phase
             );
         }
         self.clear();
@@ -152,8 +199,8 @@ impl Path {
         control.stage_udp(change.port.is_some())?;
         self.ready = Some(change.ready);
         if change.port.is_none() {
-            // The ordered pong confirms the shard retired the old keys.
-            return queue_control(control, queue, S::Ping { id: 1 });
+            // ReturnPath orders the withdrawal barrier after any outstanding ping.
+            return Ok(());
         }
         self.port = change.port;
         queue_control(
@@ -168,11 +215,10 @@ impl Path {
     // Poll DNS alongside the WebSocket. Replacement, withdrawal and release
     // drop the pending lookup with the grant, even if DNS has not replied.
     pub(super) fn grant(&mut self, grant: Credentials, budget: Duration) {
-        if self.checked.is_some()
-            && self.unanswered <= 1
+        if self.verified()
             && let Some(port) = &self.port
         {
-            port.missed_check();
+            port.suspend_reflection();
         }
         self.relay = None;
         self.route = grant.route.0;
@@ -181,9 +227,9 @@ impl Path {
             self.grant_clock = (grant.serial.get(), grant.expires_unix_seconds.get());
         }
         self.remaining = Default::default();
-        self.checked = None;
+        self.phase = Phase::Unbound;
+        self.activity = false;
         self.last_observed = None;
-        self.unanswered = 0;
         let host = grant.host;
         let port = grant.port.get();
         self.lookup = Some(Box::pin(async move {
@@ -204,17 +250,27 @@ impl Path {
         }));
     }
 
-    fn next_destination(&mut self) -> bool {
-        self.unanswered = 0;
-        self.relay = self.remaining.find(|&addr| {
-            self.port
-                .as_mut()
-                .is_some_and(|p| p.bind_relay(addr, self.route))
-        });
-        if self.relay != self.verified_destination {
-            self.verified_destination = None;
+    fn bind(&mut self, addr: SocketAddr) -> bool {
+        self.echo_network = self.echo_network.wrapping_add(1);
+        if !self
+            .port
+            .as_mut()
+            .is_some_and(|p| p.bind_relay(addr, self.route))
+        {
+            return false;
         }
-        self.relay.is_some()
+        self.relay = Some(addr);
+        self.phase = Phase::Discovering { sent: 0 };
+        true
+    }
+
+    fn next_destination(&mut self) -> bool {
+        while let Some(addr) = self.remaining.next() {
+            if self.bind(addr) {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn rekey_time(&self) -> u64 {
@@ -235,68 +291,180 @@ impl Path {
         self.relay.is_some() && self.port.is_some()
     }
 
-    pub(super) fn retrying(&self) -> bool {
-        self.verified_destination.is_some() && self.unanswered > 1
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle)
     }
 
-    pub(super) fn retry_delay(&self, interval: Duration) -> Option<Duration> {
-        // Give the complete challenge exchange 1, 2, then 4 seconds at
-        // normal cadence. Stay within the protocol's five-second lifetime.
-        self.retrying()
-            .then(|| (interval * (1 << (self.unanswered - 1).min(3))).min(Duration::from_secs(4)))
+    pub(super) fn traffic(&mut self) {
+        if !self.verified() && self.verified_destination.is_some() && !self.activity {
+            self.activity = self
+                .port
+                .as_ref()
+                .is_some_and(|port| port.application_active());
+        }
+    }
+
+    pub(super) fn should_resume(&self, viewing: bool) -> bool {
+        self.idle() && (viewing || self.activity)
+    }
+
+    pub(super) fn resume(&mut self, control: &mut Control, queue: &mpsc::Sender<S>) -> Result<()> {
+        self.activity = false;
+        self.phase = Phase::Unbound;
+        control.stage_udp(true)?;
+        queue_control(
+            control,
+            queue,
+            S::Offer {
+                formats: control.formats(),
+            },
+        )
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        matches!(self.phase, Phase::Verified { .. })
+    }
+
+    fn begin_round(&mut self, interval: Duration) {
+        self.echo_network = self.echo_network.wrapping_add(1);
+        self.phase = Phase::Rechecking {
+            deadline: Instant::now() + 8 * interval,
+            delay: interval,
+        };
+    }
+
+    // Give the last working binding the whole round before rebinding. DNS
+    // supplies at most one other family. Every bind rechecks local policy.
+    fn finish_round(
+        &mut self,
+        viewing: bool,
+        control: &mut Control,
+        queue: &mpsc::Sender<S>,
+    ) -> Result<()> {
+        let Some(previous) = self.verified_destination else {
+            return self.retire(control, queue);
+        };
+        if self.relay != Some(previous) && !self.bind(previous) {
+            return self.retire(control, queue);
+        }
+        self.echo_network = self.echo_network.wrapping_add(1);
+        let active = std::mem::take(&mut self.activity);
+        if active || viewing {
+            self.phase = Phase::Cooling;
+        } else {
+            // Release keys and the relay's rotation timer, retaining only
+            // the local port and the address to prefer on the next grant.
+            self.phase = Phase::Idle;
+            self.relay = None;
+            if let Some(format) = control.selected() {
+                queue_control(control, queue, S::Withdraw { format })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn delay(&self, interval: Duration) -> Duration {
+        match self.phase {
+            Phase::Rechecking { deadline, delay } => {
+                delay.min(deadline.saturating_duration_since(Instant::now()))
+            }
+            Phase::Cooling => 8 * interval,
+            _ => interval,
+        }
     }
 
     pub(super) fn check(
         &mut self,
         control: &mut Control,
         queue: &mpsc::Sender<S>,
-        size_recheck: Duration,
+        timings: UdpTimings,
+        viewing: bool,
     ) -> Result<()> {
-        // Losing an assigned address invalidates the old return proof. Keep
-        // the grant and run bounded initial checks on the same shared socket.
-        // A failed initial send still consumes one of those checks.
         if self.verified_destination.is_some()
             && let (Some(addr), Some(port)) = (self.relay, &mut self.port)
             && port.source_lost()
         {
-            self.verified_destination = None;
-            self.checked = None;
+            port.suspend_reflection();
             self.last_observed = None;
-            self.unanswered = 0;
-            self.echo_network = self.echo_network.wrapping_add(1);
-            if !port.bind_relay(addr, self.route) && !self.next_destination() {
+            self.verified_destination = None;
+            self.remaining = self
+                .destinations
+                .iter()
+                .copied()
+                .filter(|a| *a != addr)
+                .collect::<Vec<_>>()
+                .into_iter();
+            if !self.bind(addr) && !self.next_destination() {
                 return self.retire(control, queue);
             }
         }
-        // Initial discovery is bounded. Once verified, keep this port owned
-        // by the driver so traversal waits for proof instead of racing a new offer.
-        if self.verified_destination.is_none() && self.unanswered >= 3 && !self.next_destination() {
-            return self.retire(control, queue);
-        }
-        if let (Some(addr), Some(port)) = (self.relay, &mut self.port) {
-            if self.verified_destination.is_none() && self.unanswered > 0 {
-                port.retry_source();
-            }
-            // Port replacement always withdraws the grant first.
-            self.unanswered = self.unanswered.saturating_add(1);
-            let now = now();
-            if self.unanswered == 1
-                && self.checked.is_some_and(|at| at.elapsed() < size_recheck)
-                && control.data_path(now) == Some(addr)
-            {
-                control.begin_echo(addr, self.echo_network, now, |wire| port.send(addr, wire));
-            } else {
-                if self.checked.is_some() && self.unanswered == 2 {
-                    port.missed_check();
-                    crate::traversal_event!(
-                        "relay UDP check missed relay={addr} observed={:?}, rechecking over same port",
-                        self.last_observed
-                    );
+        match self.phase {
+            Phase::Verified { pending: true, .. } => {
+                if let Some(port) = &self.port {
+                    port.suspend_reflection();
                 }
-                control
-                    .begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
+                crate::traversal_event!(
+                    "relay UDP check missed relay={:?} observed={:?}",
+                    self.relay,
+                    self.last_observed.take()
+                );
+                self.begin_round(timings.interval);
             }
+            Phase::Rechecking { deadline, .. } if Instant::now() >= deadline => {
+                if let Some(other) = self
+                    .destinations
+                    .iter()
+                    .copied()
+                    .find(|a| Some(*a) != self.relay)
+                {
+                    if !self.bind(other) {
+                        // A failed open may have detached the original transport.
+                        self.relay = None;
+                        return self.finish_round(viewing, control, queue);
+                    }
+                } else {
+                    return self.finish_round(viewing, control, queue);
+                }
+            }
+            Phase::Discovering {
+                sent: INITIAL_CHECKS,
+            } => {
+                if self.verified_destination.is_none() {
+                    if !self.next_destination() {
+                        return self.retire(control, queue);
+                    }
+                } else if self.relay == self.verified_destination {
+                    // Rotation tried the available sources under the fresh grant.
+                    self.begin_round(timings.interval);
+                } else {
+                    return self.finish_round(viewing, control, queue);
+                }
+            }
+            Phase::Cooling => self.begin_round(timings.interval),
+            _ => {}
         }
+        let (Some(addr), Some(port)) = (self.relay, &mut self.port) else {
+            return Ok(());
+        };
+        let now = now();
+        match &mut self.phase {
+            Phase::Discovering { sent } => {
+                if *sent > 0 {
+                    port.retry_source();
+                }
+                *sent += 1;
+            }
+            Phase::Verified { sized, pending } => {
+                *pending = true;
+                if sized.elapsed() < timings.size_recheck && control.data_path(now) == Some(addr) {
+                    control.begin_echo(addr, self.echo_network, now, |wire| port.send(addr, wire));
+                    return Ok(());
+                }
+            }
+            Phase::Rechecking { delay, .. } => *delay = (*delay * 2).min(Duration::from_secs(4)),
+            Phase::Unbound | Phase::Cooling | Phase::Idle => return Ok(()),
+        }
+        control.begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
         Ok(())
     }
 
@@ -304,6 +472,13 @@ impl Path {
         if let Some(lookup) = &mut self.lookup {
             let mut destinations = lookup.await;
             destinations.sort_by_key(|addr| Some(*addr) != self.verified_destination);
+            if self
+                .verified_destination
+                .is_some_and(|a| !destinations.contains(&a))
+            {
+                self.verified_destination = None;
+            }
+            self.destinations.clone_from(&destinations);
             self.remaining = destinations.into_iter();
             crate::traversal_event!("relay UDP destinations {:?}", self.remaining.as_slice());
             self.lookup = None;
@@ -324,30 +499,38 @@ impl Path {
         }
         let now = now();
         let port = self.port.as_ref()?;
-        if wire.first() == Some(&0x10) {
-            if self.checked.is_none() || control.data_path(now)? != source {
+        if wire.first() == Some(&UDP_DATA) {
+            if !self.verified() || control.data_path(now)? != source {
                 return None;
             }
             return control.open_udp(&wire, now).map(Bytes::from);
         }
-        if self.unanswered > 1 && wire.len() != MAX_PACKET_LEN + 32 {
+        if !self.verified() && wire.len() != FULL_UDP_LEN {
             return None;
         }
         let observed = control.receive_echo(source, self.echo_network, &wire, now, |proof| {
             port.send(source, proof);
         })?;
         if control.data_path(now) == Some(source) {
-            if wire.len() == MAX_PACKET_LEN + 32 {
-                if self.checked.is_none() || self.unanswered > 1 {
+            let sized = if wire.len() == FULL_UDP_LEN {
+                if !self.verified() {
                     crate::traversal_event!(
                         "relay UDP size check passed relay={source} observed={observed} bytes={}",
                         wire.len()
                     );
                 }
                 self.verified_destination = Some(source);
-                self.checked = Some(Instant::now());
-            }
-            self.unanswered = 0;
+                Instant::now()
+            } else if let Phase::Verified { sized, .. } = self.phase {
+                sized
+            } else {
+                return None;
+            };
+            self.activity = false;
+            self.phase = Phase::Verified {
+                sized,
+                pending: false,
+            };
             self.last_observed = Some(observed);
             port.reflected(observed);
             self.acknowledge();
@@ -360,12 +543,54 @@ impl Path {
             return false;
         };
         let now = now();
-        if self.checked.is_none() || self.unanswered > 1 || control.data_path(now) != Some(to) {
+        if !self.verified() || control.data_path(now) != Some(to) {
             return false;
         }
         control
             .queue_udp(bytes, now)
             .and_then(|pending| control.send_udp(pending, now, |wire| port.send(to, wire)))
             .unwrap_or(false)
+    }
+}
+
+/// One outstanding endpoint ping across port changes. Coalesce preferences
+/// while waiting, but never let a hint's pong acknowledge a withdrawal.
+#[derive(Default)]
+pub(super) struct ReturnPath {
+    pending: bool,
+    framed: bool,
+}
+
+const WITHDRAWN: u64 = 1;
+
+impl ReturnPath {
+    pub(super) fn update(
+        &mut self,
+        path: &Path,
+        control: &mut Control,
+        queue: &mpsc::Sender<S>,
+    ) -> Result<()> {
+        if self.pending {
+            return Ok(());
+        }
+        let id = if path.port.is_none() && path.ready.is_some() {
+            WITHDRAWN
+        } else if path.verified_destination.is_some() && !path.verified() && !self.framed {
+            self.framed = true;
+            PING_PREFER_FRAMED
+        } else if path.verified() && self.framed {
+            self.framed = false;
+            PING_ALLOW_UDP
+        } else {
+            return Ok(());
+        };
+        queue_control(control, queue, S::Ping { id })?;
+        self.pending = true;
+        Ok(())
+    }
+
+    pub(super) fn pong(&mut self, id: u64) -> bool {
+        self.pending = false;
+        id == WITHDRAWN
     }
 }

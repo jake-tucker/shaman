@@ -2,6 +2,11 @@
 use crate::v2;
 pub use crate::{CanonicalIdentity, TranscriptError, Version};
 
+/// Ordered return-path hints on packet joins. Relays that do not recognize
+/// these ping IDs simply echo them. Neither ID grants UDP permission.
+pub const PING_PREFER_FRAMED: u64 = 0x5348_414d_414e_0001;
+pub const PING_ALLOW_UDP: u64 = 0x5348_414d_414e_0002;
+
 pub const VERSION: Version = Version::Unstable(3);
 pub const SPOKEN: &[Version] = &[VERSION];
 

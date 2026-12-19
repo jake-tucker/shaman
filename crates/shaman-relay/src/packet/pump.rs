@@ -4,7 +4,7 @@ use super::*;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use shaman_relay_protocol::v3::CloseReason;
+use shaman_relay_protocol::v3::{CloseReason, PING_ALLOW_UDP, PING_PREFER_FRAMED};
 use shaman_relay_protocol::v3::{Frame, PacketRefusal};
 use std::collections::VecDeque;
 use tokio::sync::{Notify, oneshot};
@@ -300,7 +300,16 @@ impl Owner {
                 }
                 S::Rekey { .. } => {}
                 S::Withdraw { .. } => return Ok(()),
-                S::Ping { id } => return owner.send(R::Pong { id }),
+                S::Ping { id } => {
+                    // Only ordered control changes the preference. Neither
+                    // late framed data nor reordered UDP can reverse it.
+                    match id {
+                        PING_PREFER_FRAMED => owner.framed_return = true,
+                        PING_ALLOW_UDP => owner.framed_return = false,
+                        _ => {}
+                    }
+                    return owner.send(R::Pong { id });
+                }
                 S::Pong { .. } => return Ok(()),
                 _ => return Err(Refusal::Unexpected),
             }
@@ -501,16 +510,12 @@ impl Association {
         udp: Option<(&udp::Gateway, i64, u64)>,
     ) -> Result<bool, Refusal> {
         let (owner, peer, sender) = match leg {
-            Leg::Caller => (&mut self.caller, &mut self.server, &mut self.entry.joining),
-            Leg::Serving => (&mut self.server, &mut self.caller, &mut self.entry.serving),
+            Leg::Caller => (&self.caller, &mut self.server, &mut self.entry.joining),
+            Leg::Serving => (&self.server, &mut self.caller, &mut self.entry.serving),
         };
         if !owner.control.permits_binary(bytes.len()) {
             return Err(Refusal::Unexpected);
         }
-        // A framed packet signals fallback even while the previous size
-        // proof is live. Mirror it for replies until authenticated data
-        // resumes on UDP. Echoes alone cannot confirm the final reply arrived.
-        owner.framed_return = carrier == Carrier::Websocket;
         sender.carrier(carrier);
         if peer.lost.is_some() {
             return Ok(false);

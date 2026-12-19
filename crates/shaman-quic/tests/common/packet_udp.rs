@@ -1,7 +1,8 @@
 //! One live HTTP/3 subscription across independently negotiated legs.
 use super::*;
-use shaman_pairing::relay::{PacketDialer, PacketPort};
+use shaman_pairing::relay::{PacketDialer, PacketLeg, PacketPort};
 use shaman_quic::packet::shared::{Port, RelayPort, SharedSockets};
+use shaman_relay_protocol::v3::{FULL_UDP_LEN, UDP_DATA};
 
 #[derive(Default)]
 struct Traffic {
@@ -17,9 +18,34 @@ struct Traffic {
     lost_check: tokio::sync::Notify,
     lost_checks: AtomicUsize,
     rotate: AtomicBool,
+    bad_source: AtomicBool,
+    fail_first_family: AtomicBool,
+    alternate: tokio::sync::Notify,
     rebound: tokio::sync::Notify,
     short_return: AtomicBool,
+    blocked: tokio::sync::Notify,
+    frame_once: AtomicBool,
+    standby: AtomicBool,
     retired: tokio::sync::Notify,
+}
+
+impl Traffic {
+    async fn wait_for_return_loss(&self) {
+        // Count actual dropped challenges on this binding. The first miss
+        // signals fallback, then allow the ordered hint to reach the relay.
+        for _ in 0..3 {
+            self.blocked.notified().await;
+        }
+    }
+
+    async fn wait_for_losses(&self, count: usize) {
+        while self.lost_checks.load(Ordering::Relaxed) < count {
+            tokio::select! {
+                _ = self.retired.notified() => panic!("retired a verified port during loss"),
+                _ = self.lost_check.notified() => {}
+            }
+        }
+    }
 }
 
 struct Observed(RelayPort, Arc<Traffic>);
@@ -29,6 +55,9 @@ impl Drop for Observed {
     }
 }
 impl PacketPort for Observed {
+    fn application_active(&self) -> bool {
+        !self.1.standby.load(Ordering::Relaxed)
+    }
     fn poll_before_expiry(&self, _: u64) -> bool {
         self.1.rotate.swap(false, Ordering::Relaxed)
     }
@@ -39,43 +68,58 @@ impl PacketPort for Observed {
         }
         self.0.bind_route(route)
     }
+    fn retry_source(&mut self) {
+        if self.1.bad_source.swap(false, Ordering::Relaxed) {
+            self.1.alternate.notify_one();
+        }
+    }
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
         let packet = self.0.poll_recv(cx);
         if self.1.short_return.load(Ordering::Relaxed)
-            && matches!(&packet, Poll::Ready(Some((_, wire))) if wire.len() >= 1232)
+            && let Poll::Ready(Some((_, wire))) = &packet
+            && wire.len() >= FULL_UDP_LEN
         {
+            if wire[0] != UDP_DATA {
+                self.1.blocked.notify_one();
+            }
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
         if let Poll::Ready(Some((_, wire))) = &packet
-            && wire[0] == 0x10
+            && wire[0] == UDP_DATA
         {
             self.1.received.fetch_add(1, Ordering::Relaxed);
         }
         packet
     }
-    fn missed_check(&self) {
+    fn suspend_reflection(&self) {
         self.1.rechecking.notify_one();
     }
     fn reflected(&self, _: SocketAddr) {
         self.1.reflected.notify_one();
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
-        if wire[0] != 0x10 && self.1.miss_echo.swap(false, Ordering::Relaxed) {
+        if wire[0] != UDP_DATA && self.1.miss_echo.swap(false, Ordering::Relaxed) {
             self.1.missed.notify_one();
             return true;
         }
-        if wire[0] == 0x10 {
+        if wire[0] == UDP_DATA {
+            if self.1.frame_once.swap(false, Ordering::Relaxed) {
+                return false;
+            }
             self.1.sent.fetch_add(1, Ordering::Relaxed);
-            if wire.len() == 1232 {
+            if wire.len() == FULL_UDP_LEN {
                 self.1.full.fetch_add(1, Ordering::Relaxed);
             }
             if self.1.drop_first.swap(false, Ordering::Relaxed) {
                 return true;
             }
         }
+        if self.1.bad_source.load(Ordering::Relaxed) {
+            return true;
+        }
         if self.1.blackhole.load(Ordering::Relaxed) {
-            if wire.len() == 1232 && wire[0] != 0x10 {
+            if wire.len() == FULL_UDP_LEN && wire[0] != UDP_DATA {
                 self.1.lost_checks.fetch_add(1, Ordering::Relaxed);
                 self.1.lost_check.notify_one();
             }
@@ -96,20 +140,94 @@ async fn udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replac
         .unwrap();
 }
 
+// Both localhost families lead to the same real relay through this simulated NAT.
+struct DualStack {
+    observed: Observed,
+    actual: SocketAddr,
+    selected: SocketAddr,
+    first: Option<SocketAddr>,
+}
+
+impl PacketPort for DualStack {
+    fn bind_route(&mut self, route: [u8; 11]) -> bool {
+        self.observed.bind_route(route)
+    }
+    fn bind_relay(&mut self, relay: SocketAddr, route: [u8; 11]) -> bool {
+        self.first.get_or_insert(relay);
+        self.selected = relay;
+        self.bind_route(route)
+    }
+    fn reflected(&self, addr: SocketAddr) {
+        self.observed.reflected(addr);
+    }
+    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        assert_eq!(to, self.selected);
+        (self.first == Some(to) && self.observed.1.fail_first_family.load(Ordering::Relaxed))
+            || self.observed.send(self.actual, wire)
+    }
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
+        self.observed
+            .poll_recv(cx)
+            .map(|p| p.map(|(_, bytes)| (self.selected, bytes)))
+    }
+}
+
 #[tokio::test]
-async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
+async fn sustained_loss_moves_a_verified_leg_to_the_other_granted_family() {
+    let addresses: Vec<_> = tokio::net::lookup_host(("localhost", 0))
+        .await
+        .unwrap()
+        .collect();
+    if !addresses.iter().any(SocketAddr::is_ipv4) || !addresses.iter().any(SocketAddr::is_ipv6) {
+        return;
+    }
+    verified_leg(true, 150, async |left, right, counts| {
+        counts.fail_first_family.store(true, Ordering::Relaxed);
+        timeout(Duration::from_secs(4), counts.reflected.notified())
+            .await
+            .expect("alternate family");
+        assert!(left.try_send(b"alternate"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"alternate");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+
+        // Lose both families for an entire round, including the alternative.
+        // A viewer keeps recovery eligible without sending more work.
+        let _viewer = left.carrier().watch_udp();
+        counts.blackhole.store(true, Ordering::Relaxed);
+        counts.rebound.notified().await;
+        counts.rebound.notified().await;
+        counts.blackhole.store(false, Ordering::Relaxed);
+        counts.reflected.notified().await;
+        assert!(left.try_send(b"after outage"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"after outage");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 2);
+    })
+    .await;
+}
+
+async fn verified_leg(
+    dual: bool,
+    interval_ms: u64,
+    check: impl AsyncFnOnce(&mut PacketLeg, &mut PacketLeg, &Traffic),
+) {
     let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [52; 32]);
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
-    let (fixture, dialer) =
-        super::packet_fixture::PacketFixture::secure(server.identity(), peer.identity()).await;
+    let (fixture, dialer) = super::packet_fixture::PacketFixture::secure_udp(
+        server.identity(),
+        peer.identity(),
+        dual.then(loopback_v4),
+    )
+    .await;
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
-        .with_udp_check_interval(Duration::from_millis(300));
+        .with_udp_check_interval(Duration::from_millis(interval_ms))
+        .with_udp_size_recheck(Duration::ZERO);
     let mut wait = packets.wait(&server).await.unwrap();
-    let (left, mut right) = tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
-        packets.accept(&server, wait.reach().await.unwrap()).await
-    })
-    .unwrap();
+    let (mut left, mut right) =
+        tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
+            packets.accept(&server, wait.reach().await.unwrap()).await
+        })
+        .unwrap();
     let mut sockets = SharedSockets::default();
     let (_endpoint, _routes, port) = sockets
         .open(
@@ -121,8 +239,31 @@ async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
         .unwrap();
     let counts = Arc::new(Traffic::default());
     timeout(TEST_TIMEOUT, async {
-        assert!(left.carrier().replace(Some(observe(&port, &counts))).await);
+        let observed = Observed(port.relay_port().unwrap(), counts.clone());
+        let link: Box<dyn PacketPort> = if dual {
+            Box::new(DualStack {
+                observed,
+                actual: addr,
+                selected: addr,
+                first: None,
+            })
+        } else {
+            Box::new(observed)
+        };
+        assert!(left.carrier().replace(Some(link)).await);
         counts.reflected.notified().await;
+        check(&mut left, &mut right, &counts).await;
+    })
+    .await
+    .unwrap();
+    drop((left, right, wait));
+    fixture.listener.abort();
+    fixture.relay.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
+    verified_leg(false, 300, async |left, right, counts| {
         counts.miss_echo.store(true, Ordering::Relaxed);
         counts.missed.notified().await;
         tokio::select! {
@@ -134,6 +275,17 @@ async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
         assert_eq!(right.recv().await.unwrap().as_ref(), b"recovered");
         assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
 
+        // A new grant may rebind the same destination on a silently broken source.
+        counts.bad_source.store(true, Ordering::Relaxed);
+        counts.rotate.store(true, Ordering::Relaxed);
+        timeout(Duration::from_secs(2), counts.alternate.notified())
+            .await
+            .expect("try another assigned source under the new grant");
+        counts.reflected.notified().await;
+        assert!(left.try_send(b"rotated"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"rotated");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 2);
+
         // Lose both the maintenance check and its retry. Work must already
         // be framed while the driver waits for that second response.
         for _ in 0..2 {
@@ -142,18 +294,59 @@ async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
         }
         assert!(left.try_send(b"framed"));
         assert_eq!(right.recv().await.unwrap().as_ref(), b"framed");
-        assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 2);
         assert!(left.carrier().replace(None).await);
         counts.retired.notified().await;
         assert!(left.try_send(b"withdrawn"));
         assert_eq!(right.recv().await.unwrap().as_ref(), b"withdrawn");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn idle_loss_stops_checks_and_new_work_wakes_the_same_leg() {
+    verified_leg(false, 100, async |left, right, counts| {
+        counts.blackhole.store(true, Ordering::Relaxed);
+        counts.wait_for_losses(4).await;
+        // The last attempt starts six ticks into the round. Even the old
+        // maximum backoff would have sent again during this quiet window.
+        assert!(
+            timeout(Duration::from_millis(1300), counts.wait_for_losses(5))
+                .await
+                .is_err()
+        );
+        counts.blackhole.store(false, Ordering::Relaxed);
+        assert!(right.try_send(b"wake"));
+        assert_eq!(left.recv().await.unwrap().as_ref(), b"wake");
+        counts.reflected.notified().await;
+        assert!(left.try_send(b"resumed"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"resumed");
         assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
     })
-    .await
-    .unwrap();
-    drop((left, right, wait));
-    fixture.listener.abort();
-    fixture.relay.shutdown().await.unwrap();
+    .await;
+}
+
+#[tokio::test]
+async fn quiet_receiver_switches_return_path_and_late_frames_do_not_undo_recovery() {
+    verified_leg(false, 300, async |left, right, counts| {
+        counts.short_return.store(true, Ordering::Relaxed);
+        counts.wait_for_return_loss().await;
+        assert!(right.try_send(b"quiet"));
+        assert_eq!(left.recv().await.unwrap().as_ref(), b"quiet");
+        assert_eq!(counts.received.load(Ordering::Relaxed), 0);
+        counts.short_return.store(false, Ordering::Relaxed);
+        counts.reflected.notified().await;
+        assert!(left.try_send(b"udp"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"udp");
+        counts.frame_once.store(true, Ordering::Relaxed);
+        assert!(left.try_send(b"framed once"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"framed once");
+        assert!(right.try_send(b"restored"));
+        assert_eq!(left.recv().await.unwrap().as_ref(), b"restored");
+        assert_eq!(counts.received.load(Ordering::Relaxed), 1);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -252,8 +445,8 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
-        .with_udp_check_interval(Duration::from_millis(300))
-        .with_udp_size_recheck(Duration::from_millis(250));
+        .with_udp_check_interval(Duration::from_millis(260))
+        .with_udp_size_recheck(Duration::from_millis(220));
     let mut wait = packets.wait(&signer).await.unwrap();
     let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -317,6 +510,19 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         panic!()
     };
     updates.next().await.unwrap();
+    let viewer = shaman_quic::DirectH3Carrier::new(conn.clone());
+    let mut demand = shaman_pairing::PacketDemand {
+        relay: Some(fixture.address.clone()),
+        ways: super::packet_application::test_joins(&peer),
+        server: harness.server_pin,
+        viewing: false,
+        foreground: true,
+        network: 1,
+        changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+    };
+    viewer.set_packet_demand(demand.clone());
+    // This fixture owns its ports. Don't start actual direct traversal.
+    assert!(viewer.start_traversal(Default::default(), |_| std::future::pending()));
     for (i, (left, right)) in [
         (true, true),
         (false, true),
@@ -334,26 +540,29 @@ pub(super) async fn exercise(_linux_mtu: bool) {
             0 => (),
             1 => {
                 c.blackhole.store(true, Ordering::Relaxed);
-                while c.lost_checks.load(Ordering::Relaxed) < 3 {
-                    tokio::select! {
-                        _ = c.retired.notified() => panic!("lost echoes retired the verified port"),
-                        _ = c.lost_check.notified() => {}
-                    }
-                }
+                c.wait_for_losses(3).await;
                 // Establish framed ingress before measuring replies.
                 conn.check_health().await.unwrap();
             }
             2 => assert!(serve.replace(None).await),
             3 => {
                 // Rotate while suspect. New keys still need their own full proof.
+                c.standby.store(true, Ordering::Relaxed);
                 c.rotate.store(true, Ordering::Relaxed);
                 c.rebound.notified().await;
-                while c.lost_checks.load(Ordering::Relaxed) < 4 {
-                    tokio::select! {
-                        _ = c.retired.notified() => panic!("rotation retired the verified port"),
-                        _ = c.lost_check.notified() => {}
-                    }
-                }
+                c.wait_for_losses(6).await;
+                // No further check once the round closes on an inactive leg.
+                assert!(
+                    timeout(Duration::from_millis(850), c.wait_for_losses(7))
+                        .await
+                        .is_err()
+                );
+                c.standby.store(false, Ordering::Relaxed);
+                demand.viewing = true;
+                viewer.set_packet_demand(demand.clone());
+                timeout(Duration::from_secs(2), c.rebound.notified())
+                    .await
+                    .expect("viewing wakes idle recovery");
                 // Drain the last successful observation before restoring the link.
                 c.reflected.notified().await;
                 c.blackhole.store(false, Ordering::Relaxed);
@@ -369,9 +578,7 @@ pub(super) async fn exercise(_linux_mtu: bool) {
                     super::nat_lab::reject_oversized_return(&serve, addr).await;
                 } else {
                     s.short_return.store(true, Ordering::Relaxed);
-                    s.rechecking.notified().await;
-                    // Let the relay observe the switch before measuring both directions.
-                    conn.check_health().await.unwrap();
+                    s.wait_for_return_loss().await;
                 }
             }
             _ => {
@@ -420,7 +627,7 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         assert_eq!(update.unwrap().grant.capabilities, Some(vec![cap]));
         for ((old, new), enabled) in before.into_iter().zip(counts()).zip([left, right]) {
             for (a, b) in old.into_iter().zip(new) {
-                assert_eq!(b > a, enabled);
+                assert_eq!(b > a, enabled, "transition {i}, counts {old:?} -> {new:?}");
             }
         }
         assert_eq!(id, conn.stable_id());

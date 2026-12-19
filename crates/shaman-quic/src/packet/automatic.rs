@@ -89,6 +89,7 @@ impl SocketOwner {
 pub(super) struct Observation {
     invalidated: AtomicBool,
     retired: AtomicBool,
+    streams: std::sync::atomic::AtomicU64,
     udp: tokio::sync::watch::Sender<bool>,
     reflection: Mutex<Option<Reflection>>,
     ready: watch::Sender<bool>,
@@ -176,11 +177,48 @@ impl PacketPort for Negotiated {
         matches!(&self.transport, Some(Transport::Shared(port)) if port.source().is_some_and(|source| !source.is_live()))
     }
 
-    fn missed_check(&self) {
-        // The relay is already sending over WebSocket. A new viewer must
-        // wait for the recheck or a fresh grant. An offer already in flight
-        // keeps its own reflection on this listener.
+    fn suspend_reflection(&self) {
         self.observation.clear();
+        // Establish a baseline before the next application packet.
+        self.application_active();
+    }
+
+    fn application_active(&self) -> bool {
+        if self.observation.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(inner) = self.routes.upgrade() else {
+            return false;
+        };
+        // Release the route table before entering QUIC, which can itself
+        // synchronously poll this adapter while holding a connection lock.
+        let (owner, id, scheduler) = {
+            let table = inner.table.lock().unwrap();
+            let Some(entry) = table
+                .entries
+                .values()
+                .find(|e| Arc::ptr_eq(&e.observation, &self.observation))
+            else {
+                return false;
+            };
+            let Some((id, scheduler)) = entry.claimed.get() else {
+                return false;
+            };
+            (entry.owner, id.clone(), scheduler.clone())
+        };
+        let Some(conn) = id.upgrade() else {
+            return false;
+        };
+        let stats = conn.stats();
+        let streams = stats.frame_tx.stream.saturating_add(stats.frame_rx.stream);
+        let changed = self.observation.streams.swap(streams, Ordering::Relaxed) != streams;
+        changed
+            && match scheduler {
+                Scheduler::Client(handle) => {
+                    handle.observed.borrow().relay_primary && !handle.paused.load(Ordering::Acquire)
+                }
+                Scheduler::Server(handle) => *handle.primary().borrow() == owner,
+            }
     }
     fn reflected(&self, observed: SocketAddr) {
         if self.observation.invalidated.load(Ordering::Acquire) {
@@ -695,7 +733,7 @@ async fn missed_echo_withdraws_unused_reflection_until_the_same_port_answers() {
     let observed = "192.0.2.5:63929".parse().unwrap();
     relay.reflected(observed);
     assert!(*observation.ready.borrow());
-    relay.missed_check();
+    relay.suspend_reflection();
     assert!(!*observation.ready.borrow(), "view opened during recheck");
     assert!(observation.reflection.lock().unwrap().is_none());
     assert!(!observation.retired.load(Ordering::Acquire));
