@@ -504,26 +504,47 @@ pub(super) fn grant_editor_lines(
     let about = GrantRow::ALL[editor.focus.index()]
         .words(editor.draft)
         .about;
-    let mut said = editor.draft.warning().map_or_else(Vec::new, |warning| {
-        wrapped_lines(warning, width, theme.feedback.warning)
-    });
+    let mut said = Vec::new();
+    if let Some(review) = editor.network_read_review {
+        said.extend(wrapped_lines(
+            review.heading,
+            width,
+            theme.text.primary.add_modifier(Modifier::BOLD),
+        ));
+        said.extend(wrapped_lines(review.explanation, width, theme.text.subdued));
+        said.extend(wrapped_lines(
+            review.disclosure_note,
+            width,
+            theme.text.subdued,
+        ));
+        if editor.network_read_review_armed {
+            said.extend(wrapped_lines(
+                "Press Enter again to confirm granting network read access.",
+                width,
+                theme.feedback.warning,
+            ));
+        }
+    }
+    if let Some(warning) = editor.draft.warning() {
+        said.extend(wrapped_lines(warning, width, theme.feedback.warning));
+    }
     if let Some(refusal) = editor.refusal {
         said.extend(wrapped_lines(refusal, width, theme.feedback.error));
     }
+    let enter_hint = if editor.network_read_review_armed {
+        "Enter confirm"
+    } else if editor.network_read_review.is_some() {
+        "Enter review"
+    } else if whose.is_some() {
+        "Enter save"
+    } else {
+        "Enter keep"
+    };
     let keys = if editor.saving {
         vec![Line::styled("Saving…", theme.text.subdued)]
     } else {
         key_lines(
-            &[
-                "↑↓ move",
-                "←→ or Space change",
-                if whose.is_some() {
-                    "Enter save"
-                } else {
-                    "Enter keep"
-                },
-                "Esc cancel",
-            ],
+            &["↑↓ move", "←→ or Space change", enter_hint, "Esc cancel"],
             width,
             theme.text.subdued,
         )

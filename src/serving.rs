@@ -4251,39 +4251,34 @@ fn edited(
         return refused("The request names no capability and no posture ceiling");
     }
     let (added, removed) = (&request.add_capabilities, &request.remove_capabilities);
-    if added.is_empty() && removed.is_empty() {
-        let after = granted(held.clone(), &request.grant)?;
-        if held.is_paused() && after.capabilities() == [PeerCapability::NetworkRead] {
-            return refused(
-                "This peer is paused; resume its access before granting Read network observations",
-            );
+    let after = if added.is_empty() && removed.is_empty() {
+        granted(held.clone(), &request.grant)?
+    } else {
+        if request.grant.capabilities.is_some() {
+            return refused("Capabilities are either given whole, or added and removed");
         }
-        return Ok(after);
-    }
-    if request.grant.capabilities.is_some() {
-        return refused("Capabilities are either given whole, or added and removed");
-    }
-    if added.iter().any(|capability| removed.contains(capability)) {
-        return refused("The request both adds and removes one capability");
-    }
-    if removed.contains(&PeerCapability::Unknown) {
-        return refused("This server knows no such capability");
-    }
-    let capabilities = held
-        .capabilities()
-        .iter()
-        .chain(added)
-        .filter(|capability| !removed.contains(capability))
-        .copied()
-        .collect();
-    let asked = StatedGrant {
-        capabilities: Some(capabilities),
-        posture_ceiling: request.grant.posture_ceiling,
+        if added.iter().any(|capability| removed.contains(capability)) {
+            return refused("The request both adds and removes one capability");
+        }
+        if removed.contains(&PeerCapability::Unknown) {
+            return refused("This server knows no such capability");
+        }
+        let capabilities = held
+            .capabilities()
+            .iter()
+            .chain(added)
+            .filter(|capability| !removed.contains(capability))
+            .copied()
+            .collect();
+        let asked = StatedGrant {
+            capabilities: Some(capabilities),
+            posture_ceiling: request.grant.posture_ceiling,
+        };
+        granted(held.clone(), &asked)?
     };
-    let after = granted(held.clone(), &asked)?;
     if held.is_paused() && after.capabilities() == [PeerCapability::NetworkRead] {
         return refused(
-            "This peer is paused; resume its access before granting Read network observations",
+            "This peer is paused; resume its access before granting network read access",
         );
     }
     Ok(after)

@@ -83,9 +83,9 @@ pub const NETWORK_READ_REVIEW: NetworkReadReview = NetworkReadReview {
     heading: "Review network read access",
     explanation: "Allows this peer to read permitted network observations from this machine, \
                   including machines it has never paired with, machine names, full identity \
-                  fingerprints, pairing directions, connection state, paths, and permitted recent \
-                  changes (including earlier permitted events). Credentials, session content and \
-                  activity, grants, and administration are never included.",
+                  fingerprints, pairing direction, connection state, paths, and path changes. \
+                  Credentials, session content and activity, grants, and administration are never \
+                  included.",
     disclosure_note: "Reading is separate from connection disclosure. Until per-pairing \
                       disclosure is supported and agreed at both ends, no connection details are \
                       disclosed.",
@@ -461,15 +461,17 @@ impl PeerEdit {
         &self.draft
     }
 
-    /// The draft, to change; none while it is being saved. Changing the draft
-    /// clears any prior `network:read` expansion confirmation so the final
-    /// expansion is always reviewed deliberately.
-    pub fn draft_mut(&mut self) -> Option<&mut GrantDraft> {
+    /// Mutates the draft with `change`, unless this edit is currently being
+    /// saved, and clears any prior `network:read` expansion confirmation so the
+    /// final expansion is always reviewed deliberately. Returns `true` if
+    /// `change` ran.
+    pub fn change_draft(&mut self, change: impl FnOnce(&mut GrantDraft)) -> bool {
         if self.saving.is_some() {
-            return None;
+            return false;
         }
+        change(&mut self.draft);
         self.network_read_reviewed = false;
-        Some(&mut self.draft)
+        true
     }
 
     /// Whether the current draft expands `network:read` and still awaits

@@ -224,7 +224,7 @@ impl PeerGrant {
     /// Whether the Peer holding it may read this Server's permitted network
     /// observations. A paused Peer holds no Capabilities and cannot read.
     pub fn reads_network(&self) -> bool {
-        !self.is_paused() && self.allows(PeerCapability::NetworkRead)
+        self.allows(PeerCapability::NetworkRead)
     }
 
     /// Whether the Peer holding it may work with Sessions: read them, and
@@ -233,11 +233,22 @@ impl PeerGrant {
         self.reads() && self.allows(PeerCapability::SessionsOperate)
     }
 
-    /// The Preset whose Capabilities these are, whatever the ceiling.
+    /// The ordinary-access Preset whose Capabilities these match, whatever the
+    /// ceiling. Upgraded Operate and Full Grants (and unreviewed defaults)
+    /// without `network:read` still read as Operate or Full rather than
+    /// degrading to Custom, while Observe continues to exclude `network:read`.
     pub fn preset(&self) -> Option<PeerGrantPreset> {
-        PeerGrantPreset::ALL
-            .into_iter()
-            .find(|preset| preset.capabilities() == self.capabilities)
+        fn ordinary(capabilities: &[PeerCapability]) -> impl Iterator<Item = PeerCapability> + '_ {
+            capabilities
+                .iter()
+                .copied()
+                .filter(|capability| *capability != PeerCapability::NetworkRead)
+        }
+        PeerGrantPreset::ALL.into_iter().find(|preset| {
+            ordinary(preset.capabilities()).eq(ordinary(&self.capabilities))
+                && (preset.capabilities().contains(&PeerCapability::NetworkRead)
+                    || !self.allows(PeerCapability::NetworkRead))
+        })
     }
 
     /// The Grant in a few words, as every surface showing one says it: the
@@ -292,32 +303,6 @@ impl PeerGrantPreset {
         }
     }
 
-    /// The Capabilities it gives in an unreviewed, legacy, or unattended flow:
-    /// excludes [`PeerCapability::NetworkRead`] so network visibility is never
-    /// granted implicitly (Spec #1276 Phase 3, #1274, #1290).
-    pub const fn unreviewed_capabilities(self) -> &'static [PeerCapability] {
-        match self {
-            Self::Observe => &[PeerCapability::SessionsRead],
-            Self::Operate => &[
-                PeerCapability::SessionsRead,
-                PeerCapability::SessionsOperate,
-                PeerCapability::FilesystemRead,
-                PeerCapability::UsageRead,
-                PeerCapability::ForgeRead,
-                PeerCapability::ForgeWrite,
-            ],
-            Self::Full => &[
-                PeerCapability::SessionsRead,
-                PeerCapability::SessionsOperate,
-                PeerCapability::FilesystemRead,
-                PeerCapability::UsageRead,
-                PeerCapability::ForgeRead,
-                PeerCapability::ForgeWrite,
-                PeerCapability::AgentsRemote,
-            ],
-        }
-    }
-
     /// How far it lets a Peer's work run on its own.
     pub const fn posture_ceiling(self) -> PostureCeiling {
         match self {
@@ -332,11 +317,16 @@ impl PeerGrantPreset {
         PeerGrant::new(self.capabilities().iter().copied(), self.posture_ceiling())
     }
 
-    /// The Grant it stands for in an unreviewed, legacy, or unattended flow
-    /// (without [`PeerCapability::NetworkRead`]).
+    /// The Grant it stands for in an unreviewed, legacy, or unattended flow:
+    /// derived from [`Self::capabilities`] excluding
+    /// [`PeerCapability::NetworkRead`] so network visibility is never granted
+    /// implicitly (Spec #1276 Phase 3, #1274, #1290).
     pub fn unreviewed_grant(self) -> PeerGrant {
         PeerGrant::new(
-            self.unreviewed_capabilities().iter().copied(),
+            self.capabilities()
+                .iter()
+                .copied()
+                .filter(|capability| *capability != PeerCapability::NetworkRead),
             self.posture_ceiling(),
         )
     }
@@ -394,10 +384,11 @@ impl StatedGrant {
         if self.capabilities.is_none() && self.posture_ceiling.is_none() {
             return None;
         }
+        let unreviewed_full = PeerGrantPreset::Full.unreviewed_grant();
         Some(PeerGrant::new(
             self.capabilities
                 .as_deref()
-                .unwrap_or(PeerGrantPreset::Full.unreviewed_capabilities())
+                .unwrap_or(unreviewed_full.capabilities())
                 .iter()
                 .copied(),
             self.posture_ceiling.unwrap_or(PostureCeiling::Unrestricted),
@@ -660,6 +651,31 @@ mod tests {
         assert!(PeerGrantPreset::Operate.grant().reads_network());
         assert!(PeerGrantPreset::Full.grant().reads_network());
 
+        // Upgraded Operate and Full grants (without network:read) still read
+        // as Operate and Full rather than degrading to Custom, while Observe
+        // continues to exclude network:read.
+        assert_eq!(
+            PeerGrantPreset::Operate.unreviewed_grant().preset(),
+            Some(PeerGrantPreset::Operate)
+        );
+        assert_eq!(
+            PeerGrantPreset::Operate.unreviewed_grant().summary(),
+            "Operate · routine"
+        );
+        assert_eq!(
+            PeerGrantPreset::Full.unreviewed_grant().preset(),
+            Some(PeerGrantPreset::Full)
+        );
+        assert_eq!(PeerGrantPreset::Full.unreviewed_grant().summary(), "Full");
+        assert_eq!(
+            PeerGrant::new(
+                [SessionsRead, PeerCapability::NetworkRead],
+                PostureCeiling::Ask
+            )
+            .preset(),
+            None
+        );
+
         let paused = PeerGrant::new([], PostureCeiling::Unrestricted);
         assert!(paused.is_paused());
         assert!(!paused.reads_network());
@@ -859,7 +875,8 @@ mod tests {
             read(serde_json::json!({ "posture_ceiling": "ask" })),
             Some(PeerGrant::new(
                 PeerGrantPreset::Full
-                    .unreviewed_capabilities()
+                    .unreviewed_grant()
+                    .capabilities()
                     .iter()
                     .copied(),
                 PostureCeiling::Ask

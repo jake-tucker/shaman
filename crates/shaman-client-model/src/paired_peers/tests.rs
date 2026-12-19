@@ -188,7 +188,7 @@ fn pausing_allows_nothing_and_leaves_the_ceiling_to_be_found_again() {
 fn an_edit_made_elsewhere_shows_through_what_the_reader_has_not_said() {
     let mut peer = operating();
     let mut edit = editing(&peer);
-    edit.draft_mut().unwrap().toggle(PeerCapability::UsageRead);
+    assert!(edit.change_draft(|draft| draft.toggle(PeerCapability::UsageRead)));
 
     peer.grant = PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into();
     assert!(edit.follow(std::slice::from_ref(&peer)));
@@ -226,13 +226,14 @@ fn an_edit_is_saved_once_and_stands_as_it_was_where_it_is_refused() {
     assert_eq!(edit.save(1), None, "nothing changed");
     assert!(!edit.is_saving());
 
-    edit.draft_mut()
-        .unwrap()
-        .choose(GrantChoice::Preset(PeerGrantPreset::Full));
+    assert!(edit.change_draft(|draft| draft.choose(GrantChoice::Preset(PeerGrantPreset::Full))));
     assert!(edit.save(1).is_some());
     assert!(edit.is_saving());
     assert_eq!(edit.save(2), None, "it is being saved");
-    assert!(edit.draft_mut().is_none(), "and takes no change meanwhile");
+    assert!(
+        !edit.change_draft(|draft| draft.toggle(PeerCapability::UsageRead)),
+        "and takes no change meanwhile"
+    );
 
     let refused = || Err("The peers could not be stored".to_owned());
     assert_eq!(edit.answered(2, refused()), PeerEditAnswered::NotAwaited);
@@ -355,6 +356,7 @@ fn incoming_peer_reading_shows_effective_network_read_right_separate_from_disclo
 
     let upgraded_full = laptop(PeerGrantPreset::Full.unreviewed_grant());
     let reading = PeerReading::of(&upgraded_full, NOW);
+    assert_eq!(reading.access.as_deref(), Some("Full"));
     assert_eq!(reading.network_read, Some(PeerNetworkReadRight::NotAllowed));
     assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
 
@@ -372,9 +374,7 @@ fn expanding_network_read_requires_deliberate_review_and_withdrawing_does_not() 
     let mut edit = editing(&upgraded_full);
     assert!(!edit.needs_network_read_review());
 
-    edit.draft_mut()
-        .unwrap()
-        .choose(GrantChoice::Preset(PeerGrantPreset::Full));
+    assert!(edit.change_draft(|draft| draft.choose(GrantChoice::Preset(PeerGrantPreset::Full))));
     assert!(edit.draft().expands_network_read());
     assert!(edit.needs_network_read_review());
     assert!(!edit.can_save());
@@ -385,7 +385,7 @@ fn expanding_network_read_requires_deliberate_review_and_withdrawing_does_not() 
     assert!(edit.can_save());
 
     // Changing the draft again resets review confirmation so the final state is reviewed.
-    edit.draft_mut().unwrap().toggle(PeerCapability::UsageRead);
+    assert!(edit.change_draft(|draft| draft.toggle(PeerCapability::UsageRead)));
     assert!(edit.needs_network_read_review());
     assert_eq!(edit.save(2), None);
 
@@ -399,10 +399,7 @@ fn expanding_network_read_requires_deliberate_review_and_withdrawing_does_not() 
 
     // Withdrawing network:read needs no review confirmation.
     let mut active = editing(&operating());
-    active
-        .draft_mut()
-        .unwrap()
-        .toggle(PeerCapability::NetworkRead);
+    assert!(active.change_draft(|draft| draft.toggle(PeerCapability::NetworkRead)));
     assert!(!active.draft().expands_network_read());
     assert!(!active.needs_network_read_review());
     assert!(active.can_save());

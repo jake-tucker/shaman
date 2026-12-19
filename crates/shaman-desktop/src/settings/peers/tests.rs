@@ -513,6 +513,7 @@ fn network_read_access_shows_effective_rights_requires_review_and_never_resumes_
         text_of(&rt, &part_key(&reader.id, "disclosure")),
         "Connection disclosure: off"
     );
+    assert_eq!(text_of(&rt, &part_key(&upgraded_full.id, "access")), "Full");
     assert_eq!(
         text_of(&rt, &part_key(&upgraded_full.id, "network-read")),
         "Network read: off"
@@ -643,18 +644,18 @@ fn paired_remotes_show_received_network_read_grant_separate_from_disclosure() {
 
     assert_eq!(
         text_of(&rt, &remote_part_key("studio", "network-read")),
-        "Network read: Granted"
+        "Network read: granted"
     );
     assert_eq!(
         text_of(&rt, &remote_part_key("studio", "disclosure")),
-        "Connection disclosure: Private (not enabled)"
+        "Connection disclosure: off"
     );
     assert_eq!(
         text_of(&rt, &remote_part_key("mini", "network-read")),
-        "Network read: Not granted"
+        "Network read: not granted"
     );
     assert_eq!(
         text_of(&rt, &remote_part_key("nas", "network-read")),
-        "Network read: Paused"
+        "Network read: paused"
     );
 }

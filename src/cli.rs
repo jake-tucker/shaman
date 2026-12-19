@@ -566,7 +566,13 @@ async fn invite(mut config: ManagedClientConfig, arguments: InviteArguments) -> 
                     say(&mut err, &format!("Warning: {}", warning.message()));
                 }
             }
-            print_invite(&offered, arguments.json, pre_disclosure, &mut out, &mut err)
+            let status = print_invite(&offered, arguments.json, pre_disclosure, &mut out, &mut err);
+            if status == SUCCESS
+                && let Some(note) = arguments.grant.unreviewed_preset_note()
+            {
+                say(&mut err, note);
+            }
+            status
         }
         Ok(refused) => invite_refused(&refused, &mut err),
         Err(error) => failed(&error, &mut err),

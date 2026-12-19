@@ -132,11 +132,6 @@ pub const ISSUE_MENTIONS_AND_SORT_SINCE: u32 = 145;
 /// what it grants is read by [`StatedGrant::grant_spoken_at`].
 pub const FORGE_CAPABILITIES_SINCE: u32 = 145;
 
-/// The first protocol version whose Grants know `network:read` (Spec #1276
-/// Phase 3, #1290): a Server speaking an older one neither grants nor serves
-/// network observations, and missing support stays private.
-pub const NETWORK_READ_CAPABILITY_SINCE: u32 = 155;
-
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
 /// accepted, and one stating less is refused as behind (ADR-0078). Raising

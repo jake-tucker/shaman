@@ -733,11 +733,11 @@ impl ReceivedNetworkReadGrant {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn status_line(self) -> &'static str {
         match self {
-            Self::Granted => "Granted",
-            Self::Paused => "Paused",
-            Self::NotGranted => "Not granted",
+            Self::Granted => "Network read: granted",
+            Self::Paused => "Network read: paused",
+            Self::NotGranted => "Network read: not granted",
         }
     }
 }
@@ -751,26 +751,26 @@ pub struct PresentedAccess {
     pub remedy: Option<String>,
     /// Received `network:read` grant from this outgoing paired Server.
     pub network_read: ReceivedNetworkReadGrant,
-    /// Human-readable label for the received `network:read` grant.
-    pub network_read_label: &'static str,
-    /// Connection disclosure standing, kept separate from reading.
-    pub disclosure_label: &'static str,
+    /// Pre-formatted status line for the received `network:read` grant.
+    pub network_read_status: &'static str,
+    /// Pre-formatted connection disclosure standing, kept separate from reading.
+    pub disclosure_status: &'static str,
 }
 
 impl PresentedAccess {
     pub fn of(remote: &Remote) -> Self {
         let access = RemoteAccess::of(remote);
         let network_read = ReceivedNetworkReadGrant::of(remote);
-        let network_read_label = network_read.label();
-        let disclosure_label = "Private (not enabled)";
+        let network_read_status = network_read.status_line();
+        let disclosure_status = crate::paired_peers::DISCLOSURE_DISABLED_NOTE;
         match access.barred() {
             Some(Barred::Paused) => Self {
                 label: "Access paused".to_owned(),
                 paused: true,
                 remedy: Some(PAUSED_ACCESS_REMEDY.to_owned()),
                 network_read,
-                network_read_label,
-                disclosure_label,
+                network_read_status,
+                disclosure_status,
             },
             _ => Self {
                 label: access
@@ -779,8 +779,8 @@ impl PresentedAccess {
                 paused: false,
                 remedy: None,
                 network_read,
-                network_read_label,
-                disclosure_label,
+                network_read_status,
+                disclosure_status,
             },
         }
     }
@@ -881,8 +881,8 @@ impl PassiveRemoteDetails {
             self.access.label
         ));
         lines.push(format!(
-            "  Network read: {} · Connection disclosure: {}",
-            self.access.network_read_label, self.access.disclosure_label
+            "  {} · {}",
+            self.access.network_read_status, self.access.disclosure_status
         ));
         let carrying = self
             .selected_work_path
@@ -1402,18 +1402,19 @@ mod tests {
         ]);
         let access = PresentedAccess::of(&granted);
         assert_eq!(access.network_read, ReceivedNetworkReadGrant::Granted);
-        assert_eq!(access.network_read_label, "Granted");
-        assert_eq!(access.disclosure_label, "Private (not enabled)");
+        assert_eq!(access.network_read_status, "Network read: granted");
+        assert_eq!(access.disclosure_status, "Connection disclosure: off");
 
         let mut not_granted = sample_remote(RemoteStatus::Available, false);
         not_granted.capabilities = Some(
             shaman_protocol::PeerGrantPreset::Full
-                .unreviewed_capabilities()
+                .unreviewed_grant()
+                .capabilities()
                 .to_vec(),
         );
         let access = PresentedAccess::of(&not_granted);
         assert_eq!(access.network_read, ReceivedNetworkReadGrant::NotGranted);
-        assert_eq!(access.network_read_label, "Not granted");
+        assert_eq!(access.network_read_status, "Network read: not granted");
 
         let mut older_server = sample_remote(RemoteStatus::Available, false);
         older_server.capabilities = None;
@@ -1424,7 +1425,7 @@ mod tests {
         let paused = sample_remote(RemoteStatus::Available, true);
         let access = PresentedAccess::of(&paused);
         assert_eq!(access.network_read, ReceivedNetworkReadGrant::Paused);
-        assert_eq!(access.network_read_label, "Paused");
+        assert_eq!(access.network_read_status, "Network read: paused");
         assert!(access.paused);
     }
 }

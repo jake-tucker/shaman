@@ -84,7 +84,7 @@ use shaman_client_model::{
         ALL_PEER_DISCLOSURE, DirectOfferFingerprint, FixedIssuedInvite, OMIT_AUTOMATIC_DIRECT_NOTE,
         StagedInviteDraft,
     },
-    paired_peers::{GrantDraft, PeerEdit, PeerEditAnswered, RemovalWords},
+    paired_peers::{GrantDraft, NetworkReadReview, PeerEdit, PeerEditAnswered, RemovalWords},
 };
 use uuid::Uuid;
 
@@ -337,6 +337,11 @@ pub(super) struct GrantEditorView<'a> {
     pub(super) peer_id: Option<&'a str>,
     pub(super) draft: &'a GrantDraft,
     pub(super) focus: GrantFocus,
+    /// Deliberate review text shown whenever the draft expands `network:read`.
+    pub(super) network_read_review: Option<NetworkReadReview>,
+    /// Whether the user has pressed Enter once after seeing the review and is
+    /// now confirming the `network:read` expansion with a second Enter.
+    pub(super) network_read_review_armed: bool,
     /// Why it was not saved, where it was refused.
     pub(super) refusal: Option<&'a str>,
     pub(super) saving: bool,
@@ -522,8 +527,9 @@ struct Choice {
     turned_serving_on: bool,
     /// What whoever redeems the Invite may do here.
     grant: GrantDraft,
-    /// That as it is being changed, where its editor stands over the picker.
-    granting: Option<(GrantDraft, GrantFocus)>,
+    /// That as it is being changed, where its editor stands over the picker,
+    /// along with whether any `network:read` expansion has been reviewed.
+    granting: Option<(GrantDraft, GrantFocus, bool)>,
     /// Inline text entry for adding a one-invite hostname or manual IP.
     adding_extra: Option<DirectExtraPrompt>,
 }
@@ -1833,7 +1839,7 @@ impl ServeOverlay {
                 ..
             })
             | ServeOverlayState::Choosing(Choice {
-                granting: Some((_, focus)),
+                granting: Some((_, focus, _)),
                 ..
             }) => focus.step(step),
             ServeOverlayState::Choosing(choice) => {
@@ -1873,7 +1879,7 @@ impl ServeOverlay {
     /// Opens the editor of what whoever redeems the Invite being begun may do.
     pub(super) fn edit_invite_grant(&mut self) {
         if let ServeOverlayState::Choosing(choice) = &mut self.state {
-            choice.granting = Some((choice.grant.clone(), GrantFocus::default()));
+            choice.granting = Some((choice.grant.clone(), GrantFocus::default(), false));
             self.window.open();
         }
     }
@@ -1888,16 +1894,20 @@ impl ServeOverlay {
                 peer_id: Some(edit.peer_id()),
                 draft: edit.draft(),
                 focus: *focus,
+                network_read_review: edit.draft().network_read_review(),
+                network_read_review_armed: edit.network_read_reviewed(),
                 refusal: edit.refusal(),
                 saving: edit.is_saving(),
             }),
             ServeOverlayState::Choosing(Choice {
-                granting: Some((draft, focus)),
+                granting: Some((draft, focus, reviewed)),
                 ..
             }) => Some(GrantEditorView {
                 peer_id: None,
                 draft,
                 focus: *focus,
+                network_read_review: draft.network_read_review(),
+                network_read_review_armed: draft.expands_network_read() && *reviewed,
                 refusal: None,
                 saving: false,
             }),
@@ -1920,26 +1930,35 @@ impl ServeOverlay {
                 editing: Some((edit, focus)),
                 ..
             }) => {
-                if let Some(draft) = edit.draft_mut() {
-                    focus.change(draft, step);
-                }
+                edit.change_draft(|draft| focus.change(draft, step));
             }
             ServeOverlayState::Choosing(Choice {
-                granting: Some((draft, focus)),
+                granting: Some((draft, focus, reviewed)),
                 ..
-            }) => focus.change(draft, step),
+            }) => {
+                focus.change(draft, step);
+                *reviewed = false;
+            }
             _ => {}
         }
     }
 
     /// Saves what the editor holds: an Invite's is kept for it to be issued
     /// with, and a Peer's answers the one change to ask of the Server. An
-    /// editor that changed nothing closes.
+    /// editor that changed nothing closes. Expanding `network:read` requires
+    /// deliberate review confirmation before keeping or saving (#1290).
     pub(super) fn save_grant(&mut self) -> Option<SavedGrant> {
         let request = self.issue();
         match &mut self.state {
             ServeOverlayState::Choosing(choice) => {
-                if let Some((draft, _)) = choice.granting.take() {
+                if let Some((draft, _, reviewed)) = choice.granting.as_mut()
+                    && draft.expands_network_read()
+                    && !*reviewed
+                {
+                    *reviewed = true;
+                    return None;
+                }
+                if let Some((draft, _, _)) = choice.granting.take() {
                     choice.grant = draft;
                     self.window.open();
                 }

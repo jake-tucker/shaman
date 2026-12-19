@@ -111,8 +111,8 @@ impl PeersView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_edit(&mut self, peer: &Peer, change: impl FnOnce(&mut GrantDraft)) {
         self.edit = PeerEdit::of(peer);
-        if let Some(draft) = self.edit.as_mut().and_then(PeerEdit::draft_mut) {
-            change(draft);
+        if let Some(edit) = self.edit.as_mut() {
+            edit.change_draft(change);
         }
     }
 
@@ -155,14 +155,8 @@ impl Window {
 
     /// Changes the Grant being edited by `change`, where one is and is not being saved.
     fn change_peer_grant(&mut self, change: impl FnOnce(&mut GrantDraft)) {
-        if let Some(draft) = self
-            .settings
-            .peers
-            .edit
-            .as_mut()
-            .and_then(PeerEdit::draft_mut)
-        {
-            change(draft);
+        if let Some(edit) = self.settings.peers.edit.as_mut() {
+            edit.change_draft(change);
         }
     }
 
