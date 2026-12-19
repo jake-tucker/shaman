@@ -1761,6 +1761,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: pin,
             answered: Vec::new(),
@@ -2475,6 +2476,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: pin_b,
             answered: Vec::new(),
@@ -2630,6 +2632,7 @@ mod tests {
                     paired_at: Some(SessionTimestamp::now()),
                     last_seen_at: Some(SessionTimestamp::now()),
                     identity: None,
+                    network_sharing: Default::default(),
                     grant_edits: 0,
                 });
                 Ok(())
@@ -3359,6 +3362,7 @@ mod tests {
                     paired_at: Some(SessionTimestamp::now()),
                     last_seen_at: Some(SessionTimestamp::now()),
                     identity: None,
+                    network_sharing: Default::default(),
                     grant_edits: 0,
                 });
                 Ok(())

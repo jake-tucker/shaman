@@ -77,6 +77,41 @@ pub(super) fn pose_peer_removal(window: &mut Window, every: bool) {
     window.settings.peers.pose_removal((!every).then_some(one));
 }
 
+/// "Paired peers" with the inline connection-sharing expansion review open,
+/// naming locally known authorised readers and explaining remote/future viewers.
+pub(super) fn pose_peer_sharing_review(window: &mut Window) {
+    pose_peers(window);
+    let target_id = window.model.peers()[0].id.clone();
+    window.settings.peers.pose_sharing_review(target_id, false);
+}
+
+/// "Paired peers" showing a pending offline withdrawal warning on one peer and
+/// an older unsupported peer ("Update …") beside it.
+pub(super) fn pose_peer_sharing_warning(window: &mut Window) {
+    pose_peers(window);
+    let mut peers = window.model.peers().to_vec();
+    if let Some(first) = peers.first_mut() {
+        first.network_sharing.set_local_share(true);
+        first.network_sharing.apply_remote_choice(true, 1);
+        first.network_sharing.apply_ack(1);
+        first.network_sharing.set_local_share(false);
+    }
+    if let Some(last) = peers.last_mut() {
+        last.network_sharing.mark_remote_supported(false);
+    }
+    fixtures::peers(window, peers);
+}
+
+/// "Paired peers" showing a refusal banner after a sharing change failed.
+pub(super) fn pose_peer_sharing_refusal(window: &mut Window) {
+    pose_peers(window);
+    let target_id = window.model.peers()[0].id.clone();
+    window
+        .settings
+        .peers
+        .pose_sharing_refusal(target_id, "Shaman's server isn't answering.".to_owned());
+}
+
 /// The Remote every scene below is turned toward or lists.
 fn studio() -> Outlook {
     Outlook::Remote("studio".to_owned())

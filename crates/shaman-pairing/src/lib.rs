@@ -137,11 +137,12 @@ pub use redeemer::{
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{
     DirectHostnameOffer, DirectIpOffer, DirectListenerOffer, EncodedPairingUpdateLine,
-    MAX_PAIRING_UPDATE_LINE_BYTES, PAIRING_UPDATES_PATH, PairingUpdate, PairingUpdateEncodeError,
-    PairingUpdateStream, PairingUpdateStreamError, PairingUpdateValidationError, StoredDirectWays,
-    StoredListenerState, TransportFeature, TransportSupport, encode_pairing_update_line,
-    encode_pairing_update_line_with_limit, parse_pairing_update_line,
-    parse_pairing_update_line_with_limit, validate_pairing_update,
+    MAX_PAIRING_UPDATE_LINE_BYTES, NetworkSharingSyncRequest, NetworkSharingSyncResponse,
+    PAIRING_NETWORK_SHARING_PATH, PAIRING_UPDATES_PATH, PairingNetworkSharing, PairingUpdate,
+    PairingUpdateEncodeError, PairingUpdateStream, PairingUpdateStreamError,
+    PairingUpdateValidationError, StoredDirectWays, StoredListenerState, TransportFeature,
+    TransportSupport, encode_pairing_update_line, encode_pairing_update_line_with_limit,
+    parse_pairing_update_line, parse_pairing_update_line_with_limit, validate_pairing_update,
 };
 pub use wsl::{
     UnsupportedWslTransport, VmId, WslAccept, WslDial, WslListener, WslTransport, is_wsl_from,

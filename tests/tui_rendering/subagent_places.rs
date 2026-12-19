@@ -123,6 +123,7 @@ fn client(workspace: &Path, show_icons: bool, paired: Option<Option<&str>>) -> A
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
             ])))
             .expect("hear the paired remotes");
@@ -1092,6 +1093,7 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ])))
         .expect("hear the remote renamed");

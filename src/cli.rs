@@ -1991,6 +1991,7 @@ mod tests {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         };
         remote.hear_grant(Some(PeerGrantPreset::Operate.grant()));
 

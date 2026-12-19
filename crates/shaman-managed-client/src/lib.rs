@@ -871,6 +871,22 @@ impl ManagedClient {
         self.administration().update_peer(peer_id, request).await
     }
 
+    pub async fn set_peer_network_sharing(&self, peer_id: &str, share: bool) -> Result<Peer> {
+        self.administration()
+            .set_peer_network_sharing(peer_id, share)
+            .await
+    }
+
+    pub async fn set_remote_network_sharing(
+        &self,
+        name: &str,
+        share: bool,
+    ) -> Result<crate::protocol::Remote> {
+        self.administration()
+            .set_remote_network_sharing(name, share)
+            .await
+    }
+
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {
         self.administration().remove_peer(peer_id).await
     }

@@ -2008,6 +2008,16 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-peers-removal", |w| {
         access::pose_peer_removal(w, true);
     }),
+    // Connection-sharing expansion review, pending offline withdrawal warning, and refusal.
+    ("settings-peer-sharing-review", |w| {
+        access::pose_peer_sharing_review(w);
+    }),
+    ("settings-peer-sharing-warning", |w| {
+        access::pose_peer_sharing_warning(w);
+    }),
+    ("settings-peer-sharing-refusal", |w| {
+        access::pose_peer_sharing_refusal(w);
+    }),
     // A Remote's Session that may only be read, an Approval waiting in it: the line in the composer's place, no panel.
     ("access-read-only", |w| {
         access::pose_read_only(w);
@@ -6260,6 +6270,7 @@ fn pose_network_map_scene(
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     studio.hear_grant(Some(PeerGrantPreset::Operate.grant()));
     let pocket_peer = Peer {
@@ -6273,6 +6284,7 @@ fn pose_network_map_scene(
         last_seen_at: None,
         grant: StatedGrant::from(PeerGrant::new([], PostureCeiling::Routine)),
         identity: None,
+        network_sharing: Default::default(),
     };
     let studio_peer = Peer {
         id: "peer-studio".to_owned(),
@@ -6285,6 +6297,7 @@ fn pose_network_map_scene(
         last_seen_at: None,
         grant: StatedGrant::from(PeerGrantPreset::Operate.grant()),
         identity: None,
+        network_sharing: Default::default(),
     };
     let offline = Remote {
         name: "Archive".to_owned(),
@@ -6298,6 +6311,7 @@ fn pose_network_map_scene(
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
 
     w.model
@@ -6551,6 +6565,7 @@ fn pose_network_map_connections(
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     studio_out.hear_grant(Some(PeerGrantPreset::Operate.grant()));
     let studio_in = Peer {
@@ -6564,6 +6579,7 @@ fn pose_network_map_connections(
         last_seen_at: None,
         grant: StatedGrant::from(PeerGrantPreset::Operate.grant()),
         identity: None,
+        network_sharing: Default::default(),
     };
 
     w.model

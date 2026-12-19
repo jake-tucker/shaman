@@ -117,6 +117,11 @@ pub(crate) struct ServingView {
     /// Optional local-network permission override for browsing discovery
     /// presentation (defaults to live browsing for non-revoked remotes).
     browsing_discovery: Option<BrowsingDiscoveryState>,
+    /// Outgoing Remote whose connection-sharing expansion review panel is open,
+    /// together with whether the owner has ticked the review confirmation.
+    sharing_review: Option<(String, bool)>,
+    /// Last refusal returned by `PUT /v1/pairing/remotes/{name}/network-sharing`.
+    sharing_refusal: Option<(String, String)>,
     next_request_id: u64,
 }
 
@@ -436,6 +441,69 @@ impl Window {
         {
             self.settings.serving.expanded_remote = None;
         }
+        if let Some((review_remote, _)) = &self.settings.serving.sharing_review
+            && !by_name
+                .get(review_remote.as_str())
+                .is_some_and(|remote| !remote.network_sharing.local_share)
+        {
+            self.settings.serving.sharing_review = None;
+        }
+    }
+
+    /// Opens or closes the connection-sharing expansion review panel for
+    /// outgoing Remote `name`.
+    pub(crate) fn open_remote_sharing_review(&mut self, name: &str) {
+        let view = &mut self.settings.serving;
+        if view
+            .sharing_review
+            .as_ref()
+            .is_some_and(|(remote, _)| remote == name)
+        {
+            view.sharing_review = None;
+        } else {
+            view.sharing_review = Some((name.to_owned(), false));
+        }
+        view.sharing_refusal = None;
+    }
+
+    /// Toggles the confirmation checkbox inside the open connection-sharing
+    /// review panel for outgoing Remote `name`.
+    pub(crate) fn toggle_remote_sharing_review_confirm(&mut self, name: &str) {
+        if let Some((remote, confirmed)) = self.settings.serving.sharing_review.as_mut()
+            && remote == name
+        {
+            *confirmed = !*confirmed;
+        }
+    }
+
+    /// Cancels any open connection-sharing review panel for an outgoing Remote.
+    pub(crate) fn cancel_remote_sharing_review(&mut self) {
+        self.settings.serving.sharing_review = None;
+    }
+
+    /// Sends `PUT /v1/pairing/remotes/{name}/network-sharing`. Withdrawing
+    /// (`share == false`) takes effect locally immediately without review or
+    /// dialling; enabling (`share == true`) is only sent after explicit
+    /// confirmation.
+    pub(crate) fn set_remote_network_sharing(&mut self, name: &str, share: bool) {
+        let request_id = self.settings.serving.take_request_id();
+        self.settings.serving.sharing_review = None;
+        self.settings.serving.sharing_refusal = None;
+        self.reply(vec![Ask::Own(OwnRequest::SetRemoteNetworkSharing {
+            request_id,
+            remote: name.to_owned(),
+            share,
+        })]);
+    }
+
+    /// Applies the answer to [`OwnRequest::SetRemoteNetworkSharing`].
+    pub(crate) fn land_remote_network_sharing_set(
+        &mut self,
+        remote: String,
+        result: Result<(), ProviderFailure>,
+    ) {
+        self.settings.serving.sharing_refusal =
+            result.err().map(|failure| (remote, failure.message));
     }
 
     /// Copies the complete 64-hex fingerprint of paired remote `name`.
@@ -771,27 +839,23 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     })
     .wrap();
 
-    let network_access_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .wrap()
-        .child(
-            text(details.access.network_read_status)
-                .key(remote_part_key(&remote.name, "network-read"))
-                .font(kit.ty.small)
-                .color(if is_paused {
-                    theme::role(kit, StatusRole::Warning)
-                } else {
-                    c.text_muted
-                }),
-        )
-        .child(
-            text(details.access.disclosure_status)
-                .key(remote_part_key(&remote.name, "disclosure"))
-                .font(kit.ty.small)
-                .color(c.text_faint),
-        );
+    let key = |part: &str| remote_part_key(&remote.name, part);
+    let network_read_row = text(details.access.network_read_status)
+        .key(key("network-read"))
+        .font(kit.ty.small)
+        .color(if is_paused {
+            theme::role(kit, StatusRole::Warning)
+        } else {
+            c.text_muted
+        });
+    let sharing_row = super::sharing::sharing_row(
+        super::sharing::SharingTarget::Remote,
+        &remote.name,
+        &remote.name,
+        &details.access.sharing,
+        &key,
+        kit,
+    );
 
     let mut card = col()
         .key(remote_row_key(&remote.name))
@@ -804,7 +868,35 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .border(1.0, c.border_base)
         .child(header)
         .child(status_line)
-        .child(network_access_row);
+        .child(network_read_row)
+        .child(sharing_row);
+
+    let sharing_refusal = window
+        .settings
+        .serving
+        .sharing_refusal
+        .as_ref()
+        .filter(|(name, _)| name == &remote.name)
+        .map(|(_, msg)| msg.as_str());
+    let review_confirmed = window
+        .settings
+        .serving
+        .sharing_review
+        .as_ref()
+        .filter(|(name, _)| name == &remote.name)
+        .map(|(_, confirmed)| *confirmed);
+    card = super::sharing::append_sharing_panels(
+        card,
+        window,
+        super::sharing::SharingTarget::Remote,
+        &remote.name,
+        &remote.name,
+        &details.access.sharing,
+        sharing_refusal,
+        review_confirmed,
+        &key,
+        kit,
+    );
 
     if is_paused {
         card = card.child(

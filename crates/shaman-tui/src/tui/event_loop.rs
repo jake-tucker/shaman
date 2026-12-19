@@ -2774,6 +2774,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 }],
             })
             .expect("discover the remote");

@@ -2276,6 +2276,7 @@ impl Listings {
                     .map(|grant| grant.capabilities().to_vec()),
                 posture_ceiling: answered.grant.as_ref().map(PeerGrant::posture_ceiling),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: shaman_identity::Fingerprint::from_hex(&answered.fingerprint)
                 .unwrap_or_else(|_| {

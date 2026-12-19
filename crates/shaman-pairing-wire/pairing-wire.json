@@ -1,5 +1,5 @@
 {
-  "protocol_version": 155,
+  "protocol_version": 156,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -141,6 +141,18 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/EnrollmentResponse"
+        }
+      }
+    },
+    "POST /v1/pairing/network-sharing": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/NetworkSharingSyncRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/NetworkSharingSyncResponse"
         }
       }
     },
@@ -10012,6 +10024,57 @@
       "type": "number",
       "format": "double"
     },
+    "NetworkSharingSyncRequest": {
+      "type": "object",
+      "properties": {
+        "peer_share": {
+          "type": "boolean"
+        },
+        "peer_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ack_serving_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "peer_share",
+        "peer_seq"
+      ],
+      "x-always-written": [
+        "peer_share",
+        "peer_seq",
+        "ack_serving_seq"
+      ]
+    },
+    "NetworkSharingSyncResponse": {
+      "type": "object",
+      "properties": {
+        "serving_share": {
+          "type": "boolean"
+        },
+        "serving_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ack_peer_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "serving_share",
+        "serving_seq",
+        "ack_peer_seq"
+      ]
+    },
     "OfferAnswer": {
       "oneOf": [
         {
@@ -10182,6 +10245,39 @@
         "transport_support"
       ]
     },
+    "PairingNetworkSharing": {
+      "type": "object",
+      "properties": {
+        "serving_share": {
+          "type": "boolean"
+        },
+        "serving_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ack_peer_seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "peer_choice_known": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "serving_share",
+        "serving_seq",
+        "ack_peer_seq"
+      ],
+      "x-always-written": [
+        "serving_share",
+        "serving_seq",
+        "ack_peer_seq",
+        "peer_choice_known"
+      ]
+    },
     "PairingUpdate": {
       "type": "object",
       "properties": {
@@ -10232,6 +10328,16 @@
         "transport_support": {
           "$ref": "#/$defs/TransportSupport",
           "default": []
+        },
+        "network_sharing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PairingNetworkSharing"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

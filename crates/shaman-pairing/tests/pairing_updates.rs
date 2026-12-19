@@ -192,6 +192,7 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     let outcome = redeemer.apply_staged_pairing_update(
         &mut stored,
@@ -250,6 +251,7 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
         discovery_secret: None,
         transport_support: serde_json::from_str(r#"["future_direct_h3","future_traversal"]"#)
             .unwrap(),
+        network_sharing: None,
     };
     assert!(matches!(
         redeemer.apply_staged_pairing_update(
@@ -305,6 +307,7 @@ async fn legacy_unmarked_migration_provenance_suspension_success_order_and_shutd
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     assert!(matches!(
         redeemer.apply_staged_pairing_update(
@@ -434,6 +437,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: vec![Way::Direct(manual_only_ip)],
@@ -477,6 +481,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     redeemer.apply_staged_pairing_update(
         &mut stored,
@@ -500,6 +505,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     redeemer.apply_staged_pairing_update(
         &mut stored,
@@ -567,6 +573,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     reloaded.apply_staged_pairing_update(
         &mut after_restart,
@@ -619,6 +626,7 @@ async fn seven_axis_fencing_blocks_resurrection_across_rename_removal_grant_stre
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -643,6 +651,7 @@ async fn seven_axis_fencing_blocks_resurrection_across_rename_removal_grant_stre
             grant: grant(caps, PostureCeiling::Ask).into(),
             discovery_secret: secret,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
 
     // 1. Rename keeps the exact same pairing live under `new-name` without
@@ -748,6 +757,7 @@ async fn seven_axis_fencing_blocks_resurrection_across_rename_removal_grant_stre
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1011,6 +1021,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1055,6 +1066,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
 
@@ -1088,6 +1100,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
 
@@ -1146,6 +1159,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), told_changes.changed())
@@ -1190,6 +1204,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -1226,6 +1241,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -1389,6 +1405,7 @@ async fn rapid_changed_offers_coalesce_into_one_active_direct_retry_and_follow_u
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1421,6 +1438,7 @@ async fn rapid_changed_offers_coalesce_into_one_active_direct_retry_and_follow_u
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     assert!(matches!(
         redeemer.apply_staged_pairing_update(
@@ -1654,6 +1672,7 @@ async fn hostname_only_changed_offer_via_relay_triggers_direct_retry_and_upgrade
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1686,6 +1705,7 @@ async fn hostname_only_changed_offer_via_relay_triggers_direct_retry_and_upgrade
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -1911,6 +1931,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1947,6 +1968,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -1979,6 +2001,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -2166,6 +2189,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2197,6 +2221,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     redeemer.apply_staged_pairing_update(
         &mut stored,
@@ -2283,6 +2308,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2335,6 +2361,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -2508,6 +2535,7 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2528,6 +2556,7 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
 
     updates_tx.send(upd(vec![relay_addr.clone()])).unwrap();
@@ -2603,6 +2632,7 @@ async fn concurrent_scheduled_store_told_and_sync_flush_never_lose_final_update(
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2632,6 +2662,7 @@ async fn concurrent_scheduled_store_told_and_sync_flush_never_lose_final_update(
                 grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: None,
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
             PairingProtocol::CURRENT.version,
         );
@@ -2835,6 +2866,7 @@ async fn standing_hostname_503_falls_back_to_relay_without_looping() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2866,6 +2898,7 @@ async fn standing_hostname_503_falls_back_to_relay_without_looping() {
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -3039,6 +3072,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3071,6 +3105,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -3093,6 +3128,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -3284,6 +3320,7 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3315,6 +3352,7 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );

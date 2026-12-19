@@ -68,6 +68,7 @@ mod notification_permission;
 pub(crate) mod peers;
 pub(crate) mod providers;
 pub(crate) mod serving;
+mod sharing;
 pub(crate) mod split;
 #[cfg(test)]
 mod tests;

@@ -753,6 +753,7 @@ fn everything_else_stays_live_while_a_relay_needs_a_login_or_is_unreachable() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");

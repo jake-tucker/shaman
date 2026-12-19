@@ -797,6 +797,14 @@ impl Window {
                 self.land_local_connectivity_stream_lost();
                 return Vec::new();
             }
+            OwnAnswer::RemoteNetworkSharingSet {
+                request_id: _,
+                remote,
+                result,
+            } => {
+                self.land_remote_network_sharing_set(remote, result);
+                return Vec::new();
+            }
         };
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {

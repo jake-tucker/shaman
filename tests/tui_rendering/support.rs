@@ -474,6 +474,7 @@ pub fn remote_granting(
         capabilities,
         posture_ceiling,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
@@ -1200,6 +1201,7 @@ pub fn application_looking_at_studio() -> Application {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");

@@ -57,6 +57,7 @@ fn make_remote(name: &str, fp: &str, status: RemoteStatus, grant: Option<PeerGra
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     r.hear_grant(grant);
     r
@@ -81,6 +82,7 @@ fn make_peer(
         last_seen_at: None,
         grant: StatedGrant::from(grant),
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 

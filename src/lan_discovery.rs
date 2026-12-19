@@ -2933,6 +2933,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3348,6 +3349,7 @@ mod tests {
                         .into(),
                     discovery_secret: Some(secret.clone()),
                     transport_support: TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::Applied
@@ -3443,6 +3445,7 @@ mod tests {
             grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: Some(secret.clone()),
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         assert_eq!(
             redeemer.apply_staged_update_discovery(&stored, epoch, seq, &closed),
@@ -3726,6 +3729,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_identity.fingerprint(),
             answered: Vec::new(),
@@ -3778,6 +3782,7 @@ mod tests {
                         .into(),
                     discovery_secret: Some(secret.clone()),
                     transport_support: TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::Applied
@@ -4194,6 +4199,7 @@ mod tests {
                         .into(),
                     discovery_secret: Some(secret.clone()),
                     transport_support: TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::Applied
@@ -4300,6 +4306,7 @@ mod tests {
                         .into(),
                     discovery_secret: Some(secret.clone()),
                     transport_support: TransportSupport::empty(),
+                    network_sharing: None,
                 },
             ),
             DiscoveryApplyOutcome::Applied
@@ -4489,6 +4496,7 @@ mod tests {
                 grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: Some(remote_secret.clone()),
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
         );
 
@@ -4648,6 +4656,7 @@ mod tests {
                 grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: Some(remote_secret.clone()),
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
         );
 
@@ -4813,6 +4822,7 @@ mod tests {
                 grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: Some(remote_secret.clone()),
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
         );
 
@@ -4922,6 +4932,7 @@ mod tests {
                 grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: Some(remote_secret.clone()),
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
         );
 
@@ -5255,6 +5266,7 @@ mod tests {
                 grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: Some(remote_secret.clone()),
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
         );
 
@@ -5485,6 +5497,7 @@ mod tests {
                 grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
                 discovery_secret: Some(remote_secret.clone()),
                 transport_support: TransportSupport::empty(),
+                network_sharing: None,
             },
         );
 

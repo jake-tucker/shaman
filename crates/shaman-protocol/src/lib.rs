@@ -86,6 +86,7 @@ pub mod direct_hostname;
 mod file_change_diffs;
 mod identity;
 pub mod interactive_pairing;
+mod network_sharing;
 pub mod questionnaire;
 pub mod session_projection;
 pub mod settings;
@@ -120,12 +121,13 @@ pub use direct_hostname::{
     StagedWayDisplay, deduplicate_for_dialling, holdable_serving_hostname,
     holdable_serving_hostnames, parse_serving_hostname,
 };
+pub use network_sharing::{NETWORK_SHARING_SINCE, NetworkSharingState, SetNetworkSharingRequest};
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
 
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 155;
+pub const PROTOCOL_VERSION: u32 = 156;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3690,6 +3692,11 @@ pub struct Remote {
     /// authentication attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SavedIdentityDetails>,
+    /// Per-directed-pairing network sharing consent state for this outgoing
+    /// pairing, keyed by directed endpoint identities (Spec #1276 Phase 3,
+    /// #1291).
+    #[serde(default, skip_serializing_if = "NetworkSharingState::is_default")]
+    pub network_sharing: NetworkSharingState,
 }
 
 impl Remote {
@@ -3813,6 +3820,11 @@ pub struct Peer {
     /// authentication attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SavedIdentityDetails>,
+    /// Per-directed-pairing network sharing consent state for this incoming
+    /// pairing, keyed by directed endpoint identities (Spec #1276 Phase 3,
+    /// #1291).
+    #[serde(default, skip_serializing_if = "NetworkSharingState::is_default")]
+    pub network_sharing: NetworkSharingState,
 }
 
 /// What removing every Peer at once ended.

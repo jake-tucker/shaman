@@ -2061,6 +2061,7 @@ async fn redeemer_records_production_transitions_tracks_selected_carrier_overlap
             )),
             discovery_secret: None,
             transport_support: shaman_pairing::TransportSupport::default(),
+            network_sharing: None,
         };
         let applied = peer_redeemer.apply_staged_pairing_update(
             &mut followed,

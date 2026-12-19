@@ -920,6 +920,7 @@ fn under_everywhere_a_remote_turned_away_from_is_judged_by_its_own_stream() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }],
         )
         .expect("the answer is the one awaited");

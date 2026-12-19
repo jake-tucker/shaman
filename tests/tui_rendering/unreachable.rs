@@ -793,6 +793,7 @@ fn turning_the_outlook_away_from_an_unreachable_remote_still_works() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");
@@ -941,6 +942,7 @@ fn local_work_is_untouched_while_a_remote_is_unreachable() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");
@@ -1301,6 +1303,7 @@ fn turn_toward_studio(application: &mut Application) {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list the paired remotes");
@@ -1606,6 +1609,7 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         ]))
         .expect("list paired remotes");

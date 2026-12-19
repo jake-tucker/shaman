@@ -27,6 +27,7 @@ fn laptop(grant: PeerGrant) -> Peer {
         last_seen_at: before(2 * HOUR),
         grant: grant.into(),
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
@@ -347,23 +348,119 @@ fn no_words_for_access_name_a_version_or_a_floor() {
 
 #[test]
 fn incoming_peer_reading_shows_effective_network_read_right_separate_from_disclosure() {
-    use super::{DISCLOSURE_DISABLED_NOTE, PeerNetworkReadRight};
+    use super::{EffectiveSharingStatus, PeerNetworkReadRight};
 
     let allowed = operating();
     let reading = PeerReading::of(&allowed, NOW);
     assert_eq!(reading.network_read, Some(PeerNetworkReadRight::Allowed));
-    assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
+    assert_eq!(reading.sharing.local_label, "Local sharing: off");
+    assert_eq!(
+        reading.sharing.effective,
+        EffectiveSharingStatus::PrivateLocal
+    );
+    assert_eq!(
+        reading.sharing.status_line,
+        "Connection sharing: Private on this machine"
+    );
 
     let upgraded_full = laptop(PeerGrantPreset::Full.unreviewed_grant());
     let reading = PeerReading::of(&upgraded_full, NOW);
     assert_eq!(reading.access.as_deref(), Some("Full"));
     assert_eq!(reading.network_read, Some(PeerNetworkReadRight::NotAllowed));
-    assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
+    assert_eq!(
+        reading.sharing.effective,
+        EffectiveSharingStatus::PrivateLocal
+    );
 
     let paused = laptop(PeerGrant::new([], PostureCeiling::Routine));
     let reading = PeerReading::of(&paused, NOW);
     assert_eq!(reading.network_read, Some(PeerNetworkReadRight::Paused));
-    assert_eq!(reading.disclosure, DISCLOSURE_DISABLED_NOTE);
+    assert_eq!(reading.sharing.effective, EffectiveSharingStatus::Paused);
+    assert_eq!(reading.sharing.status_line, "Connection sharing: Paused");
+}
+
+#[test]
+fn presented_network_sharing_covers_all_effective_statuses_and_pending_withdrawal() {
+    use super::{
+        EffectiveSharingStatus, NetworkSharingReview, PresentedNetworkSharing,
+        locally_known_network_readers,
+    };
+    use shaman_protocol::NetworkSharingState;
+
+    // 1. Default unknown -> private on this machine.
+    let mut state = NetworkSharingState::default();
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.local_label, "Local sharing: off");
+    assert_eq!(shown.effective, EffectiveSharingStatus::PrivateLocal);
+    assert_eq!(shown.effective_label, "Private on this machine");
+    assert!(shown.pending_withdrawal_warning.is_none());
+
+    // 2. Local on, remote unknown -> Waiting for Studio.
+    state.set_local_share(true);
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.local_label, "Local sharing: on");
+    assert_eq!(shown.effective, EffectiveSharingStatus::WaitingForOther);
+    assert_eq!(shown.effective_label, "Waiting for Studio");
+
+    // 3. Local on, remote explicitly declined -> Private on Studio.
+    state.apply_remote_choice(false, 1);
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.effective, EffectiveSharingStatus::PrivateRemote);
+    assert_eq!(shown.effective_label, "Private on Studio");
+
+    // 4. Both agreed and confirmed -> Shared.
+    state.apply_remote_choice(true, 2);
+    state.apply_ack(1);
+    let shown = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(shown.effective, EffectiveSharingStatus::Shared);
+    assert_eq!(shown.effective_label, "Shared");
+
+    // 5. Paused overrides effective status while keeping local choice visible.
+    let paused = PresentedNetworkSharing::of(&state, "Studio", true);
+    assert!(paused.local_share);
+    assert_eq!(paused.effective, EffectiveSharingStatus::Paused);
+    assert_eq!(paused.effective_label, "Paused");
+
+    // 6. Offline withdrawal -> immediately private locally with pending warning.
+    state.set_local_share(false);
+    let withdrawn = PresentedNetworkSharing::of(&state, "Studio", false);
+    assert_eq!(withdrawn.local_label, "Local sharing: off");
+    assert_eq!(withdrawn.effective, EffectiveSharingStatus::PrivateLocal);
+    assert_eq!(
+        withdrawn.pending_withdrawal_warning.as_deref(),
+        Some("Studio may still share this pairing until it receives your change.")
+    );
+
+    // 7. Unsupported peer names side to update without saying "version" or "floor".
+    let mut unsupported = NetworkSharingState::default();
+    unsupported.mark_remote_supported(false);
+    let shown = PresentedNetworkSharing::of(&unsupported, "Studio", false);
+    assert_eq!(shown.effective, EffectiveSharingStatus::OtherNeedsUpdate);
+    assert_eq!(shown.effective_label, "Update Studio");
+    let lower = shown.status_line.to_lowercase();
+    assert!(!lower.contains("version") && !lower.contains("floor"));
+
+    // 8. Expansion review names locally known readers (excluding paused/non-readers)
+    //    and explains remote and future viewers.
+    let mut reader_peer = operating();
+    reader_peer.name = "MacBook".to_owned();
+    let mut non_reader = laptop(PeerGrantPreset::Observe.grant());
+    non_reader.name = "ViewerOff".to_owned();
+    let mut paused_peer = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    paused_peer.name = "PausedPeer".to_owned();
+    let readers = locally_known_network_readers(&[reader_peer, non_reader, paused_peer]);
+    assert_eq!(readers, vec!["MacBook".to_owned()]);
+    let review = NetworkSharingReview::for_expansion("Studio", &readers);
+    assert!(review.local_readers_summary.contains("MacBook"));
+    assert!(!review.local_readers_summary.contains("ViewerOff"));
+    assert!(!review.local_readers_summary.contains("PausedPeer"));
+    assert!(review.explanation.contains("Studio’s viewers"));
+    assert!(review.explanation.contains("future authorised viewers"));
+    assert!(
+        review
+            .explanation
+            .contains("does not fetch Studio’s reader list")
+    );
 }
 
 #[test]

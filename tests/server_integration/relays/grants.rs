@@ -1258,3 +1258,795 @@ async fn a_peer_reads_git_where_a_session_works_and_browses_to_read_it_anywhere_
     }
     servers.shutdown().await;
 }
+
+#[tokio::test]
+async fn directed_pairing_sharing_requires_mutual_agreement_and_survives_pause_and_stale_acks() {
+    use shaman_pairing::{
+        NetworkSharingSyncRequest, NetworkSharingSyncResponse, PAIRING_NETWORK_SHARING_PATH,
+    };
+
+    let servers = Granted::holding("grants-sharing-mutual", &full()).await;
+    let peers = servers.workstation.client.list_peers().await.unwrap();
+    let peer_id = peers[0].id.clone();
+
+    // 1. Starts private at both ends even with Full grant.
+    assert!(!peers[0].network_sharing.local_share);
+    assert!(!peers[0].network_sharing.is_confirmed_shared(false));
+    let remotes = servers.laptop.client.list_remotes().await.unwrap();
+    assert!(!remotes[0].network_sharing.local_share);
+    assert!(!remotes[0].network_sharing.is_confirmed_shared(false));
+
+    // 2. Peer cannot invoke loopback administration sharing routes.
+    let mut hostile_peer = hostile(&servers.laptop, &servers.workstation).await;
+    let (status, body) = hostile_peer
+        .ask(asking_with(
+            &format!("PUT /v1/pairing/peers/{peer_id}/network-sharing"),
+            &json!({ "share": true }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
+    let (status, body) = hostile_peer
+        .ask(asking_with(
+            &format!("PUT /v1/pairing/remotes/{REMOTE}/network-sharing"),
+            &json!({ "share": true }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
+
+    // 3. Workstation enables sharing -> laptop still vetoes until it also agrees.
+    let peer = servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    assert!(peer.network_sharing.local_share);
+    assert!(!peer.network_sharing.is_confirmed_shared(false));
+
+    // Trigger an independent connection from laptop -> workstation so pairing
+    // updates flow without viewing.
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        if remotes[0].network_sharing.remote_share == Some(true) {
+            assert!(!remotes[0].network_sharing.local_share);
+            assert!(!remotes[0].network_sharing.is_confirmed_shared(false));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "laptop did not observe workstation sharing choice: {:?}",
+            remotes[0].network_sharing
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 4. Laptop enables sharing -> confirmed mutual agreement at both ends.
+    let remote = servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    assert!(remote.network_sharing.local_share);
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        if remotes[0].network_sharing.is_confirmed_shared(false)
+            && peers[0].network_sharing.is_confirmed_shared(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mutual sharing did not converge: laptop={:?}, workstation={:?}",
+            remotes[0].network_sharing,
+            peers[0].network_sharing
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 5. Pausing suspends effective sharing while preserving choices; editing
+    //    sharing never resumes access; resuming restores confirmed sharing.
+    servers.hold(&[]).await;
+    let peers = servers.workstation.client.list_peers().await.unwrap();
+    assert!(peers[0].grant.grant().unwrap().is_paused());
+    assert!(peers[0].network_sharing.local_share);
+    assert!(!peers[0].network_sharing.is_confirmed_shared(true));
+    // Toggling sharing off & back on while paused keeps the peer paused.
+    let peer = servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, false)
+        .await
+        .unwrap();
+    assert!(peer.grant.grant().unwrap().is_paused());
+    let peer = servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    assert!(peer.grant.grant().unwrap().is_paused());
+    // Resume -> confirmed agreement restored once synced.
+    servers.hold(PeerGrantPreset::Full.capabilities()).await;
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        if peers[0].network_sharing.is_confirmed_shared(false) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "resumed peer did not restore confirmed sharing: {:?}",
+            peers[0].network_sharing
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 6. Stale peer_seq cannot resurrect withdrawn consent on workstation.
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, false)
+        .await
+        .unwrap();
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        if peers[0].network_sharing.remote_share == Some(false) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let stale_body = serde_json::to_vec(&NetworkSharingSyncRequest {
+        peer_share: true,
+        peer_seq: 1,
+        ack_serving_seq: 0,
+    })
+    .unwrap();
+    let mut stale_req = stated(Method::POST, PAIRING_NETWORK_SHARING_PATH);
+    stale_req.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    *stale_req.body_mut() = Full::new(axum::body::Bytes::from(stale_body));
+    let (status, resp_bytes) = hostile_peer.ask(stale_req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let resp: NetworkSharingSyncResponse = serde_json::from_slice(&resp_bytes).unwrap();
+    assert!(resp.ack_peer_seq >= 2);
+    let peers = servers.workstation.client.list_peers().await.unwrap();
+    assert_eq!(peers[0].network_sharing.remote_share, Some(false));
+    assert!(!peers[0].network_sharing.is_confirmed_shared(false));
+
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_withdrawal_persists_without_dialling_and_syncs_on_next_connection() {
+    use shaman_protocol::{RedeemInviteRequest, Way};
+
+    let mut servers = Granted::holding("grants-sharing-offline", &full()).await;
+    let peer_id = servers.workstation.client.list_peers().await.unwrap()[0]
+        .id
+        .clone();
+
+    // Establish confirmed mutual sharing.
+    servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        if remotes[0].network_sharing.is_confirmed_shared(false)
+            && peers[0].network_sharing.is_confirmed_shared(false)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Withdraw locally on laptop while idle (no active session/viewer): takes
+    // effect locally immediately and persists pending withdrawal without dialling.
+    let withdrawn = servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, false)
+        .await
+        .unwrap();
+    assert!(!withdrawn.network_sharing.local_share);
+    assert!(!withdrawn.network_sharing.is_confirmed_shared(false));
+    assert!(withdrawn.network_sharing.has_pending_withdrawal());
+
+    // Confirm no spontaneous dial informed workstation while idle, and verify
+    // the local withdrawal and pending warning survive a REAL server restart!
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let peers_before = servers.workstation.client.list_peers().await.unwrap();
+    assert_eq!(
+        peers_before[0].network_sharing.remote_share,
+        Some(true),
+        "laptop must not dial just to synchronise an offline withdrawal"
+    );
+
+    servers.laptop.restart().await;
+    let after_restart = servers.laptop.client.list_remotes().await.unwrap();
+    assert!(
+        !after_restart[0].network_sharing.local_share,
+        "local withdrawal must persist across server restart"
+    );
+    assert!(
+        after_restart[0].network_sharing.has_pending_withdrawal(),
+        "pending withdrawal warning must persist across server restart"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let peers_after_restart = servers.workstation.client.list_peers().await.unwrap();
+    assert_eq!(
+        peers_after_restart[0].network_sharing.remote_share,
+        Some(true),
+        "restarting laptop must not dial workstation just to synchronise sharing"
+    );
+
+    // Next independent connection carries the withdrawal and clears the warning.
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        if !remotes[0].network_sharing.has_pending_withdrawal()
+            && peers[0].network_sharing.remote_share == Some(false)
+            && !peers[0].network_sharing.is_confirmed_shared(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "withdrawal did not sync on independent connection: laptop={:?}, workstation={:?}",
+            remotes[0].network_sharing,
+            peers[0].network_sharing
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Alias consistency + retained pairing preservation + removal reset:
+    // Re-enabling sharing on workstation and redeeming a second alias on laptop
+    // preserves sharing choices on both ends and keeps aliases in lockstep.
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    let invite = servers
+        .workstation
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            servers.workstation.serving_address(),
+        )]))
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .redeem_invite(RedeemInviteRequest {
+            invite: invite.invite,
+            name: Some("workstation-alias".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .unwrap();
+    let remotes = servers.laptop.client.list_remotes().await.unwrap();
+    assert_eq!(remotes.len(), 2);
+    assert!(
+        remotes
+            .iter()
+            .all(|remote| remote.network_sharing.local_share),
+        "new alias targeting the same server identity must inherit sharing state"
+    );
+    // Withdrawing via the alias updates the original remote too.
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing("workstation-alias", false)
+        .await
+        .unwrap();
+    let remotes = servers.laptop.client.list_remotes().await.unwrap();
+    assert!(
+        remotes
+            .iter()
+            .all(|remote| !remote.network_sharing.local_share),
+        "alias withdrawal must apply to every name for the same directed identity"
+    );
+    // Retained peer on workstation preserved its local_share == true across re-enroll.
+    let peers = servers.workstation.client.list_peers().await.unwrap();
+    assert!(
+        peers[0].network_sharing.local_share,
+        "retained peer must preserve sharing choice on re-enrollment"
+    );
+    // Removing the peer and re-enrolling starts fresh (private).
+    servers
+        .workstation
+        .client
+        .remove_peer(&peer_id)
+        .await
+        .unwrap();
+    let fresh_invite = servers
+        .workstation
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            servers.workstation.serving_address(),
+        )]))
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .redeem_invite(RedeemInviteRequest {
+            invite: fresh_invite.invite,
+            name: Some("workstation-fresh".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .unwrap();
+    let fresh_peers = servers.workstation.client.list_peers().await.unwrap();
+    assert_eq!(
+        fresh_peers[0].network_sharing,
+        shaman_protocol::NetworkSharingState::default(),
+        "removed peer re-enrolling fresh must start private"
+    );
+
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_sided_repairing_in_either_direction_resets_remote_agreement_and_preserves_veto() {
+    use shaman_protocol::{RedeemInviteRequest, Way};
+
+    async fn wait_for_shared(servers: &Granted) {
+        servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let remotes = servers.laptop.client.list_remotes().await.unwrap();
+            let peers = servers.workstation.client.list_peers().await.unwrap();
+            if remotes[0].network_sharing.is_confirmed_shared(false)
+                && peers[0].network_sharing.is_confirmed_shared(false)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "did not converge to shared: laptop={:?}, workstation={:?}",
+                remotes[0].network_sharing,
+                peers[0].network_sharing
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    // --- Mirror Case A: laptop removes workstation while workstation is offline,
+    //     workstation keeps the peer record (with high remote_seq), then laptop
+    //     re-pairs fresh. Both sides must agree on Private and later seq 1/2
+    //     choices from laptop must NOT be ignored as stale! ---
+    let mut servers = Granted::holding("grants-sharing-repair-a", &full()).await;
+    let peer_id = servers.workstation.client.list_peers().await.unwrap()[0]
+        .id
+        .clone();
+
+    // Advance laptop's seq to 3 (on -> off -> on) so workstation holds remote_seq = 3.
+    servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, false)
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    wait_for_shared(&servers).await;
+    assert_eq!(
+        servers.workstation.client.list_peers().await.unwrap()[0]
+            .network_sharing
+            .remote_seq,
+        3
+    );
+
+    // Stop workstation so laptop's removal cannot notify workstation (one-sided removal).
+    servers.workstation.stop_running().await;
+    let removal = servers.laptop.client.remove_remote(REMOTE).await.unwrap();
+    assert!(!removal.acknowledged);
+    servers.workstation.start_again().await;
+    assert_eq!(
+        servers.workstation.client.list_peers().await.unwrap().len(),
+        1
+    );
+
+    // Laptop re-pairs fresh with workstation.
+    let invite = servers
+        .workstation
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            servers.workstation.serving_address(),
+        )]))
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .redeem_invite(RedeemInviteRequest {
+            invite: invite.invite,
+            name: Some(REMOTE.to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .unwrap();
+
+    // Workstation preserved its local_share=true, but reset remote_share/remote_seq.
+    // On next connection, laptop's fresh default (false, seq 0) vetoes cleanly!
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        if peers[0].network_sharing.remote_share == Some(false)
+            && !peers[0].network_sharing.is_confirmed_shared(false)
+            && !remotes[0].network_sharing.is_confirmed_shared(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mirror case A did not converge to private: laptop={:?}, workstation={:?}",
+            remotes[0].network_sharing,
+            peers[0].network_sharing
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Laptop enabling (seq 1) then withdrawing (seq 2) must BOTH be accepted
+    // by workstation (not ignored as stale behind old seq 3!).
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    wait_for_shared(&servers).await;
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, false)
+        .await
+        .unwrap();
+    assert!(
+        servers.laptop.client.list_remotes().await.unwrap()[0]
+            .network_sharing
+            .has_pending_withdrawal()
+    );
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        if peers[0].network_sharing.remote_share == Some(false)
+            && !peers[0].network_sharing.is_confirmed_shared(false)
+            && !remotes[0].network_sharing.has_pending_withdrawal()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "laptop withdrawal after one-sided re-pair failed: laptop={:?}, workstation={:?}",
+            remotes[0].network_sharing,
+            peers[0].network_sharing
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    servers.shutdown().await;
+
+    // --- Mirror Case B: workstation removes laptop while laptop keeps the
+    //     remote (with high remote_seq), then laptop re-pairs with workstation.
+    //     Both sides must agree on Private! ---
+    let servers = Granted::holding("grants-sharing-repair-b", &full()).await;
+    let peer_id = servers.workstation.client.list_peers().await.unwrap()[0]
+        .id
+        .clone();
+    servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, false)
+        .await
+        .unwrap();
+    servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    wait_for_shared(&servers).await;
+    assert_eq!(
+        servers.laptop.client.list_remotes().await.unwrap()[0]
+            .network_sharing
+            .remote_seq,
+        3
+    );
+
+    // Workstation removes laptop; laptop keeps its remote record.
+    servers
+        .workstation
+        .client
+        .remove_peer(&peer_id)
+        .await
+        .unwrap();
+    let invite = servers
+        .workstation
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            servers.workstation.serving_address(),
+        )]))
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .redeem_invite(RedeemInviteRequest {
+            invite: invite.invite,
+            name: Some("workstation-repaired".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .unwrap();
+
+    // Laptop preserved local_share=true, but reset remote_share/remote_seq on
+    // all aliases for workstation. On next connection, workstation's fresh
+    // default (false, seq 0) vetoes cleanly!
+    servers
+        .laptop
+        .client
+        .probe_remote("workstation-repaired")
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let remotes = servers.laptop.client.list_remotes().await.unwrap();
+        let peers = servers.workstation.client.list_peers().await.unwrap();
+        if remotes.iter().all(|r| {
+            r.network_sharing.remote_share == Some(false)
+                && !r.network_sharing.is_confirmed_shared(false)
+        }) && !peers[0].network_sharing.is_confirmed_shared(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mirror case B did not converge to private: laptop={remotes:?}, workstation={peers:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn identity_replacement_unsupported_peer_and_server_boundary_stale_acks() {
+    use shaman_client_model::paired_peers::{EffectiveSharingStatus, PresentedNetworkSharing};
+    use shaman_pairing::{
+        NetworkSharingSyncRequest, PAIRING_NETWORK_SHARING_PATH, PAIRING_PROTOCOL_HEADER,
+    };
+    use shaman_protocol::{NETWORK_SHARING_SINCE, RedeemInviteRequest, Way};
+
+    let servers = Granted::holding("grants-sharing-edge", &full()).await;
+    let peer_id = servers.workstation.client.list_peers().await.unwrap()[0]
+        .id
+        .clone();
+
+    // 1. Server-boundary stale & out-of-range acks must never clear a pending
+    //    withdrawal on the serving side.
+    servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, true)
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .set_remote_network_sharing(REMOTE, true)
+        .await
+        .unwrap();
+    servers.laptop.client.probe_remote(REMOTE).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if servers.workstation.client.list_peers().await.unwrap()[0]
+            .network_sharing
+            .is_confirmed_shared(false)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Workstation withdraws locally (local_seq = 2, acked_local_seq = 1).
+    let withdrawn = servers
+        .workstation
+        .client
+        .set_peer_network_sharing(&peer_id, false)
+        .await
+        .unwrap();
+    assert!(withdrawn.network_sharing.has_pending_withdrawal());
+
+    let mut hostile_peer = hostile(&servers.laptop, &servers.workstation).await;
+    for bad_ack in [1u64, 99u64] {
+        let body = serde_json::to_vec(&NetworkSharingSyncRequest {
+            peer_share: true,
+            peer_seq: 1,
+            ack_serving_seq: bad_ack,
+        })
+        .unwrap();
+        let mut req = stated(Method::POST, PAIRING_NETWORK_SHARING_PATH);
+        req.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        *req.body_mut() = Full::new(axum::body::Bytes::from(body));
+        let (status, _) = hostile_peer.ask(req).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let peer_now = &servers.workstation.client.list_peers().await.unwrap()[0];
+        assert!(
+            peer_now.network_sharing.has_pending_withdrawal(),
+            "ack_serving_seq={bad_ack} must NOT clear pending withdrawal"
+        );
+    }
+
+    // Exact ack_serving_seq = 2 clears pending withdrawal.
+    let body = serde_json::to_vec(&NetworkSharingSyncRequest {
+        peer_share: true,
+        peer_seq: 1,
+        ack_serving_seq: 2,
+    })
+    .unwrap();
+    let mut req = stated(Method::POST, PAIRING_NETWORK_SHARING_PATH);
+    req.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    *req.body_mut() = Full::new(axum::body::Bytes::from(body));
+    let (status, _) = hostile_peer.ask(req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let peer_now = &servers.workstation.client.list_peers().await.unwrap()[0];
+    assert!(!peer_now.network_sharing.has_pending_withdrawal());
+
+    // 2. Older-build / unsupported peer speaking < NETWORK_SHARING_SINCE:
+    //    workstation marks remote_supported = Some(false) and presents
+    //    "Update <peer>" without saying "version" or "floor".
+    let mut old_req = stated(Method::GET, "/health");
+    old_req.headers_mut().insert(
+        PAIRING_PROTOCOL_HEADER,
+        axum::http::HeaderValue::from_str(&(NETWORK_SHARING_SINCE - 1).to_string()).unwrap(),
+    );
+    let (status, _) = hostile_peer.ask(old_req).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let old_peer = &servers.workstation.client.list_peers().await.unwrap()[0];
+    assert_eq!(old_peer.network_sharing.remote_supported, Some(false));
+    let presented = PresentedNetworkSharing::of(&old_peer.network_sharing, &old_peer.name, false);
+    assert_eq!(
+        presented.effective,
+        EffectiveSharingStatus::OtherNeedsUpdate
+    );
+    assert_eq!(
+        presented.effective_label,
+        format!("Update {}", old_peer.name)
+    );
+    assert!(!presented.status_line.to_lowercase().contains("version"));
+    assert!(!presented.status_line.to_lowercase().contains("floor"));
+
+    // 3. Identity replacement: rotating workstation's identity clears enrolled
+    //    peers; re-enrolling against the new identity starts completely private.
+    servers
+        .workstation
+        .client
+        .administration()
+        .rotate_identity()
+        .await
+        .unwrap();
+    assert!(
+        servers
+            .workstation
+            .client
+            .list_peers()
+            .await
+            .unwrap()
+            .is_empty(),
+        "identity replacement must clear prior enrolled peers"
+    );
+    let new_invite = servers
+        .workstation
+        .client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            servers.workstation.serving_address(),
+        )]))
+        .await
+        .unwrap();
+    servers
+        .laptop
+        .client
+        .redeem_invite(RedeemInviteRequest {
+            invite: new_invite.invite,
+            name: Some("workstation-new-id".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .unwrap();
+    let new_peers = servers.workstation.client.list_peers().await.unwrap();
+    assert_eq!(
+        new_peers[0].network_sharing,
+        shaman_protocol::NetworkSharingState::default(),
+        "pairing with a replacement identity must start completely private"
+    );
+    let new_remote = servers
+        .laptop
+        .client
+        .list_remotes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "workstation-new-id")
+        .unwrap();
+    assert_eq!(
+        new_remote.network_sharing,
+        shaman_protocol::NetworkSharingState::default(),
+        "laptop must not inherit old identity's sharing state on replacement identity"
+    );
+
+    servers.shutdown().await;
+}

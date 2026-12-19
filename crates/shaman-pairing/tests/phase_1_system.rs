@@ -125,6 +125,7 @@ async fn install_secret_via_update(
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: Some(secret),
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     let outcome = redeemer.apply_staged_pairing_update(
         stored,
@@ -510,6 +511,7 @@ async fn link_local_only_and_vpn_policy_filtering_across_invites_updates_and_lan
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -566,6 +568,7 @@ async fn link_local_only_and_vpn_policy_filtering_across_invites_updates_and_lan
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: Some(secret.clone()),
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     let outcome = redeemer.apply_staged_pairing_update(
         &mut stored,
@@ -629,6 +632,7 @@ async fn link_local_only_and_vpn_policy_filtering_across_invites_updates_and_lan
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     let restored_outcome = redeemer.apply_staged_pairing_update(
         &mut stored,
@@ -709,6 +713,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -919,6 +924,7 @@ async fn relay_healing_coalesced_direct_retry_preserves_inflight_relay_work() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -958,6 +964,7 @@ async fn relay_healing_coalesced_direct_retry_preserves_inflight_relay_work() {
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     let line = encode_pairing_update_line(&update).unwrap();
     updates_tx.send(line.bytes).unwrap();
@@ -1039,6 +1046,7 @@ async fn listener_suspension_and_fresh_lan_match_reopening_with_real_sockets() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -1123,6 +1131,7 @@ async fn listener_suspension_and_fresh_lan_match_reopening_with_real_sockets() {
         grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
         discovery_secret: None,
         transport_support: TransportSupport::empty(),
+        network_sharing: None,
     };
     assert!(matches!(
         redeemer.apply_staged_pairing_update(
@@ -1170,6 +1179,7 @@ async fn overlapping_subnets_per_interface_privacy_and_stale_callback_fencing() 
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -1329,6 +1339,7 @@ async fn offline_secret_rotation_rejects_stale_secret_and_recovers_via_authentic
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -1523,6 +1534,7 @@ async fn wsl_preference_preserved_alongside_dynamic_direct_ways_and_hostnames() 
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server_id.fingerprint(),
             answered: Vec::new(),
@@ -1600,6 +1612,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: server_id.fingerprint(),
                 answered: Vec::new(),
@@ -1703,6 +1716,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: server_id.fingerprint(),
                 answered: Vec::new(),
@@ -1764,6 +1778,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: server_id.fingerprint(),
                 answered: Vec::new(),

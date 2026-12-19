@@ -15,7 +15,8 @@ use crate::protocol::{
     ProviderInventory, RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
     RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
     RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
-    SetRemoteIconRequest, SettingMutation, SettingsSnapshot, UpdatePeerRequest,
+    SetNetworkSharingRequest, SetRemoteIconRequest, SettingMutation, SettingsSnapshot,
+    UpdatePeerRequest,
 };
 
 use crate::protocol::interactive_pairing::{
@@ -329,6 +330,37 @@ impl Administration {
             .await
             .context("send Peer update")?;
         decode_api_response(response, "Peer update").await
+    }
+
+    /// Sets this machine's local network sharing choice for the incoming Peer
+    /// `peer_id` without modifying its Grant or resuming a paused Peer.
+    pub async fn set_peer_network_sharing(&self, peer_id: &str, share: bool) -> Result<Peer> {
+        let request = SetNetworkSharingRequest { share };
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["pairing", "peers", peer_id, "network-sharing"],
+                Some(&request),
+            )
+            .await
+            .context("send Peer network sharing update")?;
+        decode_api_response(response, "Peer network sharing update").await
+    }
+
+    /// Sets this machine's local network sharing choice for the outgoing
+    /// Remote `name` (and any alias targeting the same server identity)
+    /// without dialling.
+    pub async fn set_remote_network_sharing(&self, name: &str, share: bool) -> Result<Remote> {
+        let request = SetNetworkSharingRequest { share };
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["pairing", "remotes", name, "network-sharing"],
+                Some(&request),
+            )
+            .await
+            .context("send Remote network sharing update")?;
+        decode_api_response(response, "Remote network sharing update").await
     }
 
     pub async fn remove_peer(&self, peer_id: &str) -> Result<()> {

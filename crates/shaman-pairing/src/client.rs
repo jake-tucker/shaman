@@ -3604,6 +3604,26 @@ impl PairingHttpClient {
         }
     }
 
+    /// Returns any currently open standing carrier (LAN, hostname, direct IP,
+    /// WSL, or relay) without dialling a new connection or extending any
+    /// connection's lifetime (Spec #1276 Phase 3, #1291).
+    pub fn any_standing_carrier(&self) -> Option<Carrier> {
+        if let Some((_, carrier)) = self.standing_lan_direct() {
+            return Some(carrier);
+        }
+        if let Some((_, carrier)) = self.standing_hostname_direct() {
+            return Some(carrier);
+        }
+        let connections: Vec<Arc<SharedConnection>> = self
+            .over_ways
+            .lock()
+            .expect("over_ways lock is not poisoned")
+            .values()
+            .cloned()
+            .collect();
+        connections.into_iter().find_map(|shared| shared.standing())
+    }
+
     /// Installs an already-authenticated ephemeral LAN discovery carrier for
     /// future requests (never persisted to `remotes.json`).
     pub fn install_standing_lan(&self, key: DiscoveryCandidateKey, carrier: Carrier) {

@@ -1352,6 +1352,7 @@ mod tests {
                 algorithm: IdentityAlgorithmTag::MlDsa87,
                 unknown_attempt: false,
             }),
+            network_sharing: Default::default(),
         };
         let details = super::describe_saved_identity(saved.identity.as_ref().unwrap());
         assert_eq!(details.algorithm, Some("ML-DSA-87"));

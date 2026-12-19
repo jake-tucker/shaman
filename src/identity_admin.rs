@@ -1509,6 +1509,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: studio_pin,
                 answered: Vec::new(),

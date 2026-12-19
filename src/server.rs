@@ -4156,6 +4156,55 @@ async fn update_peer(
     }
 }
 
+async fn set_peer_network_sharing(
+    State(state): State<AppState>,
+    AxumPath(peer_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<crate::protocol::SetNetworkSharingRequest>(
+        &state,
+        request,
+        "Peer network sharing",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .serving
+        .set_peer_network_sharing(&peer_id, request.share)
+    {
+        Ok(peer) => Json(peer).into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
+async fn set_remote_network_sharing(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    request: Request,
+) -> Response {
+    let request = match decode_session_command::<crate::protocol::SetNetworkSharingRequest>(
+        &state,
+        request,
+        "Remote network sharing",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state
+        .serving
+        .redeemer()
+        .set_remote_network_sharing(&name, request.share)
+    {
+        Ok(remote) => Json(remote).into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
 /// Answers, with nothing to say, once the Remote `name`, having refused a
 /// Client what it asked for, is worth asking again: kept in view until then
 /// for that Client, which asks nothing of the Remote meanwhile (ADR-0106).
@@ -4772,6 +4821,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         )
         .post("/v1/pairing/remotes/{name}/icon", set_remote_icon)
         .post("/v1/pairing/remotes/{name}/name", rename_remote)
+        .put(
+            "/v1/pairing/remotes/{name}/network-sharing",
+            set_remote_network_sharing,
+        )
         .delete("/v1/pairing/remotes/{name}", remove_remote)
         .any("/v1/remotes/{name}/{*path}", proxy_remote)
         .get("/v1/pairing/offers", list_offers)
@@ -4781,6 +4834,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .get("/v1/pairing/peers", list_peers)
         .delete("/v1/pairing/peers", remove_every_peer)
         .patch("/v1/pairing/peers/{peer_id}", update_peer)
+        .put(
+            "/v1/pairing/peers/{peer_id}/network-sharing",
+            set_peer_network_sharing,
+        )
         .delete("/v1/pairing/peers/{peer_id}", remove_peer)
         .get("/v1/models", list_models)
         .post("/v1/models/refresh", refresh_models)

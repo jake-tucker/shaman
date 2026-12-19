@@ -753,8 +753,9 @@ pub struct PresentedAccess {
     pub network_read: ReceivedNetworkReadGrant,
     /// Pre-formatted status line for the received `network:read` grant.
     pub network_read_status: &'static str,
-    /// Pre-formatted connection disclosure standing, kept separate from reading.
-    pub disclosure_status: &'static str,
+    /// Local and confirmed effective connection sharing state for this
+    /// outgoing directed pairing, kept separate from read access (#1291).
+    pub sharing: crate::paired_peers::PresentedNetworkSharing,
 }
 
 impl PresentedAccess {
@@ -762,7 +763,6 @@ impl PresentedAccess {
         let access = RemoteAccess::of(remote);
         let network_read = ReceivedNetworkReadGrant::of(remote);
         let network_read_status = network_read.status_line();
-        let disclosure_status = crate::paired_peers::DISCLOSURE_DISABLED_NOTE;
         match access.barred() {
             Some(Barred::Paused) => Self {
                 label: "Access paused".to_owned(),
@@ -770,7 +770,11 @@ impl PresentedAccess {
                 remedy: Some(PAUSED_ACCESS_REMEDY.to_owned()),
                 network_read,
                 network_read_status,
-                disclosure_status,
+                sharing: crate::paired_peers::PresentedNetworkSharing::of(
+                    &remote.network_sharing,
+                    &remote.name,
+                    true,
+                ),
             },
             _ => Self {
                 label: access
@@ -780,7 +784,11 @@ impl PresentedAccess {
                 remedy: None,
                 network_read,
                 network_read_status,
-                disclosure_status,
+                sharing: crate::paired_peers::PresentedNetworkSharing::of(
+                    &remote.network_sharing,
+                    &remote.name,
+                    false,
+                ),
             },
         }
     }
@@ -881,9 +889,14 @@ impl PassiveRemoteDetails {
             self.access.label
         ));
         lines.push(format!(
-            "  {} · {}",
-            self.access.network_read_status, self.access.disclosure_status
+            "  {} · {} · {}",
+            self.access.network_read_status,
+            self.access.sharing.local_label,
+            self.access.sharing.status_line
         ));
+        if let Some(warning) = &self.access.sharing.pending_withdrawal_warning {
+            lines.push(format!("  Warning: {warning}"));
+        }
         let carrying = self
             .selected_work_path
             .map(|path| path.label())
@@ -1045,6 +1058,7 @@ mod tests {
             }),
             posture_ceiling: Some(PostureCeiling::Routine),
             identity: None,
+            network_sharing: Default::default(),
         }
     }
 
@@ -1403,7 +1417,11 @@ mod tests {
         let access = PresentedAccess::of(&granted);
         assert_eq!(access.network_read, ReceivedNetworkReadGrant::Granted);
         assert_eq!(access.network_read_status, "Network read: granted");
-        assert_eq!(access.disclosure_status, "Connection disclosure: off");
+        assert_eq!(access.sharing.local_label, "Local sharing: off");
+        assert_eq!(
+            access.sharing.status_line,
+            "Connection sharing: Private on this machine"
+        );
 
         let mut not_granted = sample_remote(RemoteStatus::Available, false);
         not_granted.capabilities = Some(

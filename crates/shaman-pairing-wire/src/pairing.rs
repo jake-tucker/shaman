@@ -10,7 +10,8 @@
 
 use serde_json::Value;
 use shaman_pairing::{
-    EnrollmentRequest, EnrollmentResponse, OfferAnswer, OfferWord, PAIRING_FLOOR_HEADER,
+    EnrollmentRequest, EnrollmentResponse, NetworkSharingSyncRequest, NetworkSharingSyncResponse,
+    OfferAnswer, OfferWord, PAIRING_FLOOR_HEADER, PAIRING_NETWORK_SHARING_PATH,
     PAIRING_PROTOCOL_HEADER, PAIRING_UPDATES_PATH, PAIRING_WITHDRAWAL_PATH, PairingHealth,
     PairingUpdate,
 };
@@ -115,6 +116,9 @@ fn listener(wire: &mut WireSchema) {
     wire.listener(&format!("POST {}", shaman_pairing::probes::PATH))
         .body::<shaman_pairing::probes::ProbeOffer>()
         .answer::<shaman_pairing::probes::ProbeAnswer>();
+    wire.listener(&format!("POST {PAIRING_NETWORK_SHARING_PATH}"))
+        .body::<NetworkSharingSyncRequest>()
+        .answer::<NetworkSharingSyncResponse>();
     wire.listener("POST /v1/pairing/offer")
         .body::<OfferWord>()
         .answer::<OfferAnswer>();

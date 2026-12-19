@@ -90,6 +90,11 @@ pub(crate) struct PeersView {
     /// The Peer whose saved identity details (full 64-hex fingerprint, algorithm,
     /// and attributed storage claim) are currently expanded.
     expanded_details: Option<String>,
+    /// Incoming Peer whose connection-sharing expansion review panel is open,
+    /// together with whether the owner has ticked the review confirmation.
+    sharing_review: Option<(String, bool)>,
+    /// Last refusal returned by `PUT /v1/pairing/peers/{id}/network-sharing`.
+    sharing_refusal: Option<(String, String)>,
     next_request_id: u64,
 }
 
@@ -122,6 +127,20 @@ impl PeersView {
         self.removal = Some(removal::RemovalDialog::of(
             id.map_or(removal::Target::Every, removal::Target::One),
         ));
+    }
+
+    /// Opens the connection-sharing expansion review panel for Peer `id`, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_sharing_review(&mut self, id: String, confirmed: bool) {
+        self.sharing_review = Some((id, confirmed));
+        self.sharing_refusal = None;
+    }
+
+    /// Shows a connection-sharing refusal banner on Peer `id`, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_sharing_refusal(&mut self, id: String, message: String) {
+        self.sharing_review = None;
+        self.sharing_refusal = Some((id, message));
     }
 
     /// The edit open, where one is.
@@ -218,6 +237,51 @@ impl Window {
         }
     }
 
+    /// Opens or closes the connection-sharing expansion review panel for
+    /// incoming Peer `id`.
+    pub(crate) fn open_peer_sharing_review(&mut self, id: &str) {
+        let view = &mut self.settings.peers;
+        if view
+            .sharing_review
+            .as_ref()
+            .is_some_and(|(peer_id, _)| peer_id == id)
+        {
+            view.sharing_review = None;
+        } else {
+            view.sharing_review = Some((id.to_owned(), false));
+        }
+        view.sharing_refusal = None;
+    }
+
+    /// Toggles the confirmation checkbox inside the open connection-sharing
+    /// review panel for Peer `id`.
+    pub(crate) fn toggle_peer_sharing_review_confirm(&mut self, id: &str) {
+        if let Some((peer_id, confirmed)) = self.settings.peers.sharing_review.as_mut()
+            && peer_id == id
+        {
+            *confirmed = !*confirmed;
+        }
+    }
+
+    /// Cancels any open connection-sharing review panel for an incoming Peer.
+    pub(crate) fn cancel_peer_sharing_review(&mut self) {
+        self.settings.peers.sharing_review = None;
+    }
+
+    /// Sends `PUT /v1/pairing/peers/{id}/network-sharing`. Withdrawing
+    /// (`share == false`) takes effect locally immediately without review;
+    /// enabling (`share == true`) is only sent after explicit confirmation.
+    pub(crate) fn set_peer_network_sharing(&mut self, id: &str, share: bool) {
+        let request_id = self.settings.peers.take_request_id();
+        self.settings.peers.sharing_review = None;
+        self.settings.peers.sharing_refusal = None;
+        self.reply(vec![peers_ask(PeersRequest::SetNetworkSharing {
+            request_id,
+            peer_id: id.to_owned(),
+            share,
+        })]);
+    }
+
     /// Takes that the Server has told its Peers anew: an edit goes on over what its Peer holds now, and what was open
     /// over a Peer no longer paired goes.
     pub(crate) fn peers_told(&mut self, tx: &mut Tx) {
@@ -225,6 +289,13 @@ impl Window {
         let view = &mut self.settings.peers;
         if view.edit.as_mut().is_some_and(|edit| !edit.follow(peers)) {
             view.edit = None;
+        }
+        if let Some((peer_id, _)) = &view.sharing_review
+            && !peers
+                .iter()
+                .any(|peer| peer.id == *peer_id && !peer.network_sharing.local_share)
+        {
+            view.sharing_review = None;
         }
         if view
             .removal
@@ -257,6 +328,14 @@ impl Window {
                         tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SAVE_KEY);
                     }
                 }
+            }
+            PeersAnswer::NetworkSharingSet {
+                request_id: _,
+                peer_id,
+                result,
+            } => {
+                self.settings.peers.sharing_refusal =
+                    result.err().map(|failure| (peer_id, failure.message));
             }
             PeersAnswer::Removed { request_id, result } => {
                 self.land_peer_removal(request_id, result, tx);
@@ -500,12 +579,6 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                     }
                 })
         }))
-        .child(
-            text(said.disclosure)
-                .key(key("disclosure"))
-                .font(kit.ty.small)
-                .color(c.text_faint),
-        )
         .children((!said.active_paths.is_empty()).then(|| {
             text(said.active_paths.join(" · "))
                 .key(key("paths"))
@@ -520,6 +593,15 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         }));
     facts = facts.child(fingerprint(window, peer, said.fingerprint, kit));
 
+    let sharing_row = super::sharing::sharing_row(
+        super::sharing::SharingTarget::Peer,
+        &peer.id,
+        &peer.name,
+        &said.sharing,
+        &key,
+        kit,
+    );
+
     let mut card = col()
         .key(peer_key(&peer.id))
         .role("group")
@@ -532,7 +614,35 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         .fill(c.bg_base)
         .border(1.0, c.border_base)
         .child(head)
-        .child(facts);
+        .child(facts)
+        .child(sharing_row);
+
+    let sharing_refusal = window
+        .settings
+        .peers
+        .sharing_refusal
+        .as_ref()
+        .filter(|(id, _)| id == &peer.id)
+        .map(|(_, msg)| msg.as_str());
+    let review_confirmed = window
+        .settings
+        .peers
+        .sharing_review
+        .as_ref()
+        .filter(|(id, _)| id == &peer.id)
+        .map(|(_, confirmed)| *confirmed);
+    card = super::sharing::append_sharing_panels(
+        card,
+        window,
+        super::sharing::SharingTarget::Peer,
+        &peer.id,
+        &peer.name,
+        &said.sharing,
+        sharing_refusal,
+        review_confirmed,
+        &key,
+        kit,
+    );
     if let Some(behind) = said.behind {
         card = card.child(
             text(behind)

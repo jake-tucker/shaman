@@ -5866,6 +5866,7 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
         capabilities: Some(Vec::new()),
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
 
@@ -6162,6 +6163,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
 

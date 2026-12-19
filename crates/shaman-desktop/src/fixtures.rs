@@ -739,6 +739,7 @@ pub(crate) fn remote(
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
@@ -774,6 +775,7 @@ pub(crate) fn peer(
         last_seen_at: None,
         grant: grant.into(),
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 

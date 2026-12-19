@@ -258,6 +258,7 @@ async fn fresh_proof_and_compatible_health_gate_every_ordinary_connection_and_pr
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -603,6 +604,7 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -645,6 +647,7 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
 
@@ -783,6 +786,7 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
             grant: grant(&[], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), told.changed())
@@ -925,6 +929,7 @@ async fn disabled_way_cut_preserves_independent_path_and_stale_replacement_callb
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -970,6 +975,7 @@ async fn disabled_way_cut_preserves_independent_path_and_stale_replacement_callb
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         },
         PairingProtocol::CURRENT.version,
     );
@@ -1194,6 +1200,7 @@ async fn lost_replies_for_prompts_approvals_and_commit_never_replay_automaticall
                 ]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1561,6 +1568,7 @@ async fn health_failure_on_one_candidate_tries_remaining_permitted_ways() {
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1736,6 +1744,7 @@ async fn fenced_old_pairing_feed_exiting_concurrently_cannot_clobber_or_fence_re
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -1812,6 +1821,7 @@ async fn fenced_old_pairing_feed_exiting_concurrently_cannot_clobber_or_fence_re
             grant: grant(&[], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), told.changed())
@@ -2031,6 +2041,7 @@ async fn production_direct_upgrade_fences_managed_feed_and_notifies_connection_c
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2056,6 +2067,7 @@ async fn production_direct_upgrade_fences_managed_feed_and_notifies_connection_c
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     let Carried::Answered(init) = unwrap_ok(
@@ -2108,6 +2120,7 @@ async fn production_direct_upgrade_fences_managed_feed_and_notifies_connection_c
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
 
@@ -2404,6 +2417,7 @@ async fn background_retry_direct_staged_mid_dial_closed_drops_winner_without_ins
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2480,6 +2494,7 @@ async fn background_retry_direct_staged_mid_dial_closed_drops_winner_without_ins
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -2537,6 +2552,7 @@ async fn background_retry_direct_staged_mid_dial_closed_drops_winner_without_ins
             .into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -2760,6 +2776,7 @@ async fn background_changed_offer_mid_dial_network_change_drops_winner_without_i
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -2806,6 +2823,7 @@ async fn background_changed_offer_mid_dial_network_change_drops_winner_without_i
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), direct_health_entered.notified())
@@ -3071,6 +3089,7 @@ async fn validate_or_replace_handles_survivor_fast_stall_and_failure() {
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3370,6 +3389,7 @@ async fn low_data_mode_suppresses_speculative_upgrades_and_standby_but_allows_ne
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3416,6 +3436,7 @@ async fn low_data_mode_suppresses_speculative_upgrades_and_standby_but_allows_ne
             grant: grant(&[PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         })
         .unwrap();
     redeemer.trigger_lan_upgrade_on_active_relay("lowdata");
@@ -3602,6 +3623,7 @@ async fn backgrounding_pauses_http2_keepalive_pings_and_liveness_without_closing
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),

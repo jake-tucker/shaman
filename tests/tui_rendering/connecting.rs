@@ -38,6 +38,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
     application
@@ -225,6 +226,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
     application
@@ -254,6 +256,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
     application
@@ -443,6 +446,7 @@ fn choosing_the_current_outlook_only_closes_the_picker() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
 
@@ -627,6 +631,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
     application
@@ -715,6 +720,7 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
     application
@@ -813,6 +819,7 @@ fn studio_remote() -> Remote {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
@@ -865,6 +872,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
@@ -995,6 +1003,7 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }]))
             .unwrap();
         application
@@ -1059,6 +1068,7 @@ fn a_remote_its_relay_joins_under_another_account_says_so_on_its_row_and_why_ben
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }]))
             .unwrap();
         application
@@ -1163,6 +1173,7 @@ fn the_selected_remote_lists_its_relays_whole_saying_which_this_server_uses() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             }]))
             .unwrap();
         application
@@ -1255,6 +1266,7 @@ fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
 
@@ -1489,6 +1501,7 @@ fn successful_redemption_opens_the_paired_remote_picker() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         })
         .unwrap();
@@ -1513,6 +1526,7 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .unwrap();
     press(&mut application, KeyCode::Char('a'));
@@ -1550,6 +1564,7 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         })
         .unwrap();
@@ -2413,6 +2428,7 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     hear_remotes(&mut application, vec![desk.clone(), laptop.clone()]);
     let picker = rendered_application_rows(&application).join("\n");
@@ -2480,6 +2496,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
 
     // Case 1: Outlook on `laptop` (fp-2) with an open hydrated Session + draft.
@@ -2735,6 +2752,7 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
             capabilities: Some(Vec::new()),
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         }]))
         .expect("list remotes");
 
@@ -2826,6 +2844,7 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
         capabilities: Some(Vec::new()),
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     };
     hear_remotes(&mut application, vec![unavailable_studio.clone()]);
     let after_unavailable_push = rendered_application_rows_at(&application, 120, 30)

@@ -1005,6 +1005,7 @@ impl RelayFixture {
                 capabilities: Some(vec![PeerCapability::SessionsRead]),
                 posture_ceiling: Some(PostureCeiling::Ask),
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin: server.fingerprint(),
             answered: vec![],

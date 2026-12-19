@@ -319,6 +319,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
             active_paths: Vec::new(),
+            network_sharing: Default::default(),
         })
         .collect::<Vec<_>>();
     let long_invite = format!("shaman-v2-{}", "a".repeat(150));
@@ -594,6 +595,7 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
         grant: Default::default(),
         identity: None,
         active_paths: Vec::new(),
+        network_sharing: Default::default(),
     };
     let application = showing_an_invite_beside(
         "shaman-v2-long-string",
@@ -692,6 +694,7 @@ fn peer(name: &str) -> Peer {
         grant: PeerGrantPreset::Operate.grant().into(),
         identity: None,
         active_paths: Vec::new(),
+        network_sharing: Default::default(),
     }
 }
 

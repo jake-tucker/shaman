@@ -895,6 +895,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
             active_paths: Vec::new(),
+            network_sharing: Default::default(),
         }],
     );
     assert!(shown(&application).contains("laptop-f"));
@@ -1085,6 +1086,7 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
                 unknown_attempt: false,
             }),
             active_paths: Vec::new(),
+            network_sharing: Default::default(),
         }],
     );
 
@@ -1182,6 +1184,7 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
                     algorithm: IdentityAlgorithmTag::Unknown,
                     unknown_attempt: false,
                 }),
+                network_sharing: Default::default(),
             },
             Remote {
                 name: "saved-studio".to_owned(),
@@ -1196,6 +1199,7 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
                     algorithm: IdentityAlgorithmTag::MlDsa87,
                     unknown_attempt: true,
                 }),
+                network_sharing: Default::default(),
             },
         ]))
         .unwrap();

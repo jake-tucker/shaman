@@ -528,6 +528,7 @@ mod tests {
             last_seen_at: None,
             identity: None,
             grant_edits: 0,
+            network_sharing: Default::default(),
         };
         records.records.write().unwrap().push(stored);
         records

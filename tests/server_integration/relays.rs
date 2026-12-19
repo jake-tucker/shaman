@@ -353,13 +353,17 @@ impl TestServer {
         }
     }
 
-    async fn restart(&mut self) {
+    async fn stop_running(&mut self) {
         self.server
             .take()
             .expect("the Server is running")
             .shutdown()
             .await
             .expect("stop the Server");
+    }
+
+    async fn start_again(&mut self) {
+        assert!(self.server.is_none(), "the Server is already running");
         let (server, client) = run_server(
             &self.config,
             &self.timings,
@@ -370,6 +374,11 @@ impl TestServer {
         .await;
         self.server = Some(server);
         self.client = client;
+    }
+
+    async fn restart(&mut self) {
+        self.stop_running().await;
+        self.start_again().await;
     }
 
     async fn shutdown(mut self) {

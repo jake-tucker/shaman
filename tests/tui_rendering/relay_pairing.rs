@@ -3754,6 +3754,7 @@ fn redeemed(application: &mut Application, request: ConnectRequest) {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
         })
         .expect("take the remote redeemed");

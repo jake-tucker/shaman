@@ -1334,6 +1334,7 @@ fn beside_a_remote() -> Desk {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         },
     ])))
     .expect("the Server says which Remotes it is paired with");

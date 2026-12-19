@@ -921,3 +921,85 @@ fn network_read_capability_is_additive_across_both_upgrade_orders() {
         &[PeerCapability::SessionsRead, PeerCapability::NetworkRead]
     );
 }
+
+#[test]
+fn network_sharing_wire_is_additive_across_floor_and_tolerates_future_fields() {
+    use shaman_pairing::{
+        NetworkSharingSyncRequest, NetworkSharingSyncResponse, PairingNetworkSharing,
+    };
+    use shaman_protocol::{NETWORK_SHARING_SINCE, NetworkSharingState};
+
+    const {
+        assert!(PROTOCOL_VERSION >= NETWORK_SHARING_SINCE);
+        assert!(PROTOCOL_FLOOR < NETWORK_SHARING_SINCE);
+    }
+
+    // 1. Pre-156 PairingUpdate omits `network_sharing` and deserializes to None (private).
+    let legacy_update: PairingUpdate = serde_json::from_value(json!({
+        "direct": { "state": "closed" },
+        "relays": []
+    }))
+    .expect("pre-sharing PairingUpdate deserializes cleanly");
+    assert!(legacy_update.network_sharing.is_none());
+
+    // 2. Current PairingUpdate with `network_sharing` + extra future fields deserializes cleanly.
+    let current_update: PairingUpdate = serde_json::from_value(json!({
+        "direct": { "state": "closed" },
+        "relays": [],
+        "network_sharing": {
+            "serving_share": true,
+            "serving_seq": 3,
+            "ack_peer_seq": 2,
+            "peer_choice_known": true,
+            "future_field": "ignored"
+        }
+    }))
+    .expect("PairingUpdate with network_sharing and future field deserializes");
+    assert_eq!(
+        current_update.network_sharing,
+        Some(PairingNetworkSharing {
+            serving_share: true,
+            serving_seq: 3,
+            ack_peer_seq: 2,
+            peer_choice_known: true,
+        })
+    );
+
+    // 3. NetworkSharingSyncRequest and NetworkSharingSyncResponse tolerate omitted optional
+    //    fields and unknown future fields.
+    let req: NetworkSharingSyncRequest = serde_json::from_value(json!({
+        "peer_share": false,
+        "peer_seq": 4,
+        "future_flag": true
+    }))
+    .expect("NetworkSharingSyncRequest tolerates omitted ack_serving_seq and future fields");
+    assert_eq!(
+        req,
+        NetworkSharingSyncRequest {
+            peer_share: false,
+            peer_seq: 4,
+            ack_serving_seq: 0,
+        }
+    );
+
+    let resp: NetworkSharingSyncResponse = serde_json::from_value(json!({
+        "serving_share": true,
+        "serving_seq": 5,
+        "ack_peer_seq": 4,
+        "future_note": "ok"
+    }))
+    .expect("NetworkSharingSyncResponse tolerates future fields");
+    assert_eq!(
+        resp,
+        NetworkSharingSyncResponse {
+            serving_share: true,
+            serving_seq: 5,
+            ack_peer_seq: 4,
+        }
+    );
+
+    // 4. Default persisted NetworkSharingState omits itself on serialization and stays private.
+    let default_state = NetworkSharingState::default();
+    assert!(default_state.is_default());
+    assert!(!default_state.is_confirmed_shared(false));
+}

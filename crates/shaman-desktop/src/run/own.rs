@@ -54,6 +54,14 @@ pub enum OwnRequest {
     /// Cancels the shared loopback connectivity SSE stream when the last
     /// network map window closes (`#1278`).
     UnsubscribeLocalConnectivity,
+    /// `PUT /v1/pairing/remotes/{remote}/network-sharing`: sets this machine's
+    /// local sharing choice for an outgoing directed pairing without dialling
+    /// (#1291).
+    SetRemoteNetworkSharing {
+        request_id: u64,
+        remote: String,
+        share: bool,
+    },
 }
 
 /// Standing half of a passive loopback diagnostics answer, separating
@@ -105,6 +113,11 @@ pub enum OwnAnswer {
     /// window must withdraw live connection claims until a fresh snapshot
     /// arrives after reconnect (`#1278`).
     LocalConnectivityStreamLost,
+    RemoteNetworkSharingSet {
+        request_id: u64,
+        remote: String,
+        result: Result<(), ProviderFailure>,
+    },
 }
 
 /// What the settings view asks of this machine's Server about its Peers, each under the request number its answer names.
@@ -115,6 +128,14 @@ pub enum PeersRequest {
         request_id: u64,
         peer_id: String,
         request: UpdatePeerRequest,
+    },
+    /// `PUT /v1/pairing/peers/{id}/network-sharing`: sets this machine's local
+    /// sharing choice for an incoming directed pairing without touching its
+    /// Grant or resuming a paused Peer (#1291).
+    SetNetworkSharing {
+        request_id: u64,
+        peer_id: String,
+        share: bool,
     },
     /// `DELETE /v1/pairing/peers/{id}`.
     Remove { request_id: u64, peer_id: String },
@@ -127,6 +148,11 @@ pub enum PeersRequest {
 pub enum PeersAnswer {
     Updated {
         request_id: u64,
+        result: Result<(), ProviderFailure>,
+    },
+    NetworkSharingSet {
+        request_id: u64,
+        peer_id: String,
         result: Result<(), ProviderFailure>,
     },
     Removed {
@@ -345,6 +371,22 @@ pub(crate) fn carry_out(
                 });
             }
             OwnRequest::SubscribeLocalConnectivity | OwnRequest::UnsubscribeLocalConnectivity => {}
+            OwnRequest::SetRemoteNetworkSharing {
+                request_id,
+                remote,
+                share,
+            } => {
+                let result = administration
+                    .set_remote_network_sharing(&remote, share)
+                    .await
+                    .map(drop)
+                    .map_err(failure);
+                let _ = answers.send(OwnAnswer::RemoteNetworkSharingSet {
+                    request_id,
+                    remote,
+                    result,
+                });
+            }
             OwnRequest::Peers(request) => {
                 let answer = match request {
                     PeersRequest::Update {
@@ -358,6 +400,19 @@ pub(crate) fn carry_out(
                             .await
                             .map(drop)
                             .map_err(failure),
+                    },
+                    PeersRequest::SetNetworkSharing {
+                        request_id,
+                        peer_id,
+                        share,
+                    } => PeersAnswer::NetworkSharingSet {
+                        request_id,
+                        result: administration
+                            .set_peer_network_sharing(&peer_id, share)
+                            .await
+                            .map(drop)
+                            .map_err(failure),
+                        peer_id,
                     },
                     PeersRequest::Remove {
                         request_id,

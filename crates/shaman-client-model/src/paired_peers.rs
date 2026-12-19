@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 
 use shaman_protocol::{
-    Peer, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling, SessionTimestamp,
-    StatedGrant, UpdatePeerRequest,
+    NetworkSharingState, Peer, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling,
+    SessionTimestamp, StatedGrant, UpdatePeerRequest,
 };
 use shaman_text::shown_text::short_fingerprint;
 
@@ -59,9 +59,201 @@ impl PeerNetworkReadRight {
     }
 }
 
-/// Shown beside network read status while per-pairing disclosure review is not
-/// yet enabled (Spec #1276 Phase 3, #1290).
-pub const DISCLOSURE_DISABLED_NOTE: &str = "Connection disclosure: off";
+/// Confirmed effective sharing status of a directed pairing, kept separate
+/// from this machine's local sharing choice and from `network:read` access
+/// (Spec #1276 Phase 3, #1249, #1274, #1291).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EffectiveSharingStatus {
+    /// Both endpoints have confirmed agreement and the pairing is not paused.
+    Shared,
+    /// Access and sharing are suspended while the pairing is paused; choices
+    /// are preserved for resume.
+    Paused,
+    /// The other endpoint needs to update Shaman to support per-pairing
+    /// sharing.
+    OtherNeedsUpdate,
+    /// Local sharing is turned off on this machine.
+    PrivateLocal,
+    /// The other endpoint declined sharing.
+    PrivateRemote,
+    /// Agreement is unconfirmed at one or both ends.
+    WaitingForOther,
+}
+
+impl EffectiveSharingStatus {
+    /// Computes the effective sharing status for `state` and `paused`.
+    pub fn of(state: &NetworkSharingState, paused: bool) -> Self {
+        if paused {
+            Self::Paused
+        } else if state.remote_supported == Some(false) {
+            Self::OtherNeedsUpdate
+        } else if !state.local_share {
+            Self::PrivateLocal
+        } else if state.remote_share == Some(false) {
+            Self::PrivateRemote
+        } else if state.is_confirmed_shared(false) {
+            Self::Shared
+        } else {
+            Self::WaitingForOther
+        }
+    }
+
+    /// Plain-English label naming `other_name` where relevant and never using
+    /// "version" or "floor" (ADR-0078, #1274).
+    pub fn label(self, other_name: &str) -> String {
+        match self {
+            Self::Shared => "Shared".to_owned(),
+            Self::Paused => "Paused".to_owned(),
+            Self::OtherNeedsUpdate => format!("Update {other_name}"),
+            Self::PrivateLocal => "Private on this machine".to_owned(),
+            Self::PrivateRemote => format!("Private on {other_name}"),
+            Self::WaitingForOther => format!("Waiting for {other_name}"),
+        }
+    }
+
+    /// Semantic status role for colouring this effective status across
+    /// desktop and thin clients (`None` = muted/faint text).
+    pub const fn status_role(self) -> Option<crate::status::StatusRole> {
+        match self {
+            Self::Shared => Some(crate::status::StatusRole::Success),
+            Self::Paused | Self::OtherNeedsUpdate => Some(crate::status::StatusRole::Warning),
+            Self::PrivateLocal | Self::PrivateRemote | Self::WaitingForOther => None,
+        }
+    }
+}
+
+/// Presented per-directed-pairing network sharing state, separating this
+/// machine's local choice from the confirmed effective status and any pending
+/// offline withdrawal warning (#1274, #1291).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PresentedNetworkSharing {
+    /// This machine's local sharing choice (`true` = on, `false` = off).
+    pub local_share: bool,
+    /// Short label for this machine's local choice.
+    pub local_label: &'static str,
+    /// Confirmed effective sharing status.
+    pub effective: EffectiveSharingStatus,
+    /// Human-readable effective sharing status (e.g. `"Shared"`,
+    /// `"Private on this machine"`, `"Private on Studio"`,
+    /// `"Waiting for Studio"`, `"Paused"`, `"Update Studio"`).
+    pub effective_label: String,
+    /// Pre-formatted status line (`"Connection sharing: …"`).
+    pub status_line: String,
+    /// Warning shown when this machine withdrew sharing locally and is still
+    /// waiting for confirmation that the other endpoint received the change.
+    pub pending_withdrawal_warning: Option<String>,
+}
+
+impl PresentedNetworkSharing {
+    /// Builds the presented sharing summary for `state` against `other_name`.
+    pub fn of(state: &NetworkSharingState, other_name: &str, paused: bool) -> Self {
+        let local_label = if state.local_share {
+            "Local sharing: on"
+        } else {
+            "Local sharing: off"
+        };
+        let effective = EffectiveSharingStatus::of(state, paused);
+        let effective_label = effective.label(other_name);
+        let status_line = format!("Connection sharing: {effective_label}");
+        let pending_withdrawal_warning = state.has_pending_withdrawal().then(|| {
+            format!("{other_name} may still share this pairing until it receives your change.")
+        });
+        Self {
+            local_share: state.local_share,
+            local_label,
+            effective,
+            effective_label,
+            status_line,
+            pending_withdrawal_warning,
+        }
+    }
+
+    /// Button text for toggling local sharing on this directed pairing.
+    pub const fn toggle_action_label(&self) -> &'static str {
+        if self.local_share {
+            STOP_SHARING_CONNECTION_LABEL
+        } else {
+            SHARE_CONNECTION_DETAILS_LABEL
+        }
+    }
+
+    /// Accessible button label naming `other_name` for screen readers.
+    pub fn toggle_a11y_label(&self, other_name: &str) -> String {
+        if self.local_share {
+            format!("Stop sharing connection details for {other_name}")
+        } else {
+            format!("Share connection details for {other_name}")
+        }
+    }
+}
+
+/// Names of locally known peers on this machine that are currently authorised
+/// to read network observations (hold `network:read` and are not paused).
+/// Never fetches another machine's reader inventory (#1291).
+pub fn locally_known_network_readers(peers: &[Peer]) -> Vec<String> {
+    let mut readers: Vec<String> = peers
+        .iter()
+        .filter(|peer| {
+            peer.grant.grant().is_some_and(|grant| {
+                PeerNetworkReadRight::of(&grant) == PeerNetworkReadRight::Allowed
+            })
+        })
+        .map(|peer| peer.name.clone())
+        .collect();
+    readers.sort();
+    readers.dedup();
+    readers
+}
+
+/// Deliberate review copy shown before enabling connection sharing for a
+/// directed pairing (#1274, #1291). Withdrawing takes effect locally
+/// immediately without a review dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkSharingReview {
+    pub heading: &'static str,
+    pub local_readers_summary: String,
+    pub explanation: String,
+    pub confirm_label: &'static str,
+    pub enable_label: &'static str,
+}
+
+impl NetworkSharingReview {
+    /// Builds the expansion review for a directed pairing with `other_name`,
+    /// naming `local_readers` known on this machine alone and explaining
+    /// remote and future viewers.
+    pub fn for_expansion(other_name: &str, local_readers: &[String]) -> Self {
+        let local_readers_summary = if local_readers.is_empty() {
+            "Locally known authorised readers on this machine: none right now.".to_owned()
+        } else {
+            format!(
+                "Locally known authorised readers on this machine: {}.",
+                local_readers.join(", ")
+            )
+        };
+        let explanation = format!(
+            "Sharing lets either endpoint disclose this directed pairing — including machine \
+             names, full identity fingerprints, pairing direction, connection state, and path \
+             changes — to its authorised viewers, including {other_name}’s viewers and future \
+             authorised viewers on either machine. This machine does not fetch {other_name}’s \
+             reader list. Credentials, session content and activity, grants, and administration \
+             are never included."
+        );
+        Self {
+            heading: "Review connection sharing",
+            local_readers_summary,
+            explanation,
+            confirm_label: "I understand this pairing may be shared with current and future \
+                            authorised viewers",
+            enable_label: "Share connection details",
+        }
+    }
+}
+
+/// Action label to enable connection sharing on a directed pairing.
+pub const SHARE_CONNECTION_DETAILS_LABEL: &str = "Share connection details";
+
+/// Action label to withdraw connection sharing immediately on a directed pairing.
+pub const STOP_SHARING_CONNECTION_LABEL: &str = "Stop sharing";
 
 /// Explanation shown when a Peer is paused and `network:read` cannot be toggled
 /// on without first resuming ordinary access (#1290).
@@ -86,9 +278,8 @@ pub const NETWORK_READ_REVIEW: NetworkReadReview = NetworkReadReview {
                   fingerprints, pairing direction, connection state, paths, and path changes. \
                   Credentials, session content and activity, grants, and administration are never \
                   included.",
-    disclosure_note: "Reading is separate from connection disclosure. Until per-pairing \
-                      disclosure is supported and agreed at both ends, no connection details are \
-                      disclosed.",
+    disclosure_note: "Reading is separate from connection sharing. A directed pairing is only \
+                      disclosed when both endpoints agree to share it.",
     confirm_label: "I understand this peer may read permitted network observations",
 };
 
@@ -115,8 +306,9 @@ pub struct PeerReading<'a> {
     pub access: Option<String>,
     /// Effective right to read network observations, separate from disclosure.
     pub network_read: Option<PeerNetworkReadRight>,
-    /// Current connection disclosure standing, kept separate from read access.
-    pub disclosure: &'static str,
+    /// Local and confirmed effective connection sharing state, kept separate
+    /// from read access (#1291).
+    pub sharing: PresentedNetworkSharing,
     /// Saved authenticated identity details (algorithm and attributed storage
     /// claim) for Peer details views; kept out of ordinary list summaries.
     pub identity: Option<SavedIdentityDisplay>,
@@ -127,6 +319,7 @@ impl<'a> PeerReading<'a> {
     /// as it happens, so a Client reads this again as time passes.
     pub fn of(peer: &'a Peer, now: SessionTimestamp) -> Self {
         let grant = peer.grant.grant();
+        let paused = grant.as_ref().is_some_and(PeerGrant::is_paused);
         Self {
             name: &peer.name,
             fingerprint: short_fingerprint(&peer.fingerprint),
@@ -147,7 +340,7 @@ impl<'a> PeerReading<'a> {
             behind: peer.behind.then_some("Too old · update Shaman there"),
             access: grant.as_ref().map(PeerGrant::summary),
             network_read: grant.as_ref().map(PeerNetworkReadRight::of),
-            disclosure: DISCLOSURE_DISABLED_NOTE,
+            sharing: PresentedNetworkSharing::of(&peer.network_sharing, &peer.name, paused),
             identity: peer.identity.as_ref().map(describe_saved_identity),
         }
     }

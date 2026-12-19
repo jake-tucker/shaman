@@ -48,6 +48,7 @@ fn peer(name: &str, grant: PeerGrant) -> Peer {
         grant: grant.into(),
         identity: None,
         active_paths: Vec::new(),
+        network_sharing: Default::default(),
     }
 }
 
@@ -373,6 +374,7 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
         last_seen_at: None,
         grant: PeerGrantPreset::Full.unreviewed_grant().into(),
         identity: None,
+        network_sharing: Default::default(),
     };
     let mut application = opened(true, vec![upgraded_full]);
     press_each(&mut application, [KeyCode::Enter]);
@@ -380,10 +382,7 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     press_each(&mut application, [KeyCode::Down; 7]);
     press_each(&mut application, [KeyCode::Char(' ')]);
     assert_says(&application, "Review network read access");
-    assert_says(
-        &application,
-        "Reading is separate from connection disclosure",
-    );
+    assert_says(&application, "Reading is separate from connection sharing");
     assert_says(&application, "Enter review");
 
     // First Enter arms confirmation without saving.

@@ -159,7 +159,8 @@ fn snapshot(
     peer_pin: Fingerprint,
     probes_ready: bool,
 ) -> Option<(PairingUpdate, u64)> {
-    let (grant, grant_edits, discovery_secret) = controller.enrolled_peer_update_state(peer_pin)?;
+    let (grant, grant_edits, discovery_secret, network_sharing) =
+        controller.enrolled_peer_update_state(peer_pin)?;
     let direct_snapshot = controller.direct_addresses.snapshot();
     let advertised_udp = controller.advertised_udp_listener();
     let configured_hostnames = controller.configured_hostnames.borrow().clone();
@@ -180,6 +181,7 @@ fn snapshot(
             grant: grant.into(),
             discovery_secret,
             transport_support,
+            network_sharing: Some(network_sharing),
         },
         grant_edits,
     ))
@@ -1165,6 +1167,7 @@ mod tests {
             grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: snapshot.discovery_secret.clone(),
             transport_support: TransportSupport::empty(),
+            network_sharing: snapshot.network_sharing,
         })
         .unwrap()
         .len()

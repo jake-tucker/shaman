@@ -2495,6 +2495,7 @@ mod tests {
                     capabilities: None,
                     posture_ceiling: None,
                     identity: None,
+                    network_sharing: Default::default(),
                 },
                 server_pin: Fingerprint::from_bytes([(idx as u8).wrapping_add(1); 32]),
                 answered: Vec::new(),
@@ -2720,6 +2721,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: vec![Way::Direct(manual_ip)],
@@ -2757,6 +2759,7 @@ mod tests {
             grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         core.runtime().block_on(async {
             core.inner.redeemer.apply_staged_pairing_update(
@@ -2788,6 +2791,7 @@ mod tests {
             grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
             discovery_secret: None,
             transport_support: TransportSupport::empty(),
+            network_sharing: None,
         };
         core.runtime().block_on(async {
             core.inner.redeemer.apply_staged_pairing_update(
@@ -2884,6 +2888,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),
@@ -3331,6 +3336,7 @@ mod tests {
                 capabilities: None,
                 posture_ceiling: None,
                 identity: None,
+                network_sharing: Default::default(),
             },
             server_pin,
             answered: Vec::new(),

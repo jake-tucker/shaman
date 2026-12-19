@@ -103,6 +103,7 @@ impl PqStoredRemote {
             capabilities: None,
             posture_ceiling: None,
             identity: Some(self.saved_identity_details()),
+            network_sharing: shaman_protocol::NetworkSharingState::default(),
         };
         remote.hear_grant(Some(self.grant.clone()));
         remote

@@ -687,6 +687,7 @@ mod tests {
             capabilities: None,
             posture_ceiling: None,
             identity: None,
+            network_sharing: Default::default(),
         };
         let same_fp = "fp-windows-host";
         let other_fp = "fp-other-host";

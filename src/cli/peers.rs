@@ -641,6 +641,7 @@ mod tests {
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
+            network_sharing: Default::default(),
         }
     }
 

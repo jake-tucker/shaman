@@ -465,6 +465,7 @@ fn remote_entry(name: &str, fingerprint: &str) -> Remote {
         capabilities: None,
         posture_ceiling: None,
         identity: None,
+        network_sharing: Default::default(),
     }
 }
 
