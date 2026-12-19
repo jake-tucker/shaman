@@ -72,12 +72,21 @@ pub(crate) struct NetworkMapHost {
     /// (`lan:<browse_generation>:<interface_index>`). Memory-only and pruned
     /// whenever a group disappears on expiry, denial, roam, or wake (`#1286`).
     local_group_labels: HashMap<String, String>,
+    /// Last monotonic UI clock observed by `poll`, used to stamp received
+    /// discovery snapshots and expire them deterministically.
+    last_clock: Option<f64>,
+    /// Monotonic UI clock when the last passive loopback refresh was requested
+    /// while a network map window was open.
+    last_passive_refresh_at: Option<f64>,
+    /// Last displayed elapsed-seconds bucket for live discovery age ticks.
+    last_discovery_tick_sec: Option<u64>,
 }
 
 impl Default for NetworkMapHost {
     fn default() -> Self {
         let empty_discovery = shaman_protocol::LocalDiscoverySnapshot::default();
         let empty_labels = HashMap::new();
+        let empty_connectivity = HashMap::new();
         Self {
             in_place: None,
             detached: BTreeMap::new(),
@@ -88,13 +97,19 @@ impl Default for NetworkMapHost {
                 None,
                 &[],
                 &[],
-                &HashMap::new(),
-                false,
-                model::EvidenceStanding::Unavailable,
-                &empty_discovery,
-                &empty_labels,
+                model::LocalNetworkEvidence {
+                    passive_connectivity: &empty_connectivity,
+                    passive_loaded: false,
+                    standing: model::EvidenceStanding::Unavailable,
+                    local_discovery: &empty_discovery,
+                    discovery_elapsed_ms: 0,
+                    local_group_labels: &empty_labels,
+                },
             ),
             local_group_labels: HashMap::new(),
+            last_clock: None,
+            last_passive_refresh_at: None,
+            last_discovery_tick_sec: None,
         }
     }
 }
@@ -102,6 +117,14 @@ impl Default for NetworkMapHost {
 impl NetworkMapHost {
     pub(crate) fn is_open_in_place(&self) -> bool {
         self.in_place.is_some()
+    }
+
+    pub(crate) fn any_open(&self) -> bool {
+        self.in_place.is_some() || !self.detached.is_empty()
+    }
+
+    pub(crate) fn last_clock(&self) -> Option<f64> {
+        self.last_clock
     }
 
     pub(crate) fn snapshot(&self) -> &NetworkMapSnapshot {
@@ -285,6 +308,89 @@ fn detached_closed(window: &mut Window, tx: &mut Tx) {
     }
 }
 
+/// Drives live discovery age ticks, local TTL expiry, and passive loopback
+/// refreshes while any network map window (in-place or detached) is open
+/// (`#1286`). Performs zero work when all map windows are closed.
+pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    window.network_map.last_clock = Some(clock);
+    if !window.network_map.any_open() {
+        window.network_map.last_passive_refresh_at = None;
+        window.network_map.last_discovery_tick_sec = None;
+        return false;
+    }
+
+    let mut changed = false;
+    let elapsed_ms = window
+        .settings
+        .serving
+        .stamp_and_discovery_elapsed_ms(clock);
+
+    // Expire any stale local discovery entries immediately and advance live
+    // displayed ages once per second while groups are visible.
+    if !window.network_map.snapshot.discovery_groups.is_empty() {
+        let elapsed_sec = elapsed_ms / 1000;
+        let has_expired = window
+            .settings
+            .serving
+            .passive_local_discovery()
+            .groups
+            .iter()
+            .flat_map(|g| &g.associations)
+            .any(|a| elapsed_ms >= a.expires_in_ms);
+        if has_expired || window.network_map.last_discovery_tick_sec != Some(elapsed_sec) {
+            window.network_map.last_discovery_tick_sec = Some(elapsed_sec);
+            window.reconcile_network_map();
+            changed = true;
+        }
+    } else {
+        window.network_map.last_discovery_tick_sec = None;
+    }
+
+    // Schedule passive loopback refreshes on the shared 1s sampler cadence
+    // while at least one map window is visible (never initiates peer dials,
+    // discovery, or OS permission prompts).
+    let interval = window.timings.network_map_refresh.as_secs_f64();
+    let mut next_wake: Option<std::time::Duration> = None;
+    if interval > 0.0 {
+        let last_refresh = *window
+            .network_map
+            .last_passive_refresh_at
+            .get_or_insert(clock);
+        if clock - last_refresh >= interval {
+            window.network_map.last_passive_refresh_at = Some(clock);
+            window.request_passive_connectivity_snapshot();
+            next_wake = Some(window.timings.network_map_refresh);
+        } else {
+            let remaining = (interval - (clock - last_refresh)).max(0.001);
+            next_wake = Some(std::time::Duration::from_secs_f64(remaining));
+        }
+    }
+
+    // Also wake on the earliest remaining TTL expiry so short-lived entries
+    // clear on time even before the next refresh tick.
+    if let Some(min_ttl_ms) = window
+        .network_map
+        .snapshot
+        .discovery_groups
+        .iter()
+        .flat_map(|g| &g.members)
+        .map(|m| m.expires_in_ms)
+        .min()
+    {
+        let ttl_wake = std::time::Duration::from_millis(min_ttl_ms.max(1));
+        next_wake = Some(match next_wake {
+            Some(existing) => existing.min(ttl_wake),
+            None => ttl_wake,
+        });
+    }
+
+    if let Some(delay) = next_wake {
+        tx.wake_after(delay);
+    }
+
+    changed
+}
+
 impl Window {
     /// Whether the network map is currently open in place in the main window.
     pub(crate) fn network_map_open(&self) -> bool {
@@ -294,11 +400,16 @@ impl Window {
     /// Rebuilds the shared passive network map snapshot from existing local state and reconciles
     /// all open network map windows (in-place and detached). Never triggers network work.
     pub(crate) fn reconcile_network_map(&mut self) {
+        let elapsed_ms = self
+            .settings
+            .serving
+            .discovery_elapsed_ms(self.network_map.last_clock);
         let snapshot = NetworkMapSnapshot::from_local(
             &self.model,
             self.settings.serving.passive_connectivity(),
             self.settings.serving.passive_diagnostics_loaded(),
             self.settings.serving.passive_local_discovery(),
+            elapsed_ms,
             &self.network_map.local_group_labels,
         );
         self.network_map.refresh_snapshot(snapshot);
@@ -328,12 +439,13 @@ impl Window {
     /// Reads a fresh passive local loopback serving/connectivity snapshot whenever a network map
     /// opens (zero peer/relay dials, discovery, or prompts).
     fn request_passive_connectivity_snapshot(&mut self) {
+        self.network_map.last_passive_refresh_at = self.network_map.last_clock;
         self.read_passive_serving_diagnostics();
     }
 
     /// Whether a text input inside `target` (search or inline group rename) currently holds
     /// keyboard focus.
-    pub(crate) fn network_map_search_focused(&self, target: &MapTarget) -> bool {
+    pub(crate) fn network_map_text_input_focused(&self, target: &MapTarget) -> bool {
         self.network_map.window(target).is_some_and(|m| {
             m.search.focused
                 || m.group_rename
@@ -520,7 +632,7 @@ impl Window {
         ev: &KeyEvent,
         tx: &mut Tx,
     ) -> bool {
-        if self.network_map_search_focused(target) {
+        if self.network_map_text_input_focused(target) {
             return false;
         }
         match crate::chords::pressed(self.platform, ev) {

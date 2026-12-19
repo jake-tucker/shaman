@@ -90,6 +90,8 @@ pub(crate) struct Timings {
     pub(crate) update_quit_fallback: Duration,
     /// How long a Markdown block's copy button stays in its "Copied" confirmation state before reverting.
     pub(crate) markdown_copy_feedback: Duration,
+    /// How often an open network map passively refreshes local loopback diagnostics (zero peer dials or discovery).
+    pub(crate) network_map_refresh: Duration,
 }
 
 impl Default for Timings {
@@ -101,6 +103,7 @@ impl Default for Timings {
             intervention_arming: shaman_client_model::approval::INTERVENTION_ARMING_DELAY,
             update_quit_fallback: shaman_protocol::update::DESKTOP_WAIT + Duration::from_secs(2),
             markdown_copy_feedback: Duration::from_secs(2),
+            network_map_refresh: Duration::from_secs(1),
         }
     }
 }

@@ -9,9 +9,9 @@ use shaman_client_model::status::StatusRole;
 use shaman_protocol::{LocalDiscoveryStanding, format_elapsed_age};
 
 use super::model::{
-    DiscoveryGroupNode, DiscoveryLabelSource, EvidenceStanding, IncomingPairing, MachineNode,
-    MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
-    OutgoingPairing, THIS_MACHINE_NODE_ID, short_fingerprint,
+    DiscoveryGroupNode, DiscoveryLabelSource, EvidenceStanding, IncomingPairing,
+    MachineDiscoveryAssociation, MachineNode, MapFilter, MapPresentation, MapSelection,
+    NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing, THIS_MACHINE_NODE_ID, short_fingerprint,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
@@ -50,6 +50,53 @@ pub(crate) const MAP_GROUP_RENAME_RESET_KEY: &str = "network-map-group-rename-re
 pub(crate) const DISCOVERY_UNCERTAINTY_SHORT: &str =
     "Per-interface announcements only · does not establish physical LAN membership or active route";
 pub(crate) const DISCOVERY_UNCERTAINTY_DETAIL: &str = "Per-interface discovery only. Does not establish physical LAN membership, reachability, or which path carries work.";
+const DISCOVERY_DENIED_NOTICE: &str = "Local discovery unavailable · turned off or permission denied. Working connections are unaffected.";
+
+fn matching_discovery_groups<'a>(
+    snapshot: &'a NetworkMapSnapshot,
+    query: &str,
+) -> Vec<&'a DiscoveryGroupNode> {
+    snapshot
+        .discovery_groups
+        .iter()
+        .filter(|g| g.matches_query(query))
+        .collect()
+}
+
+fn inspector_machine_discovery_associations(
+    fingerprint: &str,
+    associations: &[MachineDiscoveryAssociation],
+    target: &MapTarget,
+    kit: &Kit,
+) -> Vec<El> {
+    let mut rows: Vec<El> = associations
+        .iter()
+        .map(|assoc| {
+            let gid = assoc.group_id.clone();
+            let t = target.clone();
+            Button::new(format!(
+                "{} · {} · {}",
+                assoc.group_label,
+                assoc.interface_name,
+                format_elapsed_age(assoc.age_ms)
+            ))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                let sel = MapSelection::DiscoveryGroup {
+                    group_id: gid.clone(),
+                };
+                mutate_target(w, &t, tx, |m, snap, _| {
+                    m.select(sel, snap);
+                });
+            })
+            .build(kit)
+            .key(inspector_machine_group_key(fingerprint, &assoc.group_id))
+        })
+        .collect();
+    rows.push(muted_note(DISCOVERY_UNCERTAINTY_DETAIL, kit));
+    rows
+}
 
 pub(crate) fn graph_group_key(group_id: &str) -> String {
     format!("network-map-graph-group-{group_id}")
@@ -682,7 +729,7 @@ fn discovery_groups_strip(
                 .fill(c.layer_01)
                 .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
                 .child(
-                    text("Local discovery unavailable · turned off or permission denied. Working connections are unaffected.")
+                    text(DISCOVERY_DENIED_NOTICE)
                         .font(kit.ty.small)
                         .color(theme::role(kit, StatusRole::Warning))
                         .wrap(),
@@ -690,11 +737,7 @@ fn discovery_groups_strip(
         );
     }
 
-    let matching_groups: Vec<&DiscoveryGroupNode> = snapshot
-        .discovery_groups
-        .iter()
-        .filter(|g| g.matches_query(&map.search.text))
-        .collect();
+    let matching_groups = matching_discovery_groups(snapshot, &map.search.text);
     if matching_groups.is_empty() {
         return None;
     }
@@ -893,18 +936,14 @@ fn list_surface(
                 .fill(c.layer_01)
                 .border(1.0, c.border_base)
                 .child(
-                    text("Local discovery unavailable · turned off or permission denied. Working connections are unaffected.")
+                    text(DISCOVERY_DENIED_NOTICE)
                         .font(kit.ty.small)
                         .color(theme::role(kit, StatusRole::Warning))
                         .wrap(),
                 ),
         );
     } else {
-        let matching_groups: Vec<&DiscoveryGroupNode> = snapshot
-            .discovery_groups
-            .iter()
-            .filter(|g| g.matches_query(&map.search.text))
-            .collect();
+        let matching_groups = matching_discovery_groups(snapshot, &map.search.text);
         if !matching_groups.is_empty() {
             let mut groups_section = col()
                 .key(MAP_LIST_DISCOVERY_KEY)
@@ -1415,34 +1454,14 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
 
                 panel = panel.child(section_label("Local discovery", kit));
                 if !machine.discovery_associations.is_empty() {
-                    for assoc in &machine.discovery_associations {
-                        let gid = assoc.group_id.clone();
-                        let t = target.clone();
-                        panel = panel.child(
-                            Button::new(format!(
-                                "{} · {} · {}",
-                                assoc.group_label,
-                                assoc.interface_name,
-                                format_elapsed_age(assoc.age_ms)
-                            ))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |w: &mut Window, tx: &mut Tx| {
-                                let sel = MapSelection::DiscoveryGroup {
-                                    group_id: gid.clone(),
-                                };
-                                mutate_target(w, &t, tx, |m, snap, _| {
-                                    m.select(sel, snap);
-                                });
-                            })
-                            .build(kit)
-                            .key(inspector_machine_group_key(
-                                &machine.fingerprint,
-                                &assoc.group_id,
-                            )),
-                        );
+                    for el in inspector_machine_discovery_associations(
+                        &machine.fingerprint,
+                        &machine.discovery_associations,
+                        target,
+                        kit,
+                    ) {
+                        panel = panel.child(el);
                     }
-                    panel = panel.child(muted_note(DISCOVERY_UNCERTAINTY_DETAIL, kit));
                 } else if snapshot.discovery_standing == LocalDiscoveryStanding::DeniedOrDisabled {
                     panel = panel.child(muted_note(
                         "Local discovery is turned off or permission was denied.",
@@ -1547,34 +1566,14 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     && !machine.discovery_associations.is_empty()
                 {
                     panel = panel.child(section_label("Local discovery", kit));
-                    for assoc in &machine.discovery_associations {
-                        let gid = assoc.group_id.clone();
-                        let t = target.clone();
-                        panel = panel.child(
-                            Button::new(format!(
-                                "{} · {} · {}",
-                                assoc.group_label,
-                                assoc.interface_name,
-                                format_elapsed_age(assoc.age_ms)
-                            ))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |w: &mut Window, tx: &mut Tx| {
-                                let sel = MapSelection::DiscoveryGroup {
-                                    group_id: gid.clone(),
-                                };
-                                mutate_target(w, &t, tx, |m, snap, _| {
-                                    m.select(sel, snap);
-                                });
-                            })
-                            .build(kit)
-                            .key(inspector_machine_group_key(
-                                &out.fingerprint,
-                                &assoc.group_id,
-                            )),
-                        );
+                    for el in inspector_machine_discovery_associations(
+                        &out.fingerprint,
+                        &machine.discovery_associations,
+                        target,
+                        kit,
+                    ) {
+                        panel = panel.child(el);
                     }
-                    panel = panel.child(muted_note(DISCOVERY_UNCERTAINTY_DETAIL, kit));
                 }
 
                 panel = panel.child(section_label("Saved ways (not live connections)", kit));

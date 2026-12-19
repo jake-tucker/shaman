@@ -23,12 +23,12 @@ use shaman_client_model::{
     status::StatusRole,
 };
 use shaman_protocol::{
-    LocalDiscoverySnapshot, Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus,
-    ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, Remote, RemoteConnectivitySnapshot,
+    RemoteHealth, RemoteStatus, ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
-use crate::run::own::{OwnRequest, ProviderFailure};
+use crate::run::own::{OwnRequest, PassiveStandingUpdate, ProviderFailure};
 use crate::theme;
 use crate::window::Window;
 
@@ -95,9 +95,16 @@ pub(crate) struct ServingView {
     /// Passive snapshot of accepted, current per-interface local discovery
     /// groups on this observer (`#1286`).
     local_discovery: LocalDiscoverySnapshot,
-    /// Latest passive diagnostics request ID applied so late out-of-order
+    /// Monotonic UI clock (`f64` seconds) when `local_discovery` was last
+    /// received, used to advance displayed ages and expire stale entries while
+    /// the network map stays open (`#1286`).
+    discovery_received_at_clock: Option<f64>,
+    /// Latest passive standing/discovery request ID applied so late out-of-order
     /// loopback replies are rejected cleanly (`#1286`).
-    latest_passive_request_id: u64,
+    latest_standing_request_id: u64,
+    /// Latest passive connectivity request ID applied, fenced independently of
+    /// standing reads so explicit connectivity checks are never dropped (`#1286`).
+    latest_connectivity_request_id: u64,
     /// Whether passive loopback serving diagnostics have been read at least once
     /// during this connection.
     passive_diagnostics_loaded: bool,
@@ -113,7 +120,9 @@ impl ServingView {
             next_request_id: self.next_request_id,
             connectivity: std::mem::take(&mut self.connectivity),
             local_discovery: std::mem::take(&mut self.local_discovery),
-            latest_passive_request_id: self.latest_passive_request_id,
+            discovery_received_at_clock: self.discovery_received_at_clock,
+            latest_standing_request_id: self.latest_standing_request_id,
+            latest_connectivity_request_id: self.latest_connectivity_request_id,
             passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
@@ -130,7 +139,9 @@ impl ServingView {
     pub(crate) fn reset_passive_connectivity(&mut self) {
         self.connectivity.clear();
         self.local_discovery = LocalDiscoverySnapshot::default();
-        self.latest_passive_request_id = 0;
+        self.discovery_received_at_clock = None;
+        self.latest_standing_request_id = 0;
+        self.latest_connectivity_request_id = 0;
         self.passive_diagnostics_loaded = false;
     }
 
@@ -144,6 +155,21 @@ impl ServingView {
         &self.local_discovery
     }
 
+    /// Stamps the UI clock for the current `local_discovery` snapshot if not
+    /// already stamped, and returns milliseconds elapsed since receipt.
+    pub(crate) fn stamp_and_discovery_elapsed_ms(&mut self, clock: f64) -> u64 {
+        let received = *self.discovery_received_at_clock.get_or_insert(clock);
+        ((clock - received).max(0.0) * 1000.0) as u64
+    }
+
+    /// Milliseconds elapsed since `local_discovery` was received at `clock`.
+    pub(crate) fn discovery_elapsed_ms(&self, clock: Option<f64>) -> u64 {
+        match (clock, self.discovery_received_at_clock) {
+            (Some(now), Some(received)) => ((now - received).max(0.0) * 1000.0) as u64,
+            _ => 0,
+        }
+    }
+
     /// Whether passive loopback serving diagnostics have been received at least once.
     pub(crate) fn passive_diagnostics_loaded(&self) -> bool {
         self.passive_diagnostics_loaded
@@ -152,6 +178,7 @@ impl ServingView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn set_local_discovery_for_test(&mut self, snapshot: LocalDiscoverySnapshot) {
         self.local_discovery = snapshot;
+        self.discovery_received_at_clock = None;
         self.passive_diagnostics_loaded = true;
     }
 
@@ -189,38 +216,79 @@ impl Window {
     }
 
     /// Applies a passive loopback serving/connectivity snapshot answer,
-    /// rejecting late out-of-order replies and older discovery browse
-    /// generations (`#1286`).
+    /// fencing standing/discovery updates independently from connectivity
+    /// updates, rejecting older discovery browse generations, and immediately
+    /// withdrawing stale local discovery associations on a failed refresh
+    /// (`#1286`).
     pub(crate) fn land_passive_serving_diagnostics(
         &mut self,
-        request_id: u64,
-        standing: Option<shaman_protocol::ServingStanding>,
+        standing_request_id: Option<u64>,
+        connectivity_request_id: Option<u64>,
+        standing: PassiveStandingUpdate,
         connectivity: Vec<RemoteConnectivitySnapshot>,
     ) {
-        if request_id != 0 && request_id < self.settings.serving.latest_passive_request_id {
-            return;
-        }
-        if request_id > self.settings.serving.latest_passive_request_id {
-            self.settings.serving.latest_passive_request_id = request_id;
-        }
-        if let Some(standing) = standing {
-            self.settings.serving.udp_listener = standing.udp_listener;
-            self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
-            let incoming_gen = standing.local_discovery.browse_generation;
-            let current_gen = self.settings.serving.local_discovery.browse_generation;
-            if incoming_gen >= current_gen {
-                self.settings.serving.local_discovery = standing.local_discovery;
+        let mut changed = false;
+
+        let apply_standing = match standing_request_id {
+            Some(id) if id < self.settings.serving.latest_standing_request_id => false,
+            Some(id) => {
+                self.settings.serving.latest_standing_request_id = id;
+                true
+            }
+            None => true,
+        };
+        if apply_standing {
+            match standing {
+                PassiveStandingUpdate::Unchanged => {}
+                PassiveStandingUpdate::Loaded(standing) => {
+                    self.settings.serving.udp_listener = standing.udp_listener;
+                    self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
+                    let incoming_gen = standing.local_discovery.browse_generation;
+                    let current_gen = self.settings.serving.local_discovery.browse_generation;
+                    if incoming_gen >= current_gen {
+                        self.settings.serving.local_discovery = standing.local_discovery;
+                        self.settings.serving.discovery_received_at_clock =
+                            self.network_map.last_clock();
+                    }
+                    changed = true;
+                }
+                PassiveStandingUpdate::Failed => {
+                    // Immediately withdraw stale local discovery associations on a
+                    // failed passive refresh while keeping `browse_generation` so
+                    // late older-generation replies stay rejected.
+                    self.settings.serving.local_discovery.standing =
+                        LocalDiscoveryStanding::Unavailable;
+                    self.settings.serving.local_discovery.groups.clear();
+                    self.settings.serving.discovery_received_at_clock =
+                        self.network_map.last_clock();
+                    changed = true;
+                }
             }
         }
-        self.settings.serving.connectivity.clear();
-        for snapshot in connectivity {
-            self.settings
-                .serving
-                .connectivity
-                .insert(snapshot.remote.clone(), snapshot);
+
+        let apply_connectivity = match connectivity_request_id {
+            Some(id) if id < self.settings.serving.latest_connectivity_request_id => false,
+            Some(id) => {
+                self.settings.serving.latest_connectivity_request_id = id;
+                true
+            }
+            None => true,
+        };
+        if apply_connectivity {
+            self.settings.serving.connectivity.clear();
+            for snapshot in connectivity {
+                self.settings
+                    .serving
+                    .connectivity
+                    .insert(snapshot.remote.clone(), snapshot);
+            }
+            self.settings.serving.passive_diagnostics_loaded = true;
+            changed = true;
         }
-        self.settings.serving.passive_diagnostics_loaded = true;
-        self.reconcile_network_map();
+
+        if changed {
+            self.reconcile_network_map();
+        }
     }
 
     /// Toggles the passive details panel for paired remote `name` without

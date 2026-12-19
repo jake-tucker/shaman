@@ -49,6 +49,19 @@ pub enum OwnRequest {
     },
 }
 
+/// Standing half of a passive loopback diagnostics answer, separating
+/// "standing was not requested" (e.g. post-connectivity-check refresh) from
+/// "standing refresh failed" (which withdraws stale discovery groups; `#1286`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PassiveStandingUpdate {
+    /// Standing was not requested by this update; preserve existing standing/discovery.
+    Unchanged,
+    /// Passive loopback standing read succeeded.
+    Loaded(ServingStanding),
+    /// Passive loopback standing refresh failed; withdraw stale local discovery associations.
+    Failed,
+}
+
 /// What one of the window's own requests answered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
@@ -68,8 +81,11 @@ pub enum OwnAnswer {
         result: Result<RemoteHealth, ProviderFailure>,
     },
     PassiveServingDiagnosticsRead {
-        request_id: u64,
-        standing: Option<ServingStanding>,
+        /// Request ID fencing passive standing/discovery updates (`None` when standing is `Unchanged`).
+        standing_request_id: Option<u64>,
+        /// Request ID fencing passive connectivity updates (`None` for fresh post-check follow-ups).
+        connectivity_request_id: Option<u64>,
+        standing: PassiveStandingUpdate,
         connectivity: Vec<RemoteConnectivitySnapshot>,
     },
 }
@@ -272,21 +288,26 @@ pub(crate) fn carry_out(
                 });
                 if let Ok(connectivity) = administration.remote_connectivity().await {
                     let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
-                        request_id,
-                        standing: None,
+                        standing_request_id: None,
+                        connectivity_request_id: None,
+                        standing: PassiveStandingUpdate::Unchanged,
                         connectivity,
                     });
                 }
             }
             OwnRequest::ReadPassiveServingDiagnostics { request_id } => {
-                let standing = administration.serving_standing().await.ok();
+                let standing = match administration.serving_standing().await {
+                    Ok(standing) => PassiveStandingUpdate::Loaded(standing),
+                    Err(_) => PassiveStandingUpdate::Failed,
+                };
                 let connectivity = administration
                     .remote_connectivity()
                     .await
                     .ok()
                     .unwrap_or_default();
                 let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
-                    request_id,
+                    standing_request_id: Some(request_id),
+                    connectivity_request_id: Some(request_id),
                     standing,
                     connectivity,
                 });

@@ -113,7 +113,10 @@ fn access_from_grant(grant: Option<PeerGrant>) -> AccessStanding {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OutgoingConnectivity {
     /// An already-recorded passive local observation reported a live connection.
-    Connected { path_summary: String },
+    Connected {
+        path_summary: String,
+        is_relay: bool,
+    },
     /// Observed passively via loopback with no open connection currently active.
     Idle,
     /// Paired locally, but no passive connectivity observation has been received yet.
@@ -139,7 +142,7 @@ impl OutgoingConnectivity {
 
     pub(crate) fn short_label(&self) -> String {
         match self {
-            Self::Connected { path_summary } => format!("Connected · {path_summary}"),
+            Self::Connected { path_summary, .. } => format!("Connected · {path_summary}"),
             Self::Idle => "Idle".to_owned(),
             Self::Unknown => "Not yet observed".to_owned(),
             Self::Unavailable => "Unavailable".to_owned(),
@@ -151,7 +154,7 @@ impl OutgoingConnectivity {
 
     pub(crate) fn detail_label(&self, alias: &str) -> String {
         match self {
-            Self::Connected { path_summary } => format!("Connected · {path_summary}"),
+            Self::Connected { path_summary, .. } => format!("Connected · {path_summary}"),
             Self::Idle => {
                 "Idle · no open connection observed (saved ways do not prove a live connection)"
                     .to_owned()
@@ -533,6 +536,16 @@ pub(crate) struct LocalMachineNode {
     pub(crate) selected_remote: Option<String>,
 }
 
+/// Bundled passive local evidence passed into [`NetworkMapSnapshot::from_parts`].
+pub(crate) struct LocalNetworkEvidence<'a> {
+    pub(crate) passive_connectivity: &'a HashMap<String, RemoteConnectivitySnapshot>,
+    pub(crate) passive_loaded: bool,
+    pub(crate) standing: EvidenceStanding,
+    pub(crate) local_discovery: &'a LocalDiscoverySnapshot,
+    pub(crate) discovery_elapsed_ms: u64,
+    pub(crate) local_group_labels: &'a HashMap<String, String>,
+}
+
 /// Coherent local snapshot of this machine's pairings, read passively from existing state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NetworkMapSnapshot {
@@ -551,11 +564,12 @@ impl NetworkMapSnapshot {
         passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
         passive_loaded: bool,
         local_discovery: &LocalDiscoverySnapshot,
+        discovery_elapsed_ms: u64,
         local_group_labels: &HashMap<String, String>,
     ) -> Self {
         let remotes_heard = model.remotes().heard();
         let peers_heard = model.peers_heard();
-        let evidence = match (remotes_heard, peers_heard) {
+        let standing = match (remotes_heard, peers_heard) {
             (true, true) => EvidenceStanding::Complete,
             (false, false) => EvidenceStanding::Unavailable,
             _ => EvidenceStanding::Partial {
@@ -572,26 +586,26 @@ impl NetworkMapSnapshot {
             selected_remote,
             model.remotes().listed(),
             model.peers(),
-            passive_connectivity,
-            passive_loaded,
-            evidence,
-            local_discovery,
-            local_group_labels,
+            LocalNetworkEvidence {
+                passive_connectivity,
+                passive_loaded,
+                standing,
+                local_discovery,
+                discovery_elapsed_ms,
+                local_group_labels,
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         own_fingerprint: Option<String>,
         selected_remote: Option<String>,
         remotes: &[Remote],
         peers: &[Peer],
-        passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
-        passive_loaded: bool,
-        evidence: EvidenceStanding,
-        local_discovery: &LocalDiscoverySnapshot,
-        local_group_labels: &HashMap<String, String>,
+        evidence: LocalNetworkEvidence<'_>,
     ) -> Self {
+        let passive_connectivity = evidence.passive_connectivity;
+        let passive_loaded = evidence.passive_loaded;
         let mut by_fp: BTreeMap<String, (Vec<&Remote>, Vec<&Peer>)> = BTreeMap::new();
         for remote in remotes {
             by_fp
@@ -696,8 +710,12 @@ impl NetworkMapSnapshot {
                 .then_with(|| a.fingerprint.cmp(&b.fingerprint))
         });
 
-        let discovery_groups =
-            build_discovery_groups(&mut machines, local_discovery, local_group_labels);
+        let discovery_groups = build_discovery_groups(
+            &mut machines,
+            evidence.local_discovery,
+            evidence.discovery_elapsed_ms,
+            evidence.local_group_labels,
+        );
 
         Self {
             this_machine: LocalMachineNode {
@@ -705,9 +723,9 @@ impl NetworkMapSnapshot {
                 selected_remote,
             },
             machines,
-            evidence,
-            discovery_standing: local_discovery.standing,
-            discovery_browse_generation: local_discovery.browse_generation,
+            evidence: evidence.standing,
+            discovery_standing: evidence.local_discovery.standing,
+            discovery_browse_generation: evidence.local_discovery.browse_generation,
             discovery_groups,
         }
     }
@@ -758,11 +776,13 @@ fn outgoing_connectivity(
         if let Some(path) = obs.selected_work_path {
             return OutgoingConnectivity::Connected {
                 path_summary: path.label().to_owned(),
+                is_relay: path.is_relay(),
             };
         }
         if let Some(first) = obs.connections.first() {
             return OutgoingConnectivity::Connected {
                 path_summary: first.path.label().to_owned(),
+                is_relay: first.path.is_relay(),
             };
         }
         return OutgoingConnectivity::Idle;
@@ -796,11 +816,13 @@ fn format_peer_active_path(path: &PeerActivePath) -> String {
 }
 
 /// Builds independent per-interface local discovery groups from `local_discovery`
-/// for paired identities present in `machines`, attaching all supported associations
-/// onto each single `MachineNode` (`#1286`).
+/// for paired identities present in `machines`, advancing ages by `elapsed_ms`,
+/// pruning expired associations (`elapsed_ms >= expires_in_ms`), and attaching
+/// all supported associations onto each single `MachineNode` (`#1286`).
 fn build_discovery_groups(
     machines: &mut [MachineNode],
     local_discovery: &LocalDiscoverySnapshot,
+    elapsed_ms: u64,
     local_group_labels: &HashMap<String, String>,
 ) -> Vec<DiscoveryGroupNode> {
     if local_discovery.standing != LocalDiscoveryStanding::Active {
@@ -811,15 +833,19 @@ fn build_discovery_groups(
         .iter()
         .map(|m| {
             let active_out = m.outgoing.iter().find_map(|o| match &o.connectivity {
-                OutgoingConnectivity::Connected { path_summary } => Some(path_summary.clone()),
+                OutgoingConnectivity::Connected {
+                    path_summary,
+                    is_relay,
+                } => Some((path_summary.clone(), *is_relay)),
                 _ => None,
             });
-            let uses_relay = active_out
-                .as_deref()
-                .is_some_and(|summary| summary.contains("Relay"));
+            let (path_summary, uses_relay) = match active_out {
+                Some((summary, is_relay)) => (Some(summary), is_relay),
+                None => (None, false),
+            };
             (
                 m.fingerprint.clone(),
-                (m.primary_name.clone(), active_out, uses_relay),
+                (m.primary_name.clone(), path_summary, uses_relay),
             )
         })
         .collect();
@@ -830,6 +856,9 @@ fn build_discovery_groups(
     for raw in &local_discovery.groups {
         let mut members = Vec::new();
         for assoc in &raw.associations {
+            if elapsed_ms >= assoc.expires_in_ms {
+                continue;
+            }
             let Some((primary_name, active_outgoing_path, uses_relay)) =
                 machine_lookup.get(&assoc.fingerprint)
             else {
@@ -839,8 +868,8 @@ fn build_discovery_groups(
             members.push(DiscoveryGroupMember {
                 fingerprint: assoc.fingerprint.clone(),
                 primary_name: primary_name.clone(),
-                age_ms: assoc.age_ms,
-                expires_in_ms: assoc.expires_in_ms,
+                age_ms: assoc.age_ms.saturating_add(elapsed_ms),
+                expires_in_ms: assoc.expires_in_ms.saturating_sub(elapsed_ms),
                 active_outgoing_path: active_outgoing_path.clone(),
                 uses_relay: *uses_relay,
             });

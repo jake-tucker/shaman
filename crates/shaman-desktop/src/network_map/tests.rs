@@ -17,7 +17,10 @@ use super::model::{
 };
 use super::{MapTarget, NETWORK_MAP_BUTTON_KEY, detached_layout, view};
 use crate::platform::Platform;
-use crate::run::{Ask, own::OwnRequest};
+use crate::run::{
+    Ask,
+    own::{OwnRequest, PassiveStandingUpdate},
+};
 use crate::testing::{Opening, asked, land, press, running, server};
 use crate::theme::{self, Form};
 
@@ -198,7 +201,12 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
     rt.update(|w, tx| {
         w.open_settings(tx);
         w.settings.group = SettingGroup::Orchestration;
-        w.land_passive_serving_diagnostics(1, None, Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Unchanged,
+            Vec::new(),
+        );
     });
     rt.frame(1.0 / 60.0);
     let _ = asked(&mut replies);
@@ -375,7 +383,12 @@ fn groups_by_full_identity_keeps_opposite_directions_independent_and_distinguish
         remote_carrier: None,
     });
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(1, None, vec![connected_obs]);
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Unchanged,
+            vec![connected_obs],
+        );
     });
     rt.frame(1.0 / 60.0);
 
@@ -383,7 +396,8 @@ fn groups_by_full_identity_keeps_opposite_directions_independent_and_distinguish
     assert_eq!(
         snap.outgoing(STUDIO_FP, "Studio").unwrap().connectivity,
         OutgoingConnectivity::Connected {
-            path_summary: "Direct · QUIC".to_owned()
+            path_summary: "Direct · QUIC".to_owned(),
+            is_relay: false,
         }
     );
     let replaced = snap
@@ -440,7 +454,12 @@ fn distinguishes_unavailable_evidence_empty_pairings_idle_and_paused() {
         server(ManagedEvent::Remotes(vec![idle, unavailable, paused])),
     );
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(1, None, Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Unchanged,
+            Vec::new(),
+        );
     });
     rt.frame(1.0 / 60.0);
 
@@ -558,7 +577,12 @@ fn separate_window_keeps_independent_navigation_selection_viewport_and_presentat
     let (mut rt, mut replies) = attach_with_pairings(vec![studio], vec![pocket]);
 
     rt.update(|w, tx| {
-        w.land_passive_serving_diagnostics(1, None, Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Unchanged,
+            Vec::new(),
+        );
         w.open_network_map(tx);
     });
     rt.frame(1.0 / 60.0);
@@ -814,7 +838,12 @@ fn reopening_map_refreshes_passive_snapshot_and_reconnect_clears_stale_connected
     };
     connected_obs.selected_work_path = Some(ServingPathKind::DirectQuic);
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(1, None, vec![connected_obs]);
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Unchanged,
+            vec![connected_obs],
+        );
     });
     assert_eq!(
         rt.state
@@ -824,7 +853,8 @@ fn reopening_map_refreshes_passive_snapshot_and_reconnect_clears_stale_connected
             .unwrap()
             .connectivity,
         OutgoingConnectivity::Connected {
-            path_summary: "Direct · QUIC".to_owned()
+            path_summary: "Direct · QUIC".to_owned(),
+            is_relay: false,
         }
     );
 
@@ -838,7 +868,12 @@ fn reopening_map_refreshes_passive_snapshot_and_reconnect_clears_stale_connected
     assert_only_passive_local_reads(&asks);
 
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(2, None, Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Unchanged,
+            Vec::new(),
+        );
     });
     assert_eq!(
         rt.state
@@ -1024,8 +1059,9 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
-            1,
-            Some(standing_with_discovery(discovery)),
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(discovery)),
             vec![relay_obs],
         );
     });
@@ -1040,7 +1076,8 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
     assert_eq!(
         studio_node.outgoing[0].connectivity,
         OutgoingConnectivity::Connected {
-            path_summary: "Relay · QUIC".to_owned()
+            path_summary: "Relay · QUIC".to_owned(),
+            is_relay: true,
         }
     );
 
@@ -1180,7 +1217,12 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
         ],
     };
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(1, Some(standing_with_discovery(discovery)), Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(discovery)),
+            Vec::new(),
+        );
     });
     rt.frame(1.0 / 60.0);
 
@@ -1288,8 +1330,9 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
-            2,
-            Some(standing_with_discovery(initial.clone())),
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(initial.clone())),
             Vec::new(),
         );
         w.set_network_map_group_label("lan:1:4".to_owned(), "Desk dock".to_owned());
@@ -1308,8 +1351,9 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
-            1,
-            Some(standing_with_discovery(late_empty)),
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(late_empty)),
             Vec::new(),
         );
     });
@@ -1324,7 +1368,12 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
         groups: vec![initial.groups[1].clone()],
     };
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(3, Some(standing_with_discovery(only_wifi)), Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(3),
+            Some(3),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(only_wifi)),
+            Vec::new(),
+        );
     });
     rt.frame(1.0 / 60.0);
     let snap = rt.state.network_map.snapshot();
@@ -1349,8 +1398,9 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
     };
     rt.update(|w, _| {
         w.land_passive_serving_diagnostics(
-            4,
-            Some(standing_with_discovery(after_wake)),
+            Some(4),
+            Some(4),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(after_wake)),
             Vec::new(),
         );
     });
@@ -1359,7 +1409,12 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
 
     // Late observation from older browse_generation 1 is rejected even with higher request_id.
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(5, Some(standing_with_discovery(initial)), Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(5),
+            Some(5),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(initial)),
+            Vec::new(),
+        );
     });
     rt.frame(1.0 / 60.0);
     assert!(
@@ -1374,7 +1429,12 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
         groups: Vec::new(),
     };
     rt.update(|w, _| {
-        w.land_passive_serving_diagnostics(6, Some(standing_with_discovery(denied)), Vec::new());
+        w.land_passive_serving_diagnostics(
+            Some(6),
+            Some(6),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(denied)),
+            Vec::new(),
+        );
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.find(view::MAP_DISCOVERY_DENIED_KEY).is_some());
@@ -1398,4 +1458,217 @@ fn local_discovery_scenes_render_cleanly_on_mac_windows_and_linux() {
             assert!(rt.find(view::MAP_LIST_DISCOVERY_KEY).is_some());
         }
     }
+}
+
+#[test]
+fn open_map_expires_local_discovery_groups_advances_age_and_refreshes_passively_only_while_open() {
+    let studio = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
+
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let initial_asks = asked(&mut replies);
+    assert_eq!(initial_asks.len(), 1);
+    assert_only_passive_local_reads(&initial_asks);
+
+    let short_ttl = LocalDiscoverySnapshot {
+        standing: LocalDiscoveryStanding::Active,
+        browse_generation: 1,
+        groups: vec![LocalDiscoveryInterfaceGroup {
+            interface_index: 4,
+            interface_name: "en0".to_owned(),
+            interface_description: Some("Ethernet".to_owned()),
+            wifi_name: None,
+            browse_generation: 1,
+            freshest_age_ms: 2_000,
+            associations: vec![LocalDiscoveryAssociation {
+                fingerprint: STUDIO_FP.to_owned(),
+                remote_name: "Studio".to_owned(),
+                age_ms: 2_000,
+                expires_in_ms: 4_000,
+            }],
+        }],
+    };
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(short_ttl.clone())),
+            Vec::new(),
+        );
+        w.set_network_map_group_label("lan:1:4".to_owned(), "Desk switch".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, &view::graph_group_key("lan:1:4"));
+    let _ = asked(&mut replies);
+
+    // Advance 1.1s while the map stays open: displayed age advances (2s -> 3s) and
+    // one passive loopback refresh is scheduled (still zero probes/dials/discovery).
+    rt.frame(1.1);
+    let strip_text = collect_all_text(&rt, view::MAP_DISCOVERY_GROUPS_KEY);
+    assert!(
+        strip_text.contains("3s ago"),
+        "age should advance: {strip_text}"
+    );
+    let tick_asks = asked(&mut replies);
+    assert_eq!(tick_asks.len(), 1);
+    assert_only_passive_local_reads(&tick_asks);
+
+    // Advance another 3.2s (past expires_in_ms = 4_000ms) with no new server reply:
+    // expired group clears automatically, selection falls back with notice, and custom label is pruned.
+    rt.frame(3.2);
+    assert!(
+        rt.state.network_map.snapshot().discovery_groups.is_empty(),
+        "expired discovery group must clear while map stays open"
+    );
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::ThisMachine
+    );
+    assert!(rt.find(view::MAP_NOTICE_KEY).is_some());
+    let _ = asked(&mut replies);
+
+    // If a fresh snapshot later arrives for the same interface, the pruned custom label must NOT return.
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(short_ttl)),
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovery_group("lan:1:4")
+            .unwrap()
+            .display_label,
+        "Ethernet",
+        "pruned custom label must not resurrect after expiry"
+    );
+
+    // Close the map and advance 2s: zero passive refreshes while map is closed.
+    press(&mut rt, view::MAP_CLOSE_KEY);
+    let _ = asked(&mut replies);
+    rt.frame(2.0);
+    assert!(
+        asked(&mut replies).is_empty(),
+        "closed network map must not schedule passive refreshes"
+    );
+}
+
+#[test]
+fn failed_passive_standing_refresh_withdraws_groups_while_connectivity_check_followup_preserves_them_and_is_not_dropped()
+ {
+    let studio = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let _ = asked(&mut replies);
+
+    let discovery = LocalDiscoverySnapshot {
+        standing: LocalDiscoveryStanding::Active,
+        browse_generation: 2,
+        groups: vec![LocalDiscoveryInterfaceGroup {
+            interface_index: 4,
+            interface_name: "en0".to_owned(),
+            interface_description: Some("Ethernet".to_owned()),
+            wifi_name: None,
+            browse_generation: 2,
+            freshest_age_ms: 1_000,
+            associations: vec![LocalDiscoveryAssociation {
+                fingerprint: STUDIO_FP.to_owned(),
+                remote_name: "Studio".to_owned(),
+                age_ms: 1_000,
+                expires_in_ms: 60_000,
+            }],
+        }],
+    };
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(discovery)),
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.network_map.snapshot().discovery_groups.len(), 1);
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .unwrap()
+            .connectivity,
+        OutgoingConnectivity::Idle
+    );
+
+    // An explicit connectivity check finishes AFTER map open (Unchanged standing, None request_id):
+    // must NOT be dropped by request_id 2 AND must preserve existing local discovery groups.
+    let checked_obs = RemoteConnectivitySnapshot {
+        remote: "Studio".to_owned(),
+        selected_work_path: Some(ServingPathKind::DirectQuic),
+        connections: vec![ActiveConnectionDetail {
+            path: ServingPathKind::DirectQuic,
+            connections: 1,
+            carrying_selected_work: true,
+            this_device_carrier: None,
+            remote_carrier: None,
+        }],
+        ..Default::default()
+    };
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            None,
+            None,
+            PassiveStandingUpdate::Unchanged,
+            vec![checked_obs],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let snap = rt.state.network_map.snapshot();
+    assert_eq!(
+        snap.outgoing(STUDIO_FP, "Studio").unwrap().connectivity,
+        OutgoingConnectivity::Connected {
+            path_summary: "Direct · QUIC".to_owned(),
+            is_relay: false,
+        }
+    );
+    assert_eq!(
+        snap.discovery_groups.len(),
+        1,
+        "connectivity-check followup must preserve existing discovery groups"
+    );
+
+    // A failed passive standing refresh immediately withdraws stale local discovery groups.
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(3),
+            Some(3),
+            PassiveStandingUpdate::Failed,
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let snap = rt.state.network_map.snapshot();
+    assert_eq!(snap.discovery_standing, LocalDiscoveryStanding::Unavailable);
+    assert!(
+        snap.discovery_groups.is_empty(),
+        "failed passive refresh must withdraw stale discovery groups immediately"
+    );
 }

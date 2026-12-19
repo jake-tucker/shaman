@@ -678,6 +678,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let notification_permission = window.poll_notification_permission();
     let issues = window.poll_issues(tx);
     let work = window.poll_work(tx);
+    let netmap = crate::network_map::poll(window, clock, tx);
     let mut focus = sync_focus(window, tx);
     focus |= crate::restricted::poll(window, tx);
     window.speak_announcements(tx);
@@ -700,6 +701,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || notification_permission
         || issues
         || work
+        || netmap
         || focus
 }
 

@@ -6384,7 +6384,12 @@ fn pose_network_map_discovery(
         ],
     };
     w.settings.serving.set_local_discovery_for_test(discovery);
-    w.land_passive_serving_diagnostics(1, None, vec![relay_obs]);
+    w.land_passive_serving_diagnostics(
+        None,
+        Some(1),
+        crate::run::own::PassiveStandingUpdate::Unchanged,
+        vec![relay_obs],
+    );
     w.pose_network_map(
         crate::network_map::model::MapSelection::DiscoveryGroup {
             group_id: "lan:1:4".to_owned(),
