@@ -1,11 +1,109 @@
 //! Mixed load on the phase 3 TLS proxy and release relay.
 use super::*;
-use shaman_quic::packet::shared::Port;
+use shaman_pairing::relay::PacketPort;
+use shaman_quic::packet::shared::{Port, RelayPort};
+use std::{
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    task::{Context as TaskContext, Poll},
+};
+
+// The last caller-only pair keeps its association, tunnel and socket. Hold
+// back a previously unseen one-byte marker until the next full validation.
+pub(super) const ROTATING: usize = 253;
+
+#[derive(Default)]
+pub(super) struct Rotation {
+    serial: AtomicU64,
+    held: std::sync::Mutex<Option<(SocketAddr, Vec<u8>)>>,
+    validated: tokio::sync::Notify,
+    fresh_send: AtomicBool,
+    fresh_receive: AtomicBool,
+}
+
+struct RotatingPort {
+    port: RelayPort,
+    rotation: Arc<Rotation>,
+}
+
+impl PacketPort for RotatingPort {
+    fn bind_route(&mut self, route: [u8; 11]) -> bool {
+        self.port.bind_route(route)
+    }
+
+    fn poll_before_expiry(&self, serial: u64) -> bool {
+        self.rotation.serial.store(serial, Ordering::Relaxed);
+        serial == 1 && self.rotation.held.lock().unwrap().is_some()
+    }
+
+    fn reflected(&self, observed: SocketAddr) {
+        self.port.reflected(observed);
+        if self.rotation.serial.load(Ordering::Relaxed) == 2 {
+            self.rotation.validated.notify_one();
+        }
+    }
+
+    fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
+        if wire[0] == 0x10 && wire.len() == 33 {
+            *self.rotation.held.lock().unwrap() = Some((to, wire.to_vec()));
+            return true;
+        }
+        let sent = self.port.send(to, wire);
+        if sent && wire[0] == 0x10 && self.rotation.serial.load(Ordering::Relaxed) == 2 {
+            self.rotation.fresh_send.store(true, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    fn poll_recv(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
+        let packet = self.port.poll_recv(cx);
+        if matches!(&packet, Poll::Ready(Some((_, wire))) if wire[0] == 0x10)
+            && self.rotation.serial.load(Ordering::Relaxed) == 2
+        {
+            self.rotation.fresh_receive.store(true, Ordering::Relaxed);
+        }
+        packet
+    }
+}
+
+impl Rotation {
+    pub(super) async fn rotate(&self, leg: &PacketLeg, socket: &std::net::UdpSocket) -> Result<()> {
+        let before = leg.recovery();
+        ensure!(self.serial.load(Ordering::Relaxed) == 1);
+        ensure!(leg.try_send(&[0xff]));
+        // Control rejects a repeated serial or a reused directional key.
+        // The new grant also needs a full-sized round trip before data.
+        self.validated.notified().await;
+        ensure!(self.serial.load(Ordering::Relaxed) == 2);
+        ensure!(leg.recovery() == before);
+        let (to, stale) = self
+            .held
+            .lock()
+            .unwrap()
+            .take()
+            .context("missing delayed marker")?;
+        // Release from the very same source tuple, bypassing the local
+        // route fence. The peer rejects any non-workload marker in round_trip.
+        ensure!(socket.send_to(&stale, to)? == stale.len());
+        Ok(())
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        ensure!(
+            self.fresh_send.load(Ordering::Relaxed) && self.fresh_receive.load(Ordering::Relaxed),
+            "no bidirectional UDP after rekey"
+        );
+        Ok(())
+    }
+}
 
 type Pair = (PacketLeg, PacketLeg);
 type Cut = tokio::sync::oneshot::Sender<()>;
 
-pub(super) async fn activate(legs: &mut [Pair], port: &Port) -> Result<()> {
+pub(super) async fn activate(
+    legs: &mut [Pair],
+    port: &Port,
+    rotation: &Arc<Rotation>,
+) -> Result<()> {
     // Bound concurrent echo requests on the shared socket. Pair zero
     // starts with UDP on both legs and loses both tunnels during load.
     for (batch, group) in legs.chunks_mut(8).enumerate() {
@@ -17,10 +115,17 @@ pub(super) async fn activate(legs: &mut [Pair], port: &Port) -> Result<()> {
                     let i = batch * 8 + offset;
                     for (leg, bit) in [(&*a, 1), (&*b, 2)] {
                         if i == 0 || i & bit != 0 {
+                            let port = port.relay_port()?;
+                            let observed: Box<dyn PacketPort> = if i == ROTATING {
+                                Box::new(RotatingPort {
+                                    port,
+                                    rotation: rotation.clone(),
+                                })
+                            } else {
+                                Box::new(port)
+                            };
                             ensure!(
-                                leg.carrier()
-                                    .replace(Some(Box::new(port.relay_port()?)))
-                                    .await,
+                                leg.carrier().replace(Some(observed)).await,
                                 "UDP validation at pair {i}"
                             );
                         }

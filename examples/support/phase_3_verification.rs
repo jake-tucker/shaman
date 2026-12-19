@@ -828,13 +828,12 @@ pub async fn run(
     .map_err(proof)?;
     let mut sockets = shaman_quic::packet::shared::SharedSockets::default();
     let mut socket_owner = None;
+    let mut delayed = None;
+    let rotation = Arc::new(mixed::Rotation::default());
     if let Some(dest) = destination {
-        let opened = sockets.open(
-            std::net::UdpSocket::bind(LOCAL)?,
-            None,
-            None,
-            move |_, to| to == dest,
-        )?;
+        let socket = std::net::UdpSocket::bind(LOCAL)?;
+        delayed = Some(socket.try_clone()?);
+        let opened = sockets.open(socket, None, None, move |_, to| to == dest)?;
         timeout(
             LIMIT,
             mixed::combinations(&mut a, &mut b, &opened.2, &shard),
@@ -916,7 +915,7 @@ pub async fn run(
         Err(Refusal::CapReached { limit: 256, .. })
     ));
     if let Some((_, _, port)) = &socket_owner {
-        timeout(LIMIT, mixed::activate(&mut legs, port))
+        timeout(LIMIT, mixed::activate(&mut legs, port, &rotation))
             .await
             .context("mixed carrier setup")??;
     }
@@ -949,13 +948,26 @@ pub async fn run(
     let transfer = async {
         try_join_all(legs.iter_mut().enumerate().map(|(index, (a, b))| {
             let retries = &retries;
+            let rotation = &rotation;
+            let delayed = delayed.as_ref();
             async move {
                 for seq in 0..runs {
                     if udp {
                         // Stagger senders below the ingress budget before retries.
                         let ms = 100 * u64::from(seq) + index as u64 % 100;
                         tokio::time::sleep_until((start + Duration::from_millis(ms)).into()).await;
+                        // The first pair was removed for simultaneous recovery.
+                        let rotate = index + 1 == mixed::ROTATING && seq == 0;
+                        let started = Instant::now();
+                        if rotate {
+                            rotation
+                                .rotate(a, delayed.context("missing UDP socket")?)
+                                .await?;
+                        }
                         mixed::round_trip(a, b, index as u8, seq, retries).await?;
+                        if rotate {
+                            println!("rekey_roundtrip_us {}", started.elapsed().as_micros());
+                        }
                     } else {
                         exchange(a, b, seq).await?;
                     }
@@ -1014,6 +1026,7 @@ pub async fn run(
     );
     if let Some(pair) = healed {
         println!("retransmits {}", retries.into_inner());
+        rotation.check()?;
         legs.push(pair);
         let status = shard.status().await?;
         ensure!(status["recoveries"] == 2 * u64::from(runs) + 2);
@@ -1029,7 +1042,9 @@ pub async fn run(
         let (_, _, port) = socket_owner.as_ref().context("missing UDP socket")?;
         let (left, right) = legs.last_mut().context("missing recovered pair")?;
         timeout(LIMIT, mixed::combinations(left, right, port, &shard)).await??;
-        println!("fresh UDP after withdrawal passed");
+        println!(
+            "rekey 1 -> 2, delayed marker fenced, fresh bidirectional UDP and withdrawal passed"
+        );
     }
     drop((tx, recv, socket_owner));
     timeout(

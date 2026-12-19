@@ -11,6 +11,11 @@ use std::{
 /// One policy-bound port for a single network generation. Implementations
 /// must synchronously recheck permission on both send and receive.
 pub trait PacketPort: Send + Sync {
+    /// Advance only the rotation poll for a live test grant.
+    #[cfg(feature = "test-support")]
+    fn poll_before_expiry(&self, _serial: u64) -> bool {
+        false
+    }
     fn bind_route(&mut self, route: [u8; 11]) -> bool;
     /// A proven grant supplies the destination. Never infer one from HTTPS.
     fn bind_relay(&mut self, _relay: SocketAddr, route: [u8; 11]) -> bool {
@@ -85,6 +90,8 @@ pub(super) struct Path {
     ready: Option<oneshot::Sender<bool>>,
     unanswered: u8,
     checked: Option<Instant>,
+    #[cfg(feature = "test-support")]
+    grant_clock: (u64, u64),
 }
 
 pub(super) enum Event {
@@ -139,6 +146,10 @@ impl Path {
     pub(super) fn grant(&mut self, grant: Credentials, budget: Duration) {
         self.relay = None;
         self.route = grant.route.0;
+        #[cfg(feature = "test-support")]
+        {
+            self.grant_clock = (grant.serial.get(), grant.expires_unix_seconds.get());
+        }
         self.remaining = Default::default();
         self.checked = None;
         self.unanswered = 0;
@@ -170,6 +181,16 @@ impl Path {
                 .is_some_and(|p| p.bind_relay(addr, self.route))
         });
         self.relay.is_some()
+    }
+
+    pub(super) fn rekey_time(&self) -> u64 {
+        #[cfg(feature = "test-support")]
+        if let Some(port) = &self.port
+            && port.poll_before_expiry(self.grant_clock.0)
+        {
+            return self.grant_clock.1 - 1;
+        }
+        now()
     }
 
     pub(super) fn receiving(&self) -> bool {

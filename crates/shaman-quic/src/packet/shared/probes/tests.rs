@@ -430,12 +430,50 @@ async fn responder_paces_fresh_offers_without_imposing_the_callers_retry_interva
     );
 }
 
+#[path = "../../../../tests/common/mod.rs"]
+mod common;
+#[allow(dead_code)]
+#[path = "../../../../tests/common/packet_fixture.rs"]
+mod packet_fixture;
+
+// A small authenticated hint does not establish that a full QUIC datagram
+// fits. Model DF in each direction, then check delivery on the real ports.
+async fn sized_probe(from: &Fixture, to: &mut Fixture, mtu: usize, marker: &[u8; 1200]) -> bool {
+    let overhead = if from.addr.is_ipv4() { 28 } else { 48 };
+    if marker.len() + overhead > mtu {
+        return false;
+    }
+    assert_eq!(from.port.send(to.addr, marker).unwrap(), marker.len());
+    let packet = to.recv().await;
+    assert_eq!(packet.source, from.addr);
+    assert_eq!(packet.bytes, marker);
+    true
+}
+
 // Keep the sockets and production probe state machines real. Only the NAT's
 // delivery decisions and the clock are synthetic. The seed is the replay key,
 // never the source of cryptographic randomness.
 #[tokio::test]
 async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
+    use shaman_identity::{IdentityKind, testing::deterministic_signer};
+    use shaman_pairing::relay::{PacketDialer, v2::PqDialer};
+
+    let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [2; 32]);
+    let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [1; 32]);
+    let fixture = packet_fixture::PacketFixture::start(server.identity(), peer.identity()).await;
+    let dialer = PqDialer::new();
+    let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(2));
+    let mut wait = packets.wait(&server).await.unwrap();
+    let (mut caller, mut serving) =
+        tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
+            packets.accept(&server, wait.reach().await?).await
+        })
+        .unwrap();
+    let association = caller.association();
     let mut successes = 0;
+    let mut expired = 0;
+    let mut asymmetric = [0; 2];
+    let mut fallbacks = 0;
     for bind in ["127.0.0.1:0", "[::1]:0"] {
         let mut a = Fixture::new(bind);
         let mut b = Fixture::new(bind);
@@ -463,9 +501,18 @@ async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
             let dependent_mapping = seed & 4 != 0;
             let restricted = seed & 8 != 0;
             let one_way_loss = seed & 16 != 0;
+            // Outbound probes refresh the NAT binding independently of
+            // the authenticated probe window. The idle limit exceeds PACE.
+            let idle = if seed & 32 == 0 {
+                WINDOW
+            } else {
+                Duration::from_millis(300 + seed % 300)
+            };
+            let mut binding_end = now;
             let mut replies = Vec::new();
             for round in 0..3 {
                 let sent = now + PACE * round;
+                binding_end = sent + idle;
                 a.session.tick(sent).unwrap();
                 let mut challenge = b.recv().await;
                 if hairpin_blocked || (restricted && round == 0) || draw() % 5 == 0 {
@@ -496,7 +543,12 @@ async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
             }
             replies.sort_by_key(|r| r.0);
             let mut accepted = false;
+            let mut lost_to_expiry = false;
             for (at, reply, rebind) in replies {
+                if at >= binding_end {
+                    lost_to_expiry |= !rebind && at < now + WINDOW;
+                    continue;
+                }
                 let expect = !accepted && !rebind && at < now + WINDOW;
                 assert_eq!(
                     a.session.receive(&reply, at),
@@ -511,8 +563,52 @@ async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
             }
             assert!(a.session.tick(now + WINDOW).is_none());
             successes += usize::from(accepted);
+            expired += usize::from(!accepted && lost_to_expiry);
+            let mut marker = [0x20; 1200];
+            marker[1..9].copy_from_slice(&seed.to_be_bytes());
+            marker[9] = u8::from(a.addr.is_ipv6());
+            if accepted {
+                let fit = if a.addr.is_ipv4() { 1228 } else { 1248 };
+                let (outbound, inbound) = match (seed >> 6) & 3 {
+                    1 => (fit - 1, fit),
+                    2 => (fit, fit - 1),
+                    _ => (fit, fit),
+                };
+                let ab = sized_probe(&a, &mut b, outbound, &marker).await;
+                let ba = sized_probe(&b, &mut a, inbound, &marker).await;
+                assert_eq!((ab, ba), (outbound >= fit, inbound >= fit));
+                if ab && ba {
+                    continue;
+                }
+                asymmetric[usize::from(ab)] += 1;
+            }
+
+            // No new join or credentials after a failed schedule. Exercise
+            // both directions of the original framed association.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                assert!(caller.try_send(&marker));
+                assert_eq!(serving.recv().await.as_deref(), Some(marker.as_slice()));
+                marker[10] = 1;
+                assert!(serving.try_send(&marker));
+                assert_eq!(caller.recv().await.as_deref(), Some(marker.as_slice()));
+            })
+            .await
+            .expect("fallback stalled");
+            fallbacks += 1;
         }
     }
+    assert!(caller.association() == association);
+    assert!(expired > 0 && asymmetric.iter().all(|count| *count > 0));
+    assert_eq!(
+        fallbacks,
+        10000 - successes + asymmetric.iter().sum::<usize>()
+    );
     assert!((1..10000).contains(&successes));
-    eprintln!("authenticated hints {successes}/10000");
+    eprintln!(
+        "authenticated hints {successes}/10000, expired {expired}, MTU {asymmetric:?}, fallback {fallbacks}"
+    );
+    caller.release().await.unwrap();
+    serving.closed().await;
+    fixture.listener.abort();
+    fixture.relay.shutdown().await.unwrap();
 }
