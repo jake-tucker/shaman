@@ -87,6 +87,22 @@
     @State private var big = CommandLine.arguments.contains("--big")
     @State private var reduceMotion = false
     @State private var notice = ""
+    private enum Discovery: String, Identifiable, CaseIterable {
+      case wifi = "Wi-Fi"
+      case ethernet = "Ethernet"
+      var id: String { rawValue }
+      var members: [String] { self == .wifi ? [studio, "homelab"] : ["scratch", "laptop"] }
+      var symbol: String { self == .wifi ? "wifi" : "cable.connector" }
+      var tint: Color { self == .wifi ? .indigo : .teal }
+      var evidence: String {
+        self == .wifi
+          ? "This iPhone matched Studio and homelab through Bonjour on Wi-Fi 6s ago."
+          : "This iPhone matched scratch and laptop through Bonjour on a USB Ethernet adapter 3s ago."
+      }
+    }
+    private var groups: [Discovery] { stale || denied || !discovered ? [] : Discovery.allCases }
+    @State private var discovered = true
+    @State private var discovery: Discovery?
     @State private var coverage = false
     @State private var settings = false
     @State private var checks: Set<String> = []
@@ -237,6 +253,30 @@
           .presentationDragIndicator(.visible)
           .presentationBackgroundInteraction(.enabled(upThrough: .medium))
           .interactiveDismissDisabled()
+          .sheet(item: $discovery) { group in
+            NavigationStack {
+              List {
+                Section("Discovered locally") {
+                  Text(group.evidence)
+                  Text(
+                    "Discovery gives an address to try. It cannot establish a shared physical network or tell which path carries work."
+                  )
+                }
+                Section("Paired servers") {
+                  ForEach(group.members, id: \.self) { name in
+                    Button(name) {
+                      discovery = nil
+                      select(name)
+                    }
+                  }
+                }
+              }
+              .navigationTitle(group.rawValue)
+              .navigationBarTitleDisplayMode(.inline)
+              .toolbar { Button("Done") { discovery = nil } }
+            }
+            .presentationDetents([.medium, .large])
+          }
           .sheet(isPresented: $coverage) { coverageView }
           .alert("Local network access denied", isPresented: $settings) {
             Button("Done", role: .cancel) {}
@@ -301,8 +341,18 @@
       ScrollViewReader { proxy in
         List {
           row(phone)
-          Section("Paired with this iPhone") {
-            ForEach(servers, id: \.self) { row($0) }
+          if groups.isEmpty {
+            Section("Paired with this iPhone") {
+              ForEach(servers, id: \.self) { row($0) }
+            }
+          } else {
+            ForEach(groups) { group in
+              Section {
+                ForEach(group.members, id: \.self) { row($0) }
+              } header: {
+                groupLabel(group)
+              }
+            }
           }
           if !reports.isEmpty {
             Section("Reported by Studio") {
@@ -338,11 +388,11 @@
     private func point(_ name: String) -> CGPoint {
       switch name {
       case phone: return .zero
-      case studio: return CGPoint(x: 0, y: 186)
-      case "homelab": return CGPoint(x: 0, y: -164)
-      case "scratch": return CGPoint(x: -126, y: -96)
-      case "laptop": return CGPoint(x: 126, y: -96)
-      case field: return CGPoint(x: 0, y: 334)
+      case studio: return CGPoint(x: -72, y: 151)
+      case "homelab": return CGPoint(x: 85, y: 151)
+      case "scratch": return CGPoint(x: -77, y: -145)
+      case "laptop": return CGPoint(x: 77, y: -145)
+      case field: return CGPoint(x: -117, y: 318)
       default:
         let i = max(0, (Int(name.split(separator: " ").last ?? "") ?? 1) - 1)
         return CGPoint(x: (i % 4) * 130 - 195, y: 450 + (i / 4) * 106)
@@ -351,9 +401,30 @@
 
     private var scale: CGFloat { min(2, max(0.46, selection.zoom * magnification)) }
 
+    private func groupLabel(_ group: Discovery) -> some View {
+      Button {
+        discovery = group
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: group.symbol)
+          Text("Found on \(group.rawValue)")
+          Image(systemName: "info.circle")
+        }.font(.footnote.bold()).frame(minHeight: 36).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(.primary)
+      .accessibilityLabel("Discovered locally on \(group.rawValue). Show evidence")
+      .accessibilityIdentifier("map.group." + group.rawValue)
+    }
+
     private var graph: some View {
       GeometryReader { proxy in
-        let focus = machine == studio ? CGPoint(x: 0, y: 93) : point(machine)
+        let focus =
+          switch machine {
+          case studio, "homelab": CGPoint(x: 0, y: 93)
+          case "scratch", "laptop": CGPoint(x: 0, y: -90)
+          default: point(machine)
+          }
         let origin = CGPoint(
           x: proxy.size.width / 2 + selection.pan.width + translation.width - focus.x * scale,
           y: proxy.size.height / 2 + selection.pan.height + translation.height - focus.y * scale)
@@ -368,7 +439,20 @@
           }
           .accessibilityHidden(true)
           ZStack(alignment: .topLeading) {
+            ForEach(groups) { group in
+              RoundedRectangle(cornerRadius: 24)
+                .fill(group.tint.opacity(0.07))
+                .stroke(group.tint.opacity(0.38), lineWidth: 1)
+                .frame(width: 328, height: 102)
+                .position(x: 500, y: group == .wifi ? 665 : 340)
+                .allowsHitTesting(false)
+            }
             wires
+            ForEach(groups) { group in
+              groupLabel(group)
+                .fixedSize()
+                .position(x: group == .wifi ? 475 : 500, y: group == .wifi ? 698 : 308)
+            }
             ForEach([active, "B"], id: \.self) { id in
               Button {
                 select(studio, id)
@@ -392,7 +476,7 @@
               .fixedSize()
               .accessibilityIdentifier("map.wire." + id)
               .accessibilityAddTraits(machine == studio && connection == id ? .isSelected : [])
-              .position(x: id == "B" ? 583 : 417, y: 593)
+              .position(x: id == "B" ? 522 : 392, y: 573)
             }
             ForEach(machines, id: \.self) { name in
               node(name).position(x: point(name).x + 500, y: point(name).y + 500)
@@ -420,7 +504,7 @@
             selection.zoom = min(2, max(0.46, selection.zoom * value.magnification))
           }
         )
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: machine == studio || machine == "homelab" ? .topTrailing : .bottomTrailing) {
           HStack(spacing: 25) {
             Button("Zoom out", systemImage: "minus") { selection.zoom = max(0.46, selection.zoom / 1.2) }
             Button("Zoom in", systemImage: "plus") { selection.zoom = min(2, selection.zoom * 1.2) }
@@ -487,24 +571,27 @@
           context.fill(arrow, with: ink)
         }
         for id in [active, "B"] {
-          let x: CGFloat = id == "B" ? 83 : -83
+          let x: CGFloat = id == "B" ? 22 : -108
           wire(
-            [.init(x: x / 2, y: 24), .init(x: x, y: 52), .init(x: x, y: 134), .init(x: x / 2, y: 157)], idle: stale,
+            [.init(x: x / 2, y: 24), .init(x: x, y: 47), .init(x: x, y: 98), .init(x: id == "B" ? -25 : -108, y: 122)],
+            idle: stale,
             highlight: machine == studio && connection == id)
         }
-        for name in servers.dropFirst() {
+        wire([.init(x: 54, y: 24), .init(x: 102, y: 62), .init(x: 102, y: 122)], idle: stale)
+        for name in ["scratch", "laptop"] {
           let p = point(name)
           wire([.zero, .init(x: p.x, y: p.y + 30)], idle: stale || name == "scratch")
         }
         for name in reports {
           let p = point(name)
           if name == field {
-            wire([point(studio), .init(x: 0, y: p.y - 30)])
+            wire([.init(x: p.x, y: 169), .init(x: p.x, y: p.y - 30)])
           } else {
             let x: CGFloat = p.x < 0 ? -290 : 290
             wire(
               [
-                point(studio), .init(x: x, y: 186), .init(x: x, y: p.y - 50), .init(x: p.x, y: p.y - 50),
+                .init(x: -134, y: 151), .init(x: -148, y: 151), .init(x: -148, y: 242), .init(x: x, y: 242),
+                .init(x: x, y: p.y - 50), .init(x: p.x, y: p.y - 50),
                 .init(x: p.x, y: p.y - 30),
               ], idle: true)
           }
@@ -709,13 +796,15 @@
       Divider()
       if machine == phone {
         Text("Local discovery").font(.headline)
-        Text(
-          denied
-            ? "Local network access denied."
-            : stale
-              ? "Waiting for fresh discovery."
-              : "Bonjour matched homelab 6s ago. Discovery gives an address to try. It cannot prove a shared LAN or an active path."
-        )
+        if groups.isEmpty {
+          Text(
+            denied
+              ? "Local network access denied." : stale ? "Waiting for fresh discovery." : "No current Bonjour matches.")
+        }
+        ForEach(groups) { group in
+          groupLabel(group)
+          Text(group.evidence)
+        }
       } else if reports.contains(machine) {
         Text("Reported by Studio · 4s ago").font(.headline)
         Text("This iPhone has no pairing with \(machine). The report gives no access.")
@@ -746,6 +835,10 @@
           }
         } else {
           Text(machine == "scratch" ? "Paired and idle." : "Direct · no backup. Latency unknown.")
+        }
+        if let group = groups.first(where: { $0.members.contains(machine) }) {
+          groupLabel(group)
+          Text(group.evidence + " The connection can still use a relay.")
         }
         LabeledContent("Access", value: "Full")
         LabeledContent(
@@ -830,7 +923,6 @@
             ForEach(Layout.allCases, id: \.self) { item in Text(item.title).tag(item) }
           }
           Toggle("Crowded", isOn: $crowded)
-
           Toggle("Large text", isOn: $big)
           Toggle("Reduce motion", isOn: $reduceMotion)
         }
@@ -840,6 +932,7 @@
             withdrawn = true
             purge()
           }.disabled(reports.isEmpty)
+          Toggle("Bonjour matches", isOn: $discovered).disabled(denied || stale)
           Toggle("Deny local network", isOn: $denied)
           Button("Wake") { wake() }
           Button("Fresh reports") {
@@ -858,6 +951,7 @@
           Button("Reset prototype") {
             crowded = false
             denied = false
+            discovered = true
             big = false
             reduceMotion = false
             withdrawn = false

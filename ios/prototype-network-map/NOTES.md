@@ -14,13 +14,19 @@ The script builds the debug app over the fake core and launches it on the checko
 
 Use the black bar in the half or expanded sheet. The arrows cycle through A (connections), B (timeline) and C (comparison). Start, Handoff and Replace change the same pair of machines. Drag the sheet or tap its chevrons. Tap a path, a machine or a related machine. The top buttons switch to the list, go back through selections and centre on this phone. Pinch or use the zoom buttons. Tap the reporting count for coverage.
 
+### Local discovery
+
+Start at [this iPhone](native/phone.png). The fixture gives the phone Wi-Fi and a USB Ethernet adapter. It sees Studio and homelab on Wi-Fi, scratch and laptop on Ethernet. Each tinted region groups current Bonjour matches on one receiving interface. Tap **Found on Wi-Fi** or **Found on Ethernet** in the graph or list to inspect the source and age. A group establishes neither a physical LAN nor the path in use.
+
+Select Studio A and tap [Handoff](native/handoff.png). The fixture keeps receiving Wi-Fi announcements while A switches to the West relay. Compare that with turning off **Bonjour matches** in the sheet menu. The regions disappear while the independently observed connections and selection remain. Try [denial](native/denied.png) and [wake](native/wake.png) too. The group names describe the receiving interfaces and cannot be renamed in this prototype.
+
 The sheet's ellipsis menu controls the fixtures, including Crowded, Large text, Reduce motion, Find Field, Withdraw Studio report, Deny local network, Wake and Fresh reports. These simulate changes inside the map. The fake core's server details remain at the initial snapshot. No connectivity check, setting or permission changes a real network.
 
 | Native captures | iPhone 18 Pro |
 | --- | --- |
 | Connection cards | [Start](native/studio.png) · [Handoff](native/handoff.png) · [Replacement](native/replacement.png) |
 | Replacement alternatives | [Timeline](native/timeline.png) · [Compare](native/compare.png) |
-| Inspection | [Field](native/field.png) · [Wake](native/wake.png) · [Local network denied](native/denied.png) · [Large-text list](native/large.png) |
+| Inspection | [Field](native/field.png) · [Wake](native/wake.png) · [Local network denied](native/denied.png) · [Grouped list](native/list.png) · [Large-text list](native/large.png) |
 
 For example, launch directly into the other scenes with
 
