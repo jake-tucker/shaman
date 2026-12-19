@@ -147,6 +147,7 @@ struct Wait {
 }
 
 struct Endpoint {
+    framed_return: bool,
     address: IpAddr,
     id: u64,
     identity: Fingerprint,
@@ -493,6 +494,7 @@ impl<'a> Proven<'a> {
         locked.next = id.checked_add(1).ok_or(Refusal::Unavailable)?;
         let (outbound, signals) = pump::queue();
         let endpoint = Endpoint {
+            framed_return: false,
             outbound,
             address: self.address,
             id,

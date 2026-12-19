@@ -501,17 +501,23 @@ impl Association {
         udp: Option<(&udp::Gateway, i64, u64)>,
     ) -> Result<bool, Refusal> {
         let (owner, peer, sender) = match leg {
-            Leg::Caller => (&self.caller, &mut self.server, &mut self.entry.joining),
-            Leg::Serving => (&self.server, &mut self.caller, &mut self.entry.serving),
+            Leg::Caller => (&mut self.caller, &mut self.server, &mut self.entry.joining),
+            Leg::Serving => (&mut self.server, &mut self.caller, &mut self.entry.serving),
         };
         if !owner.control.permits_binary(bytes.len()) {
             return Err(Refusal::Unexpected);
         }
+        // A framed packet signals fallback even while the previous size
+        // proof is live. Mirror it for replies until authenticated data
+        // resumes on UDP. Echoes alone cannot confirm the final reply arrived.
+        owner.framed_return = carrier == Carrier::Websocket;
         sender.carrier(carrier);
         if peer.lost.is_some() {
             return Ok(false);
         }
-        if let Some((gateway, account, now)) = udp {
+        if let Some((gateway, account, now)) = udp
+            && !peer.framed_return
+        {
             let sent = gateway.send(&mut peer.control, bytes, now);
             // Even a failed write spends a nonce.
             gateway.rotate_if_due(peer, account, now);

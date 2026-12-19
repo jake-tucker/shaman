@@ -540,6 +540,9 @@ impl Driver {
                     }
                     _ = refresh.tick(), if udp.enabled() && !releasing => {
                         udp.check(&mut control, &replies, self.udp.size_recheck)?;
+                        if let Some(delay) = udp.retry_delay(self.udp.interval) {
+                            refresh.reset_after(delay);
+                        }
                         continue;
                     }
                     input = async {
@@ -563,8 +566,12 @@ impl Driver {
                         continue;
                     }
                     Input::Udp(Some(udp::Event::Datagram(packet))) => {
+                        let retrying = udp.retrying();
                         if let Some(bytes) = udp.receive(&mut control, packet) {
                             let _ = self.incoming.try_send((Instant::now(), bytes));
+                        }
+                        if retrying && !udp.retrying() {
+                            refresh.reset();
                         }
                         tokio::task::yield_now().await;
                         continue;

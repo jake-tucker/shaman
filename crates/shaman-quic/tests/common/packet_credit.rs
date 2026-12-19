@@ -12,7 +12,7 @@ struct Counts {
     outer_data: AtomicUsize,
     reduced: AtomicBool,
     blocked: AtomicBool,
-    retired: tokio::sync::Notify,
+    rechecking: tokio::sync::Notify,
 }
 
 struct Link {
@@ -21,13 +21,11 @@ struct Link {
     counts: Arc<Counts>,
 }
 
-impl Drop for Link {
-    fn drop(&mut self) {
-        self.counts.retired.notify_one();
-    }
-}
-
 impl PacketPort for Link {
+    fn missed_check(&self) {
+        self.counts.rechecking.notify_one();
+    }
+
     fn bind_route(&mut self, route: [u8; 11]) -> bool {
         self.port.bind_route(route)
     }
@@ -175,7 +173,7 @@ async fn flight(mtu: Option<[usize; 2]>) {
         // Reduce just the return MTU after a successful full-sized flight.
         // Small echoes would still work, so require a new full check.
         counts.reduced.store(true, Ordering::Release);
-        counts.retired.notified().await;
+        counts.rechecking.notified().await;
         assert!(counts.blocked.load(Ordering::Acquire));
         assert!(left.try_send(&[9; 1200]));
         assert_eq!(right.recv().await.unwrap().as_ref(), &[9; 1200]);

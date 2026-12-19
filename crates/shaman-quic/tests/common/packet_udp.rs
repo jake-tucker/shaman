@@ -11,9 +11,13 @@ struct Traffic {
     drop_first: AtomicBool,
     miss_echo: AtomicBool,
     missed: tokio::sync::Notify,
-    rechecking: AtomicBool,
+    rechecking: tokio::sync::Notify,
     reflected: tokio::sync::Notify,
     blackhole: AtomicBool,
+    lost_check: tokio::sync::Notify,
+    lost_checks: AtomicUsize,
+    rotate: AtomicBool,
+    rebound: tokio::sync::Notify,
     short_return: AtomicBool,
     retired: tokio::sync::Notify,
 }
@@ -25,7 +29,14 @@ impl Drop for Observed {
     }
 }
 impl PacketPort for Observed {
+    fn poll_before_expiry(&self, _: u64) -> bool {
+        self.1.rotate.swap(false, Ordering::Relaxed)
+    }
     fn bind_route(&mut self, route: [u8; 11]) -> bool {
+        if self.1.blackhole.load(Ordering::Relaxed) {
+            self.1.lost_checks.store(0, Ordering::Relaxed);
+            self.1.rebound.notify_one();
+        }
         self.0.bind_route(route)
     }
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<(SocketAddr, Vec<u8>)>> {
@@ -44,7 +55,7 @@ impl PacketPort for Observed {
         packet
     }
     fn missed_check(&self) {
-        self.1.rechecking.store(true, Ordering::Relaxed);
+        self.1.rechecking.notify_one();
     }
     fn reflected(&self, _: SocketAddr) {
         self.1.reflected.notify_one();
@@ -63,7 +74,14 @@ impl PacketPort for Observed {
                 return true;
             }
         }
-        self.1.blackhole.load(Ordering::Relaxed) || self.0.send(to, wire)
+        if self.1.blackhole.load(Ordering::Relaxed) {
+            if wire.len() == 1232 && wire[0] != 0x10 {
+                self.1.lost_checks.fetch_add(1, Ordering::Relaxed);
+                self.1.lost_check.notify_one();
+            }
+            return true;
+        }
+        self.0.send(to, wire)
     }
 }
 
@@ -79,7 +97,7 @@ async fn udp_and_framed_legs_keep_one_subscription_through_retry_loss_and_replac
 }
 
 #[tokio::test]
-async fn single_missed_relay_echo_keeps_the_verified_socket_for_probes() {
+async fn verified_socket_recovers_then_withdraws_during_a_later_retry() {
     let server = deterministic_signer(IdentityKind::SoftwareMlDsa87, [52; 32]);
     let peer = deterministic_signer(IdentityKind::SoftwareMlDsa87, [53; 32]);
     let (fixture, dialer) =
@@ -111,10 +129,7 @@ async fn single_missed_relay_echo_keeps_the_verified_socket_for_probes() {
             _ = counts.retired.notified() => panic!("one lost echo retired the validated port"),
             _ = counts.reflected.notified() => {}
         }
-        assert!(
-            counts.rechecking.load(Ordering::Relaxed),
-            "a missed echo must suspend new offers before rechecking"
-        );
+        counts.rechecking.notified().await;
         assert!(left.try_send(b"recovered"));
         assert_eq!(right.recv().await.unwrap().as_ref(), b"recovered");
         assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
@@ -128,7 +143,11 @@ async fn single_missed_relay_echo_keeps_the_verified_socket_for_probes() {
         assert!(left.try_send(b"framed"));
         assert_eq!(right.recv().await.unwrap().as_ref(), b"framed");
         assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
+        assert!(left.carrier().replace(None).await);
         counts.retired.notified().await;
+        assert!(left.try_send(b"withdrawn"));
+        assert_eq!(right.recv().await.unwrap().as_ref(), b"withdrawn");
+        assert_eq!(counts.sent.load(Ordering::Relaxed), 1);
     })
     .await
     .unwrap();
@@ -233,7 +252,8 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         super::packet_fixture::PacketFixture::secure(signer.identity(), peer.identity()).await;
     let addr = fixture.udp.unwrap();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
-        .with_udp_size_recheck(Duration::from_millis(400));
+        .with_udp_check_interval(Duration::from_millis(300))
+        .with_udp_size_recheck(Duration::from_millis(250));
     let mut wait = packets.wait(&signer).await.unwrap();
     let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -314,11 +334,31 @@ pub(super) async fn exercise(_linux_mtu: bool) {
             0 => (),
             1 => {
                 c.blackhole.store(true, Ordering::Relaxed);
-                c.retired.notified().await;
-                c.blackhole.store(false, Ordering::Relaxed);
+                while c.lost_checks.load(Ordering::Relaxed) < 3 {
+                    tokio::select! {
+                        _ = c.retired.notified() => panic!("lost echoes retired the verified port"),
+                        _ = c.lost_check.notified() => {}
+                    }
+                }
+                // Establish framed ingress before measuring replies.
+                conn.check_health().await.unwrap();
             }
             2 => assert!(serve.replace(None).await),
-            3 => assert!(call.replace(Some(observe(&caller, &c))).await),
+            3 => {
+                // Rotate while suspect. New keys still need their own full proof.
+                c.rotate.store(true, Ordering::Relaxed);
+                c.rebound.notified().await;
+                while c.lost_checks.load(Ordering::Relaxed) < 4 {
+                    tokio::select! {
+                        _ = c.retired.notified() => panic!("rotation retired the verified port"),
+                        _ = c.lost_check.notified() => {}
+                    }
+                }
+                // Drain the last successful observation before restoring the link.
+                c.reflected.notified().await;
+                c.blackhole.store(false, Ordering::Relaxed);
+                c.reflected.notified().await;
+            }
             4 => assert!(serve.replace(Some(observe(&served, &s))).await),
             6 => {
                 // A reduced MTU on just the return path still passes small echoes.
@@ -329,7 +369,9 @@ pub(super) async fn exercise(_linux_mtu: bool) {
                     super::nat_lab::reject_oversized_return(&serve, addr).await;
                 } else {
                     s.short_return.store(true, Ordering::Relaxed);
-                    s.retired.notified().await;
+                    s.rechecking.notified().await;
+                    // Let the relay observe the switch before measuring both directions.
+                    conn.check_health().await.unwrap();
                 }
             }
             _ => {

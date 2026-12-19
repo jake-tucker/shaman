@@ -99,6 +99,9 @@ pub(super) struct Path {
     ready: Option<oneshot::Sender<bool>>,
     unanswered: u8,
     echo_network: u64,
+    // Retry eligibility can survive rotation at the same destination.
+    // Only checked records size evidence for the current grant.
+    verified_destination: Option<SocketAddr>,
     checked: Option<Instant>,
     // Correlate a missed check with the local probe offer when several
     // connections share the same relay destination.
@@ -165,6 +168,12 @@ impl Path {
     // Poll DNS alongside the WebSocket. Replacement, withdrawal and release
     // drop the pending lookup with the grant, even if DNS has not replied.
     pub(super) fn grant(&mut self, grant: Credentials, budget: Duration) {
+        if self.checked.is_some()
+            && self.unanswered <= 1
+            && let Some(port) = &self.port
+        {
+            port.missed_check();
+        }
         self.relay = None;
         self.route = grant.route.0;
         #[cfg(feature = "test-support")]
@@ -202,6 +211,9 @@ impl Path {
                 .as_mut()
                 .is_some_and(|p| p.bind_relay(addr, self.route))
         });
+        if self.relay != self.verified_destination {
+            self.verified_destination = None;
+        }
         self.relay.is_some()
     }
 
@@ -223,6 +235,17 @@ impl Path {
         self.relay.is_some() && self.port.is_some()
     }
 
+    pub(super) fn retrying(&self) -> bool {
+        self.verified_destination.is_some() && self.unanswered > 1
+    }
+
+    pub(super) fn retry_delay(&self, interval: Duration) -> Option<Duration> {
+        // Give the complete challenge exchange 1, 2, then 4 seconds at
+        // normal cadence. Stay within the protocol's five-second lifetime.
+        self.retrying()
+            .then(|| (interval * (1 << (self.unanswered - 1).min(3))).min(Duration::from_secs(4)))
+    }
+
     pub(super) fn check(
         &mut self,
         control: &mut Control,
@@ -232,10 +255,11 @@ impl Path {
         // Losing an assigned address invalidates the old return proof. Keep
         // the grant and run bounded initial checks on the same shared socket.
         // A failed initial send still consumes one of those checks.
-        if self.checked.is_some()
+        if self.verified_destination.is_some()
             && let (Some(addr), Some(port)) = (self.relay, &mut self.port)
             && port.source_lost()
         {
+            self.verified_destination = None;
             self.checked = None;
             self.last_observed = None;
             self.unanswered = 0;
@@ -244,22 +268,17 @@ impl Path {
                 return self.retire(control, queue);
             }
         }
-        // On one missed check, move writes to WebSocket and run one full-size
-        // check on the same binding. Retirement clears unused reflections,
-        // but a direct attempt already using the listener can still finish.
-        if self.checked.is_some() {
-            if self.unanswered >= 2 {
-                return self.retire(control, queue);
-            }
-        } else if self.unanswered >= 3 && !self.next_destination() {
+        // Initial discovery is bounded. Once verified, keep this port owned
+        // by the driver so traversal waits for proof instead of racing a new offer.
+        if self.verified_destination.is_none() && self.unanswered >= 3 && !self.next_destination() {
             return self.retire(control, queue);
         }
         if let (Some(addr), Some(port)) = (self.relay, &mut self.port) {
-            if self.checked.is_none() && self.unanswered > 0 {
+            if self.verified_destination.is_none() && self.unanswered > 0 {
                 port.retry_source();
             }
             // Port replacement always withdraws the grant first.
-            self.unanswered += 1;
+            self.unanswered = self.unanswered.saturating_add(1);
             let now = now();
             if self.unanswered == 1
                 && self.checked.is_some_and(|at| at.elapsed() < size_recheck)
@@ -283,7 +302,9 @@ impl Path {
 
     pub(super) async fn recv(&mut self) -> Option<Event> {
         if let Some(lookup) = &mut self.lookup {
-            self.remaining = lookup.await.into_iter();
+            let mut destinations = lookup.await;
+            destinations.sort_by_key(|addr| Some(*addr) != self.verified_destination);
+            self.remaining = destinations.into_iter();
             crate::traversal_event!("relay UDP destinations {:?}", self.remaining.as_slice());
             self.lookup = None;
             return self.next_destination().then_some(Event::Resolved);
@@ -309,6 +330,9 @@ impl Path {
             }
             return control.open_udp(&wire, now).map(Bytes::from);
         }
+        if self.unanswered > 1 && wire.len() != MAX_PACKET_LEN + 32 {
+            return None;
+        }
         let observed = control.receive_echo(source, self.echo_network, &wire, now, |proof| {
             port.send(source, proof);
         })?;
@@ -320,6 +344,7 @@ impl Path {
                         wire.len()
                     );
                 }
+                self.verified_destination = Some(source);
                 self.checked = Some(Instant::now());
             }
             self.unanswered = 0;

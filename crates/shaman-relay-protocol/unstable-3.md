@@ -201,8 +201,15 @@ Expire size evidence at five seconds. A short exchange cannot renew it.
 Discard it on a changed validated tuple, network, owner or grant. Keep
 using WebSocket during initial checks. The endpoint retries up to
 three times, then withdraws. On a working leg it checks reachability
-every 500 ms, repeating the full check every two seconds. Withdraw on
-a missed round trip. Explicit withdrawal uses an ordered ping and pong
+every 500 ms, repeating the full check every two seconds. On a missed
+round trip, send over WebSocket and stop offering the old reflection.
+Repeat full checks on the verified binding after one second, then two,
+then every four seconds while eligible. Rotation at the same destination
+can retain this retry policy but requires fresh proof under the new grant.
+The relay answers framed traffic on that leg over WebSocket until it
+receives authenticated UDP data again. The other leg chooses independently.
+
+Explicit withdrawal uses an ordered ping and pong
 to confirm retirement. Replacement requires a new offer and fresh keys.
 The staging adapter accepts only literal grant addresses permitted by
 the shared socket's policy.
