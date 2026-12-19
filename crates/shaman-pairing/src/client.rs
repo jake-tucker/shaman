@@ -1116,7 +1116,6 @@ pub struct PairingHttpClient {
     /// Wake active readers after a carrier is visible, even if its path
     /// and health were already reported before installation.
     pub(crate) carrier_installed: watch::Sender<()>,
-    pub(crate) session_viewers: StdMutex<crate::redeemer::SessionViewers>,
     pub(crate) relay_upgrade: StdMutex<Option<RelayUpgrade>>,
     /// Coalesced bounded active direct retry triggered by changed
     /// `PairingUpdate` offers during active Relay use (Spec #1168, #507).
@@ -1360,6 +1359,10 @@ impl PairingHttpClient {
         }
     }
 
+    pub(crate) fn has_live_carrier(&self) -> bool {
+        !self.live_carriers().is_empty()
+    }
+
     /// Snapshot leases without marking a request as carried or opening a way.
     fn live_carriers(&self) -> Vec<Carrier> {
         let mut live: Vec<_> = self
@@ -1394,14 +1397,14 @@ impl PairingHttpClient {
             }
         }
 
-        // HTTP/2 cannot coordinate probes. Give a viewed byte fallback one
+        // HTTP/2 cannot coordinate probes. Give an eligible byte fallback one
         // packet-only retry after the initial race, keeping HTTP/2 in use
         // until the new connection proves both its identity and its health.
         let ([only], Some(relay)) = (
             live.as_slice(),
             demand.relay.filter(|_| {
                 demand.foreground
-                    && demand.viewing
+                    && demand.upgrades
                     && self.speculative_upgrades_allowed()
                     && self.tls.enrollment_token().is_none()
             }),
@@ -5849,7 +5852,6 @@ impl PairingHttpClient {
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
             carrier_installed: watch::Sender::new(()),
-            session_viewers: StdMutex::default(),
             relay_upgrade: StdMutex::default(),
             changed_offer_retry: Arc::default(),
             late_upgrade_cancel: Arc::default(),

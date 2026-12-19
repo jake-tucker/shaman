@@ -16,8 +16,14 @@
 //! thin Client passes none.
 
 mod viewing;
-use viewing::SessionViewer;
-pub(crate) use viewing::SessionViewers;
+enum PacketInterest {
+    Local(bool),
+    Phone {
+        foreground: bool,
+        viewing: bool,
+        constrained: bool,
+    },
+}
 
 use std::{
     collections::{HashMap, HashSet},
@@ -531,6 +537,8 @@ pub struct Redeemer {
     /// connection replacement changes passive connectivity details so UI
     /// watchers refresh without polling (ADR-0124, #1190).
     connectivity_changes: Arc<watch::Sender<u64>>,
+    apps: Arc<StdMutex<viewing::Apps>>,
+    packet_changes: watch::Sender<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -623,6 +631,8 @@ impl Redeemer {
             last_check_completed_at: Arc::default(),
             last_diagnostic_reason: Arc::default(),
             connectivity_changes: Arc::new(watch::channel(0).0),
+            apps: Arc::default(),
+            packet_changes: watch::Sender::new(()),
         })
     }
 
@@ -754,6 +764,9 @@ impl Redeemer {
         if enabled && !prev {
             self.cancel_all_direct_retries();
         }
+        if enabled != prev {
+            self.packet_changes.send_replace(());
+        }
     }
 
     /// Returns whether Low Data Mode is currently active.
@@ -769,6 +782,9 @@ impl Redeemer {
         let prev = self.backgrounded.set_paused(backgrounded);
         if backgrounded && !prev {
             self.cancel_all_direct_retries();
+        }
+        if backgrounded != prev {
+            self.packet_changes.send_replace(());
         }
     }
 
@@ -796,9 +812,21 @@ impl Redeemer {
         })
     }
 
-    /// Report device facts to existing connections. A viewed byte fallback
+    /// Reapply demand on policy changes and after installation, even when health was reported earlier.
+    pub fn packet_changes(&self) -> watch::Receiver<()> {
+        self.packet_changes.subscribe()
+    }
+
+    /// Report device facts to existing connections. An eligible byte fallback
     /// may try one packet upgrade. Never acquire a client or wake an idle remote.
-    pub fn update_packet_viewing(&self, name: &str, origin: &str, foreground: bool, viewing: bool) {
+    pub fn update_packet_viewing(
+        &self,
+        name: &str,
+        origin: &str,
+        foreground: bool,
+        viewing: bool,
+        constrained: bool,
+    ) {
         let (Some(client), Ok(remote), Some(ways)) = (
             self.client_of(name),
             self.stored_remote(name),
@@ -810,7 +838,16 @@ impl Redeemer {
         {
             return;
         }
-        self.apply_packet_viewing(&client, &remote, ways, foreground, viewing, true);
+        self.apply_packet_viewing(
+            &client,
+            &remote,
+            ways,
+            PacketInterest::Phone {
+                foreground,
+                viewing,
+                constrained,
+            },
+        );
     }
 
     fn apply_packet_viewing(
@@ -818,10 +855,18 @@ impl Redeemer {
         client: &StrongClient,
         remote: &StoredRemote,
         ways: &Arc<dyn crate::RelayWays>,
-        foreground: bool,
-        viewing: bool,
-        proactive_standby: bool,
+        interest: PacketInterest,
     ) {
+        let (foreground, upgrades, viewing) = match interest {
+            PacketInterest::Local(open) => (true, open, false),
+            PacketInterest::Phone {
+                foreground,
+                viewing,
+                constrained,
+            } => (foreground, !constrained, viewing),
+        };
+        let foreground = foreground && !self.is_backgrounded();
+        let upgrades = foreground && upgrades && !self.is_low_data_mode();
         let relay = if self.is_withdrawing(remote) || remote.remote.status == RemoteStatus::Revoked
         {
             None
@@ -836,9 +881,10 @@ impl Redeemer {
                 relay,
                 ways: ways.clone(),
                 server: remote.server_pin,
-                proactive_standby,
-                viewing: viewing && !self.is_low_data_mode(),
-                foreground: foreground && !self.is_backgrounded(),
+                proactive_standby: upgrades && viewing,
+                upgrades,
+                viewing: upgrades && viewing,
+                foreground,
                 network: self.network_generation(),
                 changes: self.connectivity_changes.clone(),
             },
@@ -5437,6 +5483,7 @@ impl Redeemer {
             observations: Arc::clone(&self.observations),
             low_data_mode: Arc::clone(&self.low_data_mode),
             backgrounded: Arc::clone(&self.backgrounded),
+            carrier_installed: self.packet_changes.clone(),
             connectivity_observer: Some(connectivity_observer),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
@@ -6598,7 +6645,6 @@ enum RemoteBodyKind {
 
 /// An answer's body still coming from its Remote.
 struct Coming {
-    viewer: Option<SessionViewer>,
     body: Gunzipped<AnswerBody>,
     interest: Option<StrongClient>,
     /// Where it is given, what ends the body early: an answer still coming
@@ -6610,7 +6656,6 @@ struct Coming {
 impl RemoteBody {
     fn coming(body: Gunzipped<AnswerBody>, interest: StrongClient) -> Self {
         Self(RemoteBodyKind::Coming(Box::new(Coming {
-            viewer: None,
             body,
             interest: Some(interest),
             until: None,
@@ -6654,7 +6699,6 @@ impl http_body::Body for RemoteBody {
                 let frame =
                     std::task::ready!(std::pin::Pin::new(&mut coming.body).poll_frame(context));
                 if !matches!(frame, Some(Ok(_))) {
-                    coming.viewer.take();
                     coming.interest.take();
                 }
                 std::task::Poll::Ready(frame)

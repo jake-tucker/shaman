@@ -6,7 +6,7 @@ A phone can lose its route to a laptop while iOS still reports connectivity. It 
 
 Keep the split in ADRs 0080 and 0089. Swift reports network and window changes. The device's Rust core owns sockets, path validation and one recovery effort per remote. A Wi-Fi change or the loss of a VPN matters even when connectivity stays up. Discard temporary addresses tied to the old network and ignore late results from superseded attempts. Keep the pairing and its saved ways.
 
-Active viewing lasts while any foreground window shows a session from that remote. A reader can be halfway through a settled conversation without touching the screen. A listing alone calls for less frequent retries and no standby. Count the origin of the session on screen, which can differ from the window's outlook when reading a remote subagent (ADR-0095).
+Active viewing lasts while any foreground window shows a session from that remote. A reader can be halfway through a settled conversation without touching the screen. A listing alone calls for less frequent reconnection attempts and no standby. A healthy relay connection still seeks a direct path at the same cadence as during active viewing. Count the origin of the session on screen, which can differ from the window's outlook when reading a remote subagent (ADR-0095).
 
 While actively viewing over direct QUIC, share one validated relay backup per connection when eligible under ADR-0122. Ordinary cellular service gets the same protection as Wi-Fi. The cost is traffic, battery and activity visible to the relay. Release standby when the last such window leaves. In Low Data Mode, also give up standby and speculative upgrades. Continue carrying live work and recovering from failure.
 

@@ -134,7 +134,7 @@ async fn attach(config: &ManagedClientConfig, registration: Registration) -> Res
     let http = crate::loopback_http_client();
     let stream = tokio::time::timeout(
         config.health_check_timeout,
-        event_stream::open(&http, &descriptor),
+        event_stream::open(&http, &descriptor, false),
     )
     .await
     .map_err(|_| anyhow!("the server's event stream did not open"))?
@@ -190,18 +190,17 @@ async fn establish_connection(
     stages(ConnectStage::Attaching);
     // The server found ready may be stopped manually before its streams
     // open, and then that stop is why they did not.
-    let streams =
-        match open_managed_streams(http, &descriptor, deadline, config.startup_timeout).await {
-            Ok(streams) => streams,
-            Err(error) => {
-                baseline.ensure_not_stopped(config)?;
-                return Err(launcher::startup_error(
-                    config,
-                    StartupFailure::StreamsDidNotOpen,
-                    &error.to_string(),
-                ));
-            }
-        };
+    let streams = match open_managed_streams(http, &descriptor, deadline, config).await {
+        Ok(streams) => streams,
+        Err(error) => {
+            baseline.ensure_not_stopped(config)?;
+            return Err(launcher::startup_error(
+                config,
+                StartupFailure::StreamsDidNotOpen,
+                &error.to_string(),
+            ));
+        }
+    };
     Ok(ActiveConnection {
         descriptor,
         health,
@@ -214,8 +213,9 @@ async fn open_managed_streams(
     http: &reqwest::Client,
     descriptor: &RuntimeDescriptor,
     deadline: tokio::time::Instant,
-    startup_timeout: Duration,
+    config: &ManagedClientConfig,
 ) -> Result<ManagedStreamResponses> {
+    let startup_timeout = config.startup_timeout;
     // Either failure drops the sibling future, including any response it has
     // already opened. Both handshakes spend the same remaining startup budget.
     let (lifecycle, catalog) = tokio::try_join!(
@@ -223,7 +223,7 @@ async fn open_managed_streams(
             deadline,
             startup_timeout,
             "event stream",
-            event_stream::open(http, descriptor),
+            event_stream::open(http, descriptor, config.app),
         ),
         open_required_stream(
             deadline,
@@ -737,9 +737,7 @@ async fn probe_protocol_compatible_connection(
     if health.protocol_version != PROTOCOL_VERSION {
         return ConnectionProbe::Incompatible(Box::new(health));
     }
-    let Ok(streams) =
-        open_managed_streams(http, &descriptor, deadline, config.startup_timeout).await
-    else {
+    let Ok(streams) = open_managed_streams(http, &descriptor, deadline, config).await else {
         // The server found ready may have been stopped manually while its
         // streams opened, and then that stop is why they did not.
         return baseline

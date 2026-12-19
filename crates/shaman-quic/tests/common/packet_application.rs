@@ -353,6 +353,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
             ways: joins.clone(),
             server: harness.server_pin,
             proactive_standby: false,
+            upgrades: true,
             viewing: true,
             foreground: true,
             network: 1,
@@ -522,6 +523,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
                         .unwrap()
                         .is_some()
                 );
+                demand.upgrades = false;
                 demand.viewing = false;
                 carrier.set_packet_demand(demand);
             }
@@ -833,6 +835,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         ways: joins.clone(),
         server: harness.server_pin,
         proactive_standby: true,
+        upgrades: true,
         viewing: true,
         foreground: true,
         network: 1,
@@ -1290,6 +1293,7 @@ async fn check_traversal_demand(
     let device = DeviceVisibility::new();
     let report = |network| {
         carrier.set_packet_demand(shaman_pairing::PacketDemand {
+            upgrades: !device.is_low_data_mode(),
             viewing: device.wants_backup("desk", true),
             foreground: !device.is_backgrounded(),
             network,
@@ -1328,7 +1332,7 @@ async fn check_traversal_demand(
         }
     ));
     let quiet = Duration::from_millis(15);
-    assert!(timeout(quiet, attempts.recv()).await.is_err());
+    assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(1));
     device.set_low_data_mode(true);
     device.set_window_visible_session(1, Some("desk/1".into()));
     report(1);

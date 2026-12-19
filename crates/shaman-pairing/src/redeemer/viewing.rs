@@ -1,136 +1,100 @@
-//! Live local readers share one demand follower per authenticated client.
-//! The response body owns each reader until it ends or is dropped.
-
-use super::{PairingKey, Redeemer, RemoteBody, RemoteBodyKind, StoredRemote, StrongClient};
+//! Authenticated local app streams share one follower. Only live pairings
+//! participate. No catalog scope change or session switch resets demand.
+use super::{Redeemer, StrongClient};
 use shaman_protocol::RelayListing;
-use std::sync::Arc;
 use tokio::sync::watch;
 
-impl RemoteBody {
-    /// Hold viewing demand for this stream on the pairing that answered it.
-    /// A phone reports its visibility separately and never opts in here.
-    pub fn viewed_through(&mut self, redeemer: &Redeemer, logins: watch::Receiver<RelayListing>) {
-        if let RemoteBodyKind::Coming(coming) = &mut self.0
-            && coming.viewer.is_none()
-            && let Some(client) = &coming.interest
-        {
-            let remote = redeemer
-                .remotes
-                .read()
-                .unwrap()
-                .iter()
-                .find(|stored| client.pins(stored.server_pin, stored.generation))
-                .cloned();
-            if let Some(remote) = remote {
-                coming.viewer = Some(SessionViewer::new(
-                    redeemer.clone(),
-                    client.clone(),
-                    remote,
-                    logins,
-                ));
-            }
-        }
-    }
-}
-
-/// Count readers on the exact client that answered, even across a rename
-/// or a new pairing with the same name and fingerprint.
 #[derive(Default)]
-pub(crate) struct SessionViewers {
+pub(super) struct Apps {
     count: usize,
     following: Option<tokio::task::JoinHandle<()>>,
+    // A narrower catalog may drop the last session or listing subscription.
+    // Keep its live client until the app leaves or the connection goes away.
+    live: Vec<StrongClient>,
 }
 
-#[derive(Clone)]
-struct ViewedPairing {
-    redeemer: Redeemer,
-    client: StrongClient,
-    original: Arc<StoredRemote>,
-}
+struct App(Redeemer);
 
-impl ViewedPairing {
-    fn update(&self, viewing: bool) {
-        let remote = self
-            .redeemer
-            .remotes
-            .read()
-            .unwrap()
-            .iter()
-            .find(|stored| PairingKey::of(stored) == PairingKey::of(&self.original))
-            .cloned();
-        if let Some(ways) = self.redeemer.relays.get() {
-            let viewing = viewing && remote.is_some();
-            let remote = remote.as_ref().unwrap_or(&self.original);
-            self.redeemer
-                .apply_packet_viewing(&self.client, remote, ways, true, viewing, false);
+impl Redeemer {
+    /// Hold this guard for the lifetime of a desktop or terminal app stream.
+    pub fn open_app(&self, mut logins: watch::Receiver<RelayListing>) -> impl Drop + use<> {
+        let mut apps = self.apps.lock().unwrap();
+        apps.count += 1;
+        if apps.count == 1 {
+            let mut connections = self.connectivity_changes();
+            let mut offers = self.told_changes();
+            let mut records = self.listing_changes();
+            let mut installed = self.packet_changes();
+            let owner = self.clone();
+            apps.following = Some(tokio::spawn(async move {
+                loop {
+                    let changed = tokio::select! {
+                        result = installed.changed() => result,
+                        result = logins.changed() => result,
+                        result = connections.changed() => result,
+                        result = offers.changed() => result,
+                        result = records.changed() => result,
+                    };
+                    if changed.is_err() {
+                        return;
+                    }
+                    let mut apps = owner.apps.lock().unwrap();
+                    if apps.count == 0 {
+                        return;
+                    }
+                    owner.refresh_apps(&mut apps);
+                }
+            }));
+            self.refresh_apps(&mut apps);
         }
+        App(self.clone())
     }
 
-    fn follow(&self, mut logins: watch::Receiver<RelayListing>) -> tokio::task::JoinHandle<()> {
-        let mut installed = self.client.carrier_installed.subscribe();
-        let mut connections = self.redeemer.connectivity_changes();
-        let mut offers = self.redeemer.told_changes();
-        let mut records = self.redeemer.listing_changes();
-        let pairing = self.clone();
-        tokio::spawn(async move {
-            loop {
-                let changed = tokio::select! {
-                    result = installed.changed() => result,
-                    result = logins.changed() => result,
-                    result = connections.changed() => result,
-                    result = offers.changed() => result,
-                    result = records.changed() => result,
-                };
-                if changed.is_err() {
-                    return;
-                }
-                // Serialize refresh with the final reader leaving, even when
-                // cancellation arrived while this task was already running.
-                let readers = pairing.client.session_viewers.lock().unwrap();
-                if readers.count == 0 {
-                    return;
-                }
-                pairing.update(true);
-            }
-        })
-    }
-}
-
-pub(super) struct SessionViewer(ViewedPairing);
-
-impl SessionViewer {
-    fn new(
-        redeemer: Redeemer,
-        client: StrongClient,
-        remote: StoredRemote,
-        logins: watch::Receiver<RelayListing>,
-    ) -> Self {
-        let pairing = ViewedPairing {
-            redeemer,
-            client,
-            original: Arc::new(remote),
+    fn refresh_apps(&self, apps: &mut Apps) {
+        let Some(ways) = self.relays.get() else {
+            return;
         };
-        {
-            let mut readers = pairing.client.session_viewers.lock().unwrap();
-            readers.count += 1;
-            if readers.count == 1 {
-                readers.following = Some(pairing.follow(logins));
+        let mut live = Vec::new();
+        for remote in self.records() {
+            if remote.uncommitted {
+                continue;
             }
-            pairing.update(true);
+            let Some(client) = self.client_of(&remote.remote.name) else {
+                continue;
+            };
+            if !client.pins(remote.server_pin, remote.generation) {
+                continue;
+            }
+            let interested = apps.count != 0 && client.has_live_carrier();
+            self.apply_packet_viewing(
+                &client,
+                &remote,
+                ways,
+                super::PacketInterest::Local(interested),
+            );
+            if interested
+                && remote
+                    .remote
+                    .ways
+                    .iter()
+                    .any(|way| matches!(way, shaman_protocol::Way::Relay(_)))
+            {
+                live.push(client);
+            }
         }
-        Self(pairing)
+        apps.live = live;
     }
 }
 
-impl Drop for SessionViewer {
+impl Drop for App {
     fn drop(&mut self) {
-        let mut readers = self.0.client.session_viewers.lock().unwrap();
-        readers.count -= 1;
-        if readers.count == 0 {
-            if let Some(task) = readers.following.take() {
+        let mut apps = self.0.apps.lock().unwrap();
+        apps.count -= 1;
+        if apps.count == 0 {
+            if let Some(task) = apps.following.take() {
                 task.abort();
             }
-            self.0.update(false);
+            self.0.refresh_apps(&mut apps);
         }
     }
 }

@@ -207,7 +207,7 @@ impl MockQuicCarrier {
 impl CustomCarrier for MockQuicCarrier {
     fn set_packet_demand(&self, demand: shaman_pairing::PacketDemand) {
         self.viewing.store(
-            demand.viewing && demand.foreground && demand.relay.is_some(),
+            demand.upgrades && demand.foreground && demand.relay.is_some(),
             Ordering::Release,
         );
     }
@@ -929,7 +929,7 @@ async fn race_slow_packet_join(stall: bool) -> RelayRace {
 }
 
 #[tokio::test]
-async fn viewing_a_byte_relay_allows_one_authenticated_packet_upgrade() {
+async fn foreground_listing_allows_one_authenticated_packet_upgrade() {
     check_viewed_relay_upgrade(UpgradeCase::Succeeds).await;
 }
 
@@ -939,8 +939,8 @@ async fn stalled_packet_upgrade_leaves_byte_relay_standing_without_redialling() 
 }
 
 #[tokio::test]
-async fn leaving_the_view_cancels_a_pending_packet_upgrade() {
-    check_viewed_relay_upgrade(UpgradeCase::ViewClosed).await;
+async fn backgrounding_cancels_a_pending_packet_upgrade() {
+    check_viewed_relay_upgrade(UpgradeCase::Background).await;
 }
 
 struct ViewedRelay {
@@ -1050,36 +1050,18 @@ impl ViewedRelay {
         )
     }
 
-    async fn stream(&self, viewing: bool) -> shaman_pairing::Carried {
-        let request = Request::get("/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f/events")
-            .body(Full::<Bytes>::default())
-            .unwrap();
-        let mut answer = self
-            .redeemer
-            .ask_remote("desk", request, None, 0)
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        let shaman_pairing::Carried::Answered(response) = &mut answer else {
-            panic!("missing stream")
-        };
-        if viewing {
-            response
-                .body_mut()
-                .viewed_through(&self.redeemer, self.logins.subscribe());
-        }
-        answer
+    fn app(&self) -> impl Drop + use<> {
+        self.redeemer.open_app(self.logins.subscribe())
     }
 }
 
 #[tokio::test]
-async fn live_session_streams_keep_the_relay_upgrade_wanted_until_the_last_reader_leaves() {
+async fn apps_keep_the_relay_upgrade_wanted_until_the_last_app_leaves() {
     let fixture = ViewedRelay::start(false).await;
-    let thin = fixture.stream(false).await;
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(fixture.quic.attempts.load(Ordering::Acquire), 0);
-    drop(thin);
-    let first = fixture.stream(true).await;
-    let second = fixture.stream(true).await;
+    let first = fixture.app();
+    let second = fixture.app();
     drop(first);
     tokio::time::timeout(Duration::from_millis(500), async {
         while fixture.quic.attempts.load(Ordering::Acquire) == 0 {
@@ -1087,7 +1069,7 @@ async fn live_session_streams_keep_the_relay_upgrade_wanted_until_the_last_reade
         }
     })
     .await
-    .expect("live session should retry packet QUIC");
+    .expect("open app should retry packet QUIC");
     drop(second);
     fixture.relay.byte_started.notify_one();
     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1101,10 +1083,10 @@ async fn live_session_streams_keep_the_relay_upgrade_wanted_until_the_last_reade
 }
 
 #[tokio::test]
-async fn live_session_demand_follows_a_replacement_carrier() {
+async fn app_demand_follows_a_replacement_carrier() {
     let fixture = ViewedRelay::start(false).await;
-    let first = fixture.stream(true).await;
-    let second = fixture.stream(true).await;
+    let first = fixture.app();
+    let second = fixture.app();
     fixture.relay.byte_started.notify_one();
     wait_for_view(&fixture.quic.viewing).await;
     drop(first);
@@ -1121,9 +1103,9 @@ async fn live_session_demand_follows_a_replacement_carrier() {
 }
 
 #[tokio::test]
-async fn live_session_demand_reaches_a_newly_installed_lan_carrier() {
+async fn app_demand_reaches_a_newly_installed_lan_carrier() {
     let fixture = ViewedRelay::start(true).await;
-    let stream = fixture.stream(true).await;
+    let app = fixture.app();
     let (carrier, viewing) = fixture.direct_carrier();
     fixture.client.install_standing_lan(
         shaman_pairing::DiscoveryCandidateKey::new(
@@ -1134,14 +1116,14 @@ async fn live_session_demand_reaches_a_newly_installed_lan_carrier() {
         carrier,
     );
     wait_for_view(&viewing).await;
-    drop(stream);
+    drop(app);
     assert!(!viewing.load(Ordering::Acquire));
 }
 
 #[tokio::test]
-async fn live_session_demand_reaches_a_winner_installed_after_health() {
+async fn app_demand_reaches_a_winner_installed_after_health() {
     let fixture = ViewedRelay::start(true).await;
-    let stream = fixture.stream(true).await;
+    let app = fixture.app();
     let (carrier, viewing) = fixture.direct_carrier();
     fixture
         .client
@@ -1152,7 +1134,7 @@ async fn live_session_demand_reaches_a_winner_installed_after_health() {
             carrier,
         });
     wait_for_view(&viewing).await;
-    drop(stream);
+    drop(app);
     assert!(!viewing.load(Ordering::Acquire));
 }
 
@@ -1163,13 +1145,13 @@ async fn wait_for_view(viewing: &AtomicBool) {
         }
     })
     .await
-    .expect("replacement should inherit the live view");
+    .expect("replacement should inherit app demand");
 }
 
 enum UpgradeCase {
     Succeeds,
     Stalls,
-    ViewClosed,
+    Background,
 }
 
 async fn check_viewed_relay_upgrade(case: UpgradeCase) {
@@ -1186,16 +1168,15 @@ async fn check_viewed_relay_upgrade(case: UpgradeCase) {
     } = ViewedRelay::start(matches!(case, UpgradeCase::Stalls)).await;
     let origin = server.fingerprint().to_hex();
     let route = client.over(&Way::Relay(relay.relay_url.clone()));
-    let view = |fg, viewing| redeemer.update_packet_viewing("desk", &origin, fg, viewing);
-    view(true, false);
+    let view = |fg, viewing| redeemer.update_packet_viewing("desk", &origin, fg, viewing, false);
     view(false, true);
     redeemer.set_low_data_mode(true);
     view(true, true);
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
     redeemer.set_low_data_mode(false);
-    view(true, true);
-    view(true, true);
+    view(true, false);
+    view(true, false);
     tokio::time::timeout(Duration::from_millis(500), async {
         while quic.attempts.load(Ordering::Acquire) == 0 {
             tokio::task::yield_now().await;
@@ -1204,8 +1185,8 @@ async fn check_viewed_relay_upgrade(case: UpgradeCase) {
     .await
     .expect("active HTTP/2 fallback should retry packet QUIC");
     assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
-    if matches!(case, UpgradeCase::ViewClosed) {
-        view(true, false);
+    if matches!(case, UpgradeCase::Background) {
+        view(false, false);
         relay.byte_started.notify_one();
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));

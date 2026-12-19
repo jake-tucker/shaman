@@ -523,7 +523,7 @@ async fn attach() -> Result<()> {
     let log_guard = logging::init(config.runtime(), logging::Role::Client)
         .context("initialize client logging")?;
     let updates_dir = config.data_dir().join("updates");
-    let client = on_the_heap(|| ManagedClient::connect(config))
+    let client = on_the_heap(|| ManagedClient::connect(config.for_app()))
         .await
         .context("prepare the managed Shaman server connection")?;
     match on_the_heap(|| tui::run(client, Some(updates_dir))).await? {

@@ -5127,11 +5127,6 @@ pub(crate) fn failure_response(failure: PairingFailure) -> Response {
     crate::server::session_error_response(failure_status(&failure), failure.code, failure.message)
 }
 
-/// Local proxy only. Subscribe to relay changes only once the remote
-/// actually answers with a live session stream.
-#[derive(Clone)]
-pub(crate) struct SessionStream(pub crate::relays::RelayController);
-
 /// Carries a Client's or a Sidekick's `request` to the Remote `name`'s
 /// Session API through `redeemer`, as the local Server's own proxy of it
 /// does: its body read no further than the route it names reads one, and
@@ -5139,10 +5134,9 @@ pub(crate) struct SessionStream(pub crate::relays::RelayController);
 pub(crate) async fn proxy_remote(
     redeemer: &Redeemer,
     name: &str,
-    mut request: Request<Body>,
+    request: Request<Body>,
     author: Option<&Author>,
 ) -> std::result::Result<Response, PairingFailure> {
-    let stream = request.extensions_mut().remove::<SessionStream>();
     let forward_path = canonical_forward_path(request.uri());
     let upload =
         *request.method() == Method::POST && forward_path.as_deref() == Some(ATTACHMENTS_PATH);
@@ -5159,14 +5153,6 @@ pub(crate) async fn proxy_remote(
     Ok(
         match redeemer.ask_remote(name, request, author, limit).await? {
             Carried::Answered(mut answer) => {
-                if let Some(SessionStream(relays)) = stream
-                    && answer.status() == StatusCode::OK
-                    && streams_events(answer.headers())
-                {
-                    answer
-                        .body_mut()
-                        .viewed_through(redeemer, relays.subscribe());
-                }
                 *answer.version_mut() = axum::http::Version::HTTP_11;
                 answer.map(Body::new)
             }

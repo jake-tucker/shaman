@@ -785,6 +785,7 @@ pub async fn follow_packet_viewing(
     mut logins: watch::Receiver<u64>,
 ) {
     let mut visibility = device.subscribe();
+    let mut installed = redeemer.packet_changes();
     let mut connections = redeemer.connectivity_changes();
     let mut offers = redeemer.told_changes();
     loop {
@@ -793,11 +794,13 @@ pub async fn follow_packet_viewing(
             name,
             origin,
             online && !device.is_backgrounded(),
-            device.wants_backup(origin, online),
+            device.is_actively_viewing(origin),
+            device.is_low_data_mode(),
         );
         let changed = tokio::select! {
             res = visibility.changed() => res,
             res = network.changed() => res,
+            res = installed.changed() => res,
             res = connections.changed() => res,
             res = offers.changed() => res,
             res = logins.changed() => res,

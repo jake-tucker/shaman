@@ -20,6 +20,8 @@ Recommend one optional UDP port in relay setup. Require explicit configuration. 
 
 After enrolment, peers can exchange short-lived candidates and coordinate simultaneous probes inside the encrypted pairing. Use the same local UDP socket for reflection, probes and direct QUIC. Keep candidates in memory for one attempt on one network. An address or a successful probe alone proves no identity. Use QUIC path validation before moving a live stream.
 
+While a desktop or terminal app is open, or a phone app is in the foreground, try to improve each eligible live relay connection as soon as it is healthy. Include connections already open when the app starts. Keep retrying direct paths with bounded backoff while online, even when browsing or idle. Share the work across windows and stop when the last app leaves. An idle server never dials a remote solely to try this. A byte join gets one bounded packet upgrade while remaining usable.
+
 An open listener permits this even for a paused peer with an active connection. Closing it stops punching, withdraws direct candidates and cuts punched paths. The relay can still carry packets. Turning off LAN discovery only stops announcements. A successful punched path can outlive the relay that helped open it.
 
 ## Let either side retire a UDP format

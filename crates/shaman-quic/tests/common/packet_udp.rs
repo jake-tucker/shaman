@@ -516,6 +516,7 @@ pub(super) async fn exercise(_linux_mtu: bool) {
         ways: super::packet_application::test_joins(&peer),
         server: harness.server_pin,
         proactive_standby: true,
+        upgrades: false,
         viewing: false,
         foreground: true,
         network: 1,
@@ -559,11 +560,11 @@ pub(super) async fn exercise(_linux_mtu: bool) {
                         .is_err()
                 );
                 c.standby.store(false, Ordering::Relaxed);
-                demand.viewing = true;
+                demand.upgrades = true;
                 viewer.set_packet_demand(demand.clone());
                 timeout(Duration::from_secs(2), c.rebound.notified())
                     .await
-                    .expect("viewing wakes idle recovery");
+                    .expect("app demand wakes idle recovery");
                 // Drain the last successful observation before restoring the link.
                 c.reflected.notified().await;
                 c.blackhole.store(false, Ordering::Relaxed);
@@ -675,7 +676,7 @@ async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_healt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn viewing_after_udp_retirement_requests_fresh_reflection_on_the_same_relay() {
+async fn app_open_after_udp_retirement_requests_fresh_reflection_on_the_same_relay() {
     automatic_udp(None, check_resume).await;
 }
 
@@ -858,6 +859,7 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
         ways: super::packet_application::test_joins(peer),
         server: harness.server_pin,
         proactive_standby: true,
+        upgrades: true,
         viewing: true,
         foreground: true,
         network: 1,
@@ -916,6 +918,7 @@ async fn check_resume(pair: AutomaticPair<'_>) {
         ways: super::packet_application::test_joins(peer),
         server: harness.server_pin,
         proactive_standby: true,
+        upgrades: false,
         viewing: false,
         foreground: true,
         network: 1,
@@ -930,15 +933,15 @@ async fn check_resume(pair: AutomaticPair<'_>) {
     timeout(Duration::from_secs(2), verified())
         .await
         .expect("initial UDP verification");
-    // Withdraw the port while listing. The QUIC connection survives on
+    // Withdraw the port before the app opens. The QUIC connection survives on
     // WebSocket and the same network becomes eligible for traversal.
     assert!(udp.replace(None).await);
     assert_eq!(carrier.local_relay_udp(), Some(false));
-    demand.viewing = true;
+    demand.upgrades = true;
     carrier.set_packet_demand(demand);
     timeout(Duration::from_secs(2), verified())
         .await
-        .expect("viewing must restart retired UDP");
+        .expect("app demand must restart retired UDP");
     assert!(matches!(
         conn.check_health().await.unwrap(),
         H3HealthCheckOutcome::Compatible(_)

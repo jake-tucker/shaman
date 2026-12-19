@@ -285,7 +285,8 @@ with synthetic accounts.
    and WebSocket traffic on each blocked leg. Repeat with one older machine. After restoring
    reachability use a fresh join to check UDP again.
 4. Allow direct traffic and keep the serving listener open. With both reflections available
-   and active viewing, check for a validated direct handoff where NAT permits. Close the
+   and the app open, check for a validated direct handoff where NAT permits, first on the
+   session list and then while reading a session. Keep phones in the foreground. Close the
    listener and check fallback. Check restricted status during standby and recovery, then
    end the join and verify one anonymous summary. Compare counts and outcomes only. Keep
    addresses, pins, account details, candidates, credentials and traffic captures private.

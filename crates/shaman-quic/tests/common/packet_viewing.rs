@@ -251,7 +251,7 @@ async fn phone(scenario: Scenario) {
             panic!("missing stream")
         };
         assert_eq!(response.status(), StatusCode::OK);
-        response.body_mut().viewed_through(&redeemer, logins);
+        let _app = redeemer.open_app(logins);
         wait_for_sse_substring(response.body_mut(), "session_snapshot").await;
         sleep(INTERVAL).await;
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
@@ -476,7 +476,7 @@ async fn phone(scenario: Scenario) {
 /// Observe the public demand delivered to a carrier behind the real loopback proxy.
 #[derive(Default)]
 struct StreamCarrier {
-    views: AtomicUsize,
+    upgrades: std::sync::atomic::AtomicBool,
 }
 
 impl CustomCarrier for StreamCarrier {
@@ -509,9 +509,9 @@ impl CustomCarrier for StreamCarrier {
     }
 
     fn set_packet_demand(&self, report: shaman_pairing::PacketDemand) {
-        if report.viewing {
-            self.views.fetch_add(1, Ordering::Relaxed);
-        }
+        assert!(!report.viewing);
+        self.upgrades
+            .store(report.upgrades && report.foreground, Ordering::Release);
     }
     fn is_closed(&self) -> bool {
         false
@@ -522,8 +522,12 @@ impl CustomCarrier for StreamCarrier {
     }
 }
 
-#[tokio::test]
-async fn loopback_viewing_requires_a_successful_remote_session_event_stream() {
+async fn observed_pairing() -> (
+    RealPairingHarness,
+    shaman_pairing::StrongClient,
+    Carrier,
+    Arc<StreamCarrier>,
+) {
     let harness = RealPairingHarness::start("loopback-viewing").await;
     let redeemer = harness.seam.redeemer();
     let remote = deterministic_signer(IdentityKind::SoftwareMlDsa87, [92; 32]);
@@ -556,16 +560,77 @@ async fn loopback_viewing_requires_a_successful_remote_session_event_stream() {
         .staged_pairing_client(&stored)
         .await
         .unwrap_or_else(|e| panic!("{}", e.message));
-    let _feed = client.try_claim_pairing_feed().unwrap();
     let observer = Arc::new(StreamCarrier::default());
     let facts = AuthenticatedServerConnection::from_verified_identity(
         remote.identity().clone(),
         &stored.server_pin,
     )
     .unwrap();
+    (
+        harness,
+        client,
+        Carrier::from_custom(observer.clone(), facts),
+        observer,
+    )
+}
+
+#[tokio::test]
+async fn phone_listing_starts_before_installation_and_resumes_without_a_view() {
+    let (harness, client, carrier, observer) = observed_pairing().await;
+    let redeemer = harness.seam.redeemer();
+    let origin = redeemer
+        .stored_remote("desk")
+        .unwrap_or_else(|e| panic!("{}", e.message))
+        .remote
+        .fingerprint;
+    let device = DeviceVisibility::new();
+    device.report_scene_state("phone", AppSceneState::ForegroundActive);
+    let (network, online) = watch::channel(true);
+    let (_logins, changes) = watch::channel(0);
+    {
+        let mut follow = std::pin::pin!(follow_packet_viewing(
+            &redeemer, "desk", &origin, &device, online, changes
+        ));
+        assert!(futures_util::poll!(&mut follow).is_pending());
+        client.install_standing_lan(
+            shaman_pairing::DiscoveryCandidateKey::new(
+                1,
+                harness.h2_addr.ip(),
+                shaman_pairing::DirectPorts::from_dual(7443, 7443).unwrap(),
+            ),
+            carrier,
+        );
+        let mut check = async |expected| {
+            assert!(futures_util::poll!(&mut follow).is_pending());
+            assert_eq!(observer.upgrades.load(Ordering::Acquire), expected);
+        };
+        check(true).await;
+        network.send_replace(false);
+        check(false).await;
+        network.send_replace(true);
+        check(true).await;
+        device.set_low_data_mode(true);
+        check(false).await;
+        device.set_low_data_mode(false);
+        check(true).await;
+        device.report_scene_state("phone", AppSceneState::Background);
+        redeemer.set_backgrounded(true);
+        check(false).await;
+        device.report_scene_state("phone", AppSceneState::ForegroundActive);
+        check(false).await;
+        redeemer.set_backgrounded(false);
+        check(true).await;
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn loopback_apps_share_upgrades_independently_of_session_streams() {
+    let (harness, client, carrier, observer) = observed_pairing().await;
+    let _feed = client.try_claim_pairing_feed().unwrap();
     client
-        .over(&way)
-        .install_standing(Carrier::from_custom(observer.clone(), facts));
+        .over(&Way::Direct(harness.h2_addr))
+        .install_standing(carrier);
     let descriptor = harness.server.descriptor();
     let get = async |path: &str| {
         harness
@@ -588,11 +653,38 @@ async fn loopback_viewing_requires_a_successful_remote_session_event_stream() {
         &format!("{session}/events?json"),
     ] {
         assert_eq!(get(path).await, 200);
-        assert_eq!(observer.views.load(Ordering::Relaxed), 0, "{path}");
+        assert!(!observer.upgrades.load(Ordering::Acquire), "{path}");
     }
     assert_eq!(get(&format!("{session}/events?missing")).await, 404);
-    assert_eq!(observer.views.load(Ordering::Relaxed), 0);
+    assert!(!observer.upgrades.load(Ordering::Acquire));
     assert_eq!(get(&format!("{session}/events")).await, 200);
-    assert!(observer.views.load(Ordering::Relaxed) > 0);
+    let events = async |app: bool| {
+        let mut req = harness
+            .http
+            .get(format!("{}/v1/events", descriptor.base_url))
+            .bearer_auth(&descriptor.token);
+        if app {
+            req = req.header("x-shaman-app", "1");
+        }
+        req.send().await.unwrap().error_for_status().unwrap()
+    };
+    let service = events(false).await;
+    assert!(!observer.upgrades.load(Ordering::Acquire));
+    let first = events(true).await;
+    assert!(observer.upgrades.load(Ordering::Acquire));
+    let second = events(true).await;
+    drop(first);
+    assert_eq!(get("sessions").await, 200);
+    assert_eq!(get(&format!("{session}/events")).await, 200);
+    assert!(observer.upgrades.load(Ordering::Acquire));
+    drop(second);
+    timeout(Duration::from_secs(2), async {
+        while observer.upgrades.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("last app closes while service remains");
+    drop(service);
     harness.shutdown().await;
 }

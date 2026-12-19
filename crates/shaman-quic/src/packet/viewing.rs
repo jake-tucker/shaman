@@ -61,7 +61,7 @@ pub(crate) async fn follow_viewing(
                 let _ = paths.handle.mark_path_doubtful(id).await;
             }
             if promoted
-                && viewing
+                && report.upgrades
                 && let Some(direct) = snapshot
                     .routes
                     .iter()

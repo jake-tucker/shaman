@@ -17,8 +17,13 @@ use super::ManagedEvent;
 pub(super) async fn open(
     http: &reqwest::Client,
     descriptor: &RuntimeDescriptor,
+    app: bool,
 ) -> reqwest::Result<reqwest::Response> {
-    http.get(format!("{}/v1/events", descriptor.base_url))
+    let mut request = http.get(format!("{}/v1/events", descriptor.base_url));
+    if app {
+        request = request.header("x-shaman-app", "1");
+    }
+    request
         .bearer_auth(&descriptor.token)
         .send()
         .await?

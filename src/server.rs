@@ -3504,27 +3504,37 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
 
-    Sse::new(event_stream(
-        shutdown,
-        state.settings.subscribe(),
-        state.model_catalog.clone(),
-        state.relays.subscribe(),
-        ServingEvents {
-            listener: state.serving.listener(),
-            direct_addresses: state.serving.subscribe_direct_addresses(),
-            invite: state.serving.invite_standing(),
-            offers: state.serving.offers(),
-            remotes: state.serving.redeemer().clone(),
-            peers: state.serving.peer_listing(),
-            identity: state.identity.standing(),
-        },
-        OnboardingAndUpdates {
-            onboarded: state.onboarded.subscribe(),
-            updates: state.updates.subscribe(),
-            wsl: state.wsl_service.subscribe(),
-        },
-        state.timings.sse_keepalive_interval,
-    ))
+    let app = headers
+        .get("x-shaman-app")
+        .is_some_and(|value| value == "1")
+        .then(|| state.serving.redeemer().open_app(state.relays.subscribe()));
+    Sse::new(
+        event_stream(
+            shutdown,
+            state.settings.subscribe(),
+            state.model_catalog.clone(),
+            state.relays.subscribe(),
+            ServingEvents {
+                listener: state.serving.listener(),
+                direct_addresses: state.serving.subscribe_direct_addresses(),
+                invite: state.serving.invite_standing(),
+                offers: state.serving.offers(),
+                remotes: state.serving.redeemer().clone(),
+                peers: state.serving.peer_listing(),
+                identity: state.identity.standing(),
+            },
+            OnboardingAndUpdates {
+                onboarded: state.onboarded.subscribe(),
+                updates: state.updates.subscribe(),
+                wsl: state.wsl_service.subscribe(),
+            },
+            state.timings.sse_keepalive_interval,
+        )
+        .map(move |event| {
+            let _keep_alive = &app;
+            event
+        }),
+    )
     .into_response()
 }
 
@@ -4284,20 +4294,6 @@ async fn proxy_remote(
         return pairing_error_response(error.into_pairing_failure());
     }
     *request.uri_mut() = uri;
-    // Desktop and TUI attach and resubscribe through this same route.
-    // The tree, catalog and brokered streams can run in the background.
-    if request.method() == axum::http::Method::GET
-        && request
-            .uri()
-            .path()
-            .strip_prefix("/v1/sessions/")
-            .and_then(|tail| tail.strip_suffix("/events"))
-            .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
-    {
-        request
-            .extensions_mut()
-            .insert(crate::serving::SessionStream(state.relays.clone()));
-    }
     match crate::serving::proxy_remote(state.serving.redeemer(), &name, request, None).await {
         Ok(response) => response,
         Err(error) => pairing_error_response(error),

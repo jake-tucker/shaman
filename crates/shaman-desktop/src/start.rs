@@ -465,7 +465,7 @@ pub async fn attach(config: &StartConfig, land: Land) -> Result<ManagedClient, S
         )));
     }
     let client = client_for_launch(config, &land);
-    ManagedClient::connect_reporting(client, |stage| {
+    ManagedClient::connect_reporting(client.for_app(), |stage| {
         land(StartEvent::Stage(stage));
     })
     .await

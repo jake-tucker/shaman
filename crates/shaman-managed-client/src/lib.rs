@@ -112,6 +112,7 @@ impl std::fmt::Debug for EnvSource {
 
 #[derive(Clone, Debug)]
 pub struct ManagedClientConfig {
+    app: bool,
     runtime: RuntimeConfig,
     server_executable: PathBuf,
     server_environment: Vec<(OsString, OsString)>,
@@ -141,8 +142,16 @@ pub struct ManagedClientConfig {
 }
 
 impl ManagedClientConfig {
+    /// Keep improving live pairing connections for this app's lifetime,
+    /// including after reconnecting to a replacement server.
+    pub fn for_app(mut self) -> Self {
+        self.app = true;
+        self
+    }
+
     pub fn new(state_base_dir: impl AsRef<Path>, channel: impl ChannelName) -> Result<Self> {
         Ok(Self {
+            app: false,
             runtime: RuntimeConfig::new(state_base_dir, channel)?,
             server_executable: std::env::current_exe().context("find current Shaman executable")?,
             server_environment: Vec::new(),

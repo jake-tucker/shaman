@@ -95,6 +95,8 @@ pub struct PacketDemand {
     pub relay: Option<String>,
     pub ways: Arc<dyn crate::RelayWays>,
     pub server: Fingerprint,
+    /// App interest in improving a live connection, independent of standby.
+    pub upgrades: bool,
     pub viewing: bool,
     /// May open a new speculative relay leg while direct carries the work
     /// (phones only, ADR-0122). Independent of traversal on a live relay.

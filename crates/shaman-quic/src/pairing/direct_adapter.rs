@@ -70,6 +70,9 @@ pub struct DirectH3Carrier {
     _owned_endpoint: Option<Endpoint>,
     _viewing: tokio::task::JoinSet<()>,
     traversal: std::sync::OnceLock<()>,
+    // Session changes affect standby only. Never interrupt a punch or
+    // restart reflection just because the reader navigated.
+    traversal_demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
     demand: tokio::sync::watch::Sender<Option<shaman_pairing::PacketDemand>>,
 }
 
@@ -103,6 +106,7 @@ impl DirectH3Carrier {
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
             _viewing: viewing,
+            traversal_demand: tokio::sync::watch::Sender::new(None),
             traversal: Default::default(),
             demand,
         })
@@ -130,7 +134,7 @@ impl DirectH3Carrier {
         }
         tokio::spawn(crate::packet::traversal::follow(
             self.conn.clone(),
-            self.demand.subscribe(),
+            self.traversal_demand.subscribe(),
             timings,
             prepare,
         ));
@@ -238,10 +242,13 @@ impl CustomCarrier for DirectH3Carrier {
                 && old.network == demand.network
                 && old.relay == demand.relay
                 && old.foreground == demand.foreground
-                && old.viewing == demand.viewing
-                && old.proactive_standby == demand.proactive_standby
+                && old.upgrades == demand.upgrades
             {
-                return false;
+                if old.viewing == demand.viewing && old.proactive_standby == demand.proactive_standby {
+                    return false;
+                }
+                *current = Some(demand);
+                return true;
             }
             let changed = current
                 .as_ref()
@@ -249,8 +256,9 @@ impl CustomCarrier for DirectH3Carrier {
             if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
                 paths.refresh_ports(demand.foreground, changed);
             }
-            shaman_pairing::traversal_event!("client demand server={} network={} foreground={} viewing={} relay={} changed_network={changed}",
-                demand.server.short_hex(),demand.network,demand.foreground,demand.viewing,demand.relay.is_some());
+            shaman_pairing::traversal_event!("client demand server={} network={} foreground={} upgrades={} viewing={} relay={} changed_network={changed}",
+                demand.server.short_hex(),demand.network,demand.foreground,demand.upgrades,demand.viewing,demand.relay.is_some());
+            self.traversal_demand.send_replace(Some(demand.clone()));
             *current = Some(demand);
             true
         });

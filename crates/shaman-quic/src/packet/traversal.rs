@@ -124,7 +124,7 @@ impl ServerMultipathHandle {
 
 fn eligible(demand: &PacketDemand) -> bool {
     demand.foreground
-        && demand.viewing
+        && demand.upgrades
         && demand
             .relay
             .as_ref()
@@ -273,18 +273,18 @@ pub(crate) async fn follow<F, T>(
                 && paths.has_live_leg(owner)
         });
         // Hold demand through both preparation and traversal backoff. A new
-        // viewer wakes an idle driver without replacing its observation.
+        // app wakes an idle driver without replacing its observation.
         let _viewer = relay
             .and_then(|owner| paths.live_carrier(owner))
             .map(|leg| leg.watch_udp());
         let delay = retry.delay(current.network);
         traversal_event!(
-            "client traversal server={} network={} relay={primary:?} eligible={} foreground={} viewing={} cooldown_ms={}",
+            "client traversal server={} network={} relay={primary:?} eligible={} foreground={} upgrades={} cooldown_ms={}",
             current.server.short_hex(),
             current.network,
             relay.is_some(),
             current.foreground,
-            current.viewing,
+            current.upgrades,
             delay.as_millis()
         );
         let start = Instant::now();
