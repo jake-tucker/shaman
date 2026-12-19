@@ -706,7 +706,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
 /// keyboard closes (e.g. via its toggle button or window resize).
 fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
-    if window.metrics.is_open() || window.issues_open() || window.network_map_open() {
+    if window.dedicated_view_open() {
         window.synced_surface = None;
         return false;
     }
@@ -960,6 +960,14 @@ fn whole_window_band(kit: &rune_kit::Kit, controls: Controls) -> El {
         // marks its bands so and offers no way not to, and under Linux's system frame it moves the window as a
         // drag on the frame would.
         .window_drag()
+}
+
+impl Window {
+    /// Whether a full-work-area dedicated view (Usage Metrics, Issues, or Network map) is open in
+    /// place of the Session transcript.
+    pub(crate) fn dedicated_view_open(&self) -> bool {
+        self.metrics.is_open() || self.issues_open() || self.network_map_open()
+    }
 }
 
 /// The three panes, once there is a Server to draw from, on Rune's split view with its main pane flat: the Sidebar,

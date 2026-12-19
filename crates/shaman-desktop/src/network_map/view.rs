@@ -8,9 +8,8 @@ use rune_kit::{
 use shaman_client_model::status::StatusRole;
 
 use super::model::{
-    EvidenceStanding, IncomingConnectivity, IncomingPairing, MachineNode, MapFilter,
-    MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow, OutgoingConnectivity,
-    OutgoingPairing, THIS_MACHINE_NODE_ID, short_fingerprint,
+    EvidenceStanding, IncomingPairing, MachineNode, MapFilter, MapPresentation, MapSelection,
+    NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing, THIS_MACHINE_NODE_ID, short_fingerprint,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
@@ -143,8 +142,8 @@ fn toolbar(
         .control_size(ControlSize::Small)
         .disabled(!map.can_go_back())
         .on_press(move |w: &mut Window, tx: &mut Tx| {
-            mutate_target(w, &back_target, tx, |m, snap, _| {
-                m.go_back(snap);
+            mutate_target(w, &back_target, tx, |m, snap, tx| {
+                m.go_back(snap, tx);
             });
         })
         .build(kit)
@@ -157,8 +156,8 @@ fn toolbar(
         .control_size(ControlSize::Small)
         .disabled(!map.can_go_forward())
         .on_press(move |w: &mut Window, tx: &mut Tx| {
-            mutate_target(w, &fwd_target, tx, |m, snap, _| {
-                m.go_forward(snap);
+            mutate_target(w, &fwd_target, tx, |m, snap, tx| {
+                m.go_forward(snap, tx);
             });
         })
         .build(kit)
@@ -1127,7 +1126,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     .child(inspector_row("Full identity", &out.fingerprint, kit))
                     .child(inspector_row(
                         "Connectivity",
-                        &outgoing_connectivity_detail(&out.connectivity, &out.alias),
+                        &out.connectivity.detail_label(&out.alias),
                         kit,
                     ))
                     .child(inspector_row("Access", out.access.label(), kit));
@@ -1180,7 +1179,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     .child(inspector_row("Full identity", &inc.fingerprint, kit))
                     .child(inspector_row(
                         "Connectivity",
-                        &incoming_connectivity_detail(&inc.connectivity, &inc.name),
+                        &inc.connectivity.detail_label(&inc.name),
                         kit,
                     ))
                     .child(inspector_row("Access", inc.access.label(), kit));
@@ -1213,37 +1212,6 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
     }
 
     panel
-}
-
-fn outgoing_connectivity_detail(conn: &OutgoingConnectivity, alias: &str) -> String {
-    match conn {
-        OutgoingConnectivity::Connected { path_summary } => format!("Connected ({path_summary})"),
-        OutgoingConnectivity::Idle => {
-            "Idle · no live connection evidence (saved ways do not prove a live connection)"
-                .to_owned()
-        }
-        OutgoingConnectivity::Unavailable => "Unavailable · last observed not answering".to_owned(),
-        OutgoingConnectivity::Revoked => "Revoked · pairing ended on the remote".to_owned(),
-        OutgoingConnectivity::NeedsRemoteUpdate => {
-            format!("Shaman on {alias} needs updating")
-        }
-        OutgoingConnectivity::NeedsLocalUpdate => {
-            "Shaman on this machine needs updating".to_owned()
-        }
-    }
-}
-
-fn incoming_connectivity_detail(conn: &IncomingConnectivity, name: &str) -> String {
-    match conn {
-        IncomingConnectivity::Connected { active_paths } if active_paths.is_empty() => {
-            "Connected · active path unknown".to_owned()
-        }
-        IncomingConnectivity::Connected { active_paths } => {
-            format!("Connected ({})", active_paths.join(", "))
-        }
-        IncomingConnectivity::Idle { .. } => "Idle · not connected".to_owned(),
-        IncomingConnectivity::NeedsPeerUpdate => format!("Shaman on {name} needs updating"),
-    }
 }
 
 fn inspector_heading(title: &str, kit: &Kit) -> El {
@@ -1288,11 +1256,10 @@ fn muted_note(words: &str, kit: &Kit) -> El {
 
 fn tone_ink(kit: &Kit, tone: PortTone) -> rune::Color {
     match tone {
-        PortTone::Success => kit.c.success.fg,
-        PortTone::Warning => kit.c.warning.fg,
-        PortTone::Info => kit.c.info.fg,
-        PortTone::Danger => kit.c.danger.fg,
-        PortTone::Accent => kit.c.info.fg,
+        PortTone::Success => theme::role(kit, StatusRole::Success),
+        PortTone::Warning => theme::role(kit, StatusRole::Warning),
+        PortTone::Info | PortTone::Accent => theme::role(kit, StatusRole::Info),
+        PortTone::Danger => theme::role(kit, StatusRole::Error),
         PortTone::Neutral => kit.c.text_muted,
     }
 }

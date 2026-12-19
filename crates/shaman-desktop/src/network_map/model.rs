@@ -18,7 +18,8 @@ use std::f32::consts::TAU;
 
 use rune::{TextEdit, Tx};
 use rune_kit::{
-    EdgeStyle, GraphEdge, GraphNode, NodeGraphState, PortEndpoint, PortSide, PortSpec, PortTone,
+    EdgeStyle, GraphEdge, GraphNode, GraphNodeId, NodeGraphState, PortEndpoint, PortSide, PortSpec,
+    PortTone, ViewportSnapshot,
 };
 use shaman_client_model::client::ClientModel;
 use shaman_protocol::{
@@ -113,8 +114,10 @@ fn access_from_grant(grant: Option<PeerGrant>) -> AccessStanding {
 pub(crate) enum OutgoingConnectivity {
     /// An already-recorded passive local observation reported a live connection.
     Connected { path_summary: String },
-    /// Paired, with no live connection evidence recorded.
+    /// Observed passively via loopback with no open connection currently active.
     Idle,
+    /// Paired locally, but no passive connectivity observation has been received yet.
+    Unknown,
     /// Last observed as unavailable / not answering.
     Unavailable,
     /// The remote ended or revoked this pairing.
@@ -138,6 +141,7 @@ impl OutgoingConnectivity {
         match self {
             Self::Connected { path_summary } => format!("Connected · {path_summary}"),
             Self::Idle => "Idle".to_owned(),
+            Self::Unknown => "Not yet observed".to_owned(),
             Self::Unavailable => "Unavailable".to_owned(),
             Self::Revoked => "Revoked".to_owned(),
             Self::NeedsRemoteUpdate => "Remote needs update".to_owned(),
@@ -145,10 +149,28 @@ impl OutgoingConnectivity {
         }
     }
 
+    pub(crate) fn detail_label(&self, alias: &str) -> String {
+        match self {
+            Self::Connected { path_summary } => format!("Connected · {path_summary}"),
+            Self::Idle => {
+                "Idle · no open connection observed (saved ways do not prove a live connection)"
+                    .to_owned()
+            }
+            Self::Unknown => {
+                "Not yet observed · waiting for local connectivity snapshot (saved ways do not prove a live connection)"
+                    .to_owned()
+            }
+            Self::Unavailable => "Unavailable · last observed not answering".to_owned(),
+            Self::Revoked => "Revoked · pairing ended on the remote".to_owned(),
+            Self::NeedsRemoteUpdate => format!("Shaman on {alias} needs updating"),
+            Self::NeedsLocalUpdate => "Shaman on this machine needs updating".to_owned(),
+        }
+    }
+
     pub(crate) fn tone(&self) -> PortTone {
         match self {
             Self::Connected { .. } => PortTone::Success,
-            Self::Idle => PortTone::Neutral,
+            Self::Idle | Self::Unknown => PortTone::Neutral,
             Self::Unavailable
             | Self::Revoked
             | Self::NeedsRemoteUpdate
@@ -187,6 +209,17 @@ impl IncomingConnectivity {
             Self::Connected { active_paths } => format!("Connected · {}", active_paths.join(", ")),
             Self::Idle { .. } => "Idle".to_owned(),
             Self::NeedsPeerUpdate => "Peer needs update".to_owned(),
+        }
+    }
+
+    pub(crate) fn detail_label(&self, name: &str) -> String {
+        match self {
+            Self::Connected { active_paths } if active_paths.is_empty() => {
+                "Connected · path unknown".to_owned()
+            }
+            Self::Connected { active_paths } => format!("Connected · {}", active_paths.join(", ")),
+            Self::Idle { .. } => "Idle · not connected".to_owned(),
+            Self::NeedsPeerUpdate => format!("Shaman on {name} needs updating"),
         }
     }
 
@@ -407,6 +440,7 @@ impl NetworkMapSnapshot {
     pub(crate) fn from_local(
         model: &ClientModel,
         passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
+        passive_loaded: bool,
     ) -> Self {
         let remotes_heard = model.remotes().heard();
         let peers_heard = model.peers_heard();
@@ -428,6 +462,7 @@ impl NetworkMapSnapshot {
             model.remotes().listed(),
             model.peers(),
             passive_connectivity,
+            passive_loaded,
             evidence,
         )
     }
@@ -438,6 +473,7 @@ impl NetworkMapSnapshot {
         remotes: &[Remote],
         peers: &[Peer],
         passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
+        passive_loaded: bool,
         evidence: EvidenceStanding,
     ) -> Self {
         let mut by_fp: BTreeMap<String, (Vec<&Remote>, Vec<&Peer>)> = BTreeMap::new();
@@ -473,8 +509,11 @@ impl NetworkMapSnapshot {
                     is_outgoing: true,
                     is_selected_remote: remote_selected,
                 });
-                let connectivity =
-                    outgoing_connectivity(remote, passive_connectivity.get(&remote.name));
+                let connectivity = outgoing_connectivity(
+                    remote,
+                    passive_connectivity.get(&remote.name),
+                    passive_loaded,
+                );
                 let access = access_from_grant(remote.grant());
                 let saved_ways = remote.ways.iter().map(SavedWay::from_way).collect();
                 outgoing.push(OutgoingPairing {
@@ -576,6 +615,7 @@ impl NetworkMapSnapshot {
 fn outgoing_connectivity(
     remote: &Remote,
     passive: Option<&RemoteConnectivitySnapshot>,
+    passive_loaded: bool,
 ) -> OutgoingConnectivity {
     match remote.status {
         RemoteStatus::Revoked => return OutgoingConnectivity::Revoked,
@@ -585,7 +625,8 @@ fn outgoing_connectivity(
         RemoteStatus::Available => {}
     }
     // Never infer a live connection from `remote.ways`. Only an explicit existing passive
-    // connectivity observation with a reported active connection establishes a connected state.
+    // connectivity observation with a reported active connection establishes a connected state,
+    // and only a loaded passive loopback observation establishes Idle (otherwise Unknown).
     if let Some(obs) = passive {
         if let Some(path) = obs.selected_work_path {
             return OutgoingConnectivity::Connected {
@@ -597,8 +638,13 @@ fn outgoing_connectivity(
                 path_summary: first.path.label().to_owned(),
             };
         }
+        return OutgoingConnectivity::Idle;
     }
-    OutgoingConnectivity::Idle
+    if passive_loaded {
+        OutgoingConnectivity::Idle
+    } else {
+        OutgoingConnectivity::Unknown
+    }
 }
 
 fn incoming_connectivity(peer: &Peer) -> IncomingConnectivity {
@@ -703,10 +749,11 @@ impl MapSelection {
 }
 
 /// One entry in a window's independent Back/Forward navigation history.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NavEntry {
     pub(crate) selection: MapSelection,
     pub(crate) presentation: MapPresentation,
+    pub(crate) viewport: Option<ViewportSnapshot>,
 }
 
 /// Independent per-window state for a network map (in-place or detached window).
@@ -729,6 +776,7 @@ impl Default for NetworkMapWindow {
         let initial = NavEntry {
             selection: MapSelection::ThisMachine,
             presentation: MapPresentation::Graph,
+            viewport: None,
         };
         Self {
             presentation: MapPresentation::Graph,
@@ -753,6 +801,7 @@ impl NetworkMapWindow {
             history: vec![NavEntry {
                 selection: initial_selection,
                 presentation: MapPresentation::Graph,
+                viewport: None,
             }],
             history_index: 0,
             ..Self::default()
@@ -767,6 +816,7 @@ impl NetworkMapWindow {
         view.history = vec![NavEntry {
             selection: view.selection.clone(),
             presentation: view.presentation,
+            viewport: Some(self.graph.viewport_snapshot()),
         }];
         view.history_index = 0;
         view
@@ -784,12 +834,22 @@ impl NetworkMapWindow {
         self.filter != MapFilter::All || !self.search.text.trim().is_empty()
     }
 
+    fn snapshot_current_viewport(&mut self) {
+        if let Some(current) = self.history.get_mut(self.history_index) {
+            current.viewport = Some(self.graph.viewport_snapshot());
+        }
+    }
+
     fn push_history(&mut self) {
+        self.snapshot_current_viewport();
         let entry = NavEntry {
             selection: self.selection.clone(),
             presentation: self.presentation,
+            viewport: Some(self.graph.viewport_snapshot()),
         };
-        if self.history.get(self.history_index) == Some(&entry) {
+        if self.history.get(self.history_index).is_some_and(|cur| {
+            cur.selection == entry.selection && cur.presentation == entry.presentation
+        }) {
             return;
         }
         self.history.truncate(self.history_index + 1);
@@ -818,29 +878,39 @@ impl NetworkMapWindow {
         }
     }
 
-    pub(crate) fn go_back(&mut self, snapshot: &NetworkMapSnapshot) -> bool {
+    pub(crate) fn go_back(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) -> bool {
         if !self.can_go_back() {
             return false;
         }
+        self.snapshot_current_viewport();
         self.history_index -= 1;
         let entry = self.history[self.history_index].clone();
         self.selection = entry.selection;
         self.presentation = entry.presentation;
         self.notice = None;
         self.reconcile(snapshot);
+        if let Some(vp) = entry.viewport {
+            self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
+            self.graph.restore_viewport(vp, tx);
+        }
         true
     }
 
-    pub(crate) fn go_forward(&mut self, snapshot: &NetworkMapSnapshot) -> bool {
+    pub(crate) fn go_forward(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) -> bool {
         if !self.can_go_forward() {
             return false;
         }
+        self.snapshot_current_viewport();
         self.history_index += 1;
         let entry = self.history[self.history_index].clone();
         self.selection = entry.selection;
         self.presentation = entry.presentation;
         self.notice = None;
         self.reconcile(snapshot);
+        if let Some(vp) = entry.viewport {
+            self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
+            self.graph.restore_viewport(vp, tx);
+        }
         true
     }
 
@@ -876,12 +946,44 @@ impl NetworkMapWindow {
 
     pub(crate) fn centre_on_this_machine(&mut self, snapshot: &NetworkMapSnapshot, tx: &mut Tx) {
         self.select(MapSelection::ThisMachine, snapshot);
-        self.fit_all(tx);
+        self.focus_selection(tx);
     }
 
     pub(crate) fn focus_selection(&mut self, tx: &mut Tx) {
         self.graph.measure_viewport(self.viewport, 28.0, 0.25, 3.0);
-        self.graph.fit_graph(tx);
+        if let Some(bounds) = self.selection_world_bounds() {
+            self.graph.camera_mut().fit_rect(bounds, tx);
+        } else {
+            self.graph.fit_graph(tx);
+        }
+        self.snapshot_current_viewport();
+    }
+
+    fn selection_world_bounds(&self) -> Option<[f32; 4]> {
+        let pad = 64.0;
+        let node_rect = |id: &str| -> Option<[f32; 4]> {
+            let pos = self.graph.world_position(&GraphNodeId::from(id))?;
+            Some([
+                pos[0] - pad,
+                pos[1] - pad,
+                NODE_WIDTH + pad * 2.0,
+                NODE_HEIGHT + pad * 2.0,
+            ])
+        };
+        match &self.selection {
+            MapSelection::ThisMachine => node_rect(THIS_MACHINE_NODE_ID),
+            MapSelection::Machine { fingerprint, .. } => node_rect(fingerprint),
+            MapSelection::Outgoing { fingerprint, .. }
+            | MapSelection::Incoming { fingerprint, .. } => {
+                let a = node_rect(THIS_MACHINE_NODE_ID)?;
+                let b = node_rect(fingerprint)?;
+                let min_x = a[0].min(b[0]);
+                let min_y = a[1].min(b[1]);
+                let max_x = (a[0] + a[2]).max(b[0] + b[2]);
+                let max_y = (a[1] + a[3]).max(b[1] + b[3]);
+                Some([min_x, min_y, max_x - min_x, max_y - min_y])
+            }
+        }
     }
 
     /// Reconciles selection, aliases, removals, and node graph geometry against `snapshot`.

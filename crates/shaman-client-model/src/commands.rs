@@ -154,7 +154,11 @@ pub enum SemanticCommandId {
     IssuesToggle,
     /// Opens the desktop network map showing this machine's pairings, or
     /// leaves it for what it covered.
-    NetworkMapOpen,
+    NetworkMapToggle,
+    /// Steps back in the active network map window's navigation history.
+    NetworkMapBack,
+    /// Steps forward in the active network map window's navigation history.
+    NetworkMapForward,
     /// Takes the issue the next Session would begin from off the Landing.
     LandingIssueDetach,
     /// Takes the pull request the next Session would begin to work on off the
@@ -998,7 +1002,9 @@ impl SemanticCommandId {
             Self::ContextClose => "context.close",
             Self::MetricsShow => "metrics.show",
             Self::IssuesToggle => "issues.toggle",
-            Self::NetworkMapOpen => "network_map.open",
+            Self::NetworkMapToggle => "network_map.toggle",
+            Self::NetworkMapBack => "network_map.back",
+            Self::NetworkMapForward => "network_map.forward",
             Self::LandingIssueDetach => "landing.issue.detach",
             Self::LandingPullRequestDetach => "landing.pull_request.detach",
             Self::LinksToggle => "links.toggle",

@@ -11760,7 +11760,9 @@ impl Application {
             | SemanticCommandId::UpdateApplyCancel
             | SemanticCommandId::UpdateCopyCommand
             | SemanticCommandId::UpdateCopyReleaseUrl
-            | SemanticCommandId::NetworkMapOpen => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::NetworkMapToggle
+            | SemanticCommandId::NetworkMapBack
+            | SemanticCommandId::NetworkMapForward => Ok(ApplicationTransition::Continue),
             SemanticCommandId::WslOpen => Ok(self.invoke_wsl_open()),
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {

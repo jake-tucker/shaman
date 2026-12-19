@@ -91,7 +91,10 @@ pub(crate) struct ServingView {
     /// Passive per-remote connectivity snapshots (selected work path,
     /// overlapping connections, validated backup, attempts, check age,
     /// repeated fallback diagnostics, and bounded redacted history).
-    pub(crate) connectivity: HashMap<String, RemoteConnectivitySnapshot>,
+    connectivity: HashMap<String, RemoteConnectivitySnapshot>,
+    /// Whether passive loopback serving diagnostics have been read at least once
+    /// during this connection.
+    passive_diagnostics_loaded: bool,
     /// Optional local-network permission override for browsing discovery
     /// presentation (defaults to live browsing for non-revoked remotes).
     browsing_discovery: Option<BrowsingDiscoveryState>,
@@ -102,6 +105,8 @@ impl ServingView {
     pub(super) fn clear(&mut self) {
         *self = Self {
             next_request_id: self.next_request_id,
+            connectivity: std::mem::take(&mut self.connectivity),
+            passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
     }
@@ -109,6 +114,16 @@ impl ServingView {
     fn take_request_id(&mut self) -> u64 {
         self.next_request_id += 1;
         self.next_request_id
+    }
+
+    /// Read-only view of the latest passive loopback per-remote connectivity snapshots.
+    pub(crate) fn passive_connectivity(&self) -> &HashMap<String, RemoteConnectivitySnapshot> {
+        &self.connectivity
+    }
+
+    /// Whether passive loopback serving diagnostics have been received at least once.
+    pub(crate) fn passive_diagnostics_loaded(&self) -> bool {
+        self.passive_diagnostics_loaded
     }
 
     #[cfg(test)]
@@ -129,6 +144,7 @@ impl ServingView {
     #[cfg(test)]
     pub(crate) fn set_connectivity_for_test(&mut self, snapshot: RemoteConnectivitySnapshot) {
         self.connectivity.insert(snapshot.remote.clone(), snapshot);
+        self.passive_diagnostics_loaded = true;
     }
 }
 
@@ -159,6 +175,8 @@ impl Window {
                 .connectivity
                 .insert(snapshot.remote.clone(), snapshot);
         }
+        self.settings.serving.passive_diagnostics_loaded = true;
+        self.reconcile_network_map();
     }
 
     /// Toggles the passive details panel for paired remote `name` without
@@ -566,7 +584,8 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
             window.open_network_map_for_remote(&name_for_map, tx);
         })
         .build(kit)
-        .key(remote_part_key(&remote.name, "show-on-map"));
+        .key(remote_part_key(&remote.name, "show-on-map"))
+        .label(format!("Show {} on network map", remote.name));
 
     let header = row()
         .w_full()

@@ -672,7 +672,9 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::SettingsTextSave
         | Id::SettingsTextCancel
         | Id::IssuesToggle
-        | Id::NetworkMapOpen
+        | Id::NetworkMapToggle
+        | Id::NetworkMapBack
+        | Id::NetworkMapForward
         | Id::LandingIssueDetach
         | Id::RegistryBrowserPrevious
         | Id::RegistryBrowserNext

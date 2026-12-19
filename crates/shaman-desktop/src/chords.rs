@@ -419,13 +419,29 @@ impl Window {
                 self.toggle_issues(tx);
                 true
             }
-            SemanticCommandId::NetworkMapOpen => {
+            SemanticCommandId::NetworkMapToggle => {
                 if self.network_map_open() {
                     self.close_network_map(tx);
                 } else {
                     self.open_network_map(tx);
                 }
                 true
+            }
+            SemanticCommandId::NetworkMapBack => {
+                if self.network_map_open() {
+                    self.network_map_step_back(&crate::network_map::MapTarget::InPlace, tx);
+                    true
+                } else {
+                    false
+                }
+            }
+            SemanticCommandId::NetworkMapForward => {
+                if self.network_map_open() {
+                    self.network_map_step_forward(&crate::network_map::MapTarget::InPlace, tx);
+                    true
+                } else {
+                    false
+                }
             }
             SemanticCommandId::LandingIssueDetach => {
                 self.model.landing_mut().detach_issues();
