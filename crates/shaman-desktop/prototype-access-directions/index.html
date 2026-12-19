@@ -1,0 +1,165 @@
+<!doctype html>
+<!-- Throwaway desktop Settings study. Does grouping by machine (A) or direction (B) make removal predictable? -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shaman · Remote access study</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--bg:#edf0f4;--surface:white;--ink:#1b222b;--muted:#566370;--line:#dce1e7;--accent:#215da3;--wash:#eaf3ff;--ok:#147258;--warn:#995100;--red:#ae3232}
+@media(prefers-color-scheme:dark){:root{--bg:#191c21;--surface:#23272d;--ink:#f1f4fa;--muted:#bbc4cd;--line:#3c444f;--accent:#98caff;--wash:#233953;--ok:#75d9b4;--warn:#ffbf74;--red:#ff9e9e}}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif;padding:10px 10px 80px}
+main{max-width:870px;margin:auto;background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+header,section{padding:12px 20px}
+header,article,.buttons,nav,.row,.intro{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.intro,article{justify-content:space-between}
+header{border-bottom:1px solid var(--line);background:var(--bg)}
+small,code,p,header,summary{color:var(--muted);font-size:13px}
+code{font:12px ui-monospace,monospace;letter-spacing:.04em}
+h1,h2,p{margin:0}
+h1{font-size:20px;letter-spacing:-.5px}
+h2{font-size:14px;font-weight:620}
+.intro{margin:2px 0 13px}
+.group{border:1px solid var(--line);border-radius:8px;overflow:hidden;margin:0 0 10px}
+article{padding:8px 12px;background:var(--bg);gap:4px}
+article small{font-size:12px}
+.row{padding:9px 12px;border-top:1px solid var(--line)}
+.label{width:160px;font-weight:530}
+.status{flex:1;min-width:140px}
+.ok{color:var(--ok)}
+.warn{color:var(--warn)}
+.buttons{gap:5px}
+button,select{cursor:pointer;font:500 13px system-ui;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 9px}
+button:hover,button.primary{background:var(--wash);color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.danger{color:var(--red)}
+.offer,#notice{background:var(--wash);color:var(--accent);padding:8px 12px;font-size:13px}
+#notice:not(:empty){margin-bottom:10px;border-radius:6px}
+#notice:empty{display:none}
+dialog{width:min(410px,95%);border:1px solid var(--line);border-radius:12px;background:var(--surface);color:inherit;padding:20px}
+dialog::backdrop{background:#0d152c66}
+dialog h2{font-size:17px}
+dialog p,dialog label{display:block;margin:12px 0}
+dialog .buttons{justify-content:flex-end;margin-top:16px}
+select{margin-left:8px}
+nav{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);flex-wrap:nowrap;background:#192233;color:white;border:1px solid #42516a;border-radius:24px;box-shadow:0 4px 18px #0003;padding:5px;font-size:13px;white-space:nowrap;gap:4px}
+nav button{background:transparent;border:none;color:white;border-radius:20px}
+nav button:hover{background:#354259;color:white}
+nav span{min-width:120px;text-align:center}
+nav button:last-child{border-left:1px solid #56647a;border-radius:0 20px 20px 0}
+@media(max-width:650px){body{padding:4px 4px 72px}section,header{padding:10px}.label{width:43%}.buttons{margin-left:auto}.row{padding:9px}.row .buttons{width:100%;justify-content:flex-end}.status{min-width:110px}nav span{min-width:0}nav button{padding:6px}}
+</style>
+<main>
+<header><strong>Settings &nbsp; / &nbsp; Remote access</strong><small>Prototype · Sample data</small></header>
+<section>
+<div class="intro"><div><h1>Remote access</h1><p>Managing desk (this machine)</p></div><small class="ok">● &nbsp;Serving on</small></div>
+<div id="notice" role="status"></div>
+<div id="list"></div>
+</section>
+</main>
+<nav aria-label="Compare layouts">
+<button aria-label="Previous layout" id="prev">←</button>
+<span id="variant"></span>
+<button aria-label="Next layout" id="next">→</button>
+<button id="reset">Reset</button>
+</nav>
+<dialog aria-labelledby="title"><div id="review"></div></dialog>
+<script>
+const $=id=>document.getElementById(id)
+const dialog=document.querySelector('dialog')
+function samples(){return [
+ {name:'studio',id:'72af61',remote:'Observe',peer:'Operate'},
+ {name:'loft',id:'c034e9',remote:'Operate',offline:true,peer:'Observe'},
+ {name:'mini',id:'4b19d2',peer:'Observe',offer:true},
+ {name:'mini',id:'e70a81',peer:'Paused'},
+ {name:'Jake’s iPhone',id:'960f42',peer:'Operate',idle:true},
+ {name:'archive',id:'a214b5',remote:'Observe'}
+]}
+const copies={A:samples(),B:samples()}
+let v=new URLSearchParams(location.search).get('variant')==='B'?'B':'A'
+const nameOf=m=>m.name+' &nbsp;<code>'+m.id+'</code>'
+const direction=side=>side==='peer'?'Access to desk':'From desk'
+function row(m,side){
+ const peer=side==='peer'
+ const status=peer?(m.idle?'Disconnected':'Connected'):(m.offline?'Unreachable':'Reachable')
+ const action=(key,text)=>'<button data-id="'+m.id+'" data-action="'+key+'" aria-label="'+text+' · '+m.name+' '+m.id+'">'+text+'</button>'
+ const label=v==='A'?direction(side):nameOf(m)
+ return '<div class="row"><div class="label">'+label+'</div><div class="status"><span class="'+
+ (status==='Unreachable'?'warn':status==='Disconnected'?'':'ok')+'">'+status+'</span><p>'+
+ (!peer&&m.offline?'Last known · ':'')+m[side]+'</p></div><div class="buttons">'+
+ (peer?action('edit','Edit access')+action('peer','Remove peer'):action('remote','Remove remote'))+
+ '</div></div>'+(peer&&m.offer?'<div class="offer">'+m.name+' offered to pair back. Desk has no access to it yet.</div>':'')
+}
+function group(title,aside,content){
+ return '<div class="group"><article><h2>'+title+'</h2><small>'+aside+'</small></article>'+content+'</div>'
+}
+function byMachine(data){
+ return data.map(m=>group(nameOf(m),m.remote&&m.peer?'Both directions':m.peer?'Peer only':'Remote only',
+ (m.remote?row(m,'remote'):'')+(m.peer?row(m,'peer'):''))).join('')
+}
+function byDirection(data){
+ return ['remote','peer'].map(side=>{
+ const items=data.filter(m=>m[side])
+ return group(side==='remote'?'Remotes · From desk':'Peers · Access to desk',items.length,
+ items.map(m=>row(m,side)).join('')||'<div class="row">None</div>')
+ }).join('')
+}
+function draw(message=''){
+ const data=copies[v].filter(m=>m.peer||m.remote)
+ $('list').innerHTML=(v==='A'?byMachine(data):byDirection(data))||'No pairings'
+ $('variant').textContent=v==='A'?'A · By machine':'B · By direction'
+ $('notice').textContent=message
+}
+function flip(){
+ if(dialog.open)return
+ v=v==='A'?'B':'A'
+ if(!window.shaman)try{history.replaceState(null,'','?variant='+v)}catch{}
+ draw()
+ window.scrollTo(0,0)
+}
+$('next').onclick=$('prev').onclick=flip
+$('reset').onclick=()=>{copies[v]=samples();draw();window.scrollTo(0,0)}
+document.addEventListener('keydown',e=>{
+ if(!e.altKey&&!e.metaKey&&!e.ctrlKey&&!e.target.closest('input,select,textarea,[contenteditable]')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();flip()}
+})
+const grants={
+ Observe:'Read sessions only. Approval posture up to Ask.',
+ Operate:'Read and operate sessions, browse directories, read usage, and read and change GitHub. Approval posture up to Routine.',
+ Paused:'No permissions. The pairing stays in place and any live connection stays open.'
+}
+$('list').onclick=e=>{
+ const {id,action}=e.target.dataset
+ if(!id)return
+ const m=copies[v].find(item=>item.id===id)
+ const edit=action==='edit', remote=action==='remote'
+ const verb=edit?'Save access':remote?'Remove remote':'Remove peer'
+ const title=edit?'What can '+m.name+' do on desk?':verb+' '+m.name+'?'
+ const other=remote?m.peer:m.remote
+ const remains=other?(remote?m.name+' keeps its access to desk':"Desk keeps "+m.name+" as a remote")+' ('+(!remote&&m.offline?'last known · ':'')+other+').':'No pairing with this identity will remain on desk.'
+ const effect=remote?'Desk will need a new invite to reach '+m.name+'. '+(m.offline?'It is unreachable, so its own record may remain. ':'It will also be asked to remove desk. ')+
+ 'Active subagents delegated through this remote will fail.':
+ m.name+' loses access to desk immediately. Any subagents it owns here and their descendants will be stopped and deleted.'+(m.offer?' Its offer to pair back ends too.':'')
+ $('review').innerHTML='<h2 id="title">'+title+'</h2><code>'+id+'</code>'+
+ (edit?'<label>Access on desk <select id="grant">'+Object.keys(grants).map(g=>'<option '+(g===m.peer?'selected':'')+'>'+g+'</option>').join('')+'</select></label><p id="detail"></p><p>Changes apply immediately.'+(other?' Desk’s access to '+m.name+' stays the same.':'')+'</p>':
+ '<p>'+effect+'</p><strong>'+remains+'</strong>')+
+ '<div class="buttons"><button type="button" id="cancel" autofocus>Cancel</button><button id="apply" class="'+(edit?'primary':'danger')+'">'+verb+'</button></div>'
+ $('cancel').onclick=()=>dialog.close()
+ if(edit){
+ $('grant').onchange=()=>{$('detail').textContent=grants[$('grant').value]}
+ $('grant').onchange()
+ }
+ $('apply').onclick=e=>{
+ e.preventDefault()
+ if(edit)m.peer=$('grant').value
+ else delete m[action]
+ dialog.close()
+ draw(m.name+' · '+id+' — '+(edit?'Access on desk updated to '+m.peer+'.':(remote?'Remote':'Peer')+' removed. '+remains))
+ $('notice').tabIndex=-1
+ $('notice').focus()
+ $('notice').scrollIntoView({block:'nearest'})
+ }
+ dialog.showModal()
+}
+draw()
+</script>
+</html>
