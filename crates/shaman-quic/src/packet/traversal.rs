@@ -39,13 +39,14 @@ impl Responder {
         }
     }
 
-    pub(super) fn classify(&self, remote: SocketAddr) -> Option<RouteOwner> {
-        let owner = self.owner.lock().unwrap().as_ref()?.upgrade()?;
+    pub(super) fn classify(&self, tuple: noq::FourTuple) -> Option<RouteOwner> {
+        let Some(owner) = self.owner.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
+            return Some(RouteOwner::Direct);
+        };
         owner
             .lock()
             .unwrap()
-            .claim(remote, Instant::now().into_std())
-            .then_some(RouteOwner::PunchedDirect)
+            .claim(tuple, Instant::now().into_std())
     }
 }
 

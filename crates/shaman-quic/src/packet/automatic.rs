@@ -16,54 +16,10 @@ use tokio::{
     time::Instant,
 };
 
-#[derive(Clone, PartialEq, Eq)]
-struct Sources {
-    default: Ipv6Addr,
-    interface: Option<(String, Option<u32>)>,
-    alternatives: Vec<Ipv6Addr>,
-}
-
-impl Sources {
-    fn discover(default: Ipv6Addr, relay: SocketAddr) -> Option<Self> {
-        let mut sources = Self {
-            default,
-            interface: None,
-            alternatives: vec![],
-        };
-        if !shared::probes::eligible((default, relay.port()).into()) {
-            return None;
-        }
-        if let Ok(interfaces) = if_addrs::get_if_addrs()
-            && let Some(selected) = interfaces.iter().find(|i| i.ip() == default)
-        {
-            sources.interface = Some((selected.name.clone(), selected.index));
-            for entry in &interfaces {
-                if entry.is_oper_up()
-                    && entry.name == selected.name
-                    && entry.index == selected.index
-                    && let IpAddr::V6(ip) = entry.ip()
-                    && ip != default
-                    && shared::probes::eligible((ip, relay.port()).into())
-                {
-                    sources.alternatives.push(ip);
-                }
-            }
-            sources.alternatives.sort_unstable();
-            sources.alternatives.dedup();
-        }
-        Some(sources)
-    }
-}
-
-// A grant may finish after a different leg discovered a new network.
-// Only grants sharing this snapshot may update its preference.
-pub(super) struct Network {
-    sources: Sources,
-    preferred: Mutex<Option<IpAddr>>,
-}
+use shared::sources::{SourceCache, Sources};
 
 pub(super) struct SocketOwner {
-    network: Option<Arc<Network>>,
+    sources: SourceCache,
     pub(super) port: Port,
     #[cfg(any(test, feature = "test-support"))]
     test_sources: Option<Sources>,
@@ -86,7 +42,7 @@ impl SocketOwner {
             (serving && kind == Kind::Quic) || proxies.for_address(addr).is_none()
         })?;
         Ok(Self {
-            network: None,
+            sources: SourceCache::default(),
             port,
             #[cfg(any(test, feature = "test-support"))]
             test_sources: None,
@@ -210,12 +166,14 @@ impl PacketPort for Negotiated {
         bound
     }
     fn retry_source(&mut self) {
-        if let Some(Transport::Shared(port)) = &mut self.transport
-            && port.sources.len() > 1
-        {
-            port.sources.next();
+        if let Some(Transport::Shared(port)) = &mut self.transport {
+            port.advance_source();
         }
     }
+    fn source_lost(&self) -> bool {
+        matches!(&self.transport, Some(Transport::Shared(port)) if port.source().is_some_and(|source| !source.is_live()))
+    }
+
     fn missed_check(&self) {
         // The relay is already sending over WebSocket. A new viewer must
         // wait for the recheck or a fresh grant. An offer already in flight
@@ -243,28 +201,19 @@ impl PacketPort for Negotiated {
             && !self.observation.invalidated.load(Ordering::Acquire)
         {
             let source = match &self.transport {
-                Some(Transport::Shared(port)) => {
-                    if let Some(network) = &port.network {
-                        let Some(network) = network.upgrade() else {
-                            return;
-                        };
-                        *network.preferred.lock().unwrap() = port.source();
-                    }
-                    port.source()
-                }
+                Some(Transport::Shared(port)) => port.source(),
                 _ => None,
             };
+            if source.is_some_and(|s| !s.remember()) {
+                return;
+            }
             let first = mark();
             if (shared::probes::eligible(observed)
                 || (shared.test_loopback() && observed.ip().is_loopback()))
                 && let Some(mut reflection) =
                     shared.port.reflected(observed, Instant::now().into_std())
             {
-                if let Some(ip) = source
-                    && let Some(network) = &shared.network
-                {
-                    reflection.source = Some((ip, Arc::downgrade(network)));
-                }
+                reflection.source = source.cloned();
                 if first || !*self.observation.ready.borrow() {
                     traversal_event!(
                         "probe reflection ready serving={} local={} observed={observed}",
@@ -287,7 +236,13 @@ impl PacketPort for Negotiated {
             return false;
         }
         match &self.transport {
-            Some(Transport::Shared(port)) => port.send(to, wire),
+            Some(Transport::Shared(port)) => {
+                let sent = port.send(to, wire);
+                if !sent && self.source_lost() {
+                    self.observation.clear();
+                }
+                sent
+            }
             Some(Transport::RelayOnly(socket)) => {
                 socket.try_send(wire).is_ok_and(|n| n == wire.len())
             }
@@ -341,6 +296,17 @@ impl PacketRoutes {
         });
     }
 
+    fn test_loopback(&self) -> bool {
+        self.0.listener.as_ref().is_some_and(|listener| {
+            listener
+                .lock()
+                .unwrap()
+                .shared
+                .as_ref()
+                .is_some_and(SocketOwner::test_loopback)
+        })
+    }
+
     fn open_port(&self, relay: SocketAddr) -> Option<Transport> {
         let bind = || {
             UdpSocket::bind(if relay.is_ipv4() {
@@ -389,27 +355,7 @@ impl PacketRoutes {
                 #[cfg(any(test, feature = "test-support"))]
                 let sources = shared.test_sources.clone().or(sources);
                 if let Some(sources) = sources.filter(|_| shared.local.ip().is_unspecified()) {
-                    if shared.network.as_ref().is_none_or(|n| n.sources != sources) {
-                        shared.network = Some(Arc::new(Network {
-                            sources,
-                            preferred: Mutex::default(),
-                        }));
-                    }
-                    let network = shared.network.as_ref()?;
-                    let preferred = *network.preferred.lock().unwrap();
-                    let sources = &network.sources;
-                    let candidates = std::iter::once(sources.default)
-                        .chain(sources.alternatives.iter().copied())
-                        .map(IpAddr::V6);
-                    port.sources = preferred
-                        .into_iter()
-                        .chain(candidates.filter(|ip| Some(*ip) != preferred))
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .into_iter();
-                    port.network = Some(Arc::downgrade(network));
-                } else {
-                    shared.network = None;
+                    port.configure_sources(&mut shared.sources, sources);
                 }
                 return Some(Transport::Shared(port));
             }
@@ -500,7 +446,7 @@ impl ClientPaths {
                 drop(current);
                 self.routes.detach_listener();
             } else if let Some(shared) = &mut current.shared {
-                shared.network = None;
+                shared.sources = SourceCache::default();
             }
         }
         for entry in table.entries.values_mut() {
@@ -620,6 +566,20 @@ impl ServerMultipathHandle {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn fail_test_source_sends(&self) -> Option<()> {
+        let routes = PacketRoutes(self.probes.as_ref()?.routes.upgrade()?);
+        let observation = routes.observation(*self.primary().borrow())?;
+        let reflection = observation.reflection.lock().unwrap();
+        reflection
+            .as_ref()?
+            .source
+            .as_ref()?
+            .fail_send
+            .store(true, Ordering::Relaxed);
+        Some(())
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn stage_test_reflection(&self, addr: SocketAddr) -> Option<()> {
         let routes = PacketRoutes(self.probes.as_ref()?.routes.upgrade()?);
         let observation = routes.observation(*self.primary().borrow())?;
@@ -660,19 +620,7 @@ impl ServerMultipathHandle {
             }
         }
         let routes = PacketRoutes(slot.routes.upgrade()?);
-        #[cfg(any(test, feature = "test-support"))]
-        let loopback = routes
-            .0
-            .listener
-            .as_ref()?
-            .lock()
-            .unwrap()
-            .shared
-            .as_ref()?
-            .test_loopback();
-        #[cfg(not(any(test, feature = "test-support")))]
-        let loopback = false;
-        if !permitted() || !Probes::valid_offer(&offer, loopback) {
+        if !permitted() || !Probes::valid_offer(&offer, routes.test_loopback()) {
             return None;
         }
         let primary = *self.primary().borrow();
@@ -774,7 +722,7 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
                 Some(packet)=replies.recv()=> {
                     if let Some((candidate,live))=client.candidate(&calling,&packet,now) {
                         assert_eq!(candidate.remote(),remote);
-                        assert!(server.claim(local,now));
+                        assert_eq!(server.claim(local.into(),now),Some(RouteOwner::PunchedDirect));
                         assert!(live());
                         calling.detach_listener();
                         assert!(!live());
@@ -791,58 +739,5 @@ async fn attached_sockets_dispatch_authenticated_probes_and_fence_detached_candi
     .unwrap();
 }
 
-#[tokio::test]
-async fn ipv6_shared_reflection_retries_another_source_without_rebinding() {
-    let Ok(reflector) = tokio::net::UdpSocket::bind("[::1]:0").await else {
-        return;
-    };
-    let relay = reflector.local_addr().unwrap();
-    let socket = UdpSocket::bind("[::]:0").unwrap();
-    let port = socket.local_addr().unwrap().port();
-    let (_endpoint, routes) = PacketRoutes::websocket(None).unwrap();
-    routes.attach_listener(socket).unwrap();
-    // Model an unavailable default address without changing host networking.
-    let default = "2001:db8::1".parse().unwrap();
-    let local = std::net::Ipv6Addr::LOCALHOST;
-    routes.set_test_sources(default, vec![local]);
-    let mut leg = Negotiated {
-        routes: Arc::downgrade(&routes.0),
-        observation: Arc::default(),
-        transport: None,
-    };
-    let wire = [1; 72];
-    assert!(leg.bind_relay(relay, [1; 11]));
-    assert!(!leg.send(relay, &wire));
-    leg.retry_source();
-    assert!(leg.send(relay, &wire));
-    let mut buf = [0; 72];
-    let (_, from) = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        reflector.recv_from(&mut buf),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(from, SocketAddr::from((local, port)));
-    // A translated public address is not a local source.
-    leg.reflected("[2001:db8::ffff]:31220".parse().unwrap());
-    assert!(leg.bind_relay(relay, [1; 11]));
-    assert!(leg.send(relay, &wire), "reuse the validated local address");
-    let old = leg;
-    let mut leg = Negotiated {
-        routes: Arc::downgrade(&routes.0),
-        observation: Arc::default(),
-        transport: None,
-    };
-    routes.set_test_sources(default, vec![local, "2001:db8::2".parse().unwrap()]);
-    assert!(leg.bind_relay(relay, [2; 11]));
-    assert!(
-        !leg.send(relay, &[2; 72]),
-        "new address set starts with the OS choice"
-    );
-    old.reflected("[2001:db8::ffff]:31220".parse().unwrap());
-    assert!(
-        !old.send(relay, &wire),
-        "the retired route must stop sending"
-    );
-}
+#[cfg(test)]
+mod ipv6_tests;

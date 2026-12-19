@@ -359,7 +359,10 @@ async fn responder_requires_its_own_authenticated_return_before_releasing_the_cl
     client.session.tick(now).unwrap();
     let challenge = server.recv().await;
     server.session.receive(&challenge, now);
-    assert!(!server.session.claim(client.addr, now));
+    assert_eq!(
+        server.session.claim(client.addr.into(), now),
+        Some(RouteOwner::Direct)
+    );
     server.session.tick(now).unwrap();
     let challenge = client.recv().await;
     assert!(client.session.receive(&challenge, now).is_none());
@@ -367,8 +370,14 @@ async fn responder_requires_its_own_authenticated_return_before_releasing_the_cl
     server.session.receive(&response, now);
     let response = client.recv().await;
     assert_eq!(client.session.receive(&response, now), Some(server.addr));
-    assert!(server.session.claim(client.addr, now));
-    assert!(!server.session.claim(client.addr, now));
+    assert_eq!(
+        server.session.claim(client.addr.into(), now),
+        Some(RouteOwner::PunchedDirect)
+    );
+    assert_eq!(
+        server.session.claim(client.addr.into(), now),
+        Some(RouteOwner::Direct)
+    );
     assert!(server.session.tick(now).is_none());
 }
 

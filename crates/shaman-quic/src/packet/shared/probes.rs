@@ -44,7 +44,7 @@ impl Default for ProbeTimings {
 pub struct Reflection {
     // The local source of the authenticated exchange. The public observation
     // may be translated and must never be used for source selection.
-    pub(in crate::packet) source: Option<(IpAddr, Weak<automatic::Network>)>,
+    pub(in crate::packet) source: Option<PinnedSource>,
     observed: SocketAddr,
     recorded_at: Instant,
     binding: Weak<Binding>,
@@ -114,10 +114,7 @@ impl Reflection {
         now.checked_duration_since(self.recorded_at)
             .is_some_and(|age| age < ttl)
             && self.admission.upgrade().is_some()
-            && self
-                .source
-                .as_ref()
-                .is_none_or(|(_, n)| n.upgrade().is_some())
+            && self.source.as_ref().is_none_or(PinnedSource::is_live)
     }
 
     // Keep the same lock as network and listener cuts through the write.
@@ -125,8 +122,8 @@ impl Reflection {
         let binding = self.binding.upgrade()?;
         let access = binding.access.lock().unwrap();
         self.admission.upgrade()?;
-        if let Some((_, network)) = &self.source {
-            network.upgrade()?;
+        if self.source.as_ref().is_some_and(|s| !s.is_live()) {
+            return None;
         }
         if !binding.permitted(access.as_ref()?, Kind::Probe, target)
             || !binding.permitted(access.as_ref()?, Kind::Quic, target)
@@ -137,7 +134,7 @@ impl Reflection {
             binding
                 .send_from(
                     self.socket.upgrade()?.as_ref(),
-                    self.source.as_ref().map(|s| s.0),
+                    self.source.as_ref(),
                     target,
                     bytes,
                 )
@@ -321,18 +318,29 @@ impl Probes {
     }
 
     /// Consume one matching response only on the endpoint that received it.
-    pub(crate) fn claim(&mut self, remote: SocketAddr, now: Instant) -> bool {
+    pub(crate) fn claim(&mut self, tuple: noq::FourTuple, now: Instant) -> Option<RouteOwner> {
         if self.current(now)
-            && self
-                .running
-                .as_ref()
-                .is_some_and(|a| a.paths.iter().any(|p| p.remote == remote && p.verified))
+            && let Some(path) = self.running.as_ref().and_then(|attempt| {
+                attempt
+                    .paths
+                    .iter()
+                    .find(|p| p.remote == tuple.remote() && p.verified)
+            })
         {
+            // A different local destination must neither consume the
+            // verified return nor bypass punched-path policy as direct.
+            if self.sockets[path.index]
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.matches_destination(tuple.local_ip()))
+            {
+                return None;
+            }
             self.cancel();
             self.retry = None;
-            return true;
+            return Some(RouteOwner::PunchedDirect);
         }
-        false
+        Some(RouteOwner::Direct)
     }
 
     pub(crate) fn withdraw(&mut self) {
@@ -649,10 +657,10 @@ impl Probes {
             .source
             .clone();
         let remote = self.receive(input, now)?;
-        let tuple = noq::FourTuple::new(remote, source.as_ref().map(|s| s.0));
+        let tuple = noq::FourTuple::new(remote, source.as_ref().map(|s| s.ip));
         let binding = Arc::downgrade(&binding);
         Some((tuple, move || {
-            source.as_ref().is_none_or(|(_, n)| n.upgrade().is_some())
+            source.as_ref().is_none_or(PinnedSource::is_live)
                 && tokio::time::Instant::now().into_std() < deadline
                 && binding.upgrade().is_some_and(|b| {
                     b.access.lock().unwrap().as_ref().is_some_and(|a| {
@@ -683,7 +691,7 @@ impl Probes {
         if socket
             .source
             .as_ref()
-            .is_some_and(|(ip, _)| input.destination != Some(*ip))
+            .is_some_and(|s| !s.matches_destination(input.destination))
             || input.epoch != socket.binding.upgrade()?.epoch
             || b[0] != 0x20
             || b[1] > 1

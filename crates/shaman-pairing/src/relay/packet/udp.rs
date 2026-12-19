@@ -23,6 +23,10 @@ pub trait PacketPort: Send + Sync {
     }
     /// Another initial size check on this destination. Keep the socket and grant.
     fn retry_source(&mut self) {}
+    /// The local source disappeared. A missed echo alone never sets this.
+    fn source_lost(&self) -> bool {
+        false
+    }
     /// A previously verified leg is falling back to WebSocket until its
     /// next full-size check. Do not offer the old address to new attempts.
     fn missed_check(&self) {}
@@ -94,6 +98,7 @@ pub(super) struct Path {
     remaining: std::vec::IntoIter<SocketAddr>,
     ready: Option<oneshot::Sender<bool>>,
     unanswered: u8,
+    echo_network: u64,
     checked: Option<Instant>,
     // Correlate a missed check with the local probe offer when several
     // connections share the same relay destination.
@@ -224,6 +229,21 @@ impl Path {
         queue: &mpsc::Sender<S>,
         size_recheck: Duration,
     ) -> Result<()> {
+        // Losing an assigned address invalidates the old return proof. Keep
+        // the grant and run bounded initial checks on the same shared socket.
+        // A failed initial send still consumes one of those checks.
+        if self.checked.is_some()
+            && let (Some(addr), Some(port)) = (self.relay, &mut self.port)
+            && port.source_lost()
+        {
+            self.checked = None;
+            self.last_observed = None;
+            self.unanswered = 0;
+            self.echo_network = self.echo_network.wrapping_add(1);
+            if !port.bind_relay(addr, self.route) && !self.next_destination() {
+                return self.retire(control, queue);
+            }
+        }
         // On one missed check, move writes to WebSocket and run one full-size
         // check on the same binding. Retirement clears unused reflections,
         // but a direct attempt already using the listener can still finish.
@@ -245,7 +265,7 @@ impl Path {
                 && self.checked.is_some_and(|at| at.elapsed() < size_recheck)
                 && control.data_path(now) == Some(addr)
             {
-                control.begin_echo(addr, 1, now, |wire| port.send(addr, wire));
+                control.begin_echo(addr, self.echo_network, now, |wire| port.send(addr, wire));
             } else {
                 if self.checked.is_some() && self.unanswered == 2 {
                     port.missed_check();
@@ -254,7 +274,8 @@ impl Path {
                         self.last_observed
                     );
                 }
-                control.begin_size_check(addr, 1, now, |wire| port.send(addr, wire));
+                control
+                    .begin_size_check(addr, self.echo_network, now, |wire| port.send(addr, wire));
             }
         }
         Ok(())
@@ -283,12 +304,12 @@ impl Path {
         let now = now();
         let port = self.port.as_ref()?;
         if wire.first() == Some(&0x10) {
-            if control.data_path(now)? != source {
+            if self.checked.is_none() || control.data_path(now)? != source {
                 return None;
             }
             return control.open_udp(&wire, now).map(Bytes::from);
         }
-        let observed = control.receive_echo(source, 1, &wire, now, |proof| {
+        let observed = control.receive_echo(source, self.echo_network, &wire, now, |proof| {
             port.send(source, proof);
         })?;
         if control.data_path(now) == Some(source) {
@@ -314,7 +335,7 @@ impl Path {
             return false;
         };
         let now = now();
-        if self.unanswered > 1 || control.data_path(now) != Some(to) {
+        if self.checked.is_none() || self.unanswered > 1 || control.data_path(now) != Some(to) {
             return false;
         }
         control

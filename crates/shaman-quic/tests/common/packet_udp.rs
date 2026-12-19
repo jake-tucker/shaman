@@ -421,12 +421,12 @@ pub(super) async fn exercise(_linux_mtu: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_udp_withdrawal_and_listener_loss_preserve_authenticated_health() {
-    automatic_udp(false, false).await;
+    automatic_udp(None, check_withdrawal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn viewing_after_udp_retirement_requests_fresh_reflection_on_the_same_relay() {
-    automatic_udp(true, false).await;
+    automatic_udp(None, check_resume).await;
 }
 
 #[cfg(feature = "test-support")]
@@ -439,13 +439,39 @@ async fn ipv6_punch_keeps_the_reflected_tuple_and_wildcard_listener() {
             .any(|a| a.is_ipv6())
     {
         shaman_pairing::traversal::enable_history();
-        automatic_udp(false, true).await;
+        automatic_udp(Some("[::1]:0".parse().unwrap()), check_ipv6).await;
     }
 }
 
-async fn automatic_udp(resume_viewing: bool, ipv6: bool) {
-    use shaman_pairing::CustomCarrier;
-    use shaman_quic::packet::PacketRoutes;
+use shaman_pairing::CustomCarrier;
+use shaman_quic::packet::{PacketPath, PacketRoutes};
+
+struct AutomaticPair<'a> {
+    harness: &'a RealPairingHarness,
+    fixture: &'a super::packet_fixture::PacketFixture,
+    peer: &'a IdentitySigner,
+    conn: H3PairingConnection,
+    incoming: PacketPath,
+    outgoing: PacketPath,
+    serving: PacketRoutes,
+    udp: shaman_pairing::relay::PacketCarrier,
+    #[cfg(feature = "test-support")]
+    endpoints: Option<(SocketAddr, SocketAddr)>,
+}
+
+#[cfg(feature = "test-support")]
+fn attach_v6(routes: &PacketRoutes) -> SocketAddr {
+    let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    routes.attach_listener(socket).unwrap();
+    routes.set_test_sources(
+        "2001:db8::1".parse().unwrap(),
+        vec![std::net::Ipv6Addr::LOCALHOST],
+    );
+    (std::net::Ipv6Addr::LOCALHOST, port).into()
+}
+
+async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(AutomaticPair<'_>)) {
     timeout(TEST_TIMEOUT, async {
         let harness = RealPairingHarness::start("packet-udp").await;
         let signer = harness.seam.identity_signer().await.unwrap();
@@ -461,7 +487,7 @@ async fn automatic_udp(resume_viewing: bool, ipv6: bool) {
         let (fixture, dialer) = super::packet_fixture::PacketFixture::secure_udp(
             signer.identity(),
             peer.identity(),
-            ipv6.then(|| "[::1]:0".parse().unwrap()),
+            relay,
         )
         .await;
         let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
@@ -483,33 +509,14 @@ async fn automatic_udp(resume_viewing: bool, ipv6: bool) {
         let (client, calling) = PacketRoutes::websocket(None).unwrap();
         let (server, serving) =
             PacketRoutes::websocket(Some(tls.clone().into_noq_server_config())).unwrap();
-        let bind = || {
-            let socket = std::net::UdpSocket::bind(if ipv6 {
-                "[::]:0".parse().unwrap()
-            } else {
-                loopback_v4()
-            })
-            .unwrap();
-            let port = socket.local_addr().unwrap().port();
-            (
-                socket,
-                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-            )
-        };
-        let (listener, _server_addr) = bind();
-        serving.attach_listener(listener).unwrap();
+
+        if relay.is_none() {
+            serving
+                .attach_listener(std::net::UdpSocket::bind(loopback_v4()).unwrap())
+                .unwrap();
+        }
         #[cfg(feature = "test-support")]
-        let client_addr = ipv6.then(|| {
-            let (socket, addr) = bind();
-            calling.attach_listener(socket).unwrap();
-            for routes in [&calling, &serving] {
-                routes.set_test_sources(
-                    "2001:db8::1".parse().unwrap(),
-                    vec![std::net::Ipv6Addr::LOCALHOST],
-                );
-            }
-            addr
-        });
+        let endpoints = relay.map(|_| (attach_v6(&calling), attach_v6(&serving)));
         let (binder, _cut) = harness.seam.multipath_h3_binder();
         let handle = H3PairingServer::start(
             server,
@@ -532,232 +539,282 @@ async fn automatic_udp(resume_viewing: bool, ipv6: bool) {
         let (conn, health) = H3PairingClient::connect_authenticated(&target)
             .await
             .unwrap();
-        #[cfg(feature = "test-support")]
-        if let Some(local) = client_addr {
-            let server = incoming.server().unwrap();
-            while !server.can_respond() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), outgoing);
-            carrier.set_packet_demand(shaman_pairing::PacketDemand {
-                relay: Some(fixture.address.clone()),
-                ways: super::packet_application::test_joins(&peer),
-                server: harness.server_pin,
-                viewing: true,
-                foreground: true,
-                network: 1,
-                changes: Arc::new(tokio::sync::watch::Sender::new(0)),
-            });
-            while !carrier.has_validated_backup() || !server.primary().borrow().is_punched_direct()
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let other = Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
-            let direct = H3PairingDialTarget::new(&other, harness.server_pin, &peer, _server_addr);
-            let (independent, _) = H3PairingClient::connect_authenticated(&direct)
-                .await
-                .unwrap();
-            for connection in [&conn, &independent, &conn] {
-                assert!(matches!(
-                    connection.check_health().await.unwrap(),
-                    H3HealthCheckOutcome::Compatible(_)
-                ));
-            }
-            let snapshot = server.snapshot().await.unwrap();
-            let path = snapshot.active_primary.unwrap();
-            let remote = snapshot.routes.iter().find(|r| r.path_id == path).unwrap();
-            assert!(remote.owner.is_punched_direct());
-            assert_eq!(
-                remote.tuple,
-                noq::FourTuple::new(local, Some(_server_addr.ip()))
-            );
-            let opened = conn.paths().unwrap().handle.snapshot().await.unwrap();
-            let selected = opened.routes.iter().find(|r| r.path_id == path).unwrap();
-            assert_eq!(
-                selected.tuple,
-                noq::FourTuple::new(_server_addr, Some(local.ip())),
-                "pin the source before QUIC sends the first challenge"
-            );
-            let tuple = conn
-                .quic_connection()
-                .path(path)
-                .unwrap()
-                .network_path()
-                .unwrap();
-            assert_eq!(tuple, noq::FourTuple::new(_server_addr, Some(local.ip())));
-            drop((independent, carrier, conn, incoming, wait));
-            handle.shutdown_abrupt().await;
-            fixture.listener.abort();
-            fixture.relay.shutdown().await.unwrap();
-            harness.shutdown().await;
-            return;
-        }
-        assert!(
-            !health
-                .transport_support
-                .contains(shaman_pairing::TransportFeature::DirectProbes),
-            "loopback reflection is ineligible"
-        );
-        let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
-        if resume_viewing {
-            let mut demand = shaman_pairing::PacketDemand {
-                relay: Some(fixture.address.clone()),
-                ways: super::packet_application::test_joins(&peer),
-                server: harness.server_pin,
-                viewing: false,
-                foreground: true,
-                network: 1,
-                changes: Arc::new(tokio::sync::watch::Sender::new(0)),
-            };
-            carrier.set_packet_demand(demand.clone());
-            let verified = async || {
-                while carrier.local_relay_udp() != Some(true) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            };
-            timeout(Duration::from_secs(2), verified())
-                .await
-                .expect("initial UDP verification");
-            // Withdraw the port while listing. The QUIC connection survives on
-            // WebSocket and the same network becomes eligible for traversal.
-            assert!(udp.replace(None).await);
-            assert_eq!(carrier.local_relay_udp(), Some(false));
-            demand.viewing = true;
-            carrier.set_packet_demand(demand);
-            timeout(Duration::from_secs(2), verified())
-                .await
-                .expect("viewing must restart retired UDP");
-            assert!(matches!(
-                conn.check_health().await.unwrap(),
-                H3HealthCheckOutcome::Compatible(_)
-            ));
-            drop((carrier, conn, outgoing, incoming, wait));
-            handle.shutdown_abrupt().await;
-            fixture.listener.abort();
-            fixture.relay.shutdown().await.unwrap();
-            harness.shutdown().await;
-            return;
-        }
-        let check = async |joining: usize, serving: usize| {
-            loop {
-                assert!(matches!(
-                    conn.check_health().await.unwrap(),
-                    H3HealthCheckOutcome::Compatible(_)
-                ));
-                let status: serde_json::Value = serde_json::from_str(
-                    &shaman_relay::status(&fixture._dir.path().join("relay.db"), true)
-                        .await
-                        .unwrap(),
-                )
-                .unwrap();
-                if status["udp"]["last_data_from"]
-                    == serde_json::json!({"joining":joining,"serving":serving})
-                    && carrier.local_relay_udp() == Some(joining == 1)
-                {
-                    let expected = if serving == 1 {
-                        shaman_protocol::RelayLegCarrier::Udp
-                    } else {
-                        shaman_protocol::RelayLegCarrier::WebSocket
-                    };
-                    if harness.list_peers().await[0]
-                        .active_paths
-                        .iter()
-                        .any(|path| {
-                            path.kind == shaman_protocol::ServingPathKind::RelayQuic
-                                && path.this_device_carrier == Some(expected)
-                                && path.remote_carrier.is_none()
-                        })
-                    {
-                        return status;
-                    }
-                }
-                // Leave the packet pump a chance to take the shard between
-                // status reads and health requests.
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        check(1, 1).await;
-        let server_paths = incoming.server().unwrap();
-        let serving_udp = server_paths.relay_udp(incoming.route().owner).unwrap();
-        assert!(*serving_udp.borrow());
-        #[cfg(feature = "test-support")]
-        let mut updates = {
-            use shaman_pairing::{TransportFeature::DirectProbes, probes::PATH};
-            let H3UpdatesOpenOutcome::Stream(mut updates) = conn.open_updates().await.unwrap()
-            else {
-                panic!()
-            };
-            let initial = updates.next().await.unwrap();
-            assert!(!initial.transport_support.contains(DirectProbes));
-            server_paths
-                .stage_test_reflection("192.0.2.5:4001".parse().unwrap())
-                .unwrap();
-            let ready = timeout(Duration::from_secs(2), updates.next())
-                .await
-                .expect("announce a staged reflection")
-                .unwrap();
-            assert!(ready.transport_support.contains(DirectProbes));
-            assert_eq!(initial.grant, ready.grant);
-            let H3HealthCheckOutcome::Compatible(health) = conn.check_health().await.unwrap()
-            else {
-                panic!()
-            };
-            assert!(health.transport_support.contains(DirectProbes));
 
-            let ask = async |body: &'static [u8]| {
-                let request = Request::post(PATH)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Full::new(Bytes::from_static(body)))
-                    .unwrap();
-                conn.send_pairing_request(request).await.unwrap().status()
-            };
-            assert_eq!(ask(b"{").await, StatusCode::BAD_REQUEST);
-            assert_eq!(ask(b"{}").await, StatusCode::NOT_FOUND);
+        if relay.is_none() {
             assert!(
-                server_paths.can_respond(),
-                "invalid requests must not consume the staged reflection"
+                !health
+                    .transport_support
+                    .contains(shaman_pairing::TransportFeature::DirectProbes),
+                "loopback reflection is ineligible"
             );
-            assert!(server_paths.probe_owner().is_none());
-
-            // Invalid input must not replace a responder already owned by this connection.
-            let sockets = SharedSockets::default();
-            let owner = Arc::new(Mutex::new(sockets.probes(
-                peer.fingerprint(),
-                harness.server_pin,
-                || true,
-            )));
-            server_paths.attach_probes(&owner).unwrap();
-            assert_eq!(ask(b"{").await, StatusCode::BAD_REQUEST);
-            assert!(Arc::ptr_eq(&owner, &server_paths.probe_owner().unwrap()));
-            assert!(server_paths.can_respond());
-            updates
-        };
-        serving.detach_listener();
-        assert!(
-            !*serving_udp.borrow(),
-            "detach synchronously retires the shared leg"
-        );
-        #[cfg(feature = "test-support")]
-        assert!(
-            !timeout(Duration::from_secs(2), updates.next())
-                .await
-                .expect("withdraw probe support after detach")
-                .unwrap()
-                .transport_support
-                .contains(shaman_pairing::TransportFeature::DirectProbes)
-        );
-        timeout(Duration::from_secs(4), check(1, 0))
-            .await
-            .expect("one shared leg withdrawn");
-        fixture.listener.abort();
-        let report = check(0, 0).await;
-        assert_eq!(report["udp"]["validation"], "degraded");
-        assert_eq!(report["packet_associations"], 1);
-        drop((carrier, conn, outgoing, incoming, wait));
+        }
+        check(AutomaticPair {
+            harness: &harness,
+            fixture: &fixture,
+            peer: &peer,
+            conn,
+            incoming,
+            outgoing,
+            serving,
+            udp,
+            #[cfg(feature = "test-support")]
+            endpoints,
+        })
+        .await;
+        drop(wait);
         handle.shutdown_abrupt().await;
+        fixture.listener.abort();
         fixture.relay.shutdown().await.unwrap();
         harness.shutdown().await;
     })
     .await
     .unwrap_or_else(|_| panic!("{}", shaman_pairing::traversal::history()));
+}
+
+#[cfg(feature = "test-support")]
+async fn check_ipv6(pair: AutomaticPair<'_>) {
+    let AutomaticPair {
+        harness,
+        fixture,
+        peer,
+        conn,
+        incoming,
+        outgoing,
+        serving,
+        endpoints,
+        ..
+    } = pair;
+    let (local, server_addr) = endpoints.unwrap();
+    let server = incoming.server().unwrap();
+    while !server.can_respond() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Simulate address withdrawal on a checked serving leg. Keep the
+    // wildcard listener, and require a fresh echo before punching.
+    serving.set_test_sources(std::net::Ipv6Addr::LOCALHOST, vec![]);
+    server.fail_test_source_sends().unwrap();
+    timeout(Duration::from_secs(2), server.probe_readiness_changed(true))
+        .await
+        .expect("withdraw the stale observation");
+    timeout(
+        Duration::from_secs(2),
+        server.probe_readiness_changed(false),
+    )
+    .await
+    .expect("revalidate on the same grant and socket");
+    let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), outgoing);
+    carrier.set_packet_demand(shaman_pairing::PacketDemand {
+        relay: Some(fixture.address.clone()),
+        ways: super::packet_application::test_joins(peer),
+        server: harness.server_pin,
+        viewing: true,
+        foreground: true,
+        network: 1,
+        changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+    });
+    while !carrier.has_validated_backup() || !server.primary().borrow().is_punched_direct() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let other = Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+    let direct = H3PairingDialTarget::new(&other, harness.server_pin, peer, server_addr);
+    let (independent, _) = H3PairingClient::connect_authenticated(&direct)
+        .await
+        .unwrap();
+    for connection in [&conn, &independent, &conn] {
+        assert!(matches!(
+            connection.check_health().await.unwrap(),
+            H3HealthCheckOutcome::Compatible(_)
+        ));
+    }
+    let snapshot = server.snapshot().await.unwrap();
+    let path = snapshot.active_primary.unwrap();
+    let remote = snapshot.routes.iter().find(|r| r.path_id == path).unwrap();
+    assert!(remote.owner.is_punched_direct());
+    assert_eq!(
+        remote.tuple,
+        noq::FourTuple::new(local, Some(server_addr.ip()))
+    );
+    let opened = conn.paths().unwrap().handle.snapshot().await.unwrap();
+    let selected = opened.routes.iter().find(|r| r.path_id == path).unwrap();
+    assert_eq!(
+        selected.tuple,
+        noq::FourTuple::new(server_addr, Some(local.ip())),
+        "pin the source before QUIC sends the first challenge"
+    );
+    let tuple = conn
+        .quic_connection()
+        .path(path)
+        .unwrap()
+        .network_path()
+        .unwrap();
+    assert_eq!(tuple, noq::FourTuple::new(server_addr, Some(local.ip())));
+}
+
+async fn check_resume(pair: AutomaticPair<'_>) {
+    let AutomaticPair {
+        harness,
+        fixture,
+        peer,
+        conn,
+        udp,
+        ..
+    } = pair;
+    let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
+    let mut demand = shaman_pairing::PacketDemand {
+        relay: Some(fixture.address.clone()),
+        ways: super::packet_application::test_joins(peer),
+        server: harness.server_pin,
+        viewing: false,
+        foreground: true,
+        network: 1,
+        changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+    };
+    carrier.set_packet_demand(demand.clone());
+    let verified = async || {
+        while carrier.local_relay_udp() != Some(true) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(2), verified())
+        .await
+        .expect("initial UDP verification");
+    // Withdraw the port while listing. The QUIC connection survives on
+    // WebSocket and the same network becomes eligible for traversal.
+    assert!(udp.replace(None).await);
+    assert_eq!(carrier.local_relay_udp(), Some(false));
+    demand.viewing = true;
+    carrier.set_packet_demand(demand);
+    timeout(Duration::from_secs(2), verified())
+        .await
+        .expect("viewing must restart retired UDP");
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+}
+
+async fn check_withdrawal(pair: AutomaticPair<'_>) {
+    let AutomaticPair {
+        harness,
+        fixture,
+        peer,
+        conn,
+        incoming,
+        serving,
+        ..
+    } = pair;
+    let carrier = shaman_quic::DirectH3Carrier::new(conn.clone());
+    let check = async |joining: usize, serving: usize| {
+        loop {
+            assert!(matches!(
+                conn.check_health().await.unwrap(),
+                H3HealthCheckOutcome::Compatible(_)
+            ));
+            let status: serde_json::Value = serde_json::from_str(
+                &shaman_relay::status(&fixture._dir.path().join("relay.db"), true)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if status["udp"]["last_data_from"]
+                == serde_json::json!({"joining":joining,"serving":serving})
+                && carrier.local_relay_udp() == Some(joining == 1)
+            {
+                let expected = if serving == 1 {
+                    shaman_protocol::RelayLegCarrier::Udp
+                } else {
+                    shaman_protocol::RelayLegCarrier::WebSocket
+                };
+                if harness.list_peers().await[0]
+                    .active_paths
+                    .iter()
+                    .any(|path| {
+                        path.kind == shaman_protocol::ServingPathKind::RelayQuic
+                            && path.this_device_carrier == Some(expected)
+                            && path.remote_carrier.is_none()
+                    })
+                {
+                    return status;
+                }
+            }
+            // Leave the packet pump a chance to take the shard between
+            // status reads and health requests.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    check(1, 1).await;
+    let server_paths = incoming.server().unwrap();
+    let serving_udp = server_paths.relay_udp(incoming.route().owner).unwrap();
+    assert!(*serving_udp.borrow());
+    #[cfg(feature = "test-support")]
+    let mut updates = {
+        use shaman_pairing::{TransportFeature::DirectProbes, probes::PATH};
+        let H3UpdatesOpenOutcome::Stream(mut updates) = conn.open_updates().await.unwrap() else {
+            panic!()
+        };
+        let initial = updates.next().await.unwrap();
+        assert!(!initial.transport_support.contains(DirectProbes));
+        server_paths
+            .stage_test_reflection("192.0.2.5:4001".parse().unwrap())
+            .unwrap();
+        let ready = timeout(Duration::from_secs(2), updates.next())
+            .await
+            .expect("announce a staged reflection")
+            .unwrap();
+        assert!(ready.transport_support.contains(DirectProbes));
+        assert_eq!(initial.grant, ready.grant);
+        let H3HealthCheckOutcome::Compatible(health) = conn.check_health().await.unwrap() else {
+            panic!()
+        };
+        assert!(health.transport_support.contains(DirectProbes));
+
+        let ask = async |body: &'static [u8]| {
+            let request = Request::post(PATH)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap();
+            conn.send_pairing_request(request).await.unwrap().status()
+        };
+        assert_eq!(ask(b"{").await, StatusCode::BAD_REQUEST);
+        assert_eq!(ask(b"{}").await, StatusCode::NOT_FOUND);
+        assert!(
+            server_paths.can_respond(),
+            "invalid requests must not consume the staged reflection"
+        );
+        assert!(server_paths.probe_owner().is_none());
+
+        // Invalid input must not replace a responder already owned by this connection.
+        let sockets = SharedSockets::default();
+        let owner = Arc::new(Mutex::new(sockets.probes(
+            peer.fingerprint(),
+            harness.server_pin,
+            || true,
+        )));
+        server_paths.attach_probes(&owner).unwrap();
+        assert_eq!(ask(b"{").await, StatusCode::BAD_REQUEST);
+        assert!(Arc::ptr_eq(&owner, &server_paths.probe_owner().unwrap()));
+        assert!(server_paths.can_respond());
+        updates
+    };
+    serving.detach_listener();
+    assert!(
+        !*serving_udp.borrow(),
+        "detach synchronously retires the shared leg"
+    );
+    #[cfg(feature = "test-support")]
+    assert!(
+        !timeout(Duration::from_secs(2), updates.next())
+            .await
+            .expect("withdraw probe support after detach")
+            .unwrap()
+            .transport_support
+            .contains(shaman_pairing::TransportFeature::DirectProbes)
+    );
+    timeout(Duration::from_secs(4), check(1, 0))
+        .await
+        .expect("one shared leg withdrawn");
+    fixture.listener.abort();
+    let report = check(0, 0).await;
+    assert_eq!(report["udp"]["validation"], "degraded");
+    assert_eq!(report["packet_associations"], 1);
 }

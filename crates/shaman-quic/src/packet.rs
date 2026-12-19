@@ -567,13 +567,13 @@ impl PacketRoutes {
         let routes = self.clone();
         let scheduler = handle.clone();
         let claim_id = id.clone();
-        registry.set_classifier(move |addr| {
+        registry.set_classifier(move |tuple| {
+            let addr = tuple.remote();
             if !virtual_remote(addr)
                 && routes.binding().is_some()
                 && let Some(slot) = &scheduler.probes
-                && let Some(owner) = slot.classify(addr)
             {
-                return Some(owner);
+                return slot.classify(tuple);
             }
             routes.claim(addr, claim_id.clone(), Scheduler::Server(scheduler.clone()))
         });

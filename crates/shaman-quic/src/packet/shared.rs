@@ -1,8 +1,10 @@
 //! Shared sockets. The original socket remains the sole reader.
 //! Only QUIC datagrams survive compaction into noq's receive buffers.
 pub mod probes;
+pub(super) mod sources;
 use super::*;
 use shaman_relay_protocol::v3::{Control, udp_envelope};
+use sources::PinnedSource;
 use std::{net::IpAddr, sync::atomic::AtomicU64};
 use tokio::sync::mpsc;
 
@@ -192,25 +194,36 @@ impl Binding {
     fn send_from(
         &self,
         socket: &UdpSocket,
-        source: Option<IpAddr>,
+        source: Option<&PinnedSource>,
         destination: SocketAddr,
         contents: &[u8],
     ) -> io::Result<()> {
-        if let Some(ip) = source {
+        if let Some(source) = source {
             let sender = self
                 .sender
                 .as_ref()
                 .ok_or(io::ErrorKind::AddrNotAvailable)?;
-            sender.try_send(
-                socket.into(),
-                &udp::Transmit {
-                    destination,
-                    contents,
-                    src_ip: Some(ip),
-                    ecn: None,
-                    segment_size: None,
-                },
-            )
+            let send = || {
+                #[cfg(feature = "test-support")]
+                if source.fail_send.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::AddrNotAvailable.into());
+                }
+                sender.try_send(
+                    socket.into(),
+                    &udp::Transmit {
+                        destination,
+                        contents,
+                        src_ip: Some(source.ip),
+                        ecn: None,
+                        segment_size: None,
+                    },
+                )
+            };
+            send().inspect_err(|error| {
+                if error.kind() == io::ErrorKind::AddrNotAvailable {
+                    source.unavailable();
+                }
+            })
         } else {
             socket.send_to(contents, destination).map(|_| ())
         }
@@ -400,8 +413,7 @@ pub struct RelayPort {
     socket: Weak<UdpSocket>,
     inbox: mpsc::Receiver<Received>,
     route: Option<[u8; 11]>,
-    pub(super) network: Option<Weak<automatic::Network>>,
-    pub(super) sources: std::vec::IntoIter<IpAddr>,
+    sources: Vec<PinnedSource>,
     pub(super) observation: Option<Weak<automatic::Observation>>,
 }
 
@@ -427,16 +439,9 @@ impl Port {
             socket: Arc::downgrade(&self.socket),
             inbox: mpsc::channel(1).1,
             route: None,
-            network: None,
             sources: Default::default(),
             observation: None,
         })
-    }
-}
-
-impl RelayPort {
-    pub(super) fn source(&self) -> Option<IpAddr> {
-        self.sources.as_slice().first().copied()
     }
 }
 
@@ -481,17 +486,10 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
                 return Poll::Ready(None);
             };
             let access = self.binding.access.lock().unwrap();
-            if self
-                .network
-                .as_ref()
-                .is_some_and(|network| network.strong_count() == 0)
-            {
-                return Poll::Ready(None);
-            }
             if packet.kind == Kind::Relay
                 && self
                     .source()
-                    .is_none_or(|ip| packet.destination == Some(ip))
+                    .is_none_or(|s| s.matches_destination(packet.destination))
                 && access
                     .as_ref()
                     .is_some_and(|a| self.binding.permitted(a, packet.kind, packet.source))
@@ -502,9 +500,7 @@ impl shaman_pairing::relay::PacketPort for RelayPort {
     }
     fn send(&self, to: SocketAddr, wire: &[u8]) -> bool {
         let access = self.binding.access.lock().unwrap();
-        self.network
-            .as_ref()
-            .is_none_or(|network| network.strong_count() != 0)
+        self.source().is_none_or(PinnedSource::is_live)
             && self
                 .route
                 .is_some_and(|route| wire.get(1..12) == Some(&route[..]))

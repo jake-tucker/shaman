@@ -42,7 +42,7 @@ pub struct ServerRouteRegistry {
     inner: Arc<RwLock<RegistryInner>>,
 }
 
-type Classifier = Arc<dyn Fn(SocketAddr) -> Option<RouteOwner> + Send + Sync>;
+type Classifier = Arc<dyn Fn(FourTuple) -> Option<RouteOwner> + Send + Sync>;
 
 impl std::fmt::Debug for RegistryInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -94,7 +94,7 @@ impl ServerRouteRegistry {
 
     pub(crate) fn set_classifier(
         &self,
-        f: impl Fn(SocketAddr) -> Option<RouteOwner> + Send + Sync + 'static,
+        f: impl Fn(FourTuple) -> Option<RouteOwner> + Send + Sync + 'static,
     ) {
         self.inner.write().unwrap().classifier = Some(Arc::new(f));
     }
@@ -106,7 +106,7 @@ impl ServerRouteRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(classifier) = &guard.classifier {
-            return classifier(tuple.remote());
+            return classifier(tuple);
         }
         guard
             .by_remote
