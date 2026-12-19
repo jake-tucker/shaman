@@ -1,6 +1,41 @@
 # iPhone network map review
 
-Throwaway browser prototype for [Prototype the iPhone network map and review handoffs on a small screen](https://github.com/jake-tucker/shaman/issues/1275). All data, ages and actions are fixtures. No requests leave the page. The phone frame is 390 × 778 CSS pixels at full width. Controls outside it drive the simulation.
+Throwaway SwiftUI prototype for [Prototype the iPhone network map and review handoffs on a small screen](https://github.com/jake-tucker/shaman/issues/1275).
+
+## Native iPhone review
+
+From the root of the `prototype/iphone-network-map` checkout on a Mac with the project's iOS simulator tools, run
+
+```sh
+scripts/ios-prototype-network-map.sh A --focus Studio
+```
+
+The script builds the debug app over the fake core and launches it on the checkout's iPhone 18 Pro in Device Hub. Omit `--focus Studio` to start at [Servers & device](native/device.png). Tap Network map for [this iPhone](native/phone.png), or Details under Studio and then Show on network map to inspect Studio. Closing the map returns to the entry screen.
+
+Use the black bar in the half or expanded sheet. The arrows cycle through A (connections), B (timeline) and C (comparison). Start, Handoff and Replace change the same pair of machines. Drag the sheet or tap its chevrons. Tap a path, a machine or a related machine. The top buttons switch to the list, go back through selections and centre on this phone. Pinch or use the zoom buttons. Tap the reporting count for coverage.
+
+The sheet's ellipsis menu controls the fixtures, including Crowded, Large text, Reduce motion, Find Field, Withdraw Studio report, Deny local network, Wake and Fresh reports. These simulate changes inside the map. The fake core's server details remain at the initial snapshot. No connectivity check, setting or permission changes a real network.
+
+| Native captures | iPhone 18 Pro |
+| --- | --- |
+| Connection cards | [Start](native/studio.png) · [Handoff](native/handoff.png) · [Replacement](native/replacement.png) |
+| Replacement alternatives | [Timeline](native/timeline.png) · [Compare](native/compare.png) |
+| Inspection | [Field](native/field.png) · [Wake](native/wake.png) · [Local network denied](native/denied.png) · [Large-text list](native/large.png) |
+
+For example, launch directly into the other scenes with
+
+```sh
+scripts/ios-prototype-network-map.sh B --focus Studio --step Replace
+scripts/ios-prototype-network-map.sh C --focus Studio --step Handoff --denied
+scripts/ios-prototype-network-map.sh A --focus Field --expanded --crowded
+scripts/ios-prototype-network-map.sh A --focus Studio --list --big --wake
+```
+
+A simulator walkthrough exercised both entries, graph and card selection, replay, layouts, list, sheet controls, report withdrawal, Back, centring and coverage. Test VoiceOver, two-finger zoom, sheet dragging and Reduce Motion by hand. Graph text scales with zoom. Use the list and inspector for Dynamic Type. The fixtures cannot verify real background expiry, sharing permissions or transport behaviour.
+
+## Earlier browser comparison
+
+All data, ages and actions are fixtures. No requests leave the page. The phone frame is 390 × 778 CSS pixels at full width. Controls outside it drive the simulation.
 
 On branch `prototype/iphone-network-map`, double-click [index.html](index.html) locally. On macOS run from the repository root with
 
@@ -17,7 +52,7 @@ Use the bottom arrows or left and right keys to compare `?variant=A` (connection
 3. Find Field and expand. Who observed the path? What can you infer about the relay? Withdraw while inspecting Field. Try Back. Repeat after navigating away from Field before withdrawal.
 4. Reset, choose Handoff, deny LAN, then open the reporting count. What is still working? Try Wake and Fresh report. Which observations are current at each step?
 
-## Captures
+## Browser captures
 
 | Comparison | Screens |
 | --- | --- |
@@ -26,6 +61,6 @@ Use the bottom arrows or left and right keys to compare `?variant=A` (connection
 | Density | [26 machines, panned and zoomed out](crowded.png) · [Large-text list](list.png) |
 | Evidence | [Field](field.png) · [Withdrawal](withdraw.png) · [Coverage and denial](coverage.png) · [Wake](wake.png) |
 
-## Limits
+## Browser limits
 
 Fixed positions expose collisions and shrinking labels at low zoom. The list provides a separate way to inspect the same evidence. Entry buttons simulate the destinations. The sheet, Settings, larger text and motion controls approximate iOS. The browser accessibility tree and simulated touch input cannot establish actual VoiceOver reading order, focus after removal, Dynamic Type layout, native sheet detents or gesture conflicts. Repeat these on device. Transport neutrality, permissions, background expiry and multiwindow behaviour need separate implementation checks.

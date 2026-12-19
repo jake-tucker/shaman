@@ -47,6 +47,11 @@ public struct DeviceScreen: View {
           if let pairAgain = device.pairAgain {
             self.pairAgain(pairAgain, warning: device.lingeringAuthorityWarning)
           }
+          #if DEBUG
+            if PrototypeMapEntry.enabled {
+              PrototypeMapEntry(server: nil)
+            }
+          #endif
           servers(model.servers?.remotes ?? [])
           if let servers = model.servers {
             discovery(servers)
@@ -391,6 +396,11 @@ struct ServerDetailsScreen: View {
 
   var body: some View {
     Form {
+      #if DEBUG
+        if PrototypeMapEntry.enabled {
+          PrototypeMapEntry(server: remote.name)
+        }
+      #endif
       Section("Connection") {
         LabeledContent("Carrying", value: remote.connection.selectedWorkPath ?? "Idle")
           .accessibilityIdentifier("server.details.carrying")

@@ -268,7 +268,11 @@
           [Self.workstation(named: "workstation")]
         case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere, .remoteSubagents, .cappedSubagent,
           .limited:
-          [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
+          if ProcessInfo.processInfo.arguments.contains("--network-map") {
+            [Self.workstation(named: "Studio"), Self.laptop, Self.homelab, Self.scratch]
+          } else {
+            [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
+          }
         case .emptyServer: [Self.scratch]
         }
       sidekick = scenario == .sidekick
