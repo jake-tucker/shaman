@@ -91,6 +91,7 @@ enum ClientCommand {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PacketStatus {
     pub relay_primary: bool,
+    pub primary_route_id: Option<u64>,
     pub punch_from: Option<RouteOwner>,
     pub backup: Option<RouteOwner>,
     // A standby PATH_RESPONSE remains relevant across promotion of that
@@ -476,6 +477,7 @@ impl ClientMultipathCoordinator {
         let last_capacity = connection.multipath_capacity();
         let (observed, rx) = watch::channel(PacketStatus {
             relay_primary: initial_route.owner.is_relay(),
+            primary_route_id: Some(initial_route_id.0),
             ..Default::default()
         });
         let paused = Arc::new(AtomicBool::new(false));
@@ -687,6 +689,10 @@ impl ClientMultipathDriver {
 
     fn publish_status(&self) {
         let relay_primary = self.active_owner().is_some_and(|o| o.is_relay());
+        let primary_route_id = self
+            .active_primary
+            .and_then(|id| self.routes.get(&id))
+            .map(|r| r.meta.route_id.0);
         let relay = self.routes.values().find(|e| {
             self.fresh_recovery.is_none()
                 && e.meta.owner.is_relay()
@@ -708,9 +714,11 @@ impl ClientMultipathDriver {
             // Updating transport evidence alone need not wake the UI.
             let changed = old.punch_from != punch_from
                 || old.relay_primary != relay_primary
+                || old.primary_route_id != primary_route_id
                 || old.backup != backup;
             *old = PacketStatus {
                 relay_primary,
+                primary_route_id,
                 punch_from,
                 backup,
                 backup_response,

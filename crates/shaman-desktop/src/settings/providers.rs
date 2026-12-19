@@ -776,6 +776,7 @@ impl Window {
                 connectivity_request_id,
                 standing,
                 connectivity,
+                local_snapshot,
             } => {
                 self.land_passive_serving_diagnostics(
                     standing_request_id,
@@ -783,6 +784,13 @@ impl Window {
                     standing,
                     connectivity,
                 );
+                if let Some(snapshot) = local_snapshot {
+                    self.land_local_connectivity_snapshot(snapshot);
+                }
+                return Vec::new();
+            }
+            OwnAnswer::LocalConnectivityUpdated { snapshot } => {
+                self.land_local_connectivity_snapshot(snapshot);
                 return Vec::new();
             }
         };

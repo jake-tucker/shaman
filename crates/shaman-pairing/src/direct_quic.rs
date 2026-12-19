@@ -132,6 +132,12 @@ pub trait CustomCarrier: Send + Sync + 'static {
     fn local_relay_udp(&self) -> Option<bool> {
         None
     }
+
+    /// Process-local identifier for the scheduler's current primary path
+    /// instance, when the transport tracks distinct path instances.
+    fn primary_path_instance_id(&self) -> Option<u64> {
+        None
+    }
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {
         false

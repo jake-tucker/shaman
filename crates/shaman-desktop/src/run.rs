@@ -40,7 +40,17 @@ pub use own::{OwnAnswer, OwnRequest};
 /// app's OS services (`os`) on the window's thread. The window's own requests, the settings view's of its Server's
 /// Providers, are carried out by [`own`].
 #[derive(Debug, Default)]
-pub struct Desktop;
+pub struct Desktop {
+    connectivity_stream: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.connectivity_stream.take() {
+            handle.abort();
+        }
+    }
+}
 
 impl Client for Desktop {
     type Request = OwnRequest;
@@ -49,7 +59,43 @@ impl Client for Desktop {
     type Drawable = Arc<[u8]>;
 
     fn carry_out(&mut self, request: OwnRequest, context: OwnRequestContext<'_, OwnAnswer>) {
-        own::carry_out(request, context.managed, context.answers());
+        match request {
+            OwnRequest::SubscribeLocalConnectivity => {
+                if self
+                    .connectivity_stream
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished())
+                {
+                    return;
+                }
+                let administration = context.managed.administration();
+                let answers = context.answers();
+                self.connectivity_stream = Some(tokio::spawn(async move {
+                    let Ok(mut stream) = administration.local_connectivity_events().await else {
+                        return;
+                    };
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(snapshot) => {
+                                if answers
+                                    .send(OwnAnswer::LocalConnectivityUpdated { snapshot })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }));
+            }
+            OwnRequest::UnsubscribeLocalConnectivity => {
+                if let Some(handle) = self.connectivity_stream.take() {
+                    handle.abort();
+                }
+            }
+            other => own::carry_out(other, context.managed, context.answers()),
+        }
     }
 
     fn read_clipboard(&mut self, done: Box<dyn FnOnce(ClipboardRead) + Send>) {
@@ -77,13 +123,18 @@ pub type Ask = shaman_client_runtime::Ask<Desktop>;
 /// apply journal beneath the Channel's data directory while an apply is watched, and on macOS spawns the apply helper
 /// the window asks for itself, so the helper carries the app's signature for App Management (ADR-0100).
 pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) {
-    let runtime = Runtime::new(client, Desktop, Whereabouts::default(), config.runtime)
-        .watching_updates(
-            config.client.data_dir().join("updates"),
-            config.journal_poll,
-        )
-        .spawning_apply_helper(apply_spawn())
-        .claiming_notices_as(config.notice_claimant);
+    let runtime = Runtime::new(
+        client,
+        Desktop::default(),
+        Whereabouts::default(),
+        config.runtime,
+    )
+    .watching_updates(
+        config.client.data_dir().join("updates"),
+        config.journal_poll,
+    )
+    .spawning_apply_helper(apply_spawn())
+    .claiming_notices_as(config.notice_claimant);
     drive(runtime, config, land).await;
 }
 

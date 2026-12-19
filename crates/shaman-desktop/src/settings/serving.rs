@@ -23,8 +23,9 @@ use shaman_client_model::{
     status::StatusRole,
 };
 use shaman_protocol::{
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Remote, RemoteConnectivitySnapshot,
-    RemoteHealth, RemoteStatus, ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
+    LiveConnectionRecord, LocalConnectivitySnapshot, LocalDiscoverySnapshot,
+    LocalDiscoveryStanding, Remote, RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus,
+    ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
@@ -105,6 +106,11 @@ pub(crate) struct ServingView {
     /// Latest passive connectivity request ID applied, fenced independently of
     /// standing reads so explicit connectivity checks are never dropped (`#1286`).
     latest_connectivity_request_id: u64,
+    /// Live per-connection observations (outbound and inbound, idle and
+    /// draining) from the latest coherent loopback snapshot (`#1278`).
+    live_connections: Vec<LiveConnectionRecord>,
+    /// Latest applied coherent loopback connectivity revision (`#1278`).
+    local_connectivity_revision: u64,
     /// Whether passive loopback serving diagnostics have been read at least once
     /// during this connection.
     passive_diagnostics_loaded: bool,
@@ -123,6 +129,8 @@ impl ServingView {
             discovery_received_at_clock: self.discovery_received_at_clock,
             latest_standing_request_id: self.latest_standing_request_id,
             latest_connectivity_request_id: self.latest_connectivity_request_id,
+            live_connections: std::mem::take(&mut self.live_connections),
+            local_connectivity_revision: self.local_connectivity_revision,
             passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
@@ -142,6 +150,8 @@ impl ServingView {
         self.discovery_received_at_clock = None;
         self.latest_standing_request_id = 0;
         self.latest_connectivity_request_id = 0;
+        self.live_connections.clear();
+        self.local_connectivity_revision = 0;
         self.passive_diagnostics_loaded = false;
     }
 
@@ -170,6 +180,10 @@ impl ServingView {
         }
     }
 
+    /// Read-only view of the latest coherent live per-connection records (`#1278`).
+    pub(crate) fn live_connections(&self) -> &[LiveConnectionRecord] {
+        &self.live_connections
+    }
     /// Whether passive loopback serving diagnostics have been received at least once.
     pub(crate) fn passive_diagnostics_loaded(&self) -> bool {
         self.passive_diagnostics_loaded
@@ -289,6 +303,25 @@ impl Window {
         if changed {
             self.reconcile_network_map();
         }
+    }
+
+    /// Applies one coherent revisioned local connectivity snapshot from
+    /// authenticated loopback, ignoring stale revisions (`#1278`).
+    pub(crate) fn land_local_connectivity_snapshot(&mut self, snapshot: LocalConnectivitySnapshot) {
+        if snapshot.revision < self.settings.serving.local_connectivity_revision {
+            return;
+        }
+        self.settings.serving.local_connectivity_revision = snapshot.revision;
+        self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.connectivity.clear();
+        for remote in snapshot.remotes {
+            self.settings
+                .serving
+                .connectivity
+                .insert(remote.remote.clone(), remote);
+        }
+        self.settings.serving.passive_diagnostics_loaded = true;
+        self.reconcile_network_map();
     }
 
     /// Toggles the passive details panel for paired remote `name` without

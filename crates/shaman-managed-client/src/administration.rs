@@ -120,6 +120,37 @@ impl Administration {
             .await
     }
 
+    /// Coherent passive local snapshot of all live authenticated connections
+    /// (outbound and inbound, idle and draining) plus per-remote connectivity
+    /// details (`#1278`).
+    pub async fn local_connectivity_snapshot(
+        &self,
+    ) -> Result<crate::protocol::LocalConnectivitySnapshot> {
+        self.get(
+            &["pairing", "connectivity", "snapshot"],
+            "Local connectivity snapshot",
+        )
+        .await
+    }
+
+    /// Subscribes to the passive authenticated loopback SSE stream of coherent
+    /// revisioned [`crate::protocol::LocalConnectivitySnapshot`] updates
+    /// (`#1278`).
+    pub async fn local_connectivity_events(&self) -> Result<LocalConnectivityStream> {
+        let response = self
+            .send(
+                reqwest::Method::GET,
+                &["pairing", "connectivity", "events"],
+                Option::<&()>::None,
+            )
+            .await
+            .context("open local connectivity events stream")?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Local connectivity events").await);
+        }
+        Ok(LocalConnectivityStream::from_response(response))
+    }
+
     pub async fn offer_invite(
         &self,
         request: crate::protocol::OfferInviteRequest,
@@ -1136,6 +1167,57 @@ impl Administration {
             .await
             .with_context(|| format!("send {operation}"))?;
         decode_api_response(response, answered(operation)).await
+    }
+}
+
+/// Passive authenticated loopback SSE stream of coherent revisioned
+/// [`crate::protocol::LocalConnectivitySnapshot`] updates (`#1278`).
+pub struct LocalConnectivityStream {
+    events: std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = Result<crate::protocol::LocalConnectivitySnapshot>>
+                + Send,
+        >,
+    >,
+}
+
+impl LocalConnectivityStream {
+    fn from_response(response: TransportResponse) -> Self {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
+
+        let events = response
+            .into_body()
+            .into_data_stream()
+            .eventsource()
+            .filter_map(|item| async move {
+                match item {
+                    Ok(event)
+                        if event.event == crate::protocol::LOCAL_CONNECTIVITY_SNAPSHOT_EVENT
+                            || event.event == crate::protocol::LOCAL_CONNECTIVITY_CHANGED_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::LocalConnectivitySnapshot>(
+                                &event.data,
+                            )
+                            .context("decode local connectivity snapshot"),
+                        )
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        Some(Err(anyhow!("{error}")).context("read local connectivity update"))
+                    }
+                }
+            });
+        Self {
+            events: Box::pin(events),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<crate::protocol::LocalConnectivitySnapshot>> {
+        use futures_util::StreamExt;
+        self.events.next().await
     }
 }
 

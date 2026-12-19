@@ -13,8 +13,8 @@ use shaman_client_model::{
 };
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
-    AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
-    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate,
+    AcpChannel, LocalConnectivitySnapshot, ManualAcpProvider, ManualAcpProviderSaved, ProviderId,
+    ProviderInventory, RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate,
     RemoteConnectivitySnapshot, RemoteHealth, ServingStanding, SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -42,11 +42,18 @@ pub enum OwnRequest {
         remote: String,
     },
     /// Passive local loopback read of `GET /v1/pairing/serving` and
-    /// `GET /v1/pairing/connectivity` (never dials peers or relays; ADR-0124,
-    /// #1190).
+    /// `GET /v1/pairing/connectivity/snapshot` (never dials peers or relays;
+    /// ADR-0124, #1190, #1278).
     ReadPassiveServingDiagnostics {
         request_id: u64,
     },
+    /// Subscribes to the passive authenticated loopback SSE stream
+    /// `GET /v1/pairing/connectivity/events` shared across open network map
+    /// windows (`#1278`).
+    SubscribeLocalConnectivity,
+    /// Cancels the shared loopback connectivity SSE stream when the last
+    /// network map window closes (`#1278`).
+    UnsubscribeLocalConnectivity,
 }
 
 /// Standing half of a passive loopback diagnostics answer, separating
@@ -87,6 +94,12 @@ pub enum OwnAnswer {
         connectivity_request_id: Option<u64>,
         standing: PassiveStandingUpdate,
         connectivity: Vec<RemoteConnectivitySnapshot>,
+        local_snapshot: Option<LocalConnectivitySnapshot>,
+    },
+    /// Coherent revisioned local connectivity snapshot delivered by the
+    /// passive loopback SSE stream (`#1278`).
+    LocalConnectivityUpdated {
+        snapshot: LocalConnectivitySnapshot,
     },
 }
 
@@ -286,12 +299,22 @@ pub(crate) fn carry_out(
                     remote,
                     result,
                 });
-                if let Ok(connectivity) = administration.remote_connectivity().await {
+                if let Ok(local_snapshot) = administration.local_connectivity_snapshot().await {
+                    let connectivity = local_snapshot.remotes.clone();
                     let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
                         standing_request_id: None,
                         connectivity_request_id: None,
                         standing: PassiveStandingUpdate::Unchanged,
                         connectivity,
+                        local_snapshot: Some(local_snapshot),
+                    });
+                } else if let Ok(connectivity) = administration.remote_connectivity().await {
+                    let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
+                        standing_request_id: None,
+                        connectivity_request_id: None,
+                        standing: PassiveStandingUpdate::Unchanged,
+                        connectivity,
+                        local_snapshot: None,
                     });
                 }
             }
@@ -300,18 +323,24 @@ pub(crate) fn carry_out(
                     Ok(standing) => PassiveStandingUpdate::Loaded(standing),
                     Err(_) => PassiveStandingUpdate::Failed,
                 };
-                let connectivity = administration
-                    .remote_connectivity()
-                    .await
-                    .ok()
-                    .unwrap_or_default();
+                let local_snapshot = administration.local_connectivity_snapshot().await.ok();
+                let connectivity = match &local_snapshot {
+                    Some(snap) => snap.remotes.clone(),
+                    None => administration
+                        .remote_connectivity()
+                        .await
+                        .ok()
+                        .unwrap_or_default(),
+                };
                 let _ = answers.send(OwnAnswer::PassiveServingDiagnosticsRead {
                     standing_request_id: Some(request_id),
                     connectivity_request_id: Some(request_id),
                     standing,
                     connectivity,
+                    local_snapshot,
                 });
             }
+            OwnRequest::SubscribeLocalConnectivity | OwnRequest::UnsubscribeLocalConnectivity => {}
             OwnRequest::Peers(request) => {
                 let answer = match request {
                     PeersRequest::Update {

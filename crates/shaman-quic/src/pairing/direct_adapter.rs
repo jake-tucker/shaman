@@ -284,6 +284,10 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.paths()?.local_udp()
     }
 
+    fn primary_path_instance_id(&self) -> Option<u64> {
+        self.conn.paths()?.handle.observed.borrow().primary_route_id
+    }
+
     fn has_validated_backup(&self) -> bool {
         self.conn.paths().is_some_and(|p| p.has_validated_backup())
     }

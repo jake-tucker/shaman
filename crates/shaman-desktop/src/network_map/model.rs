@@ -23,6 +23,7 @@ use rune_kit::{
 };
 use shaman_client_model::client::ClientModel;
 use shaman_protocol::{
+    ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
     LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
     LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
     Remote, RemoteConnectivitySnapshot, RemoteStatus, SessionTimestamp, Way,
@@ -267,6 +268,7 @@ pub(crate) struct OutgoingPairing {
     pub(crate) connectivity: OutgoingConnectivity,
     pub(crate) access: AccessStanding,
     pub(crate) saved_ways: Vec<SavedWay>,
+    pub(crate) connections: Vec<LiveConnectionRecord>,
     pub(crate) is_selected_remote: bool,
 }
 
@@ -293,6 +295,7 @@ pub(crate) struct IncomingPairing {
     pub(crate) fingerprint: String,
     pub(crate) connectivity: IncomingConnectivity,
     pub(crate) access: AccessStanding,
+    pub(crate) connections: Vec<LiveConnectionRecord>,
     pub(crate) paired_at: Option<SessionTimestamp>,
     pub(crate) last_seen_at: Option<SessionTimestamp>,
 }
@@ -615,6 +618,7 @@ pub(crate) struct LocalMachineNode {
 /// Bundled passive local evidence passed into [`NetworkMapSnapshot::from_parts`].
 pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) passive_connectivity: &'a HashMap<String, RemoteConnectivitySnapshot>,
+    pub(crate) live_connections: &'a [LiveConnectionRecord],
     pub(crate) passive_loaded: bool,
     pub(crate) standing: EvidenceStanding,
     pub(crate) local_discovery: &'a LocalDiscoverySnapshot,
@@ -639,6 +643,7 @@ impl NetworkMapSnapshot {
     pub(crate) fn from_local(
         model: &ClientModel,
         passive_connectivity: &HashMap<String, RemoteConnectivitySnapshot>,
+        live_connections: &[LiveConnectionRecord],
         passive_loaded: bool,
         local_discovery: &LocalDiscoverySnapshot,
         discovery_elapsed_ms: u64,
@@ -665,6 +670,7 @@ impl NetworkMapSnapshot {
             model.peers(),
             LocalNetworkEvidence {
                 passive_connectivity,
+                live_connections,
                 passive_loaded,
                 standing,
                 local_discovery,
@@ -674,6 +680,7 @@ impl NetworkMapSnapshot {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         own_fingerprint: Option<String>,
         selected_remote: Option<String>,
@@ -682,6 +689,7 @@ impl NetworkMapSnapshot {
         evidence: LocalNetworkEvidence<'_>,
     ) -> Self {
         let passive_connectivity = evidence.passive_connectivity;
+        let live_connections = evidence.live_connections;
         let passive_loaded = evidence.passive_loaded;
         let mut by_fp: BTreeMap<String, (Vec<&Remote>, Vec<&Peer>)> = BTreeMap::new();
         for remote in remotes {
@@ -716,9 +724,19 @@ impl NetworkMapSnapshot {
                     is_outgoing: true,
                     is_selected_remote: remote_selected,
                 });
+                let connections: Vec<LiveConnectionRecord> = live_connections
+                    .iter()
+                    .filter(|c| {
+                        c.direction == ConnectionDirection::Outgoing
+                            && c.peer_fingerprint == fingerprint
+                            && c.remote_alias.as_deref() == Some(remote.name.as_str())
+                    })
+                    .cloned()
+                    .collect();
                 let connectivity = outgoing_connectivity(
                     remote,
                     passive_connectivity.get(&remote.name),
+                    &connections,
                     passive_loaded,
                 );
                 let access = access_from_grant(remote.grant());
@@ -729,6 +747,7 @@ impl NetworkMapSnapshot {
                     connectivity,
                     access,
                     saved_ways,
+                    connections,
                     is_selected_remote: remote_selected,
                 });
             }
@@ -742,7 +761,16 @@ impl NetworkMapSnapshot {
                         is_selected_remote: false,
                     });
                 }
-                let connectivity = incoming_connectivity(peer);
+                let connections: Vec<LiveConnectionRecord> = live_connections
+                    .iter()
+                    .filter(|c| {
+                        c.direction == ConnectionDirection::Incoming
+                            && c.peer_fingerprint == fingerprint
+                            && c.peer_id.as_deref() == Some(peer.id.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                let connectivity = incoming_connectivity(peer, &connections);
                 let access = access_from_grant(peer.grant.grant());
                 incoming.push(IncomingPairing {
                     peer_id: peer.id.clone(),
@@ -750,6 +778,7 @@ impl NetworkMapSnapshot {
                     fingerprint: fingerprint.clone(),
                     connectivity,
                     access,
+                    connections,
                     paired_at: peer.paired_at,
                     last_seen_at: peer.last_seen_at,
                 });
@@ -830,6 +859,43 @@ impl NetworkMapSnapshot {
             .find(|p| p.peer_id == peer_id)
     }
 
+    pub(crate) fn connection(
+        &self,
+        fingerprint: &str,
+        direction: ConnectionDirection,
+        pairing_key: &str,
+        connection_id: &str,
+    ) -> Option<&LiveConnectionRecord> {
+        match direction {
+            ConnectionDirection::Outgoing => self
+                .outgoing(fingerprint, pairing_key)?
+                .connections
+                .iter()
+                .find(|c| c.connection_id == connection_id),
+            ConnectionDirection::Incoming => self
+                .incoming(fingerprint, pairing_key)?
+                .connections
+                .iter()
+                .find(|c| c.connection_id == connection_id),
+        }
+    }
+
+    pub(crate) fn live_connection_count(&self) -> usize {
+        self.machines
+            .iter()
+            .map(|m| {
+                m.outgoing
+                    .iter()
+                    .map(|p| p.connections.len())
+                    .sum::<usize>()
+                    + m.incoming
+                        .iter()
+                        .map(|p| p.connections.len())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.machines.is_empty()
     }
@@ -838,6 +904,7 @@ impl NetworkMapSnapshot {
 fn outgoing_connectivity(
     remote: &Remote,
     passive: Option<&RemoteConnectivitySnapshot>,
+    live_connections: &[LiveConnectionRecord],
     passive_loaded: bool,
 ) -> OutgoingConnectivity {
     match remote.status {
@@ -846,6 +913,20 @@ fn outgoing_connectivity(
         RemoteStatus::Ahead => return OutgoingConnectivity::NeedsLocalUpdate,
         RemoteStatus::Unavailable => return OutgoingConnectivity::Unavailable,
         RemoteStatus::Available => {}
+    }
+    if !live_connections.is_empty() {
+        let path_summary = if live_connections.len() == 1 {
+            live_connections[0].primary_label()
+        } else {
+            format!("{} live connections", live_connections.len())
+        };
+        let is_relay = live_connections
+            .iter()
+            .any(|c| c.primary_path.as_ref().is_some_and(|p| p.kind.is_relay()));
+        return OutgoingConnectivity::Connected {
+            path_summary,
+            is_relay,
+        };
     }
     // Never infer a live connection from `remote.ways`. Only an explicit existing passive
     // connectivity observation with a reported active connection establishes a connected state,
@@ -857,10 +938,19 @@ fn outgoing_connectivity(
                 is_relay: path.is_relay(),
             };
         }
-        if let Some(first) = obs.connections.first() {
+        if !obs.connections.is_empty() {
+            let path_summary = if obs.connections.len() == 1 {
+                obs.connections[0].path.label().to_owned()
+            } else {
+                format!(
+                    "{} connections",
+                    obs.connections.iter().map(|c| c.connections).sum::<u32>()
+                )
+            };
+            let is_relay = obs.connections.iter().any(|c| c.path.is_relay());
             return OutgoingConnectivity::Connected {
-                path_summary: first.path.label().to_owned(),
-                is_relay: first.path.is_relay(),
+                path_summary,
+                is_relay,
             };
         }
         return OutgoingConnectivity::Idle;
@@ -872,9 +962,19 @@ fn outgoing_connectivity(
     }
 }
 
-fn incoming_connectivity(peer: &Peer) -> IncomingConnectivity {
+fn incoming_connectivity(
+    peer: &Peer,
+    live_connections: &[LiveConnectionRecord],
+) -> IncomingConnectivity {
     if peer.behind {
         return IncomingConnectivity::NeedsPeerUpdate;
+    }
+    if !live_connections.is_empty() {
+        let active_paths = live_connections
+            .iter()
+            .map(LiveConnectionRecord::primary_label)
+            .collect();
+        return IncomingConnectivity::Connected { active_paths };
     }
     if peer.connected {
         let active_paths = peer
@@ -1366,6 +1466,12 @@ pub(crate) enum MapSelection {
     DiscoveryGroup {
         group_id: String,
     },
+    Connection {
+        fingerprint: String,
+        direction: ConnectionDirection,
+        pairing_key: String,
+        connection_id: String,
+    },
 }
 
 impl MapSelection {
@@ -1374,7 +1480,8 @@ impl MapSelection {
             Self::ThisMachine | Self::DiscoveryGroup { .. } => None,
             Self::Machine { fingerprint, .. }
             | Self::Outgoing { fingerprint, .. }
-            | Self::Incoming { fingerprint, .. } => Some(fingerprint.as_str()),
+            | Self::Incoming { fingerprint, .. }
+            | Self::Connection { fingerprint, .. } => Some(fingerprint.as_str()),
         }
     }
 
@@ -1656,7 +1763,8 @@ impl NetworkMapWindow {
             MapSelection::ThisMachine => node_rect(THIS_MACHINE_NODE_ID),
             MapSelection::Machine { fingerprint, .. } => node_rect(fingerprint),
             MapSelection::Outgoing { fingerprint, .. }
-            | MapSelection::Incoming { fingerprint, .. } => {
+            | MapSelection::Incoming { fingerprint, .. }
+            | MapSelection::Connection { fingerprint, .. } => {
                 let a = node_rect(THIS_MACHINE_NODE_ID)?;
                 let b = node_rect(fingerprint)?;
                 let min_x = a[0].min(b[0]);
@@ -1813,6 +1921,46 @@ impl NetworkMapWindow {
                     }
                 }
             }
+            MapSelection::Connection {
+                fingerprint,
+                direction,
+                pairing_key,
+                connection_id,
+            } => {
+                if snapshot
+                    .connection(&fingerprint, direction, &pairing_key, &connection_id)
+                    .is_none()
+                {
+                    match direction {
+                        ConnectionDirection::Outgoing
+                            if snapshot.outgoing(&fingerprint, &pairing_key).is_some() =>
+                        {
+                            self.selection = MapSelection::Outgoing {
+                                fingerprint,
+                                alias: pairing_key,
+                            };
+                        }
+                        ConnectionDirection::Incoming
+                            if snapshot.incoming(&fingerprint, &pairing_key).is_some() =>
+                        {
+                            self.selection = MapSelection::Incoming {
+                                fingerprint,
+                                peer_id: pairing_key,
+                            };
+                        }
+                        _ if snapshot.machine(&fingerprint).is_some() => {
+                            self.selection = MapSelection::Machine {
+                                fingerprint,
+                                alias: None,
+                            };
+                        }
+                        _ => {
+                            self.selection = MapSelection::ThisMachine;
+                        }
+                    }
+                    self.notice = Some("Selected connection closed.".to_owned());
+                }
+            }
         }
 
         if let Some(draft) = &self.group_rename
@@ -1878,71 +2026,154 @@ impl NetworkMapWindow {
                 .subtitle(machine.subtitle());
 
             let (centre_side, peer_side) = sides_for_vector(pos[0], pos[1]);
-            let total_edges = machine.outgoing.len() + machine.incoming.len();
+            let total_edges: usize = machine
+                .outgoing
+                .iter()
+                .map(|o| o.connections.len().max(1))
+                .sum::<usize>()
+                + machine
+                    .incoming
+                    .iter()
+                    .map(|i| i.connections.len().max(1))
+                    .sum::<usize>();
             let mut lane = 0usize;
 
             for out in &machine.outgoing {
-                let offset = lane_offset(lane, total_edges);
-                lane += 1;
-                let edge_id = out.edge_id();
-                let tone = if out.access.is_paused() && !out.connectivity.is_active() {
-                    PortTone::Warning
+                if out.connections.is_empty() {
+                    let offset = lane_offset(lane, total_edges);
+                    lane += 1;
+                    let edge_id = out.edge_id();
+                    let tone = if out.access.is_paused() && !out.connectivity.is_active() {
+                        PortTone::Warning
+                    } else {
+                        out.connectivity.tone()
+                    };
+                    centre_node.ports.push(
+                        PortSpec::output(edge_id.clone(), "")
+                            .side(centre_side)
+                            .offset(offset)
+                            .tone(tone),
+                    );
+                    node.ports.push(
+                        PortSpec::input(edge_id.clone(), "")
+                            .side(peer_side)
+                            .offset(offset)
+                            .tone(tone),
+                    );
+                    let edge = GraphEdge::new(
+                        edge_id.clone(),
+                        PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id.clone()),
+                        PortEndpoint::new(machine.fingerprint.clone(), edge_id),
+                    )
+                    .tone(tone)
+                    .style(EdgeStyle::Straight)
+                    .label(out.edge_label());
+                    graph.add_edge(edge);
                 } else {
-                    out.connectivity.tone()
-                };
-                centre_node.ports.push(
-                    PortSpec::output(edge_id.clone(), "")
-                        .side(centre_side)
-                        .offset(offset)
-                        .tone(tone),
-                );
-                node.ports.push(
-                    PortSpec::input(edge_id.clone(), "")
-                        .side(peer_side)
-                        .offset(offset)
-                        .tone(tone),
-                );
-                let edge = GraphEdge::new(
-                    edge_id.clone(),
-                    PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id.clone()),
-                    PortEndpoint::new(machine.fingerprint.clone(), edge_id),
-                )
-                .tone(tone)
-                .style(EdgeStyle::Straight)
-                .label(out.edge_label());
-                graph.add_edge(edge);
+                    for conn in &out.connections {
+                        let offset = lane_offset(lane, total_edges);
+                        lane += 1;
+                        let edge_id = format!(
+                            "conn:out:{}:{}:{}",
+                            out.fingerprint, out.alias, conn.connection_id
+                        );
+                        let tone = connection_tone(conn, out.access.is_paused());
+                        centre_node.ports.push(
+                            PortSpec::output(edge_id.clone(), "")
+                                .side(centre_side)
+                                .offset(offset)
+                                .tone(tone),
+                        );
+                        node.ports.push(
+                            PortSpec::input(edge_id.clone(), "")
+                                .side(peer_side)
+                                .offset(offset)
+                                .tone(tone),
+                        );
+                        let edge = GraphEdge::new(
+                            edge_id.clone(),
+                            PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id.clone()),
+                            PortEndpoint::new(machine.fingerprint.clone(), edge_id),
+                        )
+                        .tone(tone)
+                        .style(EdgeStyle::Straight)
+                        .label(connection_edge_label(
+                            "→",
+                            conn,
+                            out.access.is_paused(),
+                        ));
+                        graph.add_edge(edge);
+                    }
+                }
             }
 
             for inc in &machine.incoming {
-                let offset = lane_offset(lane, total_edges);
-                lane += 1;
-                let edge_id = inc.edge_id();
-                let tone = if inc.access.is_paused() && !inc.connectivity.is_active() {
-                    PortTone::Warning
+                if inc.connections.is_empty() {
+                    let offset = lane_offset(lane, total_edges);
+                    lane += 1;
+                    let edge_id = inc.edge_id();
+                    let tone = if inc.access.is_paused() && !inc.connectivity.is_active() {
+                        PortTone::Warning
+                    } else {
+                        inc.connectivity.tone()
+                    };
+                    node.ports.push(
+                        PortSpec::output(edge_id.clone(), "")
+                            .side(peer_side)
+                            .offset(offset)
+                            .tone(tone),
+                    );
+                    centre_node.ports.push(
+                        PortSpec::input(edge_id.clone(), "")
+                            .side(centre_side)
+                            .offset(offset)
+                            .tone(tone),
+                    );
+                    let edge = GraphEdge::new(
+                        edge_id.clone(),
+                        PortEndpoint::new(machine.fingerprint.clone(), edge_id.clone()),
+                        PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id),
+                    )
+                    .tone(tone)
+                    .style(EdgeStyle::Straight)
+                    .label(inc.edge_label());
+                    graph.add_edge(edge);
                 } else {
-                    inc.connectivity.tone()
-                };
-                node.ports.push(
-                    PortSpec::output(edge_id.clone(), "")
-                        .side(peer_side)
-                        .offset(offset)
-                        .tone(tone),
-                );
-                centre_node.ports.push(
-                    PortSpec::input(edge_id.clone(), "")
-                        .side(centre_side)
-                        .offset(offset)
-                        .tone(tone),
-                );
-                let edge = GraphEdge::new(
-                    edge_id.clone(),
-                    PortEndpoint::new(machine.fingerprint.clone(), edge_id.clone()),
-                    PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id),
-                )
-                .tone(tone)
-                .style(EdgeStyle::Straight)
-                .label(inc.edge_label());
-                graph.add_edge(edge);
+                    for conn in &inc.connections {
+                        let offset = lane_offset(lane, total_edges);
+                        lane += 1;
+                        let edge_id = format!(
+                            "conn:in:{}:{}:{}",
+                            inc.fingerprint, inc.peer_id, conn.connection_id
+                        );
+                        let tone = connection_tone(conn, inc.access.is_paused());
+                        node.ports.push(
+                            PortSpec::output(edge_id.clone(), "")
+                                .side(peer_side)
+                                .offset(offset)
+                                .tone(tone),
+                        );
+                        centre_node.ports.push(
+                            PortSpec::input(edge_id.clone(), "")
+                                .side(centre_side)
+                                .offset(offset)
+                                .tone(tone),
+                        );
+                        let edge = GraphEdge::new(
+                            edge_id.clone(),
+                            PortEndpoint::new(machine.fingerprint.clone(), edge_id.clone()),
+                            PortEndpoint::new(THIS_MACHINE_NODE_ID, edge_id),
+                        )
+                        .tone(tone)
+                        .style(EdgeStyle::Straight)
+                        .label(connection_edge_label(
+                            "←",
+                            conn,
+                            inc.access.is_paused(),
+                        ));
+                        graph.add_edge(edge);
+                    }
+                }
             }
 
             machine_nodes.push(node);
@@ -1962,7 +2193,35 @@ impl NetworkMapWindow {
         edge_id: &str,
         snapshot: &NetworkMapSnapshot,
     ) -> Option<MapSelection> {
-        if let Some(rest) = edge_id.strip_prefix("out:") {
+        if let Some(rest) = edge_id.strip_prefix("conn:out:") {
+            let (fp, tail) = rest.split_once(':')?;
+            let (alias, conn_id) = tail.rsplit_once(':')?;
+            if snapshot
+                .connection(fp, ConnectionDirection::Outgoing, alias, conn_id)
+                .is_some()
+            {
+                return Some(MapSelection::Connection {
+                    fingerprint: fp.to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    pairing_key: alias.to_owned(),
+                    connection_id: conn_id.to_owned(),
+                });
+            }
+        } else if let Some(rest) = edge_id.strip_prefix("conn:in:") {
+            let (fp, tail) = rest.split_once(':')?;
+            let (peer_id, conn_id) = tail.rsplit_once(':')?;
+            if snapshot
+                .connection(fp, ConnectionDirection::Incoming, peer_id, conn_id)
+                .is_some()
+            {
+                return Some(MapSelection::Connection {
+                    fingerprint: fp.to_owned(),
+                    direction: ConnectionDirection::Incoming,
+                    pairing_key: peer_id.to_owned(),
+                    connection_id: conn_id.to_owned(),
+                });
+            }
+        } else if let Some(rest) = edge_id.strip_prefix("out:") {
             let (fp, alias) = rest.split_once(':')?;
             if snapshot.outgoing(fp, alias).is_some() {
                 return Some(MapSelection::Outgoing {
@@ -2018,5 +2277,45 @@ fn lane_offset(lane: usize, total: usize) -> f32 {
     } else {
         let step = 0.72 / (total - 1) as f32;
         0.14 + lane as f32 * step
+    }
+}
+
+pub(crate) fn connection_edge_label(
+    arrow: &str,
+    conn: &LiveConnectionRecord,
+    paused: bool,
+) -> String {
+    let mut parts = vec![
+        format!("{arrow} {}", conn.primary_label()),
+        conn.work_state.label().to_owned(),
+    ];
+    if !conn.subscriptions.is_empty() {
+        let count = conn.subscriptions.len();
+        parts.push(if count == 1 {
+            "1 subscription".to_owned()
+        } else {
+            format!("{count} subscriptions")
+        });
+    }
+    if paused {
+        parts.push("Paused".to_owned());
+    }
+    parts.join(" · ")
+}
+
+fn connection_tone(conn: &LiveConnectionRecord, paused: bool) -> PortTone {
+    if conn.primary.is_none() {
+        return PortTone::Warning;
+    }
+    match conn.work_state {
+        ConnectionWorkState::CarryingWork => PortTone::Success,
+        ConnectionWorkState::Idle => {
+            if paused {
+                PortTone::Warning
+            } else {
+                PortTone::Info
+            }
+        }
+        ConnectionWorkState::Draining | ConnectionWorkState::Unknown => PortTone::Warning,
     }
 }

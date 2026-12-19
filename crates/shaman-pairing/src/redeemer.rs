@@ -1195,6 +1195,28 @@ impl Redeemer {
         result
     }
 
+    /// Passively reads all currently live outgoing authenticated connections
+    /// across every paired Remote (standing and draining alike, until actual
+    /// closure) without initiating any network I/O or prolonging any carrier
+    /// (`#1278`).
+    pub fn live_outgoing_connections(&self) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        let active_clients: Vec<(String, Arc<PairingHttpClient>)> = {
+            let clients = self
+                .remote_clients
+                .lock()
+                .expect("remote_clients lock is not poisoned");
+            clients
+                .iter()
+                .filter_map(|(name, weak)| weak.upgrade().map(|c| (name.clone(), c)))
+                .collect()
+        };
+        let mut records = Vec::new();
+        for (name, client) in active_clients {
+            records.extend(client.live_connection_records(&name));
+        }
+        records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        records
+    }
     /// Enables or disables LAN discovery policy (evicting all cached candidates
     /// and bumping `browse_generation` on change).
     pub fn set_lan_discovery_policy_enabled(&self, enabled: bool) -> (u64, usize) {
@@ -5540,6 +5562,10 @@ impl Redeemer {
                 }
                 observer_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
             });
+        let conn_changes = Arc::clone(&self.connectivity_changes);
+        let connection_change_notifier: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            conn_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
+        });
         let client = Arc::new(PairingHttpClient {
             generation: remote.generation,
             health_protocol: Some(self.protocol),
@@ -5548,6 +5574,7 @@ impl Redeemer {
             backgrounded: Arc::clone(&self.backgrounded),
             carrier_installed: self.packet_changes.clone(),
             connectivity_observer: Some(connectivity_observer),
+            connection_change_notifier: Some(connection_change_notifier),
             ..PairingHttpClient::asking_over(tls, self.way_dialer(remote.server_pin))
         });
         clients.insert(remote.remote.name.clone(), Arc::downgrade(&client));

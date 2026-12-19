@@ -94,15 +94,19 @@ pub mod wsl;
 
 mod workspace_paths;
 pub use connectivity::{
-    ActiveConnectionDetail, CONNECTIVITY_HISTORY_TTL, ConnectivityHistory,
-    ConnectivityTransitionKind, DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER,
-    DEFAULT_UNREACHABLE_AFTER, EMPTY_CONNECTIVITY_HISTORY_MESSAGE, InterruptionPhase,
-    LISTENER_CLOSED_REMEDY, LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind,
+    ActiveConnectionDetail, BoundSubscription, CONNECTIVITY_HISTORY_TTL, ConnectionDirection,
+    ConnectionWorkState, ConnectivityHistory, ConnectivityTransitionKind,
+    DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER, DEFAULT_UNREACHABLE_AFTER,
+    EMPTY_CONNECTIVITY_HISTORY_MESSAGE, InterruptionPhase, LISTENER_CLOSED_REMEDY,
+    LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, LiveConnectionRecord,
+    LocalConnectivitySnapshot, LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind,
     LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind,
     LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot, LocalDiscoveryStanding,
-    MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL, PeerActivePath, RedactedHistoryEntry,
-    RelayLegCarrier, RemoteAttemptDetail, RemoteConnectivitySnapshot, RemoteDiagnosticReason,
-    ServingForwardingWarning, ServingPathKind, UDP_DID_NOT_ANSWER, UdpBindStatus, format_check_age,
+    MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL, MissingConnectionEvidence,
+    PathInstance, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
+    RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
+    SubscriptionKind, UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path,
+    format_check_age,
     format_elapsed_age,
 };
 pub use direct_address::{

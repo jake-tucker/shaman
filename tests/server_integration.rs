@@ -42,6 +42,8 @@ mod checkout_observation;
 mod directory_listing;
 #[path = "server_integration/file_change_diffs.rs"]
 mod file_change_diffs;
+#[path = "server_integration/live_connections.rs"]
+mod live_connections;
 #[path = "server_integration/onboarding.rs"]
 mod onboarding;
 #[path = "server_integration/preparation_recovery.rs"]

@@ -4,11 +4,16 @@
 //! ticked. They are server administration, refused to Peers, and no Sidekick
 //! Tool offers them (ADR-0043).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use axum::{
     Json,
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 
 use super::{
@@ -19,18 +24,26 @@ use crate::{
     pairing::relay::relay_address,
     protocol::{
         EnableWslServingRequest, EnableWslServingResponse, InviteOfferAnswer, InviteRelays,
-        IssueInviteRequest, ListenerState, OfferInviteRequest, OfferedInvite, Relay, RelayState,
-        ServingChange, ServingPreparation, ServingSettings, ServingStanding, SessionErrorCode,
-        SettingMutation, SettingsSnapshot, Way, WayLeftOut,
+        IssueInviteRequest, LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_SNAPSHOT_EVENT,
+        ListenerState, LocalConnectivitySnapshot, OfferInviteRequest, OfferedInvite, Relay,
+        RelayState, ServingChange, ServingPreparation, ServingSettings, ServingStanding,
+        SessionErrorCode, SettingMutation, SettingsSnapshot, Way, WayLeftOut,
     },
     relay_said::RelayWithheld,
     relays::failure_status,
 };
 
+static NEXT_CONNECTIVITY_REVISION: AtomicU64 = AtomicU64::new(1);
+
 pub(super) fn routes() -> crate::route_table::Routes<AppState> {
     crate::route_table::Routes::new()
         .get("/v1/pairing/serving", serving_standing)
         .get("/v1/pairing/connectivity", remote_connectivity)
+        .get(
+            "/v1/pairing/connectivity/snapshot",
+            local_connectivity_snapshot,
+        )
+        .get("/v1/pairing/connectivity/events", local_connectivity_events)
         .post("/v1/pairing/serving", prepare_serving)
         .post("/v1/pairing/serving/wsl", enable_wsl_serving)
         .post("/v1/pairing/invites/offered", offer_invite)
@@ -66,6 +79,116 @@ async fn remote_connectivity(State(state): State<AppState>, headers: HeaderMap) 
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(state.serving.redeemer().all_connectivity_snapshots()).into_response()
+}
+
+fn build_local_connectivity_snapshot(state: &AppState) -> LocalConnectivitySnapshot {
+    let revision = NEXT_CONNECTIVITY_REVISION.fetch_add(1, Ordering::AcqRel);
+    let mut connections = state.serving.redeemer().live_outgoing_connections();
+    connections.extend(state.serving.live_incoming_connections());
+    connections.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+    let remotes = state.serving.redeemer().all_connectivity_snapshots();
+    LocalConnectivitySnapshot {
+        revision,
+        connections,
+        remotes,
+    }
+}
+
+/// Coherent passive local snapshot of all live authenticated connections
+/// (outbound and inbound, idle and draining) and per-remote connectivity
+/// details (`#1278`). Strictly loopback administration.
+async fn local_connectivity_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(build_local_connectivity_snapshot(&state)).into_response()
+}
+
+/// Authenticated loopback SSE stream publishing an initial coherent
+/// [`LocalConnectivitySnapshot`] followed by revisioned updates whenever any
+/// outgoing or incoming connection establishes, changes path, drains,
+/// binds/unbinds a subscription, or closes (`#1278`). Strictly passive.
+async fn local_connectivity_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&headers, &state.descriptor.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(shutdown) = state.shutdown.attach_lifecycle_stream() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut outgoing_changes = state.serving.redeemer().connectivity_changes();
+    let mut incoming_changes = state.serving.incoming_connectivity_changes();
+    // Mark current values seen before building the initial snapshot so changes
+    // racing with snapshot assembly are not missed.
+    let _ = *outgoing_changes.borrow_and_update();
+    let _ = *incoming_changes.borrow_and_update();
+    let initial = build_local_connectivity_snapshot(&state);
+    let keepalive = KeepAlive::new().interval(state.timings.sse_keepalive_interval);
+    let stream = futures_util::stream::unfold(
+        (
+            Some(initial),
+            state,
+            outgoing_changes,
+            incoming_changes,
+            shutdown,
+        ),
+        |(mut initial, state, mut outgoing_changes, mut incoming_changes, mut shutdown)| async move {
+            if let Some(snapshot) = initial.take()
+                && let Ok(json) = serde_json::to_string(&snapshot)
+            {
+                let event = Event::default()
+                    .event(LOCAL_CONNECTIVITY_SNAPSHOT_EVENT)
+                    .data(json);
+                return Some((
+                    Ok::<Event, std::convert::Infallible>(event),
+                    (None, state, outgoing_changes, incoming_changes, shutdown),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || shutdown.borrow().is_some() {
+                            return None;
+                        }
+                    }
+                    changed = outgoing_changes.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        let snapshot = build_local_connectivity_snapshot(&state);
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            let event = Event::default()
+                                .event(LOCAL_CONNECTIVITY_CHANGED_EVENT)
+                                .data(json);
+                            return Some((
+                                Ok(event),
+                                (None, state, outgoing_changes, incoming_changes, shutdown),
+                            ));
+                        }
+                    }
+                    changed = incoming_changes.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        let snapshot = build_local_connectivity_snapshot(&state);
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            let event = Event::default()
+                                .event(LOCAL_CONNECTIVITY_CHANGED_EVENT)
+                                .data(json);
+                            return Some((
+                                Ok(event),
+                                (None, state, outgoing_changes, incoming_changes, shutdown),
+                            ));
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Sse::new(stream).keep_alive(keepalive).into_response()
 }
 
 /// What turning Serving on did, what that left in force, and why its listener

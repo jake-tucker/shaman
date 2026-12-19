@@ -1087,6 +1087,296 @@ impl ConnectivityHistory {
     }
 }
 
+/// SSE event name carrying an initial coherent [`LocalConnectivitySnapshot`]
+/// over authenticated loopback (`GET /v1/pairing/connectivity/events`).
+pub const LOCAL_CONNECTIVITY_SNAPSHOT_EVENT: &str = "snapshot";
+
+/// SSE event name carrying a revisioned coherent [`LocalConnectivitySnapshot`]
+/// update over authenticated loopback (`GET /v1/pairing/connectivity/events`).
+pub const LOCAL_CONNECTIVITY_CHANGED_EVENT: &str = "changed";
+
+/// Direction of a directed pairing for one live authenticated connection
+/// (local loopback administration only; never crosses the Pairing wire).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionDirection {
+    /// This machine redeemed the remote's invite (`This machine -> Remote`).
+    Outgoing,
+    /// An enrolled peer connected to this machine's Server (`Peer -> This machine`).
+    Incoming,
+}
+
+impl ConnectionDirection {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Outgoing => "Outgoing",
+            Self::Incoming => "Incoming",
+        }
+    }
+}
+
+/// Work standing of one live authenticated connection, derived strictly from
+/// actual subscription lifetimes and connection retirement — never inferred
+/// from raw bytes or transport preference (`#1278`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionWorkState {
+    /// At least one actual subscription is bound to this connection (including
+    /// a quiet stream that has not sent recent bytes).
+    CarryingWork,
+    /// Established and open with no active subscriptions bound to it.
+    Idle,
+    /// Retired from new work while finishing existing work until actual close.
+    Draining,
+    /// Work standing could not be determined from available evidence.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ConnectionWorkState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CarryingWork => "Carrying work",
+            Self::Idle => "Idle",
+            Self::Draining => "Draining",
+            Self::Unknown => "Work state unknown",
+        }
+    }
+
+    pub const fn detail_label(self) -> &'static str {
+        match self {
+            Self::CarryingWork => "Carrying work",
+            Self::Idle => "Idle · no active subscriptions",
+            Self::Draining => "Draining · finishing existing work",
+            Self::Unknown => "Work state unknown",
+        }
+    }
+}
+
+/// Explicit marker for evidence that is absent or unobserved on a live
+/// connection, so missing facts are labelled honestly rather than guessed
+/// (`#1243`, `#1248`, `#1278`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MissingConnectionEvidence {
+    PrimaryPath,
+    ThisDeviceRelayCarrier,
+    RemoteRelayCarrier,
+    WorkState,
+    Subscriptions,
+    #[serde(other)]
+    Unknown,
+}
+
+impl MissingConnectionEvidence {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PrimaryPath => "Primary path unknown",
+            Self::ThisDeviceRelayCarrier => "This device relay carrier unknown",
+            Self::RemoteRelayCarrier => "Remote relay carrier unknown",
+            Self::WorkState => "Work state unknown",
+            Self::Subscriptions => "Active subscriptions unknown",
+            Self::Unknown => "Some connection evidence unavailable",
+        }
+    }
+}
+
+/// Kind of long-lived subscription bound to a live connection (`#1278`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionKind {
+    SessionEvents,
+    BrokeredSubagentEvents,
+    SubagentTreeEvents,
+    GlobalEvents,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SubscriptionKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SessionEvents => "Session stream",
+            Self::BrokeredSubagentEvents => "Subagent stream",
+            Self::SubagentTreeEvents => "Subagent tree stream",
+            Self::GlobalEvents => "Server event stream",
+            Self::Unknown => "Subscription",
+        }
+    }
+}
+
+/// One actual subscription bound to a specific live connection for the
+/// duration of its stream lifetime (including quiet streams).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BoundSubscription {
+    /// Process-local opaque subscription identifier.
+    pub subscription_id: String,
+    pub kind: SubscriptionKind,
+    /// Session identifier when this subscription follows a specific session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl BoundSubscription {
+    pub fn label(&self) -> String {
+        match &self.session_id {
+            Some(session_id) => format!("{} · {session_id}", self.kind.label()),
+            None => self.kind.label().to_owned(),
+        }
+    }
+}
+
+/// Classifies an HTTP request path on a paired connection as an actual
+/// subscription stream, returning its [`SubscriptionKind`] and optional
+/// session ID. Ordinary RPC requests and non-GET requests return `None`.
+pub fn classify_subscription_path(
+    is_get: bool,
+    path: &str,
+) -> Option<(SubscriptionKind, Option<String>)> {
+    if !is_get {
+        return None;
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    let path = path.strip_prefix("/v1/pairing/proxy").unwrap_or(path);
+    if path == "/v1/events" || path == "/v1/session-events" {
+        return Some((SubscriptionKind::GlobalEvents, None));
+    }
+    let rest = path.strip_prefix("/v1/sessions/")?;
+    if let Some(session_id) = rest.strip_suffix("/events") {
+        if let Some(session_id) = session_id.strip_suffix("/subagent-tree") {
+            if !session_id.is_empty() && !session_id.contains('/') {
+                return Some((
+                    SubscriptionKind::SubagentTreeEvents,
+                    Some(session_id.to_owned()),
+                ));
+            }
+            return None;
+        }
+        if !session_id.is_empty() && !session_id.contains('/') {
+            return Some((SubscriptionKind::SessionEvents, Some(session_id.to_owned())));
+        }
+        return None;
+    }
+    if let Some(session_id) = rest.strip_suffix("/brokered-events")
+        && !session_id.is_empty()
+        && !session_id.contains('/')
+    {
+        return Some((
+            SubscriptionKind::BrokeredSubagentEvents,
+            Some(session_id.to_owned()),
+        ));
+    }
+    None
+}
+
+/// One actual transport path instance backing a live connection's primary path
+/// (`#1248`, `#1278`). Distinct path instances keep distinct `path_id` values
+/// even when their [`ServingPathKind`] matches.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PathInstance {
+    /// Process-local opaque identifier for this actual path instance.
+    pub path_id: String,
+    pub kind: ServingPathKind,
+    /// Carrier on this machine's relay leg, present ONLY where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub this_device_carrier: Option<RelayLegCarrier>,
+    /// Carrier on the remote peer's relay leg, present ONLY where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_carrier: Option<RelayLegCarrier>,
+}
+
+impl PathInstance {
+    pub fn new(path_id: impl Into<String>, kind: ServingPathKind) -> Self {
+        Self {
+            path_id: path_id.into(),
+            kind,
+            this_device_carrier: None,
+            remote_carrier: None,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts = vec![self.kind.label().to_owned()];
+        if let Some(carrier) = self.this_device_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on this device"));
+        }
+        if let Some(carrier) = self.remote_carrier.and_then(RelayLegCarrier::label) {
+            parts.push(format!("{carrier} on remote"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// One live authenticated connection observed by this process from
+/// establishment until actual closure, scoped to a directed pairing (`#1248`,
+/// `#1278`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LiveConnectionRecord {
+    /// Process-local opaque identifier scoped to this process and directed
+    /// pairing. Never reused across replacement connections, even at the same
+    /// address.
+    pub connection_id: String,
+    pub direction: ConnectionDirection,
+    /// Full 64-char hex identity fingerprint of the remote/peer machine.
+    pub peer_fingerprint: String,
+    /// Local alias for an outgoing pairing (`direction == Outgoing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_alias: Option<String>,
+    /// Enrolled peer ID for an incoming pairing (`direction == Incoming`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    /// Actual current primary path instance for this connection, or `None`
+    /// when primary path evidence is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<PathInstance>,
+    pub work_state: ConnectionWorkState,
+    /// Active subscriptions currently bound to this connection's lifetime.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<BoundSubscription>,
+    /// Explicitly labelled missing evidence on this connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_evidence: Vec<MissingConnectionEvidence>,
+}
+
+impl LiveConnectionRecord {
+    /// Concise primary path label, explicitly stating when primary path
+    /// evidence is missing.
+    pub fn primary_label(&self) -> String {
+        match &self.primary {
+            Some(primary) if primary.kind != ServingPathKind::Unknown => primary.label(),
+            _ => "Path unknown".to_owned(),
+        }
+    }
+}
+
+/// Coherent, revisioned local connectivity snapshot published over
+/// authenticated loopback (`GET /v1/pairing/connectivity/snapshot` and
+/// `GET /v1/pairing/connectivity/events`, `#1278`).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LocalConnectivitySnapshot {
+    /// Monotonically increasing revision for this Server process.
+    pub revision: u64,
+    /// All currently live authenticated connections across both directions
+    /// (including idle and draining connections).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<LiveConnectionRecord>,
+    /// Passive per-remote connectivity snapshots (attempts, check age,
+    /// suppression, redacted history).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<RemoteConnectivitySnapshot>,
+}
+
 /// Shared interruption presentation phase across clients (ADR-0123, ADR-0124).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1250,5 +1540,77 @@ mod tests {
         };
         assert!(equal.words().contains("7777"));
         assert!(equal.words().contains("matches TCP port"));
+    }
+
+    #[test]
+    fn classify_subscription_path_recognizes_actual_streams_only() {
+        assert_eq!(
+            classify_subscription_path(true, "/v1/sessions/sess-1/events"),
+            Some((SubscriptionKind::SessionEvents, Some("sess-1".to_owned())))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/pairing/proxy/v1/sessions/sess-1/events"),
+            Some((SubscriptionKind::SessionEvents, Some("sess-1".to_owned())))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/pairing/proxy/v1/session-events"),
+            Some((SubscriptionKind::GlobalEvents, None))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/sessions/sess-1/events?after_seq=5"),
+            Some((SubscriptionKind::SessionEvents, Some("sess-1".to_owned())))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/sessions/sub-2/brokered-events"),
+            Some((
+                SubscriptionKind::BrokeredSubagentEvents,
+                Some("sub-2".to_owned())
+            ))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/sessions/sess-3/subagent-tree/events"),
+            Some((
+                SubscriptionKind::SubagentTreeEvents,
+                Some("sess-3".to_owned())
+            ))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/events"),
+            Some((SubscriptionKind::GlobalEvents, None))
+        );
+        assert_eq!(
+            classify_subscription_path(true, "/v1/session-events"),
+            Some((SubscriptionKind::GlobalEvents, None))
+        );
+        // Non-GET and ordinary RPC paths must NOT be classified as subscriptions.
+        assert_eq!(
+            classify_subscription_path(false, "/v1/sessions/sess-1/events"),
+            None
+        );
+        assert_eq!(classify_subscription_path(true, "/v1/sessions"), None);
+        assert_eq!(classify_subscription_path(true, "/health"), None);
+        assert_eq!(
+            classify_subscription_path(true, "/v1/pairing/updates"),
+            None
+        );
+    }
+
+    #[test]
+    fn live_connection_record_labels_missing_primary_explicitly() {
+        let rec = LiveConnectionRecord {
+            connection_id: "conn-out-1".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: "a".repeat(64),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: None,
+            work_state: ConnectionWorkState::Idle,
+            subscriptions: Vec::new(),
+            missing_evidence: vec![MissingConnectionEvidence::PrimaryPath],
+        };
+        assert_eq!(rec.primary_label(), "Path unknown");
+        let json = serde_json::to_string(&rec).unwrap();
+        let decoded: LiveConnectionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, rec);
     }
 }

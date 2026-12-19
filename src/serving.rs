@@ -2109,6 +2109,14 @@ impl ServingController {
         &self.redeemer
     }
 
+    pub(crate) fn live_incoming_connections(&self) -> Vec<crate::protocol::LiveConnectionRecord> {
+        self.peers.live_connections()
+    }
+
+    pub(crate) fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
+        self.peers.connectivity_changes()
+    }
+
     /// This Server's shared Relays handle.
     pub(crate) fn relays(&self) -> GivenRelays {
         self.relays.clone()
@@ -4758,6 +4766,59 @@ async fn serve(
     }
 }
 
+/// Wraps an HTTP response body with an [`IncomingSubscriptionGuard`] so the
+/// subscription stays bound to its exact incoming connection for its full
+/// stream lifetime (including quiet streams) and unbinds immediately on drop.
+struct GuardedSubscriptionBody {
+    inner: axum::body::Body,
+    _guard: peer_activity::IncomingSubscriptionGuard,
+}
+
+impl hyper::body::Body for GuardedSubscriptionBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+    {
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn track_incoming_subscriptions(
+    axum::extract::State(handle): axum::extract::State<peer_activity::IncomingConnectionHandle>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let sub_spec = crate::protocol::classify_subscription_path(
+        request.method() == axum::http::Method::GET,
+        request.uri().path(),
+    );
+    let response = next.run(request).await;
+    if response.status().is_success()
+        && let Some((kind, session_id)) = sub_spec
+    {
+        let guard = handle.bind_subscription(kind, session_id);
+        return response.map(|body| {
+            axum::body::Body::new(GuardedSubscriptionBody {
+                inner: body,
+                _guard: guard,
+            })
+        });
+    }
+    response
+}
+
 /// Serves `app` over `stream`, the connection the Server `connection` names
 /// made: as HTTP/2 where its TLS handshake agreed it — as a redeeming Server
 /// asks by every way, carrying everything asked by that way together, and
@@ -4781,10 +4842,17 @@ async fn serve_connection(
         ArrivedFrom::Wsl { .. } => crate::protocol::ServingPathKind::DirectWsl,
         ArrivedFrom::Relay(_) => crate::protocol::ServingPathKind::RelayHttp2WebSocket,
     };
-    let _connected = connection
+    let connected = connection
         .peer_pin
         .map(|pin| peers.connected_on(pin, path_kind));
-    let app = app.layer(axum::Extension(ConnectInfo(connection)));
+    let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
+    if let Some(conn) = &connected {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            conn.handle(),
+            track_incoming_subscriptions,
+        ));
+    }
+    let _connected = connected;
     // However the connection ends — closed, revoked, failing, or given up —
     // there is nothing more to do with it.
     if multiplexed {
@@ -5787,6 +5855,18 @@ impl ServingTransportSeam {
         self.controller.redeemer.clone()
     }
 
+    /// Passively reads all live authenticated incoming connections on this
+    /// Server (`#1278`).
+    pub fn live_incoming_connections(&self) -> Vec<crate::protocol::LiveConnectionRecord> {
+        self.controller.peers.live_connections()
+    }
+
+    /// Watches for incoming connection lifecycle, path, or subscription
+    /// binding changes (`#1278`).
+    pub fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
+        self.controller.peers.connectivity_changes()
+    }
+
     /// Explicit opt-in for a staged endpoint. Ordinary listeners leave
     /// transport support empty. This advertises no candidate or grant.
     pub fn set_staged_transport_support(&self, support: shaman_pairing::TransportSupport) {
@@ -5847,6 +5927,7 @@ impl ServingTransportSeam {
         self.controller
             .answer_to_peer(pin.to_hex(), &connection_revocation);
         let activity = self.controller.peers.connected_on(pin, path_kind);
+        let handle = activity.handle();
         let connection = ServingConnectionInfo {
             peer_pin: Some(pin),
             peer_identity: Some(facts.peer_identity),
@@ -5856,6 +5937,10 @@ impl ServingTransportSeam {
         let router = self
             .controller
             .pairing_router()
+            .layer(axum::middleware::from_fn_with_state(
+                handle,
+                track_incoming_subscriptions,
+            ))
             .layer(axum::Extension(ConnectInfo(connection)));
         let cut = match listener_revocation {
             Some(listener_revocation) => {

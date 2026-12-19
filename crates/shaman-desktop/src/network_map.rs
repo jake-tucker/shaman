@@ -99,6 +99,7 @@ impl Default for NetworkMapHost {
                 &[],
                 model::LocalNetworkEvidence {
                     passive_connectivity: &empty_connectivity,
+                    live_connections: &[],
                     passive_loaded: false,
                     standing: model::EvidenceStanding::Unavailable,
                     local_discovery: &empty_discovery,
@@ -305,6 +306,7 @@ fn detached_on_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn detached_closed(window: &mut Window, tx: &mut Tx) {
     if let Some(key) = tx.window_key().map(str::to_owned) {
         window.network_map.close_detached(&key);
+        window.sync_local_connectivity_subscription();
     }
 }
 
@@ -426,6 +428,7 @@ impl Window {
         let snapshot = NetworkMapSnapshot::from_local(
             &self.model,
             self.settings.serving.passive_connectivity(),
+            self.settings.serving.live_connections(),
             self.settings.serving.passive_diagnostics_loaded(),
             self.settings.serving.passive_local_discovery(),
             elapsed_ms,
@@ -456,10 +459,22 @@ impl Window {
     }
 
     /// Reads a fresh passive local loopback serving/connectivity snapshot whenever a network map
-    /// opens (zero peer/relay dials, discovery, or prompts).
+    /// opens and ensures the shared loopback connectivity stream is active (zero peer/relay dials,
+    /// discovery, or prompts).
     fn request_passive_connectivity_snapshot(&mut self) {
         self.network_map.last_passive_refresh_at = self.network_map.last_clock;
         self.read_passive_serving_diagnostics();
+        self.reply(vec![crate::run::Ask::Own(
+            crate::run::own::OwnRequest::SubscribeLocalConnectivity,
+        )]);
+    }
+
+    fn sync_local_connectivity_subscription(&mut self) {
+        if !self.network_map.any_open() {
+            self.reply(vec![crate::run::Ask::Own(
+                crate::run::own::OwnRequest::UnsubscribeLocalConnectivity,
+            )]);
+        }
     }
 
     /// Whether a text input inside `target` (search or inline group rename) currently holds
@@ -547,6 +562,7 @@ impl Window {
     pub(crate) fn close_network_map_quietly(&mut self) {
         self.network_map.in_place = None;
         self.network_map.return_to = None;
+        self.sync_local_connectivity_subscription();
     }
 
     /// Closes the in-place network map and restores the previous view and keyboard focus while
@@ -555,6 +571,7 @@ impl Window {
         if self.network_map.in_place.take().is_none() {
             return;
         }
+        self.sync_local_connectivity_subscription();
         let return_to = self.network_map.return_to.take();
         if let Some(target) = return_to {
             match target.view {

@@ -1161,6 +1161,13 @@ pub struct PairingHttpClient {
     /// fallback, UDP suppression, late upgrade, disconnect) for bounded
     /// redacted connectivity history (ADR-0124, #1190).
     pub connectivity_observer: Option<ConnectivityObserver>,
+    /// Process-local weak registry of all established carriers for this client
+    /// (standing and draining alike), pruned on actual closure. Never owns or
+    /// prolongs any transport carrier or standby lease (`#1278`).
+    pub tracked_connections: StdMutex<Vec<Weak<CarrierObservation>>>,
+    /// Optional lightweight notifier invoked when a connection establishes,
+    /// drains, binds/unbinds a subscription, or closes.
+    pub connection_change_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Result of validating a Remote's currently standing connections with
@@ -1357,6 +1364,89 @@ impl PairingHttpClient {
         if let Some(observer) = &self.connectivity_observer {
             observer(transition, path, reason);
         }
+    }
+
+    fn notify_connection_change(&self) {
+        if let Some(notifier) = &self.connection_change_notifier {
+            notifier();
+        }
+    }
+
+    /// Registers `carrier`'s observation record in this client's passive weak
+    /// registry so its lifecycle (establishment, path attribution, work
+    /// bindings, draining, and actual closure) is visible without ever keeping
+    /// the underlying transport alive (`#1278`).
+    pub fn track_carrier(&self, carrier: &Carrier) {
+        if let Some(notifier) = &self.connection_change_notifier {
+            carrier
+                .observation
+                .attach_change_notifier(Arc::clone(notifier));
+        }
+        let id = carrier.observation.connection_id_num();
+        let mut tracked = self
+            .tracked_connections
+            .lock()
+            .expect("tracked_connections lock is not poisoned");
+        let mut already_present = false;
+        tracked.retain(|weak| {
+            let Some(obs) = weak.upgrade() else {
+                return false;
+            };
+            if obs.is_closed() {
+                return false;
+            }
+            if obs.connection_id_num() == id {
+                already_present = true;
+            }
+            true
+        });
+        if !already_present && !carrier.observation.is_closed() {
+            tracked.push(Arc::downgrade(&carrier.observation));
+            drop(tracked);
+            self.notify_connection_change();
+        }
+    }
+
+    /// Passively reads per-connection live records for this outgoing pairing
+    /// without starting any network I/O or prolonging any connection (`#1278`).
+    ///
+    /// Includes all standing and draining connections until actual closure,
+    /// with process-local opaque connection IDs, actual primary path instances,
+    /// explicit missing-evidence labels, and actual subscription bindings.
+    pub fn live_connection_records(
+        &self,
+        remote_alias: &str,
+    ) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        let mut by_id: std::collections::BTreeMap<u64, Arc<CarrierObservation>> =
+            std::collections::BTreeMap::new();
+        {
+            let mut tracked = self
+                .tracked_connections
+                .lock()
+                .expect("tracked_connections lock is not poisoned");
+            tracked.retain(|weak| {
+                let Some(obs) = weak.upgrade() else {
+                    return false;
+                };
+                if obs.is_closed() {
+                    return false;
+                }
+                by_id.insert(obs.connection_id_num(), obs);
+                true
+            });
+        }
+        for carrier in self.live_carriers() {
+            if !carrier.observation.is_closed() {
+                by_id
+                    .entry(carrier.observation.connection_id_num())
+                    .or_insert_with(|| Arc::clone(&carrier.observation));
+            }
+        }
+        let peer_fp = self.tls.expected_pin.to_hex();
+        by_id
+            .into_values()
+            .filter_map(|obs| obs.snapshot(&peer_fp, remote_alias))
+            .collect()
     }
 
     pub(crate) fn has_live_carrier(&self) -> bool {
@@ -1915,6 +2005,7 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
+        self.track_carrier(&winner.carrier);
         let replaced_path = winner.carrier.kind().to_serving_path_kind();
         self.note_active_work_carrier(winner.carrier.kind());
         let installed = if let Some(lan_key) = winner.lan_candidate {
@@ -1985,6 +2076,7 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
+        self.track_carrier(&winner.carrier);
         let upgraded_path = winner.carrier.kind().to_serving_path_kind();
         let prev_path = *self
             .active_work_path
@@ -2058,19 +2150,23 @@ impl PairingHttpClient {
         keep_hostname: bool,
         keep_lan: bool,
     ) {
-        if !keep_hostname {
-            let _ = self
+        if !keep_hostname
+            && let Some((_, _, old)) = self
                 .standing_direct_hostname
                 .lock()
                 .expect("standing hostname direct lock is not poisoned")
-                .take();
+                .take()
+        {
+            old.observation.mark_draining();
         }
-        if !keep_lan {
-            let _ = self
+        if !keep_lan
+            && let Some((_, old)) = self
                 .standing_direct_lan
                 .lock()
                 .expect("standing LAN direct lock is not poisoned")
-                .take();
+                .take()
+        {
+            old.observation.mark_draining();
         }
         let connections: Vec<Arc<SharedConnection>> = self
             .over_ways
@@ -2094,19 +2190,23 @@ impl PairingHttpClient {
         keep_hostname: bool,
         keep_lan: bool,
     ) {
-        if !keep_hostname {
-            let _ = self
+        if !keep_hostname
+            && let Some((_, _, old)) = self
                 .standing_direct_hostname
                 .lock()
                 .expect("standing hostname direct lock is not poisoned")
-                .take();
+                .take()
+        {
+            old.observation.mark_draining();
         }
-        if !keep_lan {
-            let _ = self
+        if !keep_lan
+            && let Some((_, old)) = self
                 .standing_direct_lan
                 .lock()
                 .expect("standing LAN direct lock is not poisoned")
-                .take();
+                .take()
+        {
+            old.observation.mark_draining();
         }
         let connections: Vec<Arc<SharedConnection>> = self
             .over_ways
@@ -2559,23 +2659,27 @@ impl PairingHttpClient {
         let relayed = untried(&|way| matches!(way, Way::Relay(_)));
         for way in &direct {
             if let Some(standing) = self.over(way).standing() {
+                self.track_carrier(&standing);
                 return Some((way.clone(), standing));
             }
         }
         if let Some((addr, standing)) = self.standing_hostname_direct() {
             let way = Way::Direct(addr);
             if !asked.failed.contains(&way) {
+                self.track_carrier(&standing);
                 return Some((way, standing));
             }
         }
         if let Some((key, standing)) = self.standing_lan_direct() {
             let way = Way::Direct(key.tcp_socket_addr());
             if !asked.failed.contains(&way) {
+                self.track_carrier(&standing);
                 return Some((way, standing));
             }
         }
         for way in &relayed {
             if let Some(standing) = self.over(way).standing() {
+                self.track_carrier(&standing);
                 self.retry_direct(&direct);
                 return Some((way.clone(), standing));
             }
@@ -2590,13 +2694,19 @@ impl PairingHttpClient {
             let result = outcome.await;
             asked.failed.extend(result.failed);
             asked.failures.merge(&result.failures);
+            if let Some((_, ref carrier)) = result.winner {
+                self.track_carrier(carrier);
+            }
             return result.winner;
         }
         let (mut direct_failed, mut relayed_failed) = (Vec::new(), Vec::new());
         let dialling = async {
             for way in &direct {
                 match self.over(way).carrier().await {
-                    Ok(carrier) => return Some((way.clone(), carrier)),
+                    Ok(carrier) => {
+                        self.track_carrier(&carrier);
+                        return Some((way.clone(), carrier));
+                    }
                     Err(failure) => direct_failed.push((way.clone(), failure.kind)),
                 }
             }
@@ -2605,7 +2715,10 @@ impl PairingHttpClient {
         let joining = async {
             for way in &relayed {
                 match self.over(way).carrier().await {
-                    Ok(carrier) => return Some((way.clone(), carrier)),
+                    Ok(carrier) => {
+                        self.track_carrier(&carrier);
+                        return Some((way.clone(), carrier));
+                    }
                     Err(failure) => relayed_failed.push((way.clone(), failure.kind)),
                 }
             }
@@ -2844,6 +2957,7 @@ impl PairingHttpClient {
                 && self.dialer.dials(&way)
                 && let Some(standing) = self.over(&way).standing()
             {
+                self.track_carrier(&standing);
                 self.note_active_work_carrier(standing.kind());
                 return Ok(Some((way, None, standing, None)));
             }
@@ -2861,6 +2975,7 @@ impl PairingHttpClient {
                     && self.dialer.dials(&way)
                     && let Some(standing) = self.over(&way).standing()
                 {
+                    self.track_carrier(&standing);
                     self.note_active_work_carrier(standing.kind());
                     return Ok(Some((way, Some(ip.direct_key()), standing, None)));
                 }
@@ -2883,6 +2998,7 @@ impl PairingHttpClient {
                     port: host_key.ports.tcp.get(),
                 };
                 if !asked.failed.contains(&way) {
+                    self.track_carrier(&standing);
                     self.note_active_work_carrier(standing.kind());
                     return Ok(Some((
                         way,
@@ -2898,6 +3014,7 @@ impl PairingHttpClient {
         if let Some((lan_key, standing)) = self.standing_lan_direct() {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             if !asked.failed.contains(&way) {
+                self.track_carrier(&standing);
                 self.note_active_work_carrier(standing.kind());
                 return Ok(Some((way, None, standing, None)));
             }
@@ -2911,6 +3028,7 @@ impl PairingHttpClient {
             if (filtered.allow_unchosen_relays || self.dialer.dials(&way))
                 && let Some(standing) = self.over(&way).standing()
             {
+                self.track_carrier(&standing);
                 self.note_active_work_carrier(standing.kind());
                 self.retry_direct_staged(&filtered, resolver, limits, on_upgraded.cloned());
                 return Ok(Some((way, None, standing, None)));
@@ -2971,6 +3089,7 @@ impl PairingHttpClient {
         } else {
             let (way, direct_key) = staged_winner_identity(&winner);
             let carrier = winner.carrier.clone();
+            self.track_carrier(&carrier);
             self.note_active_work_carrier(carrier.kind());
             (way, direct_key, carrier, Some(winner))
         };
@@ -3000,6 +3119,7 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
+        self.track_carrier(&winner.carrier);
         let installed = self.install_if_vacant(winner);
         self.carrier_installed.send_replace(());
         installed
@@ -3487,10 +3607,15 @@ impl PairingHttpClient {
     /// Installs an already-authenticated ephemeral LAN discovery carrier for
     /// future requests (never persisted to `remotes.json`).
     pub fn install_standing_lan(&self, key: DiscoveryCandidateKey, carrier: Carrier) {
-        *self
+        self.track_carrier(&carrier);
+        let previous = self
             .standing_direct_lan
             .lock()
-            .expect("standing LAN direct lock is not poisoned") = Some((key, carrier));
+            .expect("standing LAN direct lock is not poisoned")
+            .replace((key, carrier));
+        if let Some((_, old)) = previous {
+            old.observation.mark_draining();
+        }
         self.carrier_installed.send_replace(());
     }
 
@@ -4064,6 +4189,16 @@ enum AnswerBodyInner {
 pub struct AnswerBody {
     inner: AnswerBodyInner,
     pub _place: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub _observation: Option<Arc<CarrierObservation>>,
+    pub _subscription: Option<SubscriptionGuard>,
+}
+
+impl Drop for AnswerBody {
+    fn drop(&mut self) {
+        if let Some(obs) = self._observation.take() {
+            obs.release_body();
+        }
+    }
 }
 
 impl http_body::Body for AnswerBody {
@@ -4093,6 +4228,233 @@ impl http_body::Body for AnswerBody {
         match &self.inner {
             AnswerBodyInner::Http2(body) => body.size_hint(),
             AnswerBodyInner::Custom(body) => body.size_hint(),
+        }
+    }
+}
+
+static NEXT_OUTGOING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OUTGOING_PATH_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_OUTGOING_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Passive, process-local observation record for one authenticated outgoing
+/// [`Carrier`] from establishment until actual closure (`#1248`, `#1278`).
+///
+/// Holds NO transport sender or semaphore permit so observing it can never
+/// prolong a connection or keep standby alive.
+pub struct CarrierObservation {
+    connection_id: u64,
+    base_path_id: u64,
+    initial_kind: CarrierKind,
+    draining: AtomicBool,
+    driver_closed: AtomicBool,
+    active_bodies: std::sync::atomic::AtomicUsize,
+    subscriptions: StdMutex<Vec<shaman_protocol::BoundSubscription>>,
+    custom: Option<Weak<dyn CustomCarrier>>,
+    on_change: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl CarrierObservation {
+    pub fn new_http2(kind: CarrierKind) -> Arc<Self> {
+        Arc::new(Self {
+            connection_id: NEXT_OUTGOING_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            base_path_id: NEXT_OUTGOING_PATH_ID.fetch_add(1, Ordering::Relaxed),
+            initial_kind: kind,
+            draining: AtomicBool::new(false),
+            driver_closed: AtomicBool::new(false),
+            active_bodies: std::sync::atomic::AtomicUsize::new(0),
+            subscriptions: StdMutex::new(Vec::new()),
+            custom: None,
+            on_change: StdMutex::new(None),
+        })
+    }
+
+    pub fn new_custom(custom: &Arc<dyn CustomCarrier>) -> Arc<Self> {
+        Arc::new(Self {
+            connection_id: NEXT_OUTGOING_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            base_path_id: NEXT_OUTGOING_PATH_ID.fetch_add(1, Ordering::Relaxed),
+            initial_kind: custom.kind(),
+            draining: AtomicBool::new(false),
+            driver_closed: AtomicBool::new(false),
+            active_bodies: std::sync::atomic::AtomicUsize::new(0),
+            subscriptions: StdMutex::new(Vec::new()),
+            custom: Some(Arc::downgrade(custom)),
+            on_change: StdMutex::new(None),
+        })
+    }
+
+    pub fn connection_id_num(&self) -> u64 {
+        self.connection_id
+    }
+
+    pub fn connection_id(&self) -> String {
+        format!("conn-out-{}", self.connection_id)
+    }
+
+    pub fn attach_change_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
+    }
+
+    fn notify(&self) {
+        let notifier = self
+            .on_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(notifier) = notifier {
+            notifier();
+        }
+    }
+
+    pub fn acquire_body(&self) {
+        self.active_bodies.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn release_body(&self) {
+        let prev = self.active_bodies.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && self.driver_closed.load(Ordering::Acquire) {
+            self.notify();
+        }
+    }
+
+    pub fn mark_draining(&self) {
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            self.notify();
+        }
+    }
+
+    pub fn mark_driver_closed(&self) {
+        if !self.driver_closed.swap(true, Ordering::AcqRel) {
+            self.notify();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        if let Some(weak) = &self.custom {
+            return weak.upgrade().is_none_or(|c| c.is_closed());
+        }
+        self.driver_closed.load(Ordering::Acquire)
+            && self.active_bodies.load(Ordering::Acquire) == 0
+    }
+
+    /// Binds one actual subscription to this connection until the returned
+    /// guard is dropped.
+    pub fn bind_subscription(
+        self: &Arc<Self>,
+        kind: shaman_protocol::SubscriptionKind,
+        session_id: Option<String>,
+    ) -> SubscriptionGuard {
+        let sub_num = NEXT_OUTGOING_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
+        let subscription_id = format!("sub-out-{sub_num}");
+        self.subscriptions
+            .lock()
+            .expect("carrier subscriptions lock is not poisoned")
+            .push(shaman_protocol::BoundSubscription {
+                subscription_id: subscription_id.clone(),
+                kind,
+                session_id,
+            });
+        self.notify();
+        SubscriptionGuard {
+            observation: Arc::clone(self),
+            subscription_id,
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        peer_fingerprint: &str,
+        remote_alias: &str,
+    ) -> Option<shaman_protocol::LiveConnectionRecord> {
+        use shaman_protocol::{
+            ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+            MissingConnectionEvidence, PathInstance, RelayLegCarrier, ServingPathKind,
+        };
+        if self.is_closed() {
+            return None;
+        }
+        let custom = self.custom.as_ref().and_then(Weak::upgrade);
+        let kind = custom
+            .as_ref()
+            .map(|c| c.kind())
+            .unwrap_or(self.initial_kind)
+            .to_serving_path_kind();
+        let path_id = match custom.as_ref().and_then(|c| c.primary_path_instance_id()) {
+            Some(route_id) => format!("path-out-{}-r{route_id}", self.base_path_id),
+            None => format!("path-out-{}", self.base_path_id),
+        };
+        let mut missing_evidence = Vec::new();
+        let this_device_carrier = match kind {
+            ServingPathKind::RelayHttp2WebSocket => Some(RelayLegCarrier::WebSocket),
+            ServingPathKind::RelayQuic => match custom.as_ref().and_then(|c| c.local_relay_udp()) {
+                Some(true) => Some(RelayLegCarrier::Udp),
+                Some(false) => Some(RelayLegCarrier::WebSocket),
+                None => {
+                    missing_evidence.push(MissingConnectionEvidence::ThisDeviceRelayCarrier);
+                    None
+                }
+            },
+            _ => None,
+        };
+        if kind.is_relay() {
+            missing_evidence.push(MissingConnectionEvidence::RemoteRelayCarrier);
+        }
+        let primary = if kind == ServingPathKind::Unknown {
+            missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
+            None
+        } else {
+            Some(PathInstance {
+                path_id,
+                kind,
+                this_device_carrier,
+                remote_carrier: None,
+            })
+        };
+        let subscriptions = self
+            .subscriptions
+            .lock()
+            .expect("carrier subscriptions lock is not poisoned")
+            .clone();
+        let work_state = if self.draining.load(Ordering::Acquire) {
+            ConnectionWorkState::Draining
+        } else if !subscriptions.is_empty() {
+            ConnectionWorkState::CarryingWork
+        } else {
+            ConnectionWorkState::Idle
+        };
+        Some(LiveConnectionRecord {
+            connection_id: self.connection_id(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: peer_fingerprint.to_owned(),
+            remote_alias: Some(remote_alias.to_owned()),
+            peer_id: None,
+            primary,
+            work_state,
+            subscriptions,
+            missing_evidence,
+        })
+    }
+}
+
+/// Drops one bound subscription from its [`CarrierObservation`] when the
+/// underlying HTTP response stream closes or is dropped.
+pub struct SubscriptionGuard {
+    observation: Arc<CarrierObservation>,
+    subscription_id: String,
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        let mut subs = self
+            .observation
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = subs.len();
+        subs.retain(|s| s.subscription_id != self.subscription_id);
+        let changed = subs.len() != before;
+        drop(subs);
+        if changed {
+            self.observation.notify();
         }
     }
 }
@@ -4132,6 +4494,8 @@ pub struct Carrier {
     /// connection before ordinary requests used it, when health verification
     /// ran on establishment.
     pub verified_health: Option<Arc<PairingHealth>>,
+    /// Process-local passive observation record for this connection's lifetime.
+    pub observation: Arc<CarrierObservation>,
 }
 
 impl Carrier {
@@ -4142,6 +4506,7 @@ impl Carrier {
         server: AuthenticatedServerConnection,
     ) -> Self {
         let kind = custom.kind();
+        let observation = CarrierObservation::new_custom(&custom);
         Self {
             sender: CarrierSender::Custom(custom),
             kind,
@@ -4150,6 +4515,7 @@ impl Carrier {
             liveness: None,
             server,
             verified_health: None,
+            observation,
         }
     }
 
@@ -4189,6 +4555,7 @@ impl Carrier {
             sender,
             places,
             standing,
+            observation,
             ..
         } = self;
         let path_and_query = request
@@ -4196,6 +4563,10 @@ impl Carrier {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
+        let subscription_spec = shaman_protocol::classify_subscription_path(
+            request.method() == http::Method::GET,
+            path_and_query.path(),
+        );
         // The stream PairingUpdates are told over takes the place kept for it;
         // anything else waits its turn for one of the rest, and is never asked
         // once the connection has ended.
@@ -4218,10 +4589,22 @@ impl Carrier {
             .expect("a path on the Serving Server is a target");
         match sender {
             CarrierSender::Http2(mut sender) => match sender.try_send_request(request).await {
-                Ok(response) => Ok(response.map(|body| AnswerBody {
-                    inner: AnswerBodyInner::Http2(body),
-                    _place: place,
-                })),
+                Ok(response) => {
+                    observation.acquire_body();
+                    let subscription = if response.status().is_success() {
+                        subscription_spec.map(|(sub_kind, session_id)| {
+                            observation.bind_subscription(sub_kind, session_id)
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(response.map(|body| AnswerBody {
+                        inner: AnswerBodyInner::Http2(body),
+                        _place: place,
+                        _observation: Some(observation),
+                        _subscription: subscription,
+                    }))
+                }
                 Err(mut error) => {
                     let delivered = error.take_message().is_none();
                     Err(Unanswered {
@@ -4233,10 +4616,22 @@ impl Carrier {
                 }
             },
             CarrierSender::Custom(custom) => match custom.send(request).await {
-                Ok(response) => Ok(response.map(|body| AnswerBody {
-                    inner: AnswerBodyInner::Custom(body),
-                    _place: place,
-                })),
+                Ok(response) => {
+                    observation.acquire_body();
+                    let subscription = if response.status().is_success() {
+                        subscription_spec.map(|(sub_kind, session_id)| {
+                            observation.bind_subscription(sub_kind, session_id)
+                        })
+                    } else {
+                        None
+                    };
+                    Ok(response.map(|body| AnswerBody {
+                        inner: AnswerBodyInner::Custom(body),
+                        _place: place,
+                        _observation: Some(observation),
+                        _subscription: subscription,
+                    }))
+                }
                 Err(err) => Err(Unanswered {
                     delivered: err.delivered,
                     stale: standing && !err.delivered && (err.stale || custom.is_closed()),
@@ -4502,10 +4897,13 @@ impl SharedConnection {
                 making: None,
             })
         };
-        if let Some(prev) = previous
-            && let Some(making) = prev.making
-        {
-            making.abort();
+        if let Some(prev) = previous {
+            if let Some(making) = prev.making {
+                making.abort();
+            }
+            if let Some(Ok(old_carrier)) = prev.connection.peek() {
+                old_carrier.observation.mark_draining();
+            }
         }
     }
 
@@ -4520,10 +4918,13 @@ impl SharedConnection {
                 .expect("shared connection lock is not poisoned");
             current.take()
         };
-        if let Some(made) = taken
-            && let Some(making) = made.making
-        {
-            making.abort();
+        if let Some(made) = taken {
+            if let Some(making) = made.making {
+                making.abort();
+            }
+            if let Some(Ok(old_carrier)) = made.connection.peek() {
+                old_carrier.observation.mark_draining();
+            }
         }
     }
 
@@ -5021,10 +5422,13 @@ async fn start_h2_carrier(
     // what it carries has ended, or as it fails, and its places close
     // with it, so nothing waits on one any longer.
     let places = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize));
+    let observation = CarrierObservation::new_http2(kind);
     let closing = places.clone();
+    let obs_close = observation.clone();
     tokio::spawn(async move {
         let _ = connection.await;
         closing.close();
+        obs_close.mark_driver_closed();
     });
     // It stands once the Serving Server has begun HTTP/2 over it too, and
     // from then on is let go once the Serving Server is judged gone.
@@ -5047,6 +5451,7 @@ async fn start_h2_carrier(
         liveness: Some(liveness),
         server,
         verified_health: None,
+        observation,
     })
 }
 
@@ -5866,6 +6271,8 @@ impl PairingHttpClient {
             backgrounded: Arc::default(),
             active_work_path: StdMutex::new(None),
             connectivity_observer: None,
+            tracked_connections: StdMutex::default(),
+            connection_change_notifier: None,
         }
     }
 }
@@ -7036,6 +7443,7 @@ mod tests {
             liveness: None,
             server: AuthenticatedServerConnection::for_test(identity.identity().clone()),
             verified_health: None,
+            observation: CarrierObservation::new_http2(CarrierKind::Http2Tcp),
         };
         let connection = async move { Ok(standing) }.boxed().shared();
         connection.clone().await.unwrap();
@@ -8383,6 +8791,7 @@ mod tests {
             liveness: None,
             server: AuthenticatedServerConnection::for_test(pinned.identity().clone()),
             verified_health: None,
+            observation: CarrierObservation::new_http2(CarrierKind::Http2Tcp),
         };
         let connection = async move { Ok(dead_carrier) }.boxed().shared();
         connection.clone().await.unwrap();
@@ -8867,6 +9276,269 @@ mod tests {
                 .unwrap()
                 .carrying_selected_work
         );
+
+        task1.abort();
+        task2.abort();
+        wsl_task.abort();
+    }
+
+    #[tokio::test]
+    async fn live_connection_records_track_same_kind_fresh_at_same_address_draining_and_quiet_subscriptions()
+     {
+        use http_body_util::{BodyExt, Full, StreamBody};
+        use shaman_protocol::{ConnectionDirection, ConnectionWorkState, SubscriptionKind};
+        use tokio::net::TcpListener;
+
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let tls1 = standing_in(&pinned);
+        let tls2 = standing_in(&pinned);
+        let tls_wsl = standing_in(&pinned);
+
+        // Accept multiple connections on addr1 so we can open a fresh connection
+        // at the exact same address after retiring the first one.
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let task1 = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener1.accept().await else {
+                    break;
+                };
+                let tls = tls1.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = tls.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(
+                        |req: hyper::Request<hyper::body::Incoming>| async move {
+                            let path = req.uri().path().to_owned();
+                            if path.ends_with("/events") || path.ends_with("/brokered-events") {
+                                // Quiet open stream: never sends bytes, stays open until client drops.
+                                let quiet = futures_util::stream::pending::<
+                                    Result<hyper::body::Frame<Bytes>, std::convert::Infallible>,
+                                >();
+                                let body = http_body_util::BodyExt::boxed(StreamBody::new(quiet));
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(body))
+                            } else {
+                                let body = http_body_util::BodyExt::boxed(Full::new(
+                                    Bytes::from_static(b"ordinary-response-bytes"),
+                                ));
+                                Ok::<_, std::convert::Infallible>(hyper::Response::new(body))
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls_stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let task2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let tls_stream = tls2.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let wsl_port = 0x5348_00B9;
+        let wsl_listener = bus.wsl_transport().bind(None, wsl_port).unwrap();
+        let wsl_task = tokio::spawn(async move {
+            let stream = wsl_listener.accept().await.unwrap();
+            let tls_stream = tls_wsl.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(|_req| async {
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                    Bytes::from_static(b"ok"),
+                )))
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls_stream), service)
+                .await;
+        });
+
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: bus.windows_transport(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
+        };
+        let client = paired_http_client(pinned.fingerprint(), &peer, None, dialer).unwrap();
+
+        // 1. Open TWO simultaneous same-kind DirectTcp connections + one supported local WSL connection.
+        let mut asked = Asked::default();
+        let (_, carrier1) = client
+            .carrier(&[Way::Direct(addr1)], &mut asked)
+            .await
+            .expect("first direct TCP carrier");
+        let (_, _carrier2) = client
+            .carrier(&[Way::Direct(addr2)], &mut asked)
+            .await
+            .expect("second direct TCP carrier");
+        let (_, _wsl_carrier) = client
+            .carrier(&[Way::Wsl { port: wsl_port }], &mut asked)
+            .await
+            .expect("WSL local carrier");
+
+        let initial = client.live_connection_records("Studio");
+        assert_eq!(initial.len(), 3, "two TCP + one WSL must all be distinct");
+        let conn1_id = carrier1.observation.connection_id();
+        let conn1_path = initial
+            .iter()
+            .find(|r| r.connection_id == conn1_id)
+            .expect("conn1 present")
+            .primary
+            .as_ref()
+            .expect("conn1 primary")
+            .path_id
+            .clone();
+        // Distinct opaque connection IDs and distinct path instance IDs across all 3 connections.
+        let unique_conn_ids: std::collections::HashSet<_> =
+            initial.iter().map(|r| r.connection_id.as_str()).collect();
+        let unique_path_ids: std::collections::HashSet<_> = initial
+            .iter()
+            .filter_map(|r| r.primary.as_ref().map(|p| p.path_id.as_str()))
+            .collect();
+        assert_eq!(unique_conn_ids.len(), 3);
+        assert_eq!(unique_path_ids.len(), 3);
+        assert!(initial.iter().all(|r| {
+            r.direction == ConnectionDirection::Outgoing
+                && r.work_state == ConnectionWorkState::Idle
+                && r.subscriptions.is_empty()
+        }));
+
+        // 2. Ordinary request with response bytes must NOT infer work activity.
+        let rpc_resp = carrier1
+            .clone()
+            .send(
+                http::Request::get("/v1/sessions")
+                    .body(RequestBody::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .ok()
+            .expect("ordinary RPC succeeds");
+        let rpc_bytes = rpc_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&rpc_bytes[..], b"ordinary-response-bytes");
+        let after_rpc = client.live_connection_records("Studio");
+        assert!(
+            after_rpc
+                .iter()
+                .all(|r| r.work_state == ConnectionWorkState::Idle && r.subscriptions.is_empty()),
+            "bytes on an ordinary request must never mark a connection as carrying work"
+        );
+
+        // 3. Open TWO simultaneous subscriptions on carrier1 (one quiet session stream + one brokered stream).
+        let quiet_sub = carrier1
+            .clone()
+            .send(
+                http::Request::get("/v1/sessions/sess-quiet/events")
+                    .body(RequestBody::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .ok()
+            .expect("quiet session subscription opens");
+        let brokered_sub = carrier1
+            .clone()
+            .send(
+                http::Request::get("/v1/sessions/sub-2/brokered-events")
+                    .body(RequestBody::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .ok()
+            .expect("second subscription opens");
+
+        let with_subs = client.live_connection_records("Studio");
+        let rec1 = with_subs
+            .iter()
+            .find(|r| r.connection_id == conn1_id)
+            .expect("conn1 present");
+        assert_eq!(rec1.work_state, ConnectionWorkState::CarryingWork);
+        assert_eq!(rec1.subscriptions.len(), 2);
+        assert!(rec1.subscriptions.iter().any(|s| {
+            s.kind == SubscriptionKind::SessionEvents
+                && s.session_id.as_deref() == Some("sess-quiet")
+        }));
+        assert!(rec1.subscriptions.iter().any(|s| {
+            s.kind == SubscriptionKind::BrokeredSubagentEvents
+                && s.session_id.as_deref() == Some("sub-2")
+        }));
+        // The other two connections (including higher-priority WSL) must remain Idle!
+        for other in with_subs.iter().filter(|r| r.connection_id != conn1_id) {
+            assert_eq!(
+                other.work_state,
+                ConnectionWorkState::Idle,
+                "other connection must remain idle and never be selected by preference"
+            );
+            assert!(other.subscriptions.is_empty());
+        }
+
+        // 4. Retire standing connection at addr1 and open a FRESH connection at the SAME address addr1.
+        client.over(&Way::Direct(addr1)).retire_standing();
+        drop(carrier1);
+        let (_, fresh_carrier) = client
+            .carrier(&[Way::Direct(addr1)], &mut asked)
+            .await
+            .expect("fresh connection at same address");
+        let fresh_id = fresh_carrier.observation.connection_id();
+        assert_ne!(
+            fresh_id, conn1_id,
+            "fresh connection at the same address must get a fresh opaque connection ID"
+        );
+
+        let overlapping_draining = client.live_connection_records("Studio");
+        let draining_rec = overlapping_draining
+            .iter()
+            .find(|r| r.connection_id == conn1_id)
+            .expect("draining connection must stay visible while subscriptions remain open");
+        assert_eq!(draining_rec.work_state, ConnectionWorkState::Draining);
+        assert_eq!(draining_rec.subscriptions.len(), 2);
+
+        let fresh_rec = overlapping_draining
+            .iter()
+            .find(|r| r.connection_id == fresh_id)
+            .expect("fresh connection visible beside draining connection");
+        assert_eq!(fresh_rec.work_state, ConnectionWorkState::Idle);
+        assert_ne!(
+            fresh_rec.primary.as_ref().unwrap().path_id,
+            conn1_path,
+            "fresh connection at same address must have a distinct path instance ID"
+        );
+
+        // 5. Drop both subscriptions; draining connection closes and disappears while fresh stays live.
+        drop(quiet_sub);
+        drop(brokered_sub);
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+            loop {
+                let live = client.live_connection_records("Studio");
+                if !live.iter().any(|r| r.connection_id == conn1_id) {
+                    break;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("draining connection should disappear on actual closure");
+
+        let final_live = client.live_connection_records("Studio");
+        assert!(final_live.iter().any(|r| r.connection_id == fresh_id));
 
         task1.abort();
         task2.abort();
