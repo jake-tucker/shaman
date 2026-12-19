@@ -31,6 +31,24 @@ mod access;
 /// how the panes give way to a window short of room is the window's size's, not a scene's, and is pictured with
 /// `--size` and `--settle`, as the crate's `AGENTS.md` says under "Scenes and pictures".
 pub(crate) const SCENES: &[Scene] = &[
+    ("prototype-map-nodes", |w| {
+        w.map = Some(crate::prototype_map::Map::new(false, 0, false))
+    }),
+    ("prototype-map-nodes-relay", |w| {
+        w.map = Some(crate::prototype_map::Map::new(false, 1, false))
+    }),
+    ("prototype-map-nodes-crowded", |w| {
+        w.map = Some(crate::prototype_map::Map::new(false, 0, true))
+    }),
+    ("prototype-map-canvas", |w| {
+        w.map = Some(crate::prototype_map::Map::new(true, 0, false))
+    }),
+    ("prototype-map-canvas-relay", |w| {
+        w.map = Some(crate::prototype_map::Map::new(true, 1, false))
+    }),
+    ("prototype-map-canvas-crowded", |w| {
+        w.map = Some(crate::prototype_map::Map::new(true, 0, true))
+    }),
     (Platform::Mac.name(), |w| working(w, Platform::Mac)),
     (Platform::Windows.name(), |w| working(w, Platform::Windows)),
     (Platform::Linux.name(), |w| working(w, Platform::Linux)),

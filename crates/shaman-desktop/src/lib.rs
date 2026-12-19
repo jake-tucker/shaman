@@ -62,6 +62,8 @@ mod pictures;
 mod place;
 mod platform;
 mod pr;
+#[cfg(any(debug_assertions, test))]
+mod prototype_map;
 mod questionnaire;
 mod reconnect;
 #[cfg(test)]

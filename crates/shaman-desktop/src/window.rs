@@ -59,6 +59,8 @@ pub(crate) type Scene = (&'static str, fn(&mut Window));
 /// function holds, room of its own on the stack. So whatever of it is large is boxed, and it is kept to
 /// [`WINDOW_BYTES`].
 pub(crate) struct Window {
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) map: Option<Box<crate::prototype_map::Map>>,
     /// The window's size as it opens.
     pub(crate) size: Size,
     /// The window's current laid-out viewport size `[width, height]` in points.
@@ -413,6 +415,8 @@ impl Window {
             pictures: crate::pictures::PictureStore::new(),
             forge_media: crate::forge_media::ForgeMediaStore::default(),
             visuals: crate::visuals::VisualStore::new(),
+            #[cfg(any(debug_assertions, test))]
+            map: None,
             mermaid: crate::mermaid::MermaidState::default(),
             notices: notice_strip::NoticeStrip::default(),
             shell_env_notices: 0,
@@ -642,6 +646,10 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         tx.set_title(sessions::window_title(&window.channel));
         window.titled = true;
     }
+    #[cfg(any(debug_assertions, test))]
+    if let Some(map) = window.map.as_mut() {
+        return map.poll(clock, tx);
+    }
     window.panes.settle();
     // If the controlled Sidebar search field was blurred programmatically (`sidebar.search.focused = false`)
     // while Rune still holds focus on `"sidebar-search"` before this frame's commit, reconcile
@@ -854,6 +862,10 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
     let kit = &styles.kit;
     // An element with no ring of its own takes the kit's, where Rune would draw the OS's accent.
     cx.focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, kit.c.border_focus);
+    #[cfg(any(debug_assertions, test))]
+    if let Some(map) = &window.map {
+        return crate::prototype_map::view(map, kit);
+    }
     let controls = Controls::of(window.platform, cx.chrome_insets());
     let root = col()
         .key("window")
