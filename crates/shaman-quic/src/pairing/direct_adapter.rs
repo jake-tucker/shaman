@@ -126,7 +126,9 @@ impl DirectH3Carrier {
             + 'static,
     {
         if self.demand.borrow().is_none()
-            || timings.retry_cooldown.is_zero()
+            || timings.punch_retry.iter().any(std::time::Duration::is_zero)
+            || timings.exchange_retry.is_zero()
+            || timings.readiness_retry.is_zero()
             || timings.window.is_zero()
             || self.traversal.set(()).is_err()
         {

@@ -24,7 +24,9 @@ pub struct ProbeTimings {
     pub window: Duration,
     pub pace: Duration,
     pub rounds: usize,
-    pub retry_cooldown: Duration,
+    pub readiness_retry: Duration,
+    pub exchange_retry: Duration,
+    pub punch_retry: [Duration; 4],
     pub reflection_ttl: Duration,
 }
 
@@ -34,7 +36,9 @@ impl Default for ProbeTimings {
             window: WINDOW,
             pace: PACE,
             rounds: ROUNDS,
-            retry_cooldown: Duration::from_secs(300),
+            readiness_retry: Duration::from_secs(2),
+            exchange_retry: Duration::from_secs(5),
+            punch_retry: [10, 30, 60, 300].map(Duration::from_secs),
             reflection_ttl: Duration::from_secs(10),
         }
     }
@@ -565,14 +569,10 @@ impl Probes {
             }
             hmac::Key::new(hmac::HMAC_SHA256, context.sign().as_ref())
         };
-        // Only the caller knows whether its network has changed. The
-        // responder accepts one live attempt at a time and spaces fresh
-        // starts by at least one round, even across cancellation.
+        // Space starts on a reused owner. Only the traversal driver knows
+        // how much eligible relay time has passed across fresh owners.
         if client {
-            let Some(retry) = now.checked_add(self.timings.retry_cooldown) else {
-                return false;
-            };
-            self.retry = Some(retry);
+            self.retry = Some(now + self.timings.pace);
         } else {
             self.next_offer = Some(now + self.timings.pace);
         }

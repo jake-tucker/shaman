@@ -487,6 +487,16 @@ impl ClientPaths {
             .then_some(first)
     }
 
+    pub(super) async fn reflection_ready(&self, owner: RouteOwner) {
+        if let Some(observation) = self.routes.observation(owner) {
+            let mut ready = observation.ready.subscribe();
+            if ready.wait_for(|ready| *ready).await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
     pub(crate) async fn prepare_probes(
         &self,
         client: Fingerprint,

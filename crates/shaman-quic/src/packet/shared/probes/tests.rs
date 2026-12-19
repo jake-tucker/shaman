@@ -151,7 +151,8 @@ async fn simultaneous_hairpin_attempts_are_paced_and_stop_on_a_cut() {
         );
         a.allowed.store(true, Ordering::Release);
         assert!(a.session.tick(now + WINDOW).is_none());
-        assert!(!a.session.stage(
+        assert!(a.session.begin(now + WINDOW).is_none());
+        assert!(a.session.stage(
             a.port.reflected(a.addr, now + WINDOW).unwrap(),
             now + WINDOW
         ));
@@ -250,8 +251,8 @@ fn short_timings() -> ProbeTimings {
         window: Duration::from_millis(36),
         pace: Duration::from_millis(3),
         rounds: 2,
-        retry_cooldown: Duration::from_millis(60),
         reflection_ttl: Duration::from_millis(50),
+        ..Default::default()
     }
 }
 
@@ -308,7 +309,7 @@ async fn no_shared_family_preserves_reflections_and_only_a_live_attempt_arms_ret
         .unwrap();
     assert!(v4.session.finish(answer, start));
     v4.session.cancel();
-    let retry = start + timings.retry_cooldown;
+    let retry = start + timings.pace;
     let early = retry - Duration::from_nanos(1);
     assert!(
         !v4.session

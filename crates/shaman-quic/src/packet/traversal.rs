@@ -131,31 +131,41 @@ fn eligible(demand: &PacketDemand) -> bool {
             .is_some_and(|addr| demand.ways.packet_login(addr))
 }
 
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Reflection,
+    NotReady,
+    Exchange,
+    Denied,
+    Punch,
+    Superseded,
+}
+
 async fn attempt(
     conn: &H3PairingConnection,
     demand: watch::Receiver<Option<PacketDemand>>,
     mut probes: Probes,
     mut input: mpsc::Receiver<Received>,
     relay: RouteOwner,
-) -> Option<()> {
-    let paths = conn.paths()?;
+) -> Result<(), Failure> {
+    let paths = conn.paths().ok_or(Failure::Denied)?;
     let mut observed = paths.handle.observed.clone();
     observed.borrow_and_update();
     if !paths.has_live_leg(relay) || !demand.borrow().as_ref().is_some_and(eligible) {
-        return None;
+        return Err(Failure::Superseded);
     }
-    if !conn.coordinate_probes(&mut probes).await {
-        return None;
-    }
+    conn.exchange_probes(&mut probes).await?;
     loop {
         if !paths.has_live_leg(relay) || !demand.borrow().as_ref().is_some_and(eligible) {
-            return None;
+            return Err(Failure::Superseded);
         }
-        let next = probes.tick(Instant::now().into_std())?;
+        let next = probes
+            .tick(Instant::now().into_std())
+            .ok_or(Failure::Punch)?;
         tokio::select! {
             _ = tokio::time::sleep_until(next.into()) => {},
             packet = input.recv() => {
-                let packet = packet?;
+                let packet = packet.ok_or(Failure::Punch)?;
                 if let Some((tuple, permitted)) = probes.candidate(&paths.routes, &packet, Instant::now().into_std()) {
                     let owner = paths.clone();
                     let live = move || matches!(demand.has_changed(), Ok(false))
@@ -166,8 +176,11 @@ async fn attempt(
                     traversal_event!("client authenticated probe reply from {tuple}, starting QUIC validation");
                     let result = paths.handle.punch(tuple, Box::new(live)).await;
                     traversal_event!("client bilateral QUIC validation tuple={tuple} result={result:?}");
-                    result.ok()?;
-                    return Some(());
+                    return result.map(|_| ()).map_err(|error| match error {
+                        MultipathError::Superseded { .. } => Failure::Superseded,
+                        MultipathError::PolicyDenied(_) | MultipathError::MultipathNotNegotiated => Failure::Denied,
+                        _ => Failure::Punch,
+                    });
                 }
             }
         }
@@ -180,20 +193,57 @@ async fn attempt(
 struct Retry {
     network: u64,
     remaining: Duration,
+    missing: bool,
+    failures: usize,
+    reassessed: bool,
 }
 
 impl Retry {
     fn delay(&mut self, network: u64) -> Duration {
         if self.network != network {
-            self.network = network;
-            self.remaining = Duration::ZERO;
+            *self = Self {
+                network,
+                ..Self::default()
+            };
         }
         self.remaining
+    }
+
+    fn schedule(&mut self, failure: Failure, timings: ProbeTimings) -> Option<()> {
+        self.missing = matches!(failure, Failure::Reflection);
+        let delay = match failure {
+            Failure::Superseded if !self.reassessed => Duration::ZERO,
+            Failure::Reflection | Failure::NotReady | Failure::Superseded => {
+                timings.readiness_retry
+            }
+            Failure::Exchange => timings.exchange_retry,
+            Failure::Punch => {
+                let delay = timings.punch_retry[self.failures];
+                self.failures = (self.failures + 1).min(timings.punch_retry.len() - 1);
+                delay
+            }
+            Failure::Denied => return None,
+        };
+        // Recheck the primary immediately once. Repeated supersession
+        // on the same relay must still yield to a timer.
+        self.reassessed = matches!(failure, Failure::Superseded);
+        self.remaining = jitter(delay);
+        Some(())
     }
 
     fn spent(&mut self, elapsed: Duration) {
         self.remaining = self.remaining.saturating_sub(elapsed);
     }
+}
+
+// Spread simultaneous wakeups by up to 10% either side of the nominal delay.
+fn jitter(delay: Duration) -> Duration {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut byte = [128];
+    if SystemRandom::new().fill(&mut byte).is_err() {
+        return delay;
+    }
+    delay.mul_f64(0.9 + 0.2 * f64::from(byte[0]) / 255.)
 }
 
 pub(crate) async fn follow<F, T>(
@@ -212,7 +262,11 @@ pub(crate) async fn follow<F, T>(
         let Some(current) = demand.borrow_and_update().clone() else {
             return;
         };
-        let primary = observed.borrow_and_update().punch_from;
+        let status = *observed.borrow_and_update();
+        if !status.relay_primary {
+            retry = Retry::default();
+        }
+        let primary = status.punch_from;
         let relay = primary.filter(|&owner| {
             current.server == conn.server_facts().peer_fingerprint()
                 && eligible(&current)
@@ -230,22 +284,23 @@ pub(crate) async fn follow<F, T>(
         );
         let start = Instant::now();
         let generation = demand.clone();
-        let work = async {
-            let relay = relay?;
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-                return Some(());
+        let reflection = async {
+            if let Some(owner) = relay {
+                paths.reflection_ready(owner).await;
             }
+        };
+        let work = async {
+            let relay = relay.expect("work runs only on an eligible relay");
             let (probes, input) =
                 match tokio::time::timeout(timings.window, prepare(current.network)).await {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => {
                         traversal_event!("client reflection no longer available");
-                        return None;
+                        return Err(Failure::Reflection);
                     }
                     Err(_) => {
                         traversal_event!("client reflection timed out after {:?}", timings.window);
-                        return None;
+                        return Err(Failure::Reflection);
                     }
                 };
             attempt(&conn, generation, probes, input, relay).await
@@ -255,11 +310,24 @@ pub(crate) async fn follow<F, T>(
             _ = conn.quic_connection().closed() => return,
             changed = demand.changed() => if changed.is_err() { return; },
             changed = observed.changed() => if changed.is_err() { return; },
-            result = work, if relay.is_some() => {
-                if result.is_none() {
-                    traversal_event!("client traversal failed elapsed_ms={} retry_after_active_ms={}",start.elapsed().as_millis(),timings.retry_cooldown.as_millis());
+            _ = tokio::time::sleep(delay), if relay.is_some() && !delay.is_zero() => {
+                retry.remaining = Duration::ZERO;
+                continue;
+            }
+            _ = reflection, if relay.is_some() && retry.missing && !delay.is_zero() => {
+                retry.remaining = Duration::ZERO;
+                continue;
+            }
+            result = work, if relay.is_some() && delay.is_zero() => {
+                if let Err(failure) = result {
+                    traversal_event!("client traversal failed reason={failure:?}");
+                    if retry.schedule(failure, timings).is_none() {
+                        return;
+                    }
+                } else {
+                    retry = Retry::default();
                 }
-                retry.remaining = if result.is_none() { timings.retry_cooldown } else { Duration::ZERO };
+                traversal_event!("client traversal elapsed_ms={} retry_after_active_ms={}",start.elapsed().as_millis(),retry.remaining.as_millis());
                 continue;
             }
         }

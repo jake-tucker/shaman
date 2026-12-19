@@ -710,6 +710,14 @@ impl H3PairingConnection {
         &self,
         probes: &mut crate::packet::shared::probes::Probes,
     ) -> bool {
+        self.exchange_probes(probes).await.is_ok()
+    }
+
+    pub(crate) async fn exchange_probes(
+        &self,
+        probes: &mut crate::packet::shared::probes::Probes,
+    ) -> Result<(), crate::packet::traversal::Failure> {
+        use crate::packet::traversal::Failure;
         use shaman_pairing::probes::{MAX_BYTES, PATH, VERSION, supported};
         use shaman_pairing::traversal_event;
         use tokio::time::{Instant, timeout_at};
@@ -722,17 +730,17 @@ impl H3PairingConnection {
                 .is_some_and(|pin| probes.matches(pin, self.server_facts.peer_fingerprint()))
         {
             traversal_event!("client probe preflight skipped: incompatible pairing or identity");
-            return false;
+            return Err(Failure::Denied);
         }
         let deadline = Instant::now() + probes.window();
-        let Ok(Ok(H3HealthCheckOutcome::Compatible(health))) =
-            timeout_at(deadline, self.check_health()).await
-        else {
-            traversal_event!(
-                "client probe preflight failed elapsed_ms={}",
-                start.elapsed().as_millis()
-            );
-            return false;
+        let health = match timeout_at(deadline, self.check_health()).await {
+            Ok(Ok(H3HealthCheckOutcome::Compatible(health)))
+                if health.protocol_version >= VERSION =>
+            {
+                health
+            }
+            Ok(Ok(_)) | Ok(Err(H3PairingClientError::Protocol(_))) => return Err(Failure::Denied),
+            _ => return Err(Failure::Exchange),
         };
         let ready = supported(health.protocol_version, &health.transport_support);
         traversal_event!(
@@ -740,12 +748,15 @@ impl H3PairingConnection {
             start.elapsed().as_millis(),
             probes.window().as_millis()
         );
-        if !ready || Instant::now() >= deadline {
-            return false;
+        if !ready {
+            return Err(Failure::NotReady);
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::Exchange);
         }
         let Some(offer) = probes.begin(Instant::now().into_std()) else {
             traversal_event!("client could not stage probe offer");
-            return false;
+            return Err(Failure::Reflection);
         };
         traversal_event!(
             "client probe offer ipv4={:?} ipv6={:?}",
@@ -755,35 +766,43 @@ impl H3PairingConnection {
         let exchange = async {
             let request = Request::post(PATH)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(serde_json::to_vec(&offer).ok()?)))
-                .ok()?;
-            let response = self.send_pairing_request(request).await.ok()?;
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&offer).map_err(|_| Failure::Exchange)?,
+                )))
+                .map_err(|_| Failure::Exchange)?;
+            let response = self
+                .send_pairing_request(request)
+                .await
+                .map_err(|_| Failure::Exchange)?;
             traversal_event!(
                 "client probe response status={} elapsed_ms={}",
                 response.status(),
                 start.elapsed().as_millis()
             );
+            if response.status() == StatusCode::NOT_FOUND {
+                return Err(Failure::NotReady);
+            }
             if response.status() != StatusCode::OK
-                || shaman_pairing::stated_version(response.headers())? < VERSION
+                || shaman_pairing::stated_version(response.headers())
+                    .is_none_or(|version| version < VERSION)
             {
-                return None;
+                return Err(Failure::Denied);
             }
             let bytes = read_bounded_body(response.into_body(), MAX_BYTES)
                 .await
-                .ok()?;
-            let answer = serde_json::from_slice(&bytes).ok()?;
+                .map_err(|_| Failure::Exchange)?;
+            let answer = serde_json::from_slice(&bytes).map_err(|_| Failure::Exchange)?;
             probes
                 .finish(answer, Instant::now().into_std())
                 .then_some(())
+                .ok_or(Failure::Exchange)
         };
-        match timeout_at(deadline, exchange).await {
-            Ok(Some(())) => true,
-            failed => {
-                traversal_event!("client probe exchange failed timeout={}", failed.is_err());
-                probes.cancel();
-                false
-            }
+        let result = timeout_at(deadline, exchange).await;
+        if !matches!(result, Ok(Ok(()))) {
+            traversal_event!("client probe exchange failed timeout={}", result.is_err());
+            probes.cancel();
         }
+        result.unwrap_or(Err(Failure::Exchange))
     }
 
     /// Opens the live `GET /v1/pairing/updates` NDJSON feed over this connection,

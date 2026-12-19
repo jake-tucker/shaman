@@ -248,6 +248,8 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         let mut status = demand.changes.subscribe();
         let timing = ProbeTimings {
             window: Duration::from_millis(400),
+            readiness_retry: Duration::from_millis(100),
+            punch_retry: [200, 2000, 4000, 6000].map(Duration::from_millis),
             pace: Duration::from_millis(20),
             ..Default::default()
         };
@@ -266,11 +268,6 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
         let now = std::time::Instant::now();
         assert!(!old.lock().unwrap().stage_test_loopback(&server_port, now));
         assert!(owner.lock().unwrap().stage_test_loopback(&server_port, now));
-        harness
-            .seam
-            .set_staged_transport_support(TransportSupport::from_features([
-                TransportFeature::DirectProbes,
-            ]));
         let mut tasks = tokio::task::JoinSet::new();
         let (to_server, server_rx) = tokio::sync::mpsc::channel(16);
         let scheduler = server.clone();
@@ -286,40 +283,73 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
             assert!(probes.stage_test_loopback(&_client_port, std::time::Instant::now()));
             probes
         };
+        let (unready, pending) = tokio::sync::mpsc::channel(1);
+        let (early, before_ready) = tokio::sync::oneshot::channel();
+        assert!(early.send((prepare(), pending)).is_ok());
+        let (second_loss, dropped) = tokio::sync::mpsc::channel(1);
+        let (again, retry) = tokio::sync::oneshot::channel();
         let (blocked, lost) = tokio::sync::mpsc::channel(16);
         let (to_client, inbox) = tokio::sync::mpsc::channel(16);
         let (first, initial) = tokio::sync::oneshot::channel();
         let (next, fresh) = tokio::sync::oneshot::channel();
-        assert!(first.send((prepare(), lost)).is_ok());
-        let mut prepared = [initial, fresh].into_iter();
+        let mut prepared = [before_ready, initial, retry, fresh].into_iter();
         let attempts = Arc::new(AtomicUsize::new(0));
         let count = attempts.clone();
         assert!(carrier.start_traversal(timing, move |network| {
-            assert_eq!(count.fetch_add(1, Ordering::Relaxed) as u64 + 1, network);
+            assert_eq!([1, 1, 1, 2][count.fetch_add(1, Ordering::Relaxed)], network);
             let entry = prepared.next();
             async move { entry?.await.ok() }
         }));
+        // The first health response lacks readiness. Recover on this network.
+        unready.closed().await;
+        harness
+            .seam
+            .set_staged_transport_support(TransportSupport::from_features([
+                TransportFeature::DirectProbes,
+            ]));
+        assert!(first.send((prepare(), lost)).is_ok());
+        assert!(
+            timeout(Duration::from_millis(20), server_port.recv())
+                .await
+                .is_err()
+        );
         // A real offer succeeded. Drop the probe traffic until both windows
         // expire. The server must accept fresh reflection on the same pairing.
-        let first = server_port.recv().await.unwrap();
+        let first = timeout(Duration::from_secs(1), server_port.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(first.kind, shaman_quic::packet::shared::Kind::Probe);
         blocked.closed().await;
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
         assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3Relay);
         assert!(matches!(
             conn.check_health().await.unwrap(),
             H3HealthCheckOutcome::Compatible(_)
         ));
-        timeout(Duration::from_secs(1), async {
-            while !owner
-                .lock()
-                .unwrap()
-                .stage_test_loopback(&server_port, std::time::Instant::now())
-            {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("a failed attempt must not impose the caller's five minute cooldown");
+        // Keep the network fixed for a second lost punch. Each attempt
+        // needs fresh reflection on both sides, including the responder.
+        let restage = || async {
+            timeout(Duration::from_secs(1), async {
+                while !owner
+                    .lock()
+                    .unwrap()
+                    .stage_test_loopback(&server_port, std::time::Instant::now())
+                {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("responder accepts fresh reflection after expiry");
+        };
+        restage().await;
+        assert!(again.send((prepare(), dropped)).is_ok());
+        timeout(Duration::from_secs(1), second_loss.closed())
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        restage().await;
         demand.network += 1;
         carrier.set_packet_demand(demand.clone());
         assert!(next.send((prepare(), inbox)).is_ok());
@@ -343,7 +373,7 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
             .unwrap()
             .unwrap();
         assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
         let mut lease = a;
         // Foreground idle and Low Data Mode both withdraw viewing demand.
@@ -375,7 +405,7 @@ async fn packet_application(_relay_start: bool, _network: Option<(&str, bool)>) 
                 sleep(Duration::from_millis(5)).await;
             }
         }
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
         assert!(server.primary().borrow().is_punched_direct());
         harness
             .mutate_setting(SettingMutation::ServingEnabled { value: Some(false) })
@@ -1011,12 +1041,12 @@ async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pair
     let (tx, mut attempts) = tokio::sync::mpsc::channel(4);
     let cooldown = Duration::from_millis(100);
     assert_eq!(
-        ProbeTimings::default().retry_cooldown,
-        Duration::from_secs(300)
+        ProbeTimings::default().punch_retry,
+        [10, 30, 60, 300].map(Duration::from_secs)
     );
     assert!(carrier.start_traversal(
         ProbeTimings {
-            retry_cooldown: cooldown,
+            readiness_retry: cooldown,
             ..Default::default()
         },
         move |network| {
@@ -1039,7 +1069,10 @@ async fn check_traversal_demand(conn: &H3PairingConnection, demand: &shaman_pair
     device.report_scene_state("scene", AppSceneState::ForegroundActive);
     report(1);
     assert!(timeout(quiet, attempts.recv()).await.is_err());
-    assert_eq!(attempts.recv().await, Some(1));
+    assert_eq!(
+        timeout(cooldown * 3, attempts.recv()).await.unwrap(),
+        Some(1)
+    );
     report(2);
     assert_eq!(timeout(cooldown, attempts.recv()).await.unwrap(), Some(2));
     assert!(matches!(
