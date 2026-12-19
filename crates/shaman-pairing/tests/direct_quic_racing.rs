@@ -943,157 +943,249 @@ async fn leaving_the_view_cancels_a_pending_packet_upgrade() {
     check_viewed_relay_upgrade(UpgradeCase::ViewClosed).await;
 }
 
+struct ViewedRelay {
+    redeemer: Redeemer,
+    client: shaman_pairing::StrongClient,
+    quic: Arc<SlowPacketDialer>,
+    relay: Arc<FakeRelayWays>,
+    fallback: shaman_pairing::Carrier,
+    backend: TestH2Server,
+    server: IdentityMaterial,
+    _dir: tempfile::TempDir,
+    logins: watch::Sender<shaman_protocol::RelayListing>,
+}
+
+impl ViewedRelay {
+    async fn start(stall: bool) -> Self {
+        use shaman_protocol::{Remote, RemoteStatus};
+        let RelayRace {
+            carrier: fallback,
+            relay,
+            server,
+            backend,
+            peer,
+        } = race_slow_packet_join(true).await;
+        let quic = Arc::new(SlowPacketDialer {
+            viewing: Arc::default(),
+            attempts: AtomicUsize::new(0),
+            stall,
+            relay: relay.clone(),
+            server: server.clone(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let redeemer = Redeemer::new(
+            dir.path(),
+            PairingProtocol::CURRENT,
+            Arc::new(GivenIdentity(peer)),
+            RedeemerTimings {
+                direct_retry_interval: Duration::from_millis(5),
+                handshake_timeout: Duration::from_millis(100),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_direct_quic_dialer(quic.clone());
+        redeemer.reach_relays_through(relay.clone());
+        let way = Way::Relay(relay.relay_url.clone());
+        let origin = server.fingerprint().to_hex();
+        let stored = shaman_pairing::StoredRemote {
+            remote: Remote {
+                name: "desk".into(),
+                fingerprint: origin.clone(),
+                ways: vec![way.clone()],
+                status: RemoteStatus::Available,
+                icon: None,
+                capabilities: Some(vec![PeerCapability::SessionsRead]),
+                posture_ceiling: Some(PostureCeiling::Ask),
+                identity: None,
+            },
+            server_pin: server.fingerprint(),
+            answered: vec![],
+            generation: 1,
+            offer: None,
+            uncommitted: false,
+            direct_ways: Default::default(),
+        };
+        redeemer
+            .change_remotes(|v| {
+                v.push(stored.clone());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let client = redeemer
+            .staged_pairing_client(&stored)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let route = client.over(&way);
+        route.install_standing(fallback.clone());
+
+        Self {
+            redeemer,
+            client,
+            quic,
+            relay,
+            fallback,
+            backend,
+            server,
+            _dir: dir,
+            logins: watch::Sender::new(shaman_protocol::RelayListing {
+                instance: uuid::Uuid::new_v4(),
+                revision: 0,
+                relays: vec![],
+            }),
+        }
+    }
+
+    fn direct_carrier(&self) -> (shaman_pairing::Carrier, Arc<AtomicBool>) {
+        let (transport, _, _) = MockQuicCarrier::new("direct");
+        let viewing = transport.viewing.clone();
+        let facts = AuthenticatedServerConnection::from_verified_identity(
+            self.server.identity().clone(),
+            &self.server.fingerprint(),
+        )
+        .unwrap();
+        (
+            shaman_pairing::Carrier::from_custom(transport, facts),
+            viewing,
+        )
+    }
+
+    async fn stream(&self, viewing: bool) -> shaman_pairing::Carried {
+        let request = Request::get("/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f/events")
+            .body(Full::<Bytes>::default())
+            .unwrap();
+        let mut answer = self
+            .redeemer
+            .ask_remote("desk", request, None, 0)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let shaman_pairing::Carried::Answered(response) = &mut answer else {
+            panic!("missing stream")
+        };
+        if viewing {
+            response
+                .body_mut()
+                .viewed_through(&self.redeemer, self.logins.subscribe());
+        }
+        answer
+    }
+}
+
 #[tokio::test]
 async fn live_session_streams_keep_the_relay_upgrade_wanted_until_the_last_reader_leaves() {
-    check_viewed_relay_upgrade(UpgradeCase::LiveStreams).await;
+    let fixture = ViewedRelay::start(false).await;
+    let thin = fixture.stream(false).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(fixture.quic.attempts.load(Ordering::Acquire), 0);
+    drop(thin);
+    let first = fixture.stream(true).await;
+    let second = fixture.stream(true).await;
+    drop(first);
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while fixture.quic.attempts.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("live session should retry packet QUIC");
+    drop(second);
+    fixture.relay.byte_started.notify_one();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        fixture
+            .client
+            .over(&Way::Relay(fixture.relay.relay_url.clone()))
+            .peek_standing_kind(),
+        Some(CarrierKind::Http2Relay)
+    );
 }
 
 #[tokio::test]
 async fn live_session_demand_follows_a_replacement_carrier() {
-    check_viewed_relay_upgrade(UpgradeCase::Replacement).await;
+    let fixture = ViewedRelay::start(false).await;
+    let first = fixture.stream(true).await;
+    let second = fixture.stream(true).await;
+    fixture.relay.byte_started.notify_one();
+    wait_for_view(&fixture.quic.viewing).await;
+    drop(first);
+    assert!(fixture.quic.viewing.load(Ordering::Acquire));
+    drop(second);
+    assert!(!fixture.quic.viewing.load(Ordering::Acquire));
+    assert_eq!(
+        fixture
+            .client
+            .over(&Way::Relay(fixture.relay.relay_url.clone()))
+            .peek_standing_kind(),
+        Some(CarrierKind::Http3Relay)
+    );
+}
+
+#[tokio::test]
+async fn live_session_demand_reaches_a_newly_installed_lan_carrier() {
+    let fixture = ViewedRelay::start(true).await;
+    let stream = fixture.stream(true).await;
+    let (carrier, viewing) = fixture.direct_carrier();
+    fixture.client.install_standing_lan(
+        shaman_pairing::DiscoveryCandidateKey::new(
+            1,
+            Ipv4Addr::LOCALHOST.into(),
+            DirectPorts::from_dual(7443, 7443).unwrap(),
+        ),
+        carrier,
+    );
+    wait_for_view(&viewing).await;
+    drop(stream);
+    assert!(!viewing.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn live_session_demand_reaches_a_winner_installed_after_health() {
+    let fixture = ViewedRelay::start(true).await;
+    let stream = fixture.stream(true).await;
+    let (carrier, viewing) = fixture.direct_carrier();
+    fixture
+        .client
+        .install_staged_winner(shaman_pairing::StagedDialWinner {
+            way: StagedWay::Direct(dual_ip_way(fixture.backend.addr, 7443)),
+            resolved_address: Some(fixture.backend.addr),
+            lan_candidate: None,
+            carrier,
+        });
+    wait_for_view(&viewing).await;
+    drop(stream);
+    assert!(!viewing.load(Ordering::Acquire));
+}
+
+async fn wait_for_view(viewing: &AtomicBool) {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while !viewing.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement should inherit the live view");
 }
 
 enum UpgradeCase {
-    Replacement,
-    LiveStreams,
     Succeeds,
     Stalls,
     ViewClosed,
 }
 
 async fn check_viewed_relay_upgrade(case: UpgradeCase) {
-    use shaman_protocol::{Remote, RemoteStatus};
-    let RelayRace {
-        carrier: fallback,
+    let ViewedRelay {
+        redeemer,
+        client,
+        quic,
         relay,
-        server,
         backend,
-        peer,
-    } = race_slow_packet_join(true).await;
-    let quic = Arc::new(SlowPacketDialer {
-        viewing: Arc::default(),
-        attempts: AtomicUsize::new(0),
-        stall: matches!(case, UpgradeCase::Stalls),
-        relay: relay.clone(),
-        server: server.clone(),
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let redeemer = Redeemer::new(
-        dir.path(),
-        PairingProtocol::CURRENT,
-        Arc::new(GivenIdentity(peer)),
-        RedeemerTimings {
-            direct_retry_interval: Duration::from_millis(5),
-            handshake_timeout: Duration::from_millis(100),
-            ..Default::default()
-        },
-    )
-    .unwrap()
-    .with_direct_quic_dialer(quic.clone());
-    redeemer.reach_relays_through(relay.clone());
-    let way = Way::Relay(relay.relay_url.clone());
+        fallback,
+        server,
+        _dir,
+        ..
+    } = ViewedRelay::start(matches!(case, UpgradeCase::Stalls)).await;
     let origin = server.fingerprint().to_hex();
-    let stored = shaman_pairing::StoredRemote {
-        remote: Remote {
-            name: "desk".into(),
-            fingerprint: origin.clone(),
-            ways: vec![way.clone()],
-            status: RemoteStatus::Available,
-            icon: None,
-            capabilities: Some(vec![PeerCapability::SessionsRead]),
-            posture_ceiling: Some(PostureCeiling::Ask),
-            identity: None,
-        },
-        server_pin: server.fingerprint(),
-        answered: vec![],
-        generation: 1,
-        offer: None,
-        uncommitted: false,
-        direct_ways: Default::default(),
-    };
-    redeemer
-        .change_remotes(|v| {
-            v.push(stored.clone());
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("{}", e.message));
-    let client = redeemer
-        .staged_pairing_client(&stored)
-        .await
-        .unwrap_or_else(|e| panic!("{}", e.message));
-    let route = client.over(&way);
-    route.install_standing(fallback.clone());
-    if matches!(case, UpgradeCase::LiveStreams | UpgradeCase::Replacement) {
-        let (_logins, listing) = watch::channel(shaman_protocol::RelayListing {
-            instance: uuid::Uuid::new_v4(),
-            revision: 0,
-            relays: vec![],
-        });
-        let open = |path: &'static str| {
-            redeemer.ask_remote(
-                "desk",
-                Request::get(path)
-                    .extension(shaman_pairing::LoopbackViewer(listing.clone()))
-                    .body(Full::<Bytes>::default())
-                    .unwrap(),
-                None,
-                0,
-            )
-        };
-        let _catalog = open("/v1/session-events")
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        let _read = open("/v1/sessions")
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        tokio::task::yield_now().await;
-        assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
-        let path = "/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f/events";
-        // A thin client reports its own visibility independently of its streams.
-        let thin = redeemer
-            .ask_remote(
-                "desk",
-                Request::get(path).body(Full::<Bytes>::default()).unwrap(),
-                None,
-                0,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{}", e.message));
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
-        drop(thin);
-        let first = open(path).await.unwrap_or_else(|e| panic!("{}", e.message));
-        let second = open(path).await.unwrap_or_else(|e| panic!("{}", e.message));
-        if matches!(case, UpgradeCase::Replacement) {
-            relay.byte_started.notify_one();
-            tokio::time::timeout(Duration::from_millis(500), async {
-                while !quic.viewing.load(Ordering::Acquire) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("replacement should inherit the live view");
-            drop(first);
-            assert!(quic.viewing.load(Ordering::Acquire));
-            drop(second);
-            assert!(!quic.viewing.load(Ordering::Acquire));
-            assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http3Relay));
-            return;
-        }
-        drop(first);
-        tokio::time::timeout(Duration::from_millis(500), async {
-            while quic.attempts.load(Ordering::Acquire) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("live session should retry packet QUIC");
-        drop(second);
-        relay.byte_started.notify_one();
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
-        return;
-    }
+    let route = client.over(&Way::Relay(relay.relay_url.clone()));
     let view = |fg, viewing| redeemer.update_packet_viewing("desk", &origin, fg, viewing);
     view(true, false);
     view(false, true);

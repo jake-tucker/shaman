@@ -352,6 +352,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
             relay: Some(address.clone()),
             ways: joins.clone(),
             server: harness.server_pin,
+            proactive_standby: false,
             viewing: true,
             foreground: true,
             network: 1,
@@ -627,6 +628,9 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
         assert_eq!(attempts.load(Ordering::Relaxed), 4);
         assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
+        // Traversal above used the existing primary without standby rights.
+        // Now exercise a phone preparing new backups after each release.
+        demand.proactive_standby = true;
         let mut lease = a;
         // Foreground idle and Low Data Mode both withdraw viewing demand.
         for (foreground, viewing, login) in [
@@ -828,6 +832,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         relay: Some(address.clone()),
         ways: joins.clone(),
         server: harness.server_pin,
+        proactive_standby: true,
         viewing: true,
         foreground: true,
         network: 1,

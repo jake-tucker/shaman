@@ -96,6 +96,9 @@ pub struct PacketDemand {
     pub ways: Arc<dyn crate::RelayWays>,
     pub server: Fingerprint,
     pub viewing: bool,
+    /// May open a new speculative relay leg while direct carries the work
+    /// (phones only, ADR-0122). Independent of traversal on a live relay.
+    pub proactive_standby: bool,
     pub foreground: bool,
     pub network: u64,
     pub changes: Arc<tokio::sync::watch::Sender<u64>>,

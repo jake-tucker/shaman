@@ -78,6 +78,7 @@ pub(crate) async fn follow_viewing(
             && lease.is_none()
             && !paths.has_validated_backup()
             && let Some(report) = &current
+            && report.proactive_standby
             && let Some(addr) = report.relay.clone()
         {
             tokio::select! {

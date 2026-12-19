@@ -1113,6 +1113,9 @@ pub struct PairingHttpClient {
     pub interest: watch::Sender<()>,
     /// How the direct ways are being tried again in the background.
     pub direct_retry: Arc<StdMutex<DirectRetry>>,
+    /// Wake active readers after a carrier is visible, even if its path
+    /// and health were already reported before installation.
+    pub(crate) carrier_installed: watch::Sender<()>,
     pub(crate) session_viewers: StdMutex<crate::redeemer::SessionViewers>,
     pub(crate) relay_upgrade: StdMutex<Option<RelayUpgrade>>,
     /// Coalesced bounded active direct retry triggered by changed
@@ -2032,6 +2035,7 @@ impl PairingHttpClient {
                 }
             }
         };
+        self.carrier_installed.send_replace(());
         if prev_path != Some(upgraded_path) {
             self.record_transition(
                 shaman_protocol::ConnectivityTransitionKind::PathChanged,
@@ -2993,6 +2997,15 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
+        let installed = self.install_if_vacant(winner);
+        self.carrier_installed.send_replace(());
+        installed
+    }
+
+    fn install_if_vacant(
+        &self,
+        winner: StagedDialWinner,
+    ) -> (Way, Option<DirectEndpointKey>, Carrier) {
         self.note_active_work_carrier(winner.carrier.kind());
         if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
@@ -3475,6 +3488,7 @@ impl PairingHttpClient {
             .standing_direct_lan
             .lock()
             .expect("standing LAN direct lock is not poisoned") = Some((key, carrier));
+        self.carrier_installed.send_replace(());
     }
 
     /// Clears the ephemeral standing LAN discovery carrier for future requests
@@ -5834,6 +5848,7 @@ impl PairingHttpClient {
             remote_dials_coalesced: AtomicU64::default(),
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
+            carrier_installed: watch::Sender::new(()),
             session_viewers: StdMutex::default(),
             relay_upgrade: StdMutex::default(),
             changed_offer_retry: Arc::default(),

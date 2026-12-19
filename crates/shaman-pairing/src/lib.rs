@@ -128,9 +128,8 @@ pub use reconnect::{
 pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionCheckOrReplaceOutcome, ConnectionRecoveryOutcome,
     ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome,
-    LoopbackViewer, PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE, Redeemer,
-    RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote,
-    WayStanding,
+    PairingUpdateApplyOutcome, PairingUpdateFence, REMOTES_FILE, Redeemer, RedeemerHooks,
+    RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote, WayStanding,
 };
 pub use speaking::{Behind, PairingProtocol, stated_version};
 pub use updates::{

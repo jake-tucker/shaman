@@ -212,6 +212,50 @@ async fn phone(scenario: Scenario) {
     let mut standing = Carrier::from_custom(carrier.clone(), facts);
     standing.verified_health = Some(Arc::new(health));
     pairing.over(&way).install_standing(standing);
+    if scenario == Scenario::Viewing {
+        // Keep the isolated relay offered when the session request starts the feed.
+        let _feed = pairing.try_claim_pairing_feed().unwrap();
+        // A desktop reader on this same direct connection must not spend
+        // a relay association. The phone below should still prepare one.
+        let session: SessionSnapshot = harness
+            .http
+            .post(format!(
+                "{}/v1/sessions",
+                harness.server.descriptor().base_url
+            ))
+            .bearer_auth(&harness.server.descriptor().token)
+            .json(&harness.create_session_body(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::Default,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (_tx, logins) = watch::channel(shaman_protocol::RelayListing {
+            instance: uuid::Uuid::new_v4(),
+            revision: 0,
+            relays: vec![],
+        });
+        let request = Request::get(format!("/v1/sessions/{}/events", session.session.id))
+            .body(Full::<Bytes>::default())
+            .unwrap();
+        let shaman_pairing::Carried::Answered(mut response) = redeemer
+            .ask_remote("desk", request, None, 0)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message))
+        else {
+            panic!("missing stream")
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        response.body_mut().viewed_through(&redeemer, logins);
+        wait_for_sse_substring(response.body_mut(), "session_snapshot").await;
+        sleep(INTERVAL).await;
+        assert_eq!(joins.attempts.load(Ordering::Relaxed), 0);
+    }
     let device = Arc::new(DeviceVisibility::new());
     let (network, network_rx) = watch::channel(true);
     let (_logins, login_rx) = watch::channel(0);
@@ -426,5 +470,129 @@ async fn phone(scenario: Scenario) {
     drop(wait);
     fixture.listener.abort();
     fixture.relay.shutdown().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// Observe the public demand delivered to a carrier behind the real loopback proxy.
+#[derive(Default)]
+struct StreamCarrier {
+    views: AtomicUsize,
+}
+
+impl CustomCarrier for StreamCarrier {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> futures_util::future::BoxFuture<
+        'static,
+        Result<Response<shaman_pairing::BoxAnswerBody>, shaman_pairing::CustomUnanswered>,
+    > {
+        Box::pin(async move {
+            let (status, content) = match req.uri().query() {
+                Some("missing") => (404, "text/event-stream"),
+                Some("json") => (200, "application/json"),
+                _ => (200, "text/event-stream; charset=utf-8"),
+            };
+            let body: shaman_pairing::BoxAnswerBody = Box::pin(
+                Full::new(Bytes::from_static(b": event\n\n")).map_err(|never| match never {}),
+            );
+            Ok(Response::builder()
+                .status(status)
+                .header(
+                    PAIRING_PROTOCOL_HEADER,
+                    PairingProtocol::CURRENT.header_value(),
+                )
+                .header(header::CONTENT_TYPE, content)
+                .body(body)
+                .unwrap())
+        })
+    }
+
+    fn set_packet_demand(&self, report: shaman_pairing::PacketDemand) {
+        if report.viewing {
+            self.views.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn is_closed(&self) -> bool {
+        false
+    }
+    fn give_up(&self) {}
+    fn kind(&self) -> shaman_pairing::CarrierKind {
+        shaman_pairing::CarrierKind::Http3DirectQuic
+    }
+}
+
+#[tokio::test]
+async fn loopback_viewing_requires_a_successful_remote_session_event_stream() {
+    let harness = RealPairingHarness::start("loopback-viewing").await;
+    let redeemer = harness.seam.redeemer();
+    let remote = deterministic_signer(IdentityKind::SoftwareMlDsa87, [92; 32]);
+    let way = Way::Direct(harness.h2_addr);
+    let stored = StoredRemote {
+        remote: Remote {
+            name: "desk".into(),
+            fingerprint: remote.fingerprint().to_hex(),
+            ways: vec![way.clone()],
+            status: RemoteStatus::Available,
+            icon: None,
+            capabilities: Some(vec![PeerCapability::SessionsRead]),
+            posture_ceiling: Some(PostureCeiling::Ask),
+            identity: None,
+        },
+        server_pin: remote.fingerprint(),
+        answered: vec![],
+        generation: 1,
+        offer: None,
+        uncommitted: false,
+        direct_ways: Default::default(),
+    };
+    redeemer
+        .change_remotes(|records| {
+            records.push(stored.clone());
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let client = redeemer
+        .staged_pairing_client(&stored)
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let _feed = client.try_claim_pairing_feed().unwrap();
+    let observer = Arc::new(StreamCarrier::default());
+    let facts = AuthenticatedServerConnection::from_verified_identity(
+        remote.identity().clone(),
+        &stored.server_pin,
+    )
+    .unwrap();
+    client
+        .over(&way)
+        .install_standing(Carrier::from_custom(observer.clone(), facts));
+    let descriptor = harness.server.descriptor();
+    let get = async |path: &str| {
+        harness
+            .http
+            .get(format!("{}/v1/remotes/desk/v1/{path}", descriptor.base_url))
+            .bearer_auth(&descriptor.token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let session = format!("sessions/{}", SessionId::new());
+    for path in [
+        "sessions",
+        "session-events",
+        &session,
+        &format!("{session}/subagent-tree/events"),
+        &format!("{session}/brokered-events"),
+        &format!("{session}/events?json"),
+    ] {
+        assert_eq!(get(path).await, 200);
+        assert_eq!(observer.views.load(Ordering::Relaxed), 0, "{path}");
+    }
+    assert_eq!(get(&format!("{session}/events?missing")).await, 404);
+    assert_eq!(observer.views.load(Ordering::Relaxed), 0);
+    assert_eq!(get(&format!("{session}/events")).await, 200);
+    assert!(observer.views.load(Ordering::Relaxed) > 0);
     harness.shutdown().await;
 }

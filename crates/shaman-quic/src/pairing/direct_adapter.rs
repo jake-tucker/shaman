@@ -239,6 +239,7 @@ impl CustomCarrier for DirectH3Carrier {
                 && old.relay == demand.relay
                 && old.foreground == demand.foreground
                 && old.viewing == demand.viewing
+                && old.proactive_standby == demand.proactive_standby
             {
                 return false;
             }

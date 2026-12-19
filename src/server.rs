@@ -4284,10 +4284,20 @@ async fn proxy_remote(
         return pairing_error_response(error.into_pairing_failure());
     }
     *request.uri_mut() = uri;
-    // Local to this proxy. Thin clients report their own device visibility.
-    request
-        .extensions_mut()
-        .insert(crate::pairing::LoopbackViewer(state.relays.subscribe()));
+    // Desktop and TUI attach and resubscribe through this same route.
+    // The tree, catalog and brokered streams can run in the background.
+    if request.method() == axum::http::Method::GET
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/v1/sessions/")
+            .and_then(|tail| tail.strip_suffix("/events"))
+            .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok())
+    {
+        request
+            .extensions_mut()
+            .insert(crate::serving::SessionStream(state.relays.clone()));
+    }
     match crate::serving::proxy_remote(state.serving.redeemer(), &name, request, None).await {
         Ok(response) => response,
         Err(error) => pairing_error_response(error),
