@@ -1,0 +1,819 @@
+<!doctype html>
+<!-- Throwaway navigation study. ?variant=A (view), B (dialog), C (settings) share a mock desktop session. -->
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Shaman · Remote management prototype</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #e3e7ed;
+      color: #191c21;
+      font:
+        14px/1.45 -apple-system,
+        BlinkMacSystemFont,
+        'Segoe UI',
+        sans-serif;
+    }
+    #lab {
+      max-width: 1160px;
+      margin: auto;
+      padding: 8px;
+    }
+    .row,
+    header,
+    footer,
+    .tools,
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .tools,
+    .actions,
+    footer {
+      flex-wrap: wrap;
+    }
+    .tools {
+      justify-content: center;
+      padding: 4px 0 12px;
+      font-size: 13px;
+    }
+    button,
+    select,
+    input,
+    textarea {
+      font: inherit;
+      color: inherit;
+      background: white;
+      border: 1px solid #cdd1d7;
+      border-radius: 6px;
+      padding: 6px 10px;
+      min-width: 0;
+    }
+    button {
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover,
+    .active {
+      background: #dce6f3;
+      color: #14477b;
+    }
+    :focus-visible {
+      outline: 3px solid #3480ce;
+      outline-offset: 1px;
+    }
+    button.plain {
+      border-color: transparent;
+      background: transparent;
+    }
+    button.plain:hover {
+      background: #dadee6;
+    }
+    .primary {
+      background: #22252c;
+      color: white;
+      border-color: #22252c;
+    }
+    .primary:hover {
+      background: #394355;
+      color: white;
+    }
+    #frame {
+      margin: auto;
+      height: 540px;
+      position: relative;
+      overflow: hidden;
+      background: white;
+      border: 1px solid #c2c7ce;
+      border-radius: 11px;
+      box-shadow: 0 5px 18px #1d365115;
+      container-type: inline-size;
+    }
+    #frame.narrow {
+      max-width: 406px;
+    }
+    #host,
+    .split,
+    .desk,
+    .settings {
+      display: flex;
+      height: 100%;
+      min-width: 0;
+    }
+    .desk,
+    aside,
+    .panel,
+    .col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .desk,
+    .grow,
+    .col {
+      flex: 1;
+    }
+    header,
+    footer {
+      background: #eff0f3;
+      padding: 8px 12px;
+      border-bottom: 1px solid #d8dbe0;
+      min-height: 46px;
+    }
+    header b {
+      flex: 1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    aside {
+      width: 233px;
+      background: #eff0f3;
+      border-right: 1px solid #d8dbe0;
+      padding: 9px;
+      gap: 9px;
+      font-size: 13px;
+    }
+    aside button {
+      text-align: left;
+    }
+    aside footer {
+      padding: 6px 0 0;
+      border: 0;
+      border-top: 1px solid #d6d8dd;
+      gap: 2px;
+    }
+    aside footer button {
+      padding: 5px 6px;
+    }
+    small,
+    .sub,
+    p {
+      color: #59626f;
+    }
+    small,
+    .sub {
+      font-size: 12px;
+    }
+    p {
+      margin: 4px 0 13px;
+    }
+    h1,
+    h2,
+    h3 {
+      margin: 0 0 8px;
+      line-height: 1.24;
+    }
+    h1 {
+      font-size: 23px;
+    }
+    h2 {
+      font-size: 18px;
+    }
+    h3 {
+      font-size: 14px;
+      margin-top: 18px;
+    }
+    .content {
+      padding: 20px;
+      overflow: auto;
+      flex: 1;
+      min-height: 0;
+      min-width: 0;
+    }
+    .session {
+      display: flex;
+      flex-direction: column;
+      padding: 20px;
+      gap: 15px;
+      max-width: 900px;
+      width: 100%;
+      margin: auto;
+      height: 100%;
+      overflow: auto;
+    }
+    .prompt {
+      background: #eff0f3;
+      border-radius: 12px;
+      padding: 10px 14px;
+      align-self: end;
+      max-width: 90%;
+    }
+    .composer {
+      background: #eff0f3;
+      border: 1px solid #d4d7de;
+      border-radius: 11px;
+      padding: 10px;
+    }
+    textarea {
+      display: block;
+      width: 100%;
+      height: 65px;
+      resize: none;
+      background: none;
+      border: none;
+      padding: 3px;
+    }
+    .shade {
+      position: absolute;
+      inset: 0;
+      background: #11192750;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 15px;
+    }
+    .panel {
+      max-height: 100%;
+      width: 540px;
+      border: 1px solid #bfc4cc;
+      background: white;
+      border-radius: 11px;
+      box-shadow: 0 12px 38px #0c1e3930;
+      overflow: hidden;
+    }
+    .large {
+      width: 930px;
+      height: 100%;
+    }
+    .settings {
+      min-height: 0;
+      background: #eff0f3;
+    }
+    nav {
+      background: white;
+      padding: 10px;
+      width: 178px;
+      border-right: 1px solid #ddd;
+      overflow: auto;
+    }
+    nav button,
+    .list button {
+      display: block;
+      width: 100%;
+      text-align: left;
+      padding: 9px;
+      border: 0;
+    }
+    nav span {
+      display: block;
+      color: #636975;
+      padding: 8px;
+    }
+    .card {
+      border: 1px solid #dce0e6;
+      background: white;
+      border-radius: 8px;
+      padding: 13px;
+      margin: 8px 0;
+    }
+    .two {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .two button {
+      text-align: left;
+      padding: 14px;
+    }
+    .two span,
+    .list span {
+      display: block;
+      font-weight: 400;
+      margin-top: 3px;
+    }
+    .list button {
+      border-bottom: 1px solid #ddd;
+      border-radius: 0;
+    }
+    .list button {
+      position: relative;
+      padding-right: 22px;
+    }
+    .list button:after {
+      content: '›';
+      position: absolute;
+      right: 8px;
+      top: 28%;
+    }
+    .kicker {
+      color: #185b9a;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .push {
+      margin-left: auto;
+    }
+    .menu {
+      align-self: flex-start;
+      margin-top: 75px;
+      margin-right: auto;
+      width: 295px;
+      padding: 9px;
+      overflow: auto;
+      max-height: 390px;
+    }
+    .menu div {
+      padding: 6px 10px;
+    }
+    .palette {
+      align-self: flex-start;
+      margin-top: 28px;
+      padding: 12px;
+      overflow: auto;
+      max-height: 420px;
+    }
+    #switcher {
+      width: fit-content;
+      margin: 12px auto 6px;
+      background: #192737;
+      color: white;
+      border-radius: 28px;
+      padding: 5px 9px;
+      box-shadow: 0 3px 10px #16264038;
+      position: sticky;
+      bottom: 5px;
+    }
+    #switcher button {
+      background: #33455c;
+      border: none;
+      color: white;
+      border-radius: 20px;
+      font-size: 17px;
+      padding: 4px 11px;
+    }
+    #label {
+      min-width: 145px;
+      text-align: center;
+    }
+    #state {
+      text-align: center;
+      font-size: 12px;
+      color: #424b56;
+    }
+    #drawer {
+      width: 240px;
+      height: 100%;
+      margin-right: auto;
+    }
+    #drawer aside {
+      width: 100%;
+      height: 100%;
+      overflow: auto;
+    }
+    .mobile {
+      display: none;
+    }
+    @container (max-width:680px) {
+      #host > aside,
+      nav,
+      .wide {
+        display: none;
+      }
+      .mobile {
+        display: block;
+      }
+      .content,
+      .session {
+        padding: 13px;
+      }
+      .shade {
+        padding: 7px;
+      }
+      .settings {
+        flex-direction: column;
+      }
+      .settings select {
+        margin: 10px 12px 0;
+      }
+      .two {
+        grid-template-columns: 1fr;
+        gap: 6px;
+      }
+      .two button {
+        padding: 9px;
+      }
+      header {
+        padding: 6px;
+        gap: 3px;
+      }
+      header button {
+        padding: 6px;
+      }
+    }
+  </style>
+  <div id="lab">
+    <div class="tools">
+      <b>Prototype</b>
+      <select id="fixture" aria-label="Starting point">
+        <option>No pairings</option>
+        <option>Remote draft</option>
+      </select>
+      <select id="platform" aria-label="Platform">
+        <option>Windows</option>
+        <option>macOS</option>
+        <option>Linux</option>
+      </select>
+      <button id="size" aria-pressed="false">Narrow</button><button id="reset">Reset</button>
+    </div>
+    <div id="frame"></div>
+    <div class="row" id="switcher">
+      <button aria-label="Previous layout" id="prev">←</button><b id="label"></b
+      ><button aria-label="Next layout" id="next">→</button>
+    </div>
+    <div id="state" aria-live="polite"></div>
+  </div>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      frame = $('frame')
+    let v = new URLSearchParams(location.search).get('variant') || 'A'
+    if (!['A', 'B', 'C'].includes(v)) v = 'A'
+    let remote, draft, page, pop, added, issued, win, origin, caret, backTo
+    const names = { A: 'Dedicated view', B: 'Dialog', C: 'Settings' }
+    const btn = (a, t, c = '') => '<button data-go="' + a + '" class="' + c + '">' + t + '</button>'
+    const sub = (t) => '<span class="sub">' + t + '</span>'
+    const ws = () => (win ? btn('wsl', 'Set up WSL…') : '')
+    const close = () => btn('close', 'Close', 'plain')
+    function reset() {
+      remote = $('fixture').selectedIndex === 1
+      win = $('platform').value === 'Windows'
+      draft = remote ? 'Keep the existing keyboard shortcuts and ' : ''
+      caret = draft.length
+      origin = remote ? 'studio' : 'This machine'
+      added = issued = false
+      page = 'work'
+      pop = ''
+      backTo = 'home'
+      draw()
+    }
+    function cycle(d) {
+      v = 'ABC'[('ABC'.indexOf(v) + d + 3) % 3]
+      try {
+        const u = new URL(location.href)
+        u.searchParams.set('variant', v)
+        history.replaceState(null, '', u)
+      } catch {}
+
+      draw()
+    }
+    function sidebar() {
+      return (
+        '<aside><div class="sub">Shaman</div><div class="card" style="margin:0;padding:6px;color:#636975">⌕　Search by title</div>' +
+        btn('look', 'All workspaces　⌄' + (remote ? '<br>' + sub('Looking into studio') : '')) +
+        '<small>Work</small>' +
+        btn(
+          'work',
+          '<b>' + (remote ? 'Refine the sidebar' : 'Plan the release') + '</b><br>' + sub('work　·　' + origin),
+          page === 'work' ? 'active' : 'plain',
+        ) +
+        '<div class="grow"></div><small>▸　Settled　　 14</small><footer>' +
+        btn('settings', '⚙ Settings', 'plain') +
+        btn('map', 'Network map', 'plain') +
+        (v === 'A' ? btn('home', '▣ Machines', 'plain') : '') +
+        '</footer></aside>'
+      )
+    }
+    function session() {
+      return (
+        '<div class="session"><div class="prompt">' +
+        (remote ? 'How does the sidebar adapt to smaller windows?' : 'What’s left before the release?') +
+        '</div><div><b>Codex</b><p>' +
+        (remote
+          ? 'The right pane closes first. The sidebar folds away when the conversation needs more room.'
+          : 'The release notes are ready. I still need to check the Windows build.') +
+        '</p></div><div class="grow"></div><div class="composer"><textarea id="draft" aria-label="Session draft" placeholder="Type a prompt, run a /command, use a $skill"></textarea><div class="row"><small>Codex　⌄</small><small class="push">Draft · ' +
+        origin +
+        '</small></div></div></div>'
+      )
+    }
+    function machines() {
+      return (
+        '<h3>Paired machines</h3>' +
+        (!remote && !added ? '<p>No paired machines yet.</p>' : '') +
+        (remote
+          ? '<div class="card"><b>studio</b><br>This machine can access studio<br>' +
+            sub('Connected · Operate') +
+            '</div>'
+          : '') +
+        (added
+          ? '<div class="card"><b>loft</b><br>This machine can access loft<br>' +
+            sub('Paired in this demo') +
+            '</div>'
+          : '')
+      )
+    }
+    function scope() {
+      return '<div class="kicker">Managing this machine · atlas</div>'
+    }
+    function relay() {
+      return (
+        '<h3>Relays</h3><div class="card actions"><div class="grow">relay.example<br>' +
+        sub('Login needed') +
+        '</div>' +
+        btn('relay', 'Log in…') +
+        '</div>'
+      )
+    }
+    function home() {
+      const invite = issued ? 'Show phone invite' : 'Invite a phone'
+      const add = added ? 'View loft' : 'Add a machine'
+      const choice =
+        btn('add', add + sub('Use an invite from another machine')) +
+        btn('phone', invite + sub('Give your phone access to atlas'))
+      if (v === 'A')
+        return scope() + '<h1>Machines</h1><div class="two">' + choice + '</div>' + machines() + relay() + ws()
+      if (v === 'B')
+        return (
+          scope() +
+          '<div class="list">' +
+          choice +
+          btn('relay', 'Relays' + sub('relay.example · Login needed')) +
+          ws() +
+          '</div>' +
+          machines()
+        )
+      return (
+        scope() +
+        '<h2>Remote access</h2><div class="card actions"><b class="grow">Remotes</b>' +
+        btn('add', add) +
+        '</div><div class="card actions"><div class="grow"><b>Serving</b><br>' +
+        sub(issued ? 'On' : 'Off') +
+        '</div>' +
+        btn('phone', invite) +
+        '</div>' +
+        machines() +
+        relay() +
+        ws()
+      )
+    }
+    function detail() {
+      let t = {
+        phone: [
+          'Invite a phone',
+          'Your phone will be able to read sessions on atlas. This demo skips identity setup and uses the local network.',
+          btn('issue', 'Turn on serving and show QR', 'primary'),
+        ],
+        qr: [
+          'Phone invite',
+          'Scan from Shaman on your phone to access atlas.',
+          '<div class="card"><b>QR code would appear here</b><p>No live invite was created.</p></div>' +
+            btn('home', 'Done', 'primary'),
+        ],
+        add: [
+          'Add a machine',
+          'Use an invite from loft to access its work from atlas.',
+          btn('verify', 'Use sample invite', 'primary') + '<p>No real invite is needed.</p>',
+        ],
+        verify: [
+          'Confirm loft',
+          'In this demo you’ve checked the identity on loft. Pairing keeps your current session open.',
+          btn('pair', 'Pair with loft', 'primary'),
+        ],
+        paired: [
+          'loft added',
+          'This machine can access loft. Your current session is unchanged.',
+          btn('home', 'Done', 'primary'),
+        ],
+        relay: [
+          'Log in to relay.example',
+          'This login belongs to atlas. Signing in alone gives no one access.',
+          '<div class="card">Browser login would start here. No account is contacted.</div>' +
+            btn('home', 'Done', 'primary'),
+        ],
+        wsl: [
+          'Set up WSL',
+          'Choose a WSL 2 distribution on this Windows machine.',
+          '<div class="card">Ubuntu　·　Ready for setup</div><p>Existing setup sheet starts here.</p>',
+        ],
+        map: [
+          'Network map',
+          'Inspect connections here. This separate view is outside the study.',
+          btn('close', 'Return to session'),
+        ],
+        settings: [
+          'Orchestration',
+          'Serving and paired machines on this machine.',
+          btn('manage', 'Manage machines…'),
+        ],
+      }[page]
+      return (page === 'map' ? '' : scope()) + '<h2>' + t[0] + '</h2><p>' + t[1] + '</p>' + t[2]
+    }
+    function panel() {
+      const settings = page === 'settings' || (v === 'C' && page !== 'wsl' && page !== 'map')
+      const inner = '<div class="content">' + (page === 'home' ? home() : detail()) + '</div>'
+      const back = page !== 'home' && page !== 'settings' && page !== 'map' ? btn('back', '‹ Back', 'plain') : ''
+      const nav =
+        '<nav><span>General</span><span>Providers</span><span>Integrations</span><span>Appearance</span><span>Transcript</span><span>Source control</span>' +
+        btn('orchestration', 'Orchestration', page === 'settings' ? 'active' : '') +
+        (v === 'C' ? btn('home', 'Remote access', page === 'home' ? 'active' : '') : '') +
+        '<span>Experimental</span></nav>'
+      return (
+        '<section class="panel ' +
+        (settings ? 'large' : '') +
+        '" role="dialog" aria-label="Management"><header>' +
+        back +
+        '<b>' +
+        (settings ? 'Settings' : page === 'map' ? 'Network map' : page === 'wsl' ? 'Windows' : 'Manage machines') +
+        '</b>' +
+        close() +
+        '</header>' +
+        (settings
+          ? '<div class="settings">' +
+            nav +
+            '<select class="mobile" aria-label="Settings section" id="section"><option>Orchestration</option>' +
+            (v === 'C' ? '<option ' + (page === 'settings' ? '' : 'selected') + '>Remote access</option>' : '') +
+            '</select>' +
+            inner +
+            '</div>'
+          : inner) +
+        '</section>'
+      )
+    }
+    function popup() {
+      if (pop === 'drawer') return '<div id="drawer">' + sidebar() + '</div>'
+      if (pop === 'look')
+        return (
+          '<div class="panel menu list"><div>Everywhere</div><div>All workspaces ✓</div><hr><small>Look into</small><div>This machine ' +
+          (!remote ? '✓' : '') +
+          '</div>' +
+          (remote ? '<div>studio ✓</div>' : '') +
+          (added ? '<div>loft</div>' : '') +
+          ws() +
+          btn('home', v === 'C' ? 'Remote access settings…' : 'Manage machines…') +
+          btn('dismiss', 'Cancel') +
+          '</div>'
+        )
+      return (
+        '<div class="panel palette list"><input id="search" aria-label="Command palette" placeholder="Search commands">' +
+        btn('home', 'Manage machines') +
+        btn('add', 'Add a machine') +
+        btn('phone', 'Invite a phone') +
+        btn('relay', 'Relays · Log in') +
+        ws() +
+        btn('settings', 'Settings') +
+        btn('map', 'Network map') +
+        btn('dismiss', 'Cancel') +
+        '</div>'
+      )
+    }
+    function draw(focus) {
+      const full = v === 'A' && !['work', 'settings', 'wsl', 'map'].includes(page)
+      const modal = page !== 'work' && !full
+      const title = remote ? 'Refine the sidebar · studio' : 'Plan the release'
+      frame.innerHTML =
+        '<div id="host" ' +
+        (modal || pop ? 'inert' : '') +
+        '>' +
+        sidebar() +
+        '<div class="desk"><header>' +
+        btn('drawer', '☰', 'mobile plain') +
+        '<b>' +
+        (full ? 'Machines · atlas' : title) +
+        '</b>' +
+        (full
+          ? btn('work', remote ? 'Return to studio' : 'Return to session')
+          : v === 'B'
+            ? btn('home', 'Machines…')
+            : '') +
+        btn('palette', win || $('platform').value === 'Linux' ? '❯_' : '⌘', 'plain') +
+        '</header>' +
+        (full
+          ? '<div class="content">' +
+            (page !== 'home' ? btn('back', '‹ Machines', 'plain') : '') +
+            (page === 'home' ? home() : detail()) +
+            '</div>'
+          : session()) +
+        '</div></div>' +
+        (modal ? '<div class="shade" ' + (pop ? 'inert' : '') + '>' + panel() + '</div>' : '') +
+        (pop ? '<div class="shade">' + popup() + '</div>' : '')
+      const cmd = frame.querySelector('[data-go=palette]')
+      cmd.title = 'Command palette · ' + ($('platform').value === 'macOS' ? '⇧⌘P' : 'Ctrl+Shift+P')
+      cmd.setAttribute('aria-label', 'Command palette')
+      frame.querySelector('[data-go=drawer]').setAttribute('aria-label', 'Sidebar')
+      if ($('draft')) {
+        $('draft').value = draft
+        $('draft').oninput = (e) => (draft = e.target.value)
+        $('draft').onblur = (e) => (caret = e.target.selectionStart)
+        $('draft').setSelectionRange(caret, caret)
+      }
+      if ($('search'))
+        $('search').oninput = (e) =>
+          frame.querySelectorAll('.palette button').forEach((b) => {
+            b.style.display =
+              b.dataset.go === 'dismiss' || b.textContent.toLowerCase().includes(e.target.value.toLowerCase())
+                ? ''
+                : 'none'
+          })
+      if ($('section')) $('section').onchange = () => go($('section').selectedIndex ? 'home' : 'orchestration')
+      $('label').textContent = v + ' · ' + names[v]
+      $('state').textContent =
+        origin +
+        ' · ' +
+        (remote ? 1 + Number(added) : Number(added)) +
+        ' paired · Serving ' +
+        (issued ? 'on' : 'off') +
+        ' · Demo only'
+      const root = pop || modal ? frame.lastElementChild : frame
+      const target = focus
+        ? root.querySelector(focus)
+        : pop || modal
+          ? root.querySelector('input,button')
+          : full
+            ? root.querySelector('.content button')
+            : null
+      target?.focus({ preventScroll: true })
+    }
+    function go(a) {
+      if (a === 'dismiss') {
+        let old = pop
+        pop = old === 'look' && frame.clientWidth <= 680 ? 'drawer' : ''
+        draw('[data-go=' + old + ']')
+        return
+      }
+      if (['drawer', 'look', 'palette'].includes(a)) {
+        pop = a
+        draw()
+        return
+      }
+      pop = ''
+      if (a === 'work' || a === 'close') {
+        page = 'work'
+        draw('#draft')
+        return
+      }
+      if (a === 'back') {
+        if (page === 'verify') page = 'add'
+        else if (backTo === 'work') {
+          go('work')
+          return
+        } else page = 'home'
+      } else if (a === 'issue') {
+        issued = true
+        page = 'qr'
+      } else if (a === 'pair') {
+        added = true
+        page = 'paired'
+      } else if (a === 'settings' || a === 'orchestration') {
+        page = 'settings'
+      } else {
+        if (page === 'work') backTo = a === 'wsl' ? 'work' : 'home'
+        if (a === 'home' || a === 'manage') backTo = 'home'
+        page = a === 'manage' ? 'home' : a === 'phone' && issued ? 'qr' : a === 'add' && added ? 'paired' : a
+      }
+      draw()
+    }
+    frame.onclick = (e) => {
+      const b = e.target.closest('button')
+      if (b) go(b.dataset.go)
+      else if (e.target.classList.contains('shade')) go(pop ? 'dismiss' : 'close')
+    }
+    document.addEventListener('keydown', (e) => {
+      const key = e.key
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && key.toLowerCase() === 'p') {
+        e.preventDefault()
+        go(pop === 'palette' ? 'dismiss' : 'palette')
+        return
+      }
+      if (key === 'Escape' && (pop || page !== 'work')) {
+        e.preventDefault()
+        e.stopPropagation()
+        go(pop ? 'dismiss' : ['home', 'settings', 'map'].includes(page) ? 'close' : 'back')
+        return
+      }
+      if (
+        ['ArrowLeft', 'ArrowRight'].includes(key) &&
+        !e.target.matches('input,textarea,select,[contenteditable]')
+      ) {
+        e.preventDefault()
+        cycle(key === 'ArrowLeft' ? -1 : 1)
+        return
+      }
+      if (!frame.contains(e.target)) return
+      const root = frame.lastElementChild
+      if (!root.classList.contains('shade')) return
+      const items = [...root.querySelectorAll('input,button,select')].filter((b) => b.offsetWidth)
+      const i = items.indexOf(e.target)
+      if (key === 'Tab' || (pop && ['ArrowDown', 'ArrowUp'].includes(key))) {
+        e.preventDefault()
+        items[(i + (key === 'ArrowUp' || e.shiftKey ? -1 : 1) + items.length) % items.length].focus()
+      }
+      if (key === 'Enter' && e.target.id === 'search') {
+        e.preventDefault()
+        items[1]?.click()
+      }
+    })
+    $('prev').onclick = () => cycle(-1)
+    $('next').onclick = () => cycle(1)
+    $('size').onclick = () => {
+      $('size').setAttribute('aria-pressed', frame.classList.toggle('narrow'))
+      $('size').classList.toggle('active')
+    }
+    $('reset').onclick = $('fixture').onchange = $('platform').onchange = reset
+    reset()
+  </script>
+</html>
