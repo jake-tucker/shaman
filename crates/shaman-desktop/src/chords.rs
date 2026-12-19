@@ -428,7 +428,9 @@ impl Window {
                 true
             }
             SemanticCommandId::NetworkMapBack => {
-                if self.network_map_open() {
+                if self.network_map_open()
+                    && !self.network_map_search_focused(&crate::network_map::MapTarget::InPlace)
+                {
                     self.network_map_step_back(&crate::network_map::MapTarget::InPlace, tx);
                     true
                 } else {
@@ -436,7 +438,9 @@ impl Window {
                 }
             }
             SemanticCommandId::NetworkMapForward => {
-                if self.network_map_open() {
+                if self.network_map_open()
+                    && !self.network_map_search_focused(&crate::network_map::MapTarget::InPlace)
+                {
                     self.network_map_step_forward(&crate::network_map::MapTarget::InPlace, tx);
                     true
                 } else {

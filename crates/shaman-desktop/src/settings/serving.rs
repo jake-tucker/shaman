@@ -116,6 +116,13 @@ impl ServingView {
         self.next_request_id
     }
 
+    /// Resets cached passive loopback connectivity snapshots (e.g. on server reconnect) so stale
+    /// live claims are never carried across connections.
+    pub(crate) fn reset_passive_connectivity(&mut self) {
+        self.connectivity.clear();
+        self.passive_diagnostics_loaded = false;
+    }
+
     /// Read-only view of the latest passive loopback per-remote connectivity snapshots.
     pub(crate) fn passive_connectivity(&self) -> &HashMap<String, RemoteConnectivitySnapshot> {
         &self.connectivity
@@ -169,6 +176,7 @@ impl Window {
             self.settings.serving.udp_listener = standing.udp_listener;
             self.settings.serving.forwarding_warnings = standing.forwarding_warnings;
         }
+        self.settings.serving.connectivity.clear();
         for snapshot in connectivity {
             self.settings
                 .serving

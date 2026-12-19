@@ -282,12 +282,17 @@ impl Window {
         self.network_map.refresh_snapshot(snapshot);
     }
 
-    /// Reads the passive local loopback serving/connectivity snapshot once if it has not been
-    /// loaded yet during this connection (zero peer/relay dials, discovery, or prompts).
-    fn ensure_passive_connectivity_snapshot(&mut self) {
-        if !self.settings.serving.passive_diagnostics_loaded() {
-            self.read_passive_serving_diagnostics();
-        }
+    /// Reads a fresh passive local loopback serving/connectivity snapshot whenever a network map
+    /// opens (zero peer/relay dials, discovery, or prompts).
+    fn request_passive_connectivity_snapshot(&mut self) {
+        self.read_passive_serving_diagnostics();
+    }
+
+    /// Whether the search input inside `target` currently holds keyboard focus.
+    pub(crate) fn network_map_search_focused(&self, target: &MapTarget) -> bool {
+        self.network_map
+            .window(target)
+            .is_some_and(|m| m.search.focused)
     }
 
     /// Opens the network map in place, preserving the active Outlook, open Session, and return
@@ -353,7 +358,7 @@ impl Window {
             self.close_metrics_quietly();
         }
         self.panes.lend_aside_whatever_the_room();
-        self.ensure_passive_connectivity_snapshot();
+        self.request_passive_connectivity_snapshot();
         self.reconcile_network_map();
         let snapshot = self.network_map.snapshot.clone();
         self.network_map.in_place = Some(NetworkMapWindow::new(&snapshot, selection));
@@ -405,7 +410,7 @@ impl Window {
         source: &MapTarget,
         tx: &mut Tx,
     ) -> Option<String> {
-        self.ensure_passive_connectivity_snapshot();
+        self.request_passive_connectivity_snapshot();
         self.reconcile_network_map();
         let snapshot = self.network_map.snapshot.clone();
         let id = self.network_map.next_window_id;
@@ -461,6 +466,9 @@ impl Window {
         ev: &KeyEvent,
         tx: &mut Tx,
     ) -> bool {
+        if self.network_map_search_focused(target) {
+            return false;
+        }
         match crate::chords::pressed(self.platform, ev) {
             Some(SemanticCommandId::NetworkMapBack) => {
                 self.network_map_step_back(target, tx);

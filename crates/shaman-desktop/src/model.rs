@@ -835,6 +835,8 @@ impl Window {
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();
+            self.settings.serving.reset_passive_connectivity();
+            self.reconcile_network_map();
             self.onboarding.reset_for_connection();
             if self.platform == crate::platform::Platform::Windows {
                 self.model.wsl_mut().server_answered();

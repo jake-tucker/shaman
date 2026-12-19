@@ -225,7 +225,9 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
             alias: "Studio".to_owned(),
         }
     );
-    assert!(asked(&mut replies).is_empty());
+    let asks = asked(&mut replies);
+    assert_eq!(asks.len(), 1);
+    assert_only_passive_local_reads(&asks);
 
     // Closing returns to settings.
     press(&mut rt, view::MAP_CLOSE_KEY);
@@ -239,6 +241,7 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
         tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, peer_btn_key.clone());
     });
     rt.frame(1.0 / 60.0);
+    let _ = asked(&mut replies);
     assert!(
         rt.find(&peer_btn_key).is_some(),
         "peer card must render its Show on network map button"
@@ -256,7 +259,9 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
             peer_id: "peer-studio".to_owned(),
         }
     );
-    assert!(asked(&mut replies).is_empty());
+    let asks = asked(&mut replies);
+    assert_eq!(asks.len(), 1);
+    assert_only_passive_local_reads(&asks);
 }
 
 #[test]
@@ -571,10 +576,9 @@ fn separate_window_keeps_independent_navigation_selection_viewport_and_presentat
         rt.state.network_map.detached_keys(),
         vec![detached_key.clone()]
     );
-    assert!(
-        asked(&mut replies).is_empty(),
-        "opening a second network map window must share local state with zero probes"
-    );
+    let asks = asked(&mut replies);
+    assert_eq!(asks.len(), 1);
+    assert_only_passive_local_reads(&asks);
 
     // Focus selection on in-place window vs mutate detached window independently.
     rt.update(|w, tx| {
@@ -682,6 +686,34 @@ fn separate_window_keeps_independent_navigation_selection_viewport_and_presentat
         }
     );
 
+    // When the map's search field holds focus, Alt+Left / Alt+Right must pass through for word
+    // movement instead of stepping Back/Forward.
+    rt.update(|w, tx| {
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .search
+            .focused = true;
+        assert!(!w.handle_network_map_key(&alt_left, tx));
+        assert!(!w.handle_network_map_key(&alt_right, tx));
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .search
+            .focused = false;
+    });
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::Outgoing {
+            fingerprint: STUDIO_FP.to_owned(),
+            alias: "Studio".to_owned(),
+        }
+    );
+
     // Verify the real `detached_layout` builds cleanly at both wide (>= 720pt) and narrow (< 720pt)
     // widths.
     let kit = theme::styles(rt.state.theme, Form::Dark).kit;
@@ -756,6 +788,81 @@ fn handles_renamed_aliases_and_removal_cleanly() {
     let m = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
     assert_eq!(m.selection, MapSelection::ThisMachine);
     assert!(!m.manual_positions.contains_key(STUDIO_FP));
+}
+
+#[test]
+fn reopening_map_refreshes_passive_snapshot_and_reconnect_clears_stale_connected() {
+    let studio = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
+
+    // First open requests passive loopback diagnostics.
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let asks = asked(&mut replies);
+    assert_eq!(asks.len(), 1);
+    assert_only_passive_local_reads(&asks);
+
+    // Land a passive observation showing Studio connected.
+    let mut connected_obs = RemoteConnectivitySnapshot {
+        remote: "Studio".to_owned(),
+        ..Default::default()
+    };
+    connected_obs.selected_work_path = Some(ServingPathKind::DirectQuic);
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(None, vec![connected_obs]);
+    });
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .unwrap()
+            .connectivity,
+        OutgoingConnectivity::Connected {
+            path_summary: "Direct · QUIC".to_owned()
+        }
+    );
+
+    // Close and reopen: must request a fresh passive loopback snapshot, and an empty fresh
+    // snapshot must clear the previous Connected state back to Idle.
+    press(&mut rt, view::MAP_CLOSE_KEY);
+    let _ = asked(&mut replies);
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let asks = asked(&mut replies);
+    assert_eq!(asks.len(), 1);
+    assert_only_passive_local_reads(&asks);
+
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(None, Vec::new());
+    });
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .unwrap()
+            .connectivity,
+        OutgoingConnectivity::Idle
+    );
+
+    // Reconnecting to the local server resets cached passive connectivity back to Unknown.
+    rt.update(|w, _| {
+        w.settings.serving.reset_passive_connectivity();
+        w.reconcile_network_map();
+    });
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .unwrap()
+            .connectivity,
+        OutgoingConnectivity::Unknown
+    );
 }
 
 #[test]
