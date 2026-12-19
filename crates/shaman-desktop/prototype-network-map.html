@@ -1,0 +1,215 @@
+<!doctype html>
+<!-- Throwaway desktop review. Which of three layouts keeps a handoff legible? Open this file with ?variant=A, B or C. -->
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shaman · Network map prototype</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e9e9e7;color:#232624;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--muted:#626967;--line:#dedfdd;--green:#08785e;--gold:#995108;--blue:#365ccc}
+button,select{font:inherit;color:inherit;background:none;border:0;cursor:pointer;border-radius:6px;padding:5px 9px}
+button:hover,select:hover{background:#e6e8e6}button:focus-visible,select:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+button:disabled{opacity:.4;cursor:default}b,strong{font-weight:600}small,.sub{color:var(--muted);font-size:12px}small{display:block}
+.window{background:#fff;border:1px solid #cecfcf;border-radius:12px;overflow:hidden;max-width:1370px;margin:10px auto 0;box-shadow:0 4px 14px #1418170c}
+header,.flex,.controls,footer,.steps,.switch{display:flex;align-items:center;gap:8px}
+header{padding:10px 15px;background:#f7f7f6;border-bottom:1px solid var(--line);font-size:12px}
+.lights{display:flex;gap:6px;margin-right:14px}.lights i{width:11px;height:11px;border-radius:50%;background:#ff6059}.lights i+i{background:#febc2e}.lights i:last-child{background:#29c840}
+.fill{flex:1}.layout{display:grid;grid-template-columns:156px minmax(0,1fr) 277px;height:550px}
+nav,aside{background:#f8f8f7;padding:16px 12px;border-right:1px solid var(--line)}
+nav div{padding:6px 9px;color:#535955}nav .current{background:#e6e7e5;color:#202320;border-radius:6px;font-weight:600}
+nav h4{margin:18px 9px 5px;font-size:11px;color:var(--muted)}
+aside{border:0;border-left:1px solid var(--line);padding:18px;overflow:auto}
+main{min-height:0;display:flex;flex-direction:column;min-width:0}
+h1,h2,h3,p{margin:0}h1{font-size:21px;letter-spacing:-.6px}h2{font-size:18px;letter-spacing:-.4px}h3{font-size:13px;margin-bottom:6px}
+.intro{padding:16px 18px 12px}.intro .flex{justify-content:space-between}
+select{background:white;border:1px solid var(--line);max-width:48%;font-size:12px}
+.scroll{flex:1;min-height:0;height:437px;overflow:auto;scrollbar-width:thin;overflow-anchor:none}
+.foot{font-size:11px;color:var(--muted);padding:7px 16px;border-top:1px solid var(--line)}
+.eyebrow{color:var(--muted);font-size:10px;font-weight:650;letter-spacing:1px;text-transform:uppercase}
+section{padding:12px 0;border-bottom:1px solid var(--line)}section:last-child{border:0}
+aside p{font-size:12px;margin-top:6px;color:#515955}
+.active{color:var(--green)}.relay{color:var(--gold)}.ready{color:var(--blue)}.muted{color:var(--muted)}
+.tag{display:inline-grid;place-items:center;min-width:21px;height:21px;background:#efefee;border:1px solid #d9dcda;border-radius:5px;font:600 12px ui-monospace,monospace;color:#474e4b}
+.picked .tag,aside .tag{color:white;background:#2b3431;border-color:#2b3431}
+.picked{background:#edf2ff!important;box-shadow:inset 0 0 0 1px #a1b6f7}
+.tree{background:radial-gradient(#e6e8e6 .85px,transparent .9px) 0 0/13px 13px;border-top:1px solid var(--line)}
+.root{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:7px;background:#fcfcfb;border-bottom:1px solid var(--line);padding:8px 17px}
+svg{vertical-align:middle;flex-shrink:0}
+.branch{margin-left:27px;border-left:1.5px solid #a7aeaa;display:flex;align-items:center;padding:4px 12px 4px 16px;position:relative}
+.branch:before{content:"";position:absolute;left:0;top:50%;width:16px;border-top:1.5px solid #a7aeaa}
+.branch:last-child{border-color:transparent}.branch:last-child:before{height:50%;top:0;left:-1.5px;border-left:1.5px solid #a7aeaa;border-top:0;border-bottom:1.5px solid #a7aeaa}
+.node{width:29%;min-width:102px;background:white;border:1px solid #cdd2ce;border-radius:8px;padding:8px 10px;box-shadow:0 1px 2px #00000008}
+.lanes{flex:1;min-width:0}.lane{position:relative;display:flex;align-items:center;width:100%;padding:4px 7px;gap:7px;min-height:46px;text-align:left}
+.lane+.lane{margin-top:2px}.track{flex:1;text-align:center;font-size:12px;min-width:0}
+.rail{display:flex;gap:5px;align-items:center;justify-content:center;font-weight:600;white-space:nowrap}
+.rail:before,.rail:after{content:"";height:2px;background:currentColor;flex:1;min-width:5px}
+.off:after,.off:before{height:0;border-top:1px dashed;background:none}
+.track small{font-size:11px}.arrow{font-size:17px}
+.tableHead,.row{display:grid;grid-template-columns:1.2fr .36fr 1fr 1fr;align-items:center;text-align:left;gap:8px;width:100%;padding:9px 14px}
+.tableHead,.axis{position:sticky;top:0;background:#f5f6f5;z-index:1;font-size:11px;color:#585e5a;font-weight:600}
+.row{border-radius:0;border-bottom:1px solid #eee;font-size:12px;min-height:48px}
+.timeline,.axis{display:grid;grid-template-columns:1.22fr repeat(3,1fr);gap:4px;width:100%;padding:7px 11px;text-align:left;align-items:center;font-size:12px}
+.axis{font-size:11px}.cell{height:45px;padding:5px;border-radius:4px;background:#e3f4ec;border-top:3px solid;font-size:11px}
+.cell.relay{background:#fff1dc}.cell.muted{background:#eee}.cell small{font-size:10px;line-height:1.2}
+.now{box-shadow:0 0 0 1.5px #323c38}.later{color:#939996;text-align:center;background:#f5f6f5;border:0}
+.controls{padding:10px 15px;border-top:1px solid var(--line);background:#fafaf9;flex-wrap:wrap}
+.steps{gap:2px;background:#eee;padding:2px;border-radius:7px;font-size:12px}
+.steps [aria-pressed=true]{background:white;box-shadow:0 1px 3px #0002;font-weight:600}
+.play{color:white;background:#28302e;min-width:84px}.play:hover{background:#414c48}
+footer{justify-content:center;padding:12px 0 16px;position:sticky;bottom:0;z-index:4;pointer-events:none}
+.switch{pointer-events:auto;background:#242825;color:white;padding:5px 9px;border-radius:30px;box-shadow:0 4px 12px #0003}
+.switch button{font-size:19px;padding:1px 10px}.switch button:hover{background:#444}.switch b{min-width:140px;text-align:center}
+@media(max-width:1050px){nav{display:none}.layout{grid-template-columns:minmax(0,1fr) 242px}aside{padding:14px}.window{margin:0}.node{padding:7px}.branch{margin-left:19px;padding-right:8px}.timeline,.axis{padding:6px}}
+@media(max-width:800px){.wide{display:none}.layout{grid-template-columns:minmax(0,1fr) 218px}.intro{padding:14px 12px}.timeline,.row,.lane,.node{font-size:12px}.cell{padding:4px 2px}.controls{gap:5px;padding:8px}.node small{font-size:11px}}
+@media(max-width:665px){.layout{display:block;height:auto}aside{border-left:0;border-top:1px solid var(--line)}.scroll{flex:none;height:340px}.branch{margin-left:8px;padding-left:8px}.branch:before{width:8px}.node{min-width:80px}.track,.track small,.row,.timeline,.cell{font-size:10px}.lane{gap:3px;padding:3px}.rail{white-space:normal}.tableHead,.row{padding:6px;gap:4px}.lights{display:none}.intro .sub{font-size:11px}.timeline{grid-template-columns:1.1fr repeat(3,1fr)}.cell{height:52px}}
+</style>
+<div class="window">
+<header><span class="lights"><i></i><i></i><i></i></span><b>Shaman</b><span class="muted"> / Settings / Network map</span><span class="fill"></span><span class="muted">Prototype · fictional data</span></header>
+<div class="layout">
+<nav><div><b>Settings</b></div><h4>Preferences</h4><div>General</div><div>Appearance</div><div>Providers</div><h4>This machine</h4><div>Remotes</div><div>Peers</div><div>Relays</div><div class="current">Network map</div></nav>
+<main><div class="intro"><div class="flex"><h1>Network map</h1><select id="jump" aria-label="Find a machine or connection"></select></div><div id="summary" class="sub"></div></div>
+<div class="scroll" id="view"></div><div class="foot" id="legend"></div></main>
+<aside id="detail"></aside></div>
+<div class="controls"><button class="play" id="play">▶ Replay</button><div class="steps" id="steps"></div><span class="fill"></span>
+<label class="sub"><input type="checkbox" id="partial"> Missing evidence</label>
+<div class="steps"><button id="small">Small</button><button id="large">Crowded</button></div></div>
+</div>
+<footer><div class="switch"><button id="prev" aria-label="Previous layout">←</button><b id="variant"></b><button id="next" aria-label="Next layout">→</button></div></footer>
+<script>
+const el=id=>document.getElementById(id)
+const names=['A · Branches','B · Connections','C · Timeline']
+let layout=Math.max(0,['A','B','C'].indexOf(new URLSearchParams(location.search).get('variant')))
+let selected='A',step=0,crowded=false,timer
+const monitor='<svg width="19" height="19" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.5" fill="none"><rect x="2" y="3" width="16" height="11" rx="2"/><path d="M10 14v3m-4 0h8"/></svg>'
+const extra='Maple Olive Cedar Larch Birch Ash Juniper Willow Spruce Aspen Linden Elm Beech Oak Fir Walnut Redwood Alder Pine Cypress'.split(' ')
+function data(t){
+  const gap=el('partial').checked
+  const list=[
+    ['Studio','A',t===1?'relay':'direct',gap?'Unknown':t===1?'None':'Relay ready','2 connected'],
+    ['Studio','B','direct',gap?'Unknown':'None','2 connected'],
+    ['Studio','–','idle','—','2 connected',true],
+    ['Field','C','direct','Unknown','Tailscale peer · DERP'],
+    ['Loft','D','relay','Unknown','Local discovery'],
+    ['Pocket','E','open','None','Access paused',true],
+    ['Forge',t?'G':'F',t?'tcp':'direct','None',t?'New · F closed':'Connected'],
+    ['Archive','–','idle','—','Paired']
+  ]
+  if(crowded)extra.forEach((name,i)=>list.push([name,String(i+1),['direct','relay','idle','tcp'][i%4],['Relay ready','Unknown','—','None'][i%4],['Connected','Connected','Paired','Connected'][i%4],i%5===0 && i%4!==1]))
+  return list.map(([name,id,path,backup,note,incoming])=>({
+    name,id,path,backup,note,incoming,key:name==='Forge'?'forge':id==='–'?name:id,
+    label:{direct:'Direct QUIC',relay:'Shaman relay',tcp:'Direct TCP',idle:'Idle',open:'Open · quiet'}[path],
+    color:path==='relay'?'relay':path==='direct'||path==='tcp'?'active':'muted',
+    direction:incoming?name+' → Mac':'Mac → '+name
+  }))
+}
+const ready=r=>r.backup==='Relay ready'?'ready':'muted'
+const badge=r=>`<span class="tag" style="justify-self:start">${r.path==='idle'?'–':r.id}</span>`
+const choice=r=>`data-key="${r.key}" aria-pressed="${selected===r.key}" aria-label="${r.direction}, ${r.id}, ${r.label}, backup ${r.backup}"`
+const mark=r=>selected===r.key?'picked':''
+const note=r=>r.name==='Studio'?(r.incoming?'Reverse pairing':r.key==='B'?'Second connection':el('partial').checked&&step!==1?'1 backup across A + B':step===1?'1 direct · 1 relay':'2 direct'):r.note
+function branches(rows){
+  return `<div class="root">${monitor}<b>Mac</b><small>This machine</small><span class="fill"></span><small>Pairings</small></div>`+
+  [...new Set(rows.map(r=>r.name))].map(name=>{
+    const group=rows.filter(r=>r.name===name)
+    return `<div class="branch"><div class="lanes">${group.map(r=>`<button ${choice(r)} class="lane ${mark(r)}">
+    ${badge(r)}<span class="arrow">${r.incoming?'←':''}</span>
+    <span class="track"><span class="rail ${r.color} ${['idle','open'].includes(r.path)?'off':''}">${r.label}${r.path==='relay'?' · QUIC':''}</span>
+    <small class="${ready(r)}">${r.path==='idle'?'Paired':r.backup==='Relay ready'?'◌ Relay backup ready':'Backup · '+r.backup}</small></span>
+    <span class="arrow">${r.incoming?'':'→'}</span></button>`).join('')}</div>
+    <div class="node" style="align-self:stretch;display:grid;align-content:center"><b>${name}</b><small>${note(group[0])}</small></div></div>`
+  }).join('')
+}
+function connections(rows){
+  return '<div class="tableHead"><span>Pairing</span><span>ID</span><span>Carrying work</span><span>Backup</span></div>'+
+  rows.map(r=>`<button class="row ${mark(r)}" ${choice(r)}><span><b>${r.direction}</b><small>${note(r)}</small></span>${badge(r)}
+  <strong class="${r.color}">${r.label}${r.path==='relay'?'<small>QUIC</small>':''}</strong><span class="${ready(r)}">${r.backup}</span></button>`).join('')
+}
+function timeline(rows){
+  const history=[0,1,2].map(data)
+  return `<div class="axis"><span>Pairing</span>${['Start','+4 s','+8 s'].map((s,i)=>`<span>${s} ${step===i?'· now':''}</span>`).join('')}</div>`+
+  rows.map((r,i)=>`<button ${choice(r)} class="timeline ${mark(r)}"><span><b>${r.direction}</b><small>${note(r)}</small></span>${history.map((snapshot,j)=>{
+    const x=snapshot[i]
+    if(j>step)return '<span class="cell later">···</span>'
+    return `<span class="cell ${x.color} ${step===j?'now':''}"><b>${x.id} · ${x.path==='relay'?'Relay':x.path==='direct'?'Direct':x.label}</b>
+    <small class="${ready(x)}">${x.backup==='None'?'No backup':x.backup==='Unknown'?'Backup ?':x.backup}</small></span>`
+  }).join('')}</button>`).join('')
+}
+function inspect(r){
+  const studio=r.name==='Studio',idle=r.path==='idle',gap=el('partial').checked
+  const facts={
+    A:['Both ends validated the Shaman relay for A.','The relay took over on A. The old direct path lost validation.','A returned to direct after the relay handoff. Both ends validated the relay again.'][step],
+    B:'B has its own direct path, independent of A.',
+    Studio:'Studio paired back separately. Its access to Mac is independent.',
+    C:'Tailscale reported DERP for the matched peer 2 s ago. How it carried this flow is unknown. Shaman used no relay.',
+    D:'Mac saw a local announcement 3 s ago. That does not establish a shared LAN. Work uses the Shaman relay.',
+    E:'Mac paused access. The connection remains open with no session work.',
+    forge:step?'F closed. A fresh TCP connection G restored the subscription.':'F is carrying work. No other path is ready on F.',
+    Archive:'Still paired. No connection is open.'
+  }
+  return `<div class="eyebrow">${r.incoming?'Peer':'Remote'} · ${r.name}</div>
+  <h2 class="flex">${r.direction} ${idle?'':badge(r)}</h2>
+  <small>${r.key==='E'?'Access paused':r.incoming?'Observe access':'Last known access · Operate'}</small>
+  <section><h3>${idle?'Paired · idle':r.path==='open'?'Open · no work':'Carrying work'}</h3>
+  ${idle?'':`<b class="${r.color}">${r.path==='relay'?'Shaman relay · QUIC':r.path==='open'?'Direct QUIC':r.label}</b>
+  <small>${r.path==='tcp'?(r.key==='forge'?'HTTP/2 · new connection':'HTTP/2'):r.key==='A'&&step?'HTTP/3 · same connection':'HTTP/3'}</small>`}
+  ${r.path==='relay'?'<p>Mac to relay · UDP<br>Far leg · unknown</p>':''}
+  ${r.key==='C'?'<p><b>Tailscale peer · DERP</b></p>':''}
+  ${r.key==='D'?'<p><b>Local discovery</b></p>':''}
+  <p>${studio&&!idle&&gap?(r.key==='A'&&step?'Same connection. ':'')+'Mac lacks backup details for this connection.':facts[r.key]|| (idle?'No open connection.':'Observed by Mac.')}</p></section>
+  ${idle?'':`<section><h3>Validated backup</h3><b class="${ready(r)}">${r.backup==='Relay ready'?'Shaman relay · ready':r.backup}</b>
+  <p>${studio&&gap?(step===1?'No current readiness report.':'One relay backup is ready across A and B. Owner unknown.'):r.backup==='Unknown'?'No current readiness report.':r.backup==='None'?'No path is ready to take over on '+r.id+'.':'Can take over on '+r.id+' without reconnecting.'}</p></section>`}
+  ${r.incoming?'':`<section><h3>Offered ways</h3><small>Direct · TCP and QUIC<br>Shaman relay</small><p>${studio&&step===1?'Trying direct again. ':r.key==='B'?'Relay check passed '+(12+step*4)+' s ago. ':''}An offer gives Mac somewhere to try.</p></section>`}
+  ${studio&&!idle?`<section><h3>Mac → Studio</h3><small>${step===1?'1 direct · 1 relayed':'2 direct'} · ${gap?(step===1?'backup unknown':'1 backup, owner unknown'):step===1?'0 ready':'1 backup ready'}</small></section>`:''}`
+}
+function render(reveal=false){
+  const rows=data(step),view=el('view'),scroll=view.scrollTop
+  if(!rows.some(r=>r.key===selected))selected='A'
+  const current=rows.find(r=>r.key===selected)
+  el('jump').innerHTML=rows.map(r=>`<option value="${r.key}">${r.name} · ${r.path==='idle'?'Idle':r.id}</option>`).join('')
+  el('jump').value=selected
+  el('summary').textContent='From Mac · '+new Set(rows.map(r=>r.name)).size+' paired devices · '+rows.filter(r=>r.path!=='idle').length+' open connections'
+  view.className='scroll '+(layout===0?'tree':'')
+  view.innerHTML=[branches,connections,timeline][layout](rows)
+  el('detail').innerHTML=inspect(current)
+  el('variant').textContent=names[layout]
+  el('legend').textContent=['Arrows show pairing direction · Letters and numbers identify connections','Arrows show pairing direction · ID follows the connection','Same ID means same connection · Direct and relay use QUIC unless marked TCP'][layout]
+  el('steps').innerHTML=['Start','+4 s','+8 s'].map((s,i)=>`<button data-time="${i}" aria-pressed="${step===i}">${s}</button>`).join('')
+  el('play').textContent=timer?'Ⅱ Pause':step===1?'▶ Resume':'▶ Replay'
+  el('small').setAttribute('aria-pressed',!crowded)
+  el('large').setAttribute('aria-pressed',crowded)
+  view.scrollTop=scroll
+  const item=view.querySelector('.picked'),box=item.getBoundingClientRect(),frame=view.getBoundingClientRect()
+  if(reveal&&(box.top<frame.top+42||box.bottom>frame.bottom))view.scrollTop+=box.top-frame.top-140
+}
+function cycle(n){
+  layout=(layout+n+3)%3
+  try{const url=new URL(location.href);url.searchParams.set('variant','ABC'[layout]);history.replaceState(null,'',url)}catch{}
+  render(true)
+}
+el('prev').onclick=()=>cycle(-1)
+el('next').onclick=()=>cycle(1)
+document.addEventListener('keydown',e=>{
+  if(e.target.closest('input,textarea,select,[contenteditable]')||e.metaKey||e.altKey||e.ctrlKey)return
+  if(['ArrowRight','ArrowLeft'].includes(e.key)){e.preventDefault();cycle(e.key==='ArrowRight'?1:-1)}
+})
+el('jump').onchange=e=>{selected=e.target.value;el('detail').scrollTop=0;render(true)}
+el('view').onclick=e=>{
+  const b=e.target.closest('button')
+  if(!b)return
+  selected=b.dataset.key
+  el('detail').scrollTop=0
+  render()
+  el('view').querySelector('.picked').focus({preventScroll:true})
+}
+el('partial').onchange=()=>render()
+el('small').onclick=()=>{crowded=false;render(true)}
+el('large').onclick=()=>{crowded=true;render(true)}
+function pause(){clearInterval(timer);timer=null}
+el('steps').onclick=e=>{if(e.target.dataset.time){pause();step=+e.target.dataset.time;render()}}
+el('play').onclick=()=>{
+  if(timer)pause()
+  else{
+    if(step===2)step=0
+    timer=setInterval(()=>{if(++step===2)pause();render()},4000)
+  }
+  render()
+}
+render()
+</script></html>
