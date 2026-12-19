@@ -2647,6 +2647,22 @@ pub(crate) const SCENES: &[Scene] = &[
     ("wsl-sheet-handoff", |w| {
         pose_wsl_sheet_handoff(w);
     }),
+    // Desktop network map in Graph presentation with bidirectional pairing, paused connected peer, and idle remote.
+    ("network-map", |w| {
+        pose_network_map_scene(w, crate::network_map::model::MapPresentation::Graph);
+    }),
+    // Desktop network map in equivalent searchable List presentation.
+    ("network-map-list", |w| {
+        pose_network_map_scene(w, crate::network_map::model::MapPresentation::List);
+    }),
+    // Desktop network map with complete evidence and zero pairings.
+    ("network-map-empty", |w| {
+        pose_network_map_empty(w);
+    }),
+    // Desktop network map when local pairing evidence is unavailable.
+    ("network-map-unavailable", |w| {
+        pose_network_map_unavailable(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6194,4 +6210,100 @@ fn pose_wsl_sheet_handoff(w: &mut Window) {
         },
     });
     w.model.wsl_mut().hear(wsl_scene_snapshot(vec![completed]));
+}
+
+fn pose_network_map_scene(
+    w: &mut Window,
+    presentation: crate::network_map::model::MapPresentation,
+) {
+    use shaman_protocol::{
+        Peer, PeerActivePath, PeerGrant, PeerGrantPreset, PostureCeiling, Remote, RemoteStatus,
+        ServingPathKind, StatedGrant, Way,
+    };
+
+    attached(w, Platform::current());
+    let mut studio = Remote {
+        name: "Studio".to_owned(),
+        fingerprint: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000".to_owned(),
+        ways: vec![
+            Way::Direct("192.168.1.40:7443".parse().unwrap()),
+            Way::Relay("relay.shaman.example".to_owned()),
+        ],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+    };
+    studio.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+    let pocket_peer = Peer {
+        id: "peer-pocket".to_owned(),
+        fingerprint: "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned(),
+        name: "Pocket".to_owned(),
+        behind: false,
+        connected: true,
+        active_paths: vec![PeerActivePath::new(ServingPathKind::DirectQuic, 1)],
+        paired_at: None,
+        last_seen_at: None,
+        grant: StatedGrant::from(PeerGrant::new([], PostureCeiling::Routine)),
+        identity: None,
+    };
+    let studio_peer = Peer {
+        id: "peer-studio".to_owned(),
+        fingerprint: studio.fingerprint.clone(),
+        name: "studio.local".to_owned(),
+        behind: false,
+        connected: false,
+        active_paths: Vec::new(),
+        paired_at: None,
+        last_seen_at: None,
+        grant: StatedGrant::from(PeerGrantPreset::Operate.grant()),
+        identity: None,
+    };
+    let offline = Remote {
+        name: "Archive".to_owned(),
+        fingerprint: "9999888877776666555544443333222211110000ffffeeddccbbaa9988776655".to_owned(),
+        ways: vec![Way::Hostname {
+            host: "archive.local".to_owned(),
+            port: 7443,
+        }],
+        status: RemoteStatus::Unavailable,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+    };
+
+    w.model
+        .know_own_fingerprint("0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff");
+    fixtures::remotes(w, vec![studio.clone(), offline]);
+    fixtures::peers(w, vec![studio_peer, pocket_peer]);
+    w.panes.lend_aside_whatever_the_room();
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::Outgoing {
+            fingerprint: studio.fingerprint,
+            alias: studio.name,
+        },
+        presentation,
+    );
+}
+
+fn pose_network_map_empty(w: &mut Window) {
+    attached(w, Platform::current());
+    fixtures::remotes(w, Vec::new());
+    fixtures::peers(w, Vec::new());
+    w.panes.lend_aside_whatever_the_room();
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::ThisMachine,
+        crate::network_map::model::MapPresentation::Graph,
+    );
+}
+
+fn pose_network_map_unavailable(w: &mut Window) {
+    attached(w, Platform::current());
+    w.panes.lend_aside_whatever_the_room();
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::ThisMachine,
+        crate::network_map::model::MapPresentation::Graph,
+    );
 }

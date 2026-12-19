@@ -54,6 +54,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::SidebarScopeChoose,
     SemanticCommandId::MetricsShow,
     SemanticCommandId::IssuesToggle,
+    SemanticCommandId::NetworkMapOpen,
     SemanticCommandId::TranscriptFocus,
     SemanticCommandId::TranscriptFoldsToggle,
     SemanticCommandId::TranscriptGroupsToggle,
@@ -1388,6 +1389,26 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: Some(WindowChord::everywhere(
             Chord::primary('i').with(Modifiers::SHIFT),
         )),
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::NetworkMapOpen,
+        over_issues: OverIssues::Leaves,
+        title: "Open network map",
+        reach: SemanticReach::Client,
+        description: "Inspect this machine's pairings in the network map",
+        only: Some(ClientKind::Desktop),
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::View).search_aliases(&[
+                "connections",
+                "topology",
+                "pairings",
+                "graph",
+                "network",
+            ]),
+        ),
+        slash: None,
+        terminal: None,
+        window: None,
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::LandingIssueDetach,

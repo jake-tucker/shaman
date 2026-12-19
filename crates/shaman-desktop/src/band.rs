@@ -250,6 +250,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls, layer: &mut V
     );
     if !window.metrics.is_open()
         && !window.issues_open()
+        && !window.network_map_open()
         && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
     {
         toolbar = toolbar.trailing(row().key("band-context").child(pill).on_layout(

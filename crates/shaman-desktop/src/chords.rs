@@ -227,7 +227,10 @@ impl Window {
             }
             return true;
         }
-        if self.handle_metrics_key(ev, tx) || self.handle_issues_key(ev, tx) {
+        if self.handle_metrics_key(ev, tx)
+            || self.handle_issues_key(ev, tx)
+            || self.handle_network_map_key(ev, tx)
+        {
             return true;
         }
         if matches!(self.server, ServerStanding::Attached)
@@ -414,6 +417,14 @@ impl Window {
         match id {
             SemanticCommandId::IssuesToggle => {
                 self.toggle_issues(tx);
+                true
+            }
+            SemanticCommandId::NetworkMapOpen => {
+                if self.network_map_open() {
+                    self.close_network_map(tx);
+                } else {
+                    self.open_network_map(tx);
+                }
                 true
             }
             SemanticCommandId::LandingIssueDetach => {

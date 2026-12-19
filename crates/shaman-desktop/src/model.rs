@@ -828,6 +828,10 @@ impl Window {
         let before_origins = self.catalog_origins();
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
+        let map_evidence_changed = matches!(
+            event,
+            ManagedEvent::Remotes(_) | ManagedEvent::Peers(_) | ManagedEvent::OwnFingerprint(_)
+        );
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();
@@ -904,6 +908,9 @@ impl Window {
         }
         if peers_told {
             self.peers_told(tx);
+        }
+        if map_evidence_changed {
+            self.reconcile_network_map();
         }
         asks
     }

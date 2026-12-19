@@ -445,8 +445,25 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             )
             .label(format!("Remove {}…", peer.name)),
         );
+    let peer_id_for_map = peer.id.clone();
+    let show_on_map_btn = reached(
+        Button::new("Show on network map")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |window: &mut Window, tx: &mut Tx| {
+                window.open_network_map_for_peer(&peer_id_for_map, tx);
+            })
+            .build(kit)
+            .key(key("show-on-map")),
+    )
+    .label(format!("Show {} on network map", peer.name));
+
     let head = if stacked {
-        col().w_full().gap(8.0).child(title).child(actions)
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(title)
+            .child(actions.child(show_on_map_btn))
     } else {
         row()
             .w_full()
@@ -454,7 +471,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
             .gap(12.0)
             .center_y()
             .child(title)
-            .child(actions)
+            .child(actions.child(show_on_map_btn))
     };
 
     let mut facts = row()

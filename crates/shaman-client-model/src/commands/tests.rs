@@ -552,6 +552,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::SidebarScopeChoose, CommandGroup::View),
         (SemanticCommandId::MetricsShow, CommandGroup::View),
         (SemanticCommandId::IssuesToggle, CommandGroup::View),
+        (SemanticCommandId::NetworkMapOpen, CommandGroup::View),
         (SemanticCommandId::TranscriptFocus, CommandGroup::View),
         (SemanticCommandId::TranscriptFoldsToggle, CommandGroup::View),
         (
@@ -766,6 +767,7 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::VisualCopySource,
         SemanticCommandId::VisualCopyImage,
         SemanticCommandId::VisualSavePng,
+        SemanticCommandId::NetworkMapOpen,
     ]
     .into_iter()
     .collect();

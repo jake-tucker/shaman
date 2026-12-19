@@ -91,7 +91,7 @@ pub(crate) struct ServingView {
     /// Passive per-remote connectivity snapshots (selected work path,
     /// overlapping connections, validated backup, attempts, check age,
     /// repeated fallback diagnostics, and bounded redacted history).
-    connectivity: HashMap<String, RemoteConnectivitySnapshot>,
+    pub(crate) connectivity: HashMap<String, RemoteConnectivitySnapshot>,
     /// Optional local-network permission override for browsing discovery
     /// presentation (defaults to live browsing for non-revoked remotes).
     browsing_discovery: Option<BrowsingDiscoveryState>,
@@ -533,6 +533,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
 
     let name_for_check = remote.name.clone();
     let name_for_details = remote.name.clone();
+    let name_for_map = remote.name.clone();
     let expanded = view.expanded_remote.as_deref() == Some(remote.name.as_str());
 
     let check_button = if checking {
@@ -558,6 +559,15 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .build(kit)
         .key(remote_part_key(&remote.name, "details-toggle"));
 
+    let show_on_map_button = Button::new("Show on network map")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |window: &mut Window, tx: &mut Tx| {
+            window.open_network_map_for_remote(&name_for_map, tx);
+        })
+        .build(kit)
+        .key(remote_part_key(&remote.name, "show-on-map"));
+
     let header = row()
         .w_full()
         .min_w(0.0)
@@ -571,6 +581,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+        .child(show_on_map_button)
         .child(details_button)
         .child(check_button);
 

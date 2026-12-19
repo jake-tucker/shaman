@@ -261,6 +261,7 @@ impl Window {
         if self.issues_open() {
             return;
         }
+        self.close_network_map_quietly();
         self.open_issues_quietly();
         if self.panes.sidebar.is_open() {
             self.issues.fields.search.focused = true;

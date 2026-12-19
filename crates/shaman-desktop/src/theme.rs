@@ -617,6 +617,17 @@ fn contrast(a: Color, b: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// A derived kit for the network map's `NodeGraph` so built-in midpoint labels sit on an opaque
+/// backing over wires while staying inside the active theme.
+pub(crate) fn network_map_kit(kit: &Kit) -> Kit {
+    let mut graph_kit = kit.clone();
+    graph_kit.c.layer_02 = kit.c.bg_base;
+    graph_kit.c.border_strong = kit.c.text_faint;
+    graph_kit.c.border_muted = kit.c.text_faint.alpha(0.4);
+    graph_kit.c.text_muted = kit.c.text_base;
+    graph_kit
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use rune::color::hex;

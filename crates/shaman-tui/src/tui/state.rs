@@ -11759,7 +11759,8 @@ impl Application {
             | SemanticCommandId::UpdateApply
             | SemanticCommandId::UpdateApplyCancel
             | SemanticCommandId::UpdateCopyCommand
-            | SemanticCommandId::UpdateCopyReleaseUrl => Ok(ApplicationTransition::Continue),
+            | SemanticCommandId::UpdateCopyReleaseUrl
+            | SemanticCommandId::NetworkMapOpen => Ok(ApplicationTransition::Continue),
             SemanticCommandId::WslOpen => Ok(self.invoke_wsl_open()),
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {

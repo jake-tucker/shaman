@@ -702,6 +702,7 @@ impl Window {
     /// the Server for both the Usage Metrics report and the Insights + Workspaces reports.
     pub(crate) fn open_metrics(&mut self) {
         self.close_issues_quietly();
+        self.close_network_map_quietly();
         self.metrics.open = true;
         self.metrics.lens = MetricsLens::Spending;
         self.metrics.forget_usage();

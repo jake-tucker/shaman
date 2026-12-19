@@ -578,10 +578,14 @@ const OUTLIVES_ITS_WINDOW: [&str; 7] = [
     "hide",
 ];
 
-/// Whether token `index` in `tokens` is an explicit UFCS `Preview::on_close` call.
+/// Whether token `index` in `tokens` is an explicit UFCS `Preview::on_close` or
+/// `SharedWindowSpec::on_close` call (secondary shared windows never outlive the primary window).
 fn is_preview_on_close(tokens: &[(usize, Token)], index: usize) -> bool {
     index >= 3
-        && matches!(&tokens[index - 3].1, Token::Ident(name) if name == "Preview")
+        && matches!(
+            &tokens[index - 3].1,
+            Token::Ident(name) if name == "Preview" || name == "SharedWindowSpec"
+        )
         && tokens[index - 2].1 == Token::Punct(':')
         && tokens[index - 1].1 == Token::Punct(':')
         && matches!(&tokens[index].1, Token::Ident(name) if name == "on_close")

@@ -1,0 +1,454 @@
+//! Dedicated desktop network map view (`#1277`): shows this machine's pairings in Rune Kit's
+//! `NodeGraph` and an equivalent searchable list, in place or in separate windows.
+//!
+//! Reads only existing local state from `ClientModel` (known Remotes, enrolled Peers, active
+//! Outlook, and any already-recorded passive observations) without initiating discovery, prompts,
+//! probes, or dials.
+
+pub(crate) mod model;
+#[cfg(test)]
+mod tests;
+pub(crate) mod view;
+
+use std::collections::BTreeMap;
+
+use rune::{Cx, El, Icon, Key, KeyEvent, SharedWindowSpec, Tx, col, el, row};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
+use shaman_client_model::keys::KeySurface;
+
+use crate::theme;
+use crate::window::Window;
+
+use model::{MapSelection, NetworkMapSnapshot, NetworkMapWindow};
+
+/// Element key for the Sidebar footer's network map toggle button.
+pub(crate) const NETWORK_MAP_BUTTON_KEY: &str = "sidebar-network-map";
+
+/// Network topology icon drawn in the Sidebar footer beside Issues (1pt stroke).
+pub(crate) static NETWORK_MAP_ICON: Icon = Icon {
+    name: "shaman-network-map",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="3.25" cy="4" r="1.5" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="12.75" cy="4" r="1.5" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="12.75" cy="12" r="1.5" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M6.4 6.7 4.4 5.1M9.6 6.7l2-1.6M9.6 9.3l2 1.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
+};
+
+/// Which network map instance a UI interaction targets.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MapTarget {
+    /// The in-place network map hosted in the main window's work area.
+    InPlace,
+    /// A detached secondary window keyed by its Rune `SharedWindowSpec` key.
+    Detached(String),
+}
+
+/// Where closing the in-place network map should return the user and keyboard focus.
+#[derive(Clone, Debug)]
+struct ReturnTarget {
+    surface: Option<KeySurface>,
+    reopen_settings: bool,
+}
+
+/// Host state held on `Window` for the in-place network map and any detached network map windows.
+///
+/// All open map windows share one `NetworkMapSnapshot` derived from `Window::model`'s existing
+/// local state, while each window owns its own selection, presentation, search, filters,
+/// Back/Forward history, viewport, and manual node positions.
+pub(crate) struct NetworkMapHost {
+    in_place: Option<NetworkMapWindow>,
+    detached: BTreeMap<String, NetworkMapWindow>,
+    next_window_id: u64,
+    return_to: Option<ReturnTarget>,
+    snapshot: NetworkMapSnapshot,
+}
+
+impl Default for NetworkMapHost {
+    fn default() -> Self {
+        Self {
+            in_place: None,
+            detached: BTreeMap::new(),
+            next_window_id: 1,
+            return_to: None,
+            snapshot: NetworkMapSnapshot::from_parts(
+                None,
+                None,
+                &[],
+                &[],
+                &std::collections::HashMap::new(),
+                model::EvidenceStanding::Unavailable,
+            ),
+        }
+    }
+}
+
+impl NetworkMapHost {
+    pub(crate) fn is_open_in_place(&self) -> bool {
+        self.in_place.is_some()
+    }
+
+    pub(crate) fn snapshot(&self) -> &NetworkMapSnapshot {
+        &self.snapshot
+    }
+
+    pub(crate) fn window(&self, target: &MapTarget) -> Option<&NetworkMapWindow> {
+        match target {
+            MapTarget::InPlace => self.in_place.as_ref(),
+            MapTarget::Detached(key) => self.detached.get(key),
+        }
+    }
+
+    pub(crate) fn window_mut(&mut self, target: &MapTarget) -> Option<&mut NetworkMapWindow> {
+        match target {
+            MapTarget::InPlace => self.in_place.as_mut(),
+            MapTarget::Detached(key) => self.detached.get_mut(key),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_keys(&self) -> Vec<String> {
+        self.detached.keys().cloned().collect()
+    }
+
+    fn close_detached(&mut self, key: &str) {
+        self.detached.remove(key);
+    }
+
+    fn refresh_snapshot(&mut self, snapshot: NetworkMapSnapshot) {
+        self.snapshot = snapshot;
+        if let Some(in_place) = &mut self.in_place {
+            in_place.reconcile(&self.snapshot);
+        }
+        for detached in self.detached.values_mut() {
+            detached.reconcile(&self.snapshot);
+        }
+    }
+}
+
+/// Applies a mutation to one network map window (`InPlace` or `Detached`) without disturbing
+/// sibling windows when mutating a detached window.
+pub(crate) fn mutate_target(
+    window: &mut Window,
+    target: &MapTarget,
+    tx: &mut Tx,
+    f: impl FnOnce(&mut NetworkMapWindow, &NetworkMapSnapshot, &mut Tx),
+) {
+    let snapshot = window.network_map.snapshot.clone();
+    if let Some(map) = window.network_map.window_mut(target) {
+        f(map, &snapshot, tx);
+        if matches!(target, MapTarget::Detached(_)) {
+            tx.local_only();
+        }
+    }
+}
+
+/// The network map toggle button in the Sidebar's footer, beside Issues.
+pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
+    let open = window.network_map_open();
+    let label = if open {
+        "Close network map"
+    } else {
+        "Open network map"
+    };
+    IconButton::new(&NETWORK_MAP_ICON)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(open)
+        .label(label)
+        .on_press(|window: &mut Window, tx: &mut Tx| {
+            if window.network_map_open() {
+                window.close_network_map(tx);
+            } else {
+                window.open_network_map(tx);
+            }
+        })
+        .build(kit)
+        .key(NETWORK_MAP_BUTTON_KEY)
+        .help(label)
+        .preserve_focus_on_press(true)
+}
+
+/// Draws a detached network map window (`SharedWindowSpec<Window>`).
+fn detached_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    let Some(key) = cx.window_key().map(str::to_owned) else {
+        return el().w_full().h_full();
+    };
+    let form = theme::form(window.pinned(), || {
+        window.services.appearance.system(cx.env())
+    });
+    let styles = theme::styles(window.theme, form);
+    let kit = &styles.kit;
+    let target = MapTarget::Detached(key);
+    let inspector_open = window
+        .network_map
+        .window(&target)
+        .is_some_and(|m| m.inspector_open);
+    let width = cx.visible_viewport()[2];
+
+    if inspector_open && width >= 720.0 {
+        row()
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .h_full()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(view::view_main(window, &target, kit)),
+            )
+            .child(
+                col()
+                    .w(320.0)
+                    .h_full()
+                    .min_h(0.0)
+                    .border_sides([0.0, 0.0, 0.0, 1.0], kit.c.border_base)
+                    .child(view::view_inspector(window, &target, kit)),
+            )
+    } else if inspector_open {
+        // Narrow window: stack inspector below main map as a bottom sheet.
+        col()
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(view::view_main(window, &target, kit)),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .h(260.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
+                    .child(view::view_inspector(window, &target, kit)),
+            )
+    } else {
+        view::view_main(window, &target, kit)
+    }
+}
+
+fn detached_on_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(key) = tx.window_key().map(str::to_owned) else {
+        return false;
+    };
+    if ev.key == Key::Escape {
+        tx.close_window();
+        return true;
+    }
+    let target = MapTarget::Detached(key);
+    window.handle_network_map_key_for(&target, ev, tx)
+}
+
+fn detached_closed(window: &mut Window, tx: &mut Tx) {
+    if let Some(key) = tx.window_key().map(str::to_owned) {
+        window.network_map.close_detached(&key);
+    }
+}
+
+impl Window {
+    /// Whether the network map is currently open in place in the main window.
+    pub(crate) fn network_map_open(&self) -> bool {
+        self.network_map.is_open_in_place()
+    }
+
+    /// Rebuilds the shared passive network map snapshot from existing local state and reconciles
+    /// all open network map windows (in-place and detached). Never triggers network work.
+    pub(crate) fn reconcile_network_map(&mut self) {
+        let snapshot =
+            NetworkMapSnapshot::from_local(&self.model, &self.settings.serving.connectivity);
+        self.network_map.refresh_snapshot(snapshot);
+    }
+
+    /// Opens the network map in place, preserving the active Outlook, open Session, and return
+    /// focus. Reads existing local state without starting discovery, prompts, probes, or dials.
+    pub(crate) fn open_network_map(&mut self, tx: &mut Tx) {
+        self.open_network_map_with(MapSelection::ThisMachine, false, tx);
+    }
+
+    /// Opens the network map from paired remote settings, selecting that machine and its outgoing
+    /// pairing direction (`This machine -> remote_name`).
+    pub(crate) fn open_network_map_for_remote(&mut self, remote_name: &str, tx: &mut Tx) {
+        let selection = self
+            .model
+            .remotes()
+            .named(remote_name)
+            .map(|remote| MapSelection::Outgoing {
+                fingerprint: remote.fingerprint.clone(),
+                alias: remote.name.clone(),
+            })
+            .unwrap_or(MapSelection::ThisMachine);
+        self.open_network_map_with(selection, true, tx);
+    }
+
+    /// Opens the network map from paired peer settings, selecting that machine and its incoming
+    /// pairing direction (`peer -> This machine`).
+    pub(crate) fn open_network_map_for_peer(&mut self, peer_id: &str, tx: &mut Tx) {
+        let selection = self
+            .model
+            .peers()
+            .iter()
+            .find(|peer| peer.id == peer_id)
+            .map(|peer| MapSelection::Incoming {
+                fingerprint: peer.fingerprint.clone(),
+                peer_id: peer.id.clone(),
+            })
+            .unwrap_or(MapSelection::ThisMachine);
+        self.open_network_map_with(selection, true, tx);
+    }
+
+    fn open_network_map_with(&mut self, selection: MapSelection, from_settings: bool, tx: &mut Tx) {
+        let reopen_settings = from_settings && self.settings.is_open();
+        if self.network_map.return_to.is_none() {
+            self.network_map.return_to = Some(ReturnTarget {
+                surface: Some(self.model.key_surface()),
+                reopen_settings,
+            });
+        }
+        if self.settings.is_open() {
+            self.close_settings(tx);
+        }
+        if self.issues_open() {
+            self.close_issues_quietly();
+        }
+        if self.metrics.is_open() {
+            self.close_metrics_quietly();
+        }
+        self.panes.lend_aside_whatever_the_room();
+        self.reconcile_network_map();
+        let snapshot = self.network_map.snapshot.clone();
+        self.network_map.in_place = Some(NetworkMapWindow::new(&snapshot, selection));
+        tx.focus(view::MAP_GRAPH_KEY, false);
+    }
+
+    /// Closes the in-place network map without moving focus, when another view takes its place.
+    pub(crate) fn close_network_map_quietly(&mut self) {
+        self.network_map.in_place = None;
+        self.network_map.return_to = None;
+    }
+
+    /// Closes the in-place network map and restores the previous view and keyboard focus while
+    /// preserving the active Outlook and Session.
+    pub(crate) fn close_network_map(&mut self, tx: &mut Tx) {
+        if self.network_map.in_place.take().is_none() {
+            return;
+        }
+        let return_to = self.network_map.return_to.take();
+        if let Some(target) = return_to {
+            if target.reopen_settings {
+                self.open_settings(tx);
+                return;
+            }
+            if let Some(surface) = target.surface {
+                self.restore_focus_to(surface, tx);
+                return;
+            }
+        }
+        self.focus_main_foot(tx);
+    }
+
+    /// Opens a separate network map window with independent navigation, selection, and viewport
+    /// while sharing the same passive local snapshot.
+    pub(crate) fn open_network_map_window(&mut self, source: &MapTarget, tx: &mut Tx) -> String {
+        self.reconcile_network_map();
+        let snapshot = self.network_map.snapshot.clone();
+        let id = self.network_map.next_window_id;
+        self.network_map.next_window_id += 1;
+        let key = format!("network-map-{id}");
+        let view = self
+            .network_map
+            .window(source)
+            .map(|existing| existing.clone_for_new_window(&snapshot))
+            .unwrap_or_else(|| NetworkMapWindow::new(&snapshot, MapSelection::ThisMachine));
+        self.network_map.detached.insert(key.clone(), view);
+
+        let spec =
+            SharedWindowSpec::new(key.clone(), "Network map", (1120.0, 740.0), detached_view)
+                .min_size((640.0, 480.0))
+                .on_key(detached_on_key);
+        let spec = SharedWindowSpec::on_close(spec, detached_closed);
+        let _ = tx.open_shared_window(spec);
+        key
+    }
+
+    /// Handles keyboard input for the in-place network map.
+    pub(crate) fn handle_network_map_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if !self.network_map_open() {
+            return false;
+        }
+        if ev.key == Key::Escape {
+            self.close_network_map(tx);
+            return true;
+        }
+        self.handle_network_map_key_for(&MapTarget::InPlace, ev, tx)
+    }
+
+    fn handle_network_map_key_for(
+        &mut self,
+        target: &MapTarget,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+    ) -> bool {
+        // Alt+Left / Alt+Right step Back / Forward in this window's independent navigation history.
+        let back = ev.mods.alt && ev.key == Key::Left;
+        let forward = ev.mods.alt && ev.key == Key::Right;
+        if back {
+            mutate_target(self, target, tx, |m, snap, _| {
+                m.go_back(snap);
+            });
+            return true;
+        }
+        if forward {
+            mutate_target(self, target, tx, |m, snap, _| {
+                m.go_forward(snap);
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Poses an open in-place network map for debug scenes and headless tests.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_network_map(
+        &mut self,
+        selection: MapSelection,
+        presentation: model::MapPresentation,
+    ) {
+        self.reconcile_network_map();
+        let snapshot = self.network_map.snapshot.clone();
+        let mut view = NetworkMapWindow::new(&snapshot, selection);
+        view.set_presentation(presentation, &snapshot);
+        self.network_map.in_place = Some(view);
+    }
+
+    /// Renders a detached network map window directly into a headless test runtime.
+    #[cfg(test)]
+    pub(crate) fn render_detached_network_map_for_test(&self, key: &str, kit: &Kit) -> El {
+        let target = MapTarget::Detached(key.to_owned());
+        let inspector_open = self
+            .network_map
+            .window(&target)
+            .is_some_and(|m| m.inspector_open);
+        if inspector_open {
+            row()
+                .w_full()
+                .h_full()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .h_full()
+                        .child(view::view_main(self, &target, kit)),
+                )
+                .child(
+                    col()
+                        .w(320.0)
+                        .h_full()
+                        .child(view::view_inspector(self, &target, kit)),
+                )
+        } else {
+            view::view_main(self, &target, kit)
+        }
+    }
+}

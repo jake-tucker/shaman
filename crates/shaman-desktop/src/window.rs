@@ -149,6 +149,8 @@ pub(crate) struct Window {
     /// What the window holds of the Issues browser beside the shared model's state: its fields' text, its menus, and
     /// the images in view.
     pub(crate) issues: Box<crate::issues::IssuesView>,
+    /// What the window holds of the desktop network map (in-place and detached windows).
+    pub(crate) network_map: crate::network_map::NetworkMapHost,
     /// What the window holds of the work on pull requests beside the shared model's state: its fields' text, the band's
     /// menu, and the plan of a git action on the screen.
     pub(crate) pr: Box<crate::pr::PrView>,
@@ -400,6 +402,7 @@ impl Window {
             settings: Box::default(),
             metrics: crate::metrics::MetricsView::default(),
             issues: Box::default(),
+            network_map: crate::network_map::NetworkMapHost::default(),
             pr: Box::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
@@ -703,7 +706,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
 /// keyboard closes (e.g. via its toggle button or window resize).
 fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
-    if window.metrics.is_open() || window.issues_open() {
+    if window.metrics.is_open() || window.issues_open() || window.network_map_open() {
         window.synced_surface = None;
         return false;
     }
@@ -974,8 +977,11 @@ fn panes(
 ) -> El {
     let kit = &styles.kit;
     let issues = window.issues_open();
+    let network_map = window.network_map_open();
     let main_body = if issues {
         crate::issues::reader::view(window, styles, version, layer)
+    } else if network_map {
+        crate::network_map::view::view_main(window, &crate::network_map::MapTarget::InPlace, kit)
     } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles)
     } else {
@@ -983,6 +989,12 @@ fn panes(
     };
     let aside_body = if issues {
         crate::issues::inspector::view(window, styles, layer)
+    } else if network_map {
+        crate::network_map::view::view_inspector(
+            window,
+            &crate::network_map::MapTarget::InPlace,
+            kit,
+        )
     } else if window.metrics.is_open() {
         crate::metrics::view::view_inspector(window, styles)
     } else {
