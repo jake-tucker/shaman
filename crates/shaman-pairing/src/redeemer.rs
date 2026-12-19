@@ -806,7 +806,18 @@ impl Redeemer {
         {
             return;
         }
-        let relay = if self.is_withdrawing(&remote) || remote.remote.status == RemoteStatus::Revoked
+        self.apply_packet_viewing(&client, &remote, ways, foreground, viewing);
+    }
+
+    fn apply_packet_viewing(
+        &self,
+        client: &StrongClient,
+        remote: &StoredRemote,
+        ways: &Arc<dyn crate::RelayWays>,
+        foreground: bool,
+        viewing: bool,
+    ) {
+        let relay = if self.is_withdrawing(remote) || remote.remote.status == RemoteStatus::Revoked
         {
             None
         } else {
@@ -825,7 +836,7 @@ impl Redeemer {
                 network: self.network_generation(),
                 changes: self.connectivity_changes.clone(),
             },
-            || self.connection_upgraded_hook(&remote),
+            || self.connection_upgraded_hook(remote),
         );
     }
 
@@ -3948,6 +3959,17 @@ impl Redeemer {
         B::Error: Into<BoxError>,
     {
         let remote = self.stored_remote(name)?;
+        // Desktop and TUI attach and resubscribe through this same stream.
+        // Catalog, tree, brokered and one-shot reads carry no viewing demand.
+        let session_stream = author.is_none()
+            && request.method() == http::Method::GET
+            && request
+                .uri()
+                .path()
+                .strip_prefix("/v1/sessions/")
+                .and_then(|tail| tail.strip_suffix("/events"))
+                .is_some_and(|id| id.parse::<uuid::Uuid>().is_ok());
+        let viewer = request.extensions_mut().remove::<LoopbackViewer>();
         let declared = request
             .body()
             .size_hint()
@@ -4028,7 +4050,21 @@ impl Redeemer {
         self.classify_remote_response(&remote, &client, answered)
             .await
             .map(|answer| {
-                Carried::Answered(answer.map(|body| body.until(self.pairing_ended(&remote))))
+                let viewing = session_stream && answer.status() == http::StatusCode::OK;
+                Carried::Answered(answer.map(|mut body| {
+                    if viewing
+                        && let Some(LoopbackViewer(logins)) = viewer
+                        && let RemoteBodyKind::Coming(coming) = &mut body.0
+                    {
+                        coming.viewer = Some(SessionViewer::new(
+                            self.clone(),
+                            client,
+                            remote.clone(),
+                            logins,
+                        ));
+                    }
+                    body.until(self.pairing_ended(&remote))
+                }))
             })
     }
 
@@ -6579,8 +6615,117 @@ enum RemoteBodyKind {
     Whole(Full<Bytes>),
 }
 
+/// In-process request extension supplied by the loopback proxy. Relay login
+/// changes can make a standing connection eligible while a session stays open.
+#[derive(Clone)]
+pub struct LoopbackViewer(pub watch::Receiver<shaman_protocol::RelayListing>);
+
+/// Count readers on the exact client that answered, even across a rename
+/// or a new pairing with the same name and fingerprint.
+#[derive(Default)]
+pub(crate) struct SessionViewers {
+    count: usize,
+    following: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct ViewedPairing {
+    redeemer: Redeemer,
+    client: StrongClient,
+    original: Arc<StoredRemote>,
+}
+
+impl ViewedPairing {
+    fn update(&self, viewing: bool) {
+        let remote = self
+            .redeemer
+            .remotes
+            .read()
+            .unwrap()
+            .iter()
+            .find(|stored| PairingKey::of(stored) == PairingKey::of(&self.original))
+            .cloned();
+        if let Some(ways) = self.redeemer.relays.get() {
+            let viewing = viewing && remote.is_some();
+            let remote = remote.as_ref().unwrap_or(&self.original);
+            self.redeemer
+                .apply_packet_viewing(&self.client, remote, ways, true, viewing);
+        }
+    }
+
+    fn follow(
+        &self,
+        mut logins: watch::Receiver<shaman_protocol::RelayListing>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut connections = self.redeemer.connectivity_changes();
+        let mut offers = self.redeemer.told_changes();
+        let mut records = self.redeemer.listing_changes();
+        let pairing = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let changed = tokio::select! {
+                    result = logins.changed() => result,
+                    result = connections.changed() => result,
+                    result = offers.changed() => result,
+                    result = records.changed() => result,
+                };
+                if changed.is_err() {
+                    return;
+                }
+                // Serialize refresh with the final reader leaving, even when
+                // cancellation arrived while this task was already running.
+                let readers = pairing.client.session_viewers.lock().unwrap();
+                if readers.count == 0 {
+                    return;
+                }
+                pairing.update(true);
+            }
+        })
+    }
+}
+
+struct SessionViewer(ViewedPairing);
+
+impl SessionViewer {
+    fn new(
+        redeemer: Redeemer,
+        client: StrongClient,
+        remote: StoredRemote,
+        logins: watch::Receiver<shaman_protocol::RelayListing>,
+    ) -> Self {
+        let pairing = ViewedPairing {
+            redeemer,
+            client,
+            original: Arc::new(remote),
+        };
+        {
+            let mut readers = pairing.client.session_viewers.lock().unwrap();
+            readers.count += 1;
+            if readers.count == 1 {
+                readers.following = Some(pairing.follow(logins));
+            }
+            pairing.update(true);
+        }
+        Self(pairing)
+    }
+}
+
+impl Drop for SessionViewer {
+    fn drop(&mut self) {
+        let mut readers = self.0.client.session_viewers.lock().unwrap();
+        readers.count -= 1;
+        if readers.count == 0 {
+            if let Some(task) = readers.following.take() {
+                task.abort();
+            }
+            self.0.update(false);
+        }
+    }
+}
+
 /// An answer's body still coming from its Remote.
 struct Coming {
+    viewer: Option<SessionViewer>,
     body: Gunzipped<AnswerBody>,
     interest: Option<StrongClient>,
     /// Where it is given, what ends the body early: an answer still coming
@@ -6592,6 +6737,7 @@ struct Coming {
 impl RemoteBody {
     fn coming(body: Gunzipped<AnswerBody>, interest: StrongClient) -> Self {
         Self(RemoteBodyKind::Coming(Box::new(Coming {
+            viewer: None,
             body,
             interest: Some(interest),
             until: None,
@@ -6634,7 +6780,8 @@ impl http_body::Body for RemoteBody {
             RemoteBodyKind::Coming(coming) => {
                 let frame =
                     std::task::ready!(std::pin::Pin::new(&mut coming.body).poll_frame(context));
-                if frame.is_none() {
+                if !matches!(frame, Some(Ok(_))) {
+                    coming.viewer.take();
                     coming.interest.take();
                 }
                 std::task::Poll::Ready(frame)

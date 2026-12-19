@@ -177,6 +177,7 @@ impl TestH2Server {
 // ---------------------------------------------------------------------------
 
 struct MockQuicCarrier {
+    viewing: Arc<AtomicBool>,
     kind: CarrierKind,
     closed: AtomicBool,
     give_up_called: Arc<AtomicBool>,
@@ -190,6 +191,7 @@ impl MockQuicCarrier {
         let reqs = Arc::new(AtomicUsize::new(0));
         (
             Arc::new(Self {
+                viewing: Arc::default(),
                 kind: CarrierKind::Http3DirectQuic,
                 closed: AtomicBool::new(false),
                 give_up_called: Arc::clone(&give_up),
@@ -203,6 +205,13 @@ impl MockQuicCarrier {
 }
 
 impl CustomCarrier for MockQuicCarrier {
+    fn set_packet_demand(&self, demand: shaman_pairing::PacketDemand) {
+        self.viewing.store(
+            demand.viewing && demand.foreground && demand.relay.is_some(),
+            Ordering::Release,
+        );
+    }
+
     fn send(
         &self,
         request: Request<RequestBody>,
@@ -792,6 +801,7 @@ async fn quic_starts_immediately_tcp_after_head_start_and_earlier_on_quic_failur
 }
 
 struct SlowPacketDialer {
+    viewing: Arc<AtomicBool>,
     attempts: AtomicUsize,
     stall: bool,
     relay: Arc<FakeRelayWays>,
@@ -804,6 +814,7 @@ impl DirectQuicDialer for SlowPacketDialer {
         request: shaman_pairing::direct_quic::PacketQuicDialRequest,
     ) -> BoxFuture<'static, Option<DirectQuicDialSuccess>> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
+        let viewing = self.viewing.clone();
         let stall = self.stall;
         let relay = self.relay.clone();
         let server = self.server.identity().clone();
@@ -814,6 +825,7 @@ impl DirectQuicDialer for SlowPacketDialer {
                 std::future::pending::<()>().await;
             }
             let (mut carrier, _, _) = MockQuicCarrier::new("relay");
+            Arc::get_mut(&mut carrier).unwrap().viewing = viewing;
             Arc::get_mut(&mut carrier).unwrap().kind = CarrierKind::Http3Relay;
             Some(DirectQuicDialSuccess {
                 carrier,
@@ -875,6 +887,7 @@ async fn race_slow_packet_join(stall: bool) -> RelayRace {
     let mut dialer = base_dialer(
         server.fingerprint(),
         DirectQuicConfig::with_dialer(Arc::new(SlowPacketDialer {
+            viewing: Arc::default(),
             stall,
             attempts: AtomicUsize::new(0),
             relay: relay.clone(),
@@ -930,7 +943,19 @@ async fn leaving_the_view_cancels_a_pending_packet_upgrade() {
     check_viewed_relay_upgrade(UpgradeCase::ViewClosed).await;
 }
 
+#[tokio::test]
+async fn live_session_streams_keep_the_relay_upgrade_wanted_until_the_last_reader_leaves() {
+    check_viewed_relay_upgrade(UpgradeCase::LiveStreams).await;
+}
+
+#[tokio::test]
+async fn live_session_demand_follows_a_replacement_carrier() {
+    check_viewed_relay_upgrade(UpgradeCase::Replacement).await;
+}
+
 enum UpgradeCase {
+    Replacement,
+    LiveStreams,
     Succeeds,
     Stalls,
     ViewClosed,
@@ -946,6 +971,7 @@ async fn check_viewed_relay_upgrade(case: UpgradeCase) {
         peer,
     } = race_slow_packet_join(true).await;
     let quic = Arc::new(SlowPacketDialer {
+        viewing: Arc::default(),
         attempts: AtomicUsize::new(0),
         stall: matches!(case, UpgradeCase::Stalls),
         relay: relay.clone(),
@@ -997,6 +1023,77 @@ async fn check_viewed_relay_upgrade(case: UpgradeCase) {
         .unwrap_or_else(|e| panic!("{}", e.message));
     let route = client.over(&way);
     route.install_standing(fallback.clone());
+    if matches!(case, UpgradeCase::LiveStreams | UpgradeCase::Replacement) {
+        let (_logins, listing) = watch::channel(shaman_protocol::RelayListing {
+            instance: uuid::Uuid::new_v4(),
+            revision: 0,
+            relays: vec![],
+        });
+        let open = |path: &'static str| {
+            redeemer.ask_remote(
+                "desk",
+                Request::get(path)
+                    .extension(shaman_pairing::LoopbackViewer(listing.clone()))
+                    .body(Full::<Bytes>::default())
+                    .unwrap(),
+                None,
+                0,
+            )
+        };
+        let _catalog = open("/v1/session-events")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let _read = open("/v1/sessions")
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        tokio::task::yield_now().await;
+        assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
+        let path = "/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f/events";
+        // A thin client reports its own visibility independently of its streams.
+        let thin = redeemer
+            .ask_remote(
+                "desk",
+                Request::get(path).body(Full::<Bytes>::default()).unwrap(),
+                None,
+                0,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(quic.attempts.load(Ordering::Acquire), 0);
+        drop(thin);
+        let first = open(path).await.unwrap_or_else(|e| panic!("{}", e.message));
+        let second = open(path).await.unwrap_or_else(|e| panic!("{}", e.message));
+        if matches!(case, UpgradeCase::Replacement) {
+            relay.byte_started.notify_one();
+            tokio::time::timeout(Duration::from_millis(500), async {
+                while !quic.viewing.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("replacement should inherit the live view");
+            drop(first);
+            assert!(quic.viewing.load(Ordering::Acquire));
+            drop(second);
+            assert!(!quic.viewing.load(Ordering::Acquire));
+            assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http3Relay));
+            return;
+        }
+        drop(first);
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while quic.attempts.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live session should retry packet QUIC");
+        drop(second);
+        relay.byte_started.notify_one();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(route.peek_standing_kind(), Some(CarrierKind::Http2Relay));
+        return;
+    }
     let view = |fg, viewing| redeemer.update_packet_viewing("desk", &origin, fg, viewing);
     view(true, false);
     view(false, true);

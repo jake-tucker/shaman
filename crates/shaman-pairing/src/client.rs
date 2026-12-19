@@ -1113,6 +1113,7 @@ pub struct PairingHttpClient {
     pub interest: watch::Sender<()>,
     /// How the direct ways are being tried again in the background.
     pub direct_retry: Arc<StdMutex<DirectRetry>>,
+    pub(crate) session_viewers: StdMutex<crate::redeemer::SessionViewers>,
     pub(crate) relay_upgrade: StdMutex<Option<RelayUpgrade>>,
     /// Coalesced bounded active direct retry triggered by changed
     /// `PairingUpdate` offers during active Relay use (Spec #1168, #507).
@@ -5833,6 +5834,7 @@ impl PairingHttpClient {
             remote_dials_coalesced: AtomicU64::default(),
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
+            session_viewers: StdMutex::default(),
             relay_upgrade: StdMutex::default(),
             changed_offer_retry: Arc::default(),
             late_upgrade_cancel: Arc::default(),

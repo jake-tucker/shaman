@@ -4284,6 +4284,10 @@ async fn proxy_remote(
         return pairing_error_response(error.into_pairing_failure());
     }
     *request.uri_mut() = uri;
+    // Local to this proxy. Thin clients report their own device visibility.
+    request
+        .extensions_mut()
+        .insert(crate::pairing::LoopbackViewer(state.relays.subscribe()));
     match crate::serving::proxy_remote(state.serving.redeemer(), &name, request, None).await {
         Ok(response) => response,
         Err(error) => pairing_error_response(error),
