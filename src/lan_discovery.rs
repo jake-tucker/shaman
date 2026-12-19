@@ -1644,35 +1644,29 @@ impl LanBrowser {
             );
         }
 
-        // If every eligible interface failed to start with OS PermissionDenied
-        // and no interface remains active, surface DeniedOrDisabled immediately.
-        if saw_permission_denied && eligible_count > 0 && self.lock_state().active.is_empty() {
-            let _ = self.redeemer.set_lan_discovery_policy_enabled(false);
+        // If every eligible interface failed to start with OS permission denial
+        // and no interface remains active, record OS permission denial
+        // separately from user policy so wake/network-change retries recover.
+        let active_now = !self.lock_state().active.is_empty();
+        if active_now {
+            let _ = self.redeemer.set_lan_discovery_os_permission_denied(false);
+        } else if saw_permission_denied && eligible_count > 0 {
+            let _ = self.redeemer.set_lan_discovery_os_permission_denied(true);
         }
     }
 
-    /// Updates local discovery policy from the desktop Server's `serving.discovery`
-    /// setting: turning it off immediately evicts cached groups and surfaces
-    /// `DeniedOrDisabled`, while turning it back on resumes per-interface
-    /// browsing (`#1286`).
-    pub(crate) async fn set_discovery_enabled(&self, enabled: bool) {
-        let _ = self.redeemer.set_lan_discovery_policy_enabled(enabled);
-        if !enabled {
-            let _guard = self.sync_lock.lock().await;
-            self.stop_all_browses().await;
-        } else {
-            self.sync().await;
-        }
-    }
-
-    /// Reconciles per-interface changes without wiping unaffected surviving
-    /// interfaces (`#1286`):
+    /// Reconciles per-interface changes while always running transport recovery
+    /// (`#1286`):
     /// - If at least one previously active interface still matches its
-    ///   `(index, name, on_link_prefixes)`, only removed/changed interfaces are
-    ///   evicted via `on_interface_removed` while surviving interfaces keep
-    ///   their `browse_generation`, cached associations, and local group labels.
+    ///   `(index, name, on_link_prefixes)`, runs `note_partial_interface_change`
+    ///   (advancing `network_generation`, resetting UDP suppression, cancelling
+    ///   direct retries, expiring stale check results) and calls `sync()` so
+    ///   only removed/changed interfaces are evicted while surviving interfaces
+    ///   keep their `continuity_generation`, cached associations, and custom
+    ///   desktop labels.
     /// - If all previously active interfaces disappeared or changed (full
-    ///   roam), performs a full `on_network_change` (generation bump + clear).
+    ///   roam), performs a full `on_network_change` (transport recovery +
+    ///   generation bump + full discovery clear).
     pub(crate) async fn reconcile_interfaces(&self) {
         let active_before: Vec<DiscoveryInterface> = self
             .lock_state()
@@ -1681,6 +1675,7 @@ impl LanBrowser {
             .map(|entry| entry.interface.clone())
             .collect();
         if active_before.is_empty() {
+            let _ = self.redeemer.note_partial_interface_change();
             self.sync().await;
             return;
         }
@@ -1694,6 +1689,7 @@ impl LanBrowser {
             .any(|prev| eligible.iter().any(|next| next == prev));
 
         if any_survives_unchanged {
+            let _ = self.redeemer.note_partial_interface_change();
             self.sync().await;
         } else {
             self.on_network_change().await;
@@ -1925,12 +1921,22 @@ impl Default for LiveLanDiscoveryConfig {
     }
 }
 
+/// Detects OS permission-denied errors across both typed `io::Error` chains
+/// and `mdns-sd` 0.23's flattened `Error::Msg(String)` socket error strings.
 fn error_is_permission_denied(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
+    if err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
-    })
+    }) {
+        return true;
+    }
+    let lowered = format!("{err:#}").to_ascii_lowercase();
+    lowered.contains("permission denied")
+        || lowered.contains("operation not permitted")
+        || lowered.contains("access is denied")
+        || lowered.contains("eperm")
+        || lowered.contains("eacces")
 }
 
 /// Canonical fingerprint of the host's eligible LAN interfaces and on-link
@@ -2005,10 +2011,10 @@ impl LiveLanDiscovery {
         let mut publication_rx = controller.subscribe_discovery_publication();
 
         // Seed initial state before starting the periodic rotation timer and
-        // background driver.
+        // background driver. Per ADR-0120, `serving.discovery` controls
+        // advertising only; browsing for paired remotes stays independent.
         let initial_enabled = *discovery_enabled_rx.borrow_and_update();
         advertiser.set_discovery_enabled(initial_enabled).await;
-        browser.set_discovery_enabled(initial_enabled).await;
         advertiser
             .set_listener(controller.direct_addresses_monitor().open_listener())
             .await;
@@ -2061,7 +2067,6 @@ impl LiveLanDiscovery {
                         }
                         let enabled = *discovery_enabled_rx.borrow_and_update();
                         advertiser_bg.set_discovery_enabled(enabled).await;
-                        browser_bg.set_discovery_enabled(enabled).await;
                     }
                     changed = direct_addresses_rx.changed() => {
                         if changed.is_err() {
@@ -4520,11 +4525,13 @@ mod tests {
         assert_eq!(g4.interface_description.as_deref(), Some("Ethernet"));
         assert_eq!(g9.interface_description.as_deref(), Some("Wi-Fi"));
         assert_eq!(g9.wifi_name.as_deref(), Some("Studio Wi-Fi"));
-        let initial_gen = initial_snap.browse_generation;
+        let initial_wifi_continuity = g9.continuity_generation;
+        let initial_net_gen = controller.redeemer().network_generation();
 
         // Unplug Ethernet (index 4) while Wi-Fi (index 9) remains unchanged:
-        // Ethernet must be evicted while Wi-Fi preserves its browse_generation and group!
-        scanner.set(vec![wifi]);
+        // - Transport recovery MUST still run (network_generation advances)!
+        // - Ethernet is evicted while Wi-Fi preserves its continuity_generation and group!
+        scanner.set(vec![wifi.clone()]);
         let after_eth_drop = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let snap = controller.redeemer().local_discovery_snapshot();
@@ -4537,17 +4544,21 @@ mod tests {
         .await
         .expect("dropping Ethernet must evict only Ethernet and preserve Wi-Fi");
 
+        assert!(
+            controller.redeemer().network_generation() > initial_net_gen,
+            "partial interface change must still run transport recovery (advance network_generation)"
+        );
         assert_eq!(
-            after_eth_drop.browse_generation, initial_gen,
-            "unaffected surviving Wi-Fi interface must keep its continuity generation"
+            after_eth_drop.groups[0].continuity_generation, initial_wifi_continuity,
+            "unaffected surviving Wi-Fi interface must keep its per-interface continuity generation"
         );
         assert_eq!(
             after_eth_drop.groups[0].wifi_name.as_deref(),
             Some("Studio Wi-Fi")
         );
 
-        // Turning serving.discovery off on the desktop Server immediately surfaces
-        // DeniedOrDisabled standing and clears remaining groups.
+        // Per ADR-0120, turning `serving.discovery` off stops advertising only;
+        // independent browsing for paired remotes must continue undisturbed.
         controller
             .adopt(shaman_protocol::ServingSettings {
                 enabled: true,
@@ -4557,18 +4568,284 @@ mod tests {
             })
             .await
             .unwrap();
-        let disabled_snap = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let still_browsing = controller.redeemer().local_discovery_snapshot();
+        assert_eq!(
+            still_browsing.standing,
+            shaman_protocol::LocalDiscoveryStanding::Active,
+            "turning serving.discovery off must not stop independent LAN browsing (ADR-0120)"
+        );
+        assert_eq!(still_browsing.groups.len(), 1);
+        assert_eq!(still_browsing.groups[0].interface_index, 9);
+
+        // Single-interface roam: Wi-Fi switches prefix while Ethernet stays up (re-add Ethernet
+        // first, then roam Wi-Fi to a new prefix): Ethernet keeps its continuity_generation,
+        // while roamed Wi-Fi gets a brand-new continuity_generation!
+        let mut eth_back = iface_v4(4, "en0", "192.0.2.10", 24, true);
+        eth_back.description = Some("Ethernet".to_owned());
+        scanner.set(vec![eth_back.clone(), wifi]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while live.browser.active_interfaces() != vec![4, 9] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Ethernet should resume browsing");
+        backend.inject_event(
+            4,
+            BrowseBackendEvent::Resolved {
+                interface_index: 4,
+                instance_name: inst_eth.encode(),
+                srv_target: "eth.local.".to_owned(),
+                tcp_port: 7443,
+                txt_properties: vec![],
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 40))],
+                ttl: Duration::from_secs(120),
+            },
+        );
+        let before_wifi_roam = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let snap = controller.redeemer().local_discovery_snapshot();
-                if snap.standing == shaman_protocol::LocalDiscoveryStanding::DeniedOrDisabled {
+                if snap.groups.len() == 2 {
                     return snap;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("disabling serving.discovery must surface DeniedOrDisabled");
-        assert!(disabled_snap.groups.is_empty());
+        .expect("both groups present before Wi-Fi roam");
+        let eth_continuity_before = before_wifi_roam
+            .groups
+            .iter()
+            .find(|g| g.interface_index == 4)
+            .unwrap()
+            .continuity_generation;
+
+        // Now Wi-Fi roams to a different prefix (203.0.113.0/24) while Ethernet is unchanged.
+        let mut wifi_roamed = iface_v4(9, "en1", "203.0.113.12", 24, true);
+        wifi_roamed.description = Some("Wi-Fi".to_owned());
+        wifi_roamed.wifi_name = Some("Coffee Shop".to_owned());
+        scanner.set(vec![eth_back, wifi_roamed]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = controller.redeemer().local_discovery_snapshot();
+                if snap.groups.len() == 1 && snap.groups[0].interface_index == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("roamed Wi-Fi must be evicted while Ethernet survives");
+        backend.inject_event(
+            9,
+            BrowseBackendEvent::Resolved {
+                interface_index: 9,
+                instance_name: inst_wifi.encode(),
+                srv_target: "wifi-roamed.local.".to_owned(),
+                tcp_port: 7443,
+                txt_properties: vec![],
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 40))],
+                ttl: Duration::from_secs(120),
+            },
+        );
+        let after_wifi_roam = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = controller.redeemer().local_discovery_snapshot();
+                if snap.groups.len() == 2 {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("roamed Wi-Fi should be observed on its new network");
+        let eth_after = after_wifi_roam
+            .groups
+            .iter()
+            .find(|g| g.interface_index == 4)
+            .unwrap();
+        let wifi_after = after_wifi_roam
+            .groups
+            .iter()
+            .find(|g| g.interface_index == 9)
+            .unwrap();
+        assert_eq!(
+            eth_after.continuity_generation, eth_continuity_before,
+            "unchanged Ethernet must keep its continuity generation across Wi-Fi roam"
+        );
+        assert!(
+            wifi_after.continuity_generation > initial_wifi_continuity,
+            "roamed Wi-Fi must receive a new per-interface continuity generation"
+        );
+
+        live.stop().await;
+        controller.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_lan_discovery_surfaces_os_permission_denial_from_mdns_error_and_recovers_on_wake()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::serving::{IdentityKey, ServingController};
+
+        struct DenyingMdnsBackend {
+            inner: Arc<FakeMdnsBackend>,
+            deny_browse: Arc<AtomicBool>,
+        }
+
+        impl MdnsBackend for DenyingMdnsBackend {
+            fn register_interface(&self, record: &AdvertisedLanRecord) -> Result<()> {
+                self.inner.register_interface(record)
+            }
+
+            fn unregister_interface(
+                &self,
+                interface_index: u32,
+                fullname: String,
+            ) -> BoxFuture<'static, Result<()>> {
+                self.inner.unregister_interface(interface_index, fullname)
+            }
+
+            fn start_browse_interface(
+                &self,
+                interface: &DiscoveryInterface,
+                service_type: &str,
+            ) -> Result<mpsc::UnboundedReceiver<BrowseBackendEvent>> {
+                if self.deny_browse.load(Ordering::Acquire) {
+                    // Matches mdns-sd 0.23 flattened `Error::Msg(String)` format.
+                    anyhow::bail!(
+                        "mdns-sd browse failed on {}: Operation not permitted (EPERM)",
+                        interface.name
+                    );
+                }
+                self.inner.start_browse_interface(interface, service_type)
+            }
+
+            fn stop_browse_interface(
+                &self,
+                interface_index: u32,
+                service_type: String,
+            ) -> BoxFuture<'static, ()> {
+                self.inner
+                    .stop_browse_interface(interface_index, service_type)
+            }
+
+            fn unregister_interface_nowait(&self, interface_index: u32, fullname: &str) {
+                self.inner
+                    .unregister_interface_nowait(interface_index, fullname);
+            }
+
+            fn stop_browse_interface_nowait(&self, interface_index: u32, service_type: &str) {
+                self.inner
+                    .stop_browse_interface_nowait(interface_index, service_type);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote_id = IdentityMaterial::fresh();
+        let remote_secret = DiscoverySecret::from_bytes([0x84; 32]);
+        let _ = seed_remote(dir.path(), "studio", remote_id.fingerprint());
+
+        let controller = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        let stored = controller.redeemer().stored_remote("studio").ok().unwrap();
+        let seq = controller.redeemer().next_discovery_update_seq();
+        controller.redeemer().apply_staged_update_discovery(
+            &stored,
+            controller.redeemer().identity_epoch(),
+            seq,
+            &PairingUpdate {
+                direct: DirectListenerOffer::Closed,
+                relays: vec![],
+                offer: None,
+                grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+                discovery_secret: Some(remote_secret.clone()),
+                transport_support: TransportSupport::empty(),
+            },
+        );
+
+        let scanner = ScriptedLanScanner::new(vec![iface_v4(4, "en0", "192.0.2.10", 24, true)]);
+        let inner = FakeMdnsBackend::new();
+        let deny_browse = Arc::new(AtomicBool::new(true));
+        let backend: Arc<dyn MdnsBackend> = Arc::new(DenyingMdnsBackend {
+            inner: Arc::clone(&inner),
+            deny_browse: Arc::clone(&deny_browse),
+        });
+
+        let live = LiveLanDiscovery::start_with_parts(
+            &controller,
+            scanner,
+            backend,
+            DirectAddressPolicy::STANDARD,
+            LiveLanDiscoveryConfig {
+                rotation_interval: Duration::from_secs(3600),
+                wake_poll_interval: Duration::from_secs(3600),
+                wake_jump_threshold: Duration::from_secs(15),
+                browser_interface_poll_interval: Duration::from_secs(3600),
+                wake_clock: default_wake_clock(),
+            },
+        )
+        .await;
+
+        let denied_snap = controller.redeemer().local_discovery_snapshot();
+        assert_eq!(
+            denied_snap.standing,
+            shaman_protocol::LocalDiscoveryStanding::DeniedOrDisabled,
+            "flattened mdns-sd EPERM error must surface DeniedOrDisabled"
+        );
+        assert!(denied_snap.groups.is_empty());
+        assert!(
+            controller
+                .redeemer()
+                .lan_discovery_cache()
+                .is_policy_enabled(),
+            "OS permission denial must not overwrite user policy"
+        );
+
+        // User grants permission and system wakes: browser retries, succeeds, clears OS denial,
+        // and admits fresh announcements.
+        deny_browse.store(false, Ordering::Release);
+        live.browser.on_wake().await;
+        assert_eq!(live.browser.active_interfaces(), vec![4]);
+        assert_eq!(
+            controller.redeemer().local_discovery_snapshot().standing,
+            shaman_protocol::LocalDiscoveryStanding::Active
+        );
+
+        let inst = DiscoveryInstance::for_announcement(
+            &remote_secret,
+            &remote_id.fingerprint(),
+            shaman_pairing::discovery::DiscoveryNonce::from_bytes([0x65; 16]),
+        );
+        inner.inject_event(
+            4,
+            BrowseBackendEvent::Resolved {
+                interface_index: 4,
+                instance_name: inst.encode(),
+                srv_target: "recovered.local.".to_owned(),
+                tcp_port: 7443,
+                txt_properties: vec![],
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 40))],
+                ttl: Duration::from_secs(120),
+            },
+        );
+        let recovered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = controller.redeemer().local_discovery_snapshot();
+                if snap.groups.len() == 1 {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fresh discovery should succeed after OS permission recovery on wake");
+        assert_eq!(recovered.groups[0].interface_index, 4);
 
         live.stop().await;
         controller.shutdown().await;

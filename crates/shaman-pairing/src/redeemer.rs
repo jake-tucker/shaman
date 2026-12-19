@@ -924,15 +924,17 @@ impl Redeemer {
         next
     }
 
-    /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
-    /// wake), advancing the network generation fence, cancelling in-flight
-    /// background direct upgrade dials, evicting all memory-only LAN discovery
-    /// candidates, clearing ephemeral standing LAN carriers for future
-    /// requests, and returning the new network generation.
-    pub fn note_network_change(&self) -> u64 {
+    /// Records a partial interface change where at least one unrelated
+    /// interface survived unchanged (`#1286`): runs the exact same transport
+    /// recovery as [`Self::note_network_change`] (advancing
+    /// `network_generation`, resetting UDP suppression, clearing standing LAN
+    /// carriers, cancelling in-flight direct retries, expiring check results,
+    /// and recording `PathChanged`) WITHOUT wiping unaffected interfaces in
+    /// `lan_discovery_cache` (callers evict only removed/changed interfaces
+    /// via [`Self::on_interface_removed`]).
+    pub fn note_partial_interface_change(&self) -> u64 {
         let next = self.advance_network_generation();
         self.udp_suppression.on_network_change(next);
-        let _ = self.lan_discovery_cache.on_network_change();
         self.clear_all_standing_lan_carriers();
         self.cancel_all_direct_retries();
         self.expire_check_results(None);
@@ -944,6 +946,17 @@ impl Redeemer {
                 shaman_protocol::RemoteDiagnosticReason::NetworkChanged,
             );
         }
+        next
+    }
+
+    /// Records a meaningful network change (Wi-Fi/cellular switch, VPN change,
+    /// wake), advancing the network generation fence, cancelling in-flight
+    /// background direct upgrade dials, evicting all memory-only LAN discovery
+    /// candidates, clearing ephemeral standing LAN carriers for future
+    /// requests, and returning the new network generation.
+    pub fn note_network_change(&self) -> u64 {
+        let next = self.note_partial_interface_change();
+        let _ = self.lan_discovery_cache.on_network_change();
         next
     }
 
@@ -1169,6 +1182,17 @@ impl Redeemer {
     ) -> shaman_protocol::LocalDiscoverySnapshot {
         self.lan_discovery_cache
             .snapshot_at(&self.direct_proxies, now)
+    }
+
+    /// Records OS local-network permission denial separately from user policy
+    /// so wake/network-change retries can recover automatically when permission
+    /// is granted (`#1286`).
+    pub fn set_lan_discovery_os_permission_denied(&self, denied: bool) -> (u64, usize) {
+        let result = self.lan_discovery_cache.set_os_permission_denied(denied);
+        if denied {
+            self.clear_all_standing_lan_carriers();
+        }
+        result
     }
 
     /// Enables or disables LAN discovery policy (evicting all cached candidates

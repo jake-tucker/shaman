@@ -1017,6 +1017,7 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
                 interface_description: Some("Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 4_000,
                 associations: vec![
                     LocalDiscoveryAssociation {
@@ -1039,6 +1040,7 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Studio Wi-Fi".to_owned()),
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 7_000,
                 associations: vec![
                     LocalDiscoveryAssociation {
@@ -1164,6 +1166,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Office".to_owned()),
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 2_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: STUDIO_FP.to_owned(),
@@ -1178,6 +1181,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
                 interface_description: Some("Wi-Fi 2".to_owned()),
                 wifi_name: Some("Office".to_owned()),
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 3_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: STUDIO_FP.to_owned(),
@@ -1192,6 +1196,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
                 interface_description: Some("USB-C Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 4_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: STUDIO_FP.to_owned(),
@@ -1206,6 +1211,7 @@ fn local_discovery_label_precedence_duplicate_names_and_local_rename_without_pro
                 interface_description: None,
                 wifi_name: None,
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 5_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: STUDIO_FP.to_owned(),
@@ -1304,6 +1310,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
                 interface_description: Some("Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 2_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: STUDIO_FP.to_owned(),
@@ -1318,6 +1325,7 @@ fn local_discovery_invalidates_on_expiry_denial_roam_wake_rejects_late_and_prese
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Studio Wi-Fi".to_owned()),
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 3_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: STUDIO_FP.to_owned(),
@@ -1484,6 +1492,7 @@ fn open_map_expires_local_discovery_groups_advances_age_and_refreshes_passively_
             interface_description: Some("Ethernet".to_owned()),
             wifi_name: None,
             browse_generation: 1,
+            continuity_generation: 1,
             freshest_age_ms: 2_000,
             associations: vec![LocalDiscoveryAssociation {
                 fingerprint: STUDIO_FP.to_owned(),
@@ -1589,6 +1598,7 @@ fn failed_passive_standing_refresh_withdraws_groups_while_connectivity_check_fol
             interface_description: Some("Ethernet".to_owned()),
             wifi_name: None,
             browse_generation: 2,
+            continuity_generation: 2,
             freshest_age_ms: 1_000,
             associations: vec![LocalDiscoveryAssociation {
                 fingerprint: STUDIO_FP.to_owned(),
@@ -1671,4 +1681,130 @@ fn failed_passive_standing_refresh_withdraws_groups_while_connectivity_check_fol
         snap.discovery_groups.is_empty(),
         "failed passive refresh must withdraw stale discovery groups immediately"
     );
+}
+
+#[test]
+fn single_interface_roam_drops_roamed_custom_label_while_surviving_interface_keeps_its_label() {
+    let studio = make_remote(
+        "Studio",
+        STUDIO_FP,
+        RemoteStatus::Available,
+        Some(operate_grant()),
+    );
+    let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
+    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
+    let _ = asked(&mut replies);
+
+    let eth_group = LocalDiscoveryInterfaceGroup {
+        interface_index: 4,
+        interface_name: "en0".to_owned(),
+        interface_description: Some("Ethernet".to_owned()),
+        wifi_name: None,
+        browse_generation: 1,
+        continuity_generation: 1,
+        freshest_age_ms: 2_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 2_000,
+            expires_in_ms: 60_000,
+        }],
+    };
+    let wifi_before = LocalDiscoveryInterfaceGroup {
+        interface_index: 9,
+        interface_name: "en1".to_owned(),
+        interface_description: Some("Wi-Fi".to_owned()),
+        wifi_name: Some("Home Wi-Fi".to_owned()),
+        browse_generation: 1,
+        continuity_generation: 2,
+        freshest_age_ms: 2_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 2_000,
+            expires_in_ms: 60_000,
+        }],
+    };
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                groups: vec![eth_group.clone(), wifi_before],
+            })),
+            Vec::new(),
+        );
+        w.set_network_map_group_label("lan:1:4".to_owned(), "Desk dock".to_owned());
+        w.set_network_map_group_label("lan:2:9".to_owned(), "Home lounge".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovery_group("lan:1:4")
+            .unwrap()
+            .display_label,
+        "Desk dock"
+    );
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovery_group("lan:2:9")
+            .unwrap()
+            .display_label,
+        "Home lounge"
+    );
+
+    // Wi-Fi roams to a different network (same global browse_generation = 1 because Ethernet
+    // survived unchanged, but Wi-Fi gets a fresh per-interface continuity_generation = 3).
+    let wifi_after_roam = LocalDiscoveryInterfaceGroup {
+        interface_index: 9,
+        interface_name: "en1".to_owned(),
+        interface_description: Some("Wi-Fi".to_owned()),
+        wifi_name: Some("Office Wi-Fi".to_owned()),
+        browse_generation: 1,
+        continuity_generation: 3,
+        freshest_age_ms: 1_000,
+        associations: vec![LocalDiscoveryAssociation {
+            fingerprint: STUDIO_FP.to_owned(),
+            remote_name: "Studio".to_owned(),
+            age_ms: 1_000,
+            expires_in_ms: 60_000,
+        }],
+    };
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(2),
+            Some(2),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                groups: vec![eth_group, wifi_after_roam],
+            })),
+            Vec::new(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    let snap = rt.state.network_map.snapshot();
+    assert_eq!(
+        snap.discovery_group("lan:1:4").unwrap().display_label,
+        "Desk dock",
+        "unaffected surviving Ethernet must keep its custom local label"
+    );
+    assert!(
+        snap.discovery_group("lan:2:9").is_none(),
+        "old Wi-Fi continuity ID must be gone after roam"
+    );
+    let roamed_wifi = snap.discovery_group("lan:3:9").unwrap();
+    assert_eq!(
+        roamed_wifi.display_label, "Office Wi-Fi",
+        "roamed Wi-Fi must drop the old custom label and use the new network's label"
+    );
+    assert_eq!(roamed_wifi.label_source, DiscoveryLabelSource::WifiName);
 }

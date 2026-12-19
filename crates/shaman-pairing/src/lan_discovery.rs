@@ -389,10 +389,13 @@ pub struct DiscoveryInterfaceMetadata {
 struct CacheState {
     browse_generation: u64,
     policy_enabled: bool,
+    os_permission_denied: bool,
     min_ttl: Duration,
     max_ttl: Duration,
     entries: HashMap<PairingKey, Vec<LanDiscoveryCandidate>>,
     interface_metadata: HashMap<u32, DiscoveryInterfaceMetadata>,
+    next_interface_continuity: u64,
+    interface_continuity: HashMap<u32, u64>,
 }
 
 /// Memory-only, interface-scoped LAN discovery candidate cache shared by
@@ -437,10 +440,13 @@ impl LanDiscoveryCache {
             state: StdMutex::new(CacheState {
                 browse_generation: 1,
                 policy_enabled: true,
+                os_permission_denied: false,
                 min_ttl,
                 max_ttl,
                 entries: HashMap::new(),
                 interface_metadata: HashMap::new(),
+                next_interface_continuity: 1,
+                interface_continuity: HashMap::new(),
             }),
         }
     }
@@ -456,6 +462,32 @@ impl LanDiscoveryCache {
         self.lock_state().policy_enabled
     }
 
+    /// Whether OS local-network browse permission is currently denied.
+    pub fn is_os_permission_denied(&self) -> bool {
+        self.lock_state().os_permission_denied
+    }
+
+    /// Records OS-level local-network permission denial separately from user
+    /// policy (`#1286`). Setting `denied = true` bumps `browse_generation` and
+    /// evicts cached candidates immediately; setting `denied = false` (e.g.
+    /// after a retry on wake/network change succeeds) restores active standing.
+    pub fn set_os_permission_denied(&self, denied: bool) -> (u64, usize) {
+        let mut state = self.lock_state();
+        if state.os_permission_denied == denied {
+            return (state.browse_generation, 0);
+        }
+        state.os_permission_denied = denied;
+        if denied {
+            state.browse_generation = state.browse_generation.saturating_add(1);
+            state.interface_metadata.clear();
+            state.interface_continuity.clear();
+            let evicted = clear_all_entries(&mut state.entries);
+            (state.browse_generation, evicted)
+        } else {
+            (state.browse_generation, 0)
+        }
+    }
+
     /// Enables or disables discovery admission policy (e.g. OS local-network
     /// permission change). Any change bumps `browse_generation` and evicts all
     /// cached candidates immediately.
@@ -467,6 +499,7 @@ impl LanDiscoveryCache {
         state.policy_enabled = enabled;
         state.browse_generation = state.browse_generation.saturating_add(1);
         state.interface_metadata.clear();
+        state.interface_continuity.clear();
         let evicted = clear_all_entries(&mut state.entries);
         (state.browse_generation, evicted)
     }
@@ -496,7 +529,7 @@ impl LanDiscoveryCache {
         let mut state = self.lock_state();
         evict_expired_locked(&mut state.entries, now);
 
-        if !state.policy_enabled {
+        if !state.policy_enabled || state.os_permission_denied {
             return LanDiscoveryIngestOutcome {
                 rejected: Some(LanCandidateRejection::PolicyDisabled),
                 ..Default::default()
@@ -579,6 +612,16 @@ impl LanDiscoveryCache {
 
         let clamped_ttl = observed.ttl.clamp(state.min_ttl, state.max_ttl);
         let expires_at = now + clamped_ttl;
+        if !state
+            .interface_continuity
+            .contains_key(&observed.interface.index)
+        {
+            let continuity = state.next_interface_continuity;
+            state.next_interface_continuity = state.next_interface_continuity.saturating_add(1);
+            state
+                .interface_continuity
+                .insert(observed.interface.index, continuity);
+        }
         let mut outcome = LanDiscoveryIngestOutcome {
             skipped_proxy,
             skipped_ineligible_or_off_link,
@@ -665,7 +708,7 @@ impl LanDiscoveryCache {
     ) -> Vec<LanDiscoveryCandidate> {
         let mut state = self.lock_state();
         evict_expired_locked(&mut state.entries, now);
-        if !state.policy_enabled {
+        if !state.policy_enabled || state.os_permission_denied {
             return Vec::new();
         }
         let key = PairingKey(server_pin, pairing_generation);
@@ -722,7 +765,7 @@ impl LanDiscoveryCache {
         let mut state = self.lock_state();
         evict_expired_locked(&mut state.entries, now);
         let browse_generation = state.browse_generation;
-        if !state.policy_enabled {
+        if !state.policy_enabled || state.os_permission_denied {
             return LocalDiscoverySnapshot {
                 standing: LocalDiscoveryStanding::DeniedOrDisabled,
                 browse_generation,
@@ -799,12 +842,18 @@ impl LanDiscoveryCache {
             });
             let freshest_age_ms = associations.iter().map(|a| a.age_ms).min().unwrap_or(0);
             let meta = state.interface_metadata.get(&interface_index);
+            let continuity_generation = state
+                .interface_continuity
+                .get(&interface_index)
+                .copied()
+                .unwrap_or(browse_generation);
             groups.push(LocalDiscoveryInterfaceGroup {
                 interface_index,
                 interface_name: accum.interface_name,
                 interface_description: meta.and_then(|m| m.description.clone()),
                 wifi_name: meta.and_then(|m| m.wifi_name.clone()),
                 browse_generation,
+                continuity_generation,
                 freshest_age_ms,
                 associations,
             });
@@ -846,6 +895,7 @@ impl LanDiscoveryCache {
     pub fn on_interface_removed(&self, interface_index: u32) -> usize {
         let mut state = self.lock_state();
         state.interface_metadata.remove(&interface_index);
+        state.interface_continuity.remove(&interface_index);
         let mut evicted = 0usize;
         state.entries.retain(|_, list| {
             let before = list.len();
@@ -923,6 +973,7 @@ impl LanDiscoveryCache {
         let mut state = self.lock_state();
         state.browse_generation = state.browse_generation.saturating_add(1);
         state.interface_metadata.clear();
+        state.interface_continuity.clear();
         let evicted = clear_all_entries(&mut state.entries);
         (state.browse_generation, evicted)
     }

@@ -6351,6 +6351,7 @@ fn pose_network_map_discovery(
                 interface_description: Some("Ethernet".to_owned()),
                 wifi_name: None,
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 4_000,
                 associations: vec![
                     LocalDiscoveryAssociation {
@@ -6373,6 +6374,7 @@ fn pose_network_map_discovery(
                 interface_description: Some("Wi-Fi".to_owned()),
                 wifi_name: Some("Studio Wi-Fi".to_owned()),
                 browse_generation: 1,
+                continuity_generation: 1,
                 freshest_age_ms: 7_000,
                 associations: vec![LocalDiscoveryAssociation {
                     fingerprint: studio_fp,

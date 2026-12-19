@@ -701,8 +701,14 @@ pub struct LocalDiscoveryInterfaceGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_name: Option<String>,
     /// Monotonic browse generation that produced these observations, used to
-    /// fence late snapshots and scope local group labels to continuity.
+    /// fence late snapshots.
     pub browse_generation: u64,
+    /// Per-interface monotonic continuity generation (`#1286`): bumped
+    /// whenever this receiving interface is removed, changes prefix/network,
+    /// or restarts after wake/roam, while unaffected surviving interfaces keep
+    /// their continuity generation and local user label.
+    #[serde(default)]
+    pub continuity_generation: u64,
     /// Elapsed age in milliseconds since the freshest accepted announcement in
     /// this interface group.
     pub freshest_age_ms: u64,

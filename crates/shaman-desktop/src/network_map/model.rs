@@ -889,7 +889,12 @@ fn build_discovery_groups(
             .min()
             .unwrap_or(raw.freshest_age_ms);
 
-        let id = format!("lan:{}:{}", raw.browse_generation, raw.interface_index);
+        let continuity = if raw.continuity_generation != 0 {
+            raw.continuity_generation
+        } else {
+            raw.browse_generation
+        };
+        let id = format!("lan:{continuity}:{}", raw.interface_index);
         let (base_label, label_source) = resolve_group_label(
             local_group_labels.get(&id).map(String::as_str),
             raw.wifi_name.as_deref(),
