@@ -398,12 +398,7 @@ fn node_ink(k: &Kit, i: usize) -> Color {
 }
 fn nodes(m: &Map, k: &Kit) -> El {
     let target = m.target();
-    // Give the built-in midpoint labels an opaque backing over the wires.
-    let mut graph_kit = k.clone();
-    graph_kit.c.layer_02 = k.c.bg_base;
-    graph_kit.c.border_strong = k.c.text_faint;
-    graph_kit.c.border_muted = k.c.text_faint.alpha(0.4);
-    graph_kit.c.text_muted = k.c.text_base;
+    let graph_kit = crate::theme::prototype_map_kit(k);
     NodeGraph::new(|w: &mut Window| &mut map(w).graph)
         .key("topology")
         .label("Network graph")

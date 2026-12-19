@@ -2,10 +2,10 @@
 
 Throwaway comparison for [Prototype desktop network maps and compare how people read a handoff](https://github.com/jake-tucker/shaman/issues/1246). The fixtures are fictional. Debug scenes run in a separate window without starting or contacting a Shaman server.
 
-From the branch root, open either renderer with one command.
+From the branch root, open the selected NodeGraph prototype.
 
 ```sh
-cargo run --locked -p shaman-desktop -- --scene prototype-map-canvas
+cargo run --locked -p shaman-desktop -- --scene prototype-map-nodes
 ```
 
 Use the buttons at the bottom or the left and right arrow keys to switch. Both renderers use [one set of fixtures, replay and inspector](../src/prototype_map.rs). Each keeps its own zoom and pan. The graph refits when the available area changes. Select a device or connection label in Canvas, or a card or wire in NodeGraph. Use Fit to get back to the overview.

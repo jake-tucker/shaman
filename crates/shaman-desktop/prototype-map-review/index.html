@@ -36,7 +36,7 @@ footer{color:#b2b6c4;padding:8px 14px;font-size:12px;justify-content:space-betwe
 </main>
 <footer><span>Rune screenshots · use the controls above to compare</span><span>← → Switch renderer</span></footer>
 <script>
-const state=[1,0,1]
+const state=[0,0,1]
 function show(){
  document.querySelectorAll('section').forEach((group,i)=>[...group.children].forEach((button,j)=>{
   button.setAttribute('aria-pressed',state[i]===j)

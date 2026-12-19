@@ -617,6 +617,17 @@ fn contrast(a: Color, b: Color) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn prototype_map_kit(k: &Kit) -> Kit {
+    // Give the built-in midpoint labels an opaque backing over the wires.
+    let mut graph_kit = k.clone();
+    graph_kit.c.layer_02 = k.c.bg_base;
+    graph_kit.c.border_strong = k.c.text_faint;
+    graph_kit.c.border_muted = k.c.text_faint.alpha(0.4);
+    graph_kit.c.text_muted = k.c.text_base;
+    graph_kit
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use rune::color::hex;
