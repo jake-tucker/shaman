@@ -1577,6 +1577,28 @@ impl<C: Client> Runtime<C> {
                 self.updates.clone(),
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::RemoteEdit(edit) => {
+                let local = self.managed.attached_administration(self.server_run);
+                let arrivals = self.arrivals.clone();
+                tokio::spawn(async move {
+                    let id = edit.id;
+                    let result = match local
+                        .remote_edit(shaman_protocol::RemoteEditRequest::Apply(edit))
+                        .await
+                    {
+                        Ok(Some(result)) => result,
+                        _ => local
+                            .remote_edit(shaman_protocol::RemoteEditRequest::Lookup(id))
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| {
+                                Err(shaman_client_model::remote_edit::UNKNOWN.to_owned())
+                            }),
+                    };
+                    let _ = arrivals.send(Arrival::Answer(RuntimeEvent::RemoteEdit((id, result))));
+                });
+            }
             RuntimeRequest::RelayEntries(request) => {
                 let local = self.managed.administration();
                 let arrivals = self.arrivals.clone();

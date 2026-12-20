@@ -810,6 +810,7 @@ mod tests {
 
     fn remote(name: &str, fingerprint: &str, status: RemoteStatus, paused: bool) -> Remote {
         Remote {
+            edit_revision: Default::default(),
             name: name.to_owned(),
             ways: Vec::new(),
             fingerprint: fingerprint.to_owned(),

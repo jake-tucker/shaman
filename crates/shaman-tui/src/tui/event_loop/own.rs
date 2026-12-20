@@ -468,9 +468,6 @@ impl TuiClient {
                     submissions(),
                 );
             }
-            ApplicationTransition::SetRemoteIcon { name, icon } => {
-                spawn_remote_icon_set(managed.administration(), name, icon, submissions());
-            }
             ApplicationTransition::ListModels(request) => {
                 let commands = managed.session_commands_for(request.outlook().clone());
                 let results = Answers::to(context, TuiAnswer::Models);
@@ -812,12 +809,6 @@ pub(super) enum OwnSubmissionResult {
     /// success carries no result of its own: it reaches every client,
     /// including this one, through the ordinary catalog stream instead.
     WorkspaceIconSetFailed { origin: Outlook, error: String },
-    /// The Client's own Server kept a user's chosen Remote Icon. Nothing
-    /// else carries a Remote's Icon to this Client, so the success is what
-    /// it redraws from.
-    RemoteIconSet { name: String, icon: String },
-    /// A user's chosen Remote Icon was refused or could not be sent.
-    RemoteIconSetFailed { error: String },
 }
 
 #[derive(Debug)]
@@ -1694,26 +1685,6 @@ fn spawn_workspace_icon_set(
                 origin,
             });
         }
-    });
-}
-
-/// Sends a user's chosen Remote Icon to the Client's own Server, which keeps
-/// it beside the Remote's name, and reports how it went: nothing else tells
-/// this Client a Remote's Icon changed.
-fn spawn_remote_icon_set(
-    commands: Administration,
-    name: String,
-    icon: String,
-    results: Answers<OwnSubmissionResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.set_remote_icon(&name, &icon).await {
-            Ok(()) => OwnSubmissionResult::RemoteIconSet { name, icon },
-            Err(error) => OwnSubmissionResult::RemoteIconSetFailed {
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
     });
 }
 

@@ -456,6 +456,7 @@ mod tests {
     fn seed_committed_remote(data_dir: &Path, name: &str, server_pin: Fingerprint) -> StoredRemote {
         let stored = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: name.to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],

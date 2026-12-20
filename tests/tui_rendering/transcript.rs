@@ -2456,6 +2456,7 @@ fn model_names_follow_the_open_sessions_origin_for_messages_and_working() {
         .expect("open the Connect picker");
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: Vec::new(),

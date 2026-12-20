@@ -115,6 +115,7 @@ fn client(workspace: &Path, show_icons: bool, paired: Option<Option<&str>>) -> A
         application
             .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
                 Remote {
+                    edit_revision: Default::default(),
                     name: OUR_NAME.to_owned(),
                     fingerprint: KEY.to_owned(),
                     ways: Vec::new(),
@@ -1085,6 +1086,7 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
             Remote {
+                edit_revision: Default::default(),
                 name: "atelier".to_owned(),
                 fingerprint: KEY.to_owned(),
                 ways: Vec::new(),
@@ -1226,10 +1228,8 @@ fn the_headers_remote_icon_chooses_the_icon_of_the_remote_the_open_subagent_live
         "the header names the open subagent's remote beside its glyph: {header:?}"
     );
     press_text(&mut application, &MONITOR.to_string());
-    let chosen = press_key(&mut application, crossterm::event::KeyCode::Enter);
-    let ApplicationTransition::SetRemoteIcon { name, .. } = chosen else {
-        panic!("the header's remote glyph opens the icon picker over a remote: {chosen:?}");
-    };
+    press_key(&mut application, crossterm::event::KeyCode::Enter);
+    let name = application.take_remote_edit().expect("a remote edit").name;
     assert_eq!(
         name, OUR_NAME,
         "the icon chosen is the open subagent's remote's, not the outlook's server's"

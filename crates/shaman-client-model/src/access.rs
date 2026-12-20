@@ -119,6 +119,7 @@ pub struct AccessFlow {
     pub invite: shaman_protocol::InviteStanding,
     pub offers: shaman_protocol::PairBackOffers,
     pub relays: Option<shaman_protocol::RelayListing>,
+    pub editor: crate::remote_edit::Editor,
     pub entries: crate::relays::Entries,
     pub ready: bool,
     peers_received: bool,
@@ -144,6 +145,7 @@ impl AccessFlow {
             }
             ManagedEvent::Peers(_) => self.peers_received = true,
             ManagedEvent::Remotes(remotes) => {
+                self.editor.observe(remotes);
                 self.entries.machines_changed(remotes);
                 self.remotes_received = true;
             }

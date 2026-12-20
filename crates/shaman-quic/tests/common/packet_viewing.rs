@@ -177,6 +177,7 @@ async fn phone(scenario: Scenario) {
     let way = Way::Direct(harness.h2_addr);
     let stored = StoredRemote {
         remote: Remote {
+            edit_revision: Default::default(),
             name: "desk".into(),
             fingerprint: origin.clone(),
             ways: vec![way.clone(), Way::Relay(fixture.address.clone())],
@@ -535,6 +536,7 @@ async fn observed_pairing() -> (
     let way = Way::Direct(harness.h2_addr);
     let stored = StoredRemote {
         remote: Remote {
+            edit_revision: Default::default(),
             name: "desk".into(),
             fingerprint: remote.fingerprint().to_hex(),
             ways: vec![way.clone()],

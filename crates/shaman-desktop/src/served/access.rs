@@ -350,3 +350,87 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
     converge(&replacement, &[], false);
     window.close();
 }
+
+#[test]
+fn terminal_and_window_trade_offline_remote_edits() {
+    use shaman::tui::{Application, ApplicationEvent, CommandId, SemanticCommandId};
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("local-edits"));
+    let studio = tokio.block_on(TestServer::start("offline-studio"));
+    let address = tokio.block_on(studio.enable_serving());
+    tokio.block_on(local.pair_with("studio", &studio, address));
+    tokio.block_on(studio.stop_by_hand());
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let (mut window, _holder) = on_its_landing(&local);
+    window.until("remote listed", |rt| {
+        rt.state.model.remotes().named("studio").map(|_| ())
+    });
+    window.rt.update(|w, _| {
+        let remote = w.model.remotes().named("studio").unwrap().clone();
+        w.model.remote_editor().open(&remote);
+        w.model.remote_editor().draft.as_mut().unwrap().name = "desk".into();
+        assert!(w.model.save_remote());
+        w.model.remote_editor().close();
+        w.reply(Vec::new());
+    });
+    let mut follow = |terminal: &mut Application, name: &str| {
+        tokio.block_on(async {
+            tokio::time::timeout(PROGRESS_DEADLINE, async {
+                while terminal.client_model().remotes().named(name).is_none()
+                    || !terminal.client_model().access_reading().ready
+                {
+                    terminal
+                        .handle_event(ApplicationEvent::Managed(stream.next().await.unwrap()))
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    };
+    follow(&mut terminal, "desk");
+    let invoke =
+        |app: &mut Application, cmd| app.handle_event(ApplicationEvent::Command(cmd)).unwrap();
+    invoke(
+        &mut terminal,
+        CommandId::InvokeSemantic(SemanticCommandId::ConnectOpen),
+    );
+    terminal
+        .handle_event(ApplicationEvent::RemotesListed(
+            tokio.block_on(local.user.list_remotes()).unwrap(),
+        ))
+        .unwrap();
+    invoke(
+        &mut terminal,
+        CommandId::InvokeSemantic(SemanticCommandId::ConnectNext),
+    );
+    invoke(&mut terminal, CommandId::EditRemote);
+    invoke(&mut terminal, CommandId::RemoteEditInsert(" two".into()));
+    invoke(&mut terminal, CommandId::RemoteEditCycle(true));
+    invoke(&mut terminal, CommandId::RemoteEditSave);
+    let edit = terminal.take_remote_edit().unwrap();
+    assert_eq!(edit.name, "desk two");
+    let id = edit.id;
+    let admin = local.user.administration();
+    let _lost = tokio
+        .block_on(admin.remote_edit(shaman_protocol::RemoteEditRequest::Apply(edit)))
+        .unwrap();
+    assert_eq!(
+        tokio
+            .block_on(admin.remote_edit(shaman_protocol::RemoteEditRequest::Lookup(id)))
+            .unwrap(),
+        Some(Ok(()))
+    );
+    follow(&mut terminal, "desk two");
+    window.until("terminal edit received", |rt| {
+        rt.state
+            .model
+            .remotes()
+            .named("desk two")
+            .and_then(|r| r.icon.clone())
+    });
+    window.close();
+}

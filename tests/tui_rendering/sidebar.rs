@@ -5850,6 +5850,7 @@ const EVERYWHERE: &str = "Everywhere";
 
 fn remote(name: &str, status: RemoteStatus) -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: format!("{name}-fingerprint"),
         ways: Vec::new(),

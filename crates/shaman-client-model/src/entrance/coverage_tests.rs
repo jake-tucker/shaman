@@ -320,6 +320,7 @@ fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_
     let mut model = model();
     act(&mut model, ReaderAct::TurnOutlook(studio()));
     let studio_remote = shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "studio's".to_owned(),
         ways: Vec::new(),
@@ -366,6 +367,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
     let mut model = model();
     act(&mut model, ReaderAct::TurnOutlook(studio()));
     let studio_remote = shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "studio's".to_owned(),
         ways: Vec::new(),
@@ -529,6 +531,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
     };
     assert_eq!(second_session, desk_ref);
     let mut study_remote = shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: "study".to_owned(),
         fingerprint: "studio's".to_owned(),
         ways: Vec::new(),
@@ -566,6 +569,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
 #[test]
 fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering() {
     let remote = |name: &str, fp: &str| shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: fp.to_owned(),
         ways: Vec::new(),
@@ -706,6 +710,7 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
 #[test]
 fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote() {
     let remote = |name: &str, fp: &str| shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: fp.to_owned(),
         ways: Vec::new(),
@@ -1380,6 +1385,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
         let mut model = model();
         model.hold_paired_remote_catalogs(true);
         let studio_remote = Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fp".to_owned(),
             ways: Vec::new(),
@@ -1482,6 +1488,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
         let follow_up = lifecycle_at(
             &mut model,
             ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fp".to_owned(),
                 ways: Vec::new(),
@@ -1506,6 +1513,7 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
     let mut model = model();
     model.hold_paired_remote_catalogs(true);
     let studio_remote = Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "studio-fp".to_owned(),
         ways: Vec::new(),

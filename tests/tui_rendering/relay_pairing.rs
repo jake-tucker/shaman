@@ -3780,6 +3780,7 @@ fn redeemed(application: &mut Application, request: ConnectRequest) {
         .handle_event(ApplicationEvent::RemoteRedeemed {
             request,
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: FINGERPRINT.to_owned(),
                 ways: vec![Way::Relay(COMPANY.to_owned())],

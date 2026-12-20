@@ -84,6 +84,8 @@ pub(crate) fn capability_key(capability: PeerCapability) -> String {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeersView {
     #[cfg(any(debug_assertions, test))]
+    pub(crate) preview_editor: bool,
+    #[cfg(any(debug_assertions, test))]
     pub(crate) preview_machines: bool,
     /// Expanded machine rows follow the pin across local renames.
     managing: std::collections::HashSet<String>,
@@ -318,6 +320,16 @@ impl Window {
         }
         view.opened_here.retain(|opened| opened != pin);
 
+        if self
+            .model
+            .access_reading()
+            .editor
+            .draft
+            .as_ref()
+            .is_some_and(|e| e.fingerprint == pin)
+        {
+            self.model.remote_editor().close();
+        }
         // Closing one machine abandons only its private drafts. An accepted
         // save still needs to receive its own answer.
         if let Some(peer) = self.model.peers().iter().find(|p| p.fingerprint == pin) {
@@ -662,6 +674,170 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     list
 }
 
+fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit) -> El {
+    let editor = &window.model.access_reading().editor;
+    let key = format!("remote-edit-{}-{}", remote.fingerprint, remote.name);
+    let mut controls = col()
+        .key(key.clone())
+        .role("group")
+        .label(format!("Local appearance of {}", remote.name))
+        .gap(6.);
+    let Some(edit) = editor.draft.as_ref().filter(|e| {
+        e.fingerprint == remote.fingerprint
+            && (e.reviewed_name == remote.name
+                || (window.model.remotes().named(&e.reviewed_name).is_none()
+                    && window
+                        .model
+                        .remotes()
+                        .listed()
+                        .iter()
+                        .find(|r| r.fingerprint == e.fingerprint)
+                        == Some(remote)))
+    }) else {
+        let target = remote.clone();
+        return controls.child(
+            Button::new("Edit name and icon")
+                .disabled(editor.busy())
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    w.model.remote_editor().open(&target);
+                    w.settings.remote_icon_query = rune::TextEdit::new("");
+                    w.settings.remote_name = rune::TextEdit::new(&target.name);
+                    w.settings.remote_name.focused = true;
+                    tx.focus_when_shown("remote-edit-name", true);
+                })
+                .build(kit)
+                .key(format!("{key}-open"))
+                .label(format!("Edit name and icon for {}", remote.name)),
+        );
+    };
+    controls = controls.child(
+        rune_kit::TextInput::new(&window.settings.remote_name)
+            .label("Local name")
+            .placeholder("Local name")
+            .invalid(editor.error.is_some())
+            .width(None)
+            .on_edit(|w: &mut Window| &mut w.settings.remote_name)
+            .build(kit)
+            .key("remote-edit-name"),
+    );
+    if let Some(message) = &editor.error {
+        controls = controls.child(
+            text(message.clone())
+                .key("remote-edit-error")
+                .font(kit.ty.small_medium)
+                .color(theme::role(kit, StatusRole::Warning))
+                .role("alert")
+                .label(message.clone())
+                .wrap(),
+        );
+    }
+    let icon = edit.icon.as_deref().unwrap_or("Default");
+    let glyph = shaman_icons::glyph(icon).unwrap_or(shaman_icons::MONITOR);
+    controls = controls.child(
+        row()
+            .key("remote-edit-icon")
+            .center_y()
+            .gap(6.)
+            .role("group")
+            .label(format!("Icon: {icon}"))
+            .child(crate::icons::glyph(glyph, 18., kit.c.icon_base).key("remote-edit-glyph"))
+            .child(
+                text(format!("Icon · {icon}"))
+                    .key("remote-edit-icon-label")
+                    .font(kit.ty.ui_medium)
+                    .color(kit.c.text_base),
+            ),
+    );
+    controls = controls.child(
+        rune_kit::TextInput::new(&window.settings.remote_icon_query)
+            .label("Search icons")
+            .placeholder("Search icons")
+            .width(None)
+            .on_edit(|w: &mut Window| &mut w.settings.remote_icon_query)
+            .build(kit)
+            .key("remote-edit-search"),
+    );
+    let query = window.settings.remote_icon_query.text.trim();
+    if !query.is_empty() {
+        let matches = shaman_icons::search(query);
+        if matches.is_empty() {
+            controls = controls.child(
+                text("No icons found")
+                    .key("remote-edit-empty")
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .role("status")
+                    .label("No icons found"),
+            );
+        }
+        for entry in matches.into_iter().take(5) {
+            let name = entry.name;
+            controls = controls.child(
+                row()
+                    .key(format!("remote-edit-option-{name}"))
+                    .center_y()
+                    .gap(6.)
+                    .role("group")
+                    .label(name)
+                    .child(
+                        crate::icons::glyph(entry.glyph, 18., kit.c.icon_base)
+                            .key(format!("remote-edit-glyph-{name}")),
+                    )
+                    .child(
+                        Button::new(name)
+                            .disabled(editor.busy())
+                            .on_press(move |w: &mut Window| {
+                                if let Some(edit) = &mut w.model.remote_editor().draft {
+                                    edit.icon = Some(name.into());
+                                }
+                                w.settings.remote_icon_query = rune::TextEdit::new("");
+                            })
+                            .build(kit)
+                            .key(format!("remote-edit-choose-{name}"))
+                            .label(format!("Choose {name}")),
+                    ),
+            );
+        }
+    } else {
+        for (forward, label, key) in [
+            (false, "Previous icon", "remote-edit-prev"),
+            (true, "Next icon", "remote-edit-next"),
+        ] {
+            controls = controls.child(
+                Button::new(label)
+                    .disabled(editor.busy())
+                    .on_press(move |w: &mut Window| w.model.remote_editor().cycle(forward))
+                    .build(kit)
+                    .key(key),
+            );
+        }
+    }
+    controls
+        .child(
+            Button::new(if editor.busy() { "Saving…" } else { "Save" })
+                .disabled(editor.busy())
+                .on_press(|w: &mut Window, tx: &mut Tx| {
+                    if let Some(edit) = &mut w.model.remote_editor().draft {
+                        edit.name.clone_from(&w.settings.remote_name.text);
+                    }
+                    if w.model.save_remote() {
+                        w.reply(Vec::new());
+                    } else {
+                        w.settings.remote_name.focused = true;
+                        tx.focus_when_shown("remote-edit-name", true);
+                    }
+                })
+                .build(kit)
+                .key("remote-edit-save"),
+        )
+        .child(
+            Button::new(if editor.busy() { "Close" } else { "Cancel" })
+                .on_press(|w: &mut Window| w.model.remote_editor().close())
+                .build(kit)
+                .key("remote-edit-cancel"),
+        )
+}
+
 fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: &Kit) -> El {
     let pin = machine.fingerprint;
     let key = |part: &str| part_key(pin, part);
@@ -731,6 +907,18 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
                 .w_full()
                 .center_y()
                 .gap(6.)
+                .children(machine.remotes.first().map(|remote| {
+                    crate::icons::glyph(
+                        remote
+                            .icon
+                            .as_deref()
+                            .and_then(shaman_icons::glyph)
+                            .unwrap_or(shaman_icons::MONITOR),
+                        18.,
+                        kit.c.icon_base,
+                    )
+                    .key(key("machine-icon"))
+                }))
                 .child(title("machine-name", label.clone()).grow(1.).min_w(0.))
                 .child(manage),
         )
@@ -763,6 +951,7 @@ fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: 
                 body = body.child(pending("pending-outbound", offer));
             }
             for remote in &machine.remotes {
+                body = body.child(remote_controls(window, remote, kit));
                 body = body.child(super::serving::remote_card(window, remote, kit));
             }
         }

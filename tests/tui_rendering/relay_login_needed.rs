@@ -750,6 +750,7 @@ fn everything_else_stays_live_while_a_relay_needs_a_login_or_is_unreachable() {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Relay(COMPANY.to_owned())],

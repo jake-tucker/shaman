@@ -1777,6 +1777,7 @@ mod tests {
 
     fn sample_remote(status: RemoteStatus, paused: bool) -> Remote {
         Remote {
+            edit_revision: Default::default(),
             name: "workstation".to_owned(),
             ways: vec![
                 Way::Direct("192.168.1.20:7777".parse().unwrap()),

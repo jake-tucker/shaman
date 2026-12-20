@@ -499,6 +499,14 @@ impl Administration {
         .await
     }
 
+    pub async fn remote_edit(
+        &self,
+        query: crate::protocol::RemoteEditRequest,
+    ) -> Result<Option<Result<(), String>>> {
+        self.post(&["pairing", "remote-edit"], &query, "Remote edit")
+            .await
+    }
+
     pub async fn list_offers(&self) -> Result<crate::protocol::PairBackOffers> {
         self.get(&["pairing", "offers"], "Offer listing").await
     }

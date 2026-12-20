@@ -30,6 +30,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -219,6 +220,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -249,6 +251,7 @@ fn choosing_local_again_restores_the_local_outlook_and_workspace() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -441,6 +444,7 @@ fn choosing_the_current_outlook_only_closes_the_picker() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -626,6 +630,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -715,6 +720,7 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -814,6 +820,7 @@ fn application_looking_at_studio() -> Application {
 
 fn studio_remote() -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "studio-fingerprint".to_owned(),
         ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -870,6 +877,7 @@ fn paired_remote_picker_shows_each_pairing_status() {
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     let remote = |name: &str| Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: format!("{name}-fingerprint"),
         ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -1001,6 +1009,7 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
         open_connect(&mut application);
         application
             .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+                edit_revision: Default::default(),
                 name: "workstation".to_owned(),
                 fingerprint: "workstation-fingerprint".to_owned(),
                 ways: vec![Way::Relay("https://relay.company.example".to_owned())],
@@ -1052,7 +1061,7 @@ fn a_remote_its_relay_joins_nothing_more_for_names_the_cap_on_its_row_and_says_w
         assert!(
             width < 80
                 || picker.contains(
-                    "↑↓ choose · c check · v details · a pair another · x remove · Esc close"
+                    "↑↓ choose · c check · v details · a pair another · e edit · x remove · Esc close"
                 ),
             "{picker}"
         );
@@ -1066,6 +1075,7 @@ fn a_remote_its_relay_joins_under_another_account_says_so_on_its_row_and_why_ben
         open_connect(&mut application);
         application
             .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+                edit_revision: Default::default(),
                 name: "workstation".to_owned(),
                 fingerprint: "workstation-fingerprint".to_owned(),
                 ways: vec![Way::Relay("https://relay.company.example".to_owned())],
@@ -1166,6 +1176,7 @@ fn the_selected_remote_lists_its_relays_whole_saying_which_this_server_uses() {
         open_connect(&mut application);
         application
             .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+                edit_revision: Default::default(),
                 name: "workstation".to_owned(),
                 fingerprint: "workstation-fingerprint".to_owned(),
                 ways: vec![
@@ -1264,6 +1275,7 @@ fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "known".to_owned(),
             ways: vec![Way::Direct("10.0.0.4:7777".parse().unwrap())],
@@ -1523,6 +1535,7 @@ fn successful_redemption_opens_the_paired_remote_picker() {
         .handle_event(ApplicationEvent::RemoteRedeemed {
             request,
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "fingerprint".to_owned(),
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -1548,6 +1561,7 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
     press(&mut application, KeyCode::Enter);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct("10.0.0.4:7777".parse().unwrap())],
@@ -1586,6 +1600,7 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
         .handle_event(ApplicationEvent::RemoteRedeemed {
             request,
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: "laptop-fingerprint".to_owned(),
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
@@ -2460,6 +2475,7 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
     let mut desk = studio_remote();
     desk.name = "desk".to_owned();
     let laptop = Remote {
+        edit_revision: Default::default(),
         name: "laptop".to_owned(),
         fingerprint: "laptop-fp".to_owned(),
         ways: Vec::new(),
@@ -2528,6 +2544,7 @@ fn a_remote_removed_by_another_hand_elsewhere_says_nothing() {
 #[test]
 fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_intact() {
     let remote = |name: &str, fp: &str| Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: fp.to_owned(),
         ways: Vec::new(),
@@ -2781,6 +2798,7 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
     open_connect(&mut application);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "a".repeat(64),
             ways: vec![
@@ -2873,6 +2891,7 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
     // Arrival order B: server pushes `Remotes` with `status: Unavailable` AFTER
     // the check response — wrong-pin guidance MUST stay preserved.
     let mut unavailable_studio = Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "a".repeat(64),
         ways: vec![

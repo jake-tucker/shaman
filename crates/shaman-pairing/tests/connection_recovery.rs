@@ -250,6 +250,7 @@ async fn fresh_proof_and_compatible_health_gate_every_ordinary_connection_and_pr
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(wrong_addr)],
@@ -596,6 +597,7 @@ async fn surviving_path_stays_intact_while_replacement_fences_vanished_feed_and_
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(addr1)],
@@ -921,6 +923,7 @@ async fn disabled_way_cut_preserves_independent_path_and_stale_replacement_callb
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(direct_addr), Way::Relay(relay_addr.clone())],
@@ -1189,6 +1192,7 @@ async fn lost_replies_for_prompts_approvals_and_commit_never_replay_automaticall
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(direct_addr), Way::Relay(relay_addr.clone())],
@@ -1564,6 +1568,7 @@ async fn health_failure_on_one_candidate_tries_remaining_permitted_ways() {
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![
@@ -1743,6 +1748,7 @@ async fn fenced_old_pairing_feed_exiting_concurrently_cannot_clobber_or_fence_re
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(addr1)],
@@ -2040,6 +2046,7 @@ async fn production_direct_upgrade_fences_managed_feed_and_notifies_connection_c
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -2416,6 +2423,7 @@ async fn background_retry_direct_staged_mid_dial_closed_drops_winner_without_ins
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(direct_addr), Way::Relay(relay_addr.clone())],
@@ -2775,6 +2783,7 @@ async fn background_changed_offer_mid_dial_network_change_drops_winner_without_i
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -3088,6 +3097,7 @@ async fn validate_or_replace_handles_survivor_fast_stall_and_failure() {
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(direct_addr), Way::Relay(relay_addr.clone())],
@@ -3388,6 +3398,7 @@ async fn low_data_mode_suppresses_speculative_upgrades_and_standby_but_allows_ne
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "lowdata".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -3622,6 +3633,7 @@ async fn backgrounding_pauses_http2_keepalive_pings_and_liveness_without_closing
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "bg-keepalive".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(proxy_addr)],

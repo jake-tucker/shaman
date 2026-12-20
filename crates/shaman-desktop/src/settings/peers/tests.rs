@@ -648,6 +648,7 @@ fn paired_remotes_show_received_network_read_grant_separate_from_disclosure() {
     use shaman_protocol::{Remote, RemoteStatus};
 
     let make_remote = |name: &str, grant: Option<PeerGrant>| Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: "1234567890abcdef".repeat(4),
         ways: Vec::new(),
@@ -716,6 +717,7 @@ fn directed_pairing_sharing_review_names_local_readers_and_withdraws_immediately
 
     // Outgoing remote ("Studio") with confirmed sharing -> then pending offline withdrawal.
     let mut studio = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: "1234567890abcdef".repeat(4),
         ways: Vec::new(),

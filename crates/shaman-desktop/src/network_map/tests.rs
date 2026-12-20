@@ -50,6 +50,7 @@ fn paused_grant() -> PeerGrant {
 
 fn make_remote(name: &str, fp: &str, status: RemoteStatus, grant: Option<PeerGrant>) -> Remote {
     let mut r = Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: fp.to_owned(),
         ways: vec![

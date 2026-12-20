@@ -161,6 +161,7 @@ fn open_connect(application: &mut Application) {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],

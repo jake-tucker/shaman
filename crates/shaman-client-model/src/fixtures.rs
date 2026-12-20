@@ -505,6 +505,7 @@ pub(crate) fn remote(
     status: shaman_protocol::RemoteStatus,
 ) -> shaman_protocol::Remote {
     shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: fingerprint.to_owned(),
         ways: Vec::new(),

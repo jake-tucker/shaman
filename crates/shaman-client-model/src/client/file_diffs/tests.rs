@@ -916,6 +916,7 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
     let desk = Outlook::Remote("desk".to_owned());
     let (mut model, old_session) = model_with_snapshot(studio.clone(), snapshot);
     let remote = |name: &str| shaman_protocol::Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: "fp-studio".to_owned(),
         ways: Vec::new(),

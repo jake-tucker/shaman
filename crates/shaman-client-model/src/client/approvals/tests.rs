@@ -457,6 +457,7 @@ fn stale_revision_reconciliation_unblocks_submitting_and_surfaces_error_while_li
 
 fn remote_entry(name: &str, fingerprint: &str) -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: fingerprint.to_owned(),
         ways: Vec::new(),

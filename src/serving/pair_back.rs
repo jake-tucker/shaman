@@ -1876,6 +1876,7 @@ mod tests {
         let id = Uuid::new_v4();
         let stored = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "b".to_owned(),
                 fingerprint: pin.to_hex(),
                 ways: Vec::new(),
@@ -2606,6 +2607,7 @@ mod tests {
         let new_offer_id = Uuid::new_v4();
         let provisional = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "b-new".to_owned(),
                 fingerprint: pin_b.to_hex(),
                 ways: vec![way_b.clone()],

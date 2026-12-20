@@ -392,6 +392,7 @@ fn accepting_refuses_a_name_taken_and_says_what_the_server_refused() {
     connect(
         &mut application,
         vec![Remote {
+            edit_revision: Default::default(),
             name: "laptop".to_owned(),
             fingerprint: "other".to_owned(),
             ways: Vec::new(),
@@ -523,6 +524,7 @@ fn made(withdrawn: bool, held_up: Option<OfferHeldUp>) -> MadeOffer {
 
 fn studio() -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "fingerprint".to_owned(),
         ways: Vec::new(),

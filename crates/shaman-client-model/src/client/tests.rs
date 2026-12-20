@@ -1315,6 +1315,7 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
         &mut model,
         crate::entrance::ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fp".to_owned(),
                 ways: Vec::new(),
@@ -1397,6 +1398,7 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
         &mut model,
         crate::entrance::ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "desk".to_owned(),
                 fingerprint: "studio-fp".to_owned(),
                 ways: Vec::new(),
@@ -2043,6 +2045,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fp".to_owned(),
                 ways: Vec::new(),
@@ -2102,6 +2105,7 @@ fn a_provisional_beginning_caught_by_unreachable_remote_waits_and_retries_automa
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "desk".to_owned(),
                 fingerprint: "studio-fp".to_owned(),
                 ways: Vec::new(),

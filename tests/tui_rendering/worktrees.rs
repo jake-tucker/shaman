@@ -1479,6 +1479,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
     answer(&mut app, transition, layout.at(&layout.linked));
     command(&mut app, SemanticCommandId::ConnectOpen);
     app.handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "studio-fingerprint".to_owned(),
         ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],

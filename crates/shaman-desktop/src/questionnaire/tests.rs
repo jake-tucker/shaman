@@ -855,6 +855,7 @@ fn unreachable_remote_holds_questionnaire_keeping_draft_and_retakes_when_recover
     hand(
         &mut rt,
         RuntimeEvent::Lifecycle(ManagedEvent::Remotes(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "fp-studio".to_owned(),
             ways: Vec::new(),

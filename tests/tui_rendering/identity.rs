@@ -1263,6 +1263,7 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             Remote {
+                edit_revision: Default::default(),
                 name: "future-box".to_owned(),
                 fingerprint: remote_fp.clone(),
                 ways: vec![Way::Direct("10.0.0.9:7777".parse().unwrap())],
@@ -1278,6 +1279,7 @@ fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_i
                 network_sharing: Default::default(),
             },
             Remote {
+                edit_revision: Default::default(),
                 name: "saved-studio".to_owned(),
                 fingerprint: "1122334455667788".repeat(4),
                 ways: vec![Way::Direct("10.0.0.10:7777".parse().unwrap())],

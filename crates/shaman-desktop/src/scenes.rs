@@ -2025,6 +2025,17 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-remote-access", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
     }),
+    ("settings-remote-saving", |w| {
+        access::pose_edit(w, false);
+        w.model.remote_editor().cycle(true);
+        w.model.save_remote();
+    }),
+    ("settings-remote-icons", |w| {
+        access::pose_edit(w, false);
+        w.settings.remote_icon_query = rune::TextEdit::new("md-bug");
+    }),
+    ("settings-remote-edit", |w| access::pose_edit(w, false)),
+    ("settings-remote-invalid", |w| access::pose_edit(w, true)),
     ("settings-relays", |w| access::pose_relays(w, false, false)),
     ("settings-relay-pinned", |w| {
         access::pose_relays(w, true, false)
@@ -6461,6 +6472,7 @@ fn pose_network_map_scene(
 
     attached(w, Platform::current());
     let mut studio = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000".to_owned(),
         ways: vec![
@@ -6502,6 +6514,7 @@ fn pose_network_map_scene(
         network_sharing: Default::default(),
     };
     let offline = Remote {
+        edit_revision: Default::default(),
         name: "Archive".to_owned(),
         fingerprint: "9999888877776666555544443333222211110000ffffeeddccbbaa9988776655".to_owned(),
         ways: vec![Way::Hostname {
@@ -6758,6 +6771,7 @@ fn pose_network_map_connections(
     w.settings.serving.reset_passive_connectivity();
     w.network_map.clear_selected_connection_continuity();
     let mut studio_out = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),
         ways: vec![
@@ -6980,6 +6994,7 @@ fn pose_network_map_handoff(w: &mut Window) {
     w.settings.serving.reset_passive_connectivity();
     w.network_map.clear_selected_connection_continuity();
     let mut studio_out = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),
         ways: vec![
@@ -7161,6 +7176,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
     w.settings.serving.reset_passive_connectivity();
     w.network_map.clear_selected_connection_continuity();
     let mut studio_out = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),
         ways: vec![
@@ -7257,6 +7273,7 @@ fn pose_network_map_remote_topology(
 
     attached(w, Platform::current());
     let mut studio = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),
         ways: vec![Way::Direct("192.168.1.40:7443".parse().unwrap())],
@@ -7269,6 +7286,7 @@ fn pose_network_map_remote_topology(
     };
     studio.hear_grant(Some(PeerGrantPreset::Operate.grant()));
     let mut mini = Remote {
+        edit_revision: Default::default(),
         name: "Mini".to_owned(),
         fingerprint: MINI_FP.to_owned(),
         ways: vec![Way::Direct("192.168.1.41:7443".parse().unwrap())],
@@ -7281,6 +7299,7 @@ fn pose_network_map_remote_topology(
     };
     mini.hear_grant(Some(PeerGrantPreset::Operate.grant()));
     let mut lab = Remote {
+        edit_revision: Default::default(),
         name: "Lab".to_owned(),
         fingerprint: LAB_FP.to_owned(),
         ways: vec![Way::Relay("relay.shaman.example".to_owned())],
@@ -8367,6 +8386,7 @@ pub(crate) fn pose_network_map_crowded(
     // and B (direct) plus an idle reverse pairing so crowded tests and scenes can locate Studio
     // and follow A through promotion while B stays direct and the reverse pairing stays idle (#1284).
     let mut studio = Remote {
+        edit_revision: Default::default(),
         name: "Studio".to_owned(),
         fingerprint: STUDIO_FP.to_owned(),
         ways: vec![
@@ -8472,6 +8492,7 @@ pub(crate) fn pose_network_map_crowded(
             _ => format!("Node-{idx:03}"),
         };
         let mut remote = Remote {
+            edit_revision: Default::default(),
             name: name.clone(),
             fingerprint: fp.clone(),
             ways: vec![Way::Direct(
