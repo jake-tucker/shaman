@@ -135,10 +135,10 @@ pub enum SettingGroup {
     /// Settings governing the services beyond Shaman a Server reaches on its
     /// user's behalf: the Forge Hosts it speaks to (ADR-0109).
     Integrations,
-    /// Settings governing how Agents reach beyond their own Session: the
-    /// Broker through which they spawn Subagents, and Serving, through which
-    /// this Server is reached by the Servers paired with it.
+    /// Broker settings.
     Orchestration,
+    /// This machine’s remote access and network settings.
+    RemoteAccess,
     /// Settings still finding their shape, kept apart so a reader meets them
     /// knowing as much. Nothing else follows from the group: an experimental
     /// Setting is loaded, pinned, and edited exactly like any other, and
@@ -148,7 +148,7 @@ pub enum SettingGroup {
 
 impl SettingGroup {
     /// Every group, in the order the schema declares them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::General,
         Self::Transcript,
@@ -156,6 +156,7 @@ impl SettingGroup {
         Self::Integrations,
         Self::SourceControl,
         Self::Orchestration,
+        Self::RemoteAccess,
         Self::Experimental,
     ];
 
@@ -171,6 +172,7 @@ impl SettingGroup {
             Self::Integrations => "integrations",
             Self::SourceControl => "source_control",
             Self::Orchestration => "orchestration",
+            Self::RemoteAccess => "remote_access",
             Self::Experimental => "experimental",
         }
     }
@@ -186,6 +188,7 @@ impl SettingGroup {
             Self::Integrations => "Integrations",
             Self::SourceControl => "Source control",
             Self::Orchestration => "Orchestration",
+            Self::RemoteAccess => "Remote access",
             Self::Experimental => "Experimental",
         }
     }
@@ -2611,8 +2614,6 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::ProviderClaudePermissionMode { value: None },
     },
-    // The orchestration Settings stand next to last, as the tab presenting
-    // them does: the Broker's, then Serving's.
     SettingDescriptor {
         key: BROKER_ENABLED,
         label: "Broker",
@@ -2781,7 +2782,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_ENABLED,
         label: "Serving",
         description: "Whether this server accepts paired servers at all, on its listener or through the relays it serves through",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Fixed(&[
@@ -2802,7 +2803,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_LISTENER,
         label: "Serving listener",
         description: "Whether, while serving, this server listens for paired servers at the serving bind address and port, beside the relays it serves through",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Fixed(&[
@@ -2823,7 +2824,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_PORT,
         label: "Serving port",
         description: "The TCP port the serving listener binds",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
@@ -2838,7 +2839,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_UDP_PORT,
         label: "Serving UDP port",
         description: "Optional fixed local UDP port for direct HTTP/3; automatic selection tries the TCP port then an OS-assigned port",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
@@ -2862,7 +2863,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_BIND_ADDRESS,
         label: "Serving bind address",
         description: "Which local network address the serving listener binds",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
@@ -2906,7 +2907,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_RELAYS,
         label: "Relays",
         description: "The relays this server holds an entry for, each logged in to and served through only by its user's own choice on this machine; taken out of here, an entry stays until its user removes it",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
@@ -2925,7 +2926,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_HOSTNAMES,
         label: "Serving hostnames",
         description: "Persistent hostnames (HOST or HOST:PORT) offered to every enrolled peer while the serving listener is open; bare names follow the listener port",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Open {
@@ -2943,7 +2944,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_DISCOVERY,
         label: "LAN discovery",
         description: "Whether to advertise this server for paired peers on the local network while the serving listener is open; turning this off stops advertising without disabling direct connections",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::Hidden,
         values: SettingValues::Fixed(&[
@@ -2964,7 +2965,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: NETWORK_MAP_TAILSCALE,
         label: "Tailscale address matching",
         description: "Whether to read local Tailscale status under existing permissions to identify when a live socket matches a Tailscale peer in the network map; turning this off stops reads and clears derived labels",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::DESKTOP,
         sidekick: SidekickAccess::ReadOnly {
             why: "reading local Tailscale status is a privacy choice that only the user changes",
@@ -3004,7 +3005,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVER_DESCRIPTION,
         label: "Server description",
         description: "A short one-line description of this machine shared with paired peers when this server answers",
-        group: SettingGroup::Orchestration,
+        group: SettingGroup::RemoteAccess,
         scope: SettingScope::Server,
         sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Open {
@@ -3627,11 +3628,8 @@ mod tests {
         }
     }
 
-    /// Orchestration stands immediately before Experimental, and holds the
-    /// Broker's and Serving's Settings, which no longer stand among the
-    /// experimental ones: each group lists its own in the schema's order.
     #[test]
-    fn orchestration_stands_before_experimental_and_holds_the_brokers_and_servings_settings() {
+    fn broker_remote_access_and_experimental_settings_have_separate_groups() {
         assert_eq!(
             SettingGroup::ALL.map(SettingGroup::name),
             [
@@ -3642,6 +3640,7 @@ mod tests {
                 "integrations",
                 "source_control",
                 "orchestration",
+                "remote_access",
                 "experimental",
             ]
         );
@@ -3665,6 +3664,11 @@ mod tests {
                 keys::BROKER_SUBAGENT_INACTIVITY_TIMEOUT,
                 keys::BROKER_MAX_DEPTH,
                 keys::BROKER_MAX_CONCURRENT_SUBAGENTS,
+            ]
+        );
+        assert_eq!(
+            grouped(SettingGroup::RemoteAccess),
+            [
                 keys::SERVING_ENABLED,
                 keys::SERVING_LISTENER,
                 keys::SERVING_PORT,
@@ -4331,6 +4335,7 @@ mod tests {
                 (SettingGroup::Integrations, "Integrations"),
                 (SettingGroup::SourceControl, "Source control"),
                 (SettingGroup::Orchestration, "Orchestration"),
+                (SettingGroup::RemoteAccess, "Remote access"),
                 (SettingGroup::Experimental, "Experimental"),
             ]
         );
@@ -4557,12 +4562,12 @@ mod tests {
         assert!(defaults.serving.discovery);
 
         let hostnames = setting(keys::SERVING_HOSTNAMES);
-        assert_eq!(hostnames.group, SettingGroup::Orchestration);
+        assert_eq!(hostnames.group, SettingGroup::RemoteAccess);
         assert_eq!(hostnames.sidekick, SidekickAccess::Hidden);
         assert_eq!(hostnames.spelling(&defaults).as_deref(), Some("none"));
 
         let discovery = setting(keys::SERVING_DISCOVERY);
-        assert_eq!(discovery.group, SettingGroup::Orchestration);
+        assert_eq!(discovery.group, SettingGroup::RemoteAccess);
         assert_eq!(discovery.sidekick, SidekickAccess::Hidden);
         assert_eq!(discovery.spelling(&defaults).as_deref(), Some("true"));
 

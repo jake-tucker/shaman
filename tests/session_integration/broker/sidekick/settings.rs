@@ -294,8 +294,11 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
             "broker.subagentInactivityTimeout",
             "broker.maxDepth",
             "broker.maxConcurrentSubagents",
-            "server.description",
-        ],
+        ]
+    );
+    assert_eq!(
+        keys(&list_settings(&mut sidekick, json!({ "group": "remote_access" })).await),
+        ["networkMap.tailscale", "server.description"],
         "and the Serving Settings in the same group are left out of it"
     );
     assert_eq!(
@@ -326,7 +329,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     assert_eq!(
         refusal,
         "list_settings' `group` must be one of `appearance`, `general`, `transcript`, \
-         `providers`, `integrations`, `source_control`, `orchestration`, `experimental`; \
+         `providers`, `integrations`, `source_control`, `orchestration`, `remote_access`, `experimental`; \
          `serving` is none of them."
     );
 

@@ -601,7 +601,7 @@ fn the_tab_reads_in_sentence_case() {
         "Re-Check",
     ] {
         assert!(
-            !drawn.contains(capitalised),
+            !drawn.replace("Remote access", "").contains(capitalised),
             "{capitalised:?} is drawn:\n{drawn}"
         );
     }

@@ -78,7 +78,7 @@ pub(super) const LIST_SETTINGS_DESCRIPTION: &str = concat!(
      Providers behave and how its Clients present it — each as its key, the \
      value in force and what it governs, so you can find the one to describe or \
      set. Takes one optional argument, \"group\": one of \"appearance\", \"general\", \
-     \"transcript\", \"providers\", \"integrations\", \"source_control\", \"orchestration\" or \
+     \"transcript\", \"providers\", \"integrations\", \"source_control\", \"orchestration\", \"remote_access\" or \
      \"experimental\", the tab of Shaman's settings panel by that name, to list only its Settings. \
      Answers with JSON of the shape {\"settings\": [{\"key\": \"...\", \"value\": \
      ..., \"governs\": \"...\"}, ...]}, each value as a Config Document spells it — \
@@ -1164,9 +1164,11 @@ mod tests {
                 "broker.subagentInactivityTimeout",
                 "broker.maxDepth",
                 "broker.maxConcurrentSubagents",
-                "networkMap.tailscale",
-                "server.description",
-            ],
+            ]
+        );
+        assert_eq!(
+            listed_keys(&listing(&in_force, Some(SettingGroup::RemoteAccess))),
+            ["networkMap.tailscale", "server.description"],
             "the Serving Settings beside them are left out"
         );
         assert_eq!(
@@ -1201,6 +1203,7 @@ mod tests {
                 "integrations",
                 "source_control",
                 "orchestration",
+                "remote_access",
                 "experimental"
             ])
         );

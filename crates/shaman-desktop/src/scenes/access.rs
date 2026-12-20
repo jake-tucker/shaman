@@ -49,13 +49,13 @@ pub(super) fn paired_peers(now: SessionTimestamp) -> Vec<shaman_protocol::Peer> 
     ]
 }
 
-/// The settings view open on Orchestration, scrolled to "Paired peers" at its foot.
+/// The settings view open on Remote access, scrolled to "Paired peers" at its foot.
 pub(super) fn pose_peers(window: &mut Window) {
     working(window, Platform::current());
     let now = window.session_clock.now();
     fixtures::peers(window, paired_peers(now));
     window.settings.pose_open();
-    window.settings.group = shaman_protocol::settings::SettingGroup::Orchestration;
+    window.settings.group = shaman_protocol::settings::SettingGroup::RemoteAccess;
     window.settings.preview_scroll_bottom = true;
 }
 

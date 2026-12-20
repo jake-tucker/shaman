@@ -1,4 +1,4 @@
-//! "Paired peers", beneath the Serving rows of the settings view's Orchestration group: the machines and phones that
+//! "Paired peers", beneath the Serving rows of the settings view's Remote access group: the machines and phones that
 //! may reach this machine's Server, as it tells them live, what each may do here and how to change or end that.
 //!
 //! What a row says, the Grant being edited and what asks before a removal are the model's

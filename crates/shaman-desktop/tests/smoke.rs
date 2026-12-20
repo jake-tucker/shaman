@@ -121,6 +121,7 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-diagnostics",
         "settings-source-control",
         "settings-orchestration",
+        "settings-remote-access",
         "settings-experimental",
         "settings-providers",
         "settings-providers-narrow",

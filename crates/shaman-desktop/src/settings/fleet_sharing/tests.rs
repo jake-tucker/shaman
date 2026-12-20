@@ -72,7 +72,7 @@ fn on_network_sharing(peers: &[Peer], remotes: &[Remote]) -> (Opened, Replies) {
     land(rt, server(ManagedEvent::Remotes(remotes.to_vec())));
     rt.update(|window, _| {
         window.settings.pose_open();
-        window.settings.group = SettingGroup::Orchestration;
+        window.settings.group = SettingGroup::RemoteAccess;
         window.settings.preview_scroll_bottom = true;
     });
     settled(rt);
@@ -496,7 +496,7 @@ fn fleet_batch_partial_failure_surfaces_refusal_per_pairing_and_banner() {
 #[test]
 fn network_map_inspector_offers_manage_network_sharing_only_for_locally_paired_machines() {
     // 1. Locally paired machine scene ("network-map"): inspector offers Manage network sharing
-    //    and pressing it opens Settings -> Orchestration -> Network sharing with zero mutations.
+    //    and pressing it opens Settings -> Remote access -> Network sharing with zero mutations.
     let mut opened_paired = Opening::new().open();
     let rt = &mut opened_paired.rt;
     let mut replies = running(rt);
@@ -542,7 +542,7 @@ fn network_map_inspector_offers_manage_network_sharing_only_for_locally_paired_m
     press(rt, MAP_MANAGE_SHARING_KEY);
     settled(rt);
     assert!(rt.state.settings.is_open());
-    assert_eq!(rt.state.settings.group, SettingGroup::Orchestration);
+    assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
     assert!(find(rt, SECTION_KEY).is_some());
     // Opening or inspecting the map and jumping to settings never edits permissions or sharing.
     let sent = own_requests(&mut replies);

@@ -81,8 +81,8 @@ use super::{
     session_picker::SessionPickerRow,
     setting_details,
     settings_panel::{
-        PanelFocus, PanelLayout, ProviderFocus, RowList, RowOpens, RowWindow, SettingRow, TabBar,
-        TabSpan,
+        PanelFocus, PanelKeys, PanelLayout, ProviderFocus, RowList, RowOpens, RowWindow,
+        SettingRow, TabBar, TabSpan,
     },
     shimmer,
     side_column::{self, SideColumn},
@@ -5392,7 +5392,7 @@ fn render_theme_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
 
 /// What the tab bar puts between two labels, which the hit test steps over as
 /// the drawing does.
-const SETTINGS_TAB_GAP: &str = "  ";
+const SETTINGS_TAB_GAP: &str = " ";
 
 /// What a tab bar too narrow for every tab draws in place of those it leaves
 /// out at either end.
@@ -5495,6 +5495,7 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
             &rows,
             provider,
             panel.lists_providers(),
+            panel.keys() == PanelKeys::RemoteAccess,
             panel.software_update_focused(inventory),
             content_width,
         ),
@@ -5607,7 +5608,14 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
             .with_rows(window)
             .with_provider_settings(provider_window),
     );
-    draw_overlay_box(frame, state, area, lines, " Settings ", theme);
+    draw_overlay_box(
+        frame,
+        state,
+        area,
+        lines,
+        &state.settings_panel.title(state.settings()),
+        theme,
+    );
     record_overlay_selection_around(
         frame,
         state,
@@ -5625,6 +5633,7 @@ fn settings_footer(
     rows: &[SettingRow],
     provider: Option<&ProviderFocus>,
     lists_providers: bool,
+    remote_access: bool,
     software_update: bool,
     width: usize,
 ) -> String {
@@ -5692,6 +5701,9 @@ fn settings_footer(
             "Esc close"
         }
     };
+    if remote_access {
+        hints.insert(0, Cow::Borrowed("p peers and identity"));
+    }
     hints.push(Cow::Borrowed(way_out));
     while hints.len() > 1 && hints.join(SETTINGS_HINT_GAP).width() > width {
         hints.remove(hints.len() - 2);
@@ -5765,7 +5777,10 @@ fn render_split_settings_panel(
     // were drawn across.
     let window = drawn.window(list_area.y, list_area.left()..list_area.right());
     clear_over(frame, state, area);
-    frame.render_widget(titled_overlay_block(" Settings ", theme), area);
+    frame.render_widget(
+        titled_overlay_block(state.settings_panel.title(state.settings()), theme),
+        area,
+    );
     if let Some(tab_line) = tab_line {
         frame.render_widget(Paragraph::new(tab_line), Rect { height: 1, ..inner });
     }

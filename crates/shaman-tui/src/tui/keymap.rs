@@ -1729,6 +1729,9 @@ pub(super) fn command_for_settings_panel_event(
         (KeyCode::Esc | KeyCode::Left | KeyCode::Tab, KeyModifiers::NONE) if within => {
             SemanticCommandId::SettingsProviderLeave
         }
+        (KeyCode::Char('p'), KeyModifiers::NONE) if keys == PanelKeys::RemoteAccess => {
+            SemanticCommandId::ServeOpen
+        }
         (KeyCode::Right, KeyModifiers::NONE) if within => return None,
         (KeyCode::Left, KeyModifiers::NONE) => SemanticCommandId::SettingsTabPrevious,
         (KeyCode::Right, KeyModifiers::NONE) => SemanticCommandId::SettingsTabNext,

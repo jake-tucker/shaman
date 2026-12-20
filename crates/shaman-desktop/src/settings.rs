@@ -1,5 +1,5 @@
-//! The desktop app's settings view: a unified `920×680 pt` modal sheet over a scrim across all eight Setting groups
-//! (`General`, `Providers`, `Integrations`, `Appearance`, `Transcript`, `Source control`, `Orchestration`,
+//! The desktop app's settings view: a unified `920×680 pt` modal sheet over a scrim across all nine Setting groups
+//! (`General`, `Providers`, `Integrations`, `Appearance`, `Transcript`, `Source control`, `Orchestration`, `Remote access`,
 //! `Experimental`), navigated by a `196 pt` left vertical category rail that collapses monotonically at `760 pt` into a
 //! fixed `44 pt` horizontally scrollable single-row pill strip and stacks Setting rows and either master-detail below
 //! `560 pt`.
@@ -12,8 +12,8 @@
 //! Every other group picks rows purely by [`lists_setting`] over a `&'static [SettingDescriptor]` table
 //! (defaulting to [`SCHEMA`]), chooses each row's control purely by [`control_kind`], drives pinned indicators,
 //! `Reset`, and rail pinned counts from `ClientModel`'s retained pinned Config Document map, and applies or resets
-//! changes through the same Server administration call the TUI's settings panel makes. `Orchestration`'s rows, the
-//! Serving ones last, are followed by "Paired peers" ([`peers`]).
+//! changes through the same Server administration call the TUI's settings panel makes. The Remote access rows are
+//! followed by serving status, identity, paired peers and remotes, and network sharing.
 
 use std::{
     borrow::Cow,
@@ -75,10 +75,10 @@ pub(crate) mod split;
 mod tests;
 pub(crate) mod text_setting;
 
-/// Unified maximum width of the settings modal sheet across all eight groups, in points.
+/// Unified maximum width of the settings modal sheet across all nine groups, in points.
 pub(crate) const SHEET_MAX_WIDTH: f32 = 920.0;
 
-/// Unified maximum height of the settings modal sheet across all eight groups, in points.
+/// Unified maximum height of the settings modal sheet across all nine groups, in points.
 pub(crate) const SHEET_MAX_HEIGHT: f32 = 680.0;
 
 /// Minimum clearance between the settings modal sheet and any window edge, in points.
@@ -682,13 +682,13 @@ pub(crate) struct SettingsView {
     pub(crate) group: SettingGroup,
     /// What the Providers group holds.
     pub(crate) providers: providers::ProvidersView,
-    /// What "This machine's identity" holds beneath the Orchestration group's rows.
+    /// What "This machine's identity" holds beneath the Remote access group's rows.
     pub(crate) identity: identity::IdentityView,
-    /// What "Paired peers" holds beneath the Orchestration group's rows.
+    /// What "Paired peers" holds beneath the Remote access group's rows.
     pub(crate) peers: peers::PeersView,
-    /// What "Serving status" and "Paired remotes" hold beneath the Orchestration group's rows.
+    /// What "Serving status" and "Paired remotes" hold beneath the Remote access group's rows.
     pub(crate) serving: serving::ServingView,
-    /// What "Network sharing" holds beneath the Orchestration group's rows (#1293).
+    /// What "Network sharing" holds beneath the Remote access group's rows (#1293).
     pub(crate) fleet_sharing: fleet_sharing::FleetSharingView,
     /// What the Integrations group holds beside the shared model's state.
     pub(crate) integrations: integrations::IntegrationsView,
@@ -1491,7 +1491,7 @@ impl Window {
         self.focus_main_foot(tx);
     }
 
-    /// Opens Settings on the Orchestration group and scrolls directly to the
+    /// Opens Settings on the Remote access group and scrolls directly to the
     /// "Network sharing" fleet review section without editing any permissions
     /// (#1274, #1293).
     pub(crate) fn open_network_sharing_settings(&mut self, tx: &mut Tx) {
@@ -1499,7 +1499,7 @@ impl Window {
             self.open_settings(tx);
         }
         if self.settings.is_open() {
-            self.show_settings_group(SettingGroup::Orchestration, false, tx);
+            self.show_settings_group(SettingGroup::RemoteAccess, false, tx);
             tx.scroll_into_view_in(SETTINGS_LIST_KEY, fleet_sharing::SECTION_KEY);
         }
     }
@@ -1532,7 +1532,7 @@ impl Window {
         if was != SettingGroup::Providers && group == SettingGroup::Providers {
             self.read_providers();
         }
-        if was != SettingGroup::Orchestration && group == SettingGroup::Orchestration {
+        if was != SettingGroup::RemoteAccess && group == SettingGroup::RemoteAccess {
             self.read_passive_serving_diagnostics();
         }
     }
@@ -1583,7 +1583,7 @@ impl Window {
     }
 
     /// Answers the settings view's semantic commands of its own: cycling groups (`SettingsTabNext` /
-    /// `SettingsTabPrevious`, wrapping across all 8 `PANEL_GROUPS` and suppressed inside a subview or a Provider's removal
+    /// `SettingsTabPrevious`, wrapping across all 9 `PANEL_GROUPS` and suppressed inside a subview or a Provider's removal
     /// confirmation), toggling a row's inline metadata disclosure (`SettingsRowDetailsToggle`), copying a row's Config
     /// Document key (`SettingsRowKeyCopy`), and the Providers group's commands. Answers whether `command` did anything.
     pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
@@ -3234,19 +3234,26 @@ fn group_content(
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom })
         .child(
-            text(group.label())
-                .key(group_key(group))
-                .role("heading")
-                .level(2)
-                .font(TextStyle {
-                    size: 16.0,
-                    line_height: 22.0,
-                    ..kit.ty.ui_medium
-                })
-                .color(c.text_base)
-                .px(20.0)
-                .pt(14.0)
-                .pb(4.0),
+            text(if group == SettingGroup::RemoteAccess {
+                format!(
+                    "Remote access · {}",
+                    shaman_client_model::settings::local_machine_label(window.model.settings())
+                )
+            } else {
+                group.label().to_owned()
+            })
+            .key(group_key(group))
+            .role("heading")
+            .level(2)
+            .font(TextStyle {
+                size: 16.0,
+                line_height: 22.0,
+                ..kit.ty.ui_medium
+            })
+            .color(c.text_base)
+            .px(20.0)
+            .pt(14.0)
+            .pb(4.0),
         );
 
     if has_update_card {
@@ -3268,7 +3275,7 @@ fn group_content(
         paths,
         kit,
     ));
-    if group == SettingGroup::Orchestration {
+    if group == SettingGroup::RemoteAccess {
         scroll = scroll
             .child(serving::summary_section(window, stacked, kit))
             .child(identity::section(window, stacked, kit))

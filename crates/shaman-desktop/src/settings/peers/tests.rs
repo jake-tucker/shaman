@@ -46,7 +46,7 @@ fn settled(rt: &mut Runtime<Window>) {
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
 
-/// The window attached, the settings view open on Orchestration at its foot, where "Paired peers" stands, over `peers`.
+/// The window attached, the settings view open on Remote access at its foot, where "Paired peers" stands, over `peers`.
 fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     let mut opened = opened();
     let rt = &mut opened.rt;
@@ -54,7 +54,7 @@ fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     tell(rt, peers);
     rt.update(|window, _| {
         window.settings.pose_open();
-        window.settings.group = SettingGroup::Orchestration;
+        window.settings.group = SettingGroup::RemoteAccess;
     });
     settled(rt);
     let scroll_target = peers
@@ -394,11 +394,11 @@ fn removing_every_peer_says_how_many_and_that_invites_go_too() {
     assert!(find(&rt, EMPTY_KEY).is_some());
 }
 
-/// The section stands beneath Orchestration's rows alone, and in no other group.
+/// The section stands beneath Remote access's rows alone, and in no other group.
 #[test]
-fn paired_peers_stand_under_orchestrations_rows_alone() {
+fn paired_peers_stand_under_remote_access_rows_alone() {
     let mut rt = Opening::new().open().rt;
-    crate::testing::pose(&mut rt, "settings-orchestration");
+    crate::testing::pose(&mut rt, "settings-remote-access");
     let relays = element(&rt, "settings-row-serving.relays").rect;
     assert!(rect(&rt, SECTION_KEY).y >= relays[1] + relays[3]);
     crate::testing::pose(&mut rt, "settings");

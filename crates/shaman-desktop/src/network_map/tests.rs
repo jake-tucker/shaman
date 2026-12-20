@@ -216,11 +216,11 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
     );
     let (mut rt, mut replies) = attach_with_pairings(vec![studio], vec![studio_peer]);
 
-    // Open Settings -> Orchestration and press the actual "Show on network map" button on the
+    // Open Settings -> Remote access and press the actual "Show on network map" button on the
     // paired remote card.
     rt.update(|w, tx| {
         w.open_settings(tx);
-        w.settings.group = SettingGroup::Orchestration;
+        w.settings.group = SettingGroup::RemoteAccess;
         w.land_passive_serving_diagnostics(
             Some(1),
             Some(1),
@@ -266,7 +266,7 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
     // Now press the actual "Show on network map" button on the paired peer card.
     let peer_btn_key = crate::settings::peers::part_key("peer-studio", "show-on-map");
     rt.update(|w, tx| {
-        w.settings.group = SettingGroup::Orchestration;
+        w.settings.group = SettingGroup::RemoteAccess;
         tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, peer_btn_key.clone());
     });
     rt.frame(1.0 / 60.0);
