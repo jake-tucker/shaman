@@ -1480,7 +1480,10 @@ fn model_mention_from_a_late_catalog_is_atomic_and_stays_plain_in_the_prompt() {
         },
     );
     settle(&mut rt);
-    assert_eq!(completion_option_keys(&rt).len(), 1);
+    let rows = completion_option_keys(&rt);
+    assert_eq!(rows.len(), 1);
+    let icon = shaman_icons::provider_glyph("claude").unwrap();
+    assert!(text_of(&rt, &rows[0]).starts_with(icon));
     tap(&mut rt, Key::Tab);
     assert_eq!(draft(&rt), "Ask model:claude/claude-sonnet-4-6 ");
     assert!(admitted(&mut replies).is_empty());

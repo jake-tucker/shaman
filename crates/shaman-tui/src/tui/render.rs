@@ -6650,7 +6650,7 @@ fn render_composer_completion(
                 shown.selected,
                 usize::from(content_width),
                 true,
-                &row_description(state, shown.row),
+                state,
                 theme,
             )
         })
@@ -6755,7 +6755,7 @@ fn render_split_composer_completion(
                     candidate,
                 );
             }
-            completion_row_line(shown.row, shown.selected, list_width, false, "", theme)
+            completion_row_line(shown.row, shown.selected, list_width, false, state, theme)
         })
         .collect::<Vec<_>>();
     let mut pane = selected.pane;
@@ -6771,7 +6771,7 @@ fn render_split_composer_completion(
                 false,
                 usize::from(message_area.width),
                 false,
-                "",
+                state,
                 theme,
             )),
             message_area,
@@ -6808,7 +6808,7 @@ fn completion_row_line(
     selected: bool,
     width: usize,
     described: bool,
-    command_description: &str,
+    state: &TuiState,
     theme: &Theme,
 ) -> Line<'static> {
     let describe = |description: &str, scope: Option<&str>| {
@@ -6824,13 +6824,19 @@ fn completion_row_line(
                 .slash
                 .expect("Command completion only contains slash-enabled commands");
             let description = if described {
-                format!(" · {command_description}")
+                format!(" · {}", row_description(state, row))
             } else {
                 String::new()
             };
             format!("/{}  {}{description}", slash.name, command.title)
         }
-        CompletionRow::Model(item) => format!("{}  {}", item.title(), item.machine_names()),
+        CompletionRow::Model(item) => {
+            let label = format!("{}  {}", item.title(), item.machine_names());
+            match item.provider_glyph {
+                Some(icon) => icon_label(state.settings().appearance.show_icons, icon, &label),
+                None => label,
+            }
+        }
         CompletionRow::Insertion(canonical) => canonical.to_owned(),
         CompletionRow::Reference(target) => super::text_binding::reference_description(target),
         CompletionRow::Skill(skill) => format!(

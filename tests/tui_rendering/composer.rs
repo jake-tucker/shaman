@@ -3982,7 +3982,16 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
         event: ManagedEvent::ModelCatalog(catalog),
     })
     .unwrap();
+    let icon = shaman_icons::provider_glyph("copilot").unwrap();
+    assert!(!list.contains(icon));
+    let mut settings = shaman::protocol::EffectiveSettings::default();
+    settings.appearance.show_icons = true;
+    crate::tui_rendering::support::deliver_settings(&mut app, settings);
     let merged = rendered_application_rows(&app).join("\n");
+    assert!(
+        merged.contains(&format!("{icon} Copilot · Opus 4")),
+        "{merged}"
+    );
     assert!(merged.contains("local, desk"), "{merged}");
     for command in [
         CommandId::ConfirmSelectedCompletion,

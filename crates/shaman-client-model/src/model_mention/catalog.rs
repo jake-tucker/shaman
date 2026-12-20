@@ -13,6 +13,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionCandidate {
     pub key: ModelKey,
+    pub provider_glyph: Option<char>,
     pub label: String,
     pub machines: Vec<String>,
     pub warning: bool,
@@ -149,6 +150,7 @@ impl ClientModel {
                         here: false,
                         candidate: MentionCandidate {
                             key,
+                            provider_glyph: None,
                             label: String::new(),
                             machines: Vec::new(),
                             warning: false,
@@ -158,6 +160,8 @@ impl ClientModel {
                     entry.here |= here;
                     let candidate = &mut entry.candidate;
                     if here || candidate.label.is_empty() {
+                        candidate.provider_glyph =
+                            shaman_icons::provider_glyph_for(&provider.provider, provider.kind);
                         candidate.label =
                             format!("{} · {}", provider.display_name, model.display_name);
                     }

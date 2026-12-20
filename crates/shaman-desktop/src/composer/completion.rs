@@ -1205,6 +1205,10 @@ fn model_row(
         .radius(layout.radius)
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
+        .children(
+            item.provider_glyph
+                .map(|glyph| crate::icons::glyph(glyph, 12.0, kit.c.icon_muted)),
+        )
         .child(
             text(title)
                 .font(kit.ty.ui_compact)
