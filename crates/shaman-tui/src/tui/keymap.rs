@@ -143,6 +143,7 @@ pub(super) fn command_for_subagent_view_leader_event(event: InputEvent) -> Optio
     match command_for_leader_event(event) {
         command @ Some(CommandId::InvokeSemantic(
             SemanticCommandId::AsideToggle
+            | SemanticCommandId::ConnectOpen
             | SemanticCommandId::DiagramSourceToggle
             | SemanticCommandId::CommandPaletteOpen,
         )) => command,

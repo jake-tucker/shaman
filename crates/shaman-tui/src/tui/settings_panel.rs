@@ -1090,6 +1090,10 @@ impl SettingsPanel {
         self.open && self.tab == SettingsTab::Integrations
     }
 
+    pub(super) fn show_remote_access(&mut self) {
+        self.tab = SettingsTab::RemoteAccess;
+    }
+
     /// Shows Integrations.
     pub(super) fn show_integrations(&mut self) {
         self.tab = SettingsTab::Integrations;

@@ -11908,7 +11908,10 @@ impl Application {
         submitted: Option<DraftKey>,
     ) -> Result<ApplicationTransition> {
         self.refresh_text_selection();
-        let command = invocation.id;
+        let command = match invocation.id {
+            SemanticCommandId::PeersOpen => SemanticCommandId::ServeOpen,
+            other => other,
+        };
         if !self.state.model.access_reading().ready
             && matches!(
                 command,
@@ -12456,7 +12459,7 @@ impl Application {
                 self.state.connect_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::ServeOpen => {
+            SemanticCommandId::ServeOpen | SemanticCommandId::PeersOpen => {
                 self.state.close_composer_mode();
                 self.state.serve_overlay.open();
                 Ok(ApplicationTransition::Continue)
@@ -13105,7 +13108,8 @@ impl Application {
             | SemanticCommandId::ModelOptionReasoningCycle) => {
                 self.handle_model_options_command(command)
             }
-            command @ (SemanticCommandId::SettingsOpen
+            command @ (SemanticCommandId::RemoteAccessOpen
+            | SemanticCommandId::SettingsOpen
             | SemanticCommandId::SettingsIntegrationsOpen
             | SemanticCommandId::SettingsPrevious
             | SemanticCommandId::SettingsNext
@@ -14111,8 +14115,11 @@ impl Application {
         command: SemanticCommandId,
     ) -> ApplicationTransition {
         let mutation = match command {
-            SemanticCommandId::SettingsOpen => {
+            SemanticCommandId::RemoteAccessOpen | SemanticCommandId::SettingsOpen => {
                 self.state.settings_panel.open();
+                if command == SemanticCommandId::RemoteAccessOpen {
+                    self.state.settings_panel.show_remote_access();
+                }
                 self.state.close_composer_mode();
                 None
             }

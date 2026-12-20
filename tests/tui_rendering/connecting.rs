@@ -2985,3 +2985,68 @@ fn tui_prepare_before_commit_reviews_sharing_and_cancel_preserves_invite() {
         "Esc during review cancels without committing or spending the invite"
     );
 }
+
+#[test]
+fn leader_opens_the_picker_over_a_populated_remote_composer() {
+    let mut app = application_looking_at_studio();
+    type_terminal_text(&mut app, "leave this here");
+    press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert_eq!(
+        press(&mut app, KeyCode::Char('s')),
+        ApplicationTransition::BeginConnecting
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(
+        rendered_application_rows(&app)
+            .join("\n")
+            .contains("leave this here")
+    );
+}
+
+#[test]
+fn inline_invite_is_never_a_prompt_or_a_history_entry() {
+    let mut app = super::support::access_application();
+    type_terminal_text(&mut app, "/pair malformed-private-value");
+    assert_eq!(
+        press(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let shown = rendered_application_rows(&app).join("\n");
+    assert!(shown.contains("Open /pair"), "{shown}");
+    press(&mut app, KeyCode::Up);
+    assert!(
+        !rendered_application_rows(&app)
+            .join("\n")
+            .contains("malformed-private-value")
+    );
+}
+
+#[test]
+fn peers_and_serve_open_the_same_terminal_controls() {
+    for slash in ["/peers", "/serve"] {
+        let mut app = super::support::access_application();
+        type_terminal_text(&mut app, slash);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            ApplicationTransition::Continue
+        );
+        let shown = rendered_application_rows(&app).join("\n");
+        assert!(shown.contains("No peers paired yet"), "{slash}: {shown}");
+    }
+}
+
+#[test]
+fn a_collapsed_inline_invite_never_becomes_a_queued_prompt() {
+    let mut app = super::support::access_application();
+    let pasted = format!("/pair\n{}", "private-value\n".repeat(200));
+    app.handle_terminal_event(InputEvent::Paste(pasted))
+        .unwrap();
+    assert_eq!(
+        app.handle_event(ApplicationEvent::Command(CommandId::SubmitQueue))
+            .unwrap(),
+        ApplicationTransition::Continue
+    );
+    let shown = rendered_application_rows(&app).join("\n");
+    assert!(shown.contains("Open /pair"), "{shown}");
+    assert!(!shown.contains("private-value"));
+}
