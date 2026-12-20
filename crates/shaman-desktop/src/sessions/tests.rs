@@ -2101,3 +2101,37 @@ fn remote_child_opens_its_own_machine_over_a_local_parent_even_during_an_outage(
         assert!(element(&rt, "band-remote").focused);
     }
 }
+
+#[test]
+fn vanished_access_openers_fall_back_to_the_composer() {
+    for sidebar in [false, true] {
+        let mut rt = posed(if sidebar {
+            "sidebar-outlook-menu"
+        } else {
+            "band-remote"
+        });
+        press(
+            &mut rt,
+            if sidebar {
+                "outlook-manage"
+            } else {
+                "band-remote"
+            },
+        );
+        settle(&mut rt);
+        assert!(rt.state.settings.is_open());
+        rt.update(|w, _| {
+            if sidebar {
+                w.panes.sidebar.set_open(false);
+                w.panes.sidebar.end_peek();
+            } else {
+                w.leave_session();
+            }
+        });
+        settle(&mut rt);
+        rt.update(|w, tx| w.close_settings(tx));
+        settle(&mut rt);
+        assert!(rt.state.composer.focused);
+        assert!(element(&rt, "composer").focused);
+    }
+}

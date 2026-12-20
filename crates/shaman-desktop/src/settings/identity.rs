@@ -448,7 +448,7 @@ pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>)
         failure: dialog.failure.clone(),
         confirm: "Upgrade identity",
         running: dialog.upgrading.map(|_| "Upgrading…"),
-        on_confirm: Window::confirm_identity_upgrade,
+        on_confirm: |w, _| w.confirm_identity_upgrade(),
         on_cancel: Window::cancel_identity_upgrade,
     }
     .draw(window, kit, layer);

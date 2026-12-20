@@ -264,7 +264,7 @@ impl Window {
         if self.has_picker_open() {
             self.close_pickers_and_focus_composer();
         }
-        self.sidebar.choosing_scope = false;
+        self.leave_look_into();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.search.focused = false;

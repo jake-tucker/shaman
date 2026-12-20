@@ -1,0 +1,132 @@
+//! A pending destination belongs to this sheet. It holds no editor contents.
+//! Cancellation leaves the original editor mounted and its draft untouched.
+use super::{SettingGroup, SettingsView, confirmation::Confirmation, group_rows, text_setting};
+use crate::{network_map::model::MapSelection, window::Window};
+use rune::{El, TextEdit, Tx, text};
+use rune_kit::Kit;
+use shaman_client_model::access::{DISCARD_EFFECTS, DISCARD_QUESTION};
+
+#[derive(Clone)]
+pub(crate) enum Destination {
+    Group(SettingGroup),
+    Peer { id: String, fingerprint: String },
+    Map(MapSelection),
+    Wsl,
+}
+
+impl SettingsView {
+    fn has_access_input(&self, window: &Window) -> bool {
+        let settings = window.model.settings();
+        self.peers.has_input()
+            || self.serving.has_input()
+            || self.fleet_sharing.has_input()
+            || !self.relay_input.text.is_empty()
+            || group_rows(self.schema, SettingGroup::RemoteAccess)
+                .into_iter()
+                .any(|row| {
+                    self.list_inputs
+                        .get(row.key)
+                        .is_some_and(|draft| !draft.text.is_empty())
+                        || self.text_drafts.get(row.key).is_some_and(|draft| {
+                            text_setting::text_choice(row).is_some_and(|choice| {
+                                draft.text != self.displayed_text(row, choice, settings)
+                            })
+                        })
+                        || self.numeric_drafts.get(row.key).is_some_and(|draft| {
+                            self.row_has_active_numeric_input(row, settings)
+                                .is_some_and(|choice| {
+                                    draft.text != self.displayed_numeric_text(row, choice, settings)
+                                })
+                        })
+                })
+    }
+
+    fn discard_access_input(&mut self) {
+        self.peers.discard_input();
+        self.serving.cancel_review();
+        self.fleet_sharing.discard_input();
+        self.relay_input = TextEdit::new("");
+        for row in group_rows(self.schema, SettingGroup::RemoteAccess) {
+            self.list_inputs.remove(row.key);
+            self.text_drafts.remove(row.key);
+            self.numeric_drafts.remove(row.key);
+            self.errors.remove(row.key);
+        }
+    }
+}
+
+impl Window {
+    pub(crate) fn guard_access_switch(&mut self, destination: Destination, tx: &mut Tx) -> bool {
+        if !self.settings.is_open() || self.settings.group != SettingGroup::RemoteAccess {
+            return false;
+        }
+        if self.settings.switch.is_some() {
+            return true;
+        }
+        if !self.settings.has_access_input(self) {
+            return false;
+        }
+        self.settings.switch = Some(destination);
+        tx.focus_when_shown("access-discard-cancel", true);
+        true
+    }
+
+    fn keep_access_input(&mut self, tx: &mut Tx) {
+        self.settings.switch = None;
+        if self.settings.peers.edit().is_some() {
+            tx.focus_when_shown(super::peers::CANCEL_KEY, true);
+        } else {
+            self.focus_rail_group(SettingGroup::RemoteAccess, tx);
+        }
+    }
+
+    fn discard_and_switch(&mut self, tx: &mut Tx) {
+        let Some(destination) = self.settings.switch.take() else {
+            return;
+        };
+        if let Destination::Peer { id, fingerprint } = &destination
+            && !self
+                .model
+                .peers()
+                .iter()
+                .any(|peer| peer.id == *id && peer.fingerprint == *fingerprint)
+        {
+            self.keep_access_input(tx);
+            return;
+        }
+        self.model.cancel_relay_review();
+        self.settings.discard_access_input();
+        match destination {
+            Destination::Group(group) => self.show_settings_group(group, true, tx),
+            Destination::Peer { id, .. } => self.edit_peer(&id, tx),
+            Destination::Map(selection) => self.open_network_map_with(selection, true, tx),
+            Destination::Wsl => {
+                self.open_wsl_dialog(tx);
+            }
+        }
+    }
+}
+
+pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    if window.settings.switch.is_none() {
+        return;
+    }
+    Confirmation {
+        key: "access-discard",
+        label: DISCARD_QUESTION.into(),
+        question: DISCARD_QUESTION.into(),
+        effects: text(DISCARD_EFFECTS)
+            .key("access-discard-effects")
+            .role("status")
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .wrap(),
+        header: None,
+        failure: None,
+        confirm: "Discard",
+        running: None,
+        on_confirm: Window::discard_and_switch,
+        on_cancel: Window::keep_access_input,
+    }
+    .draw(window, kit, layer);
+}

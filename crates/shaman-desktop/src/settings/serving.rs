@@ -150,6 +150,12 @@ pub(crate) struct ServingView {
 }
 
 impl ServingView {
+    pub(super) fn has_input(&self) -> bool {
+        matches!(self.sharing_review, Some((_, true)))
+    }
+    pub(super) fn cancel_review(&mut self) {
+        self.sharing_review = None;
+    }
     pub(super) fn back_in_remote(&mut self) -> Option<String> {
         if let Some((name, _)) = self.sharing_review.take() {
             return Some(remote_part_key(&name, "sharing-toggle"));

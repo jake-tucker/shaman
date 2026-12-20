@@ -72,6 +72,7 @@ pub(crate) mod relays;
 pub(crate) mod serving;
 mod sharing;
 pub(crate) mod split;
+pub(crate) mod switch;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text_setting;
@@ -673,7 +674,7 @@ pub(crate) struct PendingEdit {
 }
 
 #[derive(Clone, Copy)]
-enum AccessOpener {
+pub(crate) enum AccessOpener {
     Sidebar,
     Session,
     Surface(shaman_client_model::keys::KeySurface),
@@ -683,6 +684,7 @@ enum AccessOpener {
 #[derive(Clone)]
 pub(crate) struct SettingsView {
     access_opener: Option<AccessOpener>,
+    pub(crate) switch: Option<switch::Destination>,
     open: bool,
     schema: &'static [SettingDescriptor],
     /// The OS permission behind the Notifications row while the sheet is open.
@@ -744,6 +746,7 @@ impl Default for SettingsView {
         Self {
             open: false,
             access_opener: None,
+            switch: None,
             schema: SCHEMA,
             notification_permission: Default::default(),
             group: SettingGroup::General,
@@ -825,6 +828,8 @@ impl SettingsView {
     }
 
     fn reset_navigation(&mut self) {
+        self.access_opener = None;
+        self.switch = None;
         self.notification_permission.clear();
         self.group = SettingGroup::General;
         self.selected_by_group = [0; PANEL_GROUPS.len()];
@@ -970,7 +975,6 @@ impl SettingsView {
     /// Closes the settings sheet without touching focus (used when a notification press dismisses all overlays).
     pub(crate) fn close(&mut self) {
         self.open = false;
-        self.access_opener = None;
         self.reset_navigation();
         self.errors.clear();
         self.providers.shut();
@@ -983,6 +987,7 @@ impl SettingsView {
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
     pub(crate) fn clear_transient(&mut self) {
+        self.switch = None;
         self.pending.clear();
         self.errors.clear();
         self.list_browser_target = None;
@@ -1464,7 +1469,7 @@ impl Window {
         if !matches!(self.server, ServerStanding::Attached) || self.overlay_open() {
             return;
         }
-        self.sidebar.choosing_scope = false;
+        self.leave_look_into();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
@@ -1522,39 +1527,46 @@ impl Window {
     }
 
     pub(crate) fn manage_from_sidebar(&mut self, tx: &mut Tx) {
-        self.sidebar.choosing_scope = false;
-        if self.open_remote_access(SemanticCommandId::RemoteAccessOpen, None, tx) {
-            self.settings.access_opener = Some(AccessOpener::Sidebar);
-        }
+        let opener = self
+            .leave_look_into()
+            .map_or(AccessOpener::Sidebar, AccessOpener::Surface);
+        self.open_remote_access(
+            shaman_client_model::access::AccessTarget::Machines,
+            opener,
+            tx,
+        );
     }
 
     pub(crate) fn open_remote_access(
         &mut self,
-        command: SemanticCommandId,
-        origin: Option<&Outlook>,
+        target: shaman_client_model::access::AccessTarget<'_>,
+        opener: AccessOpener,
         tx: &mut Tx,
     ) -> bool {
-        // A covered window must never replace another workflow's private input.
+        use shaman_client_model::access::AccessTarget;
         if self.settings.is_open() {
             return false;
         }
-        let surface = self.model.key_surface();
         self.open_settings(tx);
         if !self.settings.is_open() {
             return false;
         }
-        self.settings.access_opener = if origin.is_some() {
-            Some(AccessOpener::Session)
-        } else {
-            Some(AccessOpener::Surface(surface))
-        };
+        self.settings.access_opener = Some(opener);
         self.show_settings_group(SettingGroup::RemoteAccess, true, tx);
-        let pin = self.model.access_target(command, origin);
-        self.focus_machine(
-            pin,
-            origin.is_some() || command == SemanticCommandId::PeersOpen,
-            tx,
-        );
+        let machine = self.model.access_target(target);
+        let pin = machine.as_ref().map(|m| m.fingerprint.to_owned());
+        let inbound = machine
+            .and_then(|m| m.peer)
+            .map(|peer| peers::part_key(&peer.id, "details"));
+        if matches!(target, AccessTarget::Inbound)
+            && let (Some(key), Some(pin)) = (inbound, pin.as_ref())
+        {
+            self.settings.peers.manage(pin.clone());
+            tx.focus_when_shown(key.clone(), true);
+            tx.scroll_into_view_in(SETTINGS_LIST_KEY, key);
+        } else {
+            self.focus_machine(pin, matches!(target, AccessTarget::Session(_)), tx);
+        }
         true
     }
 
@@ -1581,7 +1593,8 @@ impl Window {
 
     /// Whether group cycling (`Ctrl+Tab` / `Ctrl+Shift+Tab`) is suppressed by a subview or a modal dialog.
     fn group_cycling_suppressed(&self) -> bool {
-        self.in_settings_subview()
+        self.settings.switch.is_some()
+            || self.in_settings_subview()
             || (self.settings.group == SettingGroup::Providers
                 && self.settings.providers.removal.is_some())
             || self.settings.peers.removal.is_some()
@@ -1589,9 +1602,13 @@ impl Window {
     }
 
     /// Switches the displayed group from a rail/pill focus change without moving focus out of the rail.
-    fn select_settings_group_from_rail(&mut self, group: SettingGroup) {
-        if !self.settings.open || self.group_cycling_suppressed() {
-            return;
+    fn select_settings_group_from_rail(&mut self, group: SettingGroup, tx: &mut Tx) -> bool {
+        if !self.settings.open
+            || self.group_cycling_suppressed()
+            || (group != self.settings.group
+                && self.guard_access_switch(switch::Destination::Group(group), tx))
+        {
+            return false;
         }
         let was = self.settings.group;
         if was != group {
@@ -1605,11 +1622,14 @@ impl Window {
         if was != SettingGroup::RemoteAccess && group == SettingGroup::RemoteAccess {
             self.read_passive_serving_diagnostics();
         }
+        true
     }
 
     /// Moves keyboard focus to `group` inside the category rail/pill strip (selection-follows-focus).
     fn focus_rail_group(&mut self, group: SettingGroup, tx: &mut Tx) {
-        self.select_settings_group_from_rail(group);
+        if !self.select_settings_group_from_rail(group, tx) {
+            return;
+        }
         let key = nav_key(group);
         tx.focus(key.clone(), true);
         tx.scroll_into_view_in(SETTINGS_RAIL_KEY, key);
@@ -1647,7 +1667,9 @@ impl Window {
         if !self.settings.open || self.group_cycling_suppressed() {
             return;
         }
-        self.select_settings_group_from_rail(group);
+        if !self.select_settings_group_from_rail(group, tx) {
+            return;
+        }
         tx.scroll_into_view_in(SETTINGS_RAIL_KEY, nav_key(group));
         self.focus_active_group_content(show_ring, tx);
     }
@@ -2910,6 +2932,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     providers::removal::view(window, kit, layer);
     peers::removal::view(window, kit, layer);
     identity::confirmation_view(window, kit, layer);
+    switch::view(window, kit, layer);
 }
 
 /// The sheet's header: `"Settings"` on the left and the `Close` button on the right.
@@ -3060,9 +3083,9 @@ fn category_nav_item(
         .position_in_set(idx + 1, PANEL_GROUPS.len())
         .focusable(true)
         .focus_selected(selected)
-        .on_focus_change(move |window: &mut Window, focused: bool, _| {
+        .on_focus_change(move |window: &mut Window, focused: bool, tx: &mut Tx| {
             if focused {
-                window.select_settings_group_from_rail(group);
+                window.select_settings_group_from_rail(group, tx);
             }
         })
         .on_press(move |window: &mut Window, tx: &mut Tx| {

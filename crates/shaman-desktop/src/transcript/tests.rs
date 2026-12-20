@@ -815,6 +815,16 @@ fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
         })
         .expect("a row stands in the middle of the view");
     let place = rt.presented(&reading).expect("drawn").0;
+    rt.update(|window, tx| {
+        assert!(window.run_command(
+            shaman_client_model::commands::SemanticCommandId::RemoteAccessOpen,
+            tx
+        ));
+    });
+    frames(&mut rt, 15);
+    rt.update(|window, tx| window.close_settings(tx));
+    frames(&mut rt, 15);
+    assert_eq!(rt.presented(&reading).expect("still drawn").0, place);
 
     let mut revision = snapshot.revision.0;
     for _ in 0..30 {

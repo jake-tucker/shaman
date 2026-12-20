@@ -2065,30 +2065,21 @@ impl ClientModel {
         self.access_reading()
             .machines(self.peers(), self.remotes().listed())
     }
-}
 
-impl ClientModel {
-    /// Resolve the opener against saved local pairings. A child session can
-    /// belong to a different machine than the sidebar's current outlook.
+    /// Resolve the opener against saved local pairings, including a child
+    /// session on a different machine than the sidebar's outlook.
     pub fn access_target(
         &self,
-        command: crate::commands::SemanticCommandId,
-        origin: Option<&shaman_protocol::Outlook>,
-    ) -> Option<String> {
-        self.machines()
-            .into_iter()
-            .find(|machine| {
-                if command == crate::commands::SemanticCommandId::PeersOpen {
-                    machine.peer.is_some()
-                } else if let Some(origin) = origin {
-                    machine
-                        .remotes
-                        .iter()
-                        .any(|remote| Some(remote.name.as_str()) == origin.remote_name())
-                } else {
-                    true
-                }
-            })
-            .map(|machine| machine.fingerprint.to_owned())
+        target: crate::access::AccessTarget<'_>,
+    ) -> Option<crate::access::MachineAccess<'_>> {
+        use crate::access::AccessTarget;
+        self.machines().into_iter().find(|machine| match target {
+            AccessTarget::Machines => true,
+            AccessTarget::Inbound => machine.peer.is_some(),
+            AccessTarget::Session(origin) => machine
+                .remotes
+                .iter()
+                .any(|remote| Some(remote.name.as_str()) == origin.remote_name()),
+        })
     }
 }

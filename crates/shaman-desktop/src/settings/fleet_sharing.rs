@@ -110,10 +110,22 @@ pub(crate) struct FleetSharingView {
 }
 
 impl FleetSharingView {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn has_input(&self) -> bool {
+        !self.selection.is_empty()
+            || self
+                .individual_review
+                .as_ref()
+                .is_some_and(|review| review.confirmed)
+    }
+
+    pub(super) fn discard_input(&mut self) {
         self.selection.clear();
         self.bulk_review = None;
         self.individual_review = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.discard_input();
         self.in_flight.clear();
         self.refusals.clear();
     }

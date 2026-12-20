@@ -1190,9 +1190,20 @@ fn another_peer_cannot_replace_an_unsaved_grant() {
     press(&mut rt, &capability_key(PeerCapability::UsageRead));
     let draft = rt.state.settings.peers.edit().unwrap().draft().grant();
     rt.update(|w, tx| w.edit_peer(&phone().id, tx));
+    settled(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("access-discard-cancel"));
+    esc(&mut rt);
     let edit = rt.state.settings.peers.edit().unwrap();
     assert_eq!(edit.peer_id(), laptop().id);
     assert_eq!(edit.draft().grant(), draft);
+    rt.update(|w, tx| w.edit_peer(&phone().id, tx));
+    settled(&mut rt);
+    press(&mut rt, "access-discard-confirm");
+    settled(&mut rt);
+    assert_eq!(
+        rt.state.settings.peers.edit().unwrap().peer_id(),
+        phone().id
+    );
     assert!(requests(&mut replies).is_empty());
     rt.update(|w, tx| w.close_settings(tx));
     assert!(rt.state.settings.peers.edit().is_none());
@@ -1219,4 +1230,105 @@ fn escape_returns_from_details_to_the_machine_then_to_the_list() {
     );
     esc(&mut rt);
     assert!(!rt.state.settings.is_open());
+}
+
+#[test]
+fn peers_starts_on_inbound_details_and_manage_starts_on_the_machine() {
+    use shaman_client_model::commands::SemanticCommandId;
+    let (Opened { mut rt, .. }, _replies) = on_paired_peers(&[laptop()]);
+    for (command, expected) in [
+        (
+            SemanticCommandId::PeersOpen,
+            part_key(&laptop().id, "details"),
+        ),
+        (
+            SemanticCommandId::RemoteAccessOpen,
+            part_key(&laptop().fingerprint, "manage"),
+        ),
+    ] {
+        esc(&mut rt);
+        rt.update(|w, _| assert!(w.open_palette()));
+        settled(&mut rt);
+        for ch in shaman_client_model::commands::descriptor(command)
+            .title
+            .chars()
+        {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        settled(&mut rt);
+        press(&mut rt, &crate::palette::palette_row_key(command));
+        settled(&mut rt);
+        assert_eq!(focused(&rt), Some(expected.clone()));
+        in_view(&rt, &expected);
+    }
+    esc(&mut rt);
+    rt.update(|w, tx| w.execute_slash_command(SemanticCommandId::PeersOpen, None, tx));
+    settled(&mut rt);
+    assert_eq!(focused(&rt), Some(part_key(&laptop().id, "details")));
+}
+
+#[test]
+fn switching_remote_workflows_asks_before_discarding_and_cancel_keeps_input() {
+    for destination in ["group", "map", "wsl"] {
+        let (Opened { mut rt, .. }, _replies) = on_paired_peers(&[laptop()]);
+        rt.update(|w, _| {
+            w.platform = crate::platform::Platform::Windows;
+            w.settings.relay_input = rune::TextEdit::new("https://unfinished.example");
+        });
+        let switch = |rt: &mut Runtime<Window>| {
+            rt.update(|w, tx| match destination {
+                "group" => w.show_settings_group(SettingGroup::General, true, tx),
+                "map" => w.open_network_map_for_peer(&laptop().id, tx),
+                _ => {
+                    assert!(w.open_wsl_dialog(tx));
+                }
+            });
+            settled(rt);
+            assert_eq!(focused(rt).as_deref(), Some("access-discard-cancel"));
+        };
+        switch(&mut rt);
+        press(&mut rt, "access-discard-cancel");
+        settled(&mut rt);
+        assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
+        assert_eq!(
+            rt.state.settings.relay_input.text,
+            "https://unfinished.example"
+        );
+        switch(&mut rt);
+        press(&mut rt, "access-discard-confirm");
+        settled(&mut rt);
+        assert!(rt.state.settings.relay_input.text.is_empty());
+        match destination {
+            "group" => assert_eq!(rt.state.settings.group, SettingGroup::General),
+            "map" => assert!(rt.state.network_map_open()),
+            _ => assert!(rt.state.model.wsl().is_open()),
+        }
+    }
+}
+
+#[test]
+fn vanished_outbound_control_returns_to_the_nearest_machine() {
+    let (Opened { mut rt, .. }, _replies) = on_paired_peers(&[laptop()]);
+    let remote = fixtures::remote(
+        "studio",
+        &"dd".repeat(32),
+        shaman_protocol::RemoteStatus::Unavailable,
+    );
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote.clone()])));
+    settled(&mut rt);
+    open_machine(&mut rt, &remote.fingerprint);
+    let key = crate::settings::serving::remote_part_key("studio", "details-toggle");
+    rt.update(|_, tx| tx.focus_when_shown(key.clone(), true));
+    settled(&mut rt);
+    assert_eq!(focused(&rt), Some(key));
+    land(&mut rt, server(ManagedEvent::Remotes(vec![])));
+    settled(&mut rt);
+    assert_eq!(
+        focused(&rt),
+        Some(part_key(&laptop().fingerprint, "manage"))
+    );
 }

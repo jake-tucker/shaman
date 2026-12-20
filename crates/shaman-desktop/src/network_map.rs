@@ -1112,7 +1112,20 @@ impl Window {
         tx.focus_when_shown(key, false);
     }
 
-    fn open_network_map_with(&mut self, selection: MapSelection, from_settings: bool, tx: &mut Tx) {
+    pub(crate) fn open_network_map_with(
+        &mut self,
+        selection: MapSelection,
+        from_settings: bool,
+        tx: &mut Tx,
+    ) {
+        if self.settings.is_open()
+            && self.guard_access_switch(
+                crate::settings::switch::Destination::Map(selection.clone()),
+                tx,
+            )
+        {
+            return;
+        }
         let previous_view = if from_settings || self.settings.is_open() {
             ReturnView::Settings
         } else if self.issues_open() {

@@ -873,3 +873,30 @@ fn chord_for_unavailable_listed_command_is_refused_with_exact_palette_sentence_o
         assert!(!rt.state.model.workspace_picker().is_open());
     }
 }
+
+#[test]
+fn look_into_returns_to_composer_on_escape_and_current_machine() {
+    for cancel in [true, false] {
+        let (mut rt, _) = attached_window(Platform::Mac);
+        rt.set_viewport((530., 680.), 2.);
+        settled(&mut rt);
+        send_chord(&mut rt, Platform::Mac, 'p', true);
+        type_query(&mut rt, "Look into");
+        send_key(&mut rt, RuneKey::Enter, BARE);
+        settled(&mut rt);
+        assert!(rt.state.sidebar.choosing_scope);
+        if cancel {
+            send_key(&mut rt, RuneKey::Escape, BARE);
+        } else {
+            press(
+                &mut rt,
+                &crate::sessions::head::outlook_key(&Outlook::Local),
+            );
+        }
+        settled(&mut rt);
+        assert!(!rt.state.sidebar.choosing_scope);
+        assert!(!rt.state.panes.sidebar.is_peeking());
+        assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
+        assert!(rt.state.composer.focused);
+    }
+}

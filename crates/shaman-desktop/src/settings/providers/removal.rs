@@ -151,7 +151,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         }),
         confirm: kind.action(),
         running: removing.then(|| kind.running()),
-        on_confirm: Window::confirm_provider_removal,
+        on_confirm: |w, _| w.confirm_provider_removal(),
         on_cancel: Window::cancel_provider_removal,
     }
     .draw(window, kit, layer);
