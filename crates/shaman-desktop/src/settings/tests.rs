@@ -3154,45 +3154,77 @@ fn metadata_disclosure_tab_order_copy_and_selection_preservation() {
 // ---- #1020: TextList Open Settings and Directory Browser (FromListEditor) integration ----
 
 #[test]
-fn relay_command_opens_local_entries_and_requires_a_second_decision_after_a_change() {
-    use shaman_client_model::relays::Answer;
-    use shaman_protocol::{Relay, RelayListing, RelayState};
+fn relay_command_opens_this_machines_entries() {
     let (mut rt, _replies) = attached_window(Platform::Mac);
-    let address = "https://relay.example";
-    let mut list = RelayListing {
-        instance: uuid::Uuid::new_v4(),
-        revision: 1,
-        relays: vec![Relay {
-            address: address.into(),
-            state: RelayState::LoginNeeded,
-            unreachable: None,
-            account: None,
-            login: None,
-            serve_through: false,
-            login_needed_notice: None,
-            pinned_in: None,
-        }],
-    };
     rt.update(|w, tx| {
         assert!(w.run_command(
             shaman_client_model::commands::SemanticCommandId::RelayOpen,
             tx
-        ));
-        w.relay_answer(Answer::List(Ok(list.clone())), tx);
+        ))
     });
     rt.frame(0.);
     assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
-    let key = format!("relay-entry-action-{address}");
-    scroll_list_to(&mut rt, &key);
-    press(&mut rt, &key);
-    assert!(rt.state.settings.relays.entries.review.is_some());
+    assert!(find(&rt, "relay-entry-address").is_some());
+}
+
+#[test]
+fn relay_reviews_are_retired_by_another_clients_pin_and_the_action_opens_configuration() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-relays");
+    settled(&mut rt);
+    let key = "relay-entry-action-https://relay.example";
+    scroll_list_to(&mut rt, key);
+    press(&mut rt, key);
+    assert!(rt.state.model.access_reading().entries.review.is_some());
+    let mut list = rt.state.model.access_reading().relays.clone().unwrap();
     list.revision += 1;
     list.relays[0].pinned_in = Some("shaman.jsonc".into());
-    rt.update(|w, _| w.settings.relays.entries.receive(list));
+    rt.update(|w, _| crate::fixtures::relay_listing(w, list));
     rt.frame(0.);
-    assert!(rt.state.settings.relays.entries.review.is_none());
-    press(&mut rt, &key);
+    assert!(rt.state.model.access_reading().entries.review.is_none());
+    assert!(text_of(&rt, "relay-entry-notice").contains("Relays changed"));
+    crate::testing::pose(&mut rt, "settings-relay-pinned");
+    settled(&mut rt);
+    scroll_list_to(&mut rt, key);
+    press(&mut rt, key);
     assert_eq!(focused(&rt), Some(row_key("serving.relays")));
+}
+
+#[test]
+fn unacknowledged_removal_explains_the_remaining_login() {
+    use shaman_client_model::relays::{Answer, Outcome};
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-relay-removal");
+    settled(&mut rt);
+    let key = "relay-entry-action-https://relay.example";
+    let warning = text_of(&rt, "relay-warning-https://relay.example");
+    assert!(
+        warning.contains("alex") && warning.contains("Serve through · On"),
+        "{warning}"
+    );
+    scroll_list_to(&mut rt, key);
+    press(&mut rt, key);
+    rt.update(|w, tx| {
+        let request = w.model.take_relay_request().unwrap();
+        w.relay_answer(
+            Answer {
+                ticket: request.ticket,
+                outcome: Outcome::Removed(Ok(shaman_protocol::RelayRemoval {
+                    address: "https://relay.example".into(),
+                    acknowledged: false,
+                    held_login: true,
+                    address_unusable: false,
+                })),
+            },
+            tx,
+        );
+    });
+    rt.frame(0.);
+    let notice = text_of(&rt, "relay-entry-notice");
+    assert!(
+        notice.contains("did not answer") && notice.contains("operator"),
+        "{notice}"
+    );
 }
 
 #[test]

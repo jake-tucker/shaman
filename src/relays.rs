@@ -179,7 +179,8 @@ pub(crate) fn failure_status(failure: &RelayFailure) -> StatusCode {
         SessionErrorCode::RelayNotFound | SessionErrorCode::RelayLoginNotFound => {
             StatusCode::NOT_FOUND
         }
-        SessionErrorCode::RelayAlreadyAdded
+        SessionErrorCode::InvalidCommand
+        | SessionErrorCode::RelayAlreadyAdded
         | SessionErrorCode::RelayPinned
         | SessionErrorCode::RelayProtocolMismatch
         | SessionErrorCode::RelayServeThroughLimitReached => StatusCode::CONFLICT,
@@ -519,15 +520,21 @@ impl RelayController {
         &self,
         address: &str,
         review: Option<crate::protocol::RelayReview>,
+        remotes: impl FnOnce() -> Vec<crate::protocol::Remote>,
     ) -> std::result::Result<RelayRemoval, RelayFailure> {
         self.client
             .remove_checked(address, || {
-                if review
-                    .is_some_and(|expected| self.layer().published.borrow().review() != expected)
-                {
+                if review.is_some_and(|expected| {
+                    self.layer()
+                        .published
+                        .borrow()
+                        .review()
+                        .with_machines(address, &remotes())
+                        != expected
+                }) {
                     return Err(RelayFailure::new(
-                        SessionErrorCode::RelayNotFound,
-                        "Relays changed. Refresh and review the entry again.",
+                        SessionErrorCode::InvalidCommand,
+                        "Relays or affected machines changed. Refresh and review the entry again.",
                     ));
                 }
                 Ok(())

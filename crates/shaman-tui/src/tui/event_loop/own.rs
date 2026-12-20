@@ -643,12 +643,6 @@ impl TuiClient {
                     relays(),
                 );
             }
-            ApplicationTransition::ListRelays(request) => {
-                spawn_relay_listing(context.access_commands(), request, relays());
-            }
-            ApplicationTransition::AddRelay { request, address } => {
-                spawn_relay_addition(context.access_commands(), request, address, relays());
-            }
             ApplicationTransition::BeginRelayLogin {
                 request,
                 address,
@@ -705,9 +699,6 @@ impl TuiClient {
                             spawn_remote_listing(context.access_commands(), pairing());
                             spawn_machine_finding(context.access_commands(), request, pairing());
                         }
-                        ApplicationTransition::ListRelays(request) => {
-                            spawn_relay_listing(context.access_commands(), request, relays());
-                        }
                         _ => {}
                     }
                 }
@@ -728,19 +719,6 @@ impl TuiClient {
             ApplicationTransition::RetryFirstUseIdentityProbe => {
                 let answers = Answers::access(context, TuiAnswer::Identity);
                 self.spawn_first_use_identity_probe(context.access_commands(), answers);
-            }
-            ApplicationTransition::RemoveRelay {
-                request,
-                address,
-                review,
-            } => {
-                spawn_relay_removal(
-                    context.access_commands(),
-                    request,
-                    address,
-                    review,
-                    relays(),
-                );
             }
             ApplicationTransition::SetRelayServeThrough {
                 request,
@@ -1578,43 +1556,6 @@ fn spawn_remote_removal(commands: Administration, name: String, results: Answers
     });
 }
 
-/// Asks the Client's own Server for its Relays — never a Remote's, whichever
-/// way the Outlook is turned.
-fn spawn_relay_listing(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match shaman_client_runtime::relays::list(&commands).await {
-            Ok(listing) => ApplicationEvent::RelaysListed { request, listing },
-            Err(error) => ApplicationEvent::RelayListingFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-fn spawn_relay_addition(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match shaman_client_runtime::relays::add(&commands, address).await {
-            Ok(relay) => ApplicationEvent::RelayAdded { request, relay },
-            Err(error) => ApplicationEvent::RelayAdditionFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
 /// Has the Client's own Server log in at a Relay. It decides whether that begins
 /// a login, and carries one out from there, so it outlives this Client.
 fn spawn_relay_login(
@@ -1663,21 +1604,6 @@ fn spawn_relay_login_follower(
         };
         let _ = answers.send(answer);
     })
-}
-
-/// Removes a Relay from the Client's own Server, which asks the Relay to
-/// forget its Login there and forgets the Relay either way.
-fn spawn_relay_removal(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    review: crate::protocol::RelayReview,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let result = shaman_client_runtime::relays::remove(&commands, &address, review).await;
-        let _ = answers.send(ApplicationEvent::RelayRemoved { request, result });
-    });
 }
 
 /// Chooses whether the Client's own Server Serves through a Relay, answering

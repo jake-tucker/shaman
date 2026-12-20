@@ -62,7 +62,7 @@ use super::list_window::ListWindow;
 /// One request the Relay list sent the Client's own Server, told apart from
 /// every other so its answer reaches only what asked for it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct RelayRequest(u64);
+pub struct RelayRequest(pub(super) u64);
 
 /// Following the latest login at the Relay at `address`, under the request
 /// whose answer says how it ended.
@@ -164,9 +164,6 @@ enum RelayOverlayState {
     Closed,
     Loading,
     Listing {
-        /// Whether the selected Relay's removal has been asked for once and
-        /// awaits the second press that performs it.
-        armed: bool,
         note: Option<ListNote>,
     },
     AddressEntry {
@@ -572,7 +569,7 @@ impl RelayOverlay {
         {
             return false;
         }
-        self.held.is_none_or(|held| {
+        self.held.as_ref().is_none_or(|held| {
             held.instance == listing.instance && listing.revision >= held.revision
         })
     }
@@ -585,11 +582,6 @@ impl RelayOverlay {
             .relays
             .get(self.selected)
             .map(|relay| relay.address.clone());
-        if self.held != Some(listing.review()) && self.removal_armed() {
-            self.state = Self::listing(Some(ListNote::failed(
-                "Relays changed. Review the entry again.".into(),
-            )));
-        }
         self.held = Some(listing.review());
         self.relays = listing.relays;
         self.pictures_taken += 1;
@@ -685,7 +677,10 @@ impl RelayOverlay {
     /// Adding is one act begun from the list and finished from the address
     /// entry: from the list it opens the entry, and from the entry it sends
     /// the address typed there, answering the request that adds it.
-    pub(super) fn add(&mut self) -> Option<(RelayRequest, String)> {
+    pub(super) fn add(
+        &mut self,
+        model: &mut shaman_client_model::client::ClientModel,
+    ) -> Option<(RelayRequest, String)> {
         match &mut self.state {
             RelayOverlayState::Listing { .. } => {
                 self.state = RelayOverlayState::AddressEntry {
@@ -700,18 +695,26 @@ impl RelayOverlay {
                     *error = Some("Type a relay's address first".to_owned());
                     return None;
                 }
-                if self.asked_by.is_none()
-                    && let Some(index) =
-                        shaman_client_model::relays::duplicate(&self.relays, &address)
-                {
-                    self.selected = index;
-                    self.window.reveal();
-                    self.state = Self::listing(Some(ListNote::said(format!(
-                        "Already listed · {}",
-                        self.relays[index].address
-                    ))));
-                    return None;
-                }
+                let address = if self.asked_by.is_none() {
+                    match model.relay_addition(&address) {
+                        Some(shaman_client_model::relays::Operation::Add(address)) => address,
+                        _ => {
+                            let notice = model.access_reading().entries.notice.clone();
+                            if let Some(index) =
+                                shaman_client_model::relays::duplicate(&self.relays, &address)
+                            {
+                                self.selected = index;
+                                self.window.reveal();
+                                self.state = Self::listing(Some(ListNote::said(notice)));
+                            } else {
+                                *error = Some(notice);
+                            }
+                            return None;
+                        }
+                    }
+                } else {
+                    address
+                };
                 let request = self.issue();
                 self.state = RelayOverlayState::Adding {
                     request,
@@ -1041,48 +1044,49 @@ impl RelayOverlay {
             .and_then(|(_, login)| login.instructions.as_ref().map(|i| i.user_code.clone()))
     }
 
-    /// Removing a Relay is asked for twice, as ending a Pairing is: the first
-    /// press arms the selected Relay's removal and only the second performs
-    /// it, answering the request that removes it. One a Config Document pins,
-    /// as the Server last pictured it, is refused at either press, saying
-    /// where it is pinned.
+    /// Project the shared review into the terminal list.
     pub(super) fn remove_selected(
         &mut self,
+        model: &mut shaman_client_model::client::ClientModel,
     ) -> Option<(RelayRequest, String, crate::protocol::RelayReview)> {
-        let RelayOverlayState::Listing { armed, note } = &mut self.state else {
+        let RelayOverlayState::Listing { note } = &mut self.state else {
             return None;
         };
         let relay = self.relays.get(self.selected)?;
-        let address = relay.address.clone();
         *note = None;
         if let Some(document) = &relay.pinned_in {
-            *armed = false;
-            *note = Some(ListNote::failed(relay_pinned_message(&address, document)));
+            *note = Some(ListNote::failed(relay_pinned_message(
+                &relay.address,
+                document,
+            )));
             return None;
         }
-        if !*armed {
-            *armed = true;
+        let shaman_client_model::relays::Operation::Remove(address, review) =
+            model.review_relay_removal(&relay.address)?
+        else {
             return None;
-        }
+        };
         let request = self.issue();
         self.state = RelayOverlayState::Removing { request };
-        Some((request, address, self.held?))
+        Some((request, address, review))
     }
-
-    /// Puts down an armed removal and clears the note something finished
-    /// left, which every key but the one that arms removal does, answering
-    /// whether there was either to put down.
-    pub(super) fn disarm_removal(&mut self) -> bool {
-        match &mut self.state {
-            RelayOverlayState::Listing { armed, note } => {
-                std::mem::take(armed) | note.take().is_some()
-            }
-            _ => false,
+    pub(super) fn changed_during_review(&mut self) {
+        if matches!(
+            self.state,
+            RelayOverlayState::Listing { .. }
+                | RelayOverlayState::Adding { .. }
+                | RelayOverlayState::Removing { .. }
+        ) {
+            self.state = Self::listing(Some(ListNote::failed(
+                shaman_client_model::relays::CHANGED.into(),
+            )));
         }
     }
-
-    pub(super) fn removal_armed(&self) -> bool {
-        matches!(self.state, RelayOverlayState::Listing { armed: true, .. })
+    pub(super) fn clear_note(&mut self) -> bool {
+        if let RelayOverlayState::Listing { note } = &mut self.state {
+            return note.take().is_some();
+        }
+        false
     }
 
     /// Takes a Relay the Server removed: the removal awaited returns to the
@@ -1264,7 +1268,10 @@ impl RelayOverlay {
     /// is said to be under way.
     pub(super) fn status(&self, relay: &Relay) -> String {
         match self.under_way(&relay.address) {
-            Some(_) if !is_pending(relay.login.as_ref()) => LOGIN_PENDING.to_owned(),
+            Some(_) if !is_pending(relay.login.as_ref()) => format!(
+                "{} · {LOGIN_PENDING}",
+                crate::relay_said::relay_standing(relay)
+            ),
             _ => relay_status(relay),
         }
     }
@@ -1301,7 +1308,7 @@ impl RelayOverlay {
     }
 
     fn listing(note: Option<ListNote>) -> RelayOverlayState {
-        RelayOverlayState::Listing { armed: false, note }
+        RelayOverlayState::Listing { note }
     }
 
     fn clamp_selection(&mut self) {
@@ -1314,7 +1321,10 @@ const LOGIN_PENDING: &str = "Login in progress";
 
 fn relay_status(relay: &Relay) -> String {
     if is_pending(relay.login.as_ref()) {
-        return LOGIN_PENDING.to_owned();
+        return format!(
+            "{} · {LOGIN_PENDING}",
+            crate::relay_said::relay_standing(relay)
+        );
     }
     crate::relay_said::relay_standing(relay)
 }

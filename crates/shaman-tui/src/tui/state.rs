@@ -1967,12 +1967,21 @@ impl TuiState {
     /// answers what the model asks for it: a Worktree preparation asked
     /// again, and a route's attach, cut off with the Server before.
     pub fn apply(&mut self, event: ManagedEvent) -> Applied {
+        let entries = &self.model.access_reading().entries;
+        let reviewing = entries.review.is_some();
+        let waiting = entries.busy();
         let moment = self.moment();
         let applied = self.apply_letting_go(ClientEvent::Lifecycle {
             event: Box::new(event.clone()),
             moment,
         });
 
+        let entries = &self.model.access_reading().entries;
+        if matches!(event, ManagedEvent::Relays(_) | ManagedEvent::Remotes(_))
+            && ((reviewing && entries.review.is_none()) || (waiting && !entries.busy()))
+        {
+            self.relay_overlay.changed_during_review();
+        }
         if matches!(event, ManagedEvent::Peers(_)) {
             self.serve_overlay.hear_peers(self.model.peers());
         }
@@ -7035,6 +7044,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::RelaysListed { request, listing } => {
+                self.state.model.relay_listing(&listing);
                 let landed = self
                     .state
                     .picture_relays(|overlay| overlay.load(request, listing));
@@ -11115,6 +11125,7 @@ impl Application {
     /// whatever lists Everywhere; nothing is said of either.
     fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
         let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
+
         self.state.know_remote_icons(&remotes);
         let changed = applied.remotes.unwrap_or_default();
         self.state
@@ -12875,7 +12886,7 @@ impl Application {
             SemanticCommandId::RelayAdd => Ok(self
                 .state
                 .relay_overlay
-                .add()
+                .add(&mut self.state.model)
                 .map_or(ApplicationTransition::Continue, |(request, address)| {
                     ApplicationTransition::AddRelay { request, address }
                 })),
@@ -12914,16 +12925,18 @@ impl Application {
                 .map_or(ApplicationTransition::Continue, |code| {
                     ApplicationTransition::CopyToClipboard(code.into())
                 })),
-            SemanticCommandId::RelayRemove => {
-                Ok(self.state.relay_overlay.remove_selected().map_or(
+            SemanticCommandId::RelayRemove => Ok(self
+                .state
+                .relay_overlay
+                .remove_selected(&mut self.state.model)
+                .map_or(
                     ApplicationTransition::Continue,
                     |(request, address, review)| ApplicationTransition::RemoveRelay {
                         request,
                         address,
                         review,
                     },
-                ))
-            }
+                )),
             SemanticCommandId::RelayServeThroughToggle => Ok(serve_through_transition(
                 self.state.relay_overlay.toggle_serve_through(),
             )),
@@ -15066,7 +15079,8 @@ impl Application {
             changed |= self.state.serve_overlay.disarm_removal();
         }
         if !aims(SemanticCommandId::RelayRemove) {
-            changed |= self.state.relay_overlay.disarm_removal();
+            changed |= self.state.model.cancel_relay_review();
+            changed |= self.state.relay_overlay.clear_note();
         }
         changed |= self
             .state

@@ -86,7 +86,7 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
 
     let shown = rendered_application_rows(&application).join("\n");
     assert!(
-        !entry(&shown, COMPANY).contains("Serv"),
+        entry(&shown, COMPANY).contains("Serve through off"),
         "a relay is served through only once its user chooses to: {shown}"
     );
     assert!(

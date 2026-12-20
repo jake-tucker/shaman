@@ -188,7 +188,9 @@ async fn remove_relay(
     }
     match state
         .relays
-        .remove(&address, review.map(|Json(review)| review))
+        .remove(&address, review.map(|Json(review)| review), || {
+            state.serving.redeemer().list_remotes()
+        })
         .await
     {
         Ok(removal) => Json(removal).into_response(),

@@ -382,16 +382,31 @@ pub struct RelayRemoval {
 }
 
 /// Snapshot the local user reviewed before removing an entry.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RelayReview {
     pub instance: Uuid,
     pub revision: u64,
+    /// Names and identities reviewed, independent of path status and order.
+    pub machines: Vec<(String, String)>,
+}
+impl RelayReview {
+    pub fn with_machines(mut self, address: &str, remotes: &[crate::Remote]) -> Self {
+        let way = crate::Way::Relay(address.to_owned());
+        self.machines = remotes
+            .iter()
+            .filter(|r| r.ways.contains(&way))
+            .map(|r| (r.name.clone(), r.fingerprint.clone()))
+            .collect();
+        self.machines.sort();
+        self
+    }
 }
 impl RelayListing {
     pub fn review(&self) -> RelayReview {
         RelayReview {
             instance: self.instance,
             revision: self.revision,
+            machines: Vec::new(),
         }
     }
 

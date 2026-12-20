@@ -687,7 +687,7 @@ pub(crate) struct SettingsView {
     pub(crate) identity: identity::IdentityView,
     /// What "Paired peers" holds beneath the Remote access group's rows.
     pub(crate) peers: peers::PeersView,
-    pub(crate) relays: relays::View,
+    pub(crate) relay_input: TextEdit,
     /// What "Serving status" and "Paired remotes" hold beneath the Remote access group's rows.
     pub(crate) serving: serving::ServingView,
     /// What "Network sharing" holds beneath the Remote access group's rows (#1293).
@@ -741,7 +741,7 @@ impl Default for SettingsView {
             providers: providers::ProvidersView::default(),
             identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
-            relays: relays::View::default(),
+            relay_input: TextEdit::new(""),
             serving: serving::ServingView::default(),
             fleet_sharing: fleet_sharing::FleetSharingView::default(),
             integrations: integrations::IntegrationsView::default(),
@@ -965,6 +965,7 @@ impl SettingsView {
         self.errors.clear();
         self.providers.shut();
         self.peers.clear();
+        self.relay_input = TextEdit::new("");
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -979,6 +980,7 @@ impl SettingsView {
         self.agent_picker_target = None;
         self.providers.clear_transient();
         self.peers.clear_transient();
+        self.relay_input = TextEdit::new("");
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -993,6 +995,7 @@ impl SettingsView {
         self.errors.clear();
         self.providers.clear_transient();
         self.peers.clear();
+        self.relay_input = TextEdit::new("");
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -1480,7 +1483,7 @@ impl Window {
 
     /// Shuts the settings view, resets per-group row memory, and returns keyboard focus to the main view's foot.
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
-        self.settings.relays.entries.review = None;
+        self.model.cancel_relay_review();
         if !self.settings.open {
             return;
         }
@@ -1532,7 +1535,7 @@ impl Window {
         }
         let was = self.settings.group;
         if was != group {
-            self.settings.relays.entries.review = None;
+            self.model.cancel_relay_review();
         }
         self.settings.group = group;
         self.settings.providers.leave_subview();

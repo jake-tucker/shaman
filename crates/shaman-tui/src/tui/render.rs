@@ -2085,16 +2085,11 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         // press is the reader's own and every other key is plainly the way
         // out. They wrap rather than run off a narrow box, and are laid out
         // before the list, which is given only the Rows they leave it.
-        let keys = if overlay.removal_armed() {
-            let entry = &relays[overlay.selected()];
-            let affected = shaman_client_model::relays::affected_machines(
-                &entry.address,
-                state.model.remotes().listed(),
-            );
-            format!(
-                "Remove {}? Any pending login ends. Pairings and grants remain. Other ways may work.{affected}\nx confirm removal · any other key cancels",
-                entry.address
-            )
+        let keys = if let Some((address, review)) = &state.model.access_reading().entries.review
+            && let Some(entry) = relays.iter().find(|r| r.address == *address)
+        {
+            let warning = shaman_client_model::relays::confirmation(entry, review);
+            format!("{warning}\nx confirm removal · any other key cancels")
         } else if relays.is_empty() {
             "a add · Esc close".to_owned()
         } else {
@@ -2137,10 +2132,25 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                     } else {
                         status
                     };
+                    let status = if let Some(account) = &relay.account
+                        && relay.state != crate::protocol::RelayState::LoggedIn
+                    {
+                        format!(
+                            "{status} · Account {} ({})",
+                            account.username, account.provider
+                        )
+                    } else {
+                        status
+                    };
                     let status = match serve_through_status(relay, state.settings().serving.enabled)
                     {
                         Some(serving) => format!("{status} · {serving}"),
-                        None => status,
+                        None => format!("{status} · Serve through off"),
+                    };
+                    let status = if relay.pinned_in.is_none() {
+                        format!("{status} · Added locally")
+                    } else {
+                        status
                     };
                     relay_entry_lines(
                         relay,

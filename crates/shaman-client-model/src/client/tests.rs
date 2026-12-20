@@ -2293,3 +2293,97 @@ fn two_clients_follow_renames_and_forget_absent_access_on_reattachment() {
         assert!(client.remotes().listed().is_empty());
     }
 }
+
+#[test]
+fn relay_answers_match_the_request_and_attachment_even_when_an_address_is_reused() {
+    use crate::fixtures::{apply, health, model, moment, paired};
+    use crate::relays::{Answer, Operation, Outcome};
+    use shaman_protocol::{Relay, RelayListing, RelayRemoval, RelayState, Way};
+    let mut client = model();
+    let first = SessionId::new();
+    let address = "https://relay.example";
+    let entry = Relay {
+        address: address.into(),
+        state: RelayState::LoginNeeded,
+        unreachable: None,
+        account: None,
+        login: None,
+        serve_through: false,
+        login_needed_notice: None,
+        pinned_in: None,
+    };
+    let hear = |client: &mut ClientModel, event| {
+        apply(
+            client,
+            crate::entrance::ClientEvent::Lifecycle {
+                event: Box::new(event),
+                moment: moment(),
+            },
+        );
+    };
+    let list = |revision, relays| {
+        ManagedEvent::Relays(RelayListing {
+            instance: first.as_uuid(),
+            revision,
+            relays,
+        })
+    };
+    hear(&mut client, ManagedEvent::Connected(health(first)));
+    hear(&mut client, list(1, vec![entry.clone()]));
+    assert!(client.review_relay_removal(address).is_none());
+    let mut remote = paired("desk", "desk-id");
+    remote.ways = vec![Way::Relay(address.into())];
+    hear(&mut client, ManagedEvent::Remotes(vec![remote]));
+    assert!(client.access_reading().entries.review.is_none());
+    assert!(client.review_relay_removal(address).is_none());
+    let op = client.review_relay_removal(address).unwrap();
+    client.ask_relay(op, 1);
+    let old = client.take_relay_request().unwrap();
+    hear(&mut client, list(2, vec![]));
+    hear(&mut client, list(3, vec![entry.clone()]));
+    assert!(!client.access_reading().entries.busy());
+    assert!(client.review_relay_removal(address).is_none());
+    let late = Answer {
+        ticket: old.ticket,
+        outcome: Outcome::Removed(Ok(RelayRemoval {
+            address: address.into(),
+            acknowledged: true,
+            held_login: false,
+            address_unusable: false,
+        })),
+    };
+    assert!(client.take_relay_answer(late).is_none());
+    assert!(client.access_reading().entries.review.is_some());
+    hear(&mut client, list(4, vec![]));
+    let add = client.relay_addition(address).unwrap();
+    client.ask_relay(add, 2);
+    let old = client.take_relay_request().unwrap();
+    hear(&mut client, ManagedEvent::Recovering(recovering(1)));
+    assert!(!client.access_reading().entries.busy());
+    assert!(client.access_reading().relays.is_none());
+    assert!(client.access_reading().entries.notice.is_empty());
+    let second = SessionId::new();
+    hear(&mut client, ManagedEvent::Connected(health(second)));
+    client.ask_relay(Operation::List, 3);
+    let new = client.take_relay_request().unwrap();
+    assert_ne!(new.ticket.instance, old.ticket.instance);
+    assert!(
+        client
+            .take_relay_answer(Answer {
+                ticket: old.ticket,
+                outcome: Outcome::Added(Ok(Box::new(entry)))
+            })
+            .is_none()
+    );
+    assert!(client.access_reading().entries.busy());
+    assert!(client.access_reading().entries.notice.is_empty());
+    assert!(
+        client
+            .take_relay_answer(Answer {
+                ticket: new.ticket,
+                outcome: Outcome::List(Err("offline".into()))
+            })
+            .is_some()
+    );
+    assert_eq!(client.access_reading().entries.notice, "offline");
+}
