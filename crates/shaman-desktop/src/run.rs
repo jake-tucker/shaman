@@ -62,6 +62,17 @@ impl Client for Desktop {
     type DrawnAt = ();
     type Drawable = Arc<[u8]>;
 
+    fn access_request(request: &OwnRequest) -> bool {
+        matches!(
+            request,
+            OwnRequest::Peers(_)
+                | OwnRequest::RotateIdentity { .. }
+                | OwnRequest::CheckRemoteConnectivity { .. }
+                | OwnRequest::SetRemoteNetworkSharing { .. }
+                | OwnRequest::FetchRemoteConnectionDetails { .. }
+        )
+    }
+
     fn carry_out(&mut self, request: OwnRequest, context: OwnRequestContext<'_, OwnAnswer>) {
         match request {
             OwnRequest::SubscribeLocalConnectivity | OwnRequest::ResnapshotLocalConnectivity => {

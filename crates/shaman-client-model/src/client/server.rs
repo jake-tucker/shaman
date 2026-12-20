@@ -75,6 +75,30 @@ impl ClientModel {
 
     /// Takes an event of the Client's own Server's lifecycle stream.
     pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent, now: Instant) -> Applied {
+        match event {
+            ManagedEvent::Connecting
+            | ManagedEvent::Recovering(_)
+            | ManagedEvent::ServerShutdown(_)
+            | ManagedEvent::Connected(_) => {
+                self.access_reading = Default::default();
+                self.remotes.forget_own_fingerprint();
+                self.peers_heard = false;
+                self.identity_standing = None;
+                self.serving_direct_addresses.clear();
+                self.serving_listener = Default::default();
+            }
+            ManagedEvent::InteractiveBusy(busy) => self.access_reading.interactive_busy = *busy,
+            ManagedEvent::PairBack(offers) => self.access_reading.offers.clone_from(offers),
+            ManagedEvent::InviteStanding(invite) => self.access_reading.invite.clone_from(invite),
+            ManagedEvent::Relays(listing) => {
+                self.access_reading.relays = Some(listing.public_progress());
+            }
+            // Identity is the last record of the ordered attach burst.
+            ManagedEvent::IdentityStanding(_) => {
+                self.access_reading.ready = self.peers_heard && self.remotes.heard()
+            }
+            _ => {}
+        }
         // The Remotes are the Client's own Server's to say, whichever
         // Outlook is turned to, and what they changed is the Client's to
         // carry out.

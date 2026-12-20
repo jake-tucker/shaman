@@ -421,3 +421,29 @@ async fn revoked_or_incompatible_session_stream_ends_subscription_and_hands_out_
         "subscription is ended once the Remote's Pairing fails terminally"
     );
 }
+
+#[tokio::test]
+async fn a_lost_attachment_discards_both_queued_and_late_access_answers() {
+    use shaman_managed_client::ManagedEvent;
+
+    let (_feed, client) = ManagedClient::fed_by(1);
+    let mut runtime = Runtime::new(
+        client,
+        Nothing,
+        Whereabouts::default(),
+        RuntimeTimings::default(),
+    );
+    let old = runtime.access_answers.clone();
+    old.send(()).unwrap();
+    runtime.lifecycle(ManagedEvent::Recovering(
+        shaman_managed_client::RecoveryStatus {
+            attempt: 1,
+            retry_in: std::time::Duration::from_millis(1),
+            unreachable: None,
+        },
+    ));
+    assert!(old.send(()).is_err());
+    assert!(runtime.next().now_or_never().is_none());
+    runtime.access_answers.send(()).unwrap();
+    assert!(runtime.next().now_or_never().is_some());
+}

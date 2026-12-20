@@ -53,7 +53,7 @@ async fn list_relays(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(state.relays.list()).into_response()
+    Json(state.relays.list().public_progress()).into_response()
 }
 
 async fn add_relay(State(state): State<AppState>, request: Request) -> Response {

@@ -208,7 +208,9 @@ fn a_listing_asked_for_before_a_login_began_leaves_that_login_standing() {
     press(&mut application, KeyCode::Esc);
     let listed = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&listed, COMPANY).contains(&format!("Logging in · enter {CODE}")),
+        entry(&listed, COMPANY).contains("Login in progress")
+            && !listed.contains(CODE)
+            && !listed.contains(VISIT),
         "{listed}"
     );
     assert_eq!(
@@ -763,7 +765,7 @@ fn a_login_outlives_the_client_and_reopening_shows_where_it_stands() {
 
     let list = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&list, COMPANY).contains(&format!("Logging in · enter {CODE} at {VISIT}")),
+        entry(&list, COMPANY).contains("Login in progress"),
         "{list}"
     );
     assert!(
@@ -945,7 +947,7 @@ fn a_login_begun_elsewhere_replaces_the_follower_of_the_one_it_supersedes() {
     );
     let list = rendered_application_rows(&application).join("\n");
     assert!(
-        entry(&list, COMPANY).contains(&format!("Logging in · enter {LATER_CODE}")),
+        entry(&list, COMPANY).contains("Login in progress"),
         "{list}"
     );
 }

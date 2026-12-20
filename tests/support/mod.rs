@@ -262,6 +262,8 @@ pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
             Some(
                 ManagedEvent::WorkspaceListing(_)
                 | ManagedEvent::ServingDirectAddresses(_)
+                | ManagedEvent::InteractiveBusy(_)
+                | ManagedEvent::InviteStanding(_)
                 | ManagedEvent::Remotes(_)
                 | ManagedEvent::Peers(_)
                 | ManagedEvent::OwnFingerprint(_)
@@ -419,6 +421,8 @@ pub async fn receive_identity_standing(
                 ManagedEvent::IdentityStanding(standing) => return standing,
                 ManagedEvent::Peers(_)
                 | ManagedEvent::ServingDirectAddresses(_)
+                | ManagedEvent::InteractiveBusy(_)
+                | ManagedEvent::InviteStanding(_)
                 | ManagedEvent::WorkspaceListing(_) => {}
                 event if is_of_the_session_catalog(&event) => {}
                 event => panic!("expected how the identity key stands, got {event:?}"),

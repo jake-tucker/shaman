@@ -898,6 +898,10 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .wrap(),
         );
 
+    for detail in window.model.access_reading().outstanding() {
+        card = card.child(text(detail).font(kit.ty.small).color(c.text_base).wrap());
+    }
+
     if summary.udp_listener != UdpBindStatus::Off {
         card = card.child(
             text(format!("UDP listener: {}", summary.udp_listener.words()))

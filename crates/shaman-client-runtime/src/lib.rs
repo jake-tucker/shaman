@@ -42,6 +42,7 @@
 //! [`RuntimeRequest`] or the model's transitions, and its answers into
 //! [`RuntimeEvent`], and the shape of the interface stays as it is.
 
+pub mod access;
 mod asks;
 mod attach;
 mod client;

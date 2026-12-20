@@ -967,6 +967,9 @@ impl RunLoop {
     /// has heard asked for, once a frame that could show it is drawn, to
     /// raise it where the Server gives it this Client.
     fn claim_relay_notices(&mut self, asks: &mut Vec<TuiAsk>) {
+        if !self.application.state.model.access_reading().ready {
+            return;
+        }
         asks.extend(
             self.application
                 .take_offer_notice_claims()

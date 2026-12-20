@@ -42,6 +42,7 @@ pub(super) async fn consume(
     events: &mpsc::Sender<ManagedEvent>,
     expected_instance_id: uuid::Uuid,
 ) -> Result<StreamOutcome> {
+    let mut sequence = 0_u64;
     let mut stream = response.bytes_stream().eventsource();
     while let Some(next) = stream.next().await {
         let event = match next {
@@ -49,6 +50,12 @@ pub(super) async fn consume(
             Err(EventStreamError::Transport(_)) => return Ok(StreamOutcome::Disconnected),
             Err(error) => bail!("server event stream failed: {error}"),
         };
+        sequence += 1;
+        if !event.id.is_empty() && event.id != format!("{expected_instance_id}/{sequence}") {
+            // Recover through the ordinary attach path. No partial update
+            // after a gap is allowed to reach the model.
+            return Ok(StreamOutcome::Disconnected);
+        }
         let managed_event = decode_event(event, expected_instance_id)?;
         if let ManagedEvent::ServerShutdown(shutdown) = &managed_event
             && shutdown.reason == ShutdownReason::Replacement
@@ -95,6 +102,9 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
                 .context("decode the Serving listener's direct addresses")?;
             Ok(ManagedEvent::ServingDirectAddresses(addresses))
         }
+        crate::protocol::interactive_pairing::INTERACTIVE_BUSY_EVENT => Ok(
+            ManagedEvent::InteractiveBusy(serde_json::from_str(&event.data)?),
+        ),
         crate::protocol::INVITE_STANDING_EVENT => {
             let standing: crate::protocol::InviteStanding =
                 serde_json::from_str(&event.data).context("decode how an Invite stands")?;
@@ -149,5 +159,36 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
             Ok(ManagedEvent::ServerShutdown(shutdown))
         }
         name => bail!("server sent unknown event type '{name}'"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_gap_or_a_different_run_requires_a_new_snapshot_before_more_events() {
+        let run = uuid::Uuid::new_v4();
+        for unexpected in [
+            format!("{run}/3"),
+            format!("{run}/1"),
+            format!("{}/2", uuid::Uuid::new_v4()),
+        ] {
+            let name = crate::protocol::interactive_pairing::INTERACTIVE_BUSY_EVENT;
+            let body = format!(
+                "id: {run}/1\nevent: {name}\ndata: true\n\n: keep-alive\n\nid: {unexpected}\nevent: {name}\ndata: false\n\n"
+            );
+            let response = reqwest::Response::from(http::Response::new(body));
+            let (events, mut received) = mpsc::channel(2);
+            assert!(matches!(
+                consume(response, &events, run).await.unwrap(),
+                StreamOutcome::Disconnected
+            ));
+            assert!(matches!(
+                received.try_recv(),
+                Ok(ManagedEvent::InteractiveBusy(true))
+            ));
+            assert!(received.try_recv().is_err());
+        }
     }
 }

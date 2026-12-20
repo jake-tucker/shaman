@@ -845,6 +845,14 @@ impl Window {
                 | ManagedEvent::OwnFingerprint(_)
                 | ManagedEvent::SettingsSnapshot(_)
         );
+        if matches!(
+            event,
+            ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_)
+        ) {
+            self.settings.clear_transient();
+            self.settings.serving.reset_passive_connectivity();
+            self.reset_remote_topology_epoch();
+        }
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();

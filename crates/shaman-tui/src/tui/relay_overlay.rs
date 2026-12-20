@@ -937,7 +937,8 @@ impl RelayOverlay {
     /// Follows `login`, at the Relay at `address`, unless it has ended or is
     /// already followed. A follower of an earlier login there is replaced.
     fn follow(&mut self, address: &str, login: &RelayLogin) -> Option<RelayLoginFollow> {
-        if !is_pending(Some(login))
+        if login.user_code.is_empty()
+            || !is_pending(Some(login))
             || self
                 .followers
                 .get(address)
@@ -1227,7 +1228,7 @@ impl RelayOverlay {
     /// offered no login.
     pub(super) fn selected_offer(&self) -> Option<&'static str> {
         let relay = self.relays().get(self.selected)?;
-        if self.under_way(&relay.address).is_some() {
+        if is_pending(relay.login.as_ref()) || self.under_way(&relay.address).is_some() {
             Some("Enter show login")
         } else if relay.state == RelayState::LoginNeeded {
             Some("Enter log in")
@@ -1241,7 +1242,7 @@ impl RelayOverlay {
     /// is said to be under way.
     pub(super) fn status(&self, relay: &Relay) -> String {
         match self.under_way(&relay.address) {
-            Some(login) if !is_pending(relay.login.as_ref()) => logging_in(&login),
+            Some(_) if !is_pending(relay.login.as_ref()) => LOGIN_PENDING.to_owned(),
             _ => relay_status(relay),
         }
     }
@@ -1251,8 +1252,8 @@ impl RelayOverlay {
     /// with why. Every one the Server's latest there, so it lasts as long as
     /// that does, on whichever surface asks.
     pub(super) fn login_standing(&self, address: &str) -> Option<ListNote> {
-        if let Some(login) = self.under_way(address) {
-            return Some(ListNote::said(logging_in(&login)));
+        if self.under_way(address).is_some() || is_pending(self.held(address)?.login.as_ref()) {
+            return Some(ListNote::said(LOGIN_PENDING.to_owned()));
         }
         let login = self.held(address)?.login.as_ref()?;
         login_ended(address, &login.outcome).filter(|note| note.failed)
@@ -1264,7 +1265,7 @@ impl RelayOverlay {
     pub(super) fn under_way(&self, address: &str) -> Option<RelayLogin> {
         self.held(address)
             .and_then(|relay| relay.login.clone())
-            .filter(|login| is_pending(Some(login)))
+            .filter(|login| !login.user_code.is_empty() && is_pending(Some(login)))
             .or_else(|| {
                 self.followers
                     .get(address)
@@ -1286,21 +1287,14 @@ impl RelayOverlay {
     }
 }
 
-/// How a Relay stands, as its row in the list says it: a login under way
-/// there first, with what its user does to finish it.
+// Only the explicitly opened login display may render instructions.
+const LOGIN_PENDING: &str = "Login in progress";
+
 fn relay_status(relay: &Relay) -> String {
-    if let Some(login) = relay.login.as_ref().filter(|login| is_pending(Some(login))) {
-        return logging_in(login);
+    if is_pending(relay.login.as_ref()) {
+        return LOGIN_PENDING.to_owned();
     }
     crate::relay_said::relay_standing(relay)
-}
-
-/// A login under way, with what its user does to finish it.
-fn logging_in(login: &RelayLogin) -> String {
-    format!(
-        "Logging in · enter {} at {}",
-        login.user_code, login.verification_uri
-    )
 }
 
 fn is_pending(login: Option<&RelayLogin>) -> bool {

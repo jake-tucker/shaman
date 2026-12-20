@@ -115,6 +115,9 @@ pub struct Runtime<C: Client> {
     thumbnailed: UnboundedReceiver<ThumbnailArrival<C>>,
     answers: UnboundedSender<C::Answer>,
     answered: UnboundedReceiver<C::Answer>,
+    access_answers: UnboundedSender<C::Answer>,
+    access_answered: UnboundedReceiver<C::Answer>,
+    access_ready: bool,
     /// One 1-second `"Reconnecting"` timer per recovering Remote Origin.
     reconnecting: Vec<(Outlook, Pin<Box<Sleep>>)>,
     /// One grace period per Origin presently recovering (1 s for Local, 3 s
@@ -251,6 +254,7 @@ impl<C: Client> Runtime<C> {
         let (arrivals, arrived) = unbounded_channel();
         let (thumbnails, thumbnailed) = unbounded_channel();
         let (answers, answered) = unbounded_channel();
+        let (access_answers, access_answered) = unbounded_channel();
         Self {
             managed,
             updates: None,
@@ -267,6 +271,9 @@ impl<C: Client> Runtime<C> {
             thumbnailed,
             answers,
             answered,
+            access_answers,
+            access_answered,
+            access_ready: false,
             reconnecting: Vec::new(),
             grace: Vec::new(),
             opening_loading: None,
@@ -357,6 +364,7 @@ impl<C: Client> Runtime<C> {
                 event = next_session_event(&mut self.tasks.subscription) => Source::Session(event),
                 arrival = self.arrived.recv() => Source::Arrival(arrival),
                 thumbnail = self.thumbnailed.recv() => Source::Thumbnail(thumbnail),
+                answer = self.access_answered.recv() => Source::Own(answer),
                 answer = self.answered.recv() => Source::Own(answer),
             };
             if let Some(event) = self.take(source)? {
@@ -762,6 +770,22 @@ impl<C: Client> Runtime<C> {
     }
 
     fn lifecycle(&mut self, event: ManagedEvent) -> Event<C> {
+        // A channel belongs to one runtime and one uninterrupted local
+        // attachment. Dropping its receiver also discards queued answers,
+        // even when the next server reuses a name or request serial.
+        match &event {
+            ManagedEvent::Connecting
+            | ManagedEvent::Connected(_)
+            | ManagedEvent::Recovering(_)
+            | ManagedEvent::ServerShutdown(_)
+            | ManagedEvent::Fatal(_) => {
+                self.client.access_detached();
+                (self.access_answers, self.access_answered) = unbounded_channel();
+                self.access_ready = false;
+            }
+            ManagedEvent::IdentityStanding(_) => self.access_ready = true,
+            _ => {}
+        }
         if matches!(&event, ManagedEvent::Connecting) {
             self.tasks.reset_skill_listing();
         }
@@ -1234,15 +1258,25 @@ impl<C: Client> Runtime<C> {
                 );
                 self.tasks.fetch_thumbnail(request, task);
             }
-            Ask::Own(request) => self.client.carry_out(
-                request,
-                OwnRequestContext::new(
-                    &self.managed,
-                    &self.whereabouts,
-                    self.arrivals.refusals(),
-                    &self.answers,
-                ),
-            ),
+            Ask::Own(request) => {
+                let answers = if C::access_request(&request) {
+                    if !self.access_ready {
+                        return ControlFlow::Continue(());
+                    }
+                    &self.access_answers
+                } else {
+                    &self.answers
+                };
+                self.client.carry_out(
+                    request,
+                    OwnRequestContext::new(
+                        &self.managed,
+                        &self.whereabouts,
+                        self.arrivals.refusals(),
+                        answers,
+                    ),
+                )
+            }
         }
         ControlFlow::Continue(())
     }

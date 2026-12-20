@@ -365,3 +365,18 @@ pub struct RelayRemoval {
     /// a Login held there was never asked after.
     pub address_unusable: bool,
 }
+
+impl RelayListing {
+    /// Login progress for attached observers. Only a direct login
+    /// response may carry the challenge needed to complete the login.
+    pub fn public_progress(&self) -> Self {
+        let mut listing = self.clone();
+        for relay in &mut listing.relays {
+            if let Some(login) = &mut relay.login {
+                login.user_code = String::new();
+                login.verification_uri = String::new();
+            }
+        }
+        listing
+    }
+}

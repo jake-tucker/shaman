@@ -1170,6 +1170,11 @@ impl ServeOverlay {
         }
     }
 
+    pub(super) fn disconnect(&mut self) {
+        self.invite = None;
+        self.close();
+    }
+
     fn close(&mut self) {
         self.state = ServeOverlayState::Closed;
         self.hide_qr_code();

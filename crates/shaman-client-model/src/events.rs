@@ -143,11 +143,12 @@ pub enum ManagedEvent {
     /// The lifecycle stream is the local Server's, so it is always its own.
     IdentityStanding(shaman_protocol::IdentityStanding),
     /// How the Server's latest Invite stands, as it connects, once one has been
-    /// issued, and again as that changes.
+    /// issued (serial zero before the first), and again as that changes.
     InviteStanding(shaman_protocol::InviteStanding),
     /// The offers to pair back the Server holds and has made, as it connects
-    /// where there are any, and again whenever they change.
+    /// including empty lists, and again whenever they change.
     PairBack(shaman_protocol::PairBackOffers),
+    InteractiveBusy(bool),
     /// The Server's Workspace listing, as its `GET /v1/workspaces` answers
     /// it: pushed on its Session catalog stream after the Model Catalog on
     /// every connect, and again whenever what it lists moves (ADR 0052), so

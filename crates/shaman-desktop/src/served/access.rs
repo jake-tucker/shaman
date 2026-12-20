@@ -198,3 +198,69 @@ fn a_window_follows_what_a_remote_lets_it_do_as_its_owner_changes_it() {
     drop(studio);
     drop(local);
 }
+
+#[test]
+fn terminal_and_window_follow_the_same_access_across_replacement() {
+    use shaman::tui::{Application, ApplicationEvent};
+    use shaman_client_model::client::ClientModel;
+
+    let tokio = runtime();
+    let local = tokio.block_on(TestServer::start("access-both"));
+    let studio = tokio.block_on(TestServer::start("access-other"));
+    let address = tokio.block_on(studio.enable_serving());
+    tokio.block_on(local.pair_with("studio", &studio, address));
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(local.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let (mut window, _holder) = on_its_landing(&local);
+
+    let mut converge = |server: &TestServer, expected: &[&str]| {
+        let run = server.server.descriptor().identity.instance_id;
+        let current = |model: &ClientModel| {
+            model
+                .connection()
+                .identity()
+                .is_some_and(|identity| identity.instance_id == run)
+                && model.access_reading().ready
+                && model
+                    .remotes()
+                    .listed()
+                    .iter()
+                    .map(|remote| remote.name.as_str())
+                    .eq(expected.iter().copied())
+        };
+        tokio.block_on(async {
+            tokio::time::timeout(PROGRESS_DEADLINE, async {
+                while !current(terminal.client_model()) {
+                    let event = stream.next().await.expect("terminal remains attached");
+                    terminal
+                        .handle_event(ApplicationEvent::Managed(event))
+                        .unwrap();
+                }
+            })
+            .await
+            .expect("terminal receives current access");
+        });
+        window.until("window receives the same access", |rt| {
+            let model = &rt.state.model;
+            (current(model)
+                && model.remotes().listed() == terminal.client_model().remotes().listed()
+                && model.peers() == terminal.client_model().peers()
+                && model.access_reading().offers == terminal.client_model().access_reading().offers
+                && model.access_reading().invite == terminal.client_model().access_reading().invite)
+                .then_some(())
+        });
+    };
+    converge(&local, &["studio"]);
+    tokio
+        .block_on(local.user.rename_remote("studio", "desk"))
+        .unwrap();
+    converge(&local, &["desk"]);
+    tokio.block_on(local.user.remove_remote("desk")).unwrap();
+    converge(&local, &[]);
+    let (state, root, data, channel) = tokio.block_on(local.stop_for_replacement());
+    let replacement = tokio.block_on(TestServer::start_in(state, root, data, channel));
+    converge(&replacement, &[]);
+    window.close();
+}

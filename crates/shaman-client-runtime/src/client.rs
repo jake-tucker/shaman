@@ -34,6 +34,15 @@ pub trait Client: Send + 'static {
     /// What the Client turns an image's bytes into to draw.
     type Drawable: Send + 'static;
 
+    /// Local access effects use a fresh reply channel per attachment.
+    /// A detached client cannot dispatch them.
+    fn access_request(_request: &Self::Request) -> bool {
+        false
+    }
+
+    /// Stop private followers tied to the departing attachment.
+    fn access_detached(&mut self) {}
+
     /// Carries out one of the Client's own requests, on the runtime's
     /// thread. It spawns what waits on a Server and answers through
     /// `context`.
