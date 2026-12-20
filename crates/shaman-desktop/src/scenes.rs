@@ -1259,9 +1259,9 @@ pub(crate) const SCENES: &[Scene] = &[
         let pill2 = w
             .composer_pills
             .register_uploading_attachment(paste_id, "[Image 2]".to_owned());
-        let pill3 = w
-            .composer_pills
-            .register_paste(paste_label.clone(), pasted_text);
+        let pill3 =
+            w.composer_pills
+                .register_paste(paste_label.clone(), pasted_text, Default::default());
 
         let mut edit = rune::TextEdit::new("Compare ");
         edit.insert_pill(pill1, "[Image 1]");

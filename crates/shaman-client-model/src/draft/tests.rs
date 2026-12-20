@@ -220,6 +220,16 @@ fn a_line_of_commands_is_kept_apart_from_the_draft_it_stands_over() {
 }
 
 #[test]
+fn a_paste_ignores_unrecognised_hosts() {
+    assert!(
+        crate::text_binding::pasted_references(
+            "https://example.org/acme/app/issues/7 https://gitlab.com/a/b/pull/2"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn a_folded_paste_counts_references_and_preserves_each_destination_on_retry() {
     let mut drafts = Drafts::default();
     let key = session();
@@ -250,4 +260,37 @@ fn editing_a_queued_paste_restores_individual_references() {
     assert_eq!(draft.text(), "See\nacme/tools#4\nnow ");
     assert_eq!(draft.bindings().unit_after(4), Some(4..16));
     assert_eq!(draft.expanded_text().trim(), original);
+}
+
+#[test]
+fn folded_and_expanded_pastes_use_the_same_server_scope() {
+    let scope = crate::text_binding::ReferenceScope {
+        primary: Some(shaman_protocol::IssueScopeRef {
+            tracker: shaman_protocol::IssueTrackerKind::GitHub,
+            host: "git.example.org".into(),
+            scope: "acme/app".into(),
+            site: String::new(),
+            connection_id: None,
+        }),
+        hosts: Some(vec!["git.example.org".into()]),
+    };
+    let original = "https://git.example.org/acme/app/issues/1\nhttps://git.example.org/me/lib/pull/2\nhttps://github.com/no/access/issues/3";
+    for expand in [false, true] {
+        let mut drafts = Drafts::default();
+        let key = session();
+        let draft = drafts.draft_mut(key.clone());
+        draft
+            .insert_paste_in(0..0, original, scope.clone())
+            .unwrap();
+        assert_eq!(draft.text(), "[Paste 1: 3 lines, 2 references] ");
+        if expand {
+            draft.expand_paste(0..draft.text().len() - 1).unwrap();
+        }
+        let prompt = drafts.begin_submission(key);
+        assert_eq!(
+            prompt.text.trim(),
+            "#1\nme/lib#2\nhttps://github.com/no/access/issues/3"
+        );
+        assert_eq!(prompt.references.len(), 2);
+    }
 }

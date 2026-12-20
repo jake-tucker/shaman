@@ -171,7 +171,7 @@ struct ReferenceSearch {
     origin: Outlook,
     request: shaman_protocol::ReferenceSearchRequest,
     id: u64,
-    primary: Option<(String, String)>,
+    scope: crate::text_binding::ReferenceScope,
     entries: Vec<shaman_protocol::ComposerReference>,
 }
 
@@ -324,16 +324,15 @@ impl PullRequestWork {
         }
     }
 
-    pub(crate) fn reference_primary(
+    pub(crate) fn reference_scope(
         &self,
         origin: &Outlook,
         workspace: &shaman_protocol::WorkspaceId,
-    ) -> Option<(String, String)> {
+    ) -> Option<&crate::text_binding::ReferenceScope> {
         self.references
             .as_ref()
-            .filter(|search| &search.origin == origin && &search.request.workspace_id == workspace)?
-            .primary
-            .clone()
+            .filter(|search| &search.origin == origin && &search.request.workspace_id == workspace)
+            .map(|s| &s.scope)
     }
 
     pub(crate) fn reference_completions(
@@ -348,7 +347,10 @@ impl PullRequestWork {
         {
             return search.entries.clone();
         }
-        let primary = self.reference_primary(&origin, &request.workspace_id);
+        let scope = self
+            .reference_scope(&origin, &request.workspace_id)
+            .cloned()
+            .unwrap_or_default();
         self.forget_references();
         let id = self.ask(
             &origin,
@@ -359,7 +361,7 @@ impl PullRequestWork {
             origin,
             request,
             id,
-            primary,
+            scope,
             entries: vec![],
         });
         vec![]
@@ -391,7 +393,18 @@ impl PullRequestWork {
                 if let Some(search) = &mut self.references
                     && let Ok(WorkResponse::References(results)) = result
                 {
-                    search.primary = Some((results.host, results.repository));
+                    search.scope = crate::text_binding::ReferenceScope {
+                        primary: (!results.repository.is_empty()).then_some(
+                            shaman_protocol::IssueScopeRef {
+                                tracker: shaman_protocol::IssueTrackerKind::GitHub,
+                                host: results.host,
+                                scope: results.repository,
+                                site: String::new(),
+                                connection_id: None,
+                            },
+                        ),
+                        hosts: Some(results.hosts),
+                    };
                     search.entries = results
                         .entries
                         .into_iter()

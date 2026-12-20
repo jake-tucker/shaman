@@ -28,10 +28,26 @@ pub(super) async fn search(State(state): State<AppState>, request: Request) -> R
     } else {
         state.issues.clone()
     };
+    let hosts = state
+        .forge
+        .enabled_hosts()
+        .await
+        .into_iter()
+        .map(|host| host.as_str().to_owned())
+        .collect();
     let Some((host, repository)) = trackers
         .primary_github_repository(&state.forge, &request.workspace_id)
         .await
     else {
+        if request.token.is_empty() {
+            return Json(ReferenceSearchResults {
+                host: String::new(),
+                repository: String::new(),
+                hosts,
+                entries: vec![],
+            })
+            .into_response();
+        }
         return forge_error_response(
             &state,
             &ForgeError::new(
@@ -44,6 +60,7 @@ pub(super) async fn search(State(state): State<AppState>, request: Request) -> R
         Ok(entries) => Json(ReferenceSearchResults {
             host: host.as_str().to_owned(),
             repository,
+            hosts,
             entries,
         })
         .into_response(),
@@ -59,9 +76,12 @@ pub(super) async fn resolve_references(state: &AppState, targets: &mut [Referenc
         let target = &mut binding.target;
         target.title = None;
         target.state = None;
-        if let Some(host) = ForgeHost::parse(&target.host) {
+        let (host, repository) = target.location();
+        if let Some(host) = ForgeHost::parse(host)
+            && let Some(number) = target.github_number()
+        {
             groups
-                .entry((host, target.repository.to_ascii_lowercase(), target.number))
+                .entry((host, repository.to_ascii_lowercase(), number))
                 .or_default()
                 .push(index);
         }
@@ -85,7 +105,7 @@ pub(super) async fn resolve_references(state: &AppState, targets: &mut [Referenc
         if let Some(entry) = answer {
             for index in indices {
                 let target = &mut targets[index].target;
-                if entry.pull_request == target.pull_request {
+                if entry.item == target.item {
                     target.title.clone_from(&entry.title);
                     target.state.clone_from(&entry.state);
                 }
@@ -134,7 +154,7 @@ pub(super) async fn prepare(
     if may_read {
         // A slow or unavailable host must not hold up sending a prompt.
         let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            state.timings.reference_lookup_timeout,
             resolve_references(state, &mut prompt.references),
         )
         .await;

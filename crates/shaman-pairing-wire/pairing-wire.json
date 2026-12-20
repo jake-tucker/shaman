@@ -4218,19 +4218,11 @@
     "ComposerReference": {
       "type": "object",
       "properties": {
-        "host": {
+        "item": {
+          "$ref": "#/$defs/ReferenceItem"
+        },
+        "display_key": {
           "type": "string"
-        },
-        "repository": {
-          "type": "string"
-        },
-        "number": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        },
-        "pull_request": {
-          "type": "boolean"
         },
         "url": {
           "type": "string"
@@ -4249,10 +4241,8 @@
         }
       },
       "required": [
-        "host",
-        "repository",
-        "number",
-        "pull_request",
+        "item",
+        "display_key",
         "url"
       ]
     },
@@ -12955,6 +12945,55 @@
         "target"
       ]
     },
+    "ReferenceItem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "issue": {
+              "$ref": "#/$defs/IssueRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "issue"
+            }
+          },
+          "required": [
+            "kind",
+            "issue"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "$ref": "#/$defs/PullRequestRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "pull_request"
+            }
+          },
+          "required": [
+            "kind",
+            "pull_request"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "ReferenceSearchRequest": {
       "type": "object",
       "properties": {
@@ -12979,6 +13018,12 @@
         "repository": {
           "type": "string"
         },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "entries": {
           "type": "array",
           "items": {
@@ -12989,6 +13034,7 @@
       "required": [
         "host",
         "repository",
+        "hosts",
         "entries"
       ]
     },

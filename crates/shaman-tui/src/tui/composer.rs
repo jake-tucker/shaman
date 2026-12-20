@@ -679,14 +679,14 @@ impl ComposersMut<'_> {
         key: DraftKey,
         text: &str,
         collapse: bool,
-        label: impl FnMut(&ComposerReference) -> String,
+        scope: shaman_client_model::text_binding::ReferenceScope,
     ) {
         self.edit(key, |draft, caret| {
             let range = caret.edited_range(draft);
             let end = if collapse && collapses(text) {
-                draft.insert_paste(range, text)
+                draft.insert_paste_in(range, text, scope)
             } else {
-                draft.paste_text(range, text, label)
+                draft.paste_text(range, text, &scope)
             };
             caret.follow_edit(end);
         });

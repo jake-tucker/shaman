@@ -2257,6 +2257,7 @@ pub(crate) fn spawn_work_ask(
     ask: WorkAsk,
     arrivals: Arrivals,
     reference_search: &mut Option<tokio::task::AbortHandle>,
+    reference_debounce: std::time::Duration,
 ) {
     let WorkAsk { id, request, .. } = ask;
     let answer = move |arrivals: &Arrivals, result| {
@@ -2295,7 +2296,7 @@ pub(crate) fn spawn_work_ask(
     }
     let task = tokio::spawn(async move {
         if searching {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            tokio::time::sleep(reference_debounce).await;
             if arrivals.is_closed() {
                 return;
             }

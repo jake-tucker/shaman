@@ -1784,8 +1784,8 @@ fn expanding_a_collapsed_paste_restores_each_reference_and_keeps_code_literal() 
         })
         .expect("prompt submitted");
     assert_eq!(prompt.references.len(), 2);
-    assert_eq!(prompt.references[0].target.number, 3);
-    assert_eq!(prompt.references[1].target.number, 6);
+    assert_eq!(prompt.references[0].target.display_key, "#3");
+    assert_eq!(prompt.references[1].target.display_key, "#6");
 }
 
 #[test]

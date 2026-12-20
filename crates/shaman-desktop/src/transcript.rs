@@ -1229,7 +1229,9 @@ fn prompt_words(
     if references.is_empty() {
         return words;
     }
+    let mut destinations = std::collections::HashMap::new();
     for (range, label, target) in references {
+        destinations.insert(target.url.clone(), target.clone());
         words = words
             .replace_range(range.clone(), label)
             .link(crate::composer::reference_link(range, target));
@@ -1238,20 +1240,10 @@ fn prompt_words(
     words
         .preserve_focus_on_press(true)
         .on_link(move |window: &mut Window, url, tx| {
-            // Only the issue itself is addressable by the in-app reader.
-            if let Some(target) = shaman_protocol::ComposerReference::of_page(url)
-                && target.page() == url
-                && let Some(issue) = target.issue_ref()
-                && window
-                    .model
-                    .access_on(&origin)
-                    .allows(shaman_protocol::PeerCapability::ForgeRead)
-                && !window.model.connection().is_unreachable(&origin)
+            if let Some(target) = destinations.get(url)
+                && let Some(at) = window.model.reference_reader(&origin, target)
             {
-                window.show_linked_issue(
-                    shaman_client_model::issues::IssueAt::new(origin.clone(), &issue),
-                    tx,
-                );
+                window.show_linked_issue(at, tx);
             } else if let Some(url) = shaman_client_model::issues::plain::web_url(url) {
                 window.services.links.open(tx, url);
             }

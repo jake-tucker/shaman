@@ -1548,6 +1548,9 @@ impl TuiState {
             self.model
                 .set_composer_line(self.composers().skill_issue(key.clone()).map(str::to_owned));
         }
+        if search {
+            self.model.prepare_reference_scope();
+        }
         if let Some((token, replacement)) = self.composers().reference_trigger(&key) {
             self.composer_completion
                 .references(token, replacement, |token| {
@@ -1746,9 +1749,9 @@ impl TuiState {
     /// Pastes `text` into `draft` as a bracketed paste into it would.
     fn paste_into_draft(&mut self, draft: DraftKey, text: &str) {
         let collapse = self.model.settings().composer.collapse_pastes;
-        let label = self.model.reference_labeler();
+        let scope = self.model.reference_scope();
         self.edit_draft_without_completion(draft, |composers, key| {
-            composers.paste(key, text, collapse, label);
+            composers.paste(key, text, collapse, scope);
         });
     }
 
@@ -8732,24 +8735,11 @@ impl Application {
                 subject: SemanticSubject::ComposerCursor(target),
             });
         }
-        if let Some(target) = self.state.transcript_references.at(position)
-            && target.url == target.page()
-            && let Some(issue) = target.issue_ref()
-            && self
-                .state
-                .model
-                .access_in_view()
-                .allows(crate::protocol::PeerCapability::ForgeRead)
-        {
-            let origin = self.state.model.open_origin().clone();
-            self.invoke_semantic(SemanticCommandId::IssuesToggle)?;
-            if self.state.model.issues().is_open() {
-                self.state
-                    .model
-                    .issues_mut()
-                    .show_issue(shaman_client_model::issues::IssueAt::new(origin, &issue));
-                return Ok(ApplicationTransition::Continue);
-            }
+        if let Some(target) = self.state.transcript_references.at(position) {
+            return self.invoke_semantic(SemanticInvocation {
+                id: SemanticCommandId::HyperlinkOpen,
+                subject: SemanticSubject::Reference(target),
+            });
         }
         if let Some(target) = self.transcript_hyperlink(position) {
             return self.invoke_semantic(SemanticCommandId::HyperlinkOpen.on_hyperlink(target));
@@ -11682,6 +11672,7 @@ impl Application {
             | SemanticSubject::Approval(_)
             | SemanticSubject::Questionnaire(_)
             | SemanticSubject::Origin(_)
+            | SemanticSubject::Reference(_)
             | SemanticSubject::Hyperlink(_)
             | SemanticSubject::Attachment(_)
             | SemanticSubject::Diagram(_)
@@ -11860,8 +11851,22 @@ impl Application {
             | SemanticCommandId::UpdateCopyReleaseUrl => Ok(ApplicationTransition::Continue),
             SemanticCommandId::WslOpen => Ok(self.invoke_wsl_open()),
             SemanticCommandId::HyperlinkOpen => {
-                let SemanticSubject::Hyperlink(target) = invocation.subject else {
-                    return Ok(ApplicationTransition::Continue);
+                let target = match invocation.subject {
+                    SemanticSubject::Hyperlink(target) => target,
+                    SemanticSubject::Reference(reference) => {
+                        let model = &self.state.model;
+                        if let Some(at) = model.reference_reader(model.open_origin(), &reference) {
+                            if !model.issues().is_open() {
+                                self.invoke_semantic(SemanticCommandId::IssuesToggle)?;
+                            }
+                            if self.state.model.issues().is_open() {
+                                self.state.model.issues_mut().show_issue(at);
+                                return Ok(ApplicationTransition::Continue);
+                            }
+                        }
+                        reference.url.clone()
+                    }
+                    _ => return Ok(ApplicationTransition::Continue),
                 };
                 Ok(super::clipboard::safe_hyperlink_target(&target)
                     .map_or(ApplicationTransition::Continue, |target| {
@@ -13209,6 +13214,7 @@ impl Application {
                 | SemanticSubject::Approval(_)
                 | SemanticSubject::Questionnaire(_)
                 | SemanticSubject::Origin(_)
+                | SemanticSubject::Reference(_)
                 | SemanticSubject::Hyperlink(_)
                 | SemanticSubject::Attachment(_)
                 | SemanticSubject::Diagram(_)
@@ -13234,6 +13240,7 @@ impl Application {
                 | SemanticSubject::Approval(_)
                 | SemanticSubject::Questionnaire(_)
                 | SemanticSubject::Origin(_)
+                | SemanticSubject::Reference(_)
                 | SemanticSubject::Hyperlink(_)
                 | SemanticSubject::Attachment(_)
                 | SemanticSubject::Diagram(_)
@@ -13556,6 +13563,7 @@ impl Application {
                     | SemanticSubject::Approval(_)
                     | SemanticSubject::Questionnaire(_)
                     | SemanticSubject::Origin(_)
+                    | SemanticSubject::Reference(_)
                     | SemanticSubject::Hyperlink(_)
                     | SemanticSubject::Attachment(_)
                     | SemanticSubject::Diagram(_)
@@ -13824,6 +13832,7 @@ impl Application {
                 | SemanticSubject::Session(_)
                 | SemanticSubject::Approval(_)
                 | SemanticSubject::Questionnaire(_)
+                | SemanticSubject::Reference(_)
                 | SemanticSubject::Hyperlink(_)
                 | SemanticSubject::Attachment(_)
                 | SemanticSubject::Diagram(_)

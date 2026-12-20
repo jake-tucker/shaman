@@ -10,7 +10,7 @@ use shaman_protocol::InitialPrompt;
 
 use crate::figures::grouped_count;
 
-use super::{BindingKind, TextBinding, TextBindings, pasted_references, reference_paste, shift};
+use super::{BindingKind, ReferenceScope, TextBinding, TextBindings, reference_paste, shift};
 
 /// A paste of this many written lines or more is collapsed.
 const COLLAPSED_FROM_LINES: usize = 3;
@@ -22,9 +22,13 @@ const COLLAPSED_ABOVE_CHARACTERS: usize = 400;
 pub struct BoundPaste {
     label: String,
     text: String,
+    scope: std::sync::Arc<ReferenceScope>,
 }
 
 impl BoundPaste {
+    pub fn scope(&self) -> &ReferenceScope {
+        &self.scope
+    }
     pub(super) fn is_written_as(&self, text: &str) -> bool {
         text == self.label
     }
@@ -53,19 +57,24 @@ pub fn collapses(text: &str) -> bool {
 /// saying how much it folds away: its lines, or the characters of a single
 /// long line.
 pub fn paste_label(number: u32, text: &str) -> String {
-    let suffix = match pasted_references(text).len() {
-        0 => String::new(),
-        1 => ", 1 reference".into(),
-        count => format!(", {count} references"),
-    };
-    let lines = written_lines(text);
-    if lines > 1 {
-        format!("[Paste {number}: {} lines{suffix}]", grouped(lines))
-    } else {
-        format!(
-            "[Paste {number}: {} chars{suffix}]",
-            grouped(text.chars().count())
-        )
+    ReferenceScope::default().paste_label(number, text)
+}
+impl ReferenceScope {
+    pub fn paste_label(&self, number: u32, text: &str) -> String {
+        let suffix = match self.references(text).len() {
+            0 => String::new(),
+            1 => ", 1 reference".into(),
+            count => format!(", {count} references"),
+        };
+        let lines = written_lines(text);
+        if lines > 1 {
+            format!("[Paste {number}: {} lines{suffix}]", grouped(lines))
+        } else {
+            format!(
+                "[Paste {number}: {} chars{suffix}]",
+                grouped(text.chars().count())
+            )
+        }
     }
 }
 
@@ -97,7 +106,24 @@ impl TextBinding {
 impl TextBindings {
     /// Binds the pasted `text` to the `label` written at `span`.
     pub fn bind_paste(&mut self, span: Range<usize>, label: String, text: String) {
-        self.bind(span, BindingKind::Paste(BoundPaste { label, text }));
+        self.bind_paste_in(span, label, text, ReferenceScope::default());
+    }
+
+    pub(crate) fn bind_paste_in(
+        &mut self,
+        span: Range<usize>,
+        label: String,
+        text: String,
+        scope: ReferenceScope,
+    ) {
+        self.bind(
+            span,
+            BindingKind::Paste(BoundPaste {
+                label,
+                text,
+                scope: scope.into(),
+            }),
+        );
     }
 
     /// Binds a Collapsed Paste at `span` unless the same binding already stands
@@ -108,6 +134,7 @@ impl TextBindings {
         span: Range<usize>,
         label: String,
         text: String,
+        scope: ReferenceScope,
     ) -> bool {
         if self.0.iter().any(|binding| {
             binding.span == span
@@ -122,7 +149,7 @@ impl TextBindings {
         if self.overlaps(&span) {
             return false;
         }
-        self.bind_paste(span, label, text);
+        self.bind_paste_in(span, label, text, scope);
         true
     }
 
@@ -176,11 +203,15 @@ impl TextBindings {
 
     /// The words the Collapsed Paste at exactly `span` stands for.
     pub fn pasted_text(&self, span: &Range<usize>) -> Option<&str> {
+        self.paste_at(span).map(BoundPaste::text)
+    }
+
+    pub fn paste_at(&self, span: &Range<usize>) -> Option<&BoundPaste> {
         self.0
             .iter()
             .filter_map(TextBinding::paste)
             .find(|(bound, _)| *bound == span)
-            .map(|(_, paste)| paste.text.as_str())
+            .map(|(_, paste)| paste)
     }
 
     /// The `range` of `text` as it reads with every Collapsed Paste inside it
@@ -225,10 +256,7 @@ impl TextBindings {
                 BindingKind::Paste(paste) => {
                     if recognized {
                         lowered.push_str(&text[through..span.start]);
-                        let (words, references) = reference_paste(
-                            paste.text(),
-                            shaman_protocol::ComposerReference::label,
-                        );
+                        let (words, references) = reference_paste(paste.text(), paste.scope());
                         let start = lowered.len();
                         carried.extend(references.into_iter().map(|r| TextBinding {
                             span: start + r.span.start as usize..start + r.span.end as usize,
@@ -274,7 +302,7 @@ impl TextBindings {
         // targets and keeps the metadata the server supplied for them.
         if self
             .pastes_in(text)
-            .any(|(_, paste)| !pasted_references(paste.text()).is_empty())
+            .any(|(_, paste)| !paste.scope().references(paste.text()).is_empty())
             || self.prompt_text(text) != prompt.text
         {
             return None;

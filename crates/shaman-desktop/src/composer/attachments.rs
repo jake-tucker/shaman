@@ -34,9 +34,7 @@ use shaman_client_model::attachments::{
     too_many_attachments_message,
 };
 use shaman_client_model::draft::{DraftGeneration, DraftKey};
-use shaman_client_model::text_binding::{
-    attachment_name, collapses, image_label, paste_label, reference_paste,
-};
+use shaman_client_model::text_binding::{attachment_name, collapses, image_label, reference_paste};
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{AttachmentDescriptor, AttachmentId, MAX_ATTACHMENT_BYTES, Outlook};
 
@@ -705,14 +703,18 @@ impl Window {
                 self.insert_collapsed_paste(normalized);
                 return true;
             }
-            return self.insert_reference_paste(&normalized);
+            return self.insert_reference_paste(&normalized, &self.model.reference_scope());
         }
         false
     }
 
     /// Keep the entire paste in one undo step. Let Rune handle plain text itself.
-    fn insert_reference_paste(&mut self, pasted: &str) -> bool {
-        let (written, references) = reference_paste(pasted, self.model.reference_labeler());
+    fn insert_reference_paste(
+        &mut self,
+        pasted: &str,
+        scope: &shaman_client_model::text_binding::ReferenceScope,
+    ) -> bool {
+        let (written, references) = reference_paste(pasted, scope);
         if references.is_empty() {
             return false;
         }
@@ -744,8 +746,11 @@ impl Window {
             .drafts_mut()
             .draft_mut(key)
             .allocate_paste_number();
-        let label = paste_label(number, &pasted);
-        let pill_id = self.composer_pills.register_paste(label.clone(), pasted);
+        let scope = self.model.reference_scope();
+        let label = scope.paste_label(number, &pasted);
+        let pill_id = self
+            .composer_pills
+            .register_paste(label.clone(), pasted, scope);
         self.composer.undo_group(|edit| {
             edit.insert_pill(pill_id, &label);
             edit.insert(" ");
@@ -1205,40 +1210,47 @@ impl Window {
             .composer
             .pills()
             .find(|(r, _)| *r == span)
-            .and_then(|(_, id)| self.composer_pills.paste(id).map(|p| p.text.clone()))
+            .and_then(|(_, id)| {
+                self.composer_pills
+                    .paste(id)
+                    .map(|p| (p.text.clone(), p.scope.clone()))
+            })
             .or_else(|| {
-                self.model
-                    .drafts()
-                    .get(&key)
-                    .and_then(|draft| draft.bindings().pasted_text(&span).map(str::to_owned))
+                self.model.drafts().get(&key).and_then(|draft| {
+                    draft
+                        .bindings()
+                        .paste_at(&span)
+                        .map(|paste| (paste.text().to_owned(), paste.scope().clone()))
+                })
             });
-        let Some(expanded) = expanded else {
+        let Some((expanded, scope)) = expanded else {
             self.model.say(MOVE_BESIDE_PASTE_MESSAGE);
             return true;
         };
-        self.expand_paste_at(span, &expanded);
+        self.expand_paste_at(span, &expanded, &scope);
         true
     }
 
     /// Expands the specific Collapsed Paste pill identified by `pill_id` into
     /// its full pasted words.
     pub(crate) fn expand_paste_pill_by_id(&mut self, pill_id: &str) {
-        let Some(pasted) = self
-            .composer_pills
-            .paste(pill_id)
-            .map(|paste| paste.text.clone())
-        else {
+        let Some(pasted) = self.composer_pills.paste(pill_id).cloned() else {
             return;
         };
         let Some(span) = self.pill_span(pill_id) else {
             return;
         };
-        self.expand_paste_at(span, &pasted);
+        self.expand_paste_at(span, &pasted.text, &pasted.scope);
     }
 
-    fn expand_paste_at(&mut self, span: Range<usize>, pasted: &str) {
+    fn expand_paste_at(
+        &mut self,
+        span: Range<usize>,
+        pasted: &str,
+        scope: &shaman_client_model::text_binding::ReferenceScope,
+    ) {
         self.composer.set_selection(span.start, span.end);
-        if !self.insert_reference_paste(pasted) {
+        if !self.insert_reference_paste(pasted, scope) {
             self.composer.insert(pasted);
             self.composed();
         }

@@ -80,24 +80,24 @@ impl SessionStoreState {
         let mut unread = false;
         let mut full = false;
         for target in targets {
-            let Some(title) = &target.title else {
-                unread = true;
-                continue;
-            };
             if let Some(issue) = target.issue_ref() {
                 if linked_issues
                     .iter()
-                    .any(|link| link.issue.same_issue(&issue))
+                    .any(|link| link.issue.same_issue(issue))
                 {
                     continue;
                 }
+                let Some(title) = &target.title else {
+                    unread = true;
+                    continue;
+                };
                 if linked_issues.len() >= MOST_LINKS {
                     full = true;
                     continue;
                 }
                 linked_issues.push(SessionIssueLink {
                     issue: issue.normalized(),
-                    display_key: format!("#{}", target.number),
+                    display_key: target.display_key.clone(),
                     title: title.clone(),
                     url: target.page(),
                     source: IssueLinkSource::Referenced,
@@ -110,6 +110,10 @@ impl SessionStoreState {
                     .iter()
                     .any(|link| link.pull_request.same_as(&pull_request))
                 {
+                    continue;
+                }
+                if target.title.is_none() {
+                    unread = true;
                     continue;
                 }
                 if linked_pull_requests.len() >= MOST_LINKS {
@@ -136,9 +140,9 @@ impl SessionStoreState {
         }
         let reason = match (unread, full) {
             (true, true) => format!(
-                "GitHub did not return some details and the session reached its limit of {MOST_LINKS} links per kind."
+                "Some details were unavailable and the session reached its limit of {MOST_LINKS} links per kind."
             ),
-            (true, false) => "GitHub did not return their details.".to_owned(),
+            (true, false) => "Their details were unavailable.".to_owned(),
             (false, true) => {
                 format!("The session reached its limit of {MOST_LINKS} links per kind.")
             }

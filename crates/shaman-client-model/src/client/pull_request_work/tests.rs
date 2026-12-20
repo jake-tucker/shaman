@@ -696,15 +696,7 @@ fn the_watches_sheet_opens_a_run_and_stops_only_the_selected_watch() {
 #[test]
 fn reference_suggestions_follow_the_latest_token_on_landing_and_in_session() {
     use shaman_protocol::{ComposerReference, ReferenceSearchResults};
-    let target = ComposerReference {
-        host: "github.com".into(),
-        repository: "acme/app".into(),
-        number: 42,
-        pull_request: false,
-        url: "https://github.com/acme/app/issues/42".into(),
-        title: None,
-        state: None,
-    };
+    let target = ComposerReference::of_page("https://github.com/acme/app/issues/42").unwrap();
     for mut client in [model(), open_on(&session())] {
         let ask = |client: &mut ClientModel, token: &str| {
             assert!(client.reference_completions(token).is_empty());
@@ -722,6 +714,7 @@ fn reference_suggestions_follow_the_latest_token_on_landing_and_in_session() {
         let reply = |id, entries| WorkAnswer {
             id,
             result: Ok(WorkResponse::References(ReferenceSearchResults {
+                hosts: vec!["github.com".into()],
                 host: "github.com".into(),
                 repository: "acme/app".into(),
                 entries,
@@ -732,10 +725,9 @@ fn reference_suggestions_follow_the_latest_token_on_landing_and_in_session() {
         assert_eq!(client.reference_completions("#42"), vec![target.clone()]);
         assert_eq!(client.reference_label(&target), "#42");
         assert_eq!(
-            client.reference_labeler()(&ComposerReference {
-                repository: "other/app".into(),
-                ..target.clone()
-            }),
+            client.reference_label(
+                &ComposerReference::of_page("https://github.com/other/app/issues/42").unwrap()
+            ),
             "other/app#42"
         );
         let empty = ask(&mut client, "#missing");
@@ -783,6 +775,6 @@ fn watch_uses_references_only_when_unambiguous_and_no_branch_or_deliberate_link_
     assert_eq!(watched(client), 142);
     assert_eq!(watched(open_on(&linking(vec![referenced(123)]))), 123);
     let mut client = open_on(&linking(vec![referenced(123), referenced(124)]));
-    assert!(!client.watch_pull_request(None));
-    assert!(client.composer_line().unwrap().contains("/links"));
+    assert!(client.watch_pull_request(None));
+    assert!(client.shown_links().is_some());
 }

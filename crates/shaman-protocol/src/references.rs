@@ -20,6 +20,8 @@ pub struct ReferenceSearchResults {
     /// Primary repository, even when the search named another.
     pub host: String,
     pub repository: String,
+    /// Hosts on which this server recognises a pasted GitHub page.
+    pub hosts: Vec<String>,
     pub entries: Vec<ComposerReference>,
 }
 
@@ -30,15 +32,29 @@ pub struct ReferenceBinding {
     pub target: ComposerReference,
 }
 
+/// Keep the tracker’s opaque key separate from a forge’s pull request number.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReferenceItem {
+    Issue {
+        issue: Box<IssueRef>,
+    },
+    PullRequest {
+        pull_request: Box<PullRequestRef>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
 /// The full destination, including any deep link. Presentation metadata is
 /// optional and may be withheld from a peer without forge access.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ComposerReference {
-    pub host: String,
-    pub repository: String,
-    pub number: u64,
-    pub pull_request: bool,
+    pub item: ReferenceItem,
+    pub display_key: String,
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -79,60 +95,104 @@ impl ComposerReference {
             number: digits.parse().ok()?,
         }
         .normalized()?;
-        Some(Self {
-            host: named.host,
-            repository: named.repository,
-            number: named.number,
-            pull_request,
-            url: url.into(),
+        let mut target = Self::github(named, pull_request);
+        target.url = url.into();
+        Some(target)
+    }
+
+    pub fn github(named: PullRequestRef, pull_request: bool) -> Self {
+        let display_key = format!("#{}", named.number);
+        let item = if pull_request {
+            ReferenceItem::PullRequest {
+                pull_request: Box::new(named),
+            }
+        } else {
+            ReferenceItem::Issue {
+                issue: Box::new(IssueRef {
+                    tracker: IssueTrackerKind::GitHub,
+                    host: named.host,
+                    site: String::new(),
+                    scope: named.repository,
+                    key: named.number.to_string(),
+                    connection_id: None,
+                }),
+            }
+        };
+        let mut target = Self {
+            item,
+            display_key,
+            url: String::new(),
             title: None,
             state: None,
-        })
+        };
+        target.url = target.page();
+        target
     }
 
     pub fn matches_destination(&self) -> bool {
-        Self::of_page(&self.url).is_some_and(|page| {
-            page.pull_request == self.pull_request
-                && page.number == self.number
-                && page.host == self.host
-                && page.repository.eq_ignore_ascii_case(&self.repository)
-        })
+        Self::of_page(&self.url)
+            .is_some_and(|page| page.item == self.item && page.display_key == self.display_key)
     }
 
     pub fn page(&self) -> String {
-        let path = if self.pull_request { "pull" } else { "issues" };
-        format!(
-            "https://{}/{}/{path}/{}",
-            self.host, self.repository, self.number
-        )
+        match &self.item {
+            ReferenceItem::Issue { issue } if issue.tracker == IssueTrackerKind::GitHub => format!(
+                "https://{}/{}/issues/{}",
+                issue.host, issue.scope, issue.key
+            ),
+            ReferenceItem::PullRequest { pull_request } => pull_request.page(),
+            _ => self.url.clone(),
+        }
+    }
+
+    pub fn location(&self) -> (&str, &str) {
+        match &self.item {
+            ReferenceItem::Issue { issue } => (&issue.host, &issue.scope),
+            ReferenceItem::PullRequest { pull_request } => {
+                (&pull_request.host, &pull_request.repository)
+            }
+            ReferenceItem::Unknown => ("", ""),
+        }
+    }
+
+    pub fn github_number(&self) -> Option<u64> {
+        match &self.item {
+            ReferenceItem::Issue { issue } if issue.tracker == IssueTrackerKind::GitHub => {
+                issue.key.parse().ok()
+            }
+            ReferenceItem::PullRequest { pull_request } => Some(pull_request.number),
+            _ => None,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self.item {
+            ReferenceItem::Issue { .. } => "Issue",
+            ReferenceItem::PullRequest { .. } => "Pull request",
+            ReferenceItem::Unknown => "Reference",
+        }
     }
 
     pub fn label(&self) -> String {
-        format!("{}#{}", self.repository, self.number)
+        format!("{}{}", self.location().1, self.display_key)
     }
 
     pub fn matches_marker(&self, marker: &str) -> bool {
-        marker == self.label() || marker == format!("#{}", self.number)
+        marker == self.display_key || marker == self.label()
     }
 
-    pub fn issue_ref(&self) -> Option<IssueRef> {
-        (!self.pull_request).then(|| IssueRef {
-            tracker: IssueTrackerKind::GitHub,
-            host: self.host.clone(),
-            site: String::new(),
-            scope: self.repository.clone(),
-            key: self.number.to_string(),
-            connection_id: None,
-        })
+    pub fn issue_ref(&self) -> Option<&IssueRef> {
+        match &self.item {
+            ReferenceItem::Issue { issue } => Some(issue),
+            _ => None,
+        }
     }
 
-    pub fn pull_request_ref(&self) -> Option<PullRequestRef> {
-        self.pull_request.then(|| PullRequestRef {
-            forge: ForgeKind::GitHub,
-            host: self.host.clone(),
-            repository: self.repository.clone(),
-            number: self.number,
-        })
+    pub fn pull_request_ref(&self) -> Option<&PullRequestRef> {
+        match &self.item {
+            ReferenceItem::PullRequest { pull_request } => Some(pull_request),
+            _ => None,
+        }
     }
 }
 

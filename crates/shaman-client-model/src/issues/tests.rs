@@ -1659,6 +1659,27 @@ fn an_issue_is_linked_to_a_top_level_session_of_any_server() {
     let ask = desk.expect("the sessions", |ask| ask.request == IssuesRequest::Sessions);
     let snapshot = crate::fixtures::snapshot();
     let session = snapshot.session.id;
+    let linked = desk.expect("the existing reference", |ask| {
+        matches!(ask.request, IssuesRequest::LinkedSessions(_))
+    });
+    desk.answer(
+        &linked,
+        IssuesResponse::LinkedSessions(IssueLinkedSessions {
+            entries: vec![IssueLinkedSessionsEntry {
+                issue: scope("acme/widgets").issue("12"),
+                sessions: vec![IssueLinkedSession {
+                    session_id: session,
+                    title: "Fix the menu".into(),
+                    source: IssueLinkSource::Referenced,
+                    linked_at: SessionTimestamp(5),
+                }],
+            }],
+        }),
+    );
+    assert_eq!(
+        desk.issues.linked_sessions()[0].source,
+        IssueLinkSource::Referenced
+    );
     desk.answer(
         &ask,
         IssuesResponse::Sessions(vec![shaman_protocol::SessionSummary {

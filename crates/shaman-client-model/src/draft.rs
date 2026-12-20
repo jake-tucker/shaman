@@ -24,7 +24,7 @@ use shaman_protocol::{
     session_projection::describe_attachments, skill_marker_matches,
 };
 
-use crate::text_binding::{BoundAttachment, SkillIssue, TextBindings, image_label, paste_label};
+use crate::text_binding::{BoundAttachment, ReferenceScope, SkillIssue, TextBindings, image_label};
 
 #[cfg(test)]
 mod tests;
@@ -290,9 +290,9 @@ impl Draft {
         &mut self,
         range: Range<usize>,
         text: &str,
-        label: impl FnMut(&shaman_protocol::ComposerReference) -> String,
+        scope: &ReferenceScope,
     ) -> Option<usize> {
-        let (written, references) = crate::text_binding::reference_paste(text, label);
+        let (written, references) = crate::text_binding::reference_paste(text, scope);
         let start = range.start;
         let end = self.replace(range, &written)?;
         self.bindings.insert_references(start, references);
@@ -405,10 +405,20 @@ impl Draft {
     /// where the text at `span` reads exactly as `label`. Answers whether a
     /// new binding was added.
     pub fn bind_paste(&mut self, span: Range<usize>, label: String, text: String) -> bool {
+        self.bind_paste_in(span, label, text, ReferenceScope::default())
+    }
+
+    pub fn bind_paste_in(
+        &mut self,
+        span: Range<usize>,
+        label: String,
+        text: String,
+        scope: ReferenceScope,
+    ) -> bool {
         if self.text.get(span.clone()) != Some(label.as_str()) {
             return false;
         }
-        if self.bindings.bind_paste_if_absent(span, label, text) {
+        if self.bindings.bind_paste_if_absent(span, label, text, scope) {
             self.highest_paste_number = self
                 .highest_paste_number
                 .max(self.bindings.highest_paste_number());
@@ -447,20 +457,30 @@ impl Draft {
     /// `[Paste N: …]` label and a space, bound to the text — and answers
     /// where the edit ends.
     pub fn insert_paste(&mut self, range: Range<usize>, pasted: &str) -> Option<usize> {
+        self.insert_paste_in(range, pasted, ReferenceScope::default())
+    }
+
+    pub fn insert_paste_in(
+        &mut self,
+        range: Range<usize>,
+        pasted: &str,
+        scope: ReferenceScope,
+    ) -> Option<usize> {
         let number = self.allocate_paste_number();
-        let label = paste_label(number, pasted);
+        let label = scope.paste_label(number, pasted);
         let start = range.start;
         let end = self.replace(range, &format!("{label} "))?;
         let span = start..start + label.len();
-        self.bindings.bind_paste(span, label, pasted.to_owned());
+        self.bindings
+            .bind_paste_in(span, label, pasted.to_owned(), scope);
         Some(end)
     }
 
     /// Puts the words of the Collapsed Paste at `span` back in place of its
     /// label, as ordinary text, and answers where they end.
     pub fn expand_paste(&mut self, span: Range<usize>) -> Option<usize> {
-        let pasted = self.bindings.pasted_text(&span)?.to_owned();
-        self.paste_text(span, &pasted, shaman_protocol::ComposerReference::label)
+        let pasted = self.bindings.paste_at(&span)?.clone();
+        self.paste_text(span, pasted.text(), pasted.scope())
     }
 
     /// Recalls the Prompt before the one recalled, or the latest where no walk

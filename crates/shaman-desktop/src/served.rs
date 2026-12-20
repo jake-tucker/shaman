@@ -751,6 +751,7 @@ impl Served {
                 reconnect_grace,
                 unreachable_after: reconnect_grace.saturating_mul(3),
                 tick: Duration::from_millis(5),
+                ..RuntimeTimings::default()
             });
         let start = ServerStart::spawn(
             Ok(config),

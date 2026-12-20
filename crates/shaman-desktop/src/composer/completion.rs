@@ -562,6 +562,7 @@ pub(crate) struct PillAttachment {
 /// Metadata remembered for one inline Collapsed Paste pill in the composer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PillPaste {
+    pub(crate) scope: shaman_client_model::text_binding::ReferenceScope,
     pub(crate) label: String,
     pub(crate) text: String,
 }
@@ -700,10 +701,16 @@ impl ComposerPills {
 
     /// Allocates a unique pill ID for a Collapsed Paste and remembers its label
     /// and expanded text.
-    pub(crate) fn register_paste(&mut self, label: String, text: String) -> String {
+    pub(crate) fn register_paste(
+        &mut self,
+        label: String,
+        text: String,
+        scope: shaman_client_model::text_binding::ReferenceScope,
+    ) -> String {
         self.next_id += 1;
         let id = format!("{PASTE_PILL_PREFIX}{}", self.next_id);
-        self.pastes.insert(id.clone(), PillPaste { label, text });
+        self.pastes
+            .insert(id.clone(), PillPaste { label, text, scope });
         id
     }
 
@@ -791,8 +798,11 @@ impl ComposerPills {
                     });
                 }
                 BindingKind::Paste(paste) => {
-                    let pill_id =
-                        self.register_paste(paste.label().to_owned(), paste.text().to_owned());
+                    let pill_id = self.register_paste(
+                        paste.label().to_owned(),
+                        paste.text().to_owned(),
+                        paste.scope().clone(),
+                    );
                     marks.push(MarkRange {
                         start: binding.span.start,
                         end: binding.span.end,
@@ -1122,7 +1132,7 @@ fn command_row(
 }
 
 fn reference_row_key(target: &ComposerReference) -> String {
-    format!("composer-completion-reference-{}", target.number)
+    format!("composer-completion-reference-{}", target.display_key)
 }
 
 fn reference_row(
@@ -1135,12 +1145,8 @@ fn reference_row(
     use shaman_client_model::issues::plain::one_line;
     let title = one_line(target.title.as_deref().unwrap_or_default());
     let state = one_line(target.state.as_deref().unwrap_or_default());
-    let kind = if target.pull_request {
-        "Pull request"
-    } else {
-        "Issue"
-    };
-    let number = format!("#{}", target.number);
+    let kind = target.kind();
+    let number = target.display_key.clone();
     let mut item = row()
         .key(reference_row_key(target))
         .role("option")
@@ -1487,6 +1493,7 @@ impl Window {
             .map_or_else(HashSet::new, |draft| draft.valid_skill_ids());
         let pill_ranges: Vec<Range<usize>> =
             self.composer.pills().map(|(range, _)| range).collect();
+        self.model.prepare_reference_scope();
         // A session change lands before its editor is swapped. Never send the
         // previous draft's partial query to the newly selected workspace.
         if self.composing.as_ref() == Some(&key)

@@ -79,6 +79,7 @@ impl DrivenClient {
             reconnect_grace: Duration::from_millis(10),
             unreachable_after: Duration::from_millis(30),
             tick: Duration::from_millis(10),
+            ..RuntimeTimings::default()
         };
         let runtime = Runtime::new(managed, HeadlessClient, whereabouts, timings);
         Self {

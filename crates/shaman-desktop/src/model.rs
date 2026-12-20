@@ -1555,7 +1555,7 @@ impl Window {
             .pills()
             .filter_map(|(span, id)| {
                 let paste = self.composer_pills.paste(id)?;
-                Some((span, paste.label.clone(), paste.text.clone()))
+                Some((span, paste.clone()))
             })
             .collect();
         let draft = self.model.drafts_mut().draft_mut(key.clone());
@@ -1577,9 +1577,9 @@ impl Window {
         for (span, attachment_id, label) in pill_attachments {
             draft.bind_attachment(span, attachment_id, label);
         }
-        draft.retain_pastes(|span| pill_pastes.iter().any(|(s, _, _)| s == span));
-        for (span, label, text) in pill_pastes {
-            draft.bind_paste(span, label, text);
+        draft.retain_pastes(|span| pill_pastes.iter().any(|(s, _)| s == span));
+        for (span, paste) in pill_pastes {
+            draft.bind_paste_in(span, paste.label, paste.text, paste.scope);
         }
         self.composing = Some(key);
         self.reconcile_uploading_pills();

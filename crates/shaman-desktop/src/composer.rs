@@ -995,7 +995,7 @@ impl Window {
 }
 
 pub(crate) fn reference_icon(target: &shaman_protocol::ComposerReference) -> &'static rune::Icon {
-    if target.pull_request {
+    if target.pull_request_ref().is_some() {
         &crate::pr::parts::PR_ICON
     } else {
         &crate::issues::ISSUES_ICON
@@ -1006,11 +1006,7 @@ pub(crate) fn reference_link(
     range: std::ops::Range<usize>,
     target: &shaman_protocol::ComposerReference,
 ) -> rune::Link {
-    let kind = if target.pull_request {
-        "Pull request"
-    } else {
-        "Issue"
-    };
+    let kind = target.kind();
     let mut label = format!("{kind} {}", target.label());
     for detail in [target.title.as_deref(), target.state.as_deref()]
         .into_iter()

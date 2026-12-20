@@ -56,6 +56,7 @@ pub(super) enum SemanticSubject {
     ComposerCursor(CursorTarget),
     ScreenPosition(Position),
     Hyperlink(String),
+    Reference(std::sync::Arc<shaman_protocol::ComposerReference>),
     /// One Attachment, named by the thumbnail a reader pressed.
     Attachment(AttachmentId),
     /// One Mermaid diagram inside a Transcript unit or Issue body/comment,

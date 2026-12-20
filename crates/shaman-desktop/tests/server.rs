@@ -889,6 +889,7 @@ impl DrivenModel {
             reconnect_grace: Duration::from_millis(5),
             unreachable_after: Duration::from_millis(15),
             tick: Duration::from_millis(5),
+            ..RuntimeTimings::default()
         });
         let start = ServerStart::spawn(
             Ok(start_config),

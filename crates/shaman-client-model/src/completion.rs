@@ -164,7 +164,8 @@ pub fn command_matches_for_on(
 /// ordinary text until a suggestion is chosen.
 pub fn reference_trigger(text: &str, cursor: usize) -> Option<(&str, Range<usize>)> {
     let prefix = text.get(..cursor)?;
-    let start = prefix
+    let hash = prefix.rfind('#')?;
+    let start = prefix[..hash]
         .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{'))
         .map_or(0, |i| i + prefix[i..].chars().next().unwrap().len_utf8());
     let token = &prefix[start..];
@@ -180,9 +181,14 @@ pub fn reference_trigger(text: &str, cursor: usize) -> Option<(&str, Range<usize
     {
         return None;
     }
-    if !query
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    // A bare # followed by a space is a heading, and words after a
+    // number belong to the message. Only a title can span several words.
+    if query
+        .split_once(' ')
+        .is_some_and(|(first, _)| first.is_empty() || first.bytes().all(|b| b.is_ascii_digit()))
+        || !query
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
     {
         return None;
     }

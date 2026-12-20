@@ -33,7 +33,7 @@ const _: () = assert!(ISSUE.len_utf8() == PULL_REQUEST.len_utf8());
 /// The marks are part of layout only. Draft, selection and protocol offsets
 /// are byte offsets in the user's words, without the marks.
 pub(super) fn reference_icon(target: &crate::protocol::ComposerReference) -> char {
-    if target.pull_request {
+    if target.pull_request_ref().is_some() {
         PULL_REQUEST
     } else {
         ISSUE
@@ -41,7 +41,7 @@ pub(super) fn reference_icon(target: &crate::protocol::ComposerReference) -> cha
 }
 
 pub(super) fn reference_description(target: &crate::protocol::ComposerReference) -> String {
-    let mut description = format!("{} #{}", reference_icon(target), target.number);
+    let mut description = format!("{} {}", reference_icon(target), target.display_key);
     for words in [target.state.as_deref(), target.title.as_deref()]
         .into_iter()
         .flatten()

@@ -380,6 +380,7 @@ impl RunLoop {
                 reconnect_grace: RECONNECT_GRACE_PERIOD,
                 unreachable_after: shaman_protocol::DEFAULT_UNREACHABLE_AFTER,
                 tick: shimmer::TICK_PERIOD,
+                ..RuntimeTimings::default()
             },
         );
         let runtime = match updates_dir {

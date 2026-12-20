@@ -236,6 +236,8 @@ pub struct ServerTimings {
     /// of its own is kept waiting on the Workspaces worked in, and again on
     /// reading the directory it falls back on.
     pub root_discovery_wait: Duration,
+    /// Maximum time spent resolving all references on one prompt.
+    pub reference_lookup_timeout: Duration,
     /// The longest a look for the ACP Providers installed on this machine
     /// is waited on before what was found before stands, so a `PATH`
     /// directory on a mount gone quiet holds up no read of the Providers. A
@@ -608,6 +610,7 @@ impl Default for ServerTimings {
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
+            reference_lookup_timeout: Duration::from_secs(2),
             provider_detection_timeout: Duration::from_secs(10),
             worktree_reclaim_startup_delay: Duration::from_secs(1),
             worktree_reclaim_interval: Duration::from_secs(60 * 60),

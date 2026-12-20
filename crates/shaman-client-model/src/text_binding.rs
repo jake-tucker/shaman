@@ -15,7 +15,7 @@
 mod attachment;
 mod paste;
 mod reference;
-pub use reference::{pasted_references, reference_paste};
+pub use reference::{ReferenceScope, pasted_references, reference_paste};
 mod skill;
 
 use std::ops::Range;

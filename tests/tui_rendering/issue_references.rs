@@ -54,13 +54,10 @@ fn the_icon_is_drawn_but_copying_the_reference_yields_its_full_url() {
 
 fn issue() -> shaman::protocol::ComposerReference {
     shaman::protocol::ComposerReference {
-        host: "github.com".into(),
-        repository: "acme/app".into(),
-        number: 123,
-        url: "https://github.com/acme/app/issues/123".into(),
         title: Some("Reopen the menu".into()),
         state: Some("closed".into()),
-        pull_request: false,
+        ..shaman::protocol::ComposerReference::of_page("https://github.com/acme/app/issues/123")
+            .unwrap()
     }
 }
 
@@ -74,6 +71,7 @@ fn offer(application: &mut Application, text: &str, token: &str) {
         .handle_event(ApplicationEvent::Work(WorkAnswer {
             id: ask.id,
             result: Ok(WorkResponse::References(ReferenceSearchResults {
+                hosts: vec!["github.com".into()],
                 host: "github.com".into(),
                 repository: "acme/app".into(),
                 entries: vec![issue()],
@@ -267,12 +265,9 @@ fn pasted_shorthand_is_neither_bound_nor_searched() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
     command(&mut application, CommandId::PasteText("see #sample".into()));
-    assert!(
-        !application
-            .take_work_asks()
-            .iter()
-            .any(|ask| matches!(ask.request, WorkRequest::References(_)))
-    );
+    assert!(!application.take_work_asks().iter().any(
+        |ask| matches!(&ask.request, WorkRequest::References(request) if !request.token.is_empty())
+    ));
     let ApplicationTransition::CreateSession(created) = key(&mut application, KeyCode::Enter)
     else {
         panic!("send the pasted text");

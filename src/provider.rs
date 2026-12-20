@@ -954,11 +954,7 @@ fn append_references(text: &mut String, references: &[ReferenceBinding]) {
         text.push_str(&quoted::news_by_others(TAG, "on GitHub"));
     }
     for ReferenceBinding { span, target } in references {
-        let kind = if target.pull_request {
-            "Pull request"
-        } else {
-            "Issue"
-        };
+        let kind = target.kind();
         let page = target.page();
         text.push_str(&format!(
             "\n\n{kind} {} (bytes {}..{})\n{page}",

@@ -263,6 +263,9 @@ impl IssuesBrowser {
         let linked = self
             .sessions_linking(&sheet.at)
             .into_iter()
+            // The first explicit link promotes a reference. Unlinking is
+            // still available directly in the session's links sheet.
+            .filter(|linked| linked.source != IssueLinkSource::Referenced)
             .map(|linked| linked.session)
             .collect::<Vec<_>>();
         let mut rows = self

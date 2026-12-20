@@ -306,7 +306,14 @@ fn a_skill_completion_offers_at_most_the_limit() {
 
 #[test]
 fn references_replace_the_qualified_token_at_a_boundary_only() {
-    for token in ["#", "#auth", "app#", "tools#19", "org/app#bug"] {
+    for token in [
+        "#",
+        "#auth",
+        "app#",
+        "tools#19",
+        "org/app#bug",
+        "tools#fix the menu",
+    ] {
         let text = format!("α {token}");
         assert_eq!(
             super::reference_trigger(&text, text.len()),
@@ -316,6 +323,8 @@ fn references_replace_the_qualified_token_at_a_boundary_only() {
     for text in [
         "##",
         "foo##123",
+        "#123 ordinary prose",
+        "# a heading",
         "https://example.com/a#42",
         "dir/path/name#1",
         "x=#123",

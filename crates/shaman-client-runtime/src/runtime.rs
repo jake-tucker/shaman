@@ -54,6 +54,7 @@ pub struct RuntimeTimings {
     pub unreachable_after: Duration,
     /// How often [`RuntimeEvent::Tick`] comes while the Client is ticking.
     pub tick: Duration,
+    pub reference_debounce: Duration,
 }
 
 impl Default for RuntimeTimings {
@@ -62,6 +63,7 @@ impl Default for RuntimeTimings {
             reconnect_grace: shaman_protocol::DEFAULT_RECONNECTING_AFTER,
             unreachable_after: shaman_protocol::DEFAULT_UNREACHABLE_AFTER,
             tick: Duration::from_millis(32),
+            reference_debounce: Duration::from_millis(250),
         }
     }
 }
@@ -1633,6 +1635,7 @@ impl<C: Client> Runtime<C> {
                 *ask,
                 self.arrivals.clone(),
                 &mut self.reference_search,
+                self.timings.reference_debounce,
             ),
             RuntimeRequest::ReadUsageMetrics {
                 origin,

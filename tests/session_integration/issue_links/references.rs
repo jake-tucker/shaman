@@ -37,13 +37,11 @@ fn reference(start: usize, number: u64, pull_request: bool, suffix: &str) -> Ref
     ReferenceBinding {
         span: (start..start + format!("#{number}").len()).into(),
         target: ComposerReference {
-            host: "github.com".into(),
-            repository: "acme/widgets".into(),
-            number,
-            pull_request,
-            url: format!("https://github.com/acme/widgets/{kind}/{number}{suffix}"),
             title: Some("Unverified client title".into()),
-            state: None,
+            ..ComposerReference::of_page(&format!(
+                "https://github.com/acme/widgets/{kind}/{number}{suffix}"
+            ))
+            .unwrap()
         },
     }
 }
@@ -87,6 +85,32 @@ async fn unreadable_references_keep_their_destinations_and_warn_once() {
         1
     );
     begun.settle().await;
+    begun.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_metadata_never_warns_about_an_existing_link() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    fake.on_graphql_request(|_| Some(FakeResponse::graphql_data(json!({"repository": null}))));
+    let mut initial = prompt("Read #9");
+    let binding = reference(5, 9, true, "");
+    let existing = SessionPullRequestLink {
+        pull_request: binding.target.pull_request_ref().unwrap().clone(),
+        source: PullRequestLinkSource::Manual,
+        linked_at: SessionTimestamp(1),
+        url: None,
+        snapshot: None,
+        watch: None,
+    };
+    initial.references = vec![binding];
+    let begun = Begun::starting(fake, "references-held", initial, Vec::new(), vec![existing]).await;
+    begun.settle().await;
+    let snapshot = begun.read().await;
+    assert_eq!(
+        snapshot.linked_pull_requests,
+        begun.created.linked_pull_requests
+    );
+    assert!(!snapshot.activities.iter().any(|activity| matches!(activity, Activity::Status {text, ..} if text.contains("could not link"))));
     begun.shutdown().await;
 }
 
@@ -318,6 +342,7 @@ async fn a_full_pull_request_list_still_allows_issue_links_and_delivers_both_ref
             pull_request: reference(0, number, true, "")
                 .target
                 .pull_request_ref()
+                .cloned()
                 .unwrap(),
             url: None,
             source: PullRequestLinkSource::Manual,

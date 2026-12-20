@@ -1449,7 +1449,10 @@ fn reference_suggestions_require_explicit_selection_and_enter_can_still_send_sho
             }
             _ => {
                 assert_eq!(prompt.references.len(), 1);
-                assert_eq!(prompt.references[0].target.pull_request, choice != "tab");
+                assert_eq!(
+                    prompt.references[0].target.pull_request_ref().is_some(),
+                    choice != "tab"
+                );
                 assert_eq!(
                     prompt.text,
                     if choice == "tab" {

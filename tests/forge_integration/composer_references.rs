@@ -80,6 +80,21 @@ async fn a_recent_suggestion_already_identifies_its_exact_target() {
 }
 
 #[tokio::test]
+async fn the_composer_learns_its_scope_before_searching_without_a_github_query() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let result = suggestions(&fake, "").await;
+    assert_eq!(result["repository"], "acme/app");
+    assert!(
+        result["hosts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("github.com"))
+    );
+    assert_eq!(result["entries"], json!([]));
+    assert!(fake.graphql_requests().is_empty());
+}
+
+#[tokio::test]
 async fn recent_open_issues_and_prs_share_the_upstream_scope() {
     let fake = FakeGithub::start(Flavor::DotCom).await;
     fake.on_graphql(FakeResponse::graphql_data(json!({"search": {"nodes": [
@@ -142,8 +157,10 @@ async fn a_qualified_exact_number_precedes_open_then_closed_title_matches() {
         "https://github.com/other/tools/pull/9"
     );
     assert_eq!(result["entries"][0]["state"], "merged");
-    assert_eq!(result["entries"][1]["number"], 2);
-    assert_eq!(result["entries"][2]["number"], 1);
+    assert_eq!(result["entries"][0]["item"]["pull_request"]["number"], 9);
+    assert_eq!(result["entries"][1]["item"]["issue"]["key"], "2");
+    assert_eq!(result["entries"][1]["display_key"], "#2");
+    assert_eq!(result["entries"][2]["item"]["issue"]["key"], "1");
     let requests = fake.graphql_requests();
     let exact = requests
         .iter()

@@ -16,6 +16,12 @@ Without a recognised primary repository, shorthand stays ordinary text and offer
 
 With an empty query the composer offers recent open issues and pull requests together. A number or title searches all states, with exact numbers first, then relevant open items, then closed and merged items. Up to ten suggestions show an icon for the kind, number, title and state. Tab or a click accepts a suggestion. Enter accepts only after the user navigates the list, so typing any shorthand and sending it still works. Escape dismisses the list. Even a unique exact match requires selection.
 
+## Recognising a pasted URL
+
+The composer needs to show an atomic reference immediately, even when a lookup fails. This narrows ADR-0110’s rule on URL recognition for paste previews only. Before searching, the client asks its serving server for the primary repository and enabled GitHub hosts without sending any draft text. The shared protocol recognises candidate page shapes on those hosts. Until the server answers, only GitHub cloud URLs are candidates and the client keeps the repository name visible. A collapsed paste keeps the scope it was pasted in.
+
+The serving server validates each destination again and resolves it with its own permissions. An issue travels as an `IssueRef` and its display key, and a pull request as a `PullRequestRef`. The preview grants no authority to read or link a target.
+
 ## Preserving the user's words
 
 - Convert every recognised issue or pull request URL in a paste, including Markdown links, lists and quotations. Inline code and fenced code stay literal. A collapsed paste retains its references and shows their count. Expanding it, recalling a prompt or editing a queued prompt restores the individual references.

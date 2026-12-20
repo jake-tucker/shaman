@@ -97,14 +97,14 @@ pub(crate) async fn suggestions(
             .as_str()
             .is_some_and(|name| name.eq_ignore_ascii_case(&repository))
             && let Some(item) = reference(host, &repository, node)
-            && !entries.iter().any(|entry| entry.number == item.number)
+            && !entries.iter().any(|entry| entry.item == item.item)
         {
             entries.push(item);
         }
     }
     entries.sort_by_key(|entry| {
         (
-            Some(entry.number) != number,
+            entry.github_number() != number,
             entry.state.as_deref() != Some("open"),
         )
     });
@@ -116,7 +116,7 @@ pub(crate) async fn suggestions(
             forge,
             &credential,
             &repository,
-            item.number,
+            item.github_number().expect("a GitHub result"),
             Some(item.clone()),
         )
         .await;
@@ -194,7 +194,7 @@ async fn exact(
         repository,
         &data["repository"]["issueOrPullRequest"],
     )
-    .filter(|entry| entry.number == number))
+    .filter(|entry| entry.github_number() == Some(number)))
 }
 
 fn reference(host: &ForgeHost, repository: &str, node: &Value) -> Option<ComposerReference> {
@@ -203,20 +203,20 @@ fn reference(host: &ForgeHost, repository: &str, node: &Value) -> Option<Compose
         "PullRequest" => true,
         _ => return None,
     };
-    let mut entry = ComposerReference {
+    let named = crate::protocol::PullRequestRef {
+        forge: crate::protocol::ForgeKind::GitHub,
         host: host.as_str().to_owned(),
         repository: repository.to_owned(),
         number: node["number"].as_u64()?,
-        pull_request,
-        url: String::new(),
-        title: Some(hygiene::clean_line(node["title"].as_str()?, 512)),
-        state: Some(
-            node.get("prState")
-                .unwrap_or(&node["state"])
-                .as_str()?
-                .to_ascii_lowercase(),
-        ),
-    };
-    entry.url = entry.page();
+    }
+    .normalized()?;
+    let mut entry = ComposerReference::github(named, pull_request);
+    entry.title = Some(hygiene::clean_line(node["title"].as_str()?, 512));
+    entry.state = Some(
+        node.get("prState")
+            .unwrap_or(&node["state"])
+            .as_str()?
+            .to_ascii_lowercase(),
+    );
     Some(entry)
 }

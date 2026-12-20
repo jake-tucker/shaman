@@ -207,7 +207,7 @@ impl World {
                 let entries = pages.into_iter()
                     .filter_map(|(url, title)| {
                         let target = shaman_protocol::ComposerReference::of_page(&url)?;
-                        (request.token == "#" || request.token == format!("#{}", target.number))
+                        (request.token == "#" || request.token == target.display_key)
                             .then_some(shaman_protocol::ComposerReference {
                                 title: Some(title),
                                 state: Some("Open".to_owned()),
@@ -215,6 +215,7 @@ impl World {
                             })
                     }).collect();
                 WorkResponse::References(shaman_protocol::ReferenceSearchResults {
+                hosts: vec!["github.com".into()],
                     host: "github.com".to_owned(),
                     repository: "acme/widgets".to_owned(),
                     entries,

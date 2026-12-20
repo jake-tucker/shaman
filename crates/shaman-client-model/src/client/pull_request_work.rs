@@ -122,9 +122,10 @@ impl ClientModel {
         let Some((origin, workspace)) = self.reference_workspace() else {
             return vec![];
         };
-        if !self
-            .access_on(origin)
-            .allows(shaman_protocol::PeerCapability::ForgeRead)
+        if self.connection().is_unreachable(origin)
+            || !self
+                .access_on(origin)
+                .allows(shaman_protocol::PeerCapability::ForgeRead)
         {
             self.pull_request_work.forget_references();
             return vec![];
@@ -138,25 +139,52 @@ impl ClientModel {
             .reference_completions(origin, request)
     }
 
-    pub fn reference_label(&self, target: &ComposerReference) -> String {
-        self.reference_labeler()(target)
+    /// An empty token asks only for the workspace and recognised hosts. No
+    /// part of a draft goes to GitHub until the user starts a search.
+    pub fn prepare_reference_scope(&mut self) {
+        let Some((origin, workspace)) = self.reference_workspace() else {
+            return;
+        };
+        if self
+            .pull_request_work
+            .reference_scope(origin, workspace)
+            .is_none()
+        {
+            self.reference_completions("");
+        }
     }
 
-    /// Own the primary repository so paste can borrow the draft mutably.
-    pub fn reference_labeler(&self) -> impl Fn(&ComposerReference) -> String + use<> {
-        let primary = self.reference_workspace().and_then(|(origin, workspace)| {
-            self.pull_request_work.reference_primary(origin, workspace)
-        });
-        move |target| {
-            if primary.as_ref().is_some_and(|(host, repo)| {
-                host.eq_ignore_ascii_case(&target.host)
-                    && repo.eq_ignore_ascii_case(&target.repository)
-            }) {
-                format!("#{}", target.number)
-            } else {
-                target.label()
-            }
+    pub fn reference_scope(&self) -> crate::text_binding::ReferenceScope {
+        self.reference_workspace()
+            .and_then(|(origin, workspace)| {
+                self.pull_request_work.reference_scope(origin, workspace)
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn reference_label(&self, target: &ComposerReference) -> String {
+        self.reference_scope().label(target)
+    }
+
+    /// Keep comment, review and file links at their exact destinations.
+    pub fn reference_reader(
+        &self,
+        origin: &Outlook,
+        target: &ComposerReference,
+    ) -> Option<crate::issues::IssueAt> {
+        if !self
+            .access_on(origin)
+            .allows(shaman_protocol::PeerCapability::ForgeRead)
+            || self.connection().is_unreachable(origin)
+            || target.url != target.page()
+        {
+            return None;
         }
+        Some(crate::issues::IssueAt::new(
+            origin.clone(),
+            target.issue_ref()?,
+        ))
     }
 
     fn workplace_of(
@@ -530,8 +558,8 @@ impl ClientModel {
             });
         let Some(watched) = watched else {
             if !links.pull_requests.is_empty() {
-                self.say("Several pull requests were referenced — choose one to watch in /links");
-                return false;
+                self.pull_request_work.open_links(&links);
+                return true;
             }
             self.say(
                 "No pull request is linked to watch — link one with /links, or open one with /pr",
