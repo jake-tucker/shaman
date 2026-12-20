@@ -570,6 +570,11 @@ impl Window {
                 self.relay_answer(answer, tx);
                 return Vec::new();
             }
+            RuntimeEvent::Identity(answer) => {
+                let action = self.settings.identity.step.receive(answer);
+                self.advance_identity(action);
+                return Vec::new();
+            }
             RuntimeEvent::Wsl(answer) => {
                 self.model.wsl_mut().take_answer(answer);
                 self.sync_wsl_after_update(tx);
@@ -833,6 +838,7 @@ impl Window {
         let had_settings = self.model.settings_received();
         let before_origins = self.catalog_origins();
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
+        let identity_told = matches!(event, ManagedEvent::IdentityStanding(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));
         let map_evidence_changed = matches!(
@@ -931,6 +937,17 @@ impl Window {
             self.settings
                 .peers
                 .retain_paired(self.model.peers(), self.model.remotes().listed());
+        }
+        if identity_told
+            && self.settings.identity.step.is_open()
+            && let Some(notice) = self
+                .model
+                .identity_standing()
+                .and_then(|s| s.record.as_ref())
+                .and_then(shaman_client_model::identity_step::saved_notice)
+        {
+            let action = self.settings.identity.step.ready(notice);
+            self.advance_identity(action);
         }
         if peers_told {
             self.peers_told(tx);

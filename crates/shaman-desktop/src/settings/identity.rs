@@ -10,6 +10,7 @@
 
 use rune::{Cursor, El, TextStyle, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use shaman_client_model::identity_step::*;
 use shaman_client_model::{
     identity_copy::{
         LINGERING_AUTHORITY_WARNING, LocalIdentityDisplayState, REPLACEMENT_COST_EXPLANATION,
@@ -18,7 +19,7 @@ use shaman_client_model::{
     status::StatusRole,
 };
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::IdentityNoticeDismissal;
+use shaman_protocol::{IdentityNoticeDismissal, SettingMutation};
 
 use super::MAIN_TAB_INDEX;
 use super::confirmation::Confirmation;
@@ -57,6 +58,8 @@ pub(crate) const HEADING: &str = "This machine's identity";
 pub(crate) struct IdentityView {
     /// Whether the local full fingerprint was copied most recently.
     copied: bool,
+    pub(crate) step: IdentityStep,
+    notice: Option<String>,
     /// Active voluntary upgrade confirmation dialog, when open.
     confirm: Option<UpgradeDialog>,
     next_request_id: u64,
@@ -78,7 +81,7 @@ impl IdentityView {
     }
 
     pub(super) fn has_confirm(&self) -> bool {
-        self.confirm.is_some()
+        self.confirm.is_some() || self.step.is_open()
     }
 
     fn take_request_id(&mut self) -> u64 {
@@ -250,6 +253,29 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
         );
     }
 
+    if shown.state == LocalIdentityDisplayState::Absent
+        && standing.blast_radius == Default::default()
+    {
+        card = card.child(
+            Button::new("Create identity")
+                .variant(ButtonVariant::Outline)
+                .disabled(!window.model.access_reading().ready)
+                .on_press(|w: &mut Window, _: &mut Tx| w.start_identity(IdentityUse::Create))
+                .build(kit)
+                .key("settings-identity-create")
+                .label("Create identity")
+                .tab_index(MAIN_TAB_INDEX),
+        );
+    }
+    if let Some(notice) = &window.settings.identity.notice {
+        card = card.child(
+            text(notice.clone())
+                .key("settings-identity-notice")
+                .role("status")
+                .label(notice.clone())
+                .wrap(),
+        );
+    }
     // Persistent protection warning ONLY for software alone (never hardware or hybrid).
     if let Some(warning) = shown.software_warning {
         card = card.child(
@@ -375,6 +401,10 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
 
 /// Draws the guarded voluntary upgrade confirmation dialog over settings when open.
 pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
+    if let Some(phase) = window.settings.identity.step.phase() {
+        setup_view(phase, kit, layer);
+        return;
+    }
     let Some(dialog) = &window.settings.identity.confirm else {
         return;
     };
@@ -422,6 +452,240 @@ pub(super) fn confirmation_view(window: &Window, kit: &Kit, layer: &mut Vec<El>)
         on_cancel: Window::cancel_identity_upgrade,
     }
     .draw(window, kit, layer);
+}
+
+impl Window {
+    pub(super) fn defer_for_identity(&mut self, mutation: &SettingMutation) -> bool {
+        if matches!(
+            mutation,
+            SettingMutation::ServingEnabled { value: Some(true) }
+        ) && self.model.identity_standing().is_some_and(|standing| {
+            matches!(
+                standing.record,
+                Some(shaman_protocol::LocalIdentityRecordState::Absent)
+            )
+        }) {
+            self.start_identity(IdentityUse::EnableServing);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn start_identity(&mut self, resume: IdentityUse) {
+        if !self.model.access_reading().ready || self.settings.identity.step.is_open() {
+            return;
+        }
+        let serving = self.model.settings().serving.enabled;
+        self.settings.identity.notice = None;
+        let action = self.settings.identity.step.start(
+            RequestingOverlay::Settings,
+            resume,
+            serving,
+            self.model
+                .identity_standing()
+                .is_some_and(|s| s.release_build),
+        );
+        self.advance_identity(action);
+    }
+    pub(crate) fn advance_identity(&mut self, action: IdentityStepAction) {
+        let view = &mut self.settings.identity;
+        let target = match action {
+            IdentityStepAction::Nothing => return,
+            IdentityStepAction::Cancelled { explanation, .. } => {
+                view.notice = Some(explanation.into());
+                return;
+            }
+            IdentityStepAction::Completed(done) => {
+                view.notice = Some(done.notice);
+                if done.resume == IdentityUse::EnableServing
+                    && self.model.access_reading().ready
+                    && !self.model.settings().serving.enabled
+                {
+                    let mutation = SettingMutation::ServingEnabled { value: Some(true) };
+                    self.send_setting_mutation(
+                        "serving.enabled",
+                        mutation.clone(),
+                        super::PendingIntent::Pin(mutation),
+                    );
+                }
+                return;
+            }
+            IdentityStepAction::RetryProbe => None,
+            IdentityStepAction::Prepare(target) => Some(target),
+        };
+        if let Some(ask) = view.step.ask(target) {
+            self.reply(vec![Ask::Runtime(RuntimeRequest::Identity(ask))]);
+        }
+    }
+    fn cancel_setup(&mut self, tx: &mut Tx) {
+        let action = self.settings.identity.step.cancel();
+        self.advance_identity(action);
+        if !self.settings.identity.step.is_open() {
+            tx.focus_when_shown("settings-identity-create", false);
+        }
+    }
+    fn accept_setup(&mut self) {
+        let step = &mut self.settings.identity.step;
+        let action = match step.phase() {
+            Some(StepPhase::Blocked { .. }) => step.retry_probe(default_probe_checklist()),
+            Some(StepPhase::ConfirmSoftware {
+                on_accept: false, ..
+            }) => {
+                step.step_selection(1);
+                step.confirm()
+            }
+            _ => step.confirm(),
+        };
+        self.advance_identity(action);
+    }
+}
+
+fn setup_view(phase: &StepPhase, kit: &Kit, layer: &mut Vec<El>) {
+    let (detail, accept, focus_accept) = match phase {
+        StepPhase::ReviewServing => (RESUME_WARNING.to_owned(), Some("Continue"), false),
+        StepPhase::Probing { elapsed, .. } => {
+            let message = if *elapsed >= LONG_WAIT_AT {
+                LONG_WAIT_NOTICE
+            } else if *elapsed >= SLOW_WAIT_AT {
+                SLOW_WAIT_NOTICE
+            } else {
+                "Checking hardware and key stores…"
+            };
+            (message.into(), None, false)
+        }
+        StepPhase::ChooseHybrid {
+            hybrid,
+            folded_summary,
+            ..
+        } => (
+            format!("{folded_summary}\n{} · Both keys must sign.", hybrid.title),
+            Some("Use hybrid"),
+            true,
+        ),
+        StepPhase::ConfirmSoftware {
+            software,
+            folded_summary,
+            return_to_hybrid,
+            ..
+        } => (
+            format!(
+                "{folded_summary}\n{SOFTWARE_QUESTION} {}. {}",
+                software.title, software.risk
+            ),
+            Some("Use software alone"),
+            return_to_hybrid.is_none(),
+        ),
+        StepPhase::Blocked {
+            cause, remediation, ..
+        } => (format!("{cause} {remediation}"), Some("Retry"), true),
+        StepPhase::PreparingHardware { target, .. } | StepPhase::PreparingChosen { target, .. } => {
+            (
+                format!("Creating identity ({})…", target.algorithm_label()),
+                None,
+                false,
+            )
+        }
+    };
+    let busy = matches!(
+        phase,
+        StepPhase::PreparingHardware { .. } | StepPhase::PreparingChosen { .. }
+    );
+    let mut panel = col()
+        .key("identity-setup")
+        .role("dialog")
+        .label(HEADING)
+        .w_full()
+        .max_w(480.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(kit.radius.lg)
+        .fill(kit.c.layer_01)
+        .child(
+            text(HEADING)
+                .key("identity-setup-heading")
+                .role("heading")
+                .label(HEADING)
+                .font(kit.ty.ui_medium)
+                .color(kit.c.text_base),
+        )
+        .child(
+            text(PURPOSE)
+                .key("identity-setup-purpose")
+                .role("text")
+                .label(PURPOSE)
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(detail.clone())
+                .key("identity-setup-detail")
+                .role("status")
+                .label(detail)
+                .live_region(rune::LiveRegion::Polite)
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base)
+                .wrap(),
+        );
+    if let Some(label) = accept {
+        let button = Button::new(label)
+            .on_press(Window::accept_setup)
+            .build(kit)
+            .key("identity-setup-accept")
+            .label(label)
+            .press_on_return();
+        panel = panel.child(if focus_accept {
+            button.autofocus()
+        } else {
+            button
+        });
+    }
+    if let StepPhase::ChooseHybrid {
+        software: Some(software),
+        ..
+    } = phase
+    {
+        panel = panel.child(
+            Button::new(software.title.clone())
+                .variant(ButtonVariant::Outline)
+                .on_press(|w: &mut Window, tx: &mut Tx| {
+                    w.settings.identity.step.step_selection(1);
+                    w.accept_setup();
+                    tx.focus_when_shown("identity-setup-cancel", true);
+                })
+                .build(kit)
+                .key("identity-setup-software")
+                .label(software.title.clone()),
+        );
+    }
+    let cancel = if busy { "Close" } else { "Cancel" };
+    let button = Button::new(cancel)
+        .variant(ButtonVariant::Outline)
+        .on_press(Window::cancel_setup)
+        .build(kit)
+        .key("identity-setup-cancel")
+        .label(cancel)
+        .press_on_return();
+    let panel = panel
+        .child(if focus_accept {
+            button
+        } else {
+            button.autofocus()
+        })
+        .modal_tx(true, Window::cancel_setup);
+    layer.push(
+        col()
+            .key("identity-setup-layer")
+            .role("group")
+            .label(HEADING)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .fill(kit.c.scrim)
+            .center()
+            .child(panel),
+    );
 }
 
 #[cfg(test)]
@@ -486,6 +750,77 @@ mod tests {
         (opened, replies)
     }
 
+    #[test]
+    fn enabling_serving_waits_for_identity_and_resumes_only_once() {
+        let mut standing = standing_with(LocalIdentityRecordState::Absent, None);
+        standing.blast_radius = Default::default();
+        let (mut opened, mut replies) = open_remote_access_with(standing);
+        let rt = &mut opened.rt;
+        rt.update(|window, _| {
+            let descriptor = shaman_protocol::settings::SCHEMA
+                .iter()
+                .find(|d| d.key == "serving.enabled")
+                .unwrap();
+            window.apply_descriptor_mutation(
+                descriptor,
+                SettingMutation::ServingEnabled { value: Some(true) },
+            );
+        });
+        let id = rt.state.settings.identity.step.id().unwrap();
+        let sent = asked(&mut replies);
+        assert!(
+            sent.iter()
+                .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::Identity(_))))
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::MutateSetting { .. })))
+        );
+        for expected in [1, 0] {
+            crate::testing::hand(
+                rt,
+                shaman_client_runtime::RuntimeEvent::Identity(IdentityAnswer {
+                    id,
+                    result: IdentityResult::Ready("In hardware".into()),
+                }),
+            );
+            let edits=asked(&mut replies).into_iter().filter(|ask|matches!(ask,Ask::Runtime(RuntimeRequest::MutateSetting{mutation,..}) if matches!(**mutation,SettingMutation::ServingEnabled{value:Some(true)}))).count();
+            assert_eq!(edits, expected);
+        }
+    }
+
+    #[test]
+    fn standalone_creation_is_explicit_and_cancel_discards_late_hardware_results() {
+        let mut standing = standing_with(LocalIdentityRecordState::Absent, None);
+        standing.blast_radius = Default::default();
+        let (mut opened, mut replies) = open_remote_access_with(standing);
+        let rt = &mut opened.rt;
+        assert!(find(rt, "identity-setup").is_none());
+        press(rt, "settings-identity-create");
+        settled(rt);
+        let id = rt.state.settings.identity.step.id().unwrap();
+        assert!(asked(&mut replies).iter().any(|ask| matches!(ask,Ask::Runtime(RuntimeRequest::Identity(ask)) if ask.id==id && ask.target.is_none())));
+        press(rt, "identity-setup-cancel");
+        crate::testing::hand(
+            rt,
+            shaman_client_runtime::RuntimeEvent::Identity(IdentityAnswer {
+                id,
+                result: IdentityResult::Probed(FirstUseProbeResult::HardwareReady {
+                    target: FirstUseTarget::HardwareMlDsa87,
+                    storage_label: "hardware".into(),
+                    folded_summary: "Checked".into(),
+                }),
+            }),
+        );
+        settled(rt);
+        assert!(find(rt, "identity-setup").is_none());
+        assert!(
+            !asked(&mut replies)
+                .iter()
+                .any(|a| matches!(a, Ask::Runtime(RuntimeRequest::Identity(_))))
+        );
+    }
     #[test]
     fn desktop_settings_shows_hybrid_without_warning_and_copies_full_64_hex_fingerprint() {
         let full_fp = "0123456789abcdef".repeat(4);
