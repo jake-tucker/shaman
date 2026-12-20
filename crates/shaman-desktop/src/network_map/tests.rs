@@ -2372,6 +2372,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
             revision: 9,
             connections: Vec::new(),
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 5);
@@ -2384,6 +2385,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
             revision: 11,
             connections: Vec::new(),
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2465,6 +2467,7 @@ fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_r
                 missing_evidence: Vec::new(),
             }],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2557,6 +2560,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 },
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2649,6 +2653,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 },
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2736,6 +2741,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 conn_b_cloned,
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2778,6 +2784,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 missing_evidence: Vec::new(),
             }],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2853,6 +2860,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 conn_c.clone(),
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2896,6 +2904,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             revision: 29,
             connections: vec![conn_b_for_drain, conn_c],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3792,4 +3801,432 @@ fn remote_topology_accepts_restarted_server_new_epoch_while_rejecting_stale_same
     //    clears remote state and resets epoch fence.
     rt.update(|w, _| w.reset_remote_topology_epoch());
     assert!(rt.state.network_map.snapshot().coverage.is_empty());
+}
+
+#[test]
+fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacement_on_closure() {
+    use shaman_protocol::{
+        BackupEvidence, ConnectivityHistory, ConnectivityHistoryEvent, ConnectivityTransitionKind,
+        EMPTY_CONNECTIVITY_HISTORY_MESSAGE, PathInstance, RelayLegCarrier,
+        RemoteConnectivitySnapshot, RemoteDiagnosticReason,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    // Build real bounded in-memory history while the map is CLOSED:
+    // A and B change independently, A has a reversal (UDP -> WebSocket -> UDP) and a repeat count,
+    // plus a pairing-level explicit check completion.
+    let mut history = ConnectivityHistory::default();
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::Connected)
+            .with_connection_id("conn-out-A")
+            .with_path(Some(ServingPathKind::DirectQuic)),
+        1_000,
+    );
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::Connected)
+            .with_connection_id("conn-out-B")
+            .with_path(Some(ServingPathKind::DirectQuic)),
+        2_000,
+    );
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::BackupReady)
+            .with_connection_id("conn-out-A")
+            .with_path(Some(ServingPathKind::RelayQuic))
+            .with_carrier(Some(RelayLegCarrier::Udp)),
+        5_000,
+    );
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::PathChanged)
+            .with_connection_id("conn-out-A")
+            .with_previous_path(Some(ServingPathKind::DirectQuic))
+            .with_path(Some(ServingPathKind::RelayQuic))
+            .with_carrier(Some(RelayLegCarrier::Udp))
+            .with_reason(RemoteDiagnosticReason::StalePath),
+        10_000,
+    );
+    // Independent event on B (must not appear in A's timeline or combine with A).
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::BackupLost)
+            .with_connection_id("conn-out-B")
+            .with_path(Some(ServingPathKind::RelayQuic))
+            .with_reason(RemoteDiagnosticReason::ValidationFailure),
+        12_000,
+    );
+    // Repeated carrier change on A (coalesces to ×2), then reversal back to UDP.
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+            .with_connection_id("conn-out-A")
+            .with_path(Some(ServingPathKind::RelayQuic))
+            .with_carrier(Some(RelayLegCarrier::WebSocket))
+            .with_reason(RemoteDiagnosticReason::StalePath),
+        15_000,
+    );
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+            .with_connection_id("conn-out-A")
+            .with_path(Some(ServingPathKind::RelayQuic))
+            .with_carrier(Some(RelayLegCarrier::WebSocket))
+            .with_reason(RemoteDiagnosticReason::StalePath),
+        18_000,
+    );
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+            .with_connection_id("conn-out-A")
+            .with_path(Some(ServingPathKind::RelayQuic))
+            .with_carrier(Some(RelayLegCarrier::Udp)),
+        22_000,
+    );
+    // Local pairing-level check completion.
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CheckCompleted),
+        25_000,
+    );
+
+    let (mut rt, _replies) = attach_with_pairings(
+        vec![make_remote(
+            "Studio",
+            STUDIO_FP,
+            RemoteStatus::Available,
+            Some(operate_grant()),
+        )],
+        Vec::new(),
+    );
+    // Map is STILL closed; land the snapshot captured while closed, then open the map.
+    let initial_entries = history.entries_for_remote("Studio", 30_000);
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 10,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-A".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance {
+                        path_id: "path-out-A-r2".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::Udp),
+                        remote_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+                LiveConnectionRecord {
+                    connection_id: "conn-out-B".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-B-r1",
+                        ServingPathKind::DirectQuic,
+                    )),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+            ],
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                history: initial_entries,
+                ..RemoteConnectivitySnapshot::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+        w.pose_network_map(
+            MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "conn-out-A".to_owned(),
+            },
+            MapPresentation::Graph,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Recent changes starts collapsed on a newly selected live connection (first three sections
+    // visible, rest expandable; #1253).
+    assert!(rt.find(view::MAP_RECENT_CHANGES_LIST_KEY).is_none());
+    press(&mut rt, view::MAP_RECENT_CHANGES_TOGGLE_KEY);
+    rt.frame(1.0 / 60.0);
+
+    let list_text = collect_all_text(&rt, view::MAP_RECENT_CHANGES_LIST_KEY);
+    assert!(list_text.contains("Connected"), "{list_text}");
+    assert!(list_text.contains("Backup ready"), "{list_text}");
+    assert!(list_text.contains("Path changed"), "{list_text}");
+    assert!(list_text.contains("stale path"), "{list_text}");
+    assert!(list_text.contains("WebSocket"), "{list_text}");
+    assert!(list_text.contains("×2"), "{list_text}");
+    assert!(list_text.contains("UDP"), "{list_text}");
+    assert!(list_text.contains("Check completed"), "{list_text}");
+    // B's independent BackupLost event MUST NOT appear in A's timeline.
+    assert!(
+        !list_text.contains("Backup lost"),
+        "B's events must never leak into A's timeline: {list_text}"
+    );
+    // Zero identifying details (remote name, fingerprint, IPs) in timeline rows.
+    assert!(!list_text.contains("Studio"), "{list_text}");
+    assert!(!list_text.contains(STUDIO_FP), "{list_text}");
+
+    // Select a history event to see its explanation, then deliver a LIVE update moving A's
+    // carrier to WebSocket: the graph and inspector primary path stay live while history detail
+    // remains open (#1253, #1281).
+    let repeated_seq = rt
+        .state
+        .network_map
+        .snapshot
+        .connection_history(
+            STUDIO_FP,
+            ConnectionDirection::Outgoing,
+            "Studio",
+            "conn-out-A",
+        )
+        .iter()
+        .find(|e| e.repeat_count == 2)
+        .expect("coalesced ×2 event present")
+        .sequence;
+    press(&mut rt, &view::inspector_history_event_key(repeated_seq));
+    rt.frame(1.0 / 60.0);
+    let detail_text = collect_all_text(&rt, view::MAP_HISTORY_DETAIL_KEY);
+    assert!(detail_text.contains("Repeated 2 times."), "{detail_text}");
+    assert!(
+        detail_text.contains("Graph continues showing live connectivity."),
+        "{detail_text}"
+    );
+
+    // Live update arrives while history event is selected: primary carrier switches to WebSocket.
+    let after_live_entries = history.entries_for_remote("Studio", 35_000);
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 11,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-A".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance {
+                        path_id: "path-out-A-r2".to_owned(),
+                        kind: ServingPathKind::RelayQuic,
+                        this_device_carrier: Some(RelayLegCarrier::WebSocket),
+                        remote_carrier: None,
+                    }),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+                LiveConnectionRecord {
+                    connection_id: "conn-out-B".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-B-r1",
+                        ServingPathKind::DirectQuic,
+                    )),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+            ],
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                history: after_live_entries,
+                ..RemoteConnectivitySnapshot::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    // Live graph and inspector updated immediately while history detail stayed selected!
+    let live_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        live_inspector.contains("conn-out-A · Local leg: WebSocket"),
+        "live view must update while history event is selected: {live_inspector}"
+    );
+    assert!(rt.find(view::MAP_HISTORY_DETAIL_KEY).is_some());
+
+    // Replace A with C and close A -> A stays selected showing "Connection ended", its permitted
+    // history with "Replaced", and a link to inspect replacement C.
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::Replaced)
+            .with_connection_id("conn-out-A")
+            .with_previous_path(Some(ServingPathKind::RelayQuic))
+            .with_path(Some(ServingPathKind::DirectTcp))
+            .with_replacement_connection_id("conn-out-C"),
+        40_000,
+    );
+    history.record_event(
+        "Studio",
+        ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::Disconnected)
+            .with_connection_id("conn-out-A")
+            .with_path(Some(ServingPathKind::RelayQuic)),
+        41_000,
+    );
+    let ended_entries = history.entries_for_remote("Studio", 45_000);
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 12,
+            connections: vec![
+                LiveConnectionRecord {
+                    connection_id: "conn-out-B".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-B-r1",
+                        ServingPathKind::DirectQuic,
+                    )),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+                LiveConnectionRecord {
+                    connection_id: "conn-out-C".to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    remote_alias: Some("Studio".to_owned()),
+                    peer_id: None,
+                    primary: Some(PathInstance::new(
+                        "path-out-C-h2",
+                        ServingPathKind::DirectTcp,
+                    )),
+                    backups: Vec::new(),
+                    backup_evidence: BackupEvidence::Complete,
+                    work_state: ConnectionWorkState::CarryingWork,
+                    subscriptions: Vec::new(),
+                    missing_evidence: Vec::new(),
+                },
+            ],
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                history: ended_entries,
+                ..RemoteConnectivitySnapshot::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element(&rt, "network-map-connection-ended-status")
+            .text
+            .as_deref(),
+        Some("Connection ended")
+    );
+    let ended_list = collect_all_text(&rt, view::MAP_RECENT_CHANGES_LIST_KEY);
+    assert!(ended_list.contains("Replaced"), "{ended_list}");
+    assert!(ended_list.contains("Disconnected"), "{ended_list}");
+
+    // Selecting the Replaced event shows the explanation and a button to inspect replacement C.
+    let replaced_seq = rt
+        .state
+        .network_map
+        .snapshot
+        .connection_history(
+            STUDIO_FP,
+            ConnectionDirection::Outgoing,
+            "Studio",
+            "conn-out-A",
+        )
+        .iter()
+        .find(|e| e.title == "Replaced")
+        .expect("Replaced event in A's ended timeline")
+        .sequence;
+    press(&mut rt, &view::inspector_history_event_key(replaced_seq));
+    rt.frame(1.0 / 60.0);
+    press(
+        &mut rt,
+        &view::inspector_history_replacement_key("conn-out-C"),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.network_map.in_place.as_ref().unwrap().selection,
+        MapSelection::Connection {
+            fingerprint: STUDIO_FP.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            pairing_key: "Studio".to_owned(),
+            connection_id: "conn-out-C".to_owned(),
+        }
+    );
+
+    // Failure/boundary case: empty timeline shows the canonical empty message when expanded.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 13,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-C".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-C-h2",
+                    ServingPathKind::DirectTcp,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            remotes: vec![RemoteConnectivitySnapshot {
+                remote: "Studio".to_owned(),
+                history: Vec::new(),
+                ..RemoteConnectivitySnapshot::default()
+            }],
+            incoming_history: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, view::MAP_RECENT_CHANGES_TOGGLE_KEY);
+    rt.frame(1.0 / 60.0);
+    let empty_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        empty_inspector.contains(EMPTY_CONNECTIVITY_HISTORY_MESSAGE),
+        "{empty_inspector}"
+    );
+}
+
+#[test]
+fn recent_changes_scene_renders_expanded_timeline_and_selected_detail() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "network-map-recent-changes");
+    let list_text = collect_all_text(&rt, view::MAP_RECENT_CHANGES_LIST_KEY);
+    assert!(list_text.contains("Connected"), "{list_text}");
+    assert!(list_text.contains("Backup ready"), "{list_text}");
+    assert!(list_text.contains("Path changed"), "{list_text}");
+    assert!(list_text.contains("×2"), "{list_text}");
+    let detail_text = collect_all_text(&rt, view::MAP_HISTORY_DETAIL_KEY);
+    assert!(detail_text.contains("Carrier changed"), "{detail_text}");
+    assert!(
+        detail_text.contains("Graph continues showing live connectivity."),
+        "{detail_text}"
+    );
 }

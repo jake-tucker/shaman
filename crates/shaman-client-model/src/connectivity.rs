@@ -794,6 +794,193 @@ impl PresentedAccess {
     }
 }
 
+/// One timeline item presented in a connection inspector's "Recent changes"
+/// section across desktop and iPhone (`#1252`, `#1253`, `#1281`).
+///
+/// Strictly built from redacted [`RedactedHistoryEntry`] records so it never
+/// contains remote/peer names, addresses, hostnames, fingerprints, credentials,
+/// or raw error text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PresentedHistoryEvent {
+    /// Stable monotonic sequence ID for selecting an event while the graph
+    /// stays live.
+    pub sequence: u64,
+    /// Relative age at snapshot time (e.g. `"12s ago"`, `"just now"`).
+    pub age: String,
+    /// Short sentence-case transition heading (e.g. `"Path changed"`).
+    pub title: String,
+    /// Single-line timeline row summary including age, path/carrier, known
+    /// reason, and repeat count.
+    pub summary: String,
+    /// Plain-English explanation shown when the reader selects this event.
+    pub explanation: String,
+    /// Known reason label when present (`None` when unknown or not applicable).
+    pub reason: Option<String>,
+    /// Repeat count for coalesced consecutive equivalent events (`>= 1`).
+    pub repeat_count: u32,
+    /// Process-local opaque connection ID when scoped to one connection.
+    pub connection_id: Option<String>,
+    /// Process-local opaque ID of the replacement connection when this event
+    /// is a replacement.
+    pub replacement_connection_id: Option<String>,
+    /// `true` when this event applies to the pairing as a whole (such as local
+    /// access, compatibility, or an explicit check) rather than one connection.
+    pub is_pairing_level: bool,
+}
+
+impl PresentedHistoryEvent {
+    pub fn from_entry(entry: &RedactedHistoryEntry, fallback_sequence: u64) -> Self {
+        use shaman_protocol::{ConnectivityTransitionKind, RelayLegCarrier};
+
+        let sequence = if entry.sequence != 0 {
+            entry.sequence
+        } else {
+            fallback_sequence
+        };
+        let age = shaman_protocol::format_elapsed_age(entry.elapsed_ms);
+        let title = entry.transition.label().to_owned();
+        let reason =
+            (entry.reason != RemoteDiagnosticReason::None).then(|| entry.reason.label().to_owned());
+        let path_desc = match (entry.previous_path, entry.path) {
+            (Some(prev), Some(next)) if prev != next => {
+                Some(format!("{} → {}", prev.label(), next.label()))
+            }
+            (_, Some(path)) => Some(path.label().to_owned()),
+            (Some(prev), None) => Some(prev.label().to_owned()),
+            (None, None) => None,
+        };
+        let carrier_desc = entry
+            .carrier
+            .and_then(RelayLegCarrier::label)
+            .map(str::to_owned);
+
+        let mut summary_parts = vec![age.clone(), title.clone()];
+        if let Some(path) = &path_desc {
+            summary_parts.push(path.clone());
+        }
+        if let Some(carrier) = &carrier_desc {
+            summary_parts.push(carrier.clone());
+        }
+        if let Some(reason_label) = &reason {
+            summary_parts.push(reason_label.clone());
+        }
+        if entry.repeat_count > 1 {
+            summary_parts.push(format!("×{}", entry.repeat_count));
+        }
+        let summary = summary_parts.join(" · ");
+
+        let mut explanation = match entry.transition {
+            ConnectivityTransitionKind::Connected => match &path_desc {
+                Some(path) => format!("Connection established over {path}."),
+                None => "Connection established.".to_owned(),
+            },
+            ConnectivityTransitionKind::PathChanged => match &path_desc {
+                Some(path) => format!("Active path changed ({path})."),
+                None => "Active path changed on this connection.".to_owned(),
+            },
+            ConnectivityTransitionKind::BackupReady => match &path_desc {
+                Some(path) => format!("Validated backup became ready on {path}."),
+                None => "A validated backup became ready on this connection.".to_owned(),
+            },
+            ConnectivityTransitionKind::BackupLost => match &path_desc {
+                Some(path) => format!("Validated backup on {path} is no longer ready."),
+                None => "A validated backup lost readiness on this connection.".to_owned(),
+            },
+            ConnectivityTransitionKind::CarrierChanged => match &carrier_desc {
+                Some(carrier) => format!(
+                    "Local relay leg switched carrier to {carrier} while keeping this path."
+                ),
+                None => "Local relay carrier changed while keeping this path.".to_owned(),
+            },
+            ConnectivityTransitionKind::Fallback => match &path_desc {
+                Some(path) => format!("Fell back to {path}."),
+                None => "Connection fell back to another transport.".to_owned(),
+            },
+            ConnectivityTransitionKind::UdpSuppressed => {
+                "Preferring TCP on this network after UDP did not answer.".to_owned()
+            }
+            ConnectivityTransitionKind::Interruption => {
+                "Connection progress was interrupted.".to_owned()
+            }
+            ConnectivityTransitionKind::Recovered => match &path_desc {
+                Some(path) => format!("Connection recovered over {path}."),
+                None => "Connection recovered.".to_owned(),
+            },
+            ConnectivityTransitionKind::Replaced => match &entry.replacement_connection_id {
+                Some(rep) => format!("Connection was replaced by a separate connection ({rep})."),
+                None => "Connection was replaced by a separate connection.".to_owned(),
+            },
+            ConnectivityTransitionKind::CheckCompleted => {
+                "An explicit connectivity check completed for this pairing.".to_owned()
+            }
+            ConnectivityTransitionKind::BindFailed => {
+                "Local UDP socket could not bind for direct transport.".to_owned()
+            }
+            ConnectivityTransitionKind::AccessChanged => {
+                "Local access permissions changed for this pairing.".to_owned()
+            }
+            ConnectivityTransitionKind::Incompatible => {
+                "One side needs an update before this pairing can continue.".to_owned()
+            }
+            ConnectivityTransitionKind::Disconnected => match &path_desc {
+                Some(path) => format!("Connection closed (last path: {path})."),
+                None => "Connection closed.".to_owned(),
+            },
+            ConnectivityTransitionKind::Unknown => "A connectivity change was recorded.".to_owned(),
+        };
+
+        if let Some(reason_label) = &reason {
+            explanation.push_str(&format!(" Reason: {reason_label}."));
+        }
+        if entry.repeat_count > 1 {
+            explanation.push_str(&format!(" Repeated {} times.", entry.repeat_count));
+        }
+
+        Self {
+            sequence,
+            age,
+            title,
+            summary,
+            explanation,
+            reason,
+            repeat_count: entry.repeat_count.max(1),
+            connection_id: entry.connection_id.clone(),
+            replacement_connection_id: entry.replacement_connection_id.clone(),
+            is_pairing_level: entry.connection_id.is_none(),
+        }
+    }
+}
+
+/// Filters a pairing's redacted history to the chronological timeline for one
+/// inspected `connection_id` (oldest first), including pairing-level local
+/// access, check, and compatibility events while strictly excluding events from
+/// other independent connections (`#1252`, `#1253`, `#1281`).
+pub fn connection_timeline(
+    history: &[RedactedHistoryEntry],
+    connection_id: &str,
+) -> Vec<PresentedHistoryEvent> {
+    let mut matching: Vec<&RedactedHistoryEntry> = history
+        .iter()
+        .filter(|entry| {
+            entry.connection_id.is_none() || entry.connection_id.as_deref() == Some(connection_id)
+        })
+        .collect();
+    // Order chronologically: oldest first (ascending sequence when present,
+    // otherwise descending elapsed age).
+    matching.sort_by(|a, b| {
+        if a.sequence != 0 && b.sequence != 0 {
+            a.sequence.cmp(&b.sequence)
+        } else {
+            b.elapsed_ms.cmp(&a.elapsed_ms)
+        }
+    });
+    matching
+        .into_iter()
+        .enumerate()
+        .map(|(idx, entry)| PresentedHistoryEvent::from_entry(entry, (idx + 1) as u64))
+        .collect()
+}
+
 /// Passive details snapshot for one paired Remote across TUI `/connect`,
 /// desktop details, and thin-client device screen (ADR-0124, #1176, #1190).
 ///
@@ -1378,6 +1565,7 @@ mod tests {
                 path: Some(ServingPathKind::DirectTcp),
                 reason: RemoteDiagnosticReason::UdpDidNotAnswer,
                 repeat_count: 2,
+                ..Default::default()
             }],
             redacted_history_copy: String::new(),
         };
@@ -1445,5 +1633,90 @@ mod tests {
         assert_eq!(access.network_read, ReceivedNetworkReadGrant::Paused);
         assert_eq!(access.network_read_status, "Network read: paused");
         assert!(access.paused);
+    }
+
+    #[test]
+    fn connection_timeline_filters_independent_connections_and_orders_chronologically() {
+        use shaman_protocol::{ConnectivityTransitionKind, RelayLegCarrier};
+
+        // Stored newest-first as returned by `ConnectivityHistory::entries_for_remote`.
+        let entries = vec![
+            RedactedHistoryEntry {
+                sequence: 4,
+                remote_slot: 1,
+                connection_id: Some("conn-out-A".to_owned()),
+                connection_slot: Some(1),
+                transition: ConnectivityTransitionKind::Replaced,
+                previous_path: Some(ServingPathKind::RelayQuic),
+                path: Some(ServingPathKind::DirectTcp),
+                replacement_connection_id: Some("conn-out-C".to_owned()),
+                repeat_count: 1,
+                elapsed_ms: 5_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 3,
+                remote_slot: 1,
+                connection_id: None,
+                transition: ConnectivityTransitionKind::CheckCompleted,
+                repeat_count: 1,
+                elapsed_ms: 15_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 2,
+                remote_slot: 1,
+                connection_id: Some("conn-out-B".to_owned()),
+                connection_slot: Some(2),
+                transition: ConnectivityTransitionKind::BackupLost,
+                path: Some(ServingPathKind::RelayQuic),
+                reason: RemoteDiagnosticReason::ValidationFailure,
+                repeat_count: 1,
+                elapsed_ms: 25_000,
+                ..Default::default()
+            },
+            RedactedHistoryEntry {
+                sequence: 1,
+                remote_slot: 1,
+                connection_id: Some("conn-out-A".to_owned()),
+                connection_slot: Some(1),
+                transition: ConnectivityTransitionKind::CarrierChanged,
+                path: Some(ServingPathKind::RelayQuic),
+                carrier: Some(RelayLegCarrier::WebSocket),
+                reason: RemoteDiagnosticReason::StalePath,
+                repeat_count: 2,
+                elapsed_ms: 40_000,
+                ..Default::default()
+            },
+        ];
+
+        let timeline_a = connection_timeline(&entries, "conn-out-A");
+        assert_eq!(timeline_a.len(), 3);
+        assert_eq!(timeline_a[0].sequence, 1);
+        assert_eq!(timeline_a[0].title, "Carrier changed");
+        assert!(timeline_a[0].summary.contains("40s ago"));
+        assert!(timeline_a[0].summary.contains("WebSocket"));
+        assert!(timeline_a[0].summary.contains("stale path"));
+        assert!(timeline_a[0].summary.contains("×2"));
+        assert!(timeline_a[0].explanation.contains("Repeated 2 times."));
+
+        assert_eq!(timeline_a[1].sequence, 3);
+        assert!(timeline_a[1].is_pairing_level);
+        assert_eq!(timeline_a[1].title, "Check completed");
+
+        assert_eq!(timeline_a[2].sequence, 4);
+        assert_eq!(timeline_a[2].title, "Replaced");
+        assert_eq!(
+            timeline_a[2].replacement_connection_id.as_deref(),
+            Some("conn-out-C")
+        );
+        assert!(timeline_a[2].explanation.contains("conn-out-C"));
+
+        // Connection B must see its own event + pairing-level event, never A's events.
+        let timeline_b = connection_timeline(&entries, "conn-out-B");
+        assert_eq!(timeline_b.len(), 2);
+        assert_eq!(timeline_b[0].sequence, 2);
+        assert_eq!(timeline_b[0].title, "Backup lost");
+        assert_eq!(timeline_b[1].sequence, 3);
     }
 }

@@ -2747,6 +2747,9 @@ pub(crate) const SCENES: &[Scene] = &[
             true,
         );
     }),
+    ("network-map-recent-changes", |w| {
+        pose_network_map_recent_changes(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6758,6 +6761,7 @@ fn pose_network_map_connections(
             },
         ],
         remotes: Vec::new(),
+        incoming_history: Vec::new(),
     });
     w.panes.lend_aside_whatever_the_room();
     let selection = if select_connection {
@@ -6871,6 +6875,7 @@ fn pose_network_map_handoff(w: &mut Window) {
             },
         ],
         remotes: Vec::new(),
+        incoming_history: Vec::new(),
     });
     w.panes.lend_aside_whatever_the_room();
     w.pose_network_map(
@@ -6941,6 +6946,7 @@ fn pose_network_map_connection_ended(w: &mut Window) {
             },
         ],
         remotes: Vec::new(),
+        incoming_history: Vec::new(),
     });
 }
 
@@ -7018,6 +7024,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
             validated_backup: Some(ServingPathKind::RelayQuic),
             ..RemoteConnectivitySnapshot::default()
         }],
+        incoming_history: Vec::new(),
     });
     w.panes.lend_aside_whatever_the_room();
     w.pose_network_map(
@@ -7171,4 +7178,136 @@ fn pose_network_map_remote_topology(
             );
         }
     }
+}
+
+fn pose_network_map_recent_changes(w: &mut Window) {
+    use shaman_protocol::{
+        BackupEvidence, BoundSubscription, ConnectionDirection, ConnectionWorkState,
+        ConnectivityTransitionKind, LiveConnectionRecord, LocalConnectivitySnapshot,
+        MissingConnectionEvidence, PathInstance, RedactedHistoryEntry, RelayLegCarrier,
+        RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingPathKind, SubscriptionKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    pose_network_map_handoff(w);
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        revision: 25,
+        connections: vec![
+            LiveConnectionRecord {
+                connection_id: "conn-out-A".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance {
+                    path_id: "path-out-A-r2".to_owned(),
+                    kind: ServingPathKind::RelayQuic,
+                    this_device_carrier: Some(RelayLegCarrier::WebSocket),
+                    remote_carrier: None,
+                }),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: vec![BoundSubscription {
+                    subscription_id: "sub-out-A".to_owned(),
+                    kind: SubscriptionKind::SessionEvents,
+                    session_id: Some("sess-handoff".to_owned()),
+                }],
+                missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+            },
+            LiveConnectionRecord {
+                connection_id: "conn-out-B".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-B-r1",
+                    ServingPathKind::DirectQuic,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: vec![BoundSubscription {
+                    subscription_id: "sub-out-B".to_owned(),
+                    kind: SubscriptionKind::SessionEvents,
+                    session_id: Some("sess-direct".to_owned()),
+                }],
+                missing_evidence: Vec::new(),
+            },
+        ],
+        remotes: vec![RemoteConnectivitySnapshot {
+            remote: "Studio".to_owned(),
+            history: vec![
+                RedactedHistoryEntry {
+                    sequence: 5,
+                    remote_slot: 1,
+                    connection_id: Some("conn-out-A".to_owned()),
+                    connection_slot: Some(1),
+                    direction: Some(ConnectionDirection::Outgoing),
+                    transition: ConnectivityTransitionKind::CarrierChanged,
+                    path: Some(ServingPathKind::RelayQuic),
+                    carrier: Some(RelayLegCarrier::WebSocket),
+                    reason: RemoteDiagnosticReason::StalePath,
+                    repeat_count: 2,
+                    elapsed_ms: 8_000,
+                    ..Default::default()
+                },
+                RedactedHistoryEntry {
+                    sequence: 4,
+                    remote_slot: 1,
+                    connection_id: None,
+                    direction: Some(ConnectionDirection::Outgoing),
+                    transition: ConnectivityTransitionKind::CheckCompleted,
+                    repeat_count: 1,
+                    elapsed_ms: 18_000,
+                    ..Default::default()
+                },
+                RedactedHistoryEntry {
+                    sequence: 3,
+                    remote_slot: 1,
+                    connection_id: Some("conn-out-A".to_owned()),
+                    connection_slot: Some(1),
+                    direction: Some(ConnectionDirection::Outgoing),
+                    transition: ConnectivityTransitionKind::PathChanged,
+                    previous_path: Some(ServingPathKind::DirectQuic),
+                    path: Some(ServingPathKind::RelayQuic),
+                    carrier: Some(RelayLegCarrier::Udp),
+                    reason: RemoteDiagnosticReason::StalePath,
+                    repeat_count: 1,
+                    elapsed_ms: 42_000,
+                    ..Default::default()
+                },
+                RedactedHistoryEntry {
+                    sequence: 2,
+                    remote_slot: 1,
+                    connection_id: Some("conn-out-A".to_owned()),
+                    connection_slot: Some(1),
+                    direction: Some(ConnectionDirection::Outgoing),
+                    transition: ConnectivityTransitionKind::BackupReady,
+                    path: Some(ServingPathKind::RelayQuic),
+                    carrier: Some(RelayLegCarrier::Udp),
+                    repeat_count: 1,
+                    elapsed_ms: 120_000,
+                    ..Default::default()
+                },
+                RedactedHistoryEntry {
+                    sequence: 1,
+                    remote_slot: 1,
+                    connection_id: Some("conn-out-A".to_owned()),
+                    connection_slot: Some(1),
+                    direction: Some(ConnectionDirection::Outgoing),
+                    transition: ConnectivityTransitionKind::Connected,
+                    path: Some(ServingPathKind::DirectQuic),
+                    repeat_count: 1,
+                    elapsed_ms: 300_000,
+                    ..Default::default()
+                },
+            ],
+            ..RemoteConnectivitySnapshot::default()
+        }],
+        incoming_history: Vec::new(),
+    });
+    w.network_map.pose_recent_changes(true, Some(5));
 }

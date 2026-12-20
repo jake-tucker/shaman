@@ -1743,7 +1743,10 @@ impl ServingController {
             records: Arc::new(RwLock::new(peers)),
             changing: Arc::default(),
             behind: Arc::default(),
-            activity: PeerActivity::default(),
+            activity: PeerActivity::with_history(
+                redeemer.shared_connectivity_history(),
+                redeemer.shared_history_clock(),
+            ),
             changes: Arc::new(watch::channel(0).0),
             ceilings,
         };
@@ -2174,6 +2177,12 @@ impl ServingController {
 
     pub(crate) fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
         self.peers.connectivity_changes()
+    }
+
+    pub(crate) fn incoming_peer_history_snapshots(
+        &self,
+    ) -> Vec<crate::protocol::IncomingPeerHistorySnapshot> {
+        self.peers.incoming_peer_history_snapshots()
     }
 
     /// This Server's shared Relays handle.
@@ -2956,6 +2965,7 @@ impl ServingController {
             revocation.revoke();
         }
         for id in ids {
+            self.peers.clear_peer_history(id);
             let _ = self.gone_peers.send(id.clone());
         }
         if let Err(error) = self.persist_revoked_peer_ids() {
@@ -2987,6 +2997,21 @@ impl ServingController {
             Ok((before, after, self.peers.listed(peer)))
         })?;
         self.grant_replaced(id, &before, &after);
+        if before != after {
+            let reason = if after.is_paused() {
+                crate::protocol::RemoteDiagnosticReason::AccessPaused
+            } else {
+                crate::protocol::RemoteDiagnosticReason::None
+            };
+            self.peers.record_incoming_event(
+                id,
+                crate::protocol::ConnectivityHistoryEvent::incoming(
+                    crate::protocol::ConnectivityTransitionKind::AccessChanged,
+                )
+                .with_reason(reason),
+            );
+            self.peers.tell_connectivity();
+        }
         Ok(peer)
     }
 
@@ -6065,6 +6090,14 @@ impl ServingTransportSeam {
     /// binding changes (`#1278`).
     pub fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
         self.controller.peers.connectivity_changes()
+    }
+
+    /// Passively reads bounded redacted history snapshots for enrolled incoming
+    /// peers (`#1281`).
+    pub fn incoming_peer_history_snapshots(
+        &self,
+    ) -> Vec<crate::protocol::IncomingPeerHistorySnapshot> {
+        self.controller.peers.incoming_peer_history_snapshots()
     }
 
     /// Explicit opt-in for a staged endpoint. Ordinary listeners leave

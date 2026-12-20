@@ -6218,6 +6218,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
                     path: Some(ServingPathKind::DirectTcp),
                     reason: RemoteDiagnosticReason::UdpDidNotAnswer,
                     repeat_count: 2,
+                    ..Default::default()
                 }],
                 redacted_history_copy: String::new(),
             });

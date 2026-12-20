@@ -15,8 +15,9 @@ use shaman_identity::Fingerprint;
 use super::{Arc, PeerRecords, StdMutex, StoredPeer, watch};
 use crate::protocol::{
     BackupEvidence, BackupPathObservation, BackupPathState, BoundSubscription, ConnectionDirection,
-    ConnectionWorkState, LiveConnectionRecord, MissingConnectionEvidence, PathInstance, Peer,
-    PeerActivePath, RelayLegCarrier, ServingPathKind, SessionTimestamp, SubscriptionKind,
+    ConnectionWorkState, ConnectivityHistory, ConnectivityHistoryEvent, ConnectivityTransitionKind,
+    IncomingPeerHistorySnapshot, LiveConnectionRecord, MissingConnectionEvidence, PathInstance,
+    Peer, PeerActivePath, RelayLegCarrier, ServingPathKind, SessionTimestamp, SubscriptionKind,
 };
 
 static NEXT_INCOMING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -131,6 +132,12 @@ pub(super) struct PeerActivity {
     /// Moves on whenever any incoming connection establishes, changes path,
     /// drains, binds/unbinds a subscription, or closes.
     connectivity_changes: Arc<watch::Sender<u64>>,
+    /// Shared bounded in-memory connectivity history (15 min TTL, 32/remote,
+    /// 512 total across outgoing and incoming; `#1281`).
+    history: Arc<StdMutex<ConnectivityHistory>>,
+    /// Injectable monotonic millisecond clock matching `Redeemer`'s history
+    /// clock (`#1281`).
+    history_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// When each Peer, by its id, was last heard from since this Server
     /// started.
     seen: Arc<StdMutex<HashMap<String, SessionTimestamp>>>,
@@ -138,14 +145,29 @@ pub(super) struct PeerActivity {
     unstored: Arc<watch::Sender<bool>>,
 }
 
-impl Default for PeerActivity {
-    fn default() -> Self {
+impl PeerActivity {
+    pub(super) fn with_history(
+        history: Arc<StdMutex<ConnectivityHistory>>,
+        history_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
         Self {
             connections: Arc::default(),
             connectivity_changes: Arc::new(watch::Sender::new(0)),
+            history,
+            history_clock,
             seen: Arc::default(),
             unstored: Arc::new(watch::Sender::new(false)),
         }
+    }
+}
+
+impl Default for PeerActivity {
+    fn default() -> Self {
+        let epoch = std::time::Instant::now();
+        Self::with_history(
+            Arc::default(),
+            Arc::new(move || epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+        )
     }
 }
 
@@ -295,6 +317,8 @@ impl PeerConnection {
                 RelayLegCarrier::WebSocket
             }
         });
+        let mut history_events: Vec<ConnectivityHistoryEvent> = Vec::new();
+        let conn_id_str = format!("conn-in-{}", self.connection_id);
         let changed = {
             let mut connections = self.peers.connections();
             let Some(peer_conns) = connections.get_mut(&self.id) else {
@@ -316,6 +340,73 @@ impl PeerConnection {
             if same {
                 false
             } else {
+                let prev_kind = conn.kind;
+                let prev_carrier = conn.this_device_carrier;
+                let prev_route = conn.route_instance;
+                let prev_backups = conn.backups.clone();
+
+                let primary_changed = prev_kind != kind || prev_route != route_instance;
+                if primary_changed {
+                    history_events.push(
+                        ConnectivityHistoryEvent::incoming(ConnectivityTransitionKind::PathChanged)
+                            .with_connection_id(conn_id_str.clone())
+                            .with_previous_path(Some(prev_kind))
+                            .with_path(Some(kind))
+                            .with_carrier(local),
+                    );
+                } else if prev_carrier != local && local.is_some() {
+                    history_events.push(
+                        ConnectivityHistoryEvent::incoming(
+                            ConnectivityTransitionKind::CarrierChanged,
+                        )
+                        .with_connection_id(conn_id_str.clone())
+                        .with_path(Some(kind))
+                        .with_carrier(local),
+                    );
+                }
+
+                let prev_standbys: Vec<&IncomingBackupPath> = prev_backups
+                    .iter()
+                    .filter(|b| Some(b.route_instance) != prev_route)
+                    .collect();
+                let next_standbys: Vec<&IncomingBackupPath> = backups
+                    .iter()
+                    .filter(|b| Some(b.route_instance) != route_instance)
+                    .collect();
+
+                for b in &next_standbys {
+                    if !prev_standbys
+                        .iter()
+                        .any(|p| p.route_instance == b.route_instance)
+                    {
+                        history_events.push(
+                            ConnectivityHistoryEvent::incoming(
+                                ConnectivityTransitionKind::BackupReady,
+                            )
+                            .with_connection_id(conn_id_str.clone())
+                            .with_path(Some(b.kind))
+                            .with_carrier(b.this_device_carrier),
+                        );
+                    }
+                }
+                for p in &prev_standbys {
+                    let promoted = Some(p.route_instance) == route_instance;
+                    if !promoted
+                        && !next_standbys
+                            .iter()
+                            .any(|b| b.route_instance == p.route_instance)
+                    {
+                        history_events.push(
+                            ConnectivityHistoryEvent::incoming(
+                                ConnectivityTransitionKind::BackupLost,
+                            )
+                            .with_connection_id(conn_id_str.clone())
+                            .with_path(Some(p.kind))
+                            .with_carrier(p.this_device_carrier),
+                        );
+                    }
+                }
+
                 if route_instance.is_none() && conn.kind != kind {
                     conn.path_id = NEXT_INCOMING_PATH_ID.fetch_add(1, Ordering::Relaxed);
                 }
@@ -328,6 +419,9 @@ impl PeerConnection {
             }
         };
         if changed {
+            for event in history_events {
+                self.peers.record_incoming_event(&self.id, event);
+            }
             self.peers.tell_of(&self.id);
             self.peers.tell_connectivity();
         }
@@ -365,20 +459,26 @@ impl PeerConnection {
 
 impl Drop for PeerConnection {
     fn drop(&mut self) {
-        let changed = {
+        let removed_kind = {
             let mut connections = self.peers.connections();
             if let Some(peer_conns) = connections.get_mut(&self.id) {
-                let removed = peer_conns.remove(&self.connection_id).is_some();
+                let removed = peer_conns.remove(&self.connection_id).map(|c| c.kind);
                 if peer_conns.is_empty() {
                     connections.remove(&self.id);
                 }
                 removed
             } else {
-                false
+                None
             }
         };
         self.peers.note_seen(&self.id);
-        if changed {
+        if let Some(last_kind) = removed_kind {
+            self.peers.record_incoming_event(
+                &self.id,
+                ConnectivityHistoryEvent::incoming(ConnectivityTransitionKind::Disconnected)
+                    .with_connection_id(format!("conn-in-{}", self.connection_id))
+                    .with_path(Some(last_kind)),
+            );
             self.peers.tell_of(&self.id);
             self.peers.tell_connectivity();
         }
@@ -393,7 +493,7 @@ impl PeerRecords {
             .expect("Peer connection lock is not poisoned")
     }
 
-    fn tell_connectivity(&self) {
+    pub(super) fn tell_connectivity(&self) {
         self.activity
             .connectivity_changes
             .send_modify(|seq| *seq = seq.wrapping_add(1));
@@ -401,6 +501,41 @@ impl PeerRecords {
 
     pub(super) fn connectivity_changes(&self) -> watch::Receiver<u64> {
         self.activity.connectivity_changes.subscribe()
+    }
+
+    pub(super) fn record_incoming_event(&self, peer_id: &str, event: ConnectivityHistoryEvent) {
+        // Never resurrect history for a peer that has already been removed.
+        if !self.read().iter().any(|peer| peer.id == peer_id) {
+            return;
+        }
+        let now_ms = (self.activity.history_clock)();
+        self.activity
+            .history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .record_event(peer_id, event, now_ms);
+    }
+
+    pub(super) fn clear_peer_history(&self, peer_id: &str) {
+        self.activity
+            .history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .clear_incoming_peer(peer_id);
+        self.tell_connectivity();
+    }
+
+    pub(super) fn incoming_peer_history_snapshots(&self) -> Vec<IncomingPeerHistorySnapshot> {
+        let enrolled: HashSet<String> = self.read().iter().map(|peer| peer.id.clone()).collect();
+        let now_ms = (self.activity.history_clock)();
+        self.activity
+            .history
+            .lock()
+            .expect("connectivity history lock is not poisoned")
+            .incoming_peer_snapshots(now_ms)
+            .into_iter()
+            .filter(|snap| enrolled.contains(&snap.peer_id))
+            .collect()
     }
 
     /// Takes that the holder of `pin` connected over `path`, until what this
@@ -430,6 +565,13 @@ impl PeerRecords {
                 },
             );
         }
+        self.record_incoming_event(
+            &id,
+            ConnectivityHistoryEvent::incoming(ConnectivityTransitionKind::Connected)
+                .with_connection_id(format!("conn-in-{connection_id}"))
+                .with_path(Some(path))
+                .with_carrier(this_device_carrier),
+        );
         self.note_seen(&id);
         self.tell_of(&id);
         self.tell_connectivity();

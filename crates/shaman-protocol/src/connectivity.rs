@@ -424,22 +424,29 @@ impl RemoteDiagnosticReason {
 }
 
 /// Significant transition recorded in bounded redacted connectivity history
-/// (ADR-0124, #1163).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+/// (ADR-0124, #1163, #1252, #1281).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectivityTransitionKind {
     Connected,
     PathChanged,
+    BackupReady,
+    BackupLost,
+    CarrierChanged,
     Fallback,
     UdpSuppressed,
     Interruption,
     Recovered,
+    Replaced,
     CheckCompleted,
     BindFailed,
     AccessChanged,
     Incompatible,
     Disconnected,
+    #[default]
     #[serde(other)]
     Unknown,
 }
@@ -449,10 +456,14 @@ impl ConnectivityTransitionKind {
         match self {
             Self::Connected => "Connected",
             Self::PathChanged => "Path changed",
+            Self::BackupReady => "Backup ready",
+            Self::BackupLost => "Backup lost",
+            Self::CarrierChanged => "Carrier changed",
             Self::Fallback => "Fallback",
             Self::UdpSuppressed => "Preferring TCP",
             Self::Interruption => "Interrupted",
             Self::Recovered => "Recovered",
+            Self::Replaced => "Replaced",
             Self::CheckCompleted => "Check completed",
             Self::BindFailed => "Bind failed",
             Self::AccessChanged => "Access changed",
@@ -509,18 +520,45 @@ pub struct RemoteAttemptDetail {
 
 /// One redacted connectivity history record safe for UI display and clipboard
 /// copy (never contains names, addresses, fingerprints, IDs, invites,
-/// discovery data, secrets, credentials, or raw error text).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// discovery data, secrets, credentials, or raw error text; ADR-0124, `#1252`,
+/// `#1281`).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RedactedHistoryEntry {
+    /// Monotonic per-process sequence number for stable timeline selection and
+    /// unambiguous chronological ordering (`#1281`).
+    #[serde(default)]
+    pub sequence: u64,
     /// Ephemeral anonymous per-process remote slot (`1`, `2`, …); never a name,
     /// hostname, IP, fingerprint, or stable identifier.
     pub remote_slot: u32,
+    /// Process-local opaque connection ID (e.g. `"conn-out-1"`), or `None` for
+    /// pairing-level local events (checks, access, compatibility, bind).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    /// Ephemeral anonymous per-process connection slot (`1`, `2`, …) used in
+    /// redacted plain-text copy (`"conn-1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_slot: Option<u32>,
+    /// Direction of the pairing this event belongs to, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<ConnectionDirection>,
     pub transition: ConnectivityTransitionKind,
+    /// Previous path kind before a path change, fallback, or replacement, when
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_path: Option<ServingPathKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<ServingPathKind>,
+    /// Local relay leg carrier when relevant (e.g. `CarrierChanged`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<RelayLegCarrier>,
     #[serde(default)]
     pub reason: RemoteDiagnosticReason,
+    /// Process-local opaque ID of the replacement connection when
+    /// `transition == Replaced`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_connection_id: Option<String>,
     pub repeat_count: u32,
     /// Age of the latest occurrence in milliseconds at snapshot time.
     pub elapsed_ms: u64,
@@ -532,10 +570,25 @@ impl RedactedHistoryEntry {
         let mut parts = vec![
             format_elapsed_age(self.elapsed_ms),
             format!("remote-{}", self.remote_slot),
-            self.transition.label().to_owned(),
         ];
-        if let Some(path) = self.path {
-            parts.push(path.label().to_owned());
+        if let Some(conn_slot) = self.connection_slot {
+            parts.push(format!("conn-{conn_slot}"));
+        }
+        parts.push(self.transition.label().to_owned());
+        match (self.previous_path, self.path) {
+            (Some(prev), Some(next)) if prev != next => {
+                parts.push(format!("{} → {}", prev.label(), next.label()));
+            }
+            (_, Some(path)) => {
+                parts.push(path.label().to_owned());
+            }
+            (Some(prev), None) => {
+                parts.push(prev.label().to_owned());
+            }
+            (None, None) => {}
+        }
+        if let Some(carrier) = self.carrier.and_then(RelayLegCarrier::label) {
+            parts.push(carrier.to_owned());
         }
         if self.reason != RemoteDiagnosticReason::None {
             parts.push(self.reason.label().to_owned());
@@ -884,10 +937,83 @@ pub struct LocalDiscoverySnapshot {
     pub inferred_groups: Vec<LocalDiscoveryInferredGroup>,
 }
 
+/// Structured input for recording one significant connectivity transition into
+/// [`ConnectivityHistory`] (`#1252`, `#1281`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectivityHistoryEvent {
+    pub direction: ConnectionDirection,
+    pub connection_id: Option<String>,
+    pub transition: ConnectivityTransitionKind,
+    pub previous_path: Option<ServingPathKind>,
+    pub path: Option<ServingPathKind>,
+    pub carrier: Option<RelayLegCarrier>,
+    pub reason: RemoteDiagnosticReason,
+    pub replacement_connection_id: Option<String>,
+}
+
+impl ConnectivityHistoryEvent {
+    pub fn outgoing(transition: ConnectivityTransitionKind) -> Self {
+        Self {
+            direction: ConnectionDirection::Outgoing,
+            connection_id: None,
+            transition,
+            previous_path: None,
+            path: None,
+            carrier: None,
+            reason: RemoteDiagnosticReason::None,
+            replacement_connection_id: None,
+        }
+    }
+
+    pub fn incoming(transition: ConnectivityTransitionKind) -> Self {
+        Self {
+            direction: ConnectionDirection::Incoming,
+            connection_id: None,
+            transition,
+            previous_path: None,
+            path: None,
+            carrier: None,
+            reason: RemoteDiagnosticReason::None,
+            replacement_connection_id: None,
+        }
+    }
+
+    pub fn with_connection_id(mut self, connection_id: impl Into<String>) -> Self {
+        self.connection_id = Some(connection_id.into());
+        self
+    }
+
+    pub fn with_previous_path(mut self, previous_path: Option<ServingPathKind>) -> Self {
+        self.previous_path = previous_path;
+        self
+    }
+
+    pub fn with_path(mut self, path: Option<ServingPathKind>) -> Self {
+        self.path = path;
+        self
+    }
+
+    pub fn with_carrier(mut self, carrier: Option<RelayLegCarrier>) -> Self {
+        self.carrier = carrier;
+        self
+    }
+
+    pub fn with_reason(mut self, reason: RemoteDiagnosticReason) -> Self {
+        self.reason = reason;
+        self
+    }
+
+    pub fn with_replacement_connection_id(mut self, replacement_id: impl Into<String>) -> Self {
+        self.replacement_connection_id = Some(replacement_id.into());
+        self
+    }
+}
+
 /// Bounded in-memory connectivity history store enforcing 15-minute retention,
-/// 32 events per remote, 512 events total, repeat-count coalescing, immediate
-/// clearing on removal or identity replacement, and strictly anonymous
-/// redacted snapshots (ADR-0124, #1163, #1190).
+/// 32 events per remote, 512 events total, repeat-count coalescing without
+/// hiding reversals or combining independent connections, immediate clearing on
+/// removal or identity replacement, and strictly anonymous redacted snapshots
+/// (ADR-0124, #1163, #1190, #1252, #1281).
 ///
 /// Uses caller-supplied monotonic millisecond timestamps so tests can drive
 /// 15-minute expiry deterministically without sleeping.
@@ -896,20 +1022,50 @@ pub struct ConnectivityHistory {
     ttl_ms: u64,
     max_per_remote: usize,
     max_total: usize,
+    next_sequence: u64,
     next_slot: u32,
-    remote_slots: HashMap<String, u32>,
+    next_connection_slot: u32,
+    remote_slots: HashMap<(ConnectionDirection, String), u32>,
+    connection_slots: HashMap<String, u32>,
     entries: VecDeque<StoredHistoryEntry>,
 }
 
 #[derive(Clone, Debug)]
 struct StoredHistoryEntry {
+    sequence: u64,
+    direction: ConnectionDirection,
     remote_key: String,
     remote_slot: u32,
+    connection_id: Option<String>,
+    connection_slot: Option<u32>,
     transition: ConnectivityTransitionKind,
+    previous_path: Option<ServingPathKind>,
     path: Option<ServingPathKind>,
+    carrier: Option<RelayLegCarrier>,
     reason: RemoteDiagnosticReason,
+    replacement_connection_id: Option<String>,
     repeat_count: u32,
     last_seen_ms: u64,
+}
+
+impl StoredHistoryEntry {
+    fn to_redacted(&self, now_ms: u64) -> RedactedHistoryEntry {
+        RedactedHistoryEntry {
+            sequence: self.sequence,
+            remote_slot: self.remote_slot,
+            connection_id: self.connection_id.clone(),
+            connection_slot: self.connection_slot,
+            direction: Some(self.direction),
+            transition: self.transition,
+            previous_path: self.previous_path,
+            path: self.path,
+            carrier: self.carrier,
+            reason: self.reason,
+            replacement_connection_id: self.replacement_connection_id.clone(),
+            repeat_count: self.repeat_count,
+            elapsed_ms: now_ms.saturating_sub(self.last_seen_ms),
+        }
+    }
 }
 
 impl Default for ConnectivityHistory {
@@ -928,20 +1084,35 @@ impl ConnectivityHistory {
             ttl_ms: ttl.as_millis().min(u128::from(u64::MAX)) as u64,
             max_per_remote: max_per_remote.max(1),
             max_total: max_total.max(1),
+            next_sequence: 1,
             next_slot: 1,
+            next_connection_slot: 1,
             remote_slots: HashMap::new(),
+            connection_slots: HashMap::new(),
             entries: VecDeque::new(),
         }
     }
 
-    fn slot_for(&mut self, remote_key: &str) -> u32 {
-        if let Some(&slot) = self.remote_slots.get(remote_key) {
+    fn slot_for(&mut self, direction: ConnectionDirection, remote_key: &str) -> u32 {
+        let key = (direction, remote_key.to_owned());
+        if let Some(&slot) = self.remote_slots.get(&key) {
             return slot;
         }
         let slot = self.next_slot;
         self.next_slot = self.next_slot.saturating_add(1).max(1);
-        self.remote_slots.insert(remote_key.to_owned(), slot);
+        self.remote_slots.insert(key, slot);
         slot
+    }
+
+    fn connection_slot_for(&mut self, connection_id: Option<&str>) -> Option<u32> {
+        let id = connection_id?;
+        if let Some(&slot) = self.connection_slots.get(id) {
+            return Some(slot);
+        }
+        let slot = self.next_connection_slot;
+        self.next_connection_slot = self.next_connection_slot.saturating_add(1).max(1);
+        self.connection_slots.insert(id.to_owned(), slot);
+        Some(slot)
     }
 
     /// Prunes entries older than `ttl_ms` relative to `now_ms`.
@@ -950,8 +1121,8 @@ impl ConnectivityHistory {
             .retain(|entry| now_ms.saturating_sub(entry.last_seen_ms) <= self.ttl_ms);
     }
 
-    /// Records one significant connectivity transition for `remote_key` at
-    /// monotonic millisecond timestamp `now_ms`. Consecutive identical
+    /// Records one significant connectivity transition for outgoing `remote_key`
+    /// at monotonic millisecond timestamp `now_ms`. Consecutive identical
     /// `(remote_key, transition, path, reason)` events coalesce by
     /// incrementing `repeat_count`.
     pub fn record(
@@ -962,27 +1133,74 @@ impl ConnectivityHistory {
         reason: RemoteDiagnosticReason,
         now_ms: u64,
     ) {
+        self.record_event(
+            remote_key,
+            ConnectivityHistoryEvent::outgoing(transition)
+                .with_path(path)
+                .with_reason(reason),
+            now_ms,
+        );
+    }
+
+    /// Records one structured connectivity transition for `remote_key` at
+    /// monotonic millisecond timestamp `now_ms` (`#1252`, `#1281`).
+    ///
+    /// Coalesces consecutive equivalent events for the same connection without
+    /// combining independent connections or hiding reversals.
+    pub fn record_event(&mut self, remote_key: &str, event: ConnectivityHistoryEvent, now_ms: u64) {
         self.prune(now_ms);
-        let slot = self.slot_for(remote_key);
-        if let Some(last) = self
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.remote_key == remote_key)
-            && last.transition == transition
-            && last.path == path
-            && last.reason == reason
-        {
-            last.repeat_count = last.repeat_count.saturating_add(1);
-            last.last_seen_ms = now_ms;
-            return;
+        let slot = self.slot_for(event.direction, remote_key);
+        let conn_slot = self.connection_slot_for(event.connection_id.as_deref());
+
+        // Find the immediately preceding event that would appear in this
+        // connection's timeline (same pairing direction & remote, and either
+        // the same connection or a pairing-level event). Independent
+        // connections on the same remote never block or combine with each
+        // other, while any reversal or intervening pairing-level event starts
+        // a fresh entry.
+        let coalesce_idx = self.entries.iter().rposition(|entry| {
+            entry.direction == event.direction
+                && entry.remote_key == remote_key
+                && (entry.connection_id == event.connection_id
+                    || entry.connection_id.is_none()
+                    || event.connection_id.is_none())
+        });
+        if let Some(idx) = coalesce_idx {
+            let matches = {
+                let last = &self.entries[idx];
+                last.connection_id == event.connection_id
+                    && last.transition == event.transition
+                    && last.previous_path == event.previous_path
+                    && last.path == event.path
+                    && last.carrier == event.carrier
+                    && last.reason == event.reason
+                    && last.replacement_connection_id == event.replacement_connection_id
+            };
+            if matches {
+                if let Some(mut entry) = self.entries.remove(idx) {
+                    entry.repeat_count = entry.repeat_count.saturating_add(1);
+                    entry.last_seen_ms = now_ms;
+                    self.entries.push_back(entry);
+                }
+                return;
+            }
         }
+
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1).max(1);
         self.entries.push_back(StoredHistoryEntry {
+            sequence,
+            direction: event.direction,
             remote_key: remote_key.to_owned(),
             remote_slot: slot,
-            transition,
-            path,
-            reason,
+            connection_id: event.connection_id,
+            connection_slot: conn_slot,
+            transition: event.transition,
+            previous_path: event.previous_path,
+            path: event.path,
+            carrier: event.carrier,
+            reason: event.reason,
+            replacement_connection_id: event.replacement_connection_id,
             repeat_count: 1,
             last_seen_ms: now_ms,
         });
@@ -990,14 +1208,12 @@ impl ConnectivityHistory {
         let mut count_for_remote = self
             .entries
             .iter()
-            .filter(|entry| entry.remote_key == remote_key)
+            .filter(|entry| entry.direction == event.direction && entry.remote_key == remote_key)
             .count();
         while count_for_remote > self.max_per_remote {
-            if let Some(idx) = self
-                .entries
-                .iter()
-                .position(|entry| entry.remote_key == remote_key)
-            {
+            if let Some(idx) = self.entries.iter().position(|entry| {
+                entry.direction == event.direction && entry.remote_key == remote_key
+            }) {
                 self.entries.remove(idx);
                 count_for_remote -= 1;
             } else {
@@ -1010,38 +1226,64 @@ impl ConnectivityHistory {
         }
     }
 
-    /// Rekeys retained history when a paired remote is renamed (preserving
-    /// anonymous slot and bounded entries without leaking the name).
+    /// Rekeys retained history when a paired outgoing remote is renamed
+    /// (preserving anonymous slot and bounded entries without leaking the name).
     pub fn rename_remote(&mut self, from: &str, to: &str) {
         if from == to {
             return;
         }
-        if let Some(slot) = self.remote_slots.remove(from) {
-            self.remote_slots.insert(to.to_owned(), slot);
+        if let Some(slot) = self
+            .remote_slots
+            .remove(&(ConnectionDirection::Outgoing, from.to_owned()))
+        {
+            self.remote_slots
+                .insert((ConnectionDirection::Outgoing, to.to_owned()), slot);
         }
         for entry in &mut self.entries {
-            if entry.remote_key == from {
+            if entry.direction == ConnectionDirection::Outgoing && entry.remote_key == from {
                 entry.remote_key = to.to_owned();
             }
         }
     }
 
-    /// Clears all retained history for `remote_key` (must be called on remote
-    /// removal or remote identity replacement; ADR-0124).
+    /// Clears all retained history for outgoing `remote_key` (must be called on
+    /// remote removal or remote identity replacement; ADR-0124, `#1281`).
     pub fn clear_remote(&mut self, remote_key: &str) {
-        self.entries.retain(|entry| entry.remote_key != remote_key);
-        self.remote_slots.remove(remote_key);
+        self.clear_scoped(ConnectionDirection::Outgoing, remote_key);
     }
 
-    /// Clears all retained history across every remote (must be called on
-    /// local identity replacement; ADR-0124).
+    /// Clears all retained history for incoming `peer_id` (must be called on
+    /// peer removal or identity replacement; `#1281`).
+    pub fn clear_incoming_peer(&mut self, peer_id: &str) {
+        self.clear_scoped(ConnectionDirection::Incoming, peer_id);
+    }
+
+    fn clear_scoped(&mut self, direction: ConnectionDirection, remote_key: &str) {
+        let mut removed_conns = Vec::new();
+        self.entries.retain(|entry| {
+            let drop_it = entry.direction == direction && entry.remote_key == remote_key;
+            if drop_it && let Some(conn_id) = &entry.connection_id {
+                removed_conns.push(conn_id.clone());
+            }
+            !drop_it
+        });
+        for conn_id in removed_conns {
+            self.connection_slots.remove(&conn_id);
+        }
+        self.remote_slots
+            .remove(&(direction, remote_key.to_owned()));
+    }
+
+    /// Clears all retained history across every remote and peer (must be called
+    /// on local identity replacement; ADR-0124, `#1281`).
     pub fn clear_all(&mut self) {
         self.entries.clear();
         self.remote_slots.clear();
+        self.connection_slots.clear();
     }
 
-    /// Returns bounded redacted history entries for `remote_key` (newest
-    /// first), pruned against `now_ms`.
+    /// Returns bounded redacted history entries for outgoing `remote_key`
+    /// (newest first), pruned against `now_ms`.
     pub fn entries_for_remote(
         &mut self,
         remote_key: &str,
@@ -1051,15 +1293,48 @@ impl ConnectivityHistory {
         self.entries
             .iter()
             .rev()
-            .filter(|entry| entry.remote_key == remote_key)
-            .map(|entry| RedactedHistoryEntry {
-                remote_slot: entry.remote_slot,
-                transition: entry.transition,
-                path: entry.path,
-                reason: entry.reason,
-                repeat_count: entry.repeat_count,
-                elapsed_ms: now_ms.saturating_sub(entry.last_seen_ms),
+            .filter(|entry| {
+                entry.direction == ConnectionDirection::Outgoing && entry.remote_key == remote_key
             })
+            .map(|entry| entry.to_redacted(now_ms))
+            .collect()
+    }
+
+    /// Returns bounded redacted history entries for incoming `peer_id` (newest
+    /// first), pruned against `now_ms`.
+    pub fn entries_for_incoming_peer(
+        &mut self,
+        peer_id: &str,
+        now_ms: u64,
+    ) -> Vec<RedactedHistoryEntry> {
+        self.prune(now_ms);
+        self.entries
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.direction == ConnectionDirection::Incoming && entry.remote_key == peer_id
+            })
+            .map(|entry| entry.to_redacted(now_ms))
+            .collect()
+    }
+
+    /// Returns bounded redacted history snapshots for every incoming peer that
+    /// currently has retained entries, pruned against `now_ms` (`#1281`).
+    pub fn incoming_peer_snapshots(&mut self, now_ms: u64) -> Vec<IncomingPeerHistorySnapshot> {
+        self.prune(now_ms);
+        let mut by_peer: std::collections::BTreeMap<String, Vec<RedactedHistoryEntry>> =
+            std::collections::BTreeMap::new();
+        for entry in self.entries.iter().rev() {
+            if entry.direction == ConnectionDirection::Incoming {
+                by_peer
+                    .entry(entry.remote_key.clone())
+                    .or_default()
+                    .push(entry.to_redacted(now_ms));
+            }
+        }
+        by_peer
+            .into_iter()
+            .map(|(peer_id, history)| IncomingPeerHistorySnapshot { peer_id, history })
             .collect()
     }
 
@@ -1070,14 +1345,7 @@ impl ConnectivityHistory {
         self.entries
             .iter()
             .rev()
-            .map(|entry| RedactedHistoryEntry {
-                remote_slot: entry.remote_slot,
-                transition: entry.transition,
-                path: entry.path,
-                reason: entry.reason,
-                repeat_count: entry.repeat_count,
-                elapsed_ms: now_ms.saturating_sub(entry.last_seen_ms),
-            })
+            .map(|entry| entry.to_redacted(now_ms))
             .collect()
     }
 
@@ -1578,9 +1846,22 @@ impl LiveConnectionRecord {
     }
 }
 
+/// Bounded redacted connectivity history for one enrolled incoming peer
+/// (`#1281`). Local loopback administration only; never crosses the Pairing
+/// wire.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IncomingPeerHistorySnapshot {
+    /// Enrolled peer ID (full identity fingerprint hex) on this Server.
+    pub peer_id: String,
+    /// Bounded redacted history entries for this peer (<= 32, <= 15 min).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<RedactedHistoryEntry>,
+}
+
 /// Coherent, revisioned local connectivity snapshot published over
 /// authenticated loopback (`GET /v1/pairing/connectivity/snapshot` and
-/// `GET /v1/pairing/connectivity/events`, `#1278`).
+/// `GET /v1/pairing/connectivity/events`, `#1278`, `#1281`).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LocalConnectivitySnapshot {
@@ -1599,6 +1880,9 @@ pub struct LocalConnectivitySnapshot {
     /// suppression, redacted history).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<RemoteConnectivitySnapshot>,
+    /// Bounded redacted history snapshots for incoming peers (`#1281`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incoming_history: Vec<IncomingPeerHistorySnapshot>,
 }
 
 /// Shared interruption presentation phase across clients (ADR-0123, ADR-0124).
@@ -1925,5 +2209,150 @@ mod tests {
         let hb_json = serde_json::to_string(&hb).unwrap();
         let hb_decoded: LocalConnectivityHeartbeat = serde_json::from_str(&hb_json).unwrap();
         assert_eq!(hb_decoded, hb);
+    }
+
+    #[test]
+    fn history_keeps_independent_connections_separate_and_never_hides_reversals() {
+        let mut history = ConnectivityHistory::default();
+
+        // Connections A and B on the same remote both experience identical consecutive
+        // carrier changes: they must never be combined into one entry.
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+                .with_connection_id("conn-out-A")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::WebSocket)),
+            1_000,
+        );
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+                .with_connection_id("conn-out-B")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::WebSocket)),
+            2_000,
+        );
+        // Repeat on A after B's independent event coalesces A only (repeat_count == 2), leaving B untouched.
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+                .with_connection_id("conn-out-A")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::WebSocket)),
+            3_000,
+        );
+        // Reversal on A (WebSocket -> UDP -> WebSocket) must create distinct entries.
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+                .with_connection_id("conn-out-A")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::Udp)),
+            4_000,
+        );
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+                .with_connection_id("conn-out-A")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::WebSocket)),
+            5_000,
+        );
+
+        let entries = history.entries_for_remote("studio", 10_000);
+        // Newest-first: A(WS, x1), A(UDP, x1), A(WS, x2), B(WS, x1)
+        assert_eq!(entries.len(), 4);
+        let a_entries: Vec<&RedactedHistoryEntry> = entries
+            .iter()
+            .filter(|e| e.connection_id.as_deref() == Some("conn-out-A"))
+            .collect();
+        let b_entries: Vec<&RedactedHistoryEntry> = entries
+            .iter()
+            .filter(|e| e.connection_id.as_deref() == Some("conn-out-B"))
+            .collect();
+        assert_eq!(a_entries.len(), 3);
+        assert_eq!(a_entries[0].carrier, Some(RelayLegCarrier::WebSocket));
+        assert_eq!(a_entries[0].repeat_count, 1);
+        assert_eq!(a_entries[1].carrier, Some(RelayLegCarrier::Udp));
+        assert_eq!(a_entries[1].repeat_count, 1);
+        assert_eq!(a_entries[2].carrier, Some(RelayLegCarrier::WebSocket));
+        assert_eq!(a_entries[2].repeat_count, 2);
+
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].carrier, Some(RelayLegCarrier::WebSocket));
+        assert_eq!(b_entries[0].repeat_count, 1);
+        assert_ne!(a_entries[0].connection_slot, b_entries[0].connection_slot);
+
+        // Intervening pairing-level event breaks coalescing so chronological order is preserved.
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::AccessChanged)
+                .with_reason(RemoteDiagnosticReason::AccessPaused),
+            11_000,
+        );
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::CarrierChanged)
+                .with_connection_id("conn-out-A")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::WebSocket)),
+            12_000,
+        );
+        let after_access = history.entries_for_remote("studio", 15_000);
+        assert_eq!(after_access.len(), 6);
+        assert_eq!(after_access[0].repeat_count, 1);
+        assert_eq!(
+            after_access[1].transition,
+            ConnectivityTransitionKind::AccessChanged
+        );
+    }
+
+    #[test]
+    fn history_supports_incoming_peers_replacement_and_shared_global_cap() {
+        let mut history = ConnectivityHistory::default();
+        history.record_event(
+            "studio",
+            ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::Replaced)
+                .with_connection_id("conn-out-A")
+                .with_previous_path(Some(ServingPathKind::DirectQuic))
+                .with_path(Some(ServingPathKind::DirectTcp))
+                .with_replacement_connection_id("conn-out-C"),
+            1_000,
+        );
+        history.record_event(
+            "peer-fp-1",
+            ConnectivityHistoryEvent::incoming(ConnectivityTransitionKind::BackupReady)
+                .with_connection_id("conn-in-1")
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(RelayLegCarrier::Udp)),
+            2_000,
+        );
+
+        let outgoing = history.entries_for_remote("studio", 5_000);
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].transition, ConnectivityTransitionKind::Replaced);
+        assert_eq!(
+            outgoing[0].replacement_connection_id.as_deref(),
+            Some("conn-out-C")
+        );
+        let copy = history.redacted_copy(Some("studio"), 5_000);
+        assert!(copy.contains("Replaced"));
+        assert!(copy.contains("Direct · QUIC → Direct · TCP"));
+        assert!(!copy.contains("studio"));
+        assert!(!copy.contains("conn-out-A"));
+        assert!(!copy.contains("conn-out-C"));
+
+        let incoming = history.incoming_peer_snapshots(5_000);
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].peer_id, "peer-fp-1");
+        assert_eq!(
+            incoming[0].history[0].transition,
+            ConnectivityTransitionKind::BackupReady
+        );
+
+        history.clear_incoming_peer("peer-fp-1");
+        assert!(history.incoming_peer_snapshots(5_000).is_empty());
+        assert_eq!(history.entries_for_remote("studio", 5_000).len(), 1);
     }
 }

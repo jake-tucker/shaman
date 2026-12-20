@@ -101,6 +101,7 @@ impl Default for NetworkMapHost {
         let empty_labels = HashMap::new();
         let empty_connectivity = HashMap::new();
         let empty_remote = shaman_protocol::RemoteNetworkTopologySnapshot::default();
+        let empty_incoming_history = HashMap::new();
         Self {
             in_place: None,
             detached: BTreeMap::new(),
@@ -113,6 +114,7 @@ impl Default for NetworkMapHost {
                 &[],
                 model::LocalNetworkEvidence {
                     passive_connectivity: &empty_connectivity,
+                    incoming_history: &empty_incoming_history,
                     live_connections: &[],
                     passive_loaded: false,
                     standing: model::EvidenceStanding::Unavailable,
@@ -139,6 +141,14 @@ impl Default for NetworkMapHost {
 impl NetworkMapHost {
     pub(crate) fn is_open_in_place(&self) -> bool {
         self.in_place.is_some()
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_recent_changes(&mut self, expanded: bool, selected_sequence: Option<u64>) {
+        if let Some(map) = self.in_place.as_mut() {
+            map.recent_changes_expanded = expanded;
+            map.selected_history_sequence = selected_sequence;
+        }
     }
 
     pub(crate) fn any_open(&self) -> bool {
@@ -531,6 +541,7 @@ impl Window {
             &self.model,
             model::LocalNetworkEvidence {
                 passive_connectivity: self.settings.serving.passive_connectivity(),
+                incoming_history: self.settings.serving.incoming_history(),
                 live_connections: self.settings.serving.live_connections(),
                 passive_loaded: self.settings.serving.passive_diagnostics_loaded(),
                 standing: model::EvidenceStanding::Unavailable,

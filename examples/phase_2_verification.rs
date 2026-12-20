@@ -756,22 +756,21 @@ fn build_dual_dial_client(
     let trans_obs = Arc::clone(&transitions);
     let notify_obs = Arc::clone(&transition_notify);
     let clock_start = Instant::now();
-    let observer = Arc::new(
-        move |kind: ConnectivityTransitionKind,
-              path: Option<ServingPathKind>,
-              reason: RemoteDiagnosticReason| {
-            let now_ms = clock_start.elapsed().as_millis() as u64 + 1_000;
-            hist_obs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record("synthetic-peer", kind, path, reason, now_ms);
-            trans_obs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((kind, path, reason));
-            notify_obs.notify_waiters();
-        },
-    );
+    let observer = Arc::new(move |event: shaman::protocol::ConnectivityHistoryEvent| {
+        let now_ms = clock_start.elapsed().as_millis() as u64 + 1_000;
+        let kind = event.transition;
+        let path = event.path;
+        let reason = event.reason;
+        hist_obs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_event("synthetic-peer", event, now_ms);
+        trans_obs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((kind, path, reason));
+        notify_obs.notify_waiters();
+    });
 
     let mut client = PairingHttpClient::asking_over(tls, dialer);
     client.health_protocol = verify_health.then_some(PairingProtocol::CURRENT);

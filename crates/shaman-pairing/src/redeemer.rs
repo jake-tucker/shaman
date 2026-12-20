@@ -565,12 +565,13 @@ pub struct Redeemer {
     /// expiry while backgrounded without closing primary connections.
     backgrounded: Arc<crate::KeepalivePause>,
     /// Bounded memory-only redacted connectivity history (15 min TTL, 32 per
-    /// remote, 512 total; ADR-0124, #1190). Cleared on removal or identity
-    /// replacement.
+    /// remote, 512 total; ADR-0124, #1190, #1281). Cleared on removal or
+    /// identity replacement.
     connectivity_history: Arc<StdMutex<shaman_protocol::ConnectivityHistory>>,
-    /// Monotonic process epoch start used to stamp connectivity history
-    /// entries without exposing wall-clock dates.
-    history_epoch_start: std::time::Instant,
+    /// Injectable monotonic millisecond clock used to stamp and expire
+    /// connectivity history entries without exposing wall-clock dates or
+    /// sleeping in tests (`#1281`).
+    history_clock: Arc<StdMutex<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     /// Monotonic timestamp of the latest explicit `Check connectivity`
     /// completion per pairing, expired automatically on network, pairing, or
     /// way changes (ADR-0124, #1190).
@@ -673,7 +674,12 @@ impl Redeemer {
             low_data_mode: Arc::default(),
             backgrounded: Arc::default(),
             connectivity_history: Arc::default(),
-            history_epoch_start: std::time::Instant::now(),
+            history_clock: {
+                let epoch = std::time::Instant::now();
+                let default_clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+                    Arc::new(move || epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+                Arc::new(StdMutex::new(default_clock))
+            },
             last_check_completed_at: Arc::default(),
             last_diagnostic_reason: Arc::default(),
             connectivity_changes: Arc::new(watch::channel(0).0),
@@ -1031,11 +1037,47 @@ impl Redeemer {
         (net_gen, browse_gen)
     }
 
-    fn history_now_ms(&self) -> u64 {
-        self.history_epoch_start
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64
+    /// Returns the current monotonic millisecond timestamp for connectivity
+    /// history (`#1281`).
+    pub fn history_now_ms(&self) -> u64 {
+        let clock = self
+            .history_clock
+            .lock()
+            .expect("history_clock lock is not poisoned")
+            .clone();
+        clock()
+    }
+
+    /// Overrides the monotonic millisecond clock used for connectivity history
+    /// so tests can verify 15-minute expiry deterministically without sleeping
+    /// (`#1281`).
+    pub fn set_history_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self
+            .history_clock
+            .lock()
+            .expect("history_clock lock is not poisoned") = clock;
+    }
+
+    /// Returns the shared bounded connectivity history store so incoming peer
+    /// activity shares the same 512-event global cap and clearing lifecycle
+    /// (`#1281`).
+    pub fn shared_connectivity_history(
+        &self,
+    ) -> Arc<StdMutex<shaman_protocol::ConnectivityHistory>> {
+        Arc::clone(&self.connectivity_history)
+    }
+
+    /// Returns a cloneable monotonic clock handle sharing this `Redeemer`'s
+    /// injectable history clock (`#1281`).
+    pub fn shared_history_clock(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let slot = Arc::clone(&self.history_clock);
+        Arc::new(move || {
+            let clock = slot
+                .lock()
+                .expect("history_clock lock is not poisoned")
+                .clone();
+            clock()
+        })
     }
 
     /// Subscribes to passive connectivity-detail changes (transport
@@ -1045,20 +1087,20 @@ impl Redeemer {
         self.connectivity_changes.subscribe()
     }
 
-    /// Records one significant redacted connectivity transition in memory
-    /// (15 min TTL, 32/remote, 512 total; ADR-0124, #1190).
-    pub fn note_connectivity_transition(
+    /// Records one structured redacted connectivity event in memory (15 min
+    /// TTL, 32/remote, 512 total; ADR-0124, #1190, #1281).
+    pub fn note_connectivity_event(
         &self,
         remote_name: &str,
-        transition: shaman_protocol::ConnectivityTransitionKind,
-        path: Option<shaman_protocol::ServingPathKind>,
-        reason: shaman_protocol::RemoteDiagnosticReason,
+        event: shaman_protocol::ConnectivityHistoryEvent,
     ) {
+        let transition = event.transition;
+        let reason = event.reason;
         let now_ms = self.history_now_ms();
         self.connectivity_history
             .lock()
             .expect("connectivity history lock is not poisoned")
-            .record(remote_name, transition, path, reason, now_ms);
+            .record_event(remote_name, event, now_ms);
         if let Ok(stored) = self.stored_remote(remote_name) {
             let mut reasons = self
                 .last_diagnostic_reason
@@ -1076,6 +1118,23 @@ impl Redeemer {
         }
         self.connectivity_changes
             .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    /// Records one significant redacted connectivity transition in memory
+    /// (15 min TTL, 32/remote, 512 total; ADR-0124, #1190).
+    pub fn note_connectivity_transition(
+        &self,
+        remote_name: &str,
+        transition: shaman_protocol::ConnectivityTransitionKind,
+        path: Option<shaman_protocol::ServingPathKind>,
+        reason: shaman_protocol::RemoteDiagnosticReason,
+    ) {
+        self.note_connectivity_event(
+            remote_name,
+            shaman_protocol::ConnectivityHistoryEvent::outgoing(transition)
+                .with_path(path)
+                .with_reason(reason),
+        );
     }
 
     /// Records that an explicit `Check connectivity` completed for `remote_name`.
@@ -5953,43 +6012,41 @@ impl Redeemer {
         let observer_history = Arc::clone(&self.connectivity_history);
         let observer_reason = Arc::clone(&self.last_diagnostic_reason);
         let observer_changes = Arc::clone(&self.connectivity_changes);
-        let observer_epoch = self.history_epoch_start;
-        let connectivity_observer: crate::client::ConnectivityObserver =
-            Arc::new(move |transition, path, reason| {
-                let current_name = observer_remotes
-                    .read()
-                    .expect("Remote record lock is not poisoned")
-                    .iter()
-                    .find(|stored| PairingKey::of(stored) == key)
-                    .map(|stored| stored.remote.name.clone());
-                let Some(remote_name) = current_name else {
-                    return;
-                };
-                let now_ms = observer_epoch
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
-                observer_history
+        let observer_clock = self.shared_history_clock();
+        let connectivity_observer: crate::client::ConnectivityObserver = Arc::new(move |event| {
+            let current_name = observer_remotes
+                .read()
+                .expect("Remote record lock is not poisoned")
+                .iter()
+                .find(|stored| PairingKey::of(stored) == key)
+                .map(|stored| stored.remote.name.clone());
+            let Some(remote_name) = current_name else {
+                return;
+            };
+            let transition = event.transition;
+            let reason = event.reason;
+            let now_ms = observer_clock();
+            observer_history
+                .lock()
+                .expect("connectivity history lock is not poisoned")
+                .record_event(&remote_name, event, now_ms);
+            if reason != shaman_protocol::RemoteDiagnosticReason::None {
+                observer_reason
                     .lock()
-                    .expect("connectivity history lock is not poisoned")
-                    .record(&remote_name, transition, path, reason, now_ms);
-                if reason != shaman_protocol::RemoteDiagnosticReason::None {
-                    observer_reason
-                        .lock()
-                        .expect("last diagnostic reason lock is not poisoned")
-                        .insert(key, reason);
-                } else if matches!(
-                    transition,
-                    shaman_protocol::ConnectivityTransitionKind::Connected
-                        | shaman_protocol::ConnectivityTransitionKind::Recovered
-                ) {
-                    observer_reason
-                        .lock()
-                        .expect("last diagnostic reason lock is not poisoned")
-                        .remove(&key);
-                }
-                observer_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
-            });
+                    .expect("last diagnostic reason lock is not poisoned")
+                    .insert(key, reason);
+            } else if matches!(
+                transition,
+                shaman_protocol::ConnectivityTransitionKind::Connected
+                    | shaman_protocol::ConnectivityTransitionKind::Recovered
+            ) {
+                observer_reason
+                    .lock()
+                    .expect("last diagnostic reason lock is not poisoned")
+                    .remove(&key);
+            }
+            observer_changes.send_modify(|seq| *seq = seq.wrapping_add(1));
+        });
         let conn_changes = Arc::clone(&self.connectivity_changes);
         let connection_change_notifier: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             conn_changes.send_modify(|seq| *seq = seq.wrapping_add(1));

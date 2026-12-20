@@ -1054,15 +1054,9 @@ pub(crate) async fn dial_and_verify_staged_with_upgrade(
 
 /// Callback invoked when [`PairingHttpClient`] observes a significant
 /// transport transition so owning [`super::Redeemer`] instances record
-/// redacted connectivity history (ADR-0124, #1190).
-pub type ConnectivityObserver = Arc<
-    dyn Fn(
-            shaman_protocol::ConnectivityTransitionKind,
-            Option<shaman_protocol::ServingPathKind>,
-            shaman_protocol::RemoteDiagnosticReason,
-        ) + Send
-        + Sync,
->;
+/// redacted connectivity history (ADR-0124, #1190, #1252, #1281).
+pub type ConnectivityObserver =
+    Arc<dyn Fn(shaman_protocol::ConnectivityHistoryEvent) + Send + Sync>;
 
 /// The pinned-key client a Serving Server is asked through. Over each way it
 /// is asked by, it keeps one connection — dialled to a direct way, or joined
@@ -1355,15 +1349,23 @@ impl PairingHttpClient {
             .expect("active_work_path lock is not poisoned") = Some(kind.to_serving_path_kind());
     }
 
+    fn record_event(&self, event: shaman_protocol::ConnectivityHistoryEvent) {
+        if let Some(observer) = &self.connectivity_observer {
+            observer(event);
+        }
+    }
+
     fn record_transition(
         &self,
         transition: shaman_protocol::ConnectivityTransitionKind,
         path: Option<shaman_protocol::ServingPathKind>,
         reason: shaman_protocol::RemoteDiagnosticReason,
     ) {
-        if let Some(observer) = &self.connectivity_observer {
-            observer(transition, path, reason);
-        }
+        self.record_event(
+            shaman_protocol::ConnectivityHistoryEvent::outgoing(transition)
+                .with_path(path)
+                .with_reason(reason),
+        );
     }
 
     fn notify_connection_change(&self) {
@@ -1375,12 +1377,17 @@ impl PairingHttpClient {
     /// Registers `carrier`'s observation record in this client's passive weak
     /// registry so its lifecycle (establishment, path attribution, work
     /// bindings, draining, and actual closure) is visible without ever keeping
-    /// the underlying transport alive (`#1278`).
+    /// the underlying transport alive (`#1278`, `#1281`).
     pub fn track_carrier(&self, carrier: &Carrier) {
         if let Some(notifier) = &self.connection_change_notifier {
             carrier
                 .observation
                 .attach_change_notifier(Arc::clone(notifier));
+        }
+        if let Some(observer) = &self.connectivity_observer {
+            carrier
+                .observation
+                .attach_history_observer(Arc::clone(observer));
         }
         let id = carrier.observation.connection_id_num();
         let mut tracked = self
@@ -1393,6 +1400,7 @@ impl PairingHttpClient {
                 return false;
             };
             if obs.is_closed() {
+                obs.sync_observed_paths();
                 return false;
             }
             if obs.connection_id_num() == id {
@@ -1403,6 +1411,19 @@ impl PairingHttpClient {
         if !already_present && !carrier.observation.is_closed() {
             tracked.push(Arc::downgrade(&carrier.observation));
             drop(tracked);
+            carrier.observation.record_established();
+            if let Some(custom) = carrier.observation.custom_carrier() {
+                let weak_obs = Arc::downgrade(&carrier.observation);
+                let change_notifier = self.connection_change_notifier.clone();
+                custom.set_observation_hook(Arc::new(move || {
+                    if let Some(obs) = weak_obs.upgrade() {
+                        obs.sync_observed_paths();
+                    }
+                    if let Some(notifier) = &change_notifier {
+                        notifier();
+                    }
+                }));
+            }
             self.notify_connection_change();
         }
     }
@@ -2054,8 +2075,20 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
-        self.track_carrier(&winner.carrier);
+        let winner_id = winner.carrier.observation.connection_id();
         let replaced_path = winner.carrier.kind().to_serving_path_kind();
+        let superseded: Vec<(String, shaman_protocol::ServingPathKind)> = self
+            .live_carriers()
+            .into_iter()
+            .filter(|c| c.observation.connection_id() != winner_id)
+            .map(|c| {
+                (
+                    c.observation.connection_id(),
+                    c.kind().to_serving_path_kind(),
+                )
+            })
+            .collect();
+        self.track_carrier(&winner.carrier);
         self.note_active_work_carrier(winner.carrier.kind());
         let installed = if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
@@ -2107,11 +2140,17 @@ impl PairingHttpClient {
                 }
             }
         };
-        self.record_transition(
-            shaman_protocol::ConnectivityTransitionKind::Connected,
-            Some(replaced_path),
-            shaman_protocol::RemoteDiagnosticReason::None,
-        );
+        for (old_id, old_path) in superseded {
+            self.record_event(
+                shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    shaman_protocol::ConnectivityTransitionKind::Replaced,
+                )
+                .with_connection_id(old_id)
+                .with_previous_path(Some(old_path))
+                .with_path(Some(replaced_path))
+                .with_replacement_connection_id(winner_id.clone()),
+            );
+        }
         installed
     }
 
@@ -4331,6 +4370,9 @@ pub struct CarrierObservation {
     /// coherent paths, used to reject delayed/out-of-order path updates (`#1279`).
     last_observed: StdMutex<Option<crate::CustomCarrierPaths>>,
     on_change: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    history_observer: StdMutex<Option<ConnectivityObserver>>,
+    established_recorded: AtomicBool,
+    closure_recorded: AtomicBool,
 }
 
 impl CarrierObservation {
@@ -4348,6 +4390,9 @@ impl CarrierObservation {
             custom: None,
             last_observed: StdMutex::new(None),
             on_change: StdMutex::new(None),
+            history_observer: StdMutex::new(None),
+            established_recorded: AtomicBool::new(false),
+            closure_recorded: AtomicBool::new(false),
         })
     }
 
@@ -4368,6 +4413,9 @@ impl CarrierObservation {
             custom: Some(Arc::downgrade(custom)),
             last_observed: StdMutex::new(None),
             on_change: StdMutex::new(None),
+            history_observer: StdMutex::new(None),
+            established_recorded: AtomicBool::new(false),
+            closure_recorded: AtomicBool::new(false),
         })
     }
 
@@ -4411,8 +4459,229 @@ impl CarrierObservation {
         format!("conn-out-{}", self.connection_id)
     }
 
+    pub(crate) fn custom_carrier(&self) -> Option<Arc<dyn CustomCarrier>> {
+        self.custom.as_ref().and_then(Weak::upgrade)
+    }
+
     pub fn attach_change_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
         *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
+    }
+
+    pub fn attach_history_observer(&self, observer: ConnectivityObserver) {
+        *self
+            .history_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(observer);
+    }
+
+    fn emit_history(&self, event: shaman_protocol::ConnectivityHistoryEvent) {
+        let observer = self
+            .history_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(event);
+        }
+    }
+
+    fn relay_carrier_for(
+        kind: shaman_protocol::ServingPathKind,
+        local_relay_udp: Option<bool>,
+    ) -> Option<shaman_protocol::RelayLegCarrier> {
+        match kind {
+            shaman_protocol::ServingPathKind::RelayHttp2WebSocket => {
+                Some(shaman_protocol::RelayLegCarrier::WebSocket)
+            }
+            shaman_protocol::ServingPathKind::RelayQuic => local_relay_udp.map(|udp| {
+                if udp {
+                    shaman_protocol::RelayLegCarrier::Udp
+                } else {
+                    shaman_protocol::RelayLegCarrier::WebSocket
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    /// Seeds initial path observation state and records the connection's
+    /// establishment event once (`#1281`).
+    pub fn record_established(&self) {
+        if self.established_recorded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (path_kind, carrier) = if let Some(custom) = self.custom_carrier() {
+            if let Some(obs) = custom.observed_paths() {
+                let kind = obs.primary_kind.to_serving_path_kind();
+                let carrier = Self::relay_carrier_for(kind, obs.primary_local_relay_udp);
+                let mut guard = self.last_observed.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(obs);
+                }
+                (kind, carrier)
+            } else {
+                let kind = custom.kind().to_serving_path_kind();
+                let carrier = Self::relay_carrier_for(kind, custom.local_relay_udp());
+                (kind, carrier)
+            }
+        } else {
+            let kind = self.initial_kind.to_serving_path_kind();
+            let carrier = Self::relay_carrier_for(kind, None);
+            (kind, carrier)
+        };
+        self.emit_history(
+            shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                shaman_protocol::ConnectivityTransitionKind::Connected,
+            )
+            .with_connection_id(self.connection_id())
+            .with_path(Some(path_kind))
+            .with_carrier(carrier),
+        );
+    }
+
+    /// Diffs the underlying carrier's current atomic path observation and
+    /// closure state against the last observed state, recording only
+    /// significant transitions (`PathChanged`, `CarrierChanged`, `BackupReady`,
+    /// `BackupLost`, `Disconnected`) while skipping identical or stale
+    /// observations (`#1281`).
+    pub fn sync_observed_paths(&self) {
+        use shaman_protocol::{ConnectivityHistoryEvent, ConnectivityTransitionKind};
+
+        let mut events: Vec<ConnectivityHistoryEvent> = Vec::new();
+        let conn_id = self.connection_id();
+        let mut last_known_path = self.initial_kind.to_serving_path_kind();
+
+        if let Some(custom) = self.custom_carrier()
+            && let Some(obs) = custom.observed_paths()
+        {
+            let mut guard = self.last_observed.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.clone();
+            match prev {
+                Some(ref prev) if obs.observation_seq < prev.observation_seq => {
+                    last_known_path = prev.primary_kind.to_serving_path_kind();
+                }
+                Some(ref prev) => {
+                    last_known_path = obs.primary_kind.to_serving_path_kind();
+                    let prev_kind = prev.primary_kind.to_serving_path_kind();
+                    let next_kind = obs.primary_kind.to_serving_path_kind();
+                    let prev_carrier =
+                        Self::relay_carrier_for(prev_kind, prev.primary_local_relay_udp);
+                    let next_carrier =
+                        Self::relay_carrier_for(next_kind, obs.primary_local_relay_udp);
+
+                    let primary_changed =
+                        prev_kind != next_kind || prev.primary_route_id != obs.primary_route_id;
+                    if primary_changed {
+                        events.push(
+                            ConnectivityHistoryEvent::outgoing(
+                                ConnectivityTransitionKind::PathChanged,
+                            )
+                            .with_connection_id(conn_id.clone())
+                            .with_previous_path(Some(prev_kind))
+                            .with_path(Some(next_kind))
+                            .with_carrier(next_carrier),
+                        );
+                    } else if prev_carrier != next_carrier && next_carrier.is_some() {
+                        events.push(
+                            ConnectivityHistoryEvent::outgoing(
+                                ConnectivityTransitionKind::CarrierChanged,
+                            )
+                            .with_connection_id(conn_id.clone())
+                            .with_path(Some(next_kind))
+                            .with_carrier(next_carrier),
+                        );
+                    }
+
+                    // Compare validated backups (excluding each snapshot's own primary).
+                    let prev_backups: Vec<_> = prev
+                        .validated_backups
+                        .iter()
+                        .filter(|b| Some(b.route_id) != prev.primary_route_id)
+                        .collect();
+                    let next_backups: Vec<_> = obs
+                        .validated_backups
+                        .iter()
+                        .filter(|b| Some(b.route_id) != obs.primary_route_id)
+                        .collect();
+
+                    for b in &next_backups {
+                        if !prev_backups.iter().any(|p| p.route_id == b.route_id) {
+                            let b_kind = b.kind.to_serving_path_kind();
+                            let b_carrier = Self::relay_carrier_for(b_kind, b.local_relay_udp);
+                            events.push(
+                                ConnectivityHistoryEvent::outgoing(
+                                    ConnectivityTransitionKind::BackupReady,
+                                )
+                                .with_connection_id(conn_id.clone())
+                                .with_path(Some(b_kind))
+                                .with_carrier(b_carrier),
+                            );
+                        }
+                    }
+                    for p in &prev_backups {
+                        let promoted = Some(p.route_id) == obs.primary_route_id;
+                        if !promoted && !next_backups.iter().any(|b| b.route_id == p.route_id) {
+                            let b_kind = p.kind.to_serving_path_kind();
+                            let b_carrier = Self::relay_carrier_for(b_kind, p.local_relay_udp);
+                            events.push(
+                                ConnectivityHistoryEvent::outgoing(
+                                    ConnectivityTransitionKind::BackupLost,
+                                )
+                                .with_connection_id(conn_id.clone())
+                                .with_path(Some(b_kind))
+                                .with_carrier(b_carrier),
+                            );
+                        }
+                    }
+
+                    *guard = Some(obs);
+                }
+                None => {
+                    last_known_path = obs.primary_kind.to_serving_path_kind();
+                    *guard = Some(obs);
+                }
+            }
+        } else if let Some(prev) = self
+            .last_observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            last_known_path = prev.primary_kind.to_serving_path_kind();
+        }
+
+        for event in events {
+            self.emit_history(event);
+        }
+
+        if self.is_closed() && !self.closure_recorded.swap(true, Ordering::AcqRel) {
+            self.emit_history(
+                ConnectivityHistoryEvent::outgoing(ConnectivityTransitionKind::Disconnected)
+                    .with_connection_id(conn_id)
+                    .with_path(Some(last_known_path)),
+            );
+        }
+    }
+
+    fn record_closure_if_needed(&self) {
+        if self.established_recorded.load(Ordering::Acquire)
+            && !self.closure_recorded.swap(true, Ordering::AcqRel)
+        {
+            let last_known_path = self
+                .last_observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|obs| obs.primary_kind.to_serving_path_kind())
+                .unwrap_or_else(|| self.initial_kind.to_serving_path_kind());
+            self.emit_history(
+                shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    shaman_protocol::ConnectivityTransitionKind::Disconnected,
+                )
+                .with_connection_id(self.connection_id())
+                .with_path(Some(last_known_path)),
+            );
+        }
     }
 
     fn notify(&self) {
@@ -4433,6 +4702,7 @@ impl CarrierObservation {
     pub fn release_body(&self) {
         let prev = self.active_bodies.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 && self.driver_closed.load(Ordering::Acquire) {
+            self.sync_observed_paths();
             self.notify();
         }
     }
@@ -4445,6 +4715,7 @@ impl CarrierObservation {
 
     pub fn mark_driver_closed(&self) {
         if !self.driver_closed.swap(true, Ordering::AcqRel) {
+            self.sync_observed_paths();
             self.notify();
         }
     }
@@ -4500,6 +4771,7 @@ impl CarrierObservation {
             ConnectionWorkState, LiveConnectionRecord, MissingConnectionEvidence, PathInstance,
             RelayLegCarrier, ServingPathKind,
         };
+        self.sync_observed_paths();
         if self.is_closed() {
             return None;
         }
@@ -4788,6 +5060,12 @@ impl CarrierObservation {
             subscriptions,
             missing_evidence,
         })
+    }
+}
+
+impl Drop for CarrierObservation {
+    fn drop(&mut self) {
+        self.record_closure_if_needed();
     }
 }
 
@@ -10409,5 +10687,380 @@ mod tests {
             Some(2_000),
             "primary body-frame progress must not alter backup validation age"
         );
+    }
+
+    #[tokio::test]
+    async fn history_records_independent_a_and_b_while_map_closed_replacement_and_retention_bounds()
+    {
+        use shaman_protocol::{
+            CONNECTIVITY_HISTORY_TTL, ConnectivityHistory, ConnectivityTransitionKind,
+            MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL, RelayLegCarrier,
+            ServingPathKind,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        struct HookableMultipathCarrier {
+            closed: AtomicBool,
+            paths: StdMutex<crate::CustomCarrierPaths>,
+            hook: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        }
+
+        impl HookableMultipathCarrier {
+            fn update_paths(&self, next: crate::CustomCarrierPaths) {
+                *self.paths.lock().unwrap() = next;
+                if let Some(hook) = self.hook.lock().unwrap().clone() {
+                    hook();
+                }
+            }
+
+            fn close_now(&self) {
+                self.closed.store(true, Ordering::Release);
+                if let Some(hook) = self.hook.lock().unwrap().clone() {
+                    hook();
+                }
+            }
+        }
+
+        impl CustomCarrier for HookableMultipathCarrier {
+            fn send(
+                &self,
+                _request: Request<RequestBody>,
+            ) -> BoxFuture<
+                'static,
+                std::result::Result<http::Response<BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                unreachable!("passive timeline test performs zero network sends")
+            }
+            fn is_closed(&self) -> bool {
+                self.closed.load(Ordering::Acquire)
+            }
+            fn give_up(&self) {
+                self.close_now();
+            }
+            fn observed_paths(&self) -> Option<crate::CustomCarrierPaths> {
+                Some(self.paths.lock().unwrap().clone())
+            }
+            fn set_observation_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+                *self.hook.lock().unwrap() = Some(hook);
+            }
+            fn kind(&self) -> CarrierKind {
+                self.paths.lock().unwrap().primary_kind
+            }
+        }
+
+        let clock_ms = Arc::new(AtomicU64::new(1_000));
+        let history = Arc::new(StdMutex::new(ConnectivityHistory::default()));
+        let history_for_observer = Arc::clone(&history);
+        let clock_for_observer = Arc::clone(&clock_ms);
+        let observer: ConnectivityObserver = Arc::new(move |event| {
+            let now = clock_for_observer.load(Ordering::Acquire);
+            history_for_observer
+                .lock()
+                .unwrap()
+                .record_event("Studio", event, now);
+        });
+
+        let pinned = IdentityMaterial::fresh();
+        let peer = IdentityMaterial::fresh();
+        let bus = crate::wsl::testing::VirtualWslBus::new(crate::VmId(uuid::Uuid::new_v4()));
+        let dialer = WayDialer {
+            proxies: DirectProxies::given("", ""),
+            relays: GivenRelays::default(),
+            wsl: bus.windows_transport(),
+            server: pinned.fingerprint(),
+            handshake_timeout: tokio::time::Duration::from_secs(5),
+            direct_head_start: tokio::time::Duration::from_millis(20),
+            direct_retry_interval: tokio::time::Duration::from_secs(5),
+            keepalive: TEST_KEEPALIVE,
+            direct_address_policy: DirectAddressPolicy::ALLOWING_LOOPBACK,
+            keepalive_pause: None,
+            direct_quic: DirectQuicConfig::default(),
+        };
+        let mut client = paired_http_client(pinned.fingerprint(), &peer, None, dialer).unwrap();
+        client.connectivity_observer = Some(observer);
+        let addr_a: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        // Map is CLOSED (nobody calls `live_connection_records()`).
+        // Establish independent connections A and B on the same remote.
+        let mock_a = Arc::new(HookableMultipathCarrier {
+            closed: AtomicBool::new(false),
+            paths: StdMutex::new(crate::CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: Some(1),
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: Vec::new(),
+                backup_evidence_complete: true,
+            }),
+            hook: StdMutex::new(None),
+        });
+        let mock_b = Arc::new(HookableMultipathCarrier {
+            closed: AtomicBool::new(false),
+            paths: StdMutex::new(crate::CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: Some(10),
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: Vec::new(),
+                backup_evidence_complete: true,
+            }),
+            hook: StdMutex::new(None),
+        });
+        let carrier_a = Carrier::from_custom(
+            mock_a.clone(),
+            AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        );
+        let carrier_b = Carrier::from_custom(
+            mock_b.clone(),
+            AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        );
+        let id_a = carrier_a.observation.connection_id();
+        let id_b = carrier_b.observation.connection_id();
+        client.track_carrier(&carrier_a);
+        client
+            .over(&Way::Direct(addr_a))
+            .install_standing(carrier_a);
+        clock_ms.store(2_000, Ordering::Release);
+        client.track_carrier(&carrier_b);
+        client
+            .over(&Way::Direct(addr_b))
+            .install_standing(carrier_b);
+
+        // While map is closed:
+        // 1. A gains validated relay backup (UDP), then promotes it, then switches carrier UDP -> WebSocket -> UDP.
+        // 2. Identical routine heartbeat update on A (same seq/state) must be excluded.
+        // 3. B independently gains and loses a backup without affecting A.
+        clock_ms.store(3_000, Ordering::Release);
+        mock_a.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 2,
+            primary_route_id: Some(1),
+            primary_kind: CarrierKind::Http3DirectQuic,
+            primary_local_relay_udp: None,
+            validated_backups: vec![crate::ObservedBackupPath {
+                route_id: 2,
+                kind: CarrierKind::Http3Relay,
+                local_relay_udp: Some(true),
+            }],
+            backup_evidence_complete: true,
+        });
+        clock_ms.store(4_000, Ordering::Release);
+        // Routine heartbeat / identical revalidation must NOT record an event.
+        mock_a.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 3,
+            primary_route_id: Some(1),
+            primary_kind: CarrierKind::Http3DirectQuic,
+            primary_local_relay_udp: None,
+            validated_backups: vec![crate::ObservedBackupPath {
+                route_id: 2,
+                kind: CarrierKind::Http3Relay,
+                local_relay_udp: Some(true),
+            }],
+            backup_evidence_complete: true,
+        });
+        clock_ms.store(5_000, Ordering::Release);
+        // Promote relay backup on A (PathChanged DirectQuic -> RelayQuic, not BackupLost).
+        mock_a.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 4,
+            primary_route_id: Some(2),
+            primary_kind: CarrierKind::Http3Relay,
+            primary_local_relay_udp: Some(true),
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        });
+        clock_ms.store(6_000, Ordering::Release);
+        // Carrier switch on A: UDP -> WebSocket -> UDP (reversal must NOT be hidden).
+        mock_a.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 5,
+            primary_route_id: Some(2),
+            primary_kind: CarrierKind::Http3Relay,
+            primary_local_relay_udp: Some(false),
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        });
+        clock_ms.store(7_000, Ordering::Release);
+        mock_a.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 6,
+            primary_route_id: Some(2),
+            primary_kind: CarrierKind::Http3Relay,
+            primary_local_relay_udp: Some(true),
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        });
+
+        // Independent changes on B while map is still closed.
+        clock_ms.store(8_000, Ordering::Release);
+        mock_b.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 2,
+            primary_route_id: Some(10),
+            primary_kind: CarrierKind::Http3DirectQuic,
+            primary_local_relay_udp: None,
+            validated_backups: vec![crate::ObservedBackupPath {
+                route_id: 11,
+                kind: CarrierKind::Http3Relay,
+                local_relay_udp: Some(true),
+            }],
+            backup_evidence_complete: true,
+        });
+        clock_ms.store(9_000, Ordering::Release);
+        mock_b.update_paths(crate::CustomCarrierPaths {
+            observation_seq: 3,
+            primary_route_id: Some(10),
+            primary_kind: CarrierKind::Http3DirectQuic,
+            primary_local_relay_udp: None,
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        });
+
+        // Reopen map and verify A's and B's independent histories were recorded while closed.
+        let entries_before_replace = history.lock().unwrap().entries_for_remote("Studio", 10_000);
+        let a_transitions: Vec<ConnectivityTransitionKind> = entries_before_replace
+            .iter()
+            .rev()
+            .filter(|e| e.connection_id.as_deref() == Some(id_a.as_str()))
+            .map(|e| e.transition)
+            .collect();
+        assert_eq!(
+            a_transitions,
+            vec![
+                ConnectivityTransitionKind::Connected,
+                ConnectivityTransitionKind::BackupReady,
+                ConnectivityTransitionKind::PathChanged,
+                ConnectivityTransitionKind::CarrierChanged,
+                ConnectivityTransitionKind::CarrierChanged,
+            ],
+            "A must record establishment, backup ready, handoff, and carrier reversal without routine heartbeats"
+        );
+        let b_transitions: Vec<ConnectivityTransitionKind> = entries_before_replace
+            .iter()
+            .rev()
+            .filter(|e| e.connection_id.as_deref() == Some(id_b.as_str()))
+            .map(|e| e.transition)
+            .collect();
+        assert_eq!(
+            b_transitions,
+            vec![
+                ConnectivityTransitionKind::Connected,
+                ConnectivityTransitionKind::BackupReady,
+                ConnectivityTransitionKind::BackupLost,
+            ],
+            "B must keep its own independent timeline"
+        );
+
+        // Replace A (and B) with fresh connection C via `install_replaced_winner`, then close A.
+        clock_ms.store(12_000, Ordering::Release);
+        let mock_c = Arc::new(HookableMultipathCarrier {
+            closed: AtomicBool::new(false),
+            paths: StdMutex::new(crate::CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: Some(20),
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: Vec::new(),
+                backup_evidence_complete: true,
+            }),
+            hook: StdMutex::new(None),
+        });
+        let carrier_c = Carrier::from_custom(
+            mock_c.clone(),
+            AuthenticatedServerConnection::for_test(pinned.identity().clone()),
+        );
+        let id_c = carrier_c.observation.connection_id();
+        let ip_way = shaman_protocol::StagedDirectWay::Ip(
+            shaman_protocol::DirectIpEndpoint::new(
+                addr_a,
+                None,
+                shaman_protocol::IpProvenance::Manual,
+                DirectAddressPolicy::ALLOWING_LOOPBACK,
+            )
+            .unwrap(),
+        );
+        client.install_replaced_winner(StagedDialWinner {
+            way: shaman_protocol::StagedWay::Direct(ip_way),
+            carrier: carrier_c,
+            resolved_address: Some(addr_a),
+            lan_candidate: None,
+        });
+        clock_ms.store(13_000, Ordering::Release);
+        mock_a.close_now();
+
+        let entries_after_replace = history.lock().unwrap().entries_for_remote("Studio", 15_000);
+        let replaced_a = entries_after_replace
+            .iter()
+            .find(|e| {
+                e.connection_id.as_deref() == Some(id_a.as_str())
+                    && e.transition == ConnectivityTransitionKind::Replaced
+            })
+            .expect("A records Replaced pointing to C");
+        assert_eq!(
+            replaced_a.replacement_connection_id.as_deref(),
+            Some(id_c.as_str())
+        );
+        assert!(
+            entries_after_replace.iter().any(|e| {
+                e.connection_id.as_deref() == Some(id_a.as_str())
+                    && e.transition == ConnectivityTransitionKind::Disconnected
+            }),
+            "A records Disconnected on closure"
+        );
+        assert!(
+            entries_after_replace.iter().any(|e| {
+                e.connection_id.as_deref() == Some(id_c.as_str())
+                    && e.transition == ConnectivityTransitionKind::Connected
+            }),
+            "C records its own Connected event"
+        );
+
+        // Verify all three retention bounds with injected clock (zero sleeps):
+        // 1. 32 events per remote.
+        let mut h = history.lock().unwrap();
+        for i in 0..40u64 {
+            let carrier = if i % 2 == 0 {
+                RelayLegCarrier::Udp
+            } else {
+                RelayLegCarrier::WebSocket
+            };
+            h.record_event(
+                "Studio",
+                shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    ConnectivityTransitionKind::CarrierChanged,
+                )
+                .with_connection_id(id_c.clone())
+                .with_path(Some(ServingPathKind::RelayQuic))
+                .with_carrier(Some(carrier)),
+                20_000 + i * 100,
+            );
+        }
+        assert_eq!(
+            h.entries_for_remote("Studio", 30_000).len(),
+            MAX_HISTORY_EVENTS_PER_REMOTE
+        );
+
+        // 2. 512 events total across remotes.
+        for r in 0..20u32 {
+            let remote = format!("remote-{r}");
+            for i in 0..32u64 {
+                let carrier = if i % 2 == 0 {
+                    RelayLegCarrier::Udp
+                } else {
+                    RelayLegCarrier::WebSocket
+                };
+                h.record_event(
+                    &remote,
+                    shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                        ConnectivityTransitionKind::CarrierChanged,
+                    )
+                    .with_connection_id(format!("conn-r{r}"))
+                    .with_path(Some(ServingPathKind::RelayQuic))
+                    .with_carrier(Some(carrier)),
+                    40_000 + u64::from(r) * 1_000 + i * 10,
+                );
+            }
+        }
+        assert_eq!(h.len(), MAX_HISTORY_EVENTS_TOTAL);
+
+        // 3. 15-minute TTL prunes all expired entries.
+        let after_15m = 100_000 + CONNECTIVITY_HISTORY_TTL.as_millis() as u64 + 1;
+        assert!(h.all_entries(after_15m).is_empty());
     }
 }

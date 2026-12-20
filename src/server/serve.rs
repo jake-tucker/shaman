@@ -90,11 +90,13 @@ fn assemble_local_connectivity_snapshot(
     connections.extend(state.serving.live_incoming_connections());
     connections.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
     let remotes = state.serving.redeemer().all_connectivity_snapshots();
+    let incoming_history = state.serving.incoming_peer_history_snapshots();
     LocalConnectivitySnapshot {
         server_epoch: state.local_connectivity_epoch,
         revision,
         connections,
         remotes,
+        incoming_history,
     }
 }
 

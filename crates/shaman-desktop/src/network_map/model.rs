@@ -21,13 +21,16 @@ use rune_kit::{
     EdgeStyle, GraphEdge, GraphNode, GraphNodeId, NodeGraphState, PortEndpoint, PortSide, PortSpec,
     PortTone, ViewportSnapshot,
 };
-use shaman_client_model::client::ClientModel;
-use shaman_client_model::network_topology::disclosed_edge_label;
+use shaman_client_model::{
+    client::ClientModel,
+    connectivity::{PresentedHistoryEvent, connection_timeline},
+    network_topology::disclosed_edge_label,
+};
 use shaman_protocol::{
     BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnectivity,
     DisclosedDirection, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
     LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant, Remote,
+    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant, RedactedHistoryEntry, Remote,
     RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
     ServingPathKind, SessionTimestamp, Way,
 };
@@ -284,6 +287,8 @@ pub(crate) struct OutgoingPairing {
     /// (`#1279`). Shown once at the pairing and never guessed onto individual
     /// connections.
     pub(crate) aggregate_backup: Option<ServingPathKind>,
+    /// Bounded redacted history for this outgoing pairing (`#1281`).
+    pub(crate) history: Vec<RedactedHistoryEntry>,
     pub(crate) is_selected_remote: bool,
 }
 
@@ -311,6 +316,8 @@ pub(crate) struct IncomingPairing {
     pub(crate) connectivity: IncomingConnectivity,
     pub(crate) access: AccessStanding,
     pub(crate) connections: Vec<LiveConnectionRecord>,
+    /// Bounded redacted history for this incoming pairing (`#1281`).
+    pub(crate) history: Vec<RedactedHistoryEntry>,
     pub(crate) paired_at: Option<SessionTimestamp>,
     pub(crate) last_seen_at: Option<SessionTimestamp>,
 }
@@ -770,6 +777,7 @@ pub(crate) struct LocalMachineNode {
 /// Bundled passive local evidence passed into [`NetworkMapSnapshot::from_parts`].
 pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) passive_connectivity: &'a HashMap<String, RemoteConnectivitySnapshot>,
+    pub(crate) incoming_history: &'a HashMap<String, Vec<RedactedHistoryEntry>>,
     pub(crate) live_connections: &'a [LiveConnectionRecord],
     pub(crate) passive_loaded: bool,
     pub(crate) standing: EvidenceStanding,
@@ -896,6 +904,7 @@ impl NetworkMapSnapshot {
                 });
                 let access = access_from_grant(remote.grant());
                 let saved_ways = remote.ways.iter().map(SavedWay::from_way).collect();
+                let history = passive.map(|p| p.history.clone()).unwrap_or_default();
                 outgoing.push(OutgoingPairing {
                     alias: remote.name.clone(),
                     fingerprint: fingerprint.clone(),
@@ -904,6 +913,7 @@ impl NetworkMapSnapshot {
                     saved_ways,
                     connections,
                     aggregate_backup,
+                    history,
                     is_selected_remote: remote_selected,
                 });
             }
@@ -929,6 +939,11 @@ impl NetworkMapSnapshot {
                     .collect();
                 let connectivity = incoming_connectivity(peer, &connections);
                 let access = access_from_grant(peer.grant.grant());
+                let history = evidence
+                    .incoming_history
+                    .get(&peer.id)
+                    .cloned()
+                    .unwrap_or_default();
                 incoming.push(IncomingPairing {
                     peer_id: peer.id.clone(),
                     name: peer.name.clone(),
@@ -936,6 +951,7 @@ impl NetworkMapSnapshot {
                     connectivity,
                     access,
                     connections,
+                    history,
                     paired_at: peer.paired_at,
                     last_seen_at: peer.last_seen_at,
                 });
@@ -1064,6 +1080,29 @@ impl NetworkMapSnapshot {
                 .iter()
                 .find(|c| c.connection_id == connection_id),
         }
+    }
+
+    /// Chronological bounded timeline for one inspected connection (live or
+    /// ended), including pairing-level local events while strictly excluding
+    /// other independent connections (`#1281`).
+    pub(crate) fn connection_history(
+        &self,
+        fingerprint: &str,
+        direction: ConnectionDirection,
+        pairing_key: &str,
+        connection_id: &str,
+    ) -> Vec<PresentedHistoryEvent> {
+        let raw = match direction {
+            ConnectionDirection::Outgoing => self
+                .outgoing(fingerprint, pairing_key)
+                .map(|p| p.history.as_slice())
+                .unwrap_or(&[]),
+            ConnectionDirection::Incoming => self
+                .incoming(fingerprint, pairing_key)
+                .map(|p| p.history.as_slice())
+                .unwrap_or(&[]),
+        };
+        connection_timeline(raw, connection_id)
     }
 
     pub(crate) fn live_connection_count(&self) -> usize {
@@ -1867,6 +1906,12 @@ pub(crate) struct NetworkMapWindow {
     /// Retained ended-connection details while the reader keeps an ended
     /// connection selected (`#1279`).
     pub(crate) ended_connection: Option<Box<EndedConnectionRecord>>,
+    /// Whether the "Recent changes" timeline section is expanded in the
+    /// connection inspector (`#1253`, `#1281`).
+    pub(crate) recent_changes_expanded: bool,
+    /// Selected event sequence inside "Recent changes" to explain in detail
+    /// while the graph stays live (`#1253`, `#1281`).
+    pub(crate) selected_history_sequence: Option<u64>,
 }
 
 impl Default for NetworkMapWindow {
@@ -1893,6 +1938,8 @@ impl Default for NetworkMapWindow {
             selected_group_was_inferred: false,
             last_selected_connection: None,
             ended_connection: None,
+            recent_changes_expanded: false,
+            selected_history_sequence: None,
         }
     }
 }
@@ -1973,6 +2020,8 @@ impl NetworkMapWindow {
                 _ => (Vec::new(), false),
             };
             self.ended_connection = None;
+            self.recent_changes_expanded = false;
+            self.selected_history_sequence = None;
             self.last_selected_connection = match &selection {
                 MapSelection::Connection {
                     fingerprint,
@@ -2008,6 +2057,25 @@ impl NetworkMapWindow {
 
     pub(crate) fn cancel_group_rename(&mut self) {
         self.group_rename = None;
+    }
+
+    pub(crate) fn toggle_recent_changes(&mut self) {
+        self.recent_changes_expanded = !self.recent_changes_expanded;
+        if !self.recent_changes_expanded {
+            self.selected_history_sequence = None;
+        }
+    }
+
+    /// Selects or toggles one event in the inspected connection's "Recent
+    /// changes" timeline without altering map selection or pausing the live
+    /// graph (`#1253`, `#1281`).
+    pub(crate) fn select_history_event(&mut self, sequence: u64) {
+        self.recent_changes_expanded = true;
+        if self.selected_history_sequence == Some(sequence) {
+            self.selected_history_sequence = None;
+        } else {
+            self.selected_history_sequence = Some(sequence);
+        }
     }
 
     pub(crate) fn set_presentation(
@@ -2347,6 +2415,19 @@ impl NetworkMapWindow {
                                 pairing_key: pairing_key.clone(),
                                 record: prev,
                             }));
+                            // Expand recent changes automatically on confirmed closure when
+                            // permitted history exists so the reader sees why it ended (#1253).
+                            if !snapshot
+                                .connection_history(
+                                    &fingerprint,
+                                    direction,
+                                    &pairing_key,
+                                    &connection_id,
+                                )
+                                .is_empty()
+                            {
+                                self.recent_changes_expanded = true;
+                            }
                             self.notice = Some("Connection ended.".to_owned());
                         }
                         if self
@@ -2412,6 +2493,24 @@ impl NetworkMapWindow {
                     self.notice =
                         Some("Selected remote relationship is no longer available.".to_owned());
                 }
+            }
+        }
+
+        if let Some(selected_seq) = self.selected_history_sequence {
+            let still_present = match &self.selection {
+                MapSelection::Connection {
+                    fingerprint,
+                    direction,
+                    pairing_key,
+                    connection_id,
+                } => snapshot
+                    .connection_history(fingerprint, *direction, pairing_key, connection_id)
+                    .iter()
+                    .any(|e| e.sequence == selected_seq),
+                _ => false,
+            };
+            if !still_present {
+                self.selected_history_sequence = None;
             }
         }
 

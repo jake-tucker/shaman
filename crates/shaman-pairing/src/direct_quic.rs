@@ -189,7 +189,6 @@ pub trait CustomCarrier: Send + Sync + 'static {
     fn observed_paths(&self) -> Option<CustomCarrierPaths> {
         None
     }
-
     /// Monotonic timestamp of the last actual transport response (ACK, HTTP
     /// response, or on-path response) on the primary path. Never refreshed by
     /// sending a probe (`#1280`).
@@ -203,6 +202,11 @@ pub trait CustomCarrier: Send + Sync + 'static {
     fn backup_observations(&self) -> Vec<CustomBackupObservation> {
         Vec::new()
     }
+
+    /// Registers a passive callback invoked whenever [`Self::observed_paths`]
+    /// or closure state changes, even when no map or SSE viewer is open
+    /// (`#1281`). Must never prolong the connection or trigger probes.
+    fn set_observation_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {
         false

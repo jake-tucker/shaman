@@ -876,3 +876,110 @@ async fn loopback_connectivity_passive_closed_one_and_two_viewers_and_non_frozen
     .await
     .expect("closing last session releases active subscription even while map viewers stay open");
 }
+
+#[tokio::test]
+async fn loopback_connectivity_history_records_changes_while_map_closed_and_clears_on_removal() {
+    use shaman::protocol::ConnectivityTransitionKind;
+
+    let pair = paired_servers_with_runtime("live-connections-history-closed", false, None).await;
+    let http = support::loopback_client();
+
+    // 1. Do NOT open any loopback connectivity SSE stream (map is closed).
+    //    Establish a real paired connection via a quiet subscription, then close it.
+    let sub = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open paired subscription while map is closed");
+    assert!(sub.status().is_success());
+
+    // Trigger an explicit local connectivity check while map is still closed.
+    let check_resp = http
+        .post(format!(
+            "{}/v1/pairing/remotes/workstation/health",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("run explicit check while map is closed");
+    assert!(check_resp.status().is_success());
+
+    // 2. Now open the map by fetching a loopback connectivity snapshot on both sides.
+    let connecting_admin = pair.connecting_client.administration();
+    let serving_admin = pair.serving_client.administration();
+    let connecting_snap = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch connecting snapshot after closed-map activity");
+    let remote_snap = connecting_snap
+        .remotes
+        .iter()
+        .find(|r| r.remote == "workstation")
+        .expect("workstation remote snapshot present");
+    assert!(
+        remote_snap
+            .history
+            .iter()
+            .any(|e| e.transition == ConnectivityTransitionKind::Connected
+                && e.connection_id.is_some()),
+        "outgoing connection establishment must be recorded while map was closed: {:?}",
+        remote_snap.history
+    );
+    assert!(
+        remote_snap.history.iter().any(|e| e.transition
+            == ConnectivityTransitionKind::CheckCompleted
+            && e.connection_id.is_none()),
+        "explicit local check completion must be recorded while map was closed: {:?}",
+        remote_snap.history
+    );
+    assert!(
+        !remote_snap.redacted_history_copy.contains("workstation")
+            && !remote_snap.redacted_history_copy.contains("127.0.0.1"),
+        "redacted history copy must exclude names and addresses: {}",
+        remote_snap.redacted_history_copy
+    );
+
+    let serving_snap = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch serving snapshot after closed-map activity");
+    assert!(
+        serving_snap.incoming_history.iter().any(|peer| {
+            peer.history.iter().any(|e| {
+                e.transition == ConnectivityTransitionKind::Connected && e.connection_id.is_some()
+            })
+        }),
+        "incoming connection establishment must be recorded while map was closed: {:?}",
+        serving_snap.incoming_history
+    );
+
+    // 3. Removing the outgoing remote clears its history immediately.
+    drop(sub);
+    let remove_resp = http
+        .delete(format!(
+            "{}/v1/pairing/remotes/workstation",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("remove workstation remote");
+    assert!(remove_resp.status().is_success());
+
+    let after_remove = connecting_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch connecting snapshot after removal");
+    assert!(
+        after_remove
+            .remotes
+            .iter()
+            .all(|r| r.remote != "workstation"),
+        "removed remote and its history must be cleared immediately"
+    );
+}

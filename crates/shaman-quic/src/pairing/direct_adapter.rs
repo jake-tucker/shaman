@@ -59,6 +59,8 @@ impl http_body::Body for H3BoxedBody {
     }
 }
 
+type ObservationHookSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 /// Multiplexed direct HTTP/3 carrier adapting [`H3PairingConnection`] to
 /// `shaman_pairing`'s transport-agnostic [`CustomCarrier`] seam.
 pub struct DirectH3Carrier {
@@ -78,6 +80,10 @@ pub struct DirectH3Carrier {
     /// multipath coordinator (updated only on handshake completion or HTTP/3
     /// response receipt, never on probe send).
     last_response_at: Arc<StdMutex<Option<std::time::Instant>>>,
+    /// Strictly passive callback notified when `observed_paths` changes or
+    /// closes so in-memory connection history records transitions even while
+    /// the network map is closed (`#1281`).
+    observation_hook: ObservationHookSlot,
 }
 
 impl DirectH3Carrier {
@@ -101,9 +107,11 @@ impl DirectH3Carrier {
     ) -> Arc<Self> {
         let (demand, rx) = tokio::sync::watch::channel(None);
         let (traversal_demand, upgrades) = tokio::sync::watch::channel(None);
+        let observation_hook: ObservationHookSlot = Arc::new(std::sync::Mutex::new(None));
         let mut viewing = tokio::task::JoinSet::new();
         if let Some(paths) = conn.paths() {
             let passive_demand = rx.clone();
+            let passive_hook = Arc::clone(&observation_hook);
             let mut observed_paths = paths.handle.observed_paths();
             viewing.spawn(crate::packet::follow_viewing(
                 paths.clone(),
@@ -113,14 +121,29 @@ impl DirectH3Carrier {
             ));
             // Strictly passive observer task: forwards atomic primary/backup
             // observation changes to the loopback connectivity change counter
-            // without waking `follow_viewing`'s standby/upgrade loop (`#1279`).
+            // and passive history hook without waking `follow_viewing`'s
+            // standby/upgrade loop (`#1279`, `#1281`).
             viewing.spawn(async move {
                 let _ = observed_paths.borrow_and_update();
                 while observed_paths.changed().await.is_ok() {
                     let _ = observed_paths.borrow_and_update();
+                    if let Some(hook) = passive_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                    {
+                        hook();
+                    }
                     if let Some(demand) = passive_demand.borrow().as_ref() {
                         demand.changes.send_modify(|n| *n = n.wrapping_add(1));
                     }
+                }
+                if let Some(hook) = passive_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    hook();
                 }
             });
         }
@@ -134,6 +157,7 @@ impl DirectH3Carrier {
             traversal: Default::default(),
             demand,
             last_response_at: Arc::new(StdMutex::new(Some(std::time::Instant::now()))),
+            observation_hook,
         })
     }
 
@@ -255,6 +279,13 @@ impl CustomCarrier for DirectH3Carrier {
     fn give_up(&self) {
         self.closed.store(true, Ordering::Release);
         self.conn.close(H3ErrorCode::H3_NO_ERROR, b"carrier closed");
+    }
+
+    fn set_observation_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .observation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     fn set_packet_demand(&self, demand: shaman_pairing::PacketDemand) {

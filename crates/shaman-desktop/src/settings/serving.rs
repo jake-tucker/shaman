@@ -24,8 +24,9 @@ use shaman_client_model::{
 };
 use shaman_protocol::{
     LiveConnectionRecord, LocalConnectivityHeartbeat, LocalConnectivitySnapshot,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Remote, RemoteConnectivitySnapshot,
-    RemoteHealth, RemoteStatus, ServingForwardingWarning, UdpBindStatus, UnreachableReason, Way,
+    LocalDiscoverySnapshot, LocalDiscoveryStanding, RedactedHistoryEntry, Remote,
+    RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus, ServingForwardingWarning,
+    UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
@@ -109,6 +110,9 @@ pub(crate) struct ServingView {
     /// Live per-connection observations (outbound and inbound, idle and
     /// draining) from the latest coherent loopback snapshot (`#1278`).
     live_connections: Vec<LiveConnectionRecord>,
+    /// Bounded redacted history snapshots for incoming peers, keyed by
+    /// `peer_id` (`#1281`).
+    incoming_history: HashMap<String, Vec<RedactedHistoryEntry>>,
     /// Latest applied coherent loopback connectivity revision (`#1278`).
     local_connectivity_revision: u64,
     /// Server lifetime epoch of the latest applied loopback connectivity
@@ -152,6 +156,7 @@ impl ServingView {
             latest_standing_request_id: self.latest_standing_request_id,
             latest_connectivity_request_id: self.latest_connectivity_request_id,
             live_connections: std::mem::take(&mut self.live_connections),
+            incoming_history: std::mem::take(&mut self.incoming_history),
             local_connectivity_revision: self.local_connectivity_revision,
             local_connectivity_epoch: self.local_connectivity_epoch,
             connectivity_received_at_clock: self.connectivity_received_at_clock,
@@ -177,6 +182,7 @@ impl ServingView {
         self.latest_standing_request_id = 0;
         self.latest_connectivity_request_id = 0;
         self.live_connections.clear();
+        self.incoming_history.clear();
         self.local_connectivity_revision = 0;
         self.local_connectivity_epoch = 0;
         self.connectivity_received_at_clock = None;
@@ -260,6 +266,11 @@ impl ServingView {
     /// Read-only view of the latest coherent live per-connection records (`#1278`).
     pub(crate) fn live_connections(&self) -> &[LiveConnectionRecord] {
         &self.live_connections
+    }
+
+    /// Read-only view of bounded redacted history for incoming peers (`#1281`).
+    pub(crate) fn incoming_history(&self) -> &HashMap<String, Vec<RedactedHistoryEntry>> {
+        &self.incoming_history
     }
     /// Whether passive loopback serving diagnostics have been received at least once.
     pub(crate) fn passive_diagnostics_loaded(&self) -> bool {
@@ -409,6 +420,13 @@ impl Window {
                 .serving
                 .connectivity
                 .insert(remote.remote.clone(), remote);
+        }
+        self.settings.serving.incoming_history.clear();
+        for peer in snapshot.incoming_history {
+            self.settings
+                .serving
+                .incoming_history
+                .insert(peer.peer_id, peer.history);
         }
         self.settings.serving.passive_diagnostics_loaded = true;
         self.reconcile_network_map();

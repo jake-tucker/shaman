@@ -58,6 +58,17 @@ pub(crate) const MAP_GROUP_RENAME_RESET_KEY: &str = "network-map-group-rename-re
 pub(crate) const MAP_COVERAGE_BANNER_KEY: &str = "network-map-coverage-banner";
 pub(crate) const MAP_LIST_COVERAGE_KEY: &str = "network-map-list-coverage";
 pub(crate) const MAP_LIST_DISCOVERED_KEY: &str = "network-map-list-discovered";
+pub(crate) const MAP_RECENT_CHANGES_TOGGLE_KEY: &str = "network-map-recent-changes-toggle";
+pub(crate) const MAP_RECENT_CHANGES_LIST_KEY: &str = "network-map-recent-changes-list";
+pub(crate) const MAP_HISTORY_DETAIL_KEY: &str = "network-map-history-detail";
+
+pub(crate) fn inspector_history_event_key(sequence: u64) -> String {
+    format!("network-map-history-event-{sequence}")
+}
+
+pub(crate) fn inspector_history_replacement_key(connection_id: &str) -> String {
+    format!("network-map-history-replacement-{connection_id}")
+}
 
 pub(crate) const DISCOVERY_UNCERTAINTY_SHORT: &str =
     "Local discovery only · does not establish physical LAN membership or active route";
@@ -2615,6 +2626,17 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     }
                 }
 
+                panel = panel.child(view_recent_changes_section(
+                    snapshot,
+                    map,
+                    target,
+                    fingerprint,
+                    *direction,
+                    pairing_key,
+                    &conn.connection_id,
+                    kit,
+                ));
+
                 let back_fp = fingerprint.clone();
                 let back_key = pairing_key.clone();
                 let back_dir = *direction;
@@ -2745,6 +2767,17 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         );
                     }
                 }
+
+                panel = panel.child(view_recent_changes_section(
+                    snapshot,
+                    map,
+                    target,
+                    fingerprint,
+                    *direction,
+                    pairing_key,
+                    &ended.record.connection_id,
+                    kit,
+                ));
 
                 let back_fp = fingerprint.clone();
                 let back_key = pairing_key.clone();
@@ -2896,6 +2929,147 @@ fn stale_stream_banner(kit: &Kit) -> El {
             .color(theme::role(kit, StatusRole::Warning))
             .wrap(),
         )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_recent_changes_section(
+    snapshot: &NetworkMapSnapshot,
+    map: &NetworkMapWindow,
+    target: &MapTarget,
+    fingerprint: &str,
+    direction: ConnectionDirection,
+    pairing_key: &str,
+    connection_id: &str,
+    kit: &Kit,
+) -> El {
+    let timeline = snapshot.connection_history(fingerprint, direction, pairing_key, connection_id);
+    let expanded = map.recent_changes_expanded;
+    let chevron = if expanded { "▾" } else { "▸" };
+    let toggle_label = if timeline.is_empty() {
+        format!("{chevron} Recent changes")
+    } else {
+        format!("{chevron} Recent changes ({})", timeline.len())
+    };
+    let toggle_target = target.clone();
+    let mut section = col().w_full().min_w(0.0).gap(6.0).pt(4.0).child(
+        Button::new(toggle_label)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                mutate_target(w, &toggle_target, tx, |m, _, _| {
+                    m.toggle_recent_changes();
+                });
+            })
+            .build(kit)
+            .key(MAP_RECENT_CHANGES_TOGGLE_KEY),
+    );
+
+    if !expanded {
+        return section;
+    }
+
+    if timeline.is_empty() {
+        section = section.child(muted_note(
+            shaman_protocol::EMPTY_CONNECTIVITY_HISTORY_MESSAGE,
+            kit,
+        ));
+        return section;
+    }
+
+    let mut list = col()
+        .key(MAP_RECENT_CHANGES_LIST_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    let mut selected_event = None;
+    for event in &timeline {
+        let is_selected = map.selected_history_sequence == Some(event.sequence);
+        if is_selected {
+            selected_event = Some(event);
+        }
+        let seq = event.sequence;
+        let row_target = target.clone();
+        let variant = if is_selected {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Ghost
+        };
+        list = list.child(
+            Button::new(event.summary.clone())
+                .variant(variant)
+                .control_size(ControlSize::Small)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    mutate_target(w, &row_target, tx, |m, _, _| {
+                        m.select_history_event(seq);
+                    });
+                })
+                .build(kit)
+                .key(inspector_history_event_key(event.sequence)),
+        );
+    }
+    section = section.child(list);
+
+    if let Some(event) = selected_event {
+        let mut detail = col()
+            .key(MAP_HISTORY_DETAIL_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .px(8.0)
+            .py(8.0)
+            .fill(kit.c.bg_base)
+            .border(1.0, kit.c.border_muted)
+            .radius(kit.radius.md)
+            .child(
+                text(format!("{} · {}", event.title, event.age))
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_base)
+                    .wrap(),
+            )
+            .child(
+                text(event.explanation.clone())
+                    .font(kit.ty.small)
+                    .color(kit.c.text_base)
+                    .wrap(),
+            )
+            .child(muted_note(
+                "Graph continues showing live connectivity.",
+                kit,
+            ));
+
+        if let Some(rep_id) = &event.replacement_connection_id
+            && snapshot
+                .connection(fingerprint, direction, pairing_key, rep_id)
+                .is_some()
+        {
+            let r_fp = fingerprint.to_owned();
+            let r_key = pairing_key.to_owned();
+            let r_id = rep_id.clone();
+            let r_target = target.clone();
+            detail = detail.child(
+                Button::new(format!("Inspect replacement {rep_id}"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |w: &mut Window, tx: &mut Tx| {
+                        let sel = MapSelection::Connection {
+                            fingerprint: r_fp.clone(),
+                            direction,
+                            pairing_key: r_key.clone(),
+                            connection_id: r_id.clone(),
+                        };
+                        mutate_target(w, &r_target, tx, |m, snap, _| {
+                            m.select(sel, snap);
+                        });
+                    })
+                    .build(kit)
+                    .key(inspector_history_replacement_key(rep_id)),
+            );
+        }
+
+        section = section.child(detail);
+    }
+
+    section
 }
 
 fn inspector_heading(title: &str, kit: &Kit) -> El {
