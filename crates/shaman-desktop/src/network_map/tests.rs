@@ -5211,6 +5211,7 @@ fn explicit_connectivity_check_outgoing_only_coalesces_and_never_becomes_live_pa
             connections: Vec::new(),
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
         w.pose_network_map(
             MapSelection::Outgoing {
@@ -5522,6 +5523,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
                 ..Default::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
         w.pose_network_map(
             MapSelection::Outgoing {
@@ -5554,6 +5556,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
                 ..Default::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -5587,6 +5590,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
                 ..Default::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -5606,6 +5610,7 @@ fn cached_explicit_check_invalidates_on_wake_roam_and_stale_stream_reports_unava
                 ..Default::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -5753,6 +5758,7 @@ fn copied_diagnostics_aligns_connection_slot_distinguishes_quic_loss_and_classif
                 ..Default::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
         w.pose_network_map(
             MapSelection::Connection {

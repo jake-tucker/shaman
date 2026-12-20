@@ -7599,6 +7599,7 @@ fn pose_network_map_evidence_inspector(w: &mut Window, revealed: bool) {
             ..RemoteConnectivitySnapshot::default()
         }],
         incoming_history: Vec::new(),
+        ..Default::default()
     });
 
     w.network_map.pose_network_details_revealed(revealed);

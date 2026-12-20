@@ -150,7 +150,7 @@ pub(crate) struct Window {
     /// the images in view.
     pub(crate) issues: Box<crate::issues::IssuesView>,
     /// What the window holds of the desktop network map (in-place and detached windows).
-    pub(crate) network_map: crate::network_map::NetworkMapHost,
+    pub(crate) network_map: Box<crate::network_map::NetworkMapHost>,
     /// What the window holds of the work on pull requests beside the shared model's state: its fields' text, the band's
     /// menu, and the plan of a git action on the screen.
     pub(crate) pr: Box<crate::pr::PrView>,
@@ -402,7 +402,7 @@ impl Window {
             settings: Box::default(),
             metrics: crate::metrics::MetricsView::default(),
             issues: Box::default(),
-            network_map: crate::network_map::NetworkMapHost::default(),
+            network_map: Box::default(),
             pr: Box::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
