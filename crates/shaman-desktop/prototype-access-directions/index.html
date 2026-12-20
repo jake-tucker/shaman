@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- Throwaway desktop Settings study. Does grouping by machine (A) or direction (B) make removal predictable? -->
+<!-- Throwaway desktop Settings study. Does grouping by machine (A), direction (B), or compact machine row (C) make removal predictable? -->
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -48,6 +48,35 @@ nav button:hover{background:#354259;color:white}
 nav span{min-width:120px;text-align:center}
 nav button:last-child{border-left:1px solid #56647a;border-radius:0 20px 20px 0}
 @media(max-width:650px){body{padding:4px 4px 72px}section,header{padding:10px}.label{width:43%}.buttons{margin-left:auto}.row{padding:9px}.row .buttons{width:100%;justify-content:flex-end}.status{min-width:110px}nav span{min-width:0}nav button{padding:6px}}
+
+table{width:100%;border-collapse:collapse;table-layout:fixed;text-align:left}
+th,td{padding:10px 12px;overflow-wrap:anywhere;vertical-align:middle}
+thead{background:var(--bg);font-size:13px}
+th{font-weight:600}
+tbody tr{border-top:1px solid var(--line)}
+tbody tr:hover,tbody tr:focus-within{background:var(--wash)}
+tbody code,td small{display:block;font-weight:normal}
+tbody th{width:25%}
+th:last-child,td:last-child{width:96px;text-align:right}
+th:first-child{width:25%}
+.pending{color:var(--accent)}
+.none{color:var(--muted)}
+.compact{display:none}
+dialog.manage{width:min(710px,96%);padding:16px}
+dialog.manage .row{margin-top:10px}
+dialog.manage .row p{margin:0}
+dialog.manage .row .buttons{margin:0 0 0 auto}
+@media(max-width:650px){
+ th,td{padding:9px 5px;font-size:13px}
+ th:last-child,td:last-child{width:43px}
+ .wide{display:none}.compact{display:inline}
+ td small{font-size:12px}
+ td button{padding:5px 6px}
+}
+@media(max-width:370px){th,td{font-size:12px;padding:8px 2px}td small{font-size:11px}th:first-child{width:22%}}
+td span small{display:inline}
+.embedded{padding-bottom:10px}
+.embedded nav{position:sticky;width:fit-content;margin:16px auto 0;left:auto;transform:none}
 </style>
 <main>
 <header><strong>Settings &nbsp; / &nbsp; Remote access</strong><small>Prototype · Sample data</small></header>
@@ -65,6 +94,7 @@ nav button:last-child{border-left:1px solid #56647a;border-radius:0 20px 20px 0}
 </nav>
 <dialog aria-labelledby="title"><div id="review"></div></dialog>
 <script>
+if(window.shaman)document.body.classList.add('embedded')
 const $=id=>document.getElementById(id)
 const dialog=document.querySelector('dialog')
 function samples(){return [
@@ -75,15 +105,17 @@ function samples(){return [
  {name:'Jake’s iPhone',id:'960f42',peer:'Operate',idle:true},
  {name:'archive',id:'a214b5',remote:'Observe'}
 ]}
-const copies={A:samples(),B:samples()}
-let v=new URLSearchParams(location.search).get('variant')==='B'?'B':'A'
+const copies={A:samples(),B:samples(),C:samples()}
+const variants=Object.keys(copies)
+const initial=new URLSearchParams(location.search).get('variant')
+let v=variants.includes(initial)?initial:'C'
 const nameOf=m=>m.name+' &nbsp;<code>'+m.id+'</code>'
 const direction=side=>side==='peer'?'Access to desk':'From desk'
 function row(m,side){
  const peer=side==='peer'
  const status=peer?(m.idle?'Disconnected':'Connected'):(m.offline?'Unreachable':'Reachable')
  const action=(key,text)=>'<button data-id="'+m.id+'" data-action="'+key+'" aria-label="'+text+' · '+m.name+' '+m.id+'">'+text+'</button>'
- const label=v==='A'?direction(side):nameOf(m)
+ const label=v==='B'?nameOf(m):v==='C'?(peer?m.name+' → desk':'Desk → '+m.name):direction(side)
  return '<div class="row"><div class="label">'+label+'</div><div class="status"><span class="'+
  (status==='Unreachable'?'warn':status==='Disconnected'?'':'ok')+'">'+status+'</span><p>'+
  (!peer&&m.offline?'Last known · ':'')+m[side]+'</p></div><div class="buttons">'+
@@ -104,33 +136,58 @@ function byDirection(data){
  items.map(m=>row(m,side)).join('')||'<div class="row">None</div>')
  }).join('')
 }
+function byRow(data){
+ function cell(m,side){
+  const peer=side==='peer'
+  if(!m[side])return !peer&&m.offer?'<span class="pending">Pair back offered</span><small>No access yet</small>':'<span class="none">Not paired</span>'
+  const status=peer?(m.idle?'Disconnected':'Connected'):(m.offline?'Unreachable':'Reachable')
+  const last=!peer&&m.offline
+  return '<span>'+m[side]+(last?' <small>(last known)</small>':'')+'</span><small class="'+
+   (last?'warn':peer&&m.idle?'':'ok')+'">'+status+'</small>'
+ }
+ return '<div class="group"><table aria-label="Paired machines"><thead><tr><th>Machine</th>'+
+  '<th><span class="wide">Desk → machine</span><span class="compact">From desk</span></th>'+
+  '<th><span class="wide">Machine → desk</span><span class="compact">To desk</span></th><th aria-label="Actions"></th></tr></thead><tbody>'+
+  data.map(m=>'<tr><th scope="row">'+m.name+'<code>'+m.id+'</code></th><td>'+cell(m,'remote')+'</td><td>'+cell(m,'peer')+
+   '</td><td><button data-id="'+m.id+'" data-action="manage" aria-label="Manage '+m.name+' '+m.id+'"><span class="wide">Manage</span><span class="compact">•••</span></button></td></tr>').join('')+'</tbody></table></div>'
+}
 function draw(message=''){
  const data=copies[v].filter(m=>m.peer||m.remote)
- $('list').innerHTML=(v==='A'?byMachine(data):byDirection(data))||'No pairings'
- $('variant').textContent=v==='A'?'A · By machine':'B · By direction'
+ $('list').innerHTML=(data.length?{A:byMachine,B:byDirection,C:byRow}[v](data):'')||'No pairings'
+ $('variant').textContent={A:'A · By machine',B:'B · By direction',C:'C · One row'}[v]
  $('notice').textContent=message
 }
-function flip(){
+function flip(step){
  if(dialog.open)return
- v=v==='A'?'B':'A'
+ v=variants[(variants.indexOf(v)+step+variants.length)%variants.length]
  if(!window.shaman)try{history.replaceState(null,'','?variant='+v)}catch{}
  draw()
  window.scrollTo(0,0)
 }
-$('next').onclick=$('prev').onclick=flip
+$('next').onclick=()=>flip(1)
+$('prev').onclick=()=>flip(-1)
 $('reset').onclick=()=>{copies[v]=samples();draw();window.scrollTo(0,0)}
 document.addEventListener('keydown',e=>{
- if(!e.altKey&&!e.metaKey&&!e.ctrlKey&&!e.target.closest('input,select,textarea,[contenteditable]')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();flip()}
+ if(!e.altKey&&!e.metaKey&&!e.ctrlKey&&!e.target.closest('input,select,textarea,[contenteditable]')&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();flip(e.key==='ArrowLeft'?-1:1)}
 })
 const grants={
  Observe:'Read sessions only. Approval posture up to Ask.',
  Operate:'Read and operate sessions, browse directories, read usage, and read and change GitHub. Approval posture up to Routine.',
  Paused:'No permissions. The pairing stays in place and any live connection stays open.'
 }
-$('list').onclick=e=>{
- const {id,action}=e.target.dataset
+$('list').onclick=$('review').onclick=e=>{
+ const {id,action}=e.target.closest('button')?.dataset||{}
  if(!id)return
  const m=copies[v].find(item=>item.id===id)
+ dialog.classList.toggle('manage',action==='manage')
+ if(action==='manage'){
+  $('review').innerHTML='<h2 id="title">Manage '+nameOf(m)+'</h2>'+
+   (m.remote?row(m,'remote'):'')+(m.peer?row(m,'peer'):'')+
+   '<div class="buttons"><button id="done" autofocus>Done</button></div>'
+  $('done').onclick=()=>dialog.close()
+  dialog.showModal()
+  return
+ }
  const edit=action==='edit', remote=action==='remote'
  const verb=edit?'Save access':remote?'Remove remote':'Remove peer'
  const title=edit?'What can '+m.name+' do on desk?':verb+' '+m.name+'?'
@@ -158,7 +215,8 @@ $('list').onclick=e=>{
  $('notice').focus()
  $('notice').scrollIntoView({block:'nearest'})
  }
- dialog.showModal()
+ if(dialog.open)$('cancel').focus()
+ else dialog.showModal()
 }
 draw()
 </script>
