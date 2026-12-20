@@ -1,5 +1,5 @@
 {
-  "protocol_version": 160,
+  "protocol_version": 161,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -5509,6 +5509,35 @@
         "detail_ref"
       ]
     },
+    "DisclosedConnectionRef": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "$ref": "#/$defs/DisclosedDirection",
+          "default": "unknown"
+        },
+        "peer_fingerprint": {
+          "type": "string"
+        },
+        "connection_id": {
+          "type": "string"
+        },
+        "detail_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "peer_fingerprint",
+        "connection_id",
+        "detail_ref"
+      ],
+      "x-always-written": [
+        "direction",
+        "peer_fingerprint",
+        "connection_id",
+        "detail_ref"
+      ]
+    },
     "DisclosedConnectionState": {
       "oneOf": [
         {
@@ -10938,6 +10967,12 @@
         },
         "delayed": {
           "type": "boolean"
+        },
+        "detail_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedConnectionRef"
+          }
         }
       },
       "required": [

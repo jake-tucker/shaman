@@ -69,23 +69,24 @@ use crate::{
         ConnectionDirection, ConnectionWorkState, DisclosedAddress, DisclosedAddressKind,
         DisclosedAddressSource, DisclosedBackupEvidence, DisclosedBackupPath,
         DisclosedBackupPathDetail, DisclosedBackupState, DisclosedConnection,
-        DisclosedConnectionDetail, DisclosedConnectionDetailRequest, DisclosedConnectionState,
-        DisclosedConnectivity, DisclosedDiagnosticReason, DisclosedDirection,
-        DisclosedHistoryEvent, DisclosedInterface, DisclosedInterfaceKind, DisclosedLatencyReading,
-        DisclosedLatencyState, DisclosedObservationKind, DisclosedOptionalObservation,
-        DisclosedPath, DisclosedPathDetail, DisclosedPathKind, DisclosedRelationship,
-        DisclosedRelayLegCarrier, DisclosedTransitionKind, LiveConnectionRecord,
-        LocalDiscoveryInterfaceKind, MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL,
-        NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH,
-        NETWORK_TOPOLOGY_DETAILS_SINCE, NETWORK_TOPOLOGY_EVENTS_PATH,
-        NETWORK_TOPOLOGY_HEARTBEAT_EVENT, NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE,
-        NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NETWORK_TOPOLOGY_WITHDRAWN_EVENT,
-        NetworkTopologyEvent, NetworkTopologyHeartbeat, NetworkTopologySnapshot,
-        NetworkTopologyWithdrawalReason, NetworkTopologyWithdrawn, PathLatencyReading,
-        PeerCapability, REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT,
-        REMOTE_NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH,
-        REMOTE_NETWORK_TOPOLOGY_PATH, REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, RedactedHistoryEntry,
-        Remote, RemoteConnectionDetailRequest, RemoteConnectionDetailResponse,
+        DisclosedConnectionDetail, DisclosedConnectionDetailRequest, DisclosedConnectionRef,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDiagnosticReason,
+        DisclosedDirection, DisclosedHistoryEvent, DisclosedInterface, DisclosedInterfaceKind,
+        DisclosedLatencyReading, DisclosedLatencyState, DisclosedObservationKind,
+        DisclosedOptionalObservation, DisclosedPath, DisclosedPathDetail, DisclosedPathKind,
+        DisclosedRelationship, DisclosedRelayLegCarrier, DisclosedTransitionKind,
+        LiveConnectionRecord, LocalDiscoveryInterfaceKind, MAX_HISTORY_EVENTS_PER_REMOTE,
+        MAX_HISTORY_EVENTS_TOTAL, NETWORK_TOPOLOGY_CHANGED_EVENT,
+        NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_DETAILS_SINCE,
+        NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT,
+        NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE, NETWORK_TOPOLOGY_PATH,
+        NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent,
+        NetworkTopologyHeartbeat, NetworkTopologySnapshot, NetworkTopologyWithdrawalReason,
+        NetworkTopologyWithdrawn, PathLatencyReading, PeerCapability,
+        REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT, REMOTE_NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH,
+        REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH, REMOTE_NETWORK_TOPOLOGY_PATH,
+        REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, RedactedHistoryEntry, Remote,
+        RemoteConnectionDetailRequest, RemoteConnectionDetailResponse,
         RemoteConnectionDetailStatus, RemoteNetworkTopologySnapshot, RemoteStatus,
         RemoteTopologyReport, ReporterCoverage, ReporterCoverageState, SessionErrorCode,
         TopologyUpdatePriority, Way, classify_topology_change, has_latency_refresh_delta,
@@ -351,7 +352,17 @@ struct DetailRefEntry {
     peer_fingerprint: String,
     local_connection_id: String,
     disclosed_connection_id: String,
+    /// Map of `local_path_id -> disclosed_path_id` from this subscription's
+    /// translator so revealed primary and backup details carry the exact same
+    /// subscription-scoped `path_id`s as the SSE stream (`#1298`).
+    path_ids: HashMap<String, String>,
     expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct LiveSubscriptionConn {
+    disclosed_connection_id: String,
+    path_ids: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -359,6 +370,9 @@ struct DetailRefRegistryInner {
     active_subscriptions: HashSet<String>,
     refs_by_token: HashMap<String, DetailRefEntry>,
     token_by_sub_conn: HashMap<SubConnKey, String>,
+    /// Live disclosed connections per active subscription, used to renew
+    /// temporary references on heartbeats without advancing `seq` (`#1298`).
+    live_conns_by_sub_conn: HashMap<SubConnKey, LiveSubscriptionConn>,
 }
 
 /// Process-wide reporter registry of temporary opaque references issued on
@@ -401,6 +415,9 @@ impl SubscriptionDetailRefGuard {
         guard
             .token_by_sub_conn
             .retain(|(sub_id, _, _, _), _| sub_id != &self.subscription_id);
+        guard
+            .live_conns_by_sub_conn
+            .retain(|(sub_id, _, _, _), _| sub_id != &self.subscription_id);
     }
 
     fn ref_for_connection(
@@ -409,15 +426,16 @@ impl SubscriptionDetailRefGuard {
         peer_fingerprint: &str,
         local_connection_id: &str,
         disclosed_connection_id: &str,
+        path_ids: HashMap<String, String>,
         now: Instant,
-    ) -> String {
+    ) -> Option<String> {
         let mut guard = self
             .registry
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !guard.active_subscriptions.contains(&self.subscription_id) {
-            return String::new();
+            return None;
         }
         let key = (
             self.subscription_id.clone(),
@@ -425,11 +443,19 @@ impl SubscriptionDetailRefGuard {
             peer_fingerprint.to_owned(),
             local_connection_id.to_owned(),
         );
+        guard.live_conns_by_sub_conn.insert(
+            key.clone(),
+            LiveSubscriptionConn {
+                disclosed_connection_id: disclosed_connection_id.to_owned(),
+                path_ids: path_ids.clone(),
+            },
+        );
         if let Some(existing_token) = guard.token_by_sub_conn.get(&key).cloned()
-            && let Some(entry) = guard.refs_by_token.get(&existing_token)
+            && let Some(entry) = guard.refs_by_token.get_mut(&existing_token)
             && now < entry.expires_at
         {
-            return existing_token;
+            entry.path_ids = path_ids;
+            return Some(existing_token);
         }
         let token = format!("dref-{}", uuid::Uuid::new_v4().simple());
         let entry = DetailRefEntry {
@@ -439,13 +465,92 @@ impl SubscriptionDetailRefGuard {
             peer_fingerprint: peer_fingerprint.to_owned(),
             local_connection_id: local_connection_id.to_owned(),
             disclosed_connection_id: disclosed_connection_id.to_owned(),
+            path_ids,
             expires_at: now + self.ttl,
         };
         if let Some(old) = guard.token_by_sub_conn.insert(key, token.clone()) {
             guard.refs_by_token.remove(&old);
         }
         guard.refs_by_token.insert(token.clone(), entry);
-        token
+        Some(token)
+    }
+
+    /// Renews temporary opaque references for still-live connections on this
+    /// active subscription whenever their current token is missing (e.g.
+    /// consumed by a failed/timed-out reveal) or past half its TTL (`#1298`).
+    ///
+    /// Keeps any still-unexpired previous token valid until its own `expires_at`
+    /// so an in-flight reveal does not race with renewal, while expired tokens
+    /// remain strictly rejected.
+    fn renew_live_refs(&self, now: Instant) -> Vec<DisclosedConnectionRef> {
+        let mut guard = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.active_subscriptions.contains(&self.subscription_id) {
+            return Vec::new();
+        }
+        // Purge already-expired tokens opportunistically.
+        guard
+            .refs_by_token
+            .retain(|_, entry| now < entry.expires_at);
+
+        let renew_margin = self.ttl / 2;
+        let live_entries: Vec<(SubConnKey, LiveSubscriptionConn)> = guard
+            .live_conns_by_sub_conn
+            .iter()
+            .filter(|((sub_id, _, _, _), _)| sub_id == &self.subscription_id)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let mut renewed = Vec::new();
+        for (key, live_conn) in live_entries {
+            let needs_renewal = match guard
+                .token_by_sub_conn
+                .get(&key)
+                .and_then(|t| guard.refs_by_token.get(t))
+            {
+                Some(entry) => {
+                    let renew_at = entry
+                        .expires_at
+                        .checked_sub(renew_margin)
+                        .unwrap_or(entry.expires_at);
+                    now >= renew_at
+                }
+                None => true,
+            };
+            if !needs_renewal {
+                continue;
+            }
+            let token = format!("dref-{}", uuid::Uuid::new_v4().simple());
+            let (_, direction, peer_fingerprint, local_connection_id) = key.clone();
+            let entry = DetailRefEntry {
+                viewer_fingerprint: self.viewer_fingerprint.clone(),
+                subscription_id: self.subscription_id.clone(),
+                direction,
+                peer_fingerprint: peer_fingerprint.clone(),
+                local_connection_id,
+                disclosed_connection_id: live_conn.disclosed_connection_id.clone(),
+                path_ids: live_conn.path_ids,
+                expires_at: now + self.ttl,
+            };
+            guard.token_by_sub_conn.insert(key, token.clone());
+            guard.refs_by_token.insert(token.clone(), entry);
+            renewed.push(DisclosedConnectionRef {
+                direction,
+                peer_fingerprint,
+                connection_id: live_conn.disclosed_connection_id,
+                detail_ref: token,
+            });
+        }
+        renewed.sort_by(|a, b| {
+            a.direction
+                .cmp(&b.direction)
+                .then_with(|| a.peer_fingerprint.cmp(&b.peer_fingerprint))
+                .then_with(|| a.connection_id.cmp(&b.connection_id))
+        });
+        renewed
     }
 
     /// Prunes any references for this subscription whose connection is no
@@ -469,6 +574,12 @@ impl SubscriptionDetailRefGuard {
                     removed_tokens.push(token.clone());
                 }
                 keep
+            });
+        guard
+            .live_conns_by_sub_conn
+            .retain(|(sub_id, dir, peer_fp, local_conn_id), _| {
+                sub_id != &self.subscription_id
+                    || live_keys.contains(&(*dir, peer_fp.clone(), local_conn_id.clone()))
             });
         for token in removed_tokens {
             guard.refs_by_token.remove(&token);
@@ -505,9 +616,10 @@ impl TopologyDetailRefRegistry {
         }
     }
 
-    /// Atomically consumes `token` if and only if it belongs to an active
-    /// subscription, matches `viewer_fingerprint`, and has not expired.
-    /// Replaying a consumed token always returns `None`.
+    /// Atomically removes `token` on any lookup attempt (so wrong-viewer,
+    /// expired, or closed-subscription attempts also burn the token and cannot
+    /// be replayed) and returns the entry only if the subscription is still
+    /// active, `viewer_fingerprint` matches, and `now < expires_at`.
     fn redeem(
         &self,
         token: &str,
@@ -568,6 +680,11 @@ impl TopologyDetailRefRegistry {
             peer_fingerprint: entry.peer_fingerprint.clone(),
             local_connection_id: entry.local_connection_id.clone(),
             disclosed_connection_id: entry.disclosed_connection_id.clone(),
+            path_ids: guard
+                .live_conns_by_sub_conn
+                .get(&key)
+                .map(|live| live.path_ids.clone())
+                .unwrap_or_else(|| entry.path_ids.clone()),
             expires_at: now + ttl,
         };
         if let Some(old) = guard.token_by_sub_conn.insert(key, token.clone()) {
@@ -602,7 +719,9 @@ fn disclosed_latency(reading: PathLatencyReading) -> (DisclosedLatencyState, Opt
         PathLatencyReading::Measured { smoothed_ms, .. } => {
             (DisclosedLatencyState::Measured, Some(smoothed_ms))
         }
-        PathLatencyReading::AwaitingMeasurement => (DisclosedLatencyState::AwaitingMeasurement, None),
+        PathLatencyReading::AwaitingMeasurement => {
+            (DisclosedLatencyState::AwaitingMeasurement, None)
+        }
         PathLatencyReading::Unavailable => (DisclosedLatencyState::Unavailable, None),
     }
 }
@@ -869,16 +988,21 @@ fn build_filtered_topology_snapshot_with_translator(
                         peer_fingerprint.clone(),
                         raw.connection_id.clone(),
                     ));
-                    let token = guard.ref_for_connection(
+                    let mut path_ids = HashMap::new();
+                    if let Some(p) = &raw.primary {
+                        path_ids.insert(p.path_id.clone(), translator.translate_path(&p.path_id));
+                    }
+                    for b in &raw.backups {
+                        path_ids.insert(b.path_id.clone(), translator.translate_path(&b.path_id));
+                    }
+                    conn.detail_ref = guard.ref_for_connection(
                         DisclosedDirection::Outgoing,
                         &peer_fingerprint,
                         &raw.connection_id,
                         &conn.connection_id,
+                        path_ids,
                         now,
                     );
-                    if !token.is_empty() {
-                        conn.detail_ref = Some(token);
-                    }
                 }
                 connections.push(conn);
             }
@@ -949,16 +1073,21 @@ fn build_filtered_topology_snapshot_with_translator(
                         peer_fingerprint.clone(),
                         raw.connection_id.clone(),
                     ));
-                    let token = guard.ref_for_connection(
+                    let mut path_ids = HashMap::new();
+                    if let Some(p) = &raw.primary {
+                        path_ids.insert(p.path_id.clone(), translator.translate_path(&p.path_id));
+                    }
+                    for b in &raw.backups {
+                        path_ids.insert(b.path_id.clone(), translator.translate_path(&b.path_id));
+                    }
+                    conn.detail_ref = guard.ref_for_connection(
                         DisclosedDirection::Incoming,
                         &peer_fingerprint,
                         &raw.connection_id,
                         &conn.connection_id,
+                        path_ids,
                         now,
                     );
-                    if !token.is_empty() {
-                        conn.detail_ref = Some(token);
-                    }
                 }
                 connections.push(conn);
             }
@@ -1141,8 +1270,13 @@ async fn network_topology_connection_details(
 
     let primary = record.primary.as_ref().map(|p| {
         let (latency_state, latency_ms) = disclosed_latency(p.latency);
+        let path_id = entry
+            .path_ids
+            .get(&p.path_id)
+            .cloned()
+            .unwrap_or_else(|| "primary".to_owned());
         DisclosedPathDetail {
-            path_id: "primary".to_owned(),
+            path_id,
             kind: DisclosedPathKind::from(p.kind),
             reporter_leg_carrier: p.this_device_carrier.map(DisclosedRelayLegCarrier::from),
             peer_leg_carrier: p.remote_carrier.map(DisclosedRelayLegCarrier::from),
@@ -1155,13 +1289,18 @@ async fn network_topology_connection_details(
     let mut sorted_backups: Vec<&crate::protocol::BackupPathObservation> =
         record.backups.iter().collect();
     sorted_backups.sort_by(|a, b| a.path_id.cmp(&b.path_id));
-    let backups: Vec<DisclosedBackupPathDetail> = sorted_backups
+    let mut backups: Vec<DisclosedBackupPathDetail> = sorted_backups
         .into_iter()
         .enumerate()
         .map(|(idx, b)| {
             let (latency_state, latency_ms) = disclosed_latency(b.latency);
+            let path_id = entry
+                .path_ids
+                .get(&b.path_id)
+                .cloned()
+                .unwrap_or_else(|| format!("backup-{}", idx + 1));
             DisclosedBackupPathDetail {
-                path_id: format!("backup-{}", idx + 1),
+                path_id,
                 kind: DisclosedPathKind::from(b.kind),
                 reporter_leg_carrier: b.this_device_carrier.map(DisclosedRelayLegCarrier::from),
                 peer_leg_carrier: b.remote_carrier.map(DisclosedRelayLegCarrier::from),
@@ -1172,6 +1311,7 @@ async fn network_topology_connection_details(
             }
         })
         .collect();
+    backups.sort_by(|a, b| a.path_id.cmp(&b.path_id));
 
     // Available addresses (kept strictly separate from live paths; never includes
     // credentials, tokens, or grants).
@@ -1226,24 +1366,22 @@ async fn network_topology_connection_details(
             .iter()
             .any(|a| a.fingerprint == entry.peer_fingerprint)
         {
-            let mut detail_parts = Vec::new();
-            if let Some(desc) = &group.interface_description
-                && !desc.trim().is_empty()
-                && !desc.eq_ignore_ascii_case(&group.interface_name)
-            {
-                detail_parts.push(desc.trim().to_owned());
-            }
-            if let Some(wifi) = &group.wifi_name
-                && !wifi.trim().is_empty()
-            {
-                detail_parts.push(format!("Wi-Fi: {}", wifi.trim()));
-            }
+            // Omit Wi-Fi SSIDs (`group.wifi_name`) from the Pairing wire so
+            // location-identifying network names are never disclosed (`#1298`).
+            let detail = group
+                .interface_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|desc| {
+                    !desc.is_empty() && !desc.eq_ignore_ascii_case(&group.interface_name)
+                })
+                .map(str::to_owned);
             interfaces.push(DisclosedInterface {
                 interface_name: (!group.interface_name.is_empty())
                     .then(|| group.interface_name.clone()),
                 interface_index: Some(group.interface_index),
                 kind: disclosed_interface_kind(group.interface_kind),
-                detail: (!detail_parts.is_empty()).then(|| detail_parts.join(" · ")),
+                detail,
             });
         }
     }
@@ -1496,10 +1634,13 @@ async fn network_topology_events(State(state): State<AppState>, headers: HeaderM
                         }
                         return None;
                     }
-                    s.next_heartbeat_at = Instant::now() + s.heartbeat_interval;
+                    let now = Instant::now();
+                    s.next_heartbeat_at = now + s.heartbeat_interval;
+                    let detail_refs = s.detail_ref_guard.renew_live_refs(now);
                     let payload = NetworkTopologyHeartbeat {
                         seq: s.seq,
                         delayed: s.pending_flush_at.is_some(),
+                        detail_refs,
                     };
                     if let Ok(json) = serde_json::to_string(&payload) {
                         let event = Event::default()
@@ -2059,6 +2200,7 @@ enum WorkerMessage {
         reporter_fingerprint: String,
         generation: u64,
         delayed: bool,
+        detail_refs: Vec<DisclosedConnectionRef>,
         wire_bytes: usize,
     },
     GapDetected {
@@ -2532,15 +2674,37 @@ impl RemoteTopologyAggregator {
             entry.refs.retain(|k, _| live_connections.contains(k));
         }
         for (key, token) in incoming_refs {
-            // Only populate if this connection doesn't already have an active
-            // token (e.g. a fresh `next_detail_ref` issued after reveal).
-            if !same_gen || !entry.live_connections.contains(&key) {
-                entry.refs.insert(key, token);
-            } else {
-                entry.refs.entry(key).or_insert(token);
-            }
+            // Always replace with the latest token from the reporter so an
+            // expired local token never shadows a fresh one (`#1298`).
+            entry.refs.insert(key, token);
         }
         entry.live_connections = live_connections;
+    }
+
+    /// Applies rotated temporary detail references delivered on a reporting
+    /// heartbeat for an active, non-stale subscription generation (`#1298`).
+    fn apply_heartbeat_refs(
+        &self,
+        fp: &str,
+        generation: u64,
+        detail_refs: Vec<DisclosedConnectionRef>,
+    ) {
+        if detail_refs.is_empty() {
+            return;
+        }
+        let mut store = self.live_refs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = store.by_reporter.get_mut(fp) else {
+            return;
+        };
+        if entry.generation != generation || entry.stale {
+            return;
+        }
+        for item in detail_refs {
+            let key = (item.direction, item.peer_fingerprint, item.connection_id);
+            if entry.live_connections.contains(&key) {
+                entry.refs.insert(key, item.detail_ref);
+            }
+        }
     }
 
     fn sync_live_refs_coverage(&self, servers: &[DistinctOutgoingServer]) {
@@ -2758,6 +2922,7 @@ impl RemoteTopologyAggregator {
                                         reporter_fingerprint: fp.clone(),
                                         generation,
                                         delayed: heartbeat.delayed,
+                                        detail_refs: heartbeat.detail_refs,
                                         wire_bytes,
                                     })
                                     .is_err()
@@ -3112,6 +3277,7 @@ impl RemoteTopologyAggregator {
                 reporter_fingerprint,
                 generation,
                 delayed,
+                detail_refs,
                 wire_bytes,
             } => {
                 let active_gen = self.workers.get(&reporter_fingerprint)?.generation;
@@ -3155,6 +3321,7 @@ impl RemoteTopologyAggregator {
                         changed = true;
                     }
                 }
+                self.apply_heartbeat_refs(&reporter_fingerprint, generation, detail_refs);
                 if !changed {
                     return None;
                 }
@@ -3995,13 +4162,16 @@ mod tests {
         let ttl = Duration::from_secs(30);
 
         let guard = reg.open_subscription(Some("viewer-a".to_owned()), ttl);
-        let token = guard.ref_for_connection(
-            DisclosedDirection::Outgoing,
-            "peer-nas",
-            "local-conn-1",
-            "c1",
-            start,
-        );
+        let token = guard
+            .ref_for_connection(
+                DisclosedDirection::Outgoing,
+                "peer-nas",
+                "local-conn-1",
+                "c1",
+                HashMap::new(),
+                start,
+            )
+            .expect("active subscription mints ref");
         assert!(token.starts_with("dref-"));
         assert!(!token.contains("local-conn-1"));
 
@@ -4018,13 +4188,16 @@ mod tests {
         assert!(reg.redeem(&token, Some("viewer-a"), start).is_none());
 
         // Mint fresh token for legitimate viewer; redeem once succeeds, replay fails.
-        let token2 = guard.ref_for_connection(
-            DisclosedDirection::Outgoing,
-            "peer-nas",
-            "local-conn-1",
-            "c1",
-            start,
-        );
+        let token2 = guard
+            .ref_for_connection(
+                DisclosedDirection::Outgoing,
+                "peer-nas",
+                "local-conn-1",
+                "c1",
+                HashMap::new(),
+                start,
+            )
+            .expect("fresh ref minted");
         let entry = reg
             .redeem(&token2, Some("viewer-a"), start)
             .expect("valid viewer redeems once");
@@ -4035,14 +4208,57 @@ mod tests {
             "replayed reference must be rejected"
         );
 
-        // Expired reference is rejected.
-        let token3 = guard.ref_for_connection(
-            DisclosedDirection::Outgoing,
-            "peer-nas",
-            "local-conn-1",
-            "c1",
-            start,
+        // Renewing after a consumed/missing token mints a fresh reference on heartbeat.
+        let renewed_after_consume = guard.renew_live_refs(start + Duration::from_secs(1));
+        assert_eq!(renewed_after_consume.len(), 1);
+        assert_eq!(renewed_after_consume[0].connection_id, "c1");
+        let renewed_token = renewed_after_consume[0].detail_ref.clone();
+        assert_ne!(renewed_token, token2);
+
+        // Before half-TTL, renew_live_refs does not churn tokens unnecessarily.
+        assert!(
+            guard
+                .renew_live_refs(start + Duration::from_secs(5))
+                .is_empty()
         );
+
+        // Past half-TTL, renew_live_refs rotates to a fresh token while keeping
+        // the prior token valid until its own expiry (no in-flight race), and
+        // after the prior token's TTL passes the prior token is strictly rejected.
+        let rotated = guard.renew_live_refs(start + Duration::from_secs(20));
+        assert_eq!(rotated.len(), 1);
+        let rotated_token = rotated[0].detail_ref.clone();
+        assert_ne!(rotated_token, renewed_token);
+        assert!(
+            reg.redeem(
+                &renewed_token,
+                Some("viewer-a"),
+                start + Duration::from_secs(35)
+            )
+            .is_none(),
+            "expired previous token must still be rejected after renewal"
+        );
+        assert!(
+            reg.redeem(
+                &rotated_token,
+                Some("viewer-a"),
+                start + Duration::from_secs(35)
+            )
+            .is_some(),
+            "renewed token remains valid past the original token's TTL"
+        );
+
+        // Expired reference is rejected.
+        let token3 = guard
+            .ref_for_connection(
+                DisclosedDirection::Outgoing,
+                "peer-nas",
+                "local-conn-1",
+                "c1",
+                HashMap::new(),
+                start,
+            )
+            .expect("ref minted");
         assert!(
             reg.redeem(
                 &token3,
@@ -4054,13 +4270,16 @@ mod tests {
         );
 
         // Replacement / withdrawal invalidates old connection's reference immediately.
-        let token4 = guard.ref_for_connection(
-            DisclosedDirection::Outgoing,
-            "peer-nas",
-            "local-conn-1",
-            "c1",
-            start,
-        );
+        let token4 = guard
+            .ref_for_connection(
+                DisclosedDirection::Outgoing,
+                "peer-nas",
+                "local-conn-1",
+                "c1",
+                HashMap::new(),
+                start,
+            )
+            .expect("ref minted");
         let mut live = HashSet::new();
         live.insert((
             DisclosedDirection::Outgoing,
@@ -4074,13 +4293,16 @@ mod tests {
         );
 
         // Dropping subscription guard invalidates all active references.
-        let token5 = guard.ref_for_connection(
-            DisclosedDirection::Outgoing,
-            "peer-nas",
-            "local-conn-2",
-            "c2",
-            start,
-        );
+        let token5 = guard
+            .ref_for_connection(
+                DisclosedDirection::Outgoing,
+                "peer-nas",
+                "local-conn-2",
+                "c2",
+                HashMap::new(),
+                start,
+            )
+            .expect("ref minted");
         drop(guard);
         assert!(
             reg.redeem(&token5, Some("viewer-a"), start).is_none(),

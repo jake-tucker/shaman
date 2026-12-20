@@ -1009,13 +1009,29 @@ pub struct NetworkTopologyEvent {
     pub delayed: bool,
 }
 
+/// Refreshed temporary opaque connection detail reference carried on
+/// [`NetworkTopologyHeartbeat`] for an already-disclosed live connection on an
+/// active subscription (`PROTOCOL_VERSION >= 159`, `#1298`). Renewing
+/// references on heartbeats keeps reveal working past the 60 s reference TTL on
+/// quiet connections without advancing `seq` or refreshing path ages.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedConnectionRef {
+    #[serde(default)]
+    pub direction: DisclosedDirection,
+    pub peer_fingerprint: String,
+    pub connection_id: String,
+    pub detail_ref: String,
+}
+
 /// Reporting delivery heartbeat emitted on `GET /v1/network/topology/events`
 /// every 10 s (crosses the Pairing wire; `#1296`).
 ///
 /// Confirms delivery continuity only and carries the latest emitted `seq` so
 /// viewers can detect gaps immediately without refreshing any path validation
-/// or peer response ages.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+/// or peer response ages. May also carry rotated temporary `detail_refs` for
+/// live disclosed connections (`#1298`).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NetworkTopologyHeartbeat {
     /// Latest sequence number emitted on this subscription.
@@ -1024,6 +1040,10 @@ pub struct NetworkTopologyHeartbeat {
     /// rate budgeting.
     #[serde(default, skip_serializing_if = "is_false")]
     pub delayed: bool,
+    /// Rotated temporary opaque connection detail references for still-live
+    /// disclosed connections on this active subscription (`#1298`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_refs: Vec<DisclosedConnectionRef>,
 }
 
 /// Reason a reporting server explicitly withdrew a topology subscription

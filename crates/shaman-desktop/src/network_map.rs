@@ -905,15 +905,16 @@ impl Window {
                 map.remote_detail_state = None;
                 return;
             };
-            let still_live = snapshot
-                .reported_connection(
-                    reporter_fingerprint,
-                    *direction,
-                    peer_fingerprint,
-                    connection_id,
-                )
-                .is_some_and(|(rel, _)| !rel.stale);
-            if !still_live {
+            let Some((rel, live_conn)) = snapshot.reported_connection(
+                reporter_fingerprint,
+                *direction,
+                peer_fingerprint,
+                connection_id,
+            ) else {
+                map.remote_detail_state = None;
+                return;
+            };
+            if rel.stale {
                 map.remote_detail_state = None;
                 return;
             }
@@ -923,6 +924,7 @@ impl Window {
                 && detail.direction == *direction
                 && detail.peer_fingerprint == *peer_fingerprint
                 && detail.connection_id == *connection_id
+                && model::revealed_detail_matches_connection(detail, live_conn)
             {
                 map.remote_detail_state =
                     Some(Box::new(model::RemoteConnectionDetailState::Revealed {

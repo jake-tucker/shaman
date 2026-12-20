@@ -4224,10 +4224,7 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
     let revealed = map.network_details_revealed();
     let toggle_target = target.clone();
     let copy_target = target.clone();
-    let is_remote_selection = matches!(
-        map.selection,
-        MapSelection::ReportedRelationship { .. } | MapSelection::ReportedConnection { .. }
-    );
+    let can_reveal_details = !matches!(map.selection, MapSelection::ReportedRelationship { .. });
     let mut footer = row()
         .key("network-map-inspector-footer")
         .w_full()
@@ -4235,7 +4232,7 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
         .py(8.0)
         .gap(6.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base);
-    if !is_remote_selection {
+    if can_reveal_details {
         footer = footer.child(
             Button::new(if revealed {
                 HIDE_NETWORK_DETAILS_LABEL

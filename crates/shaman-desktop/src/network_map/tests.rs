@@ -6499,6 +6499,7 @@ fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_age
                         }),
                         backups: Vec::new(),
                         backup_evidence: DisclosedBackupEvidence::Complete,
+                        detail_ref: None,
                     }],
                     recent_changes: Vec::new(),
                     history_truncated: false,
@@ -6647,6 +6648,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
+                                detail_ref: None,
                             }],
                             recent_changes: Vec::new(),
                             history_truncated: false,
@@ -6670,6 +6672,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
+                                detail_ref: None,
                             }],
                             recent_changes: Vec::new(),
                             history_truncated: false,
@@ -6703,6 +6706,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
+                                detail_ref: None,
                             }],
                             recent_changes: Vec::new(),
                             history_truncated: false,
@@ -6883,7 +6887,7 @@ fn remote_connection_details_reveal_on_click_copy_redacted_and_release_on_leave_
         connection_id: "remote-conn-1".to_owned(),
         state: DisclosedConnectionState::Active,
         primary: Some(DisclosedPathDetail {
-            path_id: "primary".to_owned(),
+            path_id: "relay-1".to_owned(),
             kind: DisclosedPathKind::RelayQuic,
             reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
             peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
@@ -6892,7 +6896,7 @@ fn remote_connection_details_reveal_on_click_copy_redacted_and_release_on_leave_
             latency_ms: Some(28),
         }),
         backups: vec![DisclosedBackupPathDetail {
-            path_id: "backup-1".to_owned(),
+            path_id: "direct-1".to_owned(),
             kind: DisclosedPathKind::DirectQuic,
             reporter_leg_carrier: None,
             peer_leg_carrier: None,
@@ -6911,7 +6915,7 @@ fn remote_connection_details_reveal_on_click_copy_redacted_and_release_on_leave_
             interface_name: Some("en0".to_owned()),
             interface_index: Some(4),
             kind: DisclosedInterfaceKind::Wifi,
-            detail: Some("Wi-Fi: StudioOffice".to_owned()),
+            detail: Some("802.11 wireless".to_owned()),
         }],
         observations: vec![DisclosedOptionalObservation {
             kind: DisclosedObservationKind::LocalDiscovery,
@@ -6937,8 +6941,13 @@ fn remote_connection_details_reveal_on_click_copy_redacted_and_release_on_leave_
     assert!(revealed_text.contains("https://relay.shaman.example"));
     assert!(revealed_text.contains("Offered way"));
     assert!(revealed_text.contains("en0"));
-    assert!(revealed_text.contains("StudioOffice"));
+    assert!(revealed_text.contains("802.11 wireless"));
     assert!(revealed_text.contains("28 ms"));
+    assert!(revealed_text.contains("Last response 1s ago"));
+    assert!(
+        !revealed_text.contains("ago ago"),
+        "elapsed age must not double 'ago': {revealed_text}"
+    );
     assert!(revealed_text.contains("Reported by Studio · Local discovery"));
 
     // 4. Copy diagnostics while revealed: strict redacted allowlist excludes
@@ -7049,18 +7058,23 @@ fn remote_connection_details_reveal_on_click_copy_redacted_and_release_on_leave_
                     connectivity: DisclosedConnectivity::Connected,
                     connections: vec![DisclosedConnection {
                         connection_id: "remote-conn-2".to_owned(),
+                        correlation_id: None,
                         state: DisclosedConnectionState::Active,
                         primary: Some(DisclosedPath {
                             path_id: "direct-2".to_owned(),
                             kind: DisclosedPathKind::DirectQuic,
                             reporter_leg_carrier: None,
                             peer_leg_carrier: None,
+                            latency: None,
                         }),
                         backups: Vec::new(),
                         backup_evidence: DisclosedBackupEvidence::Complete,
                         detail_ref: None,
                     }],
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 }],
+                history_gap: false,
             }],
         });
         w.land_remote_connection_details(
@@ -7142,4 +7156,289 @@ fn remote_connection_details_scenes_render_revealed_and_unavailable_states() {
     assert!(status.contains("no longer available"));
     assert!(!status.to_ascii_lowercase().contains("version"));
     assert!(!status.to_ascii_lowercase().contains("floor"));
+}
+
+#[test]
+fn remote_connection_details_invalidate_on_path_handoff_and_match_backups_by_path_id() {
+    use shaman_protocol::{
+        DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupPathDetail,
+        DisclosedBackupState, DisclosedConnection, DisclosedConnectionDetail,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedLatencyState,
+        DisclosedPath, DisclosedPathDetail, DisclosedPathKind, DisclosedRelationship,
+        DisclosedRelayLegCarrier, RemoteNetworkTopologySnapshot, RemoteTopologyReport,
+        ReporterCoverage, ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IPHONE_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // Part A: Path handoff (Direct QUIC -> Relay QUIC on the SAME connection_id)
+    // must immediately invalidate previously revealed details so stale latency
+    // is never paired with the new primary in the inspector or copied diagnostics.
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let copied_log = opened.recorded.copied;
+    crate::testing::pose(&mut rt, "network-map-remote-handoff");
+    rt.update(|w, _| {
+        w.reset_remote_topology_epoch();
+        w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+            server_epoch: 2,
+            revision: 1,
+            coverage: vec![ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(10),
+                expires_in_ms: None,
+            }],
+            reports: vec![RemoteTopologyReport {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(10),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: IPHONE_FP.to_owned(),
+                    peer_name: "iPhone".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                    connections: vec![DisclosedConnection {
+                        connection_id: "remote-conn-1".to_owned(),
+                        correlation_id: None,
+                        state: DisclosedConnectionState::Active,
+                        primary: Some(DisclosedPath {
+                            path_id: "direct-1".to_owned(),
+                            kind: DisclosedPathKind::DirectQuic,
+                            reporter_leg_carrier: None,
+                            peer_leg_carrier: None,
+                            latency: None,
+                        }),
+                        backups: vec![DisclosedBackupPath {
+                            path_id: "relay-1".to_owned(),
+                            kind: DisclosedPathKind::RelayQuic,
+                            reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                            peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                            state: DisclosedBackupState::Ready,
+                            latency: None,
+                        }],
+                        backup_evidence: DisclosedBackupEvidence::Complete,
+                        detail_ref: None,
+                    }],
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
+                }],
+                history_gap: false,
+            }],
+        });
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::ReportedConnection {
+                    reporter_fingerprint: STUDIO_FP.to_owned(),
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: IPHONE_FP.to_owned(),
+                    connection_id: "remote-conn-1".to_owned(),
+                },
+                &snap,
+            );
+        w.network_map
+            .pose_remote_connection_detail(DisclosedConnectionDetail {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: Some("Studio".to_owned()),
+                direction: DisclosedDirection::Incoming,
+                peer_fingerprint: IPHONE_FP.to_owned(),
+                peer_name: "iPhone".to_owned(),
+                connection_id: "remote-conn-1".to_owned(),
+                state: DisclosedConnectionState::Active,
+                primary: Some(DisclosedPathDetail {
+                    path_id: "direct-1".to_owned(),
+                    kind: DisclosedPathKind::DirectQuic,
+                    reporter_leg_carrier: None,
+                    peer_leg_carrier: None,
+                    last_response_age_ms: Some(500),
+                    latency_state: DisclosedLatencyState::Measured,
+                    latency_ms: Some(9),
+                }),
+                backups: vec![DisclosedBackupPathDetail {
+                    path_id: "relay-1".to_owned(),
+                    kind: DisclosedPathKind::RelayQuic,
+                    reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                    peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                    state: DisclosedBackupState::Ready,
+                    last_validation_age_ms: Some(2_000),
+                    latency_state: DisclosedLatencyState::Measured,
+                    latency_ms: Some(41),
+                }],
+                backup_evidence: DisclosedBackupEvidence::Complete,
+                addresses: Vec::new(),
+                interfaces: Vec::new(),
+                observations: Vec::new(),
+                next_detail_ref: None,
+            });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(view::MAP_REMOTE_DETAILS_KEY).is_some());
+
+    // Now land a path handoff: relay-1 promoted to primary on the SAME remote-conn-1.
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+            server_epoch: 2,
+            revision: 2,
+            coverage: vec![ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(15),
+                expires_in_ms: None,
+            }],
+            reports: vec![RemoteTopologyReport {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(15),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: IPHONE_FP.to_owned(),
+                    peer_name: "iPhone".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                    connections: vec![DisclosedConnection {
+                        connection_id: "remote-conn-1".to_owned(),
+                        correlation_id: None,
+                        state: DisclosedConnectionState::Active,
+                        primary: Some(DisclosedPath {
+                            path_id: "relay-1".to_owned(),
+                            kind: DisclosedPathKind::RelayQuic,
+                            reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                            peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                            latency: None,
+                        }),
+                        backups: Vec::new(),
+                        backup_evidence: DisclosedBackupEvidence::Complete,
+                        detail_ref: None,
+                    }],
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
+                }],
+                history_gap: false,
+            }],
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none(),
+        "path handoff must immediately invalidate revealed details"
+    );
+    press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+    let copied_after_handoff = copied_log.borrow().last().cloned().unwrap();
+    assert!(copied_after_handoff.contains("Relay · QUIC"));
+    assert!(
+        !copied_after_handoff.contains("9 ms"),
+        "old primary latency must not be paired with handed-off primary:\n{copied_after_handoff}"
+    );
+
+    // Part B: Multiple backups match by disclosed path_id (never list index).
+    let multi_conn = DisclosedConnection {
+        connection_id: "c1".to_owned(),
+        correlation_id: None,
+        state: DisclosedConnectionState::Active,
+        primary: Some(DisclosedPath {
+            path_id: "p1".to_owned(),
+            kind: DisclosedPathKind::DirectQuic,
+            reporter_leg_carrier: None,
+            peer_leg_carrier: None,
+            latency: None,
+        }),
+        backups: vec![
+            DisclosedBackupPath {
+                path_id: "p-alpha".to_owned(),
+                kind: DisclosedPathKind::RelayQuic,
+                reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::Ready,
+                latency: None,
+            },
+            DisclosedBackupPath {
+                path_id: "p-beta".to_owned(),
+                kind: DisclosedPathKind::DirectTcp,
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::AwaitingValidation,
+                latency: None,
+            },
+        ],
+        backup_evidence: DisclosedBackupEvidence::Complete,
+        detail_ref: None,
+    };
+    let reversed_detail = DisclosedConnectionDetail {
+        reporter_fingerprint: STUDIO_FP.to_owned(),
+        reporter_name: Some("Studio".to_owned()),
+        direction: DisclosedDirection::Outgoing,
+        peer_fingerprint: IPHONE_FP.to_owned(),
+        peer_name: "iPhone".to_owned(),
+        connection_id: "c1".to_owned(),
+        state: DisclosedConnectionState::Active,
+        primary: Some(DisclosedPathDetail {
+            path_id: "p1".to_owned(),
+            kind: DisclosedPathKind::DirectQuic,
+            reporter_leg_carrier: None,
+            peer_leg_carrier: None,
+            last_response_age_ms: Some(1_000),
+            latency_state: DisclosedLatencyState::Measured,
+            latency_ms: Some(5),
+        }),
+        // Intentionally reversed order relative to `multi_conn.backups`.
+        backups: vec![
+            DisclosedBackupPathDetail {
+                path_id: "p-beta".to_owned(),
+                kind: DisclosedPathKind::DirectTcp,
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::AwaitingValidation,
+                last_validation_age_ms: None,
+                latency_state: DisclosedLatencyState::Measured,
+                latency_ms: Some(47),
+            },
+            DisclosedBackupPathDetail {
+                path_id: "p-alpha".to_owned(),
+                kind: DisclosedPathKind::RelayQuic,
+                reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::Ready,
+                last_validation_age_ms: Some(3_000),
+                latency_state: DisclosedLatencyState::Measured,
+                latency_ms: Some(11),
+            },
+        ],
+        backup_evidence: DisclosedBackupEvidence::Complete,
+        addresses: Vec::new(),
+        interfaces: Vec::new(),
+        observations: Vec::new(),
+        next_detail_ref: None,
+    };
+    let formatted =
+        shaman_client_model::network_topology::format_redacted_remote_connection_diagnostics(
+            DisclosedDirection::Outgoing,
+            &multi_conn,
+            false,
+            false,
+            Some(500),
+            Some(&reversed_detail),
+        );
+    assert!(
+        formatted.contains("Backup 1: Ready · Relay · QUIC · UDP on reporter · latency 11 ms"),
+        "Backup 1 (p-alpha) must match 11 ms by path_id:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("Backup 2: Awaiting validation · Direct · TCP · latency 47 ms"),
+        "Backup 2 (p-beta) must match 47 ms by path_id:\n{formatted}"
+    );
 }

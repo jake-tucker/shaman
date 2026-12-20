@@ -823,6 +823,10 @@ pub fn format_redacted_remote_connection_diagnostics(
     lines.push(format!("Primary path: {}", connection.primary_label()));
     if let Some(detail) = revealed
         && let Some(primary) = &detail.primary
+        && connection
+            .primary
+            .as_ref()
+            .is_some_and(|p| p.path_id == primary.path_id)
     {
         lines.push(format!(
             "Primary latency: {}",
@@ -851,7 +855,10 @@ pub fn format_redacted_remote_connection_diagnostics(
                 backup.label()
             );
             if let Some(detail) = revealed
-                && let Some(bd) = detail.backups.get(idx)
+                && let Some(bd) = detail
+                    .backups
+                    .iter()
+                    .find(|bd| bd.path_id == backup.path_id)
             {
                 let lat = disclosed_detail_latency_label(bd.latency_state, bd.latency_ms);
                 line.push_str(&format!(" · latency {lat}"));
@@ -1229,6 +1236,7 @@ mod tests {
             }),
             backups: Vec::new(),
             backup_evidence: DisclosedBackupEvidence::Complete,
+            detail_ref: None,
         };
         assert!(
             AttributedConnectionAccount::from_disclosed(
@@ -1324,12 +1332,14 @@ mod tests {
 
         let conn = DisclosedConnection {
             connection_id: "c1".to_owned(),
+            correlation_id: None,
             state: DisclosedConnectionState::Active,
             primary: Some(DisclosedPath {
                 path_id: "p1".to_owned(),
                 kind: DisclosedPathKind::RelayQuic,
                 reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                 peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                latency: None,
             }),
             backups: vec![DisclosedBackupPath {
                 path_id: "p2".to_owned(),
@@ -1337,6 +1347,7 @@ mod tests {
                 reporter_leg_carrier: None,
                 peer_leg_carrier: None,
                 state: DisclosedBackupState::Ready,
+                latency: None,
             }],
             backup_evidence: DisclosedBackupEvidence::Complete,
             detail_ref: Some("dref-secret-token-123".to_owned()),
@@ -1350,7 +1361,7 @@ mod tests {
             connection_id: "c1".to_owned(),
             state: DisclosedConnectionState::Active,
             primary: Some(DisclosedPathDetail {
-                path_id: "primary".to_owned(),
+                path_id: "p1".to_owned(),
                 kind: DisclosedPathKind::RelayQuic,
                 reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                 peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
@@ -1359,7 +1370,7 @@ mod tests {
                 latency_ms: Some(24),
             }),
             backups: vec![DisclosedBackupPathDetail {
-                path_id: "backup-1".to_owned(),
+                path_id: "p2".to_owned(),
                 kind: DisclosedPathKind::DirectQuic,
                 reporter_leg_carrier: None,
                 peer_leg_carrier: None,

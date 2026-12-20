@@ -7687,7 +7687,7 @@ fn pose_network_map_remote_details_revealed(w: &mut Window) {
             connection_id: "remote-conn-1".to_owned(),
             state: DisclosedConnectionState::Active,
             primary: Some(DisclosedPathDetail {
-                path_id: "primary".to_owned(),
+                path_id: "relay-1".to_owned(),
                 kind: DisclosedPathKind::RelayQuic,
                 reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                 peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
@@ -7696,7 +7696,7 @@ fn pose_network_map_remote_details_revealed(w: &mut Window) {
                 latency_ms: Some(28),
             }),
             backups: vec![DisclosedBackupPathDetail {
-                path_id: "backup-1".to_owned(),
+                path_id: "direct-1".to_owned(),
                 kind: DisclosedPathKind::DirectQuic,
                 reporter_leg_carrier: None,
                 peer_leg_carrier: None,
@@ -7715,7 +7715,7 @@ fn pose_network_map_remote_details_revealed(w: &mut Window) {
                 interface_name: Some("en0".to_owned()),
                 interface_index: Some(4),
                 kind: DisclosedInterfaceKind::Wifi,
-                detail: Some("Wi-Fi: StudioOffice".to_owned()),
+                detail: Some("802.11 wireless".to_owned()),
             }],
             observations: vec![DisclosedOptionalObservation {
                 kind: DisclosedObservationKind::LocalDiscovery,
@@ -8077,6 +8077,7 @@ fn pose_network_map_reconciled(w: &mut Window) {
                             latency: None,
                         }],
                         backup_evidence: DisclosedBackupEvidence::Complete,
+                        detail_ref: None,
                     }],
                     recent_changes: Vec::new(),
                     history_truncated: false,
@@ -8107,6 +8108,7 @@ fn pose_network_map_reconciled(w: &mut Window) {
                         }),
                         backups: Vec::new(),
                         backup_evidence: DisclosedBackupEvidence::Complete,
+                        detail_ref: None,
                     }],
                     recent_changes: Vec::new(),
                     history_truncated: false,

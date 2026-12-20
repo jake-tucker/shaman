@@ -1292,24 +1292,34 @@ fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
 }
 
 #[test]
-fn network_topology_v159_connection_details_are_additive_and_tolerant() {
+fn network_topology_v161_connection_details_are_additive_and_tolerant() {
     assert_eq!(PROTOCOL_FLOOR, 151);
     const { assert!(PROTOCOL_VERSION >= shaman_protocol::NETWORK_TOPOLOGY_DETAILS_SINCE) };
+    assert_eq!(shaman_protocol::NETWORK_TOPOLOGY_DETAILS_SINCE, 161);
 
     let wire = shaman_pairing_wire::pairing_wire();
     let api_routes = wire["api"].as_object().expect("api routes");
     assert!(
         api_routes.contains_key("POST /v1/network/topology/connection-details"),
-        "v159 connection details route must be registered in pairing wire schema"
+        "v161 connection details route must be registered in pairing wire schema"
     );
 
-    // An older v158 DisclosedConnection without `detail_ref` still decodes cleanly.
-    let v158_conn: shaman_protocol::DisclosedConnection = serde_json::from_value(json!({
+    // An older v160 DisclosedConnection without `detail_ref` and v160 heartbeat
+    // without `detail_refs` still decode cleanly.
+    let v160_conn: shaman_protocol::DisclosedConnection = serde_json::from_value(json!({
         "connection_id": "c1",
+        "correlation_id": "0123456789abcdef0123456789abcdef",
         "state": "active"
     }))
-    .expect("v158 DisclosedConnection without detail_ref decodes");
-    assert_eq!(v158_conn.detail_ref, None);
+    .expect("v160 DisclosedConnection without detail_ref decodes");
+    assert_eq!(v160_conn.detail_ref, None);
+
+    let v160_hb: shaman_protocol::NetworkTopologyHeartbeat = serde_json::from_value(json!({
+        "seq": 3,
+        "delayed": false
+    }))
+    .expect("v160 NetworkTopologyHeartbeat without detail_refs decodes");
+    assert!(v160_hb.detail_refs.is_empty());
 
     // A future DisclosedConnectionDetail with unknown enum kinds and extra fields
     // decodes tolerantly without losing known data.
@@ -1350,7 +1360,7 @@ fn network_topology_v159_connection_details_are_additive_and_tolerant() {
         ],
         "future_top_level": true
     }))
-    .expect("v159 DisclosedConnectionDetail tolerates unknown kinds");
+    .expect("v160 DisclosedConnectionDetail tolerates unknown kinds");
     assert_eq!(
         detail.primary.as_ref().unwrap().latency_state,
         shaman_protocol::DisclosedLatencyState::Unknown

@@ -2370,6 +2370,7 @@ async fn heartbeat_after_silence_staleness_never_clears_stale_without_fresh_snap
                     let hb = NetworkTopologyHeartbeat {
                         seq: 1,
                         delayed: false,
+                        detail_refs: Vec::new(),
                     };
                     let f_hb = format!(
                         "event: {NETWORK_TOPOLOGY_HEARTBEAT_EVENT}\ndata: {}\n\n",
@@ -4033,4 +4034,119 @@ async fn remote_connection_details_rejects_expired_references() {
         "expired detail_ref must be rejected with 410 Gone"
     );
     drop(resp);
+}
+
+#[tokio::test]
+async fn remote_connection_details_stay_revealable_past_ttl_on_quiet_connection_via_heartbeat_renewal()
+ {
+    let nas = ManagedServer::spawn("nas-renew", true).await;
+    let studio_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_detail_ref_ttl: Duration::from_millis(140),
+        remote_topology_heartbeat_interval: Duration::from_millis(40),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let studio = ManagedServer::spawn_with_timings("studio-renew", true, studio_timings).await;
+    let mac = ManagedServer::spawn("mac-renew", false).await;
+
+    let (nas_fp, studio_on_nas_id) = studio.pair_to(&nas, "NAS").await;
+    let (studio_fp, mac_on_studio_id) = mac.pair_to(&studio, "Studio").await;
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_on_studio_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant network:read to Mac");
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_on_nas_id)
+        .await;
+
+    let http = support::loopback_client();
+    let _studio_nas_standing = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Studio -> NAS standing");
+    let _mac_studio_standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio standing");
+
+    let mut mac_events = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe Mac remote topology");
+
+    let conn_id = timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp && !r.stale)
+                && let Some(rel) = report.relationships.iter().find(|r| {
+                    r.direction == DisclosedDirection::Outgoing && r.peer_fingerprint == nas_fp
+                })
+                && let Some(conn) = rel.connections.first()
+            {
+                return conn.connection_id.clone();
+            }
+        }
+    })
+    .await
+    .expect("Mac observed Studio -> NAS live connection");
+
+    // Wait well past the 140 ms reference TTL on a completely quiet connection
+    // while 40 ms heartbeats renew the temporary reference without advancing seq.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+
+    let reveal = mac
+        .client
+        .administration()
+        .local_remote_connection_details(RemoteConnectionDetailRequest {
+            reporter_fingerprint: studio_fp.clone(),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: nas_fp.clone(),
+            connection_id: conn_id.clone(),
+        })
+        .await
+        .expect("reveal past TTL on quiet connection");
+    assert_eq!(
+        reveal.status,
+        RemoteConnectionDetailStatus::Loaded,
+        "heartbeat renewal must keep quiet live connections revealable past TTL"
+    );
+    let detail = reveal.detail.expect("revealed detail present");
+    assert_eq!(detail.connection_id, conn_id);
+    assert!(
+        detail
+            .primary
+            .as_ref()
+            .is_some_and(|p| p.path_id.starts_with('p')),
+        "revealed primary path_id must use subscription-scoped opaque ID: {:?}",
+        detail.primary
+    );
 }

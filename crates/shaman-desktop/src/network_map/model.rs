@@ -1830,6 +1830,7 @@ impl NetworkMapSnapshot {
                         && d.direction == *direction
                         && d.peer_fingerprint == *peer_fingerprint
                         && d.connection_id == *connection_id
+                        && revealed_detail_matches_connection(d, conn)
                 });
                 if let Some(detail) = matching_detail {
                     Some(
@@ -2754,6 +2755,42 @@ pub(crate) struct RevealedNetworkDetails {
     pub(crate) selection: MapSelection,
     pub(crate) ways: Vec<SavedWay>,
     pub(crate) interfaces: Vec<RevealedInterfaceDetail>,
+}
+
+/// Returns `true` when a revealed [`shaman_protocol::DisclosedConnectionDetail`]
+/// still matches the live [`shaman_protocol::DisclosedConnection`]'s state,
+/// primary path, and backup paths (`#1298`). Any path handoff or backup change
+/// invalidates the revealed detail so stale measurements are never paired with
+/// a new path.
+pub(crate) fn revealed_detail_matches_connection(
+    detail: &shaman_protocol::DisclosedConnectionDetail,
+    conn: &shaman_protocol::DisclosedConnection,
+) -> bool {
+    if detail.state != conn.state {
+        return false;
+    }
+    let primary_matches = match (&detail.primary, &conn.primary) {
+        (Some(dp), Some(cp)) => {
+            dp.path_id == cp.path_id
+                && dp.kind == cp.kind
+                && dp.reporter_leg_carrier == cp.reporter_leg_carrier
+                && dp.peer_leg_carrier == cp.peer_leg_carrier
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !primary_matches || detail.backups.len() != conn.backups.len() {
+        return false;
+    }
+    conn.backups.iter().all(|cb| {
+        detail.backups.iter().any(|db| {
+            db.path_id == cb.path_id
+                && db.kind == cb.kind
+                && db.state == cb.state
+                && db.reporter_leg_carrier == cb.reporter_leg_carrier
+                && db.peer_leg_carrier == cb.peer_leg_carrier
+        })
+    })
 }
 
 /// Ephemeral on-demand reveal state for one inspected reported remote
@@ -3749,9 +3786,32 @@ impl NetworkMapWindow {
 
         let remote_still_valid = match self.remote_detail_state.as_deref() {
             None | Some(RemoteConnectionDetailState::Hidden) => true,
+            Some(RemoteConnectionDetailState::Revealed { selection, detail }) => {
+                if !self.inspector_open || *selection != self.selection {
+                    false
+                } else if let MapSelection::ReportedConnection {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                    connection_id,
+                } = selection
+                {
+                    snapshot
+                        .reported_connection(
+                            reporter_fingerprint,
+                            *direction,
+                            peer_fingerprint,
+                            connection_id,
+                        )
+                        .is_some_and(|(rel, conn)| {
+                            !rel.stale && revealed_detail_matches_connection(detail, conn)
+                        })
+                } else {
+                    false
+                }
+            }
             Some(
                 RemoteConnectionDetailState::Loading { selection, .. }
-                | RemoteConnectionDetailState::Revealed { selection, .. }
                 | RemoteConnectionDetailState::Unavailable { selection, .. },
             ) => {
                 if !self.inspector_open || *selection != self.selection {
