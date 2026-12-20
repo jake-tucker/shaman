@@ -473,7 +473,7 @@ struct NetworkMapTests {
     // Reveal scoped remote connection details on Studio -> NAS: shows attributed desktop Tailscale observation.
     model.selectMachine(nas.id)
     let studioToNas = try #require(
-      model.remoteRelationships(for: nas.id).first(where: { $0.sourceName == "Studio" && $0.targetName == "NAS" }))
+      nas.relationships.first(where: { $0.sourceName == "Studio" && $0.targetName == "NAS" }))
     let conn = try #require(studioToNas.connections.first)
     let targetId = try #require(conn.detailTargetId)
     #expect(model.revealedRemoteDetails == nil)
@@ -543,11 +543,11 @@ struct NetworkMapTests {
     #expect(model.selectedRemoteMachine?.name == "attic")
 
     // Start an in-flight detail reveal for Studio -> attic, then revoke Studio BEFORE the reply lands.
-    let atticRel = try #require(model.remoteRelationships(for: attic.id).first)
+    let atticRel = try #require(attic.relationships.first)
     let targetId = try #require(atticRel.connections.first?.detailTargetId)
     core.holdNextRemoteDetailReply()
     let revealTask = Task { await model.revealRemoteDetails(targetId: targetId) }
-    try await Task.sleep(for: .milliseconds(50))
+    try await waitUntil { model.isLoadingRemoteDetails }
 
     // Revoke Studio mid-inspection.
     core.triggerNetworkMapRevokeStudio()

@@ -1117,11 +1117,7 @@
         return networkMapFormatRemoteDetails(
           status: .referenceExpired,
           reporterName: "server",
-          primaryDetail: nil,
-          backupDetails: [],
-          addresses: [],
-          interfaces: [],
-          observations: [])
+          detail: nil)
       }
       let reporterFp = parts[1]
       let peerFp = parts[3]
@@ -1133,31 +1129,19 @@
         return networkMapFormatRemoteDetails(
           status: .referenceExpired,
           reporterName: reporterName,
-          primaryDetail: nil,
-          backupDetails: [],
-          addresses: [],
-          interfaces: [],
-          observations: [])
+          detail: nil)
       }
       if reporterName == "Studio" && state.studioRevoked {
         return networkMapFormatRemoteDetails(
           status: .accessRestricted,
           reporterName: reporterName,
-          primaryDetail: nil,
-          backupDetails: [],
-          addresses: [],
-          interfaces: [],
-          observations: [])
+          detail: nil)
       }
       if reporterName == "Studio" && state.studioStale {
         return networkMapFormatRemoteDetails(
           status: .referenceExpired,
           reporterName: reporterName,
-          primaryDetail: nil,
-          backupDetails: [],
-          addresses: [],
-          interfaces: [],
-          observations: [])
+          detail: nil)
       }
 
       let peerLabel = peerFp == "nas-report-only-fp" ? "NAS" : (peerFp == "attic-report-only-fp" ? "attic" : "laptop")
@@ -1165,22 +1149,46 @@
       if reporterName == "Studio" && (peerLabel == "NAS" || peerLabel == "attic") {
         observations.append(
           NetworkMapRemoteObservationInput(
-            isTailscale: true,
-            kindLabel: nil,
-            attribution: "Reported by Studio",
-            value: "Tailscale peer online · direct via 100.64.0.12:41641 (seen 3s ago)"))
+            kind: .tailscale,
+            value: "100.64.0.12:41641"))
       }
+      let detail = NetworkMapRemoteDetailInput(
+        primaryKind: .directQuic,
+        primaryLatencyMs: 14,
+        primaryResponseAgeMs: 2_000,
+        backups: [
+          NetworkMapBackupObservation(
+            pathId: "backup-relay",
+            kind: .relayQuic,
+            thisDeviceCarrier: .udp,
+            remoteCarrier: .udp,
+            ready: true,
+            awaitingValidation: false,
+            lastValidationAgeMs: 15_000,
+            latencyMs: 42,
+            latencyAgeMs: 5_000)
+        ],
+        addresses: [
+          NetworkMapRemoteAddressInput(
+            kind: .direct,
+            value: "192.168.1.40:51820",
+            source: .observedEndpoint),
+          NetworkMapRemoteAddressInput(
+            kind: .relay,
+            value: "relay.example.com",
+            source: .offeredWay),
+        ],
+        interfaces: [
+          NetworkMapRemoteInterfaceInput(
+            interfaceName: "en0",
+            kind: .wifi,
+            detail: nil)
+        ],
+        observations: observations)
       return networkMapFormatRemoteDetails(
         status: .loaded,
         reporterName: reporterName,
-        primaryDetail: "Direct · QUIC · latency 14 ms · last response 2s ago",
-        backupDetails: ["Relay · QUIC · Ready · latency 42 ms · validated 15s ago"],
-        addresses: [
-          "Direct address · 192.168.1.40:51820 (Observed endpoint)",
-          "Relay address · relay.example.com (Offered way)",
-        ],
-        interfaces: ["en0 · Wi-Fi"],
-        observations: observations)
+        detail: detail)
     }
 
     public func triggerNetworkMapRevokeStudio() {

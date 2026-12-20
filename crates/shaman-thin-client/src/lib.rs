@@ -116,10 +116,13 @@ pub use network_map::{
     NetworkMapWords, THIS_IPHONE_NODE_ID, network_map_words,
 };
 pub use network_map_remote::{
-    NetworkMapAttributedAccount, NetworkMapRemoteConnection, NetworkMapRemoteConnectionDetails,
-    NetworkMapRemoteConnectionInput, NetworkMapRemoteConnectivity, NetworkMapRemoteDetailStatus,
-    NetworkMapRemoteDirection, NetworkMapRemoteMachine, NetworkMapRemoteObservation,
-    NetworkMapRemoteObservationInput, NetworkMapRemoteRelationship,
+    NetworkMapAttributedAccount, NetworkMapRelatedMachine, NetworkMapRemoteAddressInput,
+    NetworkMapRemoteAddressKind, NetworkMapRemoteAddressSource, NetworkMapRemoteConnection,
+    NetworkMapRemoteConnectionDetails, NetworkMapRemoteConnectionInput,
+    NetworkMapRemoteConnectivity, NetworkMapRemoteDetailInput, NetworkMapRemoteDetailStatus,
+    NetworkMapRemoteDirection, NetworkMapRemoteInterfaceInput, NetworkMapRemoteInterfaceKind,
+    NetworkMapRemoteMachine, NetworkMapRemoteObservation, NetworkMapRemoteObservationInput,
+    NetworkMapRemoteObservationKind, NetworkMapRemoteRelationship,
     NetworkMapRemoteRelationshipInput, NetworkMapRemoteReportInput, NetworkMapReporterCoverage,
     NetworkMapReporterCoverageInput, NetworkMapReporterCoverageState,
     network_map_format_remote_details,
@@ -145,6 +148,7 @@ pub use recovery::{AppSceneState, RecoveryTimings, RemoteViewingMode};
 pub use recovery::{DeviceVisibility, SceneTransition, follow_packet_viewing};
 use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
+pub use remote_topology::ThinRemoteTopologyTimings;
 use remotes::Remotes;
 pub use remotes::{BeginsIn, Outlook, ServerRow, Servers, WayRow, WayState};
 pub use session::{
@@ -209,6 +213,9 @@ pub struct CoreTimings {
     /// How long a draft waits after its last change before it is written to
     /// the core's directory: a moment after typing stops.
     pub draft_written_after: Duration,
+    /// Injectable staleness, expiry, and staggering timings for passive remote
+    /// network topology subscriptions (`#1250`, `#1296`, `#1303`).
+    pub remote_topology: ThinRemoteTopologyTimings,
 }
 
 impl Default for CoreTimings {
@@ -231,6 +238,7 @@ impl Default for CoreTimings {
             recovery: RecoveryTimings::default(),
             connectivity_check_deadline: shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
             draft_written_after: Duration::from_secs(1),
+            remote_topology: ThinRemoteTopologyTimings::default(),
         }
     }
 }
@@ -1198,7 +1206,7 @@ impl ThinClient {
             redeemer.clone(),
             remotes.clone(),
             runtime.handle().clone(),
-            remote_topology::ThinRemoteTopologyTimings::default(),
+            timings.remote_topology,
         ));
         let inner = Arc::new(Inner {
             records,

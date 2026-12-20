@@ -128,7 +128,7 @@ public final class NetworkMapModel {
 
     // If a revealed remote connection detail target is no longer live/permitted (e.g. revoked or stale), purge it
     // immediately and bump inspectionToken so any in-flight late reply is rejected.
-    if let activeTarget = revealedRemoteDetailTargetId, !isRemoteDetailTargetLive(activeTarget, in: next) {
+    if let activeTarget = revealedRemoteDetailTargetId, !next.liveRemoteDetailTargetIds.contains(activeTarget) {
       clearRemoteDetails()
     }
 
@@ -188,11 +188,6 @@ public final class NetworkMapModel {
   public var selectedRemoteMachine: NetworkMapRemoteMachine? {
     guard selection.discoveryGroupId == nil else { return nil }
     return snapshot?.remoteMachines.first(where: { $0.id == selection.machineId })
-  }
-
-  public func remoteRelationships(for machineId: String) -> [NetworkMapRemoteRelationship] {
-    guard let snapshot else { return [] }
-    return snapshot.remoteRelationships.filter { $0.sourceId == machineId || $0.targetId == machineId }
   }
 
   public var selectedConnection: NetworkMapConnection? {
@@ -388,27 +383,6 @@ public final class NetworkMapModel {
     remoteDetailError = nil
   }
 
-  private func isRemoteDetailTargetLive(_ targetId: String, in snapshot: NetworkMapSnapshot) -> Bool {
-    for rel in snapshot.remoteRelationships where !rel.stale {
-      for conn in rel.connections {
-        if conn.detailTargetId == targetId {
-          return true
-        }
-        if conn.accounts.contains(where: { $0.detailTargetId == targetId }) {
-          return true
-        }
-      }
-    }
-    for server in snapshot.servers {
-      for conn in server.connections {
-        if conn.attributedAccounts.contains(where: { $0.detailTargetId == targetId }) {
-          return true
-        }
-      }
-    }
-    return false
-  }
-
   /// Reveals scoped remote connection details strictly on explicit request during inspection, rejecting late replies
   /// if revoked, superseded, stale, or after leaving inspection.
   public func revealRemoteDetails(targetId: String) async {
@@ -424,7 +398,9 @@ public final class NetworkMapModel {
     let details = await device.networkMapRemoteConnectionDetails(targetId)
 
     // Reject late reply if inspection changed, details were dismissed, or target disappeared while in flight.
-    guard token == inspectionToken, let current = snapshot, isRemoteDetailTargetLive(targetId, in: current) else {
+    guard token == inspectionToken, let current = snapshot,
+      current.liveRemoteDetailTargetIds.contains(targetId)
+    else {
       return
     }
     isLoadingRemoteDetails = false
@@ -727,26 +703,29 @@ public struct NetworkMapScreen: View {
         .disabled(!model.canGoBack)
         .accessibilityIdentifier("map.back")
         Spacer()
-        if let banner = model.snapshot?.freshnessBanner {
-          Label(banner, systemImage: "clock")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .accessibilityIdentifier("map.freshness")
-        } else if let snapshot = model.snapshot, !snapshot.coverage.isEmpty {
-          Button {
-            withAnimation(motion) {
-              model.openCoverage()
-            }
-          } label: {
-            Label(snapshot.coverageSummary, systemImage: "antenna.radiowaves.left.and.right")
-              .font(.caption.weight(.medium))
+        HStack(spacing: 8) {
+          if let banner = model.snapshot?.freshnessBanner {
+            Label(banner, systemImage: "clock")
+              .font(.caption)
+              .foregroundStyle(.secondary)
               .lineLimit(1)
+              .accessibilityIdentifier("map.freshness")
           }
-          .buttonStyle(.bordered)
-          .controlSize(.mini)
-          .labelStyle(.titleAndIcon)
-          .accessibilityIdentifier("map.coverage")
+          if let snapshot = model.snapshot, !snapshot.coverage.isEmpty {
+            Button {
+              withAnimation(motion) {
+                model.openCoverage()
+              }
+            } label: {
+              Label(snapshot.coverageSummary, systemImage: "antenna.radiowaves.left.and.right")
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .labelStyle(.titleAndIcon)
+            .accessibilityIdentifier("map.coverage")
+          }
         }
         Spacer()
         Button(words.centreOnIphoneLabel, systemImage: "location.viewfinder") {
@@ -1238,7 +1217,7 @@ public struct NetworkMapScreen: View {
             machineNode(
               id: machine.id,
               title: machine.name,
-              detail: "\(machine.badge) · \(machine.nodeDetail)",
+              detail: machine.graphDetail,
               symbol: machine.symbolName,
               accessibilityLabel: machine.accessibilityLabel,
               identifier: "map.node.\(machine.name)"
@@ -1640,12 +1619,11 @@ public struct NetworkMapScreen: View {
         expandedEvidence(server: server, connection: model.selectedConnection, words: snapshot.words)
       }
 
-      let serverRemoteRels = model.remoteRelationships(for: server.id)
-      if !serverRemoteRels.isEmpty {
+      if !server.remoteRelationships.isEmpty {
         Text(verbatim: snapshot.words.reportedConnectionsHeading)
           .font(.headline)
           .padding(.top, 4)
-        ForEach(serverRemoteRels, id: \.id) { rel in
+        ForEach(server.remoteRelationships, id: \.id) { rel in
           remoteRelationshipCard(rel, words: snapshot.words)
         }
       }
@@ -1667,24 +1645,20 @@ public struct NetworkMapScreen: View {
       .buttonStyle(.plain)
       .accessibilityIdentifier("map.related.phone")
 
-      ForEach(serverRemoteRels, id: \.id) { rel in
-        let peerId = rel.sourceId == server.id ? rel.targetId : rel.sourceId
-        let peerName = rel.sourceId == server.id ? rel.targetName : rel.sourceName
-        if peerId != snapshot.phone.id {
-          Button {
-            withAnimation(motion) { model.selectMachine(peerId) }
-          } label: {
-            HStack {
-              Text(verbatim: peerName).foregroundStyle(.primary)
-              Spacer()
-              Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
-            }
-            .frame(minHeight: 36)
-            .contentShape(Rectangle())
+      ForEach(server.relatedMachines, id: \.id) { peer in
+        Button {
+          withAnimation(motion) { model.selectMachine(peer.id) }
+        } label: {
+          HStack {
+            Text(verbatim: peer.name).foregroundStyle(.primary)
+            Spacer()
+            Image(systemName: "chevron.forward").font(.footnote).foregroundStyle(.secondary)
           }
-          .buttonStyle(.plain)
-          .accessibilityIdentifier("map.related.\(peerName)")
+          .frame(minHeight: 36)
+          .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("map.related.\(peer.name)")
       }
 
       if model.sheetLevel == .half {
@@ -1815,7 +1789,7 @@ public struct NetworkMapScreen: View {
           }
           ForEach(Array(conn.attributedAccounts.enumerated()), id: \.offset) { _, account in
             VStack(alignment: .leading, spacing: 2) {
-              Text(verbatim: "\(account.sourceName) · \(account.ageLabel)")
+              Text(verbatim: account.headingLabel)
                 .font(.footnote.bold())
               Text(verbatim: account.summary)
                 .font(.footnote)
@@ -2155,12 +2129,11 @@ public struct NetworkMapScreen: View {
       }
     }
 
-    let rels = model.remoteRelationships(for: machine.id)
-    if !rels.isEmpty {
+    if !machine.relationships.isEmpty {
       Divider()
       Text(verbatim: snapshot.words.reportedConnectionsHeading)
         .font(.headline)
-      ForEach(rels, id: \.id) { rel in
+      ForEach(machine.relationships, id: \.id) { rel in
         remoteRelationshipCard(rel, words: snapshot.words)
       }
     }
@@ -2220,7 +2193,7 @@ public struct NetworkMapScreen: View {
               .foregroundStyle(conn.reportsDiffer ? Color.orange : Color.secondary)
           }
           ForEach(Array(conn.accounts.enumerated()), id: \.offset) { _, account in
-            Text(verbatim: "\(account.sourceName) (\(account.ageLabel)) · \(account.summary)")
+            Text(verbatim: account.inlineSummary)
               .font(.caption)
               .foregroundStyle(.secondary)
           }
@@ -2299,7 +2272,7 @@ public struct NetworkMapScreen: View {
         Text(verbatim: words.remoteObservationsHeading).font(.caption2.bold()).foregroundStyle(.secondary)
         ForEach(Array(revealed.observations.enumerated()), id: \.offset) { _, obs in
           VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: "\(obs.kindLabel) · \(obs.attribution)").font(.caption.bold())
+            Text(verbatim: obs.headingLabel).font(.caption.bold())
             Text(verbatim: obs.value).font(.caption)
             if let note = obs.flowCarriageNote {
               Text(verbatim: note).font(.caption2).foregroundStyle(.secondary)

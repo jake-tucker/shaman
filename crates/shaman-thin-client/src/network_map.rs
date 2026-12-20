@@ -47,10 +47,11 @@ use shaman_protocol::{
 use tokio::sync::watch;
 
 use crate::network_map_remote::{
-    LocalConnectionReconciliation, NetworkMapAttributedAccount, NetworkMapRemoteMachine,
-    NetworkMapRemoteRelationship, NetworkMapRemoteReportInput, NetworkMapReporterCoverage,
-    NetworkMapReporterCoverageInput, project_remote_topology,
-    redacted_diagnostics_for_remote_machine, snapshot_from_uniffi_remote_inputs,
+    LocalConnectionReconciliation, NetworkMapAttributedAccount, NetworkMapRelatedMachine,
+    NetworkMapRemoteMachine, NetworkMapRemoteRelationship, NetworkMapRemoteReportInput,
+    NetworkMapReporterCoverage, NetworkMapReporterCoverageInput, REMOTE_DETAILS_HEADING,
+    project_remote_topology, redacted_diagnostics_for_remote_machine,
+    snapshot_from_uniffi_remote_inputs,
 };
 
 /// Stable node identifier for this iPhone at the centre of the map.
@@ -285,7 +286,7 @@ pub fn network_map_words() -> NetworkMapWords {
         remote_addresses_heading: "Available addresses".to_owned(),
         remote_interfaces_heading: "Observed interfaces".to_owned(),
         loading_details_label: "Loading network details…".to_owned(),
-        remote_details_heading: "Reported connection details".to_owned(),
+        remote_details_heading: REMOTE_DETAILS_HEADING.to_owned(),
     }
 }
 
@@ -407,6 +408,8 @@ pub struct NetworkMapServer {
     /// details to reveal on demand.
     pub has_sensitive_details: bool,
     pub connections: Vec<NetworkMapConnection>,
+    pub remote_relationships: Vec<NetworkMapRemoteRelationship>,
+    pub related_machines: Vec<NetworkMapRelatedMachine>,
     pub unmatched_accounts_note: Option<String>,
     pub accessibility_label: String,
 }
@@ -427,6 +430,7 @@ pub struct NetworkMapSnapshot {
     pub coverage: Vec<NetworkMapReporterCoverage>,
     pub remote_machines: Vec<NetworkMapRemoteMachine>,
     pub remote_relationships: Vec<NetworkMapRemoteRelationship>,
+    pub live_remote_detail_target_ids: Vec<String>,
     pub words: NetworkMapWords,
 }
 
@@ -1565,6 +1569,16 @@ impl NetworkMapProjector {
                 evidence_limitations,
                 has_sensitive_details,
                 connections: projected_connections,
+                remote_relationships: projected_remote
+                    .server_remote_relationships
+                    .get(&server.fingerprint)
+                    .cloned()
+                    .unwrap_or_default(),
+                related_machines: projected_remote
+                    .server_related_machines
+                    .get(&server.fingerprint)
+                    .cloned()
+                    .unwrap_or_default(),
                 unmatched_accounts_note: projected_remote
                     .server_unmatched_notes
                     .get(&server.fingerprint)
@@ -1632,6 +1646,7 @@ impl NetworkMapProjector {
             coverage: projected_remote.coverage,
             remote_machines: projected_remote.remote_machines,
             remote_relationships: projected_remote.remote_relationships,
+            live_remote_detail_target_ids: projected_remote.live_remote_detail_target_ids,
             words: network_map_words(),
         }
     }

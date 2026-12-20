@@ -46,7 +46,7 @@ type ViewerConnKey = (DisclosedDirection, String, String);
 /// Injectable timing configuration for [`ThinRemoteTopologyHub`] (production
 /// defaults match `#1250` / `#1296`; tests inject millisecond-scale values).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ThinRemoteTopologyTimings {
+pub struct ThinRemoteTopologyTimings {
     pub stale_after: Duration,
     pub expire_after: Duration,
     pub stagger_step: Duration,
@@ -116,6 +116,96 @@ struct ReporterDetailRefState {
 #[derive(Default)]
 struct LiveDetailRefStore {
     by_reporter: HashMap<String, ReporterDetailRefState>,
+}
+
+impl LiveDetailRefStore {
+    fn take_detail_ref(
+        &mut self,
+        reporter_fp: &str,
+        direction: DisclosedDirection,
+        peer_fp: &str,
+        connection_id: &str,
+    ) -> TakeDetailRefOutcome {
+        let Some(reporter) = self.by_reporter.get_mut(reporter_fp) else {
+            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::Unavailable);
+        };
+        match reporter.coverage_state {
+            ReporterCoverageState::AccessRestricted => {
+                return TakeDetailRefOutcome::Status(
+                    RemoteConnectionDetailStatus::AccessRestricted,
+                );
+            }
+            ReporterCoverageState::ReporterNeedsUpdate => {
+                return TakeDetailRefOutcome::Status(
+                    RemoteConnectionDetailStatus::ReporterNeedsUpdate,
+                );
+            }
+            ReporterCoverageState::LocalNeedsUpdate => {
+                return TakeDetailRefOutcome::Status(
+                    RemoteConnectionDetailStatus::LocalNeedsUpdate,
+                );
+            }
+            ReporterCoverageState::NoExistingConnection => {
+                return TakeDetailRefOutcome::Status(
+                    RemoteConnectionDetailStatus::NoExistingConnection,
+                );
+            }
+            ReporterCoverageState::Stale => {
+                return TakeDetailRefOutcome::Status(
+                    RemoteConnectionDetailStatus::ReferenceExpired,
+                );
+            }
+            ReporterCoverageState::Unavailable | ReporterCoverageState::Delayed => {
+                return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::Unavailable);
+            }
+            ReporterCoverageState::Reporting => {}
+        }
+        if !reporter.supports_details {
+            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReporterNeedsUpdate);
+        }
+        if reporter.stale {
+            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReferenceExpired);
+        }
+        let key = (direction, peer_fp.to_owned(), connection_id.to_owned());
+        if !reporter.live_connections.contains(&key) {
+            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReferenceExpired);
+        }
+        let Some(detail_ref) = reporter.refs.remove(&key) else {
+            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReferenceExpired);
+        };
+        TakeDetailRefOutcome::Ready {
+            generation: reporter.generation,
+            detail_ref,
+        }
+    }
+
+    fn commit_detail_reply(
+        &mut self,
+        reporter_fp: &str,
+        direction: DisclosedDirection,
+        peer_fp: &str,
+        connection_id: &str,
+        expected_generation: u64,
+        next_detail_ref: Option<String>,
+    ) -> bool {
+        let Some(reporter) = self.by_reporter.get_mut(reporter_fp) else {
+            return false;
+        };
+        if reporter.generation != expected_generation
+            || reporter.stale
+            || reporter.coverage_state != ReporterCoverageState::Reporting
+        {
+            return false;
+        }
+        let key = (direction, peer_fp.to_owned(), connection_id.to_owned());
+        if !reporter.live_connections.contains(&key) {
+            return false;
+        }
+        if let Some(next_ref) = next_detail_ref {
+            reporter.refs.insert(key, next_ref);
+        }
+        true
+    }
 }
 
 enum TakeDetailRefOutcome {
@@ -456,58 +546,11 @@ impl ThinRemoteTopologyHub {
         if !guard.should_run() {
             return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::Unavailable);
         }
-        let mut store = guard.live_refs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(reporter) = store.by_reporter.get_mut(reporter_fp) else {
-            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::Unavailable);
-        };
-        match reporter.coverage_state {
-            ReporterCoverageState::AccessRestricted => {
-                return TakeDetailRefOutcome::Status(
-                    RemoteConnectionDetailStatus::AccessRestricted,
-                );
-            }
-            ReporterCoverageState::ReporterNeedsUpdate => {
-                return TakeDetailRefOutcome::Status(
-                    RemoteConnectionDetailStatus::ReporterNeedsUpdate,
-                );
-            }
-            ReporterCoverageState::LocalNeedsUpdate => {
-                return TakeDetailRefOutcome::Status(
-                    RemoteConnectionDetailStatus::LocalNeedsUpdate,
-                );
-            }
-            ReporterCoverageState::NoExistingConnection => {
-                return TakeDetailRefOutcome::Status(
-                    RemoteConnectionDetailStatus::NoExistingConnection,
-                );
-            }
-            ReporterCoverageState::Stale => {
-                return TakeDetailRefOutcome::Status(
-                    RemoteConnectionDetailStatus::ReferenceExpired,
-                );
-            }
-            ReporterCoverageState::Unavailable | ReporterCoverageState::Delayed => {
-                return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::Unavailable);
-            }
-            ReporterCoverageState::Reporting => {}
-        }
-        if !reporter.supports_details {
-            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReporterNeedsUpdate);
-        }
-        if reporter.stale {
-            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReferenceExpired);
-        }
-        let key = (direction, peer_fp.to_owned(), connection_id.to_owned());
-        if !reporter.live_connections.contains(&key) {
-            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReferenceExpired);
-        }
-        let Some(detail_ref) = reporter.refs.remove(&key) else {
-            return TakeDetailRefOutcome::Status(RemoteConnectionDetailStatus::ReferenceExpired);
-        };
-        TakeDetailRefOutcome::Ready {
-            generation: reporter.generation,
-            detail_ref,
-        }
+        guard
+            .live_refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_detail_ref(reporter_fp, direction, peer_fp, connection_id)
     }
 
     fn commit_detail_reply(
@@ -523,24 +566,18 @@ impl ThinRemoteTopologyHub {
         if !guard.should_run() {
             return false;
         }
-        let mut store = guard.live_refs.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(reporter) = store.by_reporter.get_mut(reporter_fp) else {
-            return false;
-        };
-        if reporter.generation != expected_generation
-            || reporter.stale
-            || reporter.coverage_state != ReporterCoverageState::Reporting
-        {
-            return false;
-        }
-        let key = (direction, peer_fp.to_owned(), connection_id.to_owned());
-        if !reporter.live_connections.contains(&key) {
-            return false;
-        }
-        if let Some(next_ref) = next_detail_ref {
-            reporter.refs.insert(key, next_ref);
-        }
-        true
+        guard
+            .live_refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_detail_reply(
+                reporter_fp,
+                direction,
+                peer_fp,
+                connection_id,
+                expected_generation,
+                next_detail_ref,
+            )
     }
 }
 
@@ -1208,43 +1245,17 @@ impl HubRunner {
     }
 
     fn check_staleness_and_expiry(&mut self) {
-        let now = Instant::now();
-        let mut changed = false;
-        let mut expired = Vec::new();
-        for (fp, report) in &mut self.reports {
-            let elapsed = now.saturating_duration_since(report.last_progress_at);
-            if elapsed >= self.timings.expire_after {
-                expired.push(fp.clone());
-                changed = true;
-            } else if !report.stale
-                && report.supports_heartbeats
-                && elapsed >= self.timings.stale_after
-            {
-                mark_report_stale(report);
-                self.worker_states
-                    .insert(fp.clone(), ReporterCoverageState::Stale);
-                let mut store = self.live_refs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = store.by_reporter.get_mut(fp) {
-                    entry.stale = true;
-                    entry.coverage_state = ReporterCoverageState::Stale;
-                    entry.live_connections.clear();
-                    entry.refs.clear();
-                }
-                changed = true;
-            }
-        }
-        for fp in expired {
-            self.reports.remove(&fp);
-            self.live_refs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .by_reporter
-                .remove(&fp);
-            if self.worker_states.get(&fp) == Some(&ReporterCoverageState::Stale) {
-                self.worker_states
-                    .insert(fp, ReporterCoverageState::Unavailable);
-            }
-        }
+        self.check_staleness_and_expiry_at(Instant::now());
+    }
+
+    fn check_staleness_and_expiry_at(&mut self, now: Instant) {
+        let changed = apply_staleness_and_expiry(
+            &mut self.reports,
+            &mut self.worker_states,
+            &self.live_refs,
+            self.timings,
+            now,
+        );
         if changed {
             self.publish();
         }
@@ -1342,6 +1353,51 @@ impl HubRunner {
     }
 }
 
+fn apply_staleness_and_expiry(
+    reports: &mut HashMap<String, ActiveReport>,
+    worker_states: &mut HashMap<String, ReporterCoverageState>,
+    live_refs: &Arc<Mutex<LiveDetailRefStore>>,
+    timings: ThinRemoteTopologyTimings,
+    now: Instant,
+) -> bool {
+    let mut changed = false;
+    let mut expired = Vec::new();
+    for (fp, report) in reports.iter_mut() {
+        let elapsed = now.saturating_duration_since(report.last_progress_at);
+        if !report.stale && report.supports_heartbeats && elapsed >= timings.stale_after {
+            mark_report_stale(report);
+            worker_states.insert(fp.clone(), ReporterCoverageState::Stale);
+            let mut store = live_refs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = store.by_reporter.get_mut(fp) {
+                entry.stale = true;
+                entry.coverage_state = ReporterCoverageState::Stale;
+                entry.live_connections.clear();
+                entry.refs.clear();
+            }
+            changed = true;
+        }
+        // Only expire reports that have actually gone stale; a live open
+        // stream from an older non-heartbeat reporter stays valid until
+        // confirmed stream loss, gap, or withdrawal (`#1250`, `#1303`).
+        if report.stale && elapsed >= timings.expire_after {
+            expired.push(fp.clone());
+            changed = true;
+        }
+    }
+    for fp in expired {
+        reports.remove(&fp);
+        live_refs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_reporter
+            .remove(&fp);
+        if worker_states.get(&fp) == Some(&ReporterCoverageState::Stale) {
+            worker_states.insert(fp, ReporterCoverageState::Unavailable);
+        }
+    }
+    changed
+}
+
 fn mark_report_stale(report: &mut ActiveReport) {
     report.stale = true;
     // Withdraw live connection claims when a report goes stale; keep
@@ -1417,5 +1473,392 @@ mod tests {
             )
         );
         assert!(decode_detail_target_id("invalid").is_none());
+    }
+
+    fn sample_snapshot(
+        reporter_fp: &str,
+        peer_fp: &str,
+        conn_id: &str,
+        token: Option<&str>,
+    ) -> NetworkTopologySnapshot {
+        NetworkTopologySnapshot {
+            reporter_fingerprint: reporter_fp.to_owned(),
+            reporter_name: Some("Studio".to_owned()),
+            relationships: vec![shaman_protocol::DisclosedRelationship {
+                direction: DisclosedDirection::Outgoing,
+                peer_fingerprint: peer_fp.to_owned(),
+                peer_name: "NAS".to_owned(),
+                connectivity: shaman_protocol::DisclosedConnectivity::Connected,
+                connections: vec![shaman_protocol::DisclosedConnection {
+                    connection_id: conn_id.to_owned(),
+                    correlation_id: Some("corr-1".to_owned()),
+                    state: shaman_protocol::DisclosedConnectionState::Active,
+                    primary: None,
+                    backups: Vec::new(),
+                    backup_evidence: shaman_protocol::DisclosedBackupEvidence::Complete,
+                    detail_ref: token.map(str::to_owned),
+                }],
+                recent_changes: Vec::new(),
+                history_truncated: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn live_detail_ref_store_rejects_late_reply_after_generation_change_or_staleness() {
+        let mut store = LiveDetailRefStore::default();
+        let key = (
+            DisclosedDirection::Outgoing,
+            "fp-nas".to_owned(),
+            "c1".to_owned(),
+        );
+        let mut live = HashSet::new();
+        live.insert(key.clone());
+        let mut refs = HashMap::new();
+        refs.insert(key.clone(), "tok-1".to_owned());
+        store.by_reporter.insert(
+            "fp-studio".to_owned(),
+            ReporterDetailRefState {
+                generation: 1,
+                supports_details: true,
+                stale: false,
+                coverage_state: ReporterCoverageState::Reporting,
+                live_connections: live,
+                refs,
+            },
+        );
+
+        let (generation, token) = match store.take_detail_ref(
+            "fp-studio",
+            DisclosedDirection::Outgoing,
+            "fp-nas",
+            "c1",
+        ) {
+            TakeDetailRefOutcome::Ready {
+                generation,
+                detail_ref,
+            } => (generation, detail_ref),
+            TakeDetailRefOutcome::Status(status) => panic!("expected Ready, got {status:?}"),
+        };
+        assert_eq!(generation, 1);
+        assert_eq!(token, "tok-1");
+
+        // Superseded generation rejects late reply and refuses to store next_detail_ref.
+        store.by_reporter.get_mut("fp-studio").unwrap().generation = 2;
+        assert!(!store.commit_detail_reply(
+            "fp-studio",
+            DisclosedDirection::Outgoing,
+            "fp-nas",
+            "c1",
+            1,
+            Some("tok-2".to_owned()),
+        ));
+        assert!(!store.by_reporter["fp-studio"].refs.contains_key(&key));
+
+        // Matching live generation commits next_detail_ref cleanly.
+        assert!(store.commit_detail_reply(
+            "fp-studio",
+            DisclosedDirection::Outgoing,
+            "fp-nas",
+            "c1",
+            2,
+            Some("tok-3".to_owned()),
+        ));
+        assert_eq!(
+            store.by_reporter["fp-studio"]
+                .refs
+                .get(&key)
+                .map(String::as_str),
+            Some("tok-3")
+        );
+
+        // Stale reporter rejects late reply even on the same generation.
+        store.by_reporter.get_mut("fp-studio").unwrap().stale = true;
+        assert!(!store.commit_detail_reply(
+            "fp-studio",
+            DisclosedDirection::Outgoing,
+            "fp-nas",
+            "c1",
+            2,
+            Some("tok-4".to_owned()),
+        ));
+    }
+
+    #[test]
+    fn heartbeat_reporter_goes_stale_then_expires_while_non_heartbeat_reporter_stays_live() {
+        let timings = ThinRemoteTopologyTimings {
+            stale_after: Duration::from_millis(30),
+            expire_after: Duration::from_millis(60),
+            stagger_step: Duration::from_millis(5),
+            max_stagger_delay: Duration::from_millis(20),
+        };
+        let t0 = Instant::now();
+        let mut reports = HashMap::new();
+        let mut worker_states = HashMap::new();
+        let live_refs = Arc::new(Mutex::new(LiveDetailRefStore::default()));
+
+        // Modern heartbeat-capable reporter.
+        reports.insert(
+            "fp-modern".to_owned(),
+            ActiveReport {
+                generation: 1,
+                snapshot: sample_snapshot("fp-modern", "fp-nas", "c1", None),
+                stale: false,
+                delayed: false,
+                history_gap: false,
+                last_progress_at: t0,
+                supports_heartbeats: true,
+            },
+        );
+        worker_states.insert("fp-modern".to_owned(), ReporterCoverageState::Reporting);
+        live_refs.lock().unwrap().by_reporter.insert(
+            "fp-modern".to_owned(),
+            ReporterDetailRefState {
+                generation: 1,
+                supports_details: true,
+                stale: false,
+                coverage_state: ReporterCoverageState::Reporting,
+                live_connections: HashSet::from([(
+                    DisclosedDirection::Outgoing,
+                    "fp-nas".to_owned(),
+                    "c1".to_owned(),
+                )]),
+                refs: HashMap::from([(
+                    (
+                        DisclosedDirection::Outgoing,
+                        "fp-nas".to_owned(),
+                        "c1".to_owned(),
+                    ),
+                    "tok-modern".to_owned(),
+                )]),
+            },
+        );
+
+        // Older v157 reporter without heartbeats.
+        reports.insert(
+            "fp-legacy".to_owned(),
+            ActiveReport {
+                generation: 1,
+                snapshot: sample_snapshot("fp-legacy", "fp-attic", "c-old", None),
+                stale: false,
+                delayed: false,
+                history_gap: false,
+                last_progress_at: t0,
+                supports_heartbeats: false,
+            },
+        );
+        worker_states.insert("fp-legacy".to_owned(), ReporterCoverageState::Reporting);
+
+        // At 35ms: modern reporter goes stale (live claims & refs withdrawn); legacy stays live!
+        assert!(apply_staleness_and_expiry(
+            &mut reports,
+            &mut worker_states,
+            &live_refs,
+            timings,
+            t0 + Duration::from_millis(35),
+        ));
+        assert!(reports["fp-modern"].stale);
+        assert!(
+            reports["fp-modern"].snapshot.relationships[0]
+                .connections
+                .is_empty()
+        );
+        assert_eq!(worker_states["fp-modern"], ReporterCoverageState::Stale);
+        assert!(
+            live_refs.lock().unwrap().by_reporter["fp-modern"]
+                .refs
+                .is_empty()
+        );
+        assert!(!reports["fp-legacy"].stale);
+        assert_eq!(
+            reports["fp-legacy"].snapshot.relationships[0]
+                .connections
+                .len(),
+            1
+        );
+
+        // At 70ms: stale modern reporter expires & is removed; live legacy reporter is NOT deleted!
+        assert!(apply_staleness_and_expiry(
+            &mut reports,
+            &mut worker_states,
+            &live_refs,
+            timings,
+            t0 + Duration::from_millis(70),
+        ));
+        assert!(!reports.contains_key("fp-modern"));
+        assert_eq!(
+            worker_states["fp-modern"],
+            ReporterCoverageState::Unavailable
+        );
+        assert!(reports.contains_key("fp-legacy"));
+        assert!(!reports["fp-legacy"].stale);
+        assert_eq!(
+            reports["fp-legacy"].snapshot.relationships[0]
+                .connections
+                .len(),
+            1
+        );
+
+        // Once the legacy reporter actually goes stale (e.g. stream loss), it expires cleanly.
+        mark_report_stale(reports.get_mut("fp-legacy").unwrap());
+        assert!(apply_staleness_and_expiry(
+            &mut reports,
+            &mut worker_states,
+            &live_refs,
+            timings,
+            t0 + Duration::from_millis(80),
+        ));
+        assert!(!reports.contains_key("fp-legacy"));
+    }
+
+    #[tokio::test]
+    async fn hub_runner_handles_revocation_gap_recovery_and_ignores_superseded_snapshots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redeemer = Redeemer::new(
+            dir.path(),
+            shaman_pairing::PairingProtocol::CURRENT,
+            Arc::new(shaman_pairing::GivenIdentity(
+                shaman_pairing::IdentityMaterial::fresh(),
+            )),
+            shaman_pairing::RedeemerTimings::default(),
+        )
+        .expect("open redeemer");
+        let relays =
+            crate::relays::Relays::for_tests(dir.path(), &tokio::runtime::Handle::current());
+        let remotes = Remotes::new(
+            redeemer.clone(),
+            relays,
+            &[],
+            &std::collections::BTreeMap::new(),
+        );
+        let live_refs = Arc::new(Mutex::new(LiveDetailRefStore::default()));
+        let (tx, _rx) = watch::channel(RemoteNetworkTopologySnapshot::default());
+        let (worker_tx, _worker_rx) = mpsc::unbounded_channel();
+        let mut runner = HubRunner {
+            redeemer,
+            remotes,
+            tx,
+            live_refs: Arc::clone(&live_refs),
+            worker_tx,
+            timings: ThinRemoteTopologyTimings::default(),
+            next_generation: 2,
+            revision: 0,
+            workers: HashMap::new(),
+            reports: HashMap::new(),
+            worker_states: HashMap::new(),
+            servers: vec![DistinctOutgoingServer {
+                fingerprint: "fp-studio".to_owned(),
+                pin: Fingerprint::from_bytes([1u8; 32]),
+                name: "Studio".to_owned(),
+                has_live_connection: true,
+                static_block: None,
+            }],
+        };
+
+        // Bind gen 1 and accept initial snapshot.
+        runner.workers.insert(
+            "fp-studio".to_owned(),
+            ActiveWorker {
+                generation: 1,
+                handle: tokio::spawn(async {}),
+                carrier_connection_id: None,
+                supports_heartbeats: true,
+                supports_details: true,
+            },
+        );
+        runner.handle_worker_message(WorkerMessage::Snapshot {
+            reporter_fingerprint: "fp-studio".to_owned(),
+            generation: 1,
+            event: NetworkTopologyEvent {
+                seq: 1,
+                snapshot: sample_snapshot("fp-studio", "fp-nas", "c1", Some("tok-1")),
+                delayed: false,
+            },
+        });
+        assert_eq!(runner.reports["fp-studio"].generation, 1);
+        assert_eq!(
+            runner.reports["fp-studio"].snapshot.relationships[0]
+                .connections
+                .len(),
+            1
+        );
+
+        // Gap on gen 1 marks report stale with history_gap and withdraws live claims & refs.
+        runner.handle_worker_message(WorkerMessage::GapDetected {
+            reporter_fingerprint: "fp-studio".to_owned(),
+            generation: 1,
+        });
+        assert!(runner.reports["fp-studio"].stale);
+        assert!(runner.reports["fp-studio"].history_gap);
+        assert!(
+            runner.reports["fp-studio"].snapshot.relationships[0]
+                .connections
+                .is_empty()
+        );
+        assert!(
+            live_refs.lock().unwrap().by_reporter["fp-studio"]
+                .refs
+                .is_empty()
+        );
+
+        // Fresh gen 2 snapshot recovers Reporting while preserving history_gap.
+        runner.workers.insert(
+            "fp-studio".to_owned(),
+            ActiveWorker {
+                generation: 2,
+                handle: tokio::spawn(async {}),
+                carrier_connection_id: None,
+                supports_heartbeats: true,
+                supports_details: true,
+            },
+        );
+        runner.handle_worker_message(WorkerMessage::Snapshot {
+            reporter_fingerprint: "fp-studio".to_owned(),
+            generation: 2,
+            event: NetworkTopologyEvent {
+                seq: 1,
+                snapshot: sample_snapshot("fp-studio", "fp-nas", "c2", Some("tok-2")),
+                delayed: false,
+            },
+        });
+        assert!(!runner.reports["fp-studio"].stale);
+        assert!(runner.reports["fp-studio"].history_gap);
+        assert_eq!(
+            runner.reports["fp-studio"].snapshot.relationships[0].connections[0].connection_id,
+            "c2"
+        );
+
+        // Superseded snapshot from gen 1 is ignored completely.
+        runner.handle_worker_message(WorkerMessage::Snapshot {
+            reporter_fingerprint: "fp-studio".to_owned(),
+            generation: 1,
+            event: NetworkTopologyEvent {
+                seq: 99,
+                snapshot: sample_snapshot("fp-studio", "fp-old", "c-old", Some("tok-old")),
+                delayed: false,
+            },
+        });
+        assert_eq!(runner.reports["fp-studio"].generation, 2);
+        assert_eq!(
+            runner.reports["fp-studio"].snapshot.relationships[0].connections[0].connection_id,
+            "c2"
+        );
+
+        // Revocation (Withdrawn) purges report, refs, and sets AccessRestricted immediately.
+        runner.handle_worker_message(WorkerMessage::Withdrawn {
+            reporter_fingerprint: "fp-studio".to_owned(),
+            generation: 2,
+            reason: NetworkTopologyWithdrawalReason::AccessRevoked,
+        });
+        assert!(!runner.reports.contains_key("fp-studio"));
+        assert_eq!(
+            runner.worker_states["fp-studio"],
+            ReporterCoverageState::AccessRestricted
+        );
+        assert!(
+            live_refs.lock().unwrap().by_reporter["fp-studio"]
+                .refs
+                .is_empty()
+        );
     }
 }

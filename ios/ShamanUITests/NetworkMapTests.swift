@@ -302,8 +302,8 @@ final class NetworkMapTests: XCTestCase {
     notify_post("com.jaketucker.shaman.fake.mapDisagree")
     let lower = app.buttons["map.lower"]
     lower.tap()
-    let studioLaptopRel = app.scrolled(to: app.buttons["map.list.rel.Studio.laptop"], over: listView)
-    XCTAssertTrue(studioLaptopRel.label.contains("Reports differ"))
+    _ = app.scrolled(to: app.buttons["map.list.rel.Studio.laptop"], over: listView)
+    XCTAssertTrue(waitForLabel("map.list.rel.Studio.laptop", containing: "Reports differ", in: app))
 
     // Select attic (reported solely by Studio), then revoke Studio mid-inspection -> attic purged cleanly.
     let atticRow = app.scrolled(to: app.buttons["map.list.remote.attic"], over: listView)
@@ -312,5 +312,16 @@ final class NetworkMapTests: XCTestCase {
 
     notify_post("com.jaketucker.shaman.fake.mapRevokeStudio")
     XCTAssertTrue(waitForLabel("map.title", equals: "This iPhone", in: app))
+
+    // Verify attic is purged from Back history (Back goes to NAS, never attic) and Studio + NAS remain.
+    let back = app.buttons["map.back"]
+    XCTAssertTrue(back.isEnabled)
+    back.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "NAS", in: app))
+    XCTAssertFalse(app.buttons["map.list.remote.attic"].exists)
+    let studioListRow = app.scrolled(to: app.buttons["map.list.server.Studio"], over: listView)
+    XCTAssertTrue(studioListRow.exists)
+    let nasListRow = app.scrolled(to: app.buttons["map.list.remote.NAS"], over: listView)
+    XCTAssertTrue(nasListRow.exists)
   }
 }

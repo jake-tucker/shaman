@@ -521,6 +521,24 @@ impl ServingServer {
             .expect("set peer network sharing");
     }
 
+    /// Sets this Server's network-sharing choice for the outgoing Remote
+    /// named `remote_name`.
+    pub async fn set_remote_network_sharing(&self, remote_name: &str, share: bool) {
+        self.client
+            .set_remote_network_sharing(remote_name, share)
+            .await
+            .expect("set remote network sharing");
+    }
+
+    /// Triggers an independent connectivity probe to the outgoing Remote named
+    /// `remote_name` so sharing choices converge and a standing carrier opens.
+    pub async fn probe_remote(&self, remote_name: &str) {
+        self.client
+            .probe_remote(remote_name)
+            .await
+            .expect("probe remote");
+    }
+
     /// Has every Session of its ACP Provider run unrestricted until told
     /// otherwise, as a Server whose user pins so does.
     pub async fn allow_all_by_default(&self) {

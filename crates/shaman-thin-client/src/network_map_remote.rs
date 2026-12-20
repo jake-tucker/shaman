@@ -19,12 +19,19 @@ use shaman_client_model::network_topology::{
     remote_detail_status_note, reported_by_label, reports_differ_summary,
 };
 use shaman_protocol::{
-    DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupState, DisclosedConnection,
+    DisclosedAddress, DisclosedAddressKind, DisclosedAddressSource, DisclosedBackupEvidence,
+    DisclosedBackupPath, DisclosedBackupPathDetail, DisclosedBackupState, DisclosedConnection,
     DisclosedConnectionDetail, DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection,
-    DisclosedHistoryEvent, DisclosedObservationKind, DisclosedPath, DisclosedPathKind,
-    LiveConnectionRecord, RemoteConnectionDetailStatus, RemoteNetworkTopologySnapshot,
-    RemoteTopologyReport, ReporterCoverage, ReporterCoverageState, format_elapsed_age,
+    DisclosedHistoryEvent, DisclosedInterface, DisclosedInterfaceKind, DisclosedLatencyState,
+    DisclosedObservationKind, DisclosedOptionalObservation, DisclosedPath, DisclosedPathDetail,
+    DisclosedPathKind, LiveConnectionRecord, RemoteConnectionDetailStatus,
+    RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage, ReporterCoverageState,
+    ServingPathKind, format_elapsed_age,
 };
+
+/// Shared heading for revealed remote connection details (used by both
+/// `NetworkMapWords` and `format_remote_connection_details`).
+pub(crate) const REMOTE_DETAILS_HEADING: &str = "Reported connection details";
 
 use crate::{
     network_map::{
@@ -98,11 +105,21 @@ pub struct NetworkMapReporterCoverage {
 pub struct NetworkMapAttributedAccount {
     pub source_name: String,
     pub age_label: String,
+    pub heading_label: String,
+    pub inline_summary: String,
     pub summary: String,
     pub latency_label: String,
     pub is_local: bool,
     pub can_reveal_details: bool,
     pub detail_target_id: Option<String>,
+}
+
+/// One related machine linked to a server or discovered machine in the
+/// inspector (core-resolved so Swift never folds `source_id`/`target_id`).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkMapRelatedMachine {
+    pub id: String,
+    pub name: String,
 }
 
 /// One reconciled connection on a reported remote directed relationship.
@@ -161,11 +178,14 @@ pub struct NetworkMapRemoteMachine {
     pub badge: String,
     pub symbol_name: String,
     pub node_detail: String,
+    pub graph_detail: String,
     pub collapsed_summary: String,
     pub no_access_note: String,
     pub reported_by_labels: Vec<String>,
     pub stale: bool,
     pub stale_note: Option<String>,
+    pub relationships: Vec<NetworkMapRemoteRelationship>,
+    pub related_machines: Vec<NetworkMapRelatedMachine>,
     pub accessibility_label: String,
 }
 
@@ -201,6 +221,7 @@ impl From<RemoteConnectionDetailStatus> for NetworkMapRemoteDetailStatus {
 pub struct NetworkMapRemoteObservation {
     pub kind_label: String,
     pub attribution: String,
+    pub heading_label: String,
     pub value: String,
     /// Present for desktop Tailscale observations to keep exact flow carriage
     /// explicitly unknown (`#1251`).
@@ -330,6 +351,13 @@ pub(crate) struct ProjectedRemoteTopology {
     pub coverage: Vec<NetworkMapReporterCoverage>,
     pub remote_machines: Vec<NetworkMapRemoteMachine>,
     pub remote_relationships: Vec<NetworkMapRemoteRelationship>,
+    /// All currently live, non-stale remote detail target IDs so Swift checks
+    /// membership directly without folding over snapshots.
+    pub live_remote_detail_target_ids: Vec<String>,
+    /// Keyed by `paired_server_fingerprint`.
+    pub server_remote_relationships: HashMap<String, Vec<NetworkMapRemoteRelationship>>,
+    /// Keyed by `paired_server_fingerprint`.
+    pub server_related_machines: HashMap<String, Vec<NetworkMapRelatedMachine>>,
     /// Keyed by `(paired_server_fingerprint, local_connection_id)`.
     pub local_reconciliation: HashMap<(String, String), LocalConnectionReconciliation>,
     /// Keyed by `paired_server_fingerprint` when both endpoints report without
@@ -348,7 +376,7 @@ pub(crate) fn format_remote_connection_details(
         return NetworkMapRemoteConnectionDetails {
             status: status.into(),
             status_note: Some(remote_detail_status_note(status, reporter_name)),
-            heading: "Reported connection details".to_owned(),
+            heading: REMOTE_DETAILS_HEADING.to_owned(),
             attribution_label: reported_by_label(reporter_name),
             primary_detail: None,
             backup_details: Vec::new(),
@@ -366,7 +394,7 @@ pub(crate) fn format_remote_connection_details(
                 RemoteConnectionDetailStatus::Unavailable,
                 reporter_name,
             )),
-            heading: "Reported connection details".to_owned(),
+            heading: REMOTE_DETAILS_HEADING.to_owned(),
             attribution_label: reported_by_label(reporter_name),
             primary_detail: None,
             backup_details: Vec::new(),
@@ -377,11 +405,15 @@ pub(crate) fn format_remote_connection_details(
         };
     };
 
-    let source_name = detail
-        .reporter_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(reporter_name);
+    let source_name = if !reporter_name.trim().is_empty() {
+        reporter_name
+    } else {
+        detail
+            .reporter_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("server")
+    };
     let primary_detail = detail.primary.as_ref().map(|p| {
         let mut parts = vec![p.kind.label().to_owned()];
         let lat = disclosed_detail_latency_label(p.latency_state, p.latency_ms);
@@ -436,9 +468,12 @@ pub(crate) fn format_remote_connection_details(
             } else {
                 obs.attribution.clone()
             };
+            let kind_label = obs.kind.label().to_owned();
+            let heading_label = format!("{kind_label} · {attribution}");
             NetworkMapRemoteObservation {
-                kind_label: obs.kind.label().to_owned(),
+                kind_label,
                 attribution,
+                heading_label,
                 value: obs.value.clone(),
                 flow_carriage_note,
             }
@@ -454,7 +489,7 @@ pub(crate) fn format_remote_connection_details(
     NetworkMapRemoteConnectionDetails {
         status: NetworkMapRemoteDetailStatus::Loaded,
         status_note: None,
-        heading: "Reported connection details".to_owned(),
+        heading: REMOTE_DETAILS_HEADING.to_owned(),
         attribution_label: reported_by_label(source_name),
         primary_detail,
         backup_details,
@@ -751,20 +786,40 @@ where
                     let summary = reports_differ
                         .then(|| reports_differ_summary(primary_account, secondary_account));
                     let note = reports_differ.then(|| LOCAL_PRECEDENCE_NOTE.to_owned());
+                    let primary_age = primary_account.age_label();
+                    let primary_summary = primary_account.observation_summary();
+                    let secondary_age = secondary_account.age_label();
+                    let secondary_summary = secondary_account.observation_summary();
                     let accounts = vec![
                         NetworkMapAttributedAccount {
+                            heading_label: format!(
+                                "{} · {primary_age}",
+                                primary_account.source_name
+                            ),
+                            inline_summary: format!(
+                                "{} ({primary_age}) · {primary_summary}",
+                                primary_account.source_name
+                            ),
                             source_name: primary_account.source_name.clone(),
-                            age_label: primary_account.age_label(),
-                            summary: primary_account.observation_summary(),
+                            age_label: primary_age,
+                            summary: primary_summary,
                             latency_label: "Observed locally".to_owned(),
                             is_local: true,
                             can_reveal_details: false,
                             detail_target_id: None,
                         },
                         NetworkMapAttributedAccount {
+                            heading_label: format!(
+                                "{} · {secondary_age}",
+                                secondary_account.source_name
+                            ),
+                            inline_summary: format!(
+                                "{} ({secondary_age}) · {secondary_summary}",
+                                secondary_account.source_name
+                            ),
                             source_name: secondary_account.source_name.clone(),
-                            age_label: secondary_account.age_label(),
-                            summary: secondary_account.observation_summary(),
+                            age_label: secondary_age,
+                            summary: secondary_summary,
                             latency_label: peer_latency,
                             is_local: false,
                             can_reveal_details: peer_revealable,
@@ -918,10 +973,17 @@ where
                 .cloned()
                 .unwrap_or((false, None));
 
+            let primary_age = primary.age_label();
+            let primary_summary = primary.observation_summary();
             let mut accounts = vec![NetworkMapAttributedAccount {
+                heading_label: format!("{} · {primary_age}", primary.source_name),
+                inline_summary: format!(
+                    "{} ({primary_age}) · {primary_summary}",
+                    primary.source_name
+                ),
                 source_name: primary.source_name.clone(),
-                age_label: primary.age_label(),
-                summary: primary.observation_summary(),
+                age_label: primary_age,
+                summary: primary_summary,
                 latency_label: primary_latency.clone(),
                 is_local: false,
                 can_reveal_details: primary_revealable,
@@ -937,10 +999,14 @@ where
                     .get(&sec_key)
                     .cloned()
                     .unwrap_or((false, None));
+                let sec_age = sec.age_label();
+                let sec_summary = sec.observation_summary();
                 accounts.push(NetworkMapAttributedAccount {
+                    heading_label: format!("{} · {sec_age}", sec.source_name),
+                    inline_summary: format!("{} ({sec_age}) · {sec_summary}", sec.source_name),
                     source_name: sec.source_name.clone(),
-                    age_label: sec.age_label(),
-                    summary: sec.observation_summary(),
+                    age_label: sec_age,
+                    summary: sec_summary,
                     latency_label: sec_latency,
                     is_local: false,
                     can_reveal_details: sec_revealable,
@@ -1113,20 +1179,72 @@ where
         let accessibility_label =
             format!("{name}, {DISCOVERED_MACHINE_BADGE}, {collapsed_summary}");
 
+        let graph_detail = format!("{DISCOVERED_MACHINE_BADGE} · {node_detail}");
+        let machine_relationships: Vec<NetworkMapRemoteRelationship> = remote_relationships
+            .iter()
+            .filter(|rel| rel.source_id == fp || rel.target_id == fp)
+            .cloned()
+            .collect();
+        let related_machines = related_machines_for(&fp, &machine_relationships);
+
         remote_machines.push(NetworkMapRemoteMachine {
             id: fp,
             name,
             badge: DISCOVERED_MACHINE_BADGE.to_owned(),
             symbol_name,
             node_detail,
+            graph_detail,
             collapsed_summary,
             no_access_note: DISCOVERED_NO_ACCESS_NOTE.to_owned(),
             reported_by_labels,
             stale: all_stale,
             stale_note: all_stale.then(|| REMOTE_STALE_NOTE.to_owned()),
+            relationships: machine_relationships,
+            related_machines,
             accessibility_label,
         });
     }
+
+    let mut server_remote_relationships: HashMap<String, Vec<NetworkMapRemoteRelationship>> =
+        HashMap::new();
+    let mut server_related_machines: HashMap<String, Vec<NetworkMapRelatedMachine>> =
+        HashMap::new();
+    for (fp, _) in paired_servers {
+        let rels: Vec<NetworkMapRemoteRelationship> = remote_relationships
+            .iter()
+            .filter(|rel| rel.source_id == *fp || rel.target_id == *fp)
+            .cloned()
+            .collect();
+        let related = related_machines_for(fp, &rels);
+        server_remote_relationships.insert(fp.clone(), rels);
+        server_related_machines.insert(fp.clone(), related);
+    }
+
+    let mut live_targets_set: HashSet<String> = HashSet::new();
+    for rel in &remote_relationships {
+        if rel.stale {
+            continue;
+        }
+        for conn in &rel.connections {
+            if let Some(id) = &conn.detail_target_id {
+                live_targets_set.insert(id.clone());
+            }
+            for acc in &conn.accounts {
+                if let Some(id) = &acc.detail_target_id {
+                    live_targets_set.insert(id.clone());
+                }
+            }
+        }
+    }
+    for rec in local_reconciliation.values() {
+        for acc in &rec.accounts {
+            if let Some(id) = &acc.detail_target_id {
+                live_targets_set.insert(id.clone());
+            }
+        }
+    }
+    let mut live_remote_detail_target_ids: Vec<String> = live_targets_set.into_iter().collect();
+    live_remote_detail_target_ids.sort();
 
     ProjectedRemoteTopology {
         coverage_summary,
@@ -1134,6 +1252,9 @@ where
         coverage,
         remote_machines,
         remote_relationships,
+        live_remote_detail_target_ids,
+        server_remote_relationships,
+        server_related_machines,
         local_reconciliation,
         server_unmatched_notes,
     }
@@ -1353,29 +1474,85 @@ pub(crate) fn snapshot_from_uniffi_remote_inputs(
     )
 }
 
+/// Neutral UniFFI address kind for formatting revealed remote details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NetworkMapRemoteAddressKind {
+    Direct,
+    Relay,
+    Unknown,
+}
+
+/// Neutral UniFFI address provenance for formatting revealed remote details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NetworkMapRemoteAddressSource {
+    OfferedWay,
+    ObservedEndpoint,
+    Unknown,
+}
+
+/// Neutral UniFFI address entry for formatting revealed remote details.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkMapRemoteAddressInput {
+    pub kind: NetworkMapRemoteAddressKind,
+    pub value: String,
+    pub source: NetworkMapRemoteAddressSource,
+}
+
+/// Neutral UniFFI interface kind for formatting revealed remote details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NetworkMapRemoteInterfaceKind {
+    Wifi,
+    Ethernet,
+    Other,
+    Unknown,
+}
+
+/// Neutral UniFFI interface entry for formatting revealed remote details.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkMapRemoteInterfaceInput {
+    pub interface_name: Option<String>,
+    pub kind: NetworkMapRemoteInterfaceKind,
+    pub detail: Option<String>,
+}
+
+/// Neutral UniFFI observation kind for formatting revealed remote details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum NetworkMapRemoteObservationKind {
+    Tailscale,
+    LocalDiscovery,
+    TransportDiagnostic,
+    Unknown,
+}
+
 /// Neutral UniFFI input for formatting an attributed desktop observation in
 /// fakes/tests through the exact same Rust core formatter as live reveals.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct NetworkMapRemoteObservationInput {
-    pub is_tailscale: bool,
-    pub kind_label: Option<String>,
-    pub attribution: String,
+    pub kind: NetworkMapRemoteObservationKind,
     pub value: String,
 }
 
-/// Formats a remote connection detail reveal response through the exact same
-/// Rust formatter used by live on-demand reveals (so Swift never writes
-/// domain copy or Tailscale caveats).
+/// Neutral UniFFI structured detail payload so fakes pass only raw structured
+/// fields and Rust owns 100% of formatting and wording.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkMapRemoteDetailInput {
+    pub primary_kind: Option<NetworkMapPathKind>,
+    pub primary_latency_ms: Option<u64>,
+    pub primary_response_age_ms: Option<u64>,
+    pub backups: Vec<NetworkMapBackupObservation>,
+    pub addresses: Vec<NetworkMapRemoteAddressInput>,
+    pub interfaces: Vec<NetworkMapRemoteInterfaceInput>,
+    pub observations: Vec<NetworkMapRemoteObservationInput>,
+}
+
+/// Formats a remote connection detail reveal response through the single
+/// unified Rust formatter used by live on-demand reveals (so Swift never
+/// writes domain prose or Tailscale caveats).
 #[uniffi::export]
-#[allow(clippy::too_many_arguments)]
 pub fn network_map_format_remote_details(
     status: NetworkMapRemoteDetailStatus,
     reporter_name: String,
-    primary_detail: Option<String>,
-    backup_details: Vec<String>,
-    addresses: Vec<String>,
-    interfaces: Vec<String>,
-    observations: Vec<NetworkMapRemoteObservationInput>,
+    detail: Option<NetworkMapRemoteDetailInput>,
 ) -> NetworkMapRemoteConnectionDetails {
     let proto_status = match status {
         NetworkMapRemoteDetailStatus::Loaded => RemoteConnectionDetailStatus::Loaded,
@@ -1396,55 +1573,138 @@ pub fn network_map_format_remote_details(
         }
         NetworkMapRemoteDetailStatus::Unavailable => RemoteConnectionDetailStatus::Unavailable,
     };
-    if proto_status != RemoteConnectionDetailStatus::Loaded {
-        return format_remote_connection_details(proto_status, None, &reporter_name);
-    }
-    let formatted_observations: Vec<NetworkMapRemoteObservation> = observations
-        .into_iter()
-        .map(|obs| {
-            let flow_carriage_note = obs.is_tailscale.then(|| {
-                "Attributed desktop Tailscale report. Exact flow carriage is unknown.".to_owned()
+    let disclosed = detail.map(|input| {
+        let primary = input.primary_kind.map(|kind| DisclosedPathDetail {
+            path_id: "primary".to_owned(),
+            kind: DisclosedPathKind::from(ServingPathKind::from(kind)),
+            reporter_leg_carrier: None,
+            peer_leg_carrier: None,
+            last_response_age_ms: input.primary_response_age_ms,
+            latency_state: if input.primary_latency_ms.is_some() {
+                DisclosedLatencyState::Measured
+            } else {
+                DisclosedLatencyState::Unavailable
+            },
+            latency_ms: input.primary_latency_ms,
+        });
+        let backups = input
+            .backups
+            .into_iter()
+            .map(|b| DisclosedBackupPathDetail {
+                path_id: b.path_id,
+                kind: DisclosedPathKind::from(ServingPathKind::from(b.kind)),
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                state: if b.ready {
+                    DisclosedBackupState::Ready
+                } else if b.awaiting_validation {
+                    DisclosedBackupState::AwaitingValidation
+                } else {
+                    DisclosedBackupState::Unavailable
+                },
+                last_validation_age_ms: b.last_validation_age_ms,
+                latency_state: if b.latency_ms.is_some() {
+                    DisclosedLatencyState::Measured
+                } else {
+                    DisclosedLatencyState::Unavailable
+                },
+                latency_ms: b.latency_ms,
+            })
+            .collect();
+        let addresses = input
+            .addresses
+            .into_iter()
+            .map(|a| DisclosedAddress {
+                kind: match a.kind {
+                    NetworkMapRemoteAddressKind::Direct => DisclosedAddressKind::Direct,
+                    NetworkMapRemoteAddressKind::Relay => DisclosedAddressKind::Relay,
+                    NetworkMapRemoteAddressKind::Unknown => DisclosedAddressKind::Unknown,
+                },
+                value: a.value,
+                source: match a.source {
+                    NetworkMapRemoteAddressSource::OfferedWay => DisclosedAddressSource::OfferedWay,
+                    NetworkMapRemoteAddressSource::ObservedEndpoint => {
+                        DisclosedAddressSource::ObservedEndpoint
+                    }
+                    NetworkMapRemoteAddressSource::Unknown => DisclosedAddressSource::Unknown,
+                },
+            })
+            .collect();
+        let interfaces = input
+            .interfaces
+            .into_iter()
+            .map(|i| DisclosedInterface {
+                interface_name: i.interface_name,
+                interface_index: None,
+                kind: match i.kind {
+                    NetworkMapRemoteInterfaceKind::Wifi => DisclosedInterfaceKind::Wifi,
+                    NetworkMapRemoteInterfaceKind::Ethernet => DisclosedInterfaceKind::Ethernet,
+                    NetworkMapRemoteInterfaceKind::Other => DisclosedInterfaceKind::Other,
+                    NetworkMapRemoteInterfaceKind::Unknown => DisclosedInterfaceKind::Unknown,
+                },
+                detail: i.detail,
+            })
+            .collect();
+        let observations = input
+            .observations
+            .into_iter()
+            .map(|o| DisclosedOptionalObservation {
+                kind: match o.kind {
+                    NetworkMapRemoteObservationKind::Tailscale => {
+                        DisclosedObservationKind::Tailscale
+                    }
+                    NetworkMapRemoteObservationKind::LocalDiscovery => {
+                        DisclosedObservationKind::LocalDiscovery
+                    }
+                    NetworkMapRemoteObservationKind::TransportDiagnostic => {
+                        DisclosedObservationKind::TransportDiagnostic
+                    }
+                    NetworkMapRemoteObservationKind::Unknown => DisclosedObservationKind::Unknown,
+                },
+                attribution: String::new(),
+                value: o.value,
+            })
+            .collect();
+        DisclosedConnectionDetail {
+            reporter_fingerprint: String::new(),
+            reporter_name: Some(reporter_name.clone()),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: String::new(),
+            peer_name: String::new(),
+            connection_id: String::new(),
+            state: DisclosedConnectionState::Active,
+            primary,
+            backups,
+            backup_evidence: DisclosedBackupEvidence::Complete,
+            addresses,
+            interfaces,
+            observations,
+            next_detail_ref: None,
+        }
+    });
+    format_remote_connection_details(proto_status, disclosed, &reporter_name)
+}
+
+fn related_machines_for(
+    machine_id: &str,
+    relationships: &[NetworkMapRemoteRelationship],
+) -> Vec<NetworkMapRelatedMachine> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for rel in relationships {
+        let (peer_id, peer_name) = if rel.source_id == machine_id {
+            (&rel.target_id, &rel.target_name)
+        } else {
+            (&rel.source_id, &rel.source_name)
+        };
+        if peer_id != THIS_IPHONE_NODE_ID && seen.insert(peer_id.clone()) {
+            out.push(NetworkMapRelatedMachine {
+                id: peer_id.clone(),
+                name: peer_name.clone(),
             });
-            let kind_label = if obs.is_tailscale {
-                DisclosedObservationKind::Tailscale.label().to_owned()
-            } else {
-                obs.kind_label.unwrap_or_else(|| {
-                    DisclosedObservationKind::TransportDiagnostic
-                        .label()
-                        .to_owned()
-                })
-            };
-            let attribution = if obs.attribution.trim().is_empty() {
-                reported_by_label(&reporter_name)
-            } else {
-                obs.attribution
-            };
-            NetworkMapRemoteObservation {
-                kind_label,
-                attribution,
-                value: obs.value,
-                flow_carriage_note,
-            }
-        })
-        .collect();
-    let empty_message = (primary_detail.is_none()
-        && backup_details.is_empty()
-        && addresses.is_empty()
-        && interfaces.is_empty()
-        && formatted_observations.is_empty())
-    .then(|| "No additional technical details available for this connection.".to_owned());
-    NetworkMapRemoteConnectionDetails {
-        status: NetworkMapRemoteDetailStatus::Loaded,
-        status_note: None,
-        heading: "Reported connection details".to_owned(),
-        attribution_label: reported_by_label(&reporter_name),
-        primary_detail,
-        backup_details,
-        addresses,
-        interfaces,
-        observations: formatted_observations,
-        empty_message,
+        }
     }
+    out
 }
 
 fn format_remote_badge(index: usize) -> String {

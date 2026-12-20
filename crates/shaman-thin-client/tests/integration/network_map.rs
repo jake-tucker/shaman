@@ -278,12 +278,29 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
 #[tokio::test(flavor = "multi_thread")]
 async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_departure_or_background()
  {
-    let server = ServingServer::start("thin-netmap-remote-studio").await;
+    let studio = ServingServer::start("thin-netmap-remote-studio").await;
+    let nas = ServingServer::start("thin-netmap-remote-nas").await;
     let phone = Phone::new();
 
-    // Pair with Studio so an existing authenticated outgoing connection opens.
-    let invite = server
-        .invite(vec![Way::Direct(server.serving_address())])
+    // Pair Studio -> NAS and enable mutual network sharing between them so
+    // Studio discloses NAS as a report-only machine to Phone (which never
+    // pairs with NAS).
+    studio.pair_with(&nas, "NAS").await;
+    let nas_peers = nas.peers().await;
+    let studio_fp_on_nas = nas_peers
+        .first()
+        .expect("Studio paired on NAS")
+        .fingerprint
+        .clone();
+    studio.set_remote_network_sharing("NAS", true).await;
+    nas.set_peer_network_sharing(&studio_fp_on_nas, true).await;
+    studio.probe_remote("NAS").await;
+
+    // Pair Phone ONLY with Studio so an existing authenticated outgoing
+    // connection opens, and enable mutual sharing on Phone <-> Studio too so
+    // Studio discloses the live authenticated connection with a real detail_ref.
+    let invite = studio
+        .invite(vec![Way::Direct(studio.serving_address())])
         .await;
     let outcome = phone
         .window
@@ -295,6 +312,14 @@ async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_de
             name: "Studio".to_owned()
         }
     );
+    let phone_fp = phone.device().await.fingerprint;
+    let studio_remote_id = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .set_network_sharing(studio_remote_id, true)
+        .await
+        .expect("phone enables sharing with Studio");
+    studio.set_peer_network_sharing(&phone_fp, true).await;
 
     // Report scene foreground active.
     phone
@@ -307,14 +332,19 @@ async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_de
     let (collector_b, mut rx_b) = SnapshotCollector::new();
     let sub_b = phone.core.watch_network_map(collector_b.clone());
 
-    let reporting_a = wait_for_history("Studio reporting on A", &collector_a, &mut rx_a, |s| {
+    let reporting_a = wait_for_history("Studio reporting NAS on A", &collector_a, &mut rx_a, |s| {
         s.coverage_summary == "1 of 1 server reporting"
             && s.coverage.iter().any(|c| {
                 c.reporter_name == "Studio" && c.state == NetworkMapReporterCoverageState::Reporting
             })
+            && s.remote_machines.iter().any(|m| m.name == "NAS")
+            && !s.live_remote_detail_target_ids.is_empty()
     })
     .await;
     assert_eq!(reporting_a.coverage.len(), 1);
+    assert_eq!(reporting_a.servers.len(), 1);
+    assert_eq!(reporting_a.remote_machines[0].name, "NAS");
+    assert_eq!(reporting_a.remote_machines[0].badge, "Discovered");
     let studio_id = reporting_a.coverage[0].reporter_id.clone();
     assert_eq!(
         phone.core.viewing_mode(&studio_id),
@@ -322,11 +352,26 @@ async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_de
         "remote network map subscription must never add active viewing demand"
     );
 
-    let reporting_b = wait_for_history("Studio reporting on B", &collector_b, &mut rx_b, |s| {
+    let reporting_b = wait_for_history("Studio reporting NAS on B", &collector_b, &mut rx_b, |s| {
         s.coverage_summary == "1 of 1 server reporting"
+            && s.remote_machines.iter().any(|m| m.name == "NAS")
     })
     .await;
     assert_eq!(reporting_b.coverage.len(), 1);
+
+    // Reveal real scoped remote connection details for Studio -> NAS over the
+    // existing connection.
+    let detail_target = reporting_a
+        .live_remote_detail_target_ids
+        .first()
+        .expect("live remote detail target")
+        .clone();
+    let loaded_detail = phone
+        .core
+        .network_map_remote_connection_details(detail_target.clone())
+        .await;
+    assert_eq!(loaded_detail.status, NetworkMapRemoteDetailStatus::Loaded);
+    assert_eq!(loaded_detail.attribution_label, "Reported by Studio");
 
     // Invalid/unknown detail target is rejected uniformly with plain-English copy.
     let invalid_detail = phone
@@ -348,21 +393,46 @@ async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_de
         RemoteViewingMode::ForegroundIdle
     );
 
-    // Backgrounding the app cancels subscriptions and clears remote state while
-    // preserving local paired server evidence.
+    // Closing the LAST foreground map immediately purges remote state and
+    // rejects subsequent detail reveals while preserving local Studio evidence.
+    sub_b.cancel();
+    let after_last_departure = phone
+        .core
+        .network_map_remote_connection_details(detail_target)
+        .await;
+    assert_ne!(
+        after_last_departure.status,
+        NetworkMapRemoteDetailStatus::Loaded
+    );
+
+    // Re-opening a foreground map re-subscribes cleanly, and backgrounding
+    // cancels subscriptions and clears remote state while preserving local
+    // Studio evidence.
+    let (collector_c, mut rx_c) = SnapshotCollector::new();
+    let sub_c = phone.core.watch_network_map(collector_c.clone());
+    let reporting_c = wait_for_history(
+        "Studio reporting NAS again on C",
+        &collector_c,
+        &mut rx_c,
+        |s| {
+            s.coverage_summary == "1 of 1 server reporting"
+                && s.remote_machines.iter().any(|m| m.name == "NAS")
+        },
+    )
+    .await;
+
     phone
         .core
         .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
-    let backgrounded = wait_for_history("cleared on background", &collector_b, &mut rx_b, |s| {
-        s.revision > reporting_b.revision
+    let backgrounded = wait_for_history("cleared on background", &collector_c, &mut rx_c, |s| {
+        s.revision > reporting_c.revision
             && s.coverage_summary == "0 of 1 server reporting"
             && s.remote_machines.is_empty()
             && s.remote_relationships.is_empty()
+            && s.live_remote_detail_target_ids.is_empty()
             && s.servers.iter().any(|srv| srv.name == "Studio")
     })
     .await;
     assert_eq!(backgrounded.servers.len(), 1);
-
-    // Closing the last foreground map cleans up completely.
-    sub_b.cancel();
+    sub_c.cancel();
 }
