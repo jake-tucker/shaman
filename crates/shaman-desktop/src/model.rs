@@ -832,15 +832,6 @@ impl Window {
         let was = self.pinned();
         let had_settings = self.model.settings_received();
         let before_origins = self.catalog_origins();
-        if matches!(&event, ManagedEvent::Remotes(_))
-            && self.settings.relays.entries.review.take().is_some()
-        {
-            self.settings.relays.entries.notice =
-                "Machines changed. Review the entry again.".into();
-        }
-        if let ManagedEvent::Relays(list) = &event {
-            self.settings.relays.entries.receive(list.clone());
-        }
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));

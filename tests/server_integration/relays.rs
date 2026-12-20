@@ -2491,6 +2491,18 @@ async fn a_review_cannot_remove_a_replacement_at_the_same_address() {
     );
     let after = first.list_relays().await.unwrap();
     assert_eq!(after.relays, before.relays);
+    let mut stale = after.review();
+    stale
+        .machines
+        .push(("laptop".into(), "old identity".into()));
+    assert!(
+        first
+            .remove_reviewed_relay(url, stale)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("affected machines")
+    );
     let removal = first
         .remove_reviewed_relay(url, after.review())
         .await

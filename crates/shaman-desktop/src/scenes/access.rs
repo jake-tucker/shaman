@@ -49,6 +49,54 @@ pub(super) fn paired_peers(now: SessionTimestamp) -> Vec<shaman_protocol::Peer> 
     ]
 }
 
+/// Local relay management, including the two distinct actions for a pin and a saved login.
+pub(super) fn pose_relays(window: &mut Window, pinned: bool, review: bool) {
+    use shaman_protocol::{Relay, RelayAccount, RelayListing, RelayState};
+    working(window, Platform::current());
+    let address = "https://relay.example";
+    let entry = Relay {
+        address: address.into(),
+        state: RelayState::LoggedIn,
+        unreachable: None,
+        account: Some(RelayAccount {
+            provider: "GitHub".into(),
+            username: "alex".into(),
+        }),
+        login: None,
+        serve_through: true,
+        login_needed_notice: None,
+        pinned_in: pinned.then(|| "~/shaman.jsonc".into()),
+    };
+    let mut relays = vec![entry];
+    if !pinned && !review {
+        relays.push(Relay {
+            address: "https://west.example".into(),
+            state: RelayState::LoginNeeded,
+            unreachable: None,
+            account: None,
+            login: None,
+            serve_through: false,
+            login_needed_notice: None,
+            pinned_in: None,
+        });
+    }
+    let instance = uuid::Uuid::from_u128(1323);
+    fixtures::relay_listing(
+        window,
+        RelayListing {
+            instance,
+            revision: 1,
+            relays,
+        },
+    );
+    window.settings.pose_open();
+    window.settings.group = shaman_protocol::settings::SettingGroup::RemoteAccess;
+    window.settings.preview_scroll_bottom = true;
+    if review {
+        window.model.review_relay_removal(address);
+    }
+}
+
 /// The settings view open on Remote access, scrolled to "Paired machines" at its foot.
 pub(super) fn pose_peers(window: &mut Window) {
     pose_peer_list(window);

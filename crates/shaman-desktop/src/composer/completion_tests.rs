@@ -656,7 +656,7 @@ fn skill_invocation_is_one_atomic_unit_with_step_backspace_selection_undo_submit
 }
 
 #[test]
-fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
+fn all_four_tui_commands_are_omitted_from_completions_and_answered_with_draft_kept() {
     let cases = [
         (
             "/connect",
@@ -683,7 +683,7 @@ fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_k
     let idle = session("TuiCommands", 1, false);
     let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
 
-    // None of the six appears in `/` completions.
+    // None of the four appears in `/` completions.
     typed(&mut rt, "/");
     let initial = completion_option_keys(&rt);
     for (_, id, _) in &cases {

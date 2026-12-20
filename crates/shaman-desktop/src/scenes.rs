@@ -2006,6 +2006,13 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-remote-access", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
     }),
+    ("settings-relays", |w| access::pose_relays(w, false, false)),
+    ("settings-relay-pinned", |w| {
+        access::pose_relays(w, true, false)
+    }),
+    ("settings-relay-removal", |w| {
+        access::pose_relays(w, false, true)
+    }),
     // Paired machines with mutual and one-way access, including a paused peer.
     ("settings-peers", |w| {
         access::pose_peers(w);

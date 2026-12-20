@@ -405,16 +405,12 @@ fn an_address_that_cannot_be_used_is_refused_where_the_reader_can_see_it() {
             .contains("Type a relay's address first")
     );
 
-    type_terminal_text(&mut application, "relay.example.com");
-    let request = addition(press(&mut application, KeyCode::Enter), "relay.example.com");
-    let refusal = "non-loopback relay addresses must use https://";
-    application
-        .handle_event(ApplicationEvent::RelayAdditionFailed {
-            request,
-            error: refusal.to_owned(),
-        })
-        .expect("take the refusal");
-
+    type_terminal_text(&mut application, "http://relay.example.com");
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let refusal = "Use an HTTPS address or HTTP on loopback only.";
     let rows = rendered_application_rows(&application);
     let field = rows
         .iter()
@@ -1695,4 +1691,44 @@ fn losing_local_access_hides_the_login_and_blocks_reopening() {
             ));
         }
     }
+}
+
+#[test]
+fn renewal_keeps_the_account_and_standing_login_visible_and_remotes_disarm_removal() {
+    let mut entry = logged_in(COMPANY);
+    entry.account = Some(RelayAccount {
+        username: "alex".into(),
+        provider: "GitHub".into(),
+    });
+    entry.login = Some(pending());
+    let mut application = open_on(vec![entry]);
+    let screen = prose(&application);
+    assert!(
+        screen.contains("Logged in as alex") && screen.contains("Login in progress"),
+        "{screen}"
+    );
+    press(&mut application, KeyCode::Char('x'));
+    assert!(prose(&application).contains("x confirm removal"));
+    let remote = shaman::protocol::Remote {
+        name: "desk".into(),
+        fingerprint: "a".repeat(64),
+        ways: vec![shaman::protocol::Way::Relay(COMPANY.into())],
+        status: shaman::protocol::RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    application
+        .handle_event(ApplicationEvent::Managed(
+            shaman::managed_client::ManagedEvent::Remotes(vec![remote]),
+        ))
+        .unwrap();
+    assert!(!prose(&application).contains("x confirm removal"));
+    assert_eq!(
+        press(&mut application, KeyCode::Char('x')),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&application).contains("desk may lose connectivity"));
 }

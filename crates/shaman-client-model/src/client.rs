@@ -172,7 +172,7 @@ pub struct ClientModel {
     /// The Peers the Client's own Server last said it has enrolled.
     peers: Vec<shaman_protocol::Peer>,
     peers_heard: bool,
-    access_reading: AccessFlow,
+    pub(crate) access_reading: AccessFlow,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,

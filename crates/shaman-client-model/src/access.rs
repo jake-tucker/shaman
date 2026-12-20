@@ -108,6 +108,7 @@ pub struct AccessFlow {
     pub invite: shaman_protocol::InviteStanding,
     pub offers: shaman_protocol::PairBackOffers,
     pub relays: Option<shaman_protocol::RelayListing>,
+    pub entries: crate::relays::Entries,
     pub ready: bool,
     peers_received: bool,
     remotes_received: bool,
@@ -123,15 +124,22 @@ impl AccessFlow {
             | ManagedEvent::ServerShutdown(_)
             | ManagedEvent::Fatal(_)
             | ManagedEvent::Connected(_) => {
-                *self = Self::default();
+                self.entries.reset();
+                *self = Self {
+                    entries: std::mem::take(&mut self.entries),
+                    ..Self::default()
+                };
                 return true;
             }
             ManagedEvent::Peers(_) => self.peers_received = true,
-            ManagedEvent::Remotes(_) => self.remotes_received = true,
+            ManagedEvent::Remotes(remotes) => {
+                self.entries.machines_changed(remotes);
+                self.remotes_received = true;
+            }
             ManagedEvent::InteractiveBusy(busy) => self.interactive_busy = *busy,
             ManagedEvent::PairBack(offers) => self.offers.clone_from(offers),
             ManagedEvent::InviteStanding(invite) => self.invite.clone_from(invite),
-            ManagedEvent::Relays(listing) => self.relays = Some(listing.public_progress()),
+            ManagedEvent::Relays(listing) => self.receive_relays(listing),
             // Identity ends the ordered attach burst.
             ManagedEvent::IdentityStanding(_) => {
                 self.ready = self.peers_received && self.remotes_received

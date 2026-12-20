@@ -780,6 +780,14 @@ pub(crate) fn peer(
     }
 }
 
+/// Publish a public relay listing through the same lifecycle event as a live server.
+pub(crate) fn relay_listing(window: &mut Window, listing: shaman_protocol::RelayListing) {
+    let _ = window.model.apply(ClientEvent::Lifecycle {
+        event: Box::new(ManagedEvent::Relays(listing)),
+        moment: std::time::Instant::now(),
+    });
+}
+
 /// Feeds `peers` as this machine's Server's pushed list of its Peers (`ManagedEvent::Peers`).
 pub(crate) fn peers(window: &mut Window, peers: Vec<shaman_protocol::Peer>) {
     let _ = window.model.apply(ClientEvent::Lifecycle {

@@ -48,9 +48,7 @@ impl RelayWithheld {
 
 /// What is said of removing the Relay at `address`, where a Login was held but
 /// its address is one nothing is asked at any longer, so it was not told.
-pub fn removed_untold(address: &str) -> String {
-    format!("Removed {address}; the relay was not told, because its address is no longer used")
-}
+pub use shaman_client_model::relays::removed_untold;
 
 /// What is said of a login that ended.
 #[derive(Clone, Debug, Eq, PartialEq)]

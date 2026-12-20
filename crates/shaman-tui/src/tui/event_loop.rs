@@ -590,6 +590,31 @@ impl RunLoop {
         let runtime = |request| Ask::Runtime(request);
         match transition {
             Transition::Continue => {}
+            Transition::BeginFirstUseIdentity {
+                follow: Some(follow),
+            } if matches!(*follow, Transition::ListRelays(_)) => {
+                self.asks_for(*follow, asks);
+                asks.push(Ask::Own(TuiRequest::Transition(
+                    Transition::BeginFirstUseIdentity { follow: None },
+                )));
+            }
+            Transition::ListRelays(request) => {
+                self.relay_request(request, shaman_client_model::relays::Operation::List, asks)
+            }
+            Transition::AddRelay { request, address } => self.relay_request(
+                request,
+                shaman_client_model::relays::Operation::Add(address),
+                asks,
+            ),
+            Transition::RemoveRelay {
+                request,
+                address,
+                review,
+            } => self.relay_request(
+                request,
+                shaman_client_model::relays::Operation::Remove(address, review),
+                asks,
+            ),
             Transition::Exit => asks.push(Ask::Exit),
             Transition::SessionEnded => asks.push(runtime(RuntimeRequest::EndSubscription)),
             Transition::DetachSession => asks.push(runtime(RuntimeRequest::LeaveSession)),
@@ -1243,6 +1268,19 @@ impl RunLoop {
         Ok(())
     }
 
+    fn relay_request(
+        &mut self,
+        caller: crate::tui::RelayRequest,
+        operation: shaman_client_model::relays::Operation,
+        asks: &mut Vec<TuiAsk>,
+    ) {
+        let model = &mut self.application.state.model;
+        model.ask_relay(operation, caller.0);
+        if let Some(request) = model.take_relay_request() {
+            asks.push(Ask::Runtime(RuntimeRequest::RelayEntries(request)));
+        }
+    }
+
     fn receive_runtime(
         &mut self,
         event: RuntimeEvent,
@@ -1618,7 +1656,35 @@ impl RunLoop {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Update(answer), asks)?;
             }
-            RuntimeEvent::RelayEntries(_) => unreachable!("desktop relay answer"),
+            RuntimeEvent::RelayEntries(answer) => {
+                use shaman_client_model::relays::Outcome;
+                if let Some((caller, outcome)) =
+                    self.application.state.model.take_relay_answer(answer)
+                {
+                    let request = crate::tui::RelayRequest(caller);
+                    let event = match outcome {
+                        Outcome::List(Ok(listing)) => {
+                            ApplicationEvent::RelaysListed { request, listing }
+                        }
+                        Outcome::List(Err(error)) => {
+                            ApplicationEvent::RelayListingFailed { request, error }
+                        }
+                        Outcome::Added(Ok(relay)) => ApplicationEvent::RelayAdded {
+                            request,
+                            relay: *relay,
+                        },
+                        Outcome::Added(Err(error)) => {
+                            ApplicationEvent::RelayAdditionFailed { request, error }
+                        }
+                        Outcome::Removed(result) => {
+                            ApplicationEvent::RelayRemoved { request, result }
+                        }
+                    };
+                    self.needs_redraw = true;
+                    self.apply(event, asks)?;
+                    self.retries_waiting_on_relays(asks);
+                }
+            }
             RuntimeEvent::Wsl(answer) => {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Wsl(answer), asks)?;
