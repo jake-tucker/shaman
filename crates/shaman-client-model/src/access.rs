@@ -45,6 +45,61 @@ pub enum PeerAnswer<R, E> {
     },
 }
 
+/// Where the reader is when directed to the terminal's pairing controls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OfferRoute {
+    Terminal,
+    Desktop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingOffer {
+    Held,
+    Accepted,
+    Made,
+    Withdrawing,
+}
+
+impl PendingOffer {
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Held => "Offer pending · no access",
+            Self::Accepted => "Pairing back pending · no access",
+            Self::Made => "Offer sent · no access",
+            Self::Withdrawing => "Withdrawing offer · no access",
+        }
+    }
+
+    pub fn guidance(self, route: OfferRoute) -> String {
+        let action = match self {
+            Self::Held => "Answer",
+            Self::Made => "Withdraw",
+            Self::Accepted | Self::Withdrawing => "Check progress",
+        };
+        let destination = match route {
+            OfferRoute::Terminal => "/connect",
+            OfferRoute::Desktop => "/connect in the TUI",
+        };
+        format!("{action} in {destination}.")
+    }
+
+    fn held(offer: &shaman_protocol::HeldOffer) -> Self {
+        if offer.answer.is_some() {
+            Self::Accepted
+        } else {
+            Self::Held
+        }
+    }
+
+    fn made(offer: &shaman_protocol::MadeOffer) -> Self {
+        if offer.withdrawn {
+            Self::Withdrawing
+        } else {
+            Self::Made
+        }
+    }
+}
+
 /// Public standing only. The invitation text and login challenges belong
 /// to the workflow that requested them.
 #[derive(Clone, Debug, Default)]
@@ -88,7 +143,7 @@ impl AccessFlow {
 
     /// Outstanding work visible on both clients, independent of which
     /// client owns the input or can act on the offer.
-    pub fn outstanding(&self) -> Vec<(String, String)> {
+    pub fn outstanding(&self, route: OfferRoute) -> Vec<(String, String)> {
         let mut lines = Vec::new();
         if self.invite.serial != 0 && self.invite.state == shaman_protocol::InviteState::Standing {
             lines.push(("invite".into(), "An invite is ready to use".to_owned()));
@@ -100,29 +155,25 @@ impl AccessFlow {
             ));
         }
         for offer in &self.offers.held {
+            let guidance = PendingOffer::held(offer).guidance(route);
+            let pin = short_fingerprint(&offer.fingerprint);
             lines.push((
                 format!("held-{}", offer.id),
                 if offer.answer.is_some() {
-                    format!("Pairing back with {}", offer.peer)
+                    format!("Pairing back with {} · {pin}. {guidance}", offer.peer)
                 } else {
-                    format!(
-                        "{} · {} offered to pair back. Answer in /connect in the TUI.",
-                        offer.peer,
-                        short_fingerprint(&offer.fingerprint)
-                    )
+                    format!("{} · {pin} offered to pair back. {guidance}", offer.peer)
                 },
             ));
         }
         for offer in &self.offers.made {
+            let guidance = PendingOffer::made(offer).guidance(route);
             lines.push((
                 format!("made-{}", offer.id),
                 if offer.withdrawn {
-                    format!("Withdrawing offer to {}", offer.remote)
+                    format!("Withdrawing offer to {}. {guidance}", offer.remote)
                 } else {
-                    format!(
-                        "Offered to pair back with {}. Withdraw in /connect in the TUI.",
-                        offer.remote
-                    )
+                    format!("Offered to pair back with {}. {guidance}", offer.remote)
                 },
             ));
         }
@@ -228,30 +279,39 @@ impl MachineAccess<'_> {
         for remote in &self.remotes {
             effects.push_str(&format!(" {here} stays paired with {}.", remote.name));
         }
-        if self
-            .offers
-            .held
-            .iter()
-            .any(|offer| offer.fingerprint == self.fingerprint)
-        {
+        if self.pending_outbound().is_some() {
             effects.push_str(" The offer to pair back ends.");
         }
         effects
     }
 
+    pub fn remove_all_effects(here: &str) -> String {
+        format!("All inbound access to {here} ends. Outbound pairings stay in place.")
+    }
+
+    pub fn pending_outbound(&self) -> Option<PendingOffer> {
+        self.offers
+            .held
+            .iter()
+            .find(|offer| offer.fingerprint == self.fingerprint)
+            .map(PendingOffer::held)
+    }
+
+    pub fn pending_inbound(&self) -> Option<PendingOffer> {
+        // Made offers identify an existing remote by its local name.
+        self.offers
+            .made
+            .iter()
+            .find(|offer| self.remotes.iter().any(|r| r.name == offer.remote))
+            .map(PendingOffer::made)
+    }
+
     pub fn outbound(&self) -> String {
         if self.remotes.is_empty() {
-            return match self
-                .offers
-                .held
-                .iter()
-                .find(|o| o.fingerprint == self.fingerprint)
-            {
-                Some(o) if o.answer.is_some() => "Pairing back pending · no access",
-                Some(_) => "Offer pending · no access",
-                None => "Not paired",
-            }
-            .into();
+            return self
+                .pending_outbound()
+                .map_or("Not paired", PendingOffer::summary)
+                .into();
         }
         self.remotes
             .iter()
@@ -289,17 +349,8 @@ impl MachineAccess<'_> {
             };
             return format!("{grant} · {connection}{update}");
         }
-        // Made offers identify the existing local remote by its local name.
-        match self
-            .offers
-            .made
-            .iter()
-            .find(|o| self.remotes.iter().any(|r| r.name == o.remote))
-        {
-            Some(o) if o.withdrawn => "Withdrawing offer · no access",
-            Some(_) => "Offer sent · no access",
-            None => "Not paired",
-        }
-        .into()
+        self.pending_inbound()
+            .map_or("Not paired", PendingOffer::summary)
+            .into()
     }
 }

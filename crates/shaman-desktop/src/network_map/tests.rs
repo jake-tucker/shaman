@@ -233,7 +233,7 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
     let _ = asked(&mut replies);
 
     rt.update(|w, _| {
-        w.settings.peers.managing.insert(STUDIO_FP.to_owned());
+        w.settings.peers.manage(STUDIO_FP.to_owned());
     });
     rt.frame(0.);
     let remote_btn_key = crate::settings::serving::remote_part_key("Studio", "show-on-map");

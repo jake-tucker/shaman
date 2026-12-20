@@ -1101,7 +1101,7 @@ impl Window {
             _ => return,
         };
         let key = if let Some(control) = control {
-            self.settings.peers.managing.insert(pin);
+            self.settings.peers.manage(pin);
             control
         } else if self.model.machines().iter().any(|m| m.fingerprint == pin) {
             peers::part_key(&pin, "manage")

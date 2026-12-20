@@ -38,8 +38,32 @@ use crate::theme::Form;
 use crate::visuals::VisualKey;
 use crate::visuals::theme_css::VisualThemeCss;
 
+/// The name this machine reports when pairing. Read it once when opening a window.
+pub(crate) trait Hostname {
+    fn read(&self) -> String;
+}
+
+struct OsHostname;
+
+impl Hostname for OsHostname {
+    fn read(&self) -> String {
+        shaman_pairing::machine_hostname()
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+struct PosedHostname;
+
+#[cfg(any(debug_assertions, test))]
+impl Hostname for PosedHostname {
+    fn read(&self) -> String {
+        "Desk".to_owned()
+    }
+}
+
 /// The services a window and its handlers reach, each through its own interface.
 pub(crate) struct Services {
+    pub(crate) hostname: Box<dyn Hostname>,
     pub(crate) files: Box<dyn RevealFile>,
     pub(crate) save_file: Box<dyn SaveFile>,
     pub(crate) drops: Box<dyn FileDrop>,
@@ -91,6 +115,14 @@ impl MenuBarSlot {
 }
 
 impl Services {
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn for_scene(self) -> Self {
+        Self {
+            hostname: Box::new(PosedHostname),
+            ..self
+        }
+    }
+
     /// The services as Rune and the OS give them, sharing the process's one Notification `poster`, with slots to bind
     /// the window handle once built.
     pub(crate) fn rune(poster: Arc<NotificationPoster>) -> (Services, WindowSlots) {
@@ -115,6 +147,7 @@ impl Services {
             "Interactive visuals are not available on this platform yet.",
         ));
         let services = Services {
+            hostname: Box::new(OsHostname),
             files: Box::new(RuneFiles),
             save_file: Box::new(RuneSaveFile),
             drops: Box::new(OsFileDrop),
@@ -190,6 +223,7 @@ impl Services {
             visual_host: recorded_visual_host,
         };
         let services = Services {
+            hostname: Box::new(PosedHostname),
             files: Box::new(files),
             save_file: Box::new(save_file),
             drops: Box::new(drops),

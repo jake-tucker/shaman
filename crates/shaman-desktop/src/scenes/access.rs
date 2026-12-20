@@ -64,11 +64,9 @@ pub(super) fn pose_peers(window: &mut Window) {
 
 fn pose_managed_peers(window: &mut Window) {
     pose_peer_list(window);
-    window
-        .settings
-        .peers
-        .managing
-        .extend(window.model.peers().iter().map(|p| p.fingerprint.clone()));
+    for peer in window.model.peers() {
+        window.settings.peers.manage(peer.fingerprint.clone());
+    }
 }
 
 fn pose_peer_list(window: &mut Window) {

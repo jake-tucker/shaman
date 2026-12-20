@@ -3,7 +3,7 @@
 
 use rune::{El, Tx, text};
 use rune_kit::Kit;
-use shaman_client_model::paired_peers::RemovalWords;
+use shaman_client_model::{access::MachineAccess, paired_peers::RemovalWords};
 use shaman_protocol::Peer;
 
 use super::{REMOVE_ALL_KEY, part_key, peers_ask, removal_words};
@@ -159,17 +159,19 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .find(|m| m.peer.is_some_and(|p| p.id == *id))
             .map(|m| m.removal_effects(&window.local_machine))
             .unwrap_or_default(),
-        Target::Every => format!(
-            "All inbound access to {} ends. Outbound pairings stay in place.",
-            window.local_machine
-        ),
+        Target::Every => MachineAccess::remove_all_effects(&window.local_machine),
+    };
+    let effects = if effects.is_empty() {
+        words.effects.to_owned()
+    } else {
+        format!("{effects} {}", words.effects)
     };
     Confirmation {
         key: DIALOG_KEY,
         label: words.question.clone(),
         header: None,
         question: words.question,
-        effects: text(format!("{effects} {}", words.effects))
+        effects: text(effects)
             .key(EFFECTS_KEY)
             .font(kit.ty.small)
             .color(kit.c.text_muted)

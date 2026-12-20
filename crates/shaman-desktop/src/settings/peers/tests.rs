@@ -54,11 +54,9 @@ fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     crate::testing::access_snapshot(rt);
     tell(rt, peers);
     rt.update(|window, _| {
-        window
-            .settings
-            .peers
-            .managing
-            .extend(peers.iter().map(|p| p.fingerprint.clone()));
+        for peer in peers {
+            window.settings.peers.manage(peer.fingerprint.clone());
+        }
         window.settings.pose_open();
         window.settings.group = SettingGroup::RemoteAccess;
     });
@@ -321,6 +319,7 @@ fn removing_a_peer_asks_first_with_the_keys_on_cancel() {
     settled(&mut rt);
     assert_eq!(text_of(&rt, removal::PROMPT_KEY), "Remove “laptop”?");
     let effects = text_of(&rt, removal::EFFECTS_KEY);
+    assert!(effects.starts_with("laptop · ab12cd34 loses access to Desk."));
     assert!(effects.contains("connection is cut") && effects.contains("agents"));
     assert_eq!(focused(&rt).as_deref(), Some(removal::CANCEL_KEY));
     assert!(rect(&rt, removal::CANCEL_KEY).x < rect(&rt, removal::CONFIRM_KEY).x);
@@ -380,7 +379,11 @@ fn removing_every_peer_says_how_many_and_that_invites_go_too() {
         text_of(&rt, removal::PROMPT_KEY),
         "Remove all 2 peers of this server?"
     );
-    assert!(text_of(&rt, removal::EFFECTS_KEY).contains("invite"));
+    let effects = text_of(&rt, removal::EFFECTS_KEY);
+    assert!(
+        effects.starts_with("All inbound access to Desk ends. Outbound pairings stay in place.")
+    );
+    assert!(effects.contains("invite"));
     assert_eq!(text_of(&rt, removal::CONFIRM_KEY), "Remove all");
     assert_eq!(focused(&rt).as_deref(), Some(removal::CANCEL_KEY));
     press(&mut rt, removal::CONFIRM_KEY);
@@ -658,10 +661,7 @@ fn paired_remotes_show_received_network_read_grant_separate_from_disclosure() {
 
     let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
     rt.update(|w, _| {
-        w.settings
-            .peers
-            .managing
-            .insert("1234567890abcdef".repeat(4));
+        w.settings.peers.manage("1234567890abcdef".repeat(4));
     });
     land(
         &mut rt,
@@ -726,10 +726,7 @@ fn directed_pairing_sharing_review_names_local_readers_and_withdraws_immediately
     let (Opened { mut rt, .. }, mut replies) =
         on_paired_peers(&[reader.clone(), observer.clone(), paused.clone()]);
     rt.update(|w, _| {
-        w.settings
-            .peers
-            .managing
-            .insert("1234567890abcdef".repeat(4));
+        w.settings.peers.manage("1234567890abcdef".repeat(4));
     });
     land(&mut rt, server(ManagedEvent::Remotes(vec![studio.clone()])));
     settled(&mut rt);
@@ -983,10 +980,7 @@ fn narrow_machine_row_manages_each_direction_without_contacting_the_remote() {
         );
         let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[]);
         rt.set_viewport((520., 750.), 2.);
-        rt.update(|w, _| {
-            w.platform = platform;
-            w.local_machine = "Desk".into();
-        });
+        rt.update(|w, _| w.platform = platform);
         land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
         tell(&mut rt, std::slice::from_ref(&peer));
         let key = |part: &str| part_key(&peer.fingerprint, part);
@@ -1022,4 +1016,164 @@ fn narrow_machine_row_manages_each_direction_without_contacting_the_remote() {
         assert!(find(&rt, &key("edit")).is_none());
         assert!(find(&rt, &key("from-here")).is_some());
     }
+}
+
+fn open_machine(rt: &mut Runtime<Window>, pin: &str) {
+    let manage = part_key(pin, "manage");
+    rt.update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, manage.clone()));
+    settled(rt);
+    press(rt, &manage);
+    settled(rt);
+}
+
+#[test]
+fn narrow_namesakes_keep_separate_buttons_and_paused_grants_in_each_direction() {
+    let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
+    rt.set_viewport((520., 750.), 2.);
+    let paused = PeerGrant::new([], PostureCeiling::Routine);
+    let peer = Peer {
+        connected: true,
+        ..fixtures::peer("mini", "4b19d201", paused.clone())
+    };
+    let mut remote = fixtures::remote(
+        "mini",
+        &"e70a8102".repeat(8),
+        shaman_protocol::RemoteStatus::Available,
+    );
+    remote.hear_grant(Some(paused));
+    let remote_pin = remote.fingerprint.clone();
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+    tell(&mut rt, std::slice::from_ref(&peer));
+    assert_eq!(text_of(&rt, COUNT_KEY), "2");
+    for (pin, short) in [(&peer.fingerprint, "4b19d201"), (&remote_pin, "e70a8102")] {
+        assert_eq!(
+            text_of(&rt, &part_key(pin, "machine-name")),
+            format!("mini · {short}")
+        );
+        let manage = element(&rt, &part_key(pin, "manage"));
+        assert_eq!(manage.role, "button");
+        assert_eq!(manage.label, Some(format!("Manage mini · {short}")));
+    }
+    assert_eq!(
+        text_of(&rt, &part_key(&peer.fingerprint, "outbound")),
+        "Not paired"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&peer.fingerprint, "inbound")),
+        "Paused · Connected"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&remote_pin, "outbound")),
+        "Last known: Paused · Connected"
+    );
+    assert_eq!(
+        text_of(&rt, &part_key(&remote_pin, "inbound")),
+        "Not paired"
+    );
+    open_machine(&mut rt, &peer.fingerprint);
+    assert_eq!(
+        text_of(&rt, &part_key(&peer.fingerprint, "to-here")),
+        "Inbound · mini → Desk"
+    );
+    assert!(find(&rt, &part_key(&peer.fingerprint, "from-here")).is_none());
+    assert!(find(&rt, &part_key(&remote_pin, "from-here")).is_none());
+    assert!(find(&rt, &part_key(&peer.id, "edit")).is_some());
+}
+
+#[test]
+fn manage_tracks_a_held_offer_before_and_after_acceptance_without_claiming_it() {
+    use shaman_protocol::{HeldOffer, OfferAcceptance, PairBackOffers, SessionTimestamp};
+    let peer = laptop();
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+    let mut offers = PairBackOffers::default();
+    offers.held.push(HeldOffer {
+        id: uuid::Uuid::nil(),
+        peer: peer.name.clone(),
+        fingerprint: peer.fingerprint.clone(),
+        offered_name: "studio".into(),
+        made_at: SessionTimestamp(NOW),
+        notice: true,
+        answer: None,
+        proposed_network_read: None,
+        peer_network_sharing: None,
+        supports_network_sharing_review: false,
+    });
+    let key = |part: &str| part_key(&peer.fingerprint, part);
+    for (summary, guidance) in [
+        (
+            "Offer pending · no access",
+            "Answer in /connect in the TUI.",
+        ),
+        (
+            "Pairing back pending · no access",
+            "Check progress in /connect in the TUI.",
+        ),
+    ] {
+        land(&mut rt, server(ManagedEvent::PairBack(offers.clone())));
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, &key("outbound")), summary);
+        assert_eq!(text_of(&rt, &key("from-here")), "Outbound · Desk → laptop");
+        assert_eq!(
+            text_of(&rt, &key("pending-outbound")),
+            format!("{summary}. {guidance}")
+        );
+        assert_eq!(text_of(&rt, &key("inbound")), "Full · Connected");
+        assert_eq!(rt.state.model.access_reading().offers, offers);
+        // The landing can detach its session on a lifecycle event. Nothing
+        // here should answer the offer or claim the terminal's notice.
+        let asks = asked(&mut replies);
+        assert!(
+            asks.iter().all(|ask| matches!(
+                ask,
+                Ask::Runtime(shaman_client_runtime::RuntimeRequest::Detach)
+            )),
+            "{asks:?}"
+        );
+        offers.held[0].notice = false;
+        offers.held[0].answer = Some(OfferAcceptance {
+            name: "studio".into(),
+            held_up: None,
+            network_sharing: None,
+        });
+    }
+    land(
+        &mut rt,
+        server(ManagedEvent::PairBack(PairBackOffers::default())),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, &key("pending-outbound")).is_none());
+    assert_eq!(text_of(&rt, &key("outbound")), "Not paired");
+}
+
+#[test]
+fn manage_shows_a_made_offer_without_peer_controls() {
+    use shaman_protocol::{MadeOffer, PairBackOffers, RemoteStatus, SessionTimestamp};
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[]);
+    let pin = "a12bc123".repeat(8);
+    let remote = fixtures::remote("studio", &pin, RemoteStatus::Unavailable);
+    land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+    let mut offers = PairBackOffers::default();
+    offers.made.push(MadeOffer {
+        id: uuid::Uuid::nil(),
+        remote: "studio".into(),
+        made_at: SessionTimestamp(NOW),
+        withdrawn: false,
+        held_up: None,
+        grant: None,
+        network_sharing: None,
+    });
+    land(&mut rt, server(ManagedEvent::PairBack(offers)));
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+    open_machine(&mut rt, &pin);
+    let key = |part: &str| part_key(&pin, part);
+    assert_eq!(text_of(&rt, &key("inbound")), "Offer sent · no access");
+    assert_eq!(text_of(&rt, &key("to-here")), "Inbound · studio → Desk");
+    assert_eq!(
+        text_of(&rt, &key("pending-inbound")),
+        "Offer sent · no access. Withdraw in /connect in the TUI."
+    );
+    assert!(find(&rt, &key("edit")).is_none());
+    assert!(find(&rt, &key("remove")).is_none());
+    assert!(asked(&mut replies).is_empty());
 }

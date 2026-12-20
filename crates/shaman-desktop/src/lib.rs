@@ -163,13 +163,14 @@ pub fn verify_windows_webview2_live_capture_on_ui_thread() -> Result<LiveCapture
 /// and returns once it closes.
 pub fn main() -> ExitCode {
     let executable = own_executable();
+    let poses = launch::poses(
+        rune::is_headless(),
+        rune::tooling::Args::parse().scene.as_deref(),
+    );
     let launched = launch::launch(
         rune::extra_args(),
         Channel::from_environment().map_err(|error| format!("{error:#}")),
-        launch::poses(
-            rune::is_headless(),
-            rune::tooling::Args::parse().scene.as_deref(),
-        ),
+        poses,
         // An executable that cannot be found is no path to judge: its start fails, saying so.
         || {
             let executable = executable.as_deref().ok()?;
@@ -217,6 +218,12 @@ pub fn main() -> ExitCode {
         }
     }
     let (services, slots) = os::Services::rune(poster.clone());
+    #[cfg(any(debug_assertions, test))]
+    let services = if poses {
+        services.for_scene()
+    } else {
+        services
+    };
     let (mut window, start) = opening(channel, serves, services, |channel| {
         start_config(channel, executable)
     });
