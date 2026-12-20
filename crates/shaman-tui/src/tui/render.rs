@@ -177,6 +177,7 @@ impl ResponsiveDetail {
 
 mod integrations;
 pub(super) mod issues;
+mod palette;
 pub(super) mod pull_requests;
 pub(super) mod rows;
 mod serve;
@@ -230,6 +231,8 @@ pub(super) fn render_with_slots(
     // both start over with the frame, so a stale record from a frame that
     // drew neither can never answer a press.
     state.icon_picker.forget_frame();
+    state.palette.targets.forget();
+    state.palette.area.set(Rect::default());
     state.theme_picker.targets().forget();
     state.model_picker.list().forget_placement();
     state.session_picker.targets().forget();
@@ -604,6 +607,8 @@ fn render_overlays(
         // The modal dims the whole frame, so it covers every strip.
         state.attachment_previews.cover(frame.area());
         render_reconnect_overlay(frame, theme);
+    } else if state.model.command_palette().is_open() {
+        palette::render(frame, state, theme);
     } else if !state.session_picker.is_open()
         && !state.model.workspace_picker().is_open()
         && !state.model.directory_browser().is_open()

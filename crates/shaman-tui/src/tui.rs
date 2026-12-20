@@ -123,8 +123,8 @@ pub use shaman_client_model::{
 };
 pub use state::{
     Application, ApplicationEvent, ApplicationTransition, CommandId, ModelListRequest,
-    ScrollDirection, SettingRequest, TerminalEventTaken, TuiState, WorkspaceListRequest,
-    WorkspaceResolutionSurface,
+    PaletteInput, ScrollDirection, SettingRequest, TerminalEventTaken, TuiState,
+    WorkspaceListRequest, WorkspaceResolutionSurface,
 };
 pub use update::{RunEnd, UPDATED, UpdateAnswer, UpdateAsk, UpdateHandoff, hand_over};
 pub use visual_preview::{VisualStill, VisualStillFailure, VisualStillRequest};

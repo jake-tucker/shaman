@@ -1,6 +1,9 @@
 //! Application and view state: the Session projection the TUI renders, the
 //! events it accepts, and the transitions it asks the runtime to perform.
 
+mod palette;
+pub use palette::PaletteInput;
+
 use crate::tui::commands::InvokeOn as _;
 use crate::tui::metrics::MetricsTabView as _;
 use crate::tui::metrics::calendar::MetricsRangeView as _;
@@ -647,6 +650,7 @@ pub struct TuiState {
     pub(super) model_options: ModelOptions,
     pub(super) model_picker: ModelPicker,
     pub(super) approval_posture_picker: ApprovalPosturePicker,
+    pub(super) palette: palette::TerminalPalette,
     pub(super) theme_picker: ThemePicker,
     pub(super) session_picker: SessionPicker,
     pub(super) workspace_picker: WorkspacePickerView,
@@ -897,6 +901,7 @@ impl TuiState {
             model_options: ModelOptions::default(),
             model_picker: ModelPicker::default(),
             approval_posture_picker: ApprovalPosturePicker::default(),
+            palette: palette::TerminalPalette::default(),
             theme_picker: ThemePicker::default(),
             session_picker: SessionPicker::new(workspace.clone()),
             workspace_picker: WorkspacePickerView::default(),
@@ -1115,6 +1120,7 @@ impl TuiState {
     /// What the TUI's own surfaces give up as the main view leaves a Session,
     /// once the model has left it.
     fn leave_route_surfaces(&mut self) {
+        self.model.command_palette_mut().close();
         self.text_selection.set(None);
         self.composers_mut().clear_selections();
         self.left_press = None;
@@ -3937,7 +3943,8 @@ impl TuiState {
     /// opened over it, and the row it stands on goes on saying which row it
     /// acts upon.
     pub(super) fn overlay_owns_input(&self) -> bool {
-        self.metrics_view.is_open()
+        self.model.command_palette().is_open()
+            || self.metrics_view.is_open()
             || self.identity_modal.is_open()
             || self.update.is_open()
             || self.wsl_is_open()
@@ -4852,6 +4859,7 @@ pub enum ApplicationEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandId {
+    Palette(PaletteInput),
     QuestionnaireInsert(String),
     QuestionnaireDelete,
     ClearOrExit,
@@ -6099,7 +6107,9 @@ impl Application {
             self.state.questionnaires.hide();
             return;
         }
-        if self.state.surface_above_interventions().is_some() {
+        if self.state.model.command_palette().is_open()
+            || self.state.surface_above_interventions().is_some()
+        {
             return;
         }
         // An arrival waits rather than replacing work already in progress.
@@ -7583,6 +7593,7 @@ impl Application {
                 self.invoke_semantic(SemanticCommandId::TextSelectionClear)?;
                 Ok(transition)
             }
+            CommandId::Palette(input) => self.handle_palette(input),
             CommandId::QuestionnaireInsert(text) => {
                 if let Some(questionnaire) = self.state.open_questionnaire().cloned() {
                     self.state.questionnaires.insert(&questionnaire, &text);
@@ -8213,15 +8224,8 @@ impl Application {
 
     /// Asks the shared model whether `command` can act right now in the TUI.
     fn command_availability(&self, command: SemanticCommandId) -> CommandAvailability {
-        let current = self.state.agent_selection();
-        let current_model = self.state.model_picker.cached_model_for_options(current);
-        let context = AvailabilityContext {
-            platform: self.state.platform,
-            in_sidekick_workspace: self.state.open_session_is_sidekicks(),
-            current_model: current_model.as_ref(),
-            ..AvailabilityContext::for_tui()
-        };
-        self.state.model.command_availability(command, &context)
+        self.state
+            .with_availability(|context| self.state.model.command_availability(command, context))
     }
 
     /// Refuses `command` on the composer line with the shared model's sentence
@@ -10253,7 +10257,7 @@ impl Application {
             .and_then(|(_, text)| text);
             let invocation = text.map_or_else(|| command.into(), |text| command.on_text(text));
             let transition = self
-                .invoke_semantic(invocation)
+                .dispatch_semantic(invocation, Some(key.clone()))
                 .unwrap_or(ApplicationTransition::Continue);
             if transition != ApplicationTransition::Continue {
                 self.state.composers_mut().clear(key);
@@ -11640,8 +11644,17 @@ impl Application {
         &mut self,
         invocation: impl Into<SemanticInvocation>,
     ) -> Result<ApplicationTransition> {
+        self.dispatch_semantic(invocation.into(), None)
+    }
+
+    // A draft belongs to an invocation only when the reader submitted it.
+    // A palette choice or shortcut can happen over identical unsent text.
+    fn dispatch_semantic(
+        &mut self,
+        invocation: SemanticInvocation,
+        submitted: Option<DraftKey>,
+    ) -> Result<ApplicationTransition> {
         self.refresh_text_selection();
-        let invocation = invocation.into();
         let command = invocation.id;
         // A surface that names its own subject — a Sidebar row, a picker row,
         // a menu item — reaches a semantic command without passing the
@@ -11943,8 +11956,11 @@ impl Application {
                 }
                 self.apply_to_model(ClientEvent::Reader(ReaderAct::OpenQueuedPrompts))
             }
-            command @ (SemanticCommandId::CommandPaletteOpen
-            | SemanticCommandId::LinkAdd
+            SemanticCommandId::CommandPaletteOpen => {
+                self.state.toggle_palette();
+                Ok(ApplicationTransition::Continue)
+            }
+            command @ (SemanticCommandId::LinkAdd
             | SemanticCommandId::SidebarScopeChoose
             | SemanticCommandId::ServerRestart
             | SemanticCommandId::TranscriptFocus
@@ -13204,7 +13220,7 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 self.toggle_links();
-                Ok(self.spend_slash_command())
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::WatchesOpen => {
                 if self.refuse_if_unavailable(command) {
@@ -13212,7 +13228,7 @@ impl Application {
                 }
                 self.begin_work_command();
                 self.state.model.open_watches();
-                Ok(self.spend_slash_command())
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::Watch | SemanticCommandId::PullRequestUnwatch => {
                 if self.refuse_if_unavailable(command) {
@@ -13228,8 +13244,9 @@ impl Application {
                 } else {
                     self.state.model.unwatch_pull_request()
                 };
-                if asked {
-                    self.spend_slash_command();
+                if asked && let Some(key) = submitted {
+                    self.state.composers_mut().clear(key);
+                    self.state.sync_composer_completion();
                 }
                 Ok(ApplicationTransition::Continue)
             }
@@ -13243,7 +13260,7 @@ impl Application {
                     return Ok(ApplicationTransition::Continue);
                 }
                 self.toggle_git_actions(shaman_client_model::pull_request_work::action_of(command));
-                Ok(self.spend_slash_command())
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::PullRequestCheckout => {
                 if self.refuse_if_unavailable(command) {
@@ -13254,7 +13271,11 @@ impl Application {
                     _ => None,
                 };
                 self.open_pull_request_checkout(reference);
-                Ok(self.spend_slash_command())
+                if let Some(key) = submitted {
+                    self.state.composers_mut().clear(key);
+                    self.state.sync_composer_completion();
+                }
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::LandingIssueDetach => {
                 self.state.model.landing_mut().detach_issues();
@@ -15151,6 +15172,16 @@ impl Application {
         if self.state.model.update().applying_overlay().is_some() {
             return super::keymap::command_for_applying_overlay_event(event);
         }
+        if let InputEvent::Key(key) = &event
+            && palette::opens(*key)
+        {
+            return Some(CommandId::InvokeSemantic(
+                SemanticCommandId::CommandPaletteOpen,
+            ));
+        }
+        if self.state.model.command_palette().is_open() {
+            return self.state.palette_input(event);
+        }
         self.refresh_text_selection();
         if self.state.has_text_selection() {
             match &event {
@@ -15464,8 +15495,6 @@ impl Application {
             // is interrupted from here.
             let monitoring = self.state.model.interrupt_target() == Some(InterruptTarget::Watches);
             return match self.state.model.composer_mode() {
-                // The Leader reaches the Aside — the way around a Subagent's
-                // tree — from inside it, and nothing else.
                 ComposerMode::Leader => command_for_subagent_view_leader_event(event),
                 ComposerMode::InterruptConfirmation { .. } if monitoring => {
                     command_for_interrupt_confirmation_event(event)
@@ -15637,6 +15666,9 @@ impl Application {
     /// Moves Row Focus onto the entry drawn under the pointer in the list the
     /// pointer drives, answering whether it moved.
     fn point_at(&mut self, position: Position) -> bool {
+        if self.state.model.command_palette().is_open() {
+            return false;
+        }
         match self.state.pointer_list() {
             Some(PointerList::Themes) => {
                 let moved = self.state.theme_picker.point_at(position);

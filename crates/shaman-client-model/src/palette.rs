@@ -5,16 +5,19 @@
 //! typed the five groups stand in order under small headers the list keys pass
 //! over, and dimmed rows keep their place. With a query there are no headers
 //! and rows are ordered by score: commands that can act, then dimmed listed
-//! commands, then any matching TUI-only command, last and dimmed.
+//! commands, then matches exclusive to the other client, last and dimmed.
 
 use shaman_protocol::ClientKind;
 
 use crate::{
-    client::{AvailabilityContext, ClientModel, CommandAvailability, PaneVisibility},
-    commands::{
-        CommandGroup, SemanticCommandDescriptor, SemanticCommandId, descriptor, listed_commands,
-        tui_slash_commands,
+    client::{
+        AvailabilityContext, ClientModel, CommandAvailability, PaneVisibility, operates_sessions,
     },
+    commands::{
+        CommandGroup, SemanticCommandDescriptor, SemanticCommandId, catalog::TERMINAL_LISTINGS,
+        descriptor, listed_commands,
+    },
+    keys::FocusedSurface,
     matching::fuzzy_score,
 };
 
@@ -27,7 +30,7 @@ mod tests;
 pub enum PaletteRow {
     /// A small group heading the list keys pass over.
     Header(CommandGroup),
-    /// A listed command, or one of the six TUI-only commands matching a
+    /// A listed command, or a command from the other client matching a
     /// non-empty query.
     Command(PaletteCommand),
 }
@@ -44,7 +47,7 @@ pub struct PaletteCommand {
     pub description: std::borrow::Cow<'static, str>,
     /// Whether the command can act right now, or why it cannot in one sentence.
     pub availability: CommandAvailability,
-    /// Whether this row is one of the six TUI-only Slash Commands, shown
+    /// Whether this row is a TUI-only command on desktop, shown
     /// only on a non-empty match, last and dimmed, reading `"in the terminal"`
     /// where a key would be.
     pub tui_only: bool,
@@ -143,112 +146,136 @@ impl ClientModel {
         &mut self.command_palette
     }
 
-    /// The rows the Command Palette presents for `query` under `ctx` and
-    /// `panes`:
-    /// - Empty (or whitespace-only) query: the five groups in order under
-    ///   small headers, listing every listed command offered to `ctx.client`
-    ///   except [`SemanticCommandId::CommandPaletteOpen`] (the palette never
-    ///   lists itself), with dimmed commands kept in place and no TUI-only
-    ///   commands.
-    /// - Non-empty query: no headers, ordered by [`fuzzy_score`] across title,
-    ///   slash name, and aliases: enabled listed commands first, then dimmed
-    ///   listed commands, then matching TUI-only Slash Commands (on desktop).
+    /// Both clients search the same catalog. Entries exclusive to the
+    /// other client only appear on a match, after all the local entries.
     pub fn palette_rows(
         &self,
         query: &str,
         ctx: &AvailabilityContext<'_>,
         panes: PaneVisibility,
     ) -> Vec<PaletteRow> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            let mut rows = Vec::new();
-            for group in CommandGroup::ALL {
-                let mut group_commands = listed_commands()
-                    .filter(|command| {
-                        command.group() == Some(group)
-                            && command.id != SemanticCommandId::CommandPaletteOpen
-                            && command.offered_to_on(ctx.client, ctx.platform)
-                    })
-                    .peekable();
-                if group_commands.peek().is_none() {
-                    continue;
-                }
-                rows.push(PaletteRow::Header(group));
-                for command in group_commands {
-                    rows.push(PaletteRow::Command(PaletteCommand {
-                        id: command.id,
-                        title: self.command_title(command.id, ctx.client, panes),
-                        description: self.command_description(command.id),
-                        availability: self.command_availability(command.id, ctx),
-                        tui_only: false,
-                    }));
-                }
-            }
-            return rows;
-        }
+        self.palette_rows_with_focus(query, ctx, panes, self.focused_surface())
+    }
 
+    /// In a terminal a visible column takes focus before it can be hidden.
+    /// Search its current title, including when the palette covers that focus.
+    pub fn palette_rows_with_focus(
+        &self,
+        query: &str,
+        ctx: &AvailabilityContext<'_>,
+        panes: PaneVisibility,
+        focus: FocusedSurface,
+    ) -> Vec<PaletteRow> {
+        let trimmed = query.trim();
         let slash_query = trimmed
             .strip_prefix('/')
             .filter(|rest| !rest.is_empty())
             .unwrap_or(trimmed);
-        let mut matched: Vec<(u8, usize, usize, PaletteCommand)> = Vec::new();
-
-        for (order, command) in listed_commands().enumerate() {
-            if command.id == SemanticCommandId::CommandPaletteOpen
-                || !command.offered_to_on(ctx.client, ctx.platform)
-            {
+        let entries = listed_commands()
+            .filter_map(|cmd| Some((cmd, cmd.group()?)))
+            .chain(TERMINAL_LISTINGS.iter().filter_map(|&(id, group)| {
+                let cmd = descriptor(id);
+                (ctx.client == ClientKind::Tui || cmd.only == Some(ClientKind::Tui))
+                    .then_some((cmd, group))
+            }));
+        let mut groups = CommandGroup::ALL.map(|_| Vec::new());
+        let mut matched = Vec::new();
+        for (command, group) in entries {
+            let id = command.id;
+            if id == SemanticCommandId::CommandPaletteOpen || !command.offered_on(ctx.platform) {
                 continue;
             }
-            let title = self.command_title(command.id, ctx.client, panes);
-            let Some(score) = palette_score(trimmed, slash_query, command, title) else {
+            let foreign = !command.offered_to(ctx.client);
+            if foreign && trimmed.is_empty() {
                 continue;
-            };
-            let availability = self.command_availability(command.id, ctx);
-            let tier = if availability.is_available() { 0 } else { 1 };
-            matched.push((
-                tier,
-                score,
-                order,
-                PaletteCommand {
-                    id: command.id,
-                    title,
-                    description: self.command_description(command.id),
-                    availability,
-                    tui_only: false,
-                },
-            ));
-        }
-
-        if ctx.client == ClientKind::Desktop {
-            for (order, command) in tui_slash_commands().enumerate() {
-                if !command.offered_on(ctx.platform) {
-                    continue;
+            }
+            let title = match (ctx.client, id) {
+                (ClientKind::Tui, SemanticCommandId::SidebarToggle)
+                    if panes.sidebar_shown && focus != FocusedSurface::Sidebar =>
+                {
+                    "Focus sidebar"
                 }
-                let title = command.title;
-                let Some(score) = palette_score(trimmed, slash_query, command, title) else {
-                    continue;
+                (ClientKind::Tui, SemanticCommandId::AsideToggle)
+                    if panes.aside_shown
+                        && focus != FocusedSurface::Aside
+                        && (self.open().route().is_some() || self.provisional().is_some()) =>
+                {
+                    "Focus aside"
+                }
+                _ => self.command_title(id, ctx.client, panes),
+            };
+            let row = || PaletteCommand {
+                id,
+                title,
+                description: self.command_description(id),
+                availability: self.palette_availability(id, ctx),
+                tui_only: foreign && ctx.client == ClientKind::Desktop,
+            };
+            if trimmed.is_empty() {
+                let index = CommandGroup::ALL
+                    .iter()
+                    .position(|g| *g == group)
+                    .expect("catalog group");
+                groups[index].push(PaletteRow::Command(row()));
+            } else if let Some(score) = palette_score(trimmed, slash_query, command, title) {
+                let cmd = row();
+                let tier = if foreign {
+                    2
+                } else {
+                    u8::from(cmd.is_dimmed())
                 };
-                let availability = self.command_availability(command.id, ctx);
-                matched.push((
-                    2,
-                    score,
-                    order,
-                    PaletteCommand {
-                        id: command.id,
-                        title,
-                        description: self.command_description(command.id),
-                        availability,
-                        tui_only: true,
-                    },
-                ));
+                matched.push((tier, score, PaletteRow::Command(cmd)));
             }
         }
+        if trimmed.is_empty() {
+            let mut rows = Vec::new();
+            for (group, commands) in CommandGroup::ALL.into_iter().zip(groups) {
+                if !commands.is_empty() {
+                    rows.push(PaletteRow::Header(group));
+                    rows.extend(commands);
+                }
+            }
+            return rows;
+        }
+        matched.sort_by_key(|(tier, score, _)| (*tier, *score));
+        matched.into_iter().map(|(_, _, row)| row).collect()
+    }
 
-        matched.sort_unstable_by_key(|(tier, score, order, _)| (*tier, *score, *order));
-        matched
-            .into_iter()
-            .map(|(_, _, _, command)| PaletteRow::Command(command))
-            .collect()
+    /// Keep the terminal's read-only subagent view intact. A pending
+    /// intervention belongs to the child itself and remains answerable there.
+    fn palette_availability(
+        &self,
+        id: SemanticCommandId,
+        ctx: &AvailabilityContext<'_>,
+    ) -> CommandAvailability {
+        let availability = self.command_availability(id, ctx);
+        if ctx.client != ClientKind::Tui || !availability.is_available() {
+            return availability;
+        }
+        if self.is_subagent_session()
+            && operates_sessions(id)
+            && !matches!(
+                id,
+                SemanticCommandId::ApprovalOpen | SemanticCommandId::QuestionnaireOpen
+            )
+        {
+            return CommandAvailability::Unavailable(
+                "This command is unavailable in a subagent session".to_owned(),
+            );
+        }
+        if self.selection_update_pending()
+            && matches!(
+                id,
+                SemanticCommandId::SessionNew
+                    | SemanticCommandId::SessionSidekick
+                    | SemanticCommandId::SessionList
+            )
+        {
+            return CommandAvailability::Unavailable(
+                "Wait for the agent selection to finish changing".to_owned(),
+            );
+        }
+        availability
     }
 
     /// The rows for the Command Palette's current query.

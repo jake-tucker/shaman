@@ -1082,3 +1082,50 @@ fn listed_commands_that_cannot_act_say_why_on_the_composer_line() {
         "deleting a working session must say why:\n{screen}"
     );
 }
+
+#[test]
+fn palette_deletion_confirms_the_open_session_and_escape_keeps_the_draft() {
+    use super::support::{invoke, key};
+    let workspace = workspace_dir();
+    let mut app = Application::new(workspace.path(), Default::default());
+    let (id, _) = enter_session(&mut app, workspace.path());
+    type_terminal_text(&mut app, "keep this");
+    for confirm in [false, true] {
+        invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
+        type_terminal_text(&mut app, "delete session");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            ApplicationTransition::Continue
+        );
+        let frame = rendered_application_rows(&app).join("\n");
+        assert!(frame.contains("Delete session?"), "{frame}");
+        if confirm {
+            assert_eq!(
+                key(&mut app, KeyCode::Enter),
+                ApplicationTransition::DeleteSession(SessionReference::new(Outlook::Local, id))
+            );
+        } else {
+            key(&mut app, KeyCode::Esc);
+            assert!(
+                rendered_application_rows(&app)
+                    .join("\n")
+                    .contains("keep this")
+            );
+        }
+    }
+}
+
+#[test]
+fn palette_invocation_never_spends_an_unsubmitted_slash_command() {
+    use super::support::{invoke, key};
+    let workspace = workspace_dir();
+    let mut app = Application::new(workspace.path(), Default::default());
+    enter_session(&mut app, workspace.path());
+    type_terminal_text(&mut app, "/rename Still writing");
+    invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
+    type_terminal_text(&mut app, "/links");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Esc);
+    let frame = rendered_application_rows(&app).join("\n");
+    assert!(frame.contains("/rename Still writing"), "{frame}");
+}

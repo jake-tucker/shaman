@@ -1219,7 +1219,7 @@ fn on_the_landing_the_toggle_only_shows_and_hides() {
 }
 
 #[test]
-fn in_a_subagents_session_the_leader_reaches_the_aside_and_nothing_else() {
+fn in_a_subagents_session_the_leader_reaches_the_aside_but_not_the_model_picker() {
     let workspace = workspace_dir();
     let (mut application, tree) = tree_open_at_top(workspace.path());
     open(
@@ -2668,4 +2668,23 @@ fn an_entry_with_room_for_only_its_first_line_still_shows_that_line_at_the_foot(
         ["├ ✓ Task 09", "│   Agent", "├ ✓ Task 10"],
         "the last entry is cut to the room left rather than left out: {rows:#?}"
     );
+}
+
+#[test]
+fn palette_labels_the_next_aside_action_and_returns_the_keys_on_escape() {
+    let workspace = workspace_dir();
+    let (mut app, _) = tree_open_at_top(workspace.path());
+    for title in ["Focus aside", "Hide aside", "Show aside"] {
+        press_leader_chord(&mut app, '/');
+        type_terminal_text(&mut app, "aside");
+        let frame = rendered_application_rows_at(&app, WIDTH, HEIGHT).join("\n");
+        assert!(frame.contains(&format!("› {title}")), "{frame}");
+        if title == "Hide aside" {
+            key(&mut app, KeyCode::Esc);
+            press_leader_chord(&mut app, 'a');
+        } else {
+            key(&mut app, KeyCode::Enter);
+        }
+    }
+    assert!(aside_text(&app).contains("Subagents"));
 }

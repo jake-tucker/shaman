@@ -11158,3 +11158,38 @@ fn a_background_everywhere_remote_removed_event_clears_recovery_before_remotes_p
         "RemoteRemoved on a background Everywhere Remote clears recovery before Remotes arrives"
     );
 }
+
+#[test]
+fn palette_actions_follow_the_open_session_while_focus_moves_to_the_sidebar() {
+    use super::support::{invoke, key};
+    let workspace = workspace_dir();
+    let open = SessionId::new();
+    let mut app = sidebar_showing(
+        workspace.path(),
+        vec![
+            listed_as(open, "Open here", workspace.path(), 2),
+            listed_as(SessionId::new(), "Somewhere else", workspace.path(), 1),
+        ],
+    );
+    open_session(&mut app, workspace.path(), open);
+    settle_elsewhere(&mut app, open, Some(SessionTimestamp(now())));
+    let search = |app: &mut Application, query: &str| {
+        invoke(app, SemanticCommandId::CommandPaletteOpen);
+        type_terminal_text(app, query);
+        rendered_application_rows_at(app, WIDE, 20).join("\n")
+    };
+    assert!(search(&mut app, "focus sidebar").contains("› Focus sidebar"));
+    key(&mut app, KeyCode::Enter);
+    let frame = search(&mut app, "hide sidebar");
+    assert!(frame.contains("› Hide sidebar"), "{frame}");
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Up);
+    assert!(search(&mut app, "unsettle").contains("› Unsettle session"));
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        ApplicationTransition::SettleSession {
+            session: SessionReference::new(Outlook::Local, open),
+            settled: false
+        }
+    );
+}

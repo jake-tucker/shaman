@@ -500,22 +500,6 @@ impl Application {
         self.state.model.settle_work(now);
     }
 
-    /// The command a draft spelled set off, so the draft is spent: a draft
-    /// that spells none, as where a key invoked it, stands.
-    pub(super) fn spend_slash_command(&mut self) -> ApplicationTransition {
-        let key = self.state.composer_key();
-        let spelled = super::commands::slash_text_invocation_on(
-            self.state.composers().text(key.clone()),
-            self.state.platform,
-        )
-        .is_some();
-        if spelled {
-            self.state.composers_mut().clear(key);
-            self.state.sync_composer_completion();
-        }
-        ApplicationTransition::Continue
-    }
-
     /// Carries out one of the sheets' own commands.
     pub(super) fn handle_work_command(
         &mut self,

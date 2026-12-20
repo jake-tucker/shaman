@@ -1252,3 +1252,23 @@ fn a_session_a_remote_does_not_let_this_side_begin_offers_no_retry_and_gives_the
     assert_says(&application, "it broke");
     assert!(said(&application, (140, 40)).contains("Enter to retry"));
 }
+
+#[test]
+fn palette_cannot_change_a_read_only_session_or_a_subagents_model_options() {
+    let mut observed = looking_at(Some(PeerGrantPreset::Observe.grant()));
+    open_session(&mut observed, ROUTINE);
+    for (mut app, query, reason) in [
+        (observed, "rename session", "Read-only access"),
+        (subagent(false), "/options", "A subagent's model"),
+    ] {
+        invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
+        type_terminal_text(&mut app, query);
+        let frame = said(&app, (100, 24));
+        assert!(frame.contains(reason), "{frame}");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            ApplicationTransition::Continue
+        );
+        assert!(said(&app, (100, 24)).contains("Command palette"));
+    }
+}

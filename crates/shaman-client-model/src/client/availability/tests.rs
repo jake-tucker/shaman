@@ -923,8 +923,11 @@ fn client_specific_commands_are_unavailable_on_the_other_client() {
         );
     }
 
+    assert!(
+        m.command_availability(SemanticCommandId::CommandPaletteOpen, &tui)
+            .is_available()
+    );
     for id in [
-        SemanticCommandId::CommandPaletteOpen,
         SemanticCommandId::SidebarScopeChoose,
         SemanticCommandId::ServerRestart,
         SemanticCommandId::TranscriptFocus,

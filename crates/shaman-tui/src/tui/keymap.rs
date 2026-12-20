@@ -137,15 +137,14 @@ pub(super) fn command_for_monitoring_subagent_view_event(event: InputEvent) -> O
     }
 }
 
-/// The Leader inside a Subagent's Session. That view is read, never prompted,
-/// so the one Leader command it answers is the Aside's show/hide act — the way
-/// around the tree the reader is in. Every other Leader command, choosing a
-/// Model or beginning a Session among them, stays out of reach and the
-/// chord simply ends.
+/// A subagent's session keeps the reading and navigation commands.
+/// The palette checks availability again before running a choice.
 pub(super) fn command_for_subagent_view_leader_event(event: InputEvent) -> Option<CommandId> {
     match command_for_leader_event(event) {
         command @ Some(CommandId::InvokeSemantic(
-            SemanticCommandId::AsideToggle | SemanticCommandId::DiagramSourceToggle,
+            SemanticCommandId::AsideToggle
+            | SemanticCommandId::DiagramSourceToggle
+            | SemanticCommandId::CommandPaletteOpen,
         )) => command,
         _ => Some(CommandId::CloseCommandMode),
     }

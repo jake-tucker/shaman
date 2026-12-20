@@ -61,7 +61,7 @@ pub enum SemanticCommandId {
     QuestionnaireDecline,
 
     ApplicationExit,
-    /// Opens the desktop app's Command Palette over the main window.
+    /// Opens the Command Palette over the main view.
     CommandPaletteOpen,
     /// Restarts this machine's own Server, asking the reader to confirm first.
     ServerRestart,
@@ -1682,7 +1682,7 @@ pub fn listed_commands_on(
 }
 
 /// The TUI-only commands that carry a Slash Command (`/connect`, `/pair`,
-/// `/serve`, `/relay`, `/themes`, `/onboarding`): left out of the
+/// `/serve`, `/relay`, `/themes`): left out of the
 /// desktop app's composer completions and shown last and dimmed in the Command
 /// Palette only when a query matches one.
 pub fn tui_slash_commands() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {

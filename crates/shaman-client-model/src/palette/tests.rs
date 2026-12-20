@@ -200,7 +200,7 @@ fn matches_title_slash_name_and_aliases_including_mv_and_model_aliases() {
 }
 
 #[test]
-fn all_six_tui_commands_appear_only_on_a_match_last_and_dimmed() {
+fn desktop_shows_terminal_commands_only_on_a_match_last_and_dimmed() {
     let model = desktop_model();
 
     let expected = [
@@ -460,4 +460,53 @@ fn wsl_command_appears_in_app_group_on_windows_and_is_completely_hidden_on_macos
             );
         }
     }
+}
+
+#[test]
+fn terminal_palette_lists_its_own_commands_and_finds_desktop_commands_only_on_search() {
+    use SemanticCommandId::*;
+    let model = model();
+    let ctx = AvailabilityContext::for_tui();
+    let rows = model.palette_rows("", &ctx, panes_open());
+    let mut group = None;
+    let mut found = HashSet::new();
+    for row in rows {
+        match row {
+            PaletteRow::Header(header) => group = Some(header),
+            PaletteRow::Command(cmd) => {
+                assert!(found.insert(cmd.id));
+                match cmd.id {
+                    ThemeList => assert_eq!(group, Some(CommandGroup::View)),
+                    ConnectOpen | PairOpen | ServeOpen | RelayOpen => {
+                        assert_eq!(group, Some(CommandGroup::App))
+                    }
+                    ModelOptions | ApprovalPostureOpen => {
+                        assert_eq!(group, Some(CommandGroup::Agent))
+                    }
+                    QuestionnaireOpen | VisualSaveHtml => {
+                        assert_eq!(group, Some(CommandGroup::Session))
+                    }
+                    CommandPaletteOpen | ServerRestart | SessionUnsettle => panic!("{:?}", cmd.id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    for id in [
+        ThemeList,
+        ConnectOpen,
+        PairOpen,
+        ServeOpen,
+        RelayOpen,
+        ModelOptions,
+        ApprovalPostureOpen,
+        QuestionnaireOpen,
+        VisualSaveHtml,
+    ] {
+        assert!(found.contains(&id), "{id:?}");
+    }
+    let hits = model.palette_rows("restart server", &ctx, panes_open());
+    assert!(
+        matches!(hits.last(),Some(PaletteRow::Command(cmd)) if cmd.id == ServerRestart && cmd.is_dimmed())
+    );
 }

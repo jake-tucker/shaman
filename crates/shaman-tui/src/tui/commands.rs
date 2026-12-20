@@ -341,7 +341,13 @@ mod tests {
     /// Every key the TUI has always reached a command by, written in the
     /// terminal's own type: whether it follows the Leader, the key, and the
     /// modifiers held with it.
-    const TERMINAL_KEYS: [(SemanticCommandId, bool, char, KeyModifiers); 21] = [
+    const TERMINAL_KEYS: [(SemanticCommandId, bool, char, KeyModifiers); 22] = [
+        (
+            SemanticCommandId::CommandPaletteOpen,
+            true,
+            '/',
+            KeyModifiers::NONE,
+        ),
         (
             SemanticCommandId::ApprovalPostureCycle,
             false,

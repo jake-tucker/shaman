@@ -444,7 +444,7 @@ The name a reader types after `/` at the start of a draft to ask for a Semantic 
 _Avoid_: Slash, command (alone)
 
 **Command Palette**:
-The list the desktop app opens over its window for a reader to find a Semantic Command by words and choose it: every listed one, under its group while nothing is typed and by how well it matches once something is, each beside its key. One that cannot act is shown dimmed with its reason, and a TUI command appears only where what was typed matches it, saying it lives in the terminal. It lists Semantic Commands and nothing else: a Session is found in the Sidebar, and a Workspace or a Model in its own picker, which the palette opens. A key opens it, and so does a button in the band beside the Sidebar's toggle. The TUI has none.
+The list a reader opens to find and choose a **Semantic Command**. It shows the Client's listed commands by group until the reader types, then by how well they match, each beside its key where it has one. A command that cannot act is dimmed and says why. Matching commands offered only by the other Client appear last in a search, dimmed and saying “in the desktop app” or “in the terminal”. The search belongs to the Command Palette and leaves the **Draft** alone. A command acting on a **Session** acts on the open one, even when **Row Focus** rests on another in the **Sidebar**. A reader finds a Session in the Sidebar and a **Workspace** or **Model** in its own picker. A keyboard shortcut opens the Command Palette in both the TUI and the desktop app. The desktop app also offers a button in the **Band** beside the Sidebar's toggle.
 _Avoid_: Command menu, launcher, quick open, palette (alone, which is also avoided for a Theme)
 
 **Sidebar**:

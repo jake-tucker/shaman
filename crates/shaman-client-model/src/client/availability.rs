@@ -530,7 +530,7 @@ impl ClientModel {
                     CommandAvailability::Available
                 }
             }
-            SemanticCommandId::ModelList => {
+            SemanticCommandId::ModelList | SemanticCommandId::ModelOptions => {
                 if self.open_session_is_subagent() {
                     let message = match ctx.client {
                         ClientKind::Desktop => "A subagent's model and posture cannot be changed",

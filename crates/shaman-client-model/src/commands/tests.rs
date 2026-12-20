@@ -7,7 +7,7 @@ use crate::chord::Platform;
 /// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
 /// binding): the command, whether its key follows the Leader, the key, and how
 /// a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 25] = [
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 26] = [
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -151,6 +151,12 @@ const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 25] = [
         true,
         Chord::plain('c'),
         "Ctrl+X C",
+    ),
+    (
+        SemanticCommandId::CommandPaletteOpen,
+        true,
+        Chord::plain('/'),
+        "Ctrl+X /",
     ),
     (
         SemanticCommandId::DiagramSourceToggle,
@@ -738,7 +744,6 @@ fn client_only_commands_declare_their_client() {
         .map(|command| command.id)
         .collect();
     let expected_desktop_only: HashSet<_> = [
-        SemanticCommandId::CommandPaletteOpen,
         SemanticCommandId::SidebarScopeChoose,
         SemanticCommandId::ServerRestart,
         SemanticCommandId::LinkAdd,

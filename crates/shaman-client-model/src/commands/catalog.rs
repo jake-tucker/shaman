@@ -69,6 +69,20 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ApplicationExit,
 ];
 
+/// Additional entries in the terminal's palette. Some are available by
+/// slash command in both clients but have no desktop palette or menu entry.
+pub(crate) const TERMINAL_LISTINGS: &[(SemanticCommandId, CommandGroup)] = &[
+    (SemanticCommandId::QuestionnaireOpen, CommandGroup::Session),
+    (SemanticCommandId::VisualSaveHtml, CommandGroup::Session),
+    (SemanticCommandId::ApprovalPostureOpen, CommandGroup::Agent),
+    (SemanticCommandId::ModelOptions, CommandGroup::Agent),
+    (SemanticCommandId::ThemeList, CommandGroup::View),
+    (SemanticCommandId::ConnectOpen, CommandGroup::App),
+    (SemanticCommandId::PairOpen, CommandGroup::App),
+    (SemanticCommandId::ServeOpen, CommandGroup::App),
+    (SemanticCommandId::RelayOpen, CommandGroup::App),
+];
+
 const fn numeric_insert_descriptor(
     id: SemanticCommandId,
     title: &'static str,
@@ -637,10 +651,10 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Command palette",
         reach: SemanticReach::Client,
         description: "Search and run listed commands",
-        only: Some(ClientKind::Desktop),
+        only: None,
         listed: Some(ListedCommand::in_group(CommandGroup::View)),
         slash: None,
-        terminal: None,
+        terminal: Some(TerminalBinding::after_leader(Chord::plain('/'), "Ctrl+X /")),
         window: Some(WindowChord::everywhere(
             Chord::primary('p').with(Modifiers::SHIFT),
         )),

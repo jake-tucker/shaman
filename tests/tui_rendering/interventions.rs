@@ -515,3 +515,26 @@ fn the_pointer_moves_no_choice_while_a_presented_questionnaire_arms() {
         "and walks the choices once it is armed"
     );
 }
+
+#[test]
+fn palette_search_neither_answers_nor_dismisses_an_approval() {
+    let workspace = workspace_dir();
+    let (mut app, clock) = armed_application(workspace.path());
+    let (_, mut snapshot, turn_id) = enter_active_session(&mut app, workspace.path());
+    invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
+    add_pending_approval(&mut snapshot, turn_id, "https://api.example.test/v1");
+    deliver(&mut app, &snapshot);
+    assert!(!screen(&app).contains("Approval · Choose decision"));
+    key(&mut app, KeyCode::Esc);
+    assert!(screen(&app).contains("Approval · Choose decision"));
+    clock.advance(ARMING);
+    invoke(&mut app, SemanticCommandId::CommandPaletteOpen);
+    type_terminal_text(&mut app, "zzzzzz");
+    assert!(screen(&app).contains("No matching commands"));
+    assert_eq!(
+        key(&mut app, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    key(&mut app, KeyCode::Esc);
+    assert!(screen(&app).contains("Approval · Choose decision"));
+}
