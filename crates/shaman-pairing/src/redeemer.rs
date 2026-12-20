@@ -1429,10 +1429,15 @@ impl Redeemer {
                 Ok(Ok(response)) => response,
                 _ => return ExistingTopologyStreamOpen::Unavailable,
             };
+        let reporter_protocol_version = stated_version(response.headers());
         match classify_topology_status(&response, self.protocol) {
-            TopologyStatus::Ok => ExistingTopologyStreamOpen::Stream(
-                NetworkTopologyEventStream::new(connection_id, response.into_body()),
-            ),
+            TopologyStatus::Ok => {
+                ExistingTopologyStreamOpen::Stream(NetworkTopologyEventStream::new(
+                    connection_id,
+                    reporter_protocol_version,
+                    response.into_body(),
+                ))
+            }
             TopologyStatus::AccessRestricted => ExistingTopologyStreamOpen::AccessRestricted,
             TopologyStatus::ReporterNeedsUpdate => ExistingTopologyStreamOpen::ReporterNeedsUpdate,
             TopologyStatus::LocalNeedsUpdate => ExistingTopologyStreamOpen::LocalNeedsUpdate,
@@ -7419,15 +7424,21 @@ pub enum NetworkTopologyStreamItem {
 /// listening.
 pub struct NetworkTopologyEventStream {
     connection_id: String,
+    reporter_protocol_version: Option<u32>,
     body: AnswerBody,
     buffer: Vec<u8>,
     ended: bool,
 }
 
 impl NetworkTopologyEventStream {
-    fn new(connection_id: String, body: AnswerBody) -> Self {
+    fn new(
+        connection_id: String,
+        reporter_protocol_version: Option<u32>,
+        body: AnswerBody,
+    ) -> Self {
         Self {
             connection_id,
+            reporter_protocol_version,
             body,
             buffer: Vec::new(),
             ended: false,
@@ -7439,6 +7450,13 @@ impl NetworkTopologyEventStream {
     /// that carrier is retired/draining (`#1295`).
     pub fn connection_id(&self) -> &str {
         &self.connection_id
+    }
+
+    /// Pairing protocol version stated by the reporting server on the SSE
+    /// response headers, if present (`#1296`). Used to distinguish v157
+    /// reporters (which do not send v158 heartbeats) from v158+ reporters.
+    pub fn reporter_protocol_version(&self) -> Option<u32> {
+        self.reporter_protocol_version
     }
 
     /// Reads the next typed [`NetworkTopologyStreamItem`] from the SSE stream,

@@ -238,6 +238,9 @@ pub struct ServerTimings {
     /// Stagger delay step between initial remote topology subscriptions across
     /// multiple connected reporters (`#1250`, `#1296`).
     pub remote_topology_stagger_step: Duration,
+    /// Ceiling on total initial-subscription stagger delay across reporters
+    /// (`#1250`, `#1296`).
+    pub remote_topology_max_stagger_delay: Duration,
     /// Sustained per-reporter observation traffic budget in bytes/sec excluding
     /// initial snapshots (default `4 KiB/s`; `#1250`, `#1296`).
     pub remote_topology_reporter_bytes_per_sec: u64,
@@ -641,6 +644,8 @@ impl Default for ServerTimings {
             remote_topology_stale_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STALE_AFTER,
             remote_topology_expire_after: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER,
             remote_topology_stagger_step: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP,
+            remote_topology_max_stagger_delay:
+                crate::protocol::DEFAULT_REMOTE_TOPOLOGY_MAX_STAGGER_DELAY,
             remote_topology_reporter_bytes_per_sec:
                 crate::protocol::DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC,
             remote_topology_reporter_burst_bytes: crate::protocol::DEFAULT_REPORTER_BURST_BYTES,

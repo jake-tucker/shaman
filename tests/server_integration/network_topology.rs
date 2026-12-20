@@ -1983,3 +1983,784 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
 
     mock_task.abort();
 }
+
+/// Reusable mock HTTPS/H2 reporter for scripted boundary tests (mixed v157,
+/// staleness heartbeat resnapshot, viewer budgets, and staggering).
+struct ScriptedMockReporter {
+    pin: shaman_identity::Fingerprint,
+    fp: String,
+    addr: SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ScriptedMockReporter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl ScriptedMockReporter {
+    fn invite(&self, hostname: &str) -> shaman::protocol::InviteText {
+        shaman_pairing::invite_v2::encode_invite_v2_with_policy(
+            &shaman_pairing::invite_v2::InviteV2 {
+                serving_pin: shaman_pairing::invite_v2::IdentityPin::from_bytes(
+                    *self.pin.as_bytes(),
+                ),
+                token: shaman_pairing::invite_v2::InviteToken::from_bytes([0x33; 32]),
+                hostname: hostname.to_owned(),
+                ways: vec![Way::Direct(self.addr)],
+            },
+            shaman::protocol::DirectAddressPolicy::ALLOWING_LOOPBACK,
+        )
+        .expect("encode invite")
+    }
+
+    async fn spawn<F, Fut>(
+        hostname: &'static str,
+        protocol_version: u32,
+        on_topology_sse: F,
+    ) -> Self
+    where
+        F: Fn(
+                usize,
+                String,
+                tokio::sync::mpsc::Sender<
+                    Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                >,
+            ) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug)]
+        struct AllowAny;
+        impl shaman_pairing::pq::ClientEligibility for AllowAny {
+            fn is_eligible(
+                &self,
+                _identity: &shaman_identity::CanonicalIdentity,
+                _enrollment_token: Option<&shaman_pairing::invite_v2::InviteToken>,
+            ) -> bool {
+                true
+            }
+        }
+
+        let identity = fresh_identity();
+        let pin = identity.fingerprint();
+        let fp = pin.to_hex();
+        let pq = shaman_pairing::pq::pq_server_config(
+            &identity,
+            Arc::new(AllowAny),
+            vec![b"h2".to_vec()],
+            true,
+        )
+        .expect("build scripted mock TLS");
+        let acceptor = tokio_rustls::TlsAcceptor::from(pq.config);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind scripted mock listener");
+        let addr = listener.local_addr().expect("mock local addr");
+        let opens = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(on_topology_sse);
+        let fp_srv = fp.clone();
+        let grant = shaman::protocol::StatedGrant::from(shaman::protocol::PeerGrant::new(
+            [PeerCapability::SessionsRead, PeerCapability::NetworkRead],
+            shaman::protocol::PostureCeiling::Routine,
+        ));
+
+        let task = tokio::spawn(async move {
+            use bytes::Bytes;
+            use http_body_util::{BodyExt, Full, StreamBody};
+            use hyper::body::Frame;
+            use hyper::server::conn::http2;
+            use hyper::service::service_fn;
+            use hyper_util::rt::{TokioExecutor, TokioIo};
+            use shaman_pairing::{
+                EnrollmentResponse, PAIRING_PROTOCOL_HEADER, PairingHealth, PairingProtocol,
+            };
+
+            let proto = PairingProtocol {
+                version: protocol_version,
+                floor: PROTOCOL_FLOOR,
+            };
+            let topology_proxy_path = format!("/v1/pairing/proxy{NETWORK_TOPOLOGY_EVENTS_PATH}");
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let opens = Arc::clone(&opens);
+                let handler = Arc::clone(&handler);
+                let fp = fp_srv.clone();
+                let grant = grant.clone();
+                let topology_proxy_path = topology_proxy_path.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let service = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let opens = Arc::clone(&opens);
+                        let handler = Arc::clone(&handler);
+                        let fp = fp.clone();
+                        let grant = grant.clone();
+                        let topology_proxy_path = topology_proxy_path.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let mk_resp = |status: http::StatusCode, body: Vec<u8>| {
+                                http::Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .header(PAIRING_PROTOCOL_HEADER, proto.header_value())
+                                    .body(
+                                        Full::new(Bytes::from(body))
+                                            .map_err(|never| match never {})
+                                            .boxed(),
+                                    )
+                                    .unwrap()
+                            };
+                            if path == "/health" {
+                                let body = serde_json::to_vec(&PairingHealth {
+                                    protocol_version: proto.version,
+                                    host: None,
+                                    grant,
+                                    transport_support: Default::default(),
+                                })
+                                .unwrap();
+                                return Ok::<_, std::convert::Infallible>(mk_resp(
+                                    http::StatusCode::OK,
+                                    body,
+                                ));
+                            }
+                            if path == "/v1/pairing/enroll" {
+                                let body = serde_json::to_vec(&EnrollmentResponse {
+                                    hostname: hostname.to_owned(),
+                                    protocol_version: proto.version,
+                                    grant,
+                                    discovery_secret: None,
+                                })
+                                .unwrap();
+                                return Ok(mk_resp(http::StatusCode::OK, body));
+                            }
+                            if path == "/v1/pairing/proxy/v1/session-events" {
+                                let (tx, rx) = tokio::sync::mpsc::channel::<
+                                    Result<Frame<Bytes>, std::convert::Infallible>,
+                                >(4);
+                                tokio::spawn(async move {
+                                    let _ = tx
+                                        .send(Ok(Frame::data(Bytes::from_static(
+                                            b": keepalive\n\n",
+                                        ))))
+                                        .await;
+                                    std::future::pending::<()>().await;
+                                });
+                                let stream =
+                                    futures_util::stream::unfold(rx, |mut rx| async move {
+                                        rx.recv().await.map(|item| (item, rx))
+                                    });
+                                return Ok(http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .header(PAIRING_PROTOCOL_HEADER, proto.header_value())
+                                    .body(BodyExt::boxed(StreamBody::new(stream)))
+                                    .unwrap());
+                            }
+                            if path == topology_proxy_path {
+                                let attempt = opens.fetch_add(1, Ordering::AcqRel) + 1;
+                                let (tx, rx) = tokio::sync::mpsc::channel::<
+                                    Result<Frame<Bytes>, std::convert::Infallible>,
+                                >(32);
+                                let fut = handler(attempt, fp, tx);
+                                tokio::spawn(fut);
+                                let stream =
+                                    futures_util::stream::unfold(rx, |mut rx| async move {
+                                        rx.recv().await.map(|item| (item, rx))
+                                    });
+                                return Ok(http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .header(PAIRING_PROTOCOL_HEADER, proto.header_value())
+                                    .body(BodyExt::boxed(StreamBody::new(stream)))
+                                    .unwrap());
+                            }
+                            Ok(mk_resp(http::StatusCode::OK, b"{}".to_vec()))
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), service)
+                        .await;
+                });
+            }
+        });
+
+        Self {
+            pin,
+            fp,
+            addr,
+            task,
+        }
+    }
+}
+
+#[tokio::test]
+async fn hidden_connections_never_leak_or_create_gaps_in_disclosed_opaque_ids() {
+    let mac = ManagedServer::spawn("mac-opaque-1296", false).await;
+    let studio = ManagedServer::spawn("studio-opaque-1296", true).await;
+    let hidden_nas = ManagedServer::spawn("hidden-nas-1296", true).await;
+    let shared_nas = ManagedServer::spawn("shared-nas-1296", true).await;
+
+    let (_studio_fp, mac_peer_id) = mac.pair_to(&studio, "Studio").await;
+    let (_hidden_fp, _hidden_peer_id) = studio.pair_to(&hidden_nas, "HiddenNAS").await;
+    let (shared_fp, shared_peer_id) = studio.pair_to(&shared_nas, "SharedNAS").await;
+
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_peer_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant network:read");
+    // Only SharedNAS has confirmed mutual sharing; HiddenNAS stays private.
+    studio
+        .establish_confirmed_sharing("SharedNAS", &shared_nas, &shared_peer_id)
+        .await;
+
+    // Open connections on HiddenNAS BEFORE opening SharedNAS so process-local
+    // connection counters on Studio advance past 1.
+    let http = support::loopback_client();
+    let _hidden_stream = http
+        .get(format!(
+            "{}/v1/remotes/HiddenNAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open hidden Studio -> HiddenNAS connection");
+    assert_eq!(_hidden_stream.status(), reqwest::StatusCode::OK);
+
+    let _shared_stream = http
+        .get(format!(
+            "{}/v1/remotes/SharedNAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open shared Studio -> SharedNAS connection");
+    assert_eq!(_shared_stream.status(), reqwest::StatusCode::OK);
+
+    let _mac_studio = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio standing connection");
+    assert_eq!(_mac_studio.status(), reqwest::StatusCode::OK);
+
+    // Fetch filtered topology snapshot via Mac -> Studio.
+    let snap = mac
+        .client
+        .administration()
+        .local_remote_topology_snapshot()
+        .await
+        .expect("read remote topology snapshot");
+    let report = snap.reports.first().expect("Studio report present");
+    assert_eq!(report.relationships.len(), 1);
+    let rel = &report.relationships[0];
+    assert_eq!(rel.peer_fingerprint, shared_fp);
+    assert_eq!(rel.connections.len(), 1);
+    let conn = &rel.connections[0];
+
+    // Disclosed IDs MUST be per-subscription opaque sequential IDs ("c1", "p1"),
+    // NEVER process-local counters like "conn-out-3" or "path-out-3-r1"!
+    assert_eq!(conn.connection_id, "c1");
+    assert!(!conn.connection_id.contains("conn-out"));
+    let primary = conn.primary.as_ref().expect("primary path present");
+    assert_eq!(primary.path_id, "p1");
+    assert!(!primary.path_id.contains("path-out"));
+}
+
+#[tokio::test]
+async fn heartbeat_after_silence_staleness_never_clears_stale_without_fresh_snapshot() {
+    use bytes::Bytes;
+    use hyper::body::Frame;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let nas_fp = "eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333dddd4444".to_owned();
+    let nas_fp_srv = nas_fp.clone();
+    let stream_opens = Arc::new(AtomicUsize::new(0));
+    let stream_opens_srv = Arc::clone(&stream_opens);
+
+    let mock = ScriptedMockReporter::spawn(
+        "SilentStudio",
+        shaman::protocol::PROTOCOL_VERSION,
+        move |attempt, fp, tx| {
+            let n_fp = nas_fp_srv.clone();
+            let opens = Arc::clone(&stream_opens_srv);
+            async move {
+                opens.store(attempt, Ordering::Release);
+                let make_snap = |path_id: &str| NetworkTopologyEvent {
+                    seq: 1,
+                    delayed: false,
+                    snapshot: NetworkTopologySnapshot {
+                        reporter_fingerprint: fp.clone(),
+                        reporter_name: Some("SilentStudio".to_owned()),
+                        relationships: vec![DisclosedRelationship {
+                            direction: DisclosedDirection::Outgoing,
+                            peer_fingerprint: n_fp.clone(),
+                            peer_name: "NAS".to_owned(),
+                            connectivity: DisclosedConnectivity::Connected,
+                            connections: vec![DisclosedConnection {
+                                connection_id: "c1".to_owned(),
+                                state: DisclosedConnectionState::Active,
+                                primary: Some(DisclosedPath {
+                                    path_id: path_id.to_owned(),
+                                    kind: DisclosedPathKind::DirectQuic,
+                                    reporter_leg_carrier: None,
+                                    peer_leg_carrier: None,
+                                }),
+                                backups: Vec::new(),
+                                backup_evidence: DisclosedBackupEvidence::Complete,
+                            }],
+                        }],
+                    },
+                };
+                if attempt == 1 {
+                    let f1 = format!(
+                        "event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {}\n\n",
+                        serde_json::to_string(&make_snap("p1")).unwrap()
+                    );
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(f1)))).await;
+                    // Go silent past viewer's stale_after (80ms), then send a heartbeat ONLY.
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                    let hb = NetworkTopologyHeartbeat {
+                        seq: 1,
+                        delayed: false,
+                    };
+                    let f_hb = format!(
+                        "event: {NETWORK_TOPOLOGY_HEARTBEAT_EVENT}\ndata: {}\n\n",
+                        serde_json::to_string(&hb).unwrap()
+                    );
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(f_hb)))).await;
+                    std::future::pending::<()>().await;
+                } else {
+                    // Stream 2 (triggered resnapshot): send fresh snapshot restoring live claims.
+                    let f2 = format!(
+                        "event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {}\n\n",
+                        serde_json::to_string(&make_snap("p2")).unwrap()
+                    );
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(f2)))).await;
+                    std::future::pending::<()>().await;
+                }
+            }
+        },
+    )
+    .await;
+
+    let viewer_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_stale_after: Duration::from_millis(80),
+        remote_topology_expire_after: Duration::from_millis(800),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let viewer =
+        ManagedServer::spawn_with_timings("mac-hb-stale-1296", false, viewer_timings).await;
+    viewer
+        .client
+        .administration()
+        .redeem_invite(RedeemInviteRequest {
+            invite: mock.invite("SilentStudio"),
+            name: Some("SilentStudio".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .expect("redeem invite");
+
+    let http = support::loopback_client();
+    let _standing = http
+        .get(format!(
+            "{}/v1/remotes/SilentStudio/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing connection");
+
+    let mut events = viewer
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe");
+
+    let mut saw_stale = false;
+    let recovered = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == mock.fp)
+            {
+                if report.stale {
+                    assert!(
+                        report
+                            .relationships
+                            .iter()
+                            .all(|rel| rel.connections.is_empty()),
+                        "stale report must withdraw live connections"
+                    );
+                    saw_stale = true;
+                } else if saw_stale {
+                    // A heartbeat must NEVER clear `stale` with empty connections!
+                    assert!(
+                        report.relationships.iter().any(|rel| {
+                            rel.connections.iter().any(|c| {
+                                c.primary
+                                    .as_ref()
+                                    .is_some_and(|p| p.path_id == "p2")
+                            })
+                        }),
+                        "clearing stale MUST only happen with a fresh resnapshot carrying live claims; got {:?}",
+                        report
+                    );
+                    return snap;
+                }
+            }
+        }
+    })
+    .await
+    .expect("stale cleared only after resnapshot");
+    assert!(saw_stale);
+    assert!(stream_opens.load(Ordering::Acquire) >= 2);
+    assert!(recovered.coverage.iter().any(|c| {
+        c.reporter_fingerprint == mock.fp && c.state == ReporterCoverageState::Reporting && !c.stale
+    }));
+}
+
+#[tokio::test]
+async fn mixed_release_v157_reporter_stays_healthy_without_v158_heartbeats() {
+    use bytes::Bytes;
+    use hyper::body::Frame;
+
+    let nas_fp = "ffff66667777888899990000aaaa1111bbbb2222cccc3333dddd4444eeee5555".to_owned();
+    let nas_fp_srv = nas_fp.clone();
+
+    // Mock reporter speaking protocol v157 (does NOT emit v158 heartbeats).
+    let mock = ScriptedMockReporter::spawn(
+        "StudioV157",
+        NETWORK_TOPOLOGY_SINCE,
+        move |_attempt, fp, tx| {
+            let n_fp = nas_fp_srv.clone();
+            async move {
+                let snap = serde_json::json!({
+                    "seq": 1,
+                    "snapshot": {
+                        "reporter_fingerprint": fp,
+                        "reporter_name": "StudioV157",
+                        "relationships": [
+                            {
+                                "direction": "outgoing",
+                                "peer_fingerprint": n_fp,
+                                "peer_name": "NAS",
+                                "connectivity": "idle"
+                            }
+                        ]
+                    }
+                });
+                let frame = format!("event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {snap}\n\n");
+                let _ = tx.send(Ok(Frame::data(Bytes::from(frame)))).await;
+                // Stay quiet forever without sending v158 heartbeats.
+                std::future::pending::<()>().await;
+            }
+        },
+    )
+    .await;
+
+    let viewer_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_stale_after: Duration::from_millis(50),
+        remote_topology_expire_after: Duration::from_millis(110),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let viewer = ManagedServer::spawn_with_timings("mac-v157-1296", false, viewer_timings).await;
+    viewer
+        .client
+        .administration()
+        .redeem_invite(RedeemInviteRequest {
+            invite: mock.invite("StudioV157"),
+            name: Some("StudioV157".to_owned()),
+            ways: Vec::new(),
+            pair_back: false,
+        })
+        .await
+        .expect("redeem v157 invite");
+
+    let http = support::loopback_client();
+    let _standing = http
+        .get(format!(
+            "{}/v1/remotes/StudioV157/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open standing connection to v157 reporter");
+
+    let mut events = viewer
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe");
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap
+                .reports
+                .iter()
+                .any(|r| r.reporter_fingerprint == mock.fp && !r.stale)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("v158 viewer accepts v157 snapshot");
+
+    // Sleep well past BOTH stale_after (50ms) and expire_after (110ms):
+    // a healthy v157 reporter MUST NOT be falsely marked stale or expired!
+    let false_stale = tokio::time::timeout(Duration::from_millis(200), events.next()).await;
+    assert!(
+        false_stale.is_err(),
+        "healthy v157 reporter must not falsely go stale or expire for missing v158 heartbeats; got {:?}",
+        false_stale
+    );
+}
+
+#[tokio::test]
+async fn traffic_budgets_priority_ordering_and_staggered_initial_subscriptions() {
+    use bytes::Bytes;
+    use hyper::body::Frame;
+    use std::sync::{Arc, Mutex};
+
+    // Part A: Staggered initial subscriptions + viewer sustained budget + withdrawal priority.
+    let open_times: Arc<Mutex<Vec<(&'static str, Instant)>>> = Arc::new(Mutex::new(Vec::new()));
+    let nas_a = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned();
+    let nas_b = "222233334444555566667777888899990000aaaabbbbccccddddeeeeffff1111".to_owned();
+
+    let make_reporter = |name: &'static str, peer_fp: String, send_burst_then_withdraw: bool| {
+        let open_times = Arc::clone(&open_times);
+        ScriptedMockReporter::spawn(
+            name,
+            shaman::protocol::PROTOCOL_VERSION,
+            move |_, fp, tx| {
+                let open_times = Arc::clone(&open_times);
+                let peer_fp = peer_fp.clone();
+                async move {
+                    open_times.lock().unwrap().push((name, Instant::now()));
+                    let mk_ev = |seq: u64, peer_name: &str, with_rel: bool| NetworkTopologyEvent {
+                        seq,
+                        delayed: false,
+                        snapshot: NetworkTopologySnapshot {
+                            reporter_fingerprint: fp.clone(),
+                            reporter_name: Some(name.to_owned()),
+                            relationships: if with_rel {
+                                vec![DisclosedRelationship {
+                                    direction: DisclosedDirection::Outgoing,
+                                    peer_fingerprint: peer_fp.clone(),
+                                    peer_name: peer_name.to_owned(),
+                                    connectivity: DisclosedConnectivity::Idle,
+                                    connections: Vec::new(),
+                                }]
+                            } else {
+                                Vec::new()
+                            },
+                        },
+                    };
+                    // Initial snapshot (seq 1) is excluded from sustained budget.
+                    let f1 = format!(
+                        "event: {NETWORK_TOPOLOGY_SNAPSHOT_EVENT}\ndata: {}\n\n",
+                        serde_json::to_string(&mk_ev(1, "NAS-0", true)).unwrap()
+                    );
+                    let _ = tx.send(Ok(Frame::data(Bytes::from(f1)))).await;
+
+                    if send_burst_then_withdraw {
+                        // Send a burst of routine renames that exceeds the tight viewer
+                        // budget (256 B/s, 256 B burst), forcing viewer_delayed = true.
+                        for seq in 2..=5u64 {
+                            let padded_name = format!("NAS-{seq}-{}", "x".repeat(120));
+                            let f = format!(
+                                "event: {NETWORK_TOPOLOGY_CHANGED_EVENT}\ndata: {}\n\n",
+                                serde_json::to_string(&mk_ev(seq, &padded_name, true)).unwrap()
+                            );
+                            let _ = tx.send(Ok(Frame::data(Bytes::from(f)))).await;
+                        }
+                        // Give viewer a moment to surface delayed=true, then send a Withdrawal
+                        // (relationship removed) which MUST bypass routine delay immediately!
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let fw = format!(
+                            "event: {NETWORK_TOPOLOGY_CHANGED_EVENT}\ndata: {}\n\n",
+                            serde_json::to_string(&mk_ev(6, "", false)).unwrap()
+                        );
+                        let _ = tx.send(Ok(Frame::data(Bytes::from(fw)))).await;
+                    }
+                    std::future::pending::<()>().await;
+                }
+            },
+        )
+    };
+
+    let rep_a = make_reporter("Alpha", nas_a, true).await;
+    let rep_b = make_reporter("Beta", nas_b, false).await;
+
+    let viewer_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_stagger_step: Duration::from_millis(70),
+        remote_topology_max_stagger_delay: Duration::from_millis(500),
+        // Tight viewer budget so routine bursts trigger observable pacing & delay surfacing.
+        remote_topology_viewer_bytes_per_sec: 256,
+        remote_topology_viewer_burst_bytes: 256,
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let viewer = ManagedServer::spawn_with_timings("mac-budget-1296", false, viewer_timings).await;
+
+    for (alias, inv) in [
+        ("Alpha", rep_a.invite("Alpha")),
+        ("Beta", rep_b.invite("Beta")),
+    ] {
+        viewer
+            .client
+            .administration()
+            .redeem_invite(RedeemInviteRequest {
+                invite: inv,
+                name: Some(alias.to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+            })
+            .await
+            .expect("redeem invite");
+    }
+
+    let http = support::loopback_client();
+    let _stand_a = http
+        .get(format!(
+            "{}/v1/remotes/Alpha/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Alpha standing");
+    let _stand_b = http
+        .get(format!(
+            "{}/v1/remotes/Beta/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Beta standing");
+
+    let mut events = viewer
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe");
+
+    let mut saw_delayed = false;
+    let mut saw_withdrawn = false;
+    let mut saw_beta = false;
+    timeout(PROGRESS_DEADLINE, async {
+        while !(saw_delayed && saw_withdrawn && saw_beta) {
+            let snap = events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap
+                .coverage
+                .iter()
+                .any(|c| c.reporter_fingerprint == rep_a.fp && c.delayed)
+            {
+                saw_delayed = true;
+            }
+            if snap
+                .reports
+                .iter()
+                .any(|r| r.reporter_fingerprint == rep_a.fp && r.relationships.is_empty())
+            {
+                saw_withdrawn = true;
+            }
+            if snap
+                .reports
+                .iter()
+                .any(|r| r.reporter_fingerprint == rep_b.fp && !r.relationships.is_empty())
+            {
+                saw_beta = true;
+            }
+        }
+    })
+    .await
+    .expect("viewer surfaced delay, prioritised withdrawal, and staggered Beta");
+
+    // Verify Beta's initial subscription open was staggered after Alpha's (>= 45ms).
+    let times = open_times.lock().unwrap().clone();
+    assert_eq!(times.len(), 2);
+    let delta = times[1].1.saturating_duration_since(times[0].1);
+    assert!(
+        delta >= Duration::from_millis(45),
+        "second reporter initial subscription must be staggered (expected >= 45ms, got {delta:?})"
+    );
+
+    // Part B: Verify production default budgets match spec (4 KiB/s reporter, 32 KiB/s viewer).
+    let defaults = ServerTimings::default();
+    assert_eq!(defaults.remote_topology_reporter_bytes_per_sec, 4 * 1024);
+    assert_eq!(defaults.remote_topology_viewer_bytes_per_sec, 32 * 1024);
+    assert_eq!(
+        defaults.remote_topology_heartbeat_interval,
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        defaults.remote_topology_stale_after,
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        defaults.remote_topology_expire_after,
+        Duration::from_secs(60)
+    );
+}

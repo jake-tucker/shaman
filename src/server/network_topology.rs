@@ -69,7 +69,8 @@ use crate::{
         DisclosedBackupState, DisclosedConnection, DisclosedConnectionState, DisclosedConnectivity,
         DisclosedDirection, DisclosedPath, DisclosedPathKind, DisclosedRelationship,
         DisclosedRelayLegCarrier, LiveConnectionRecord, NETWORK_TOPOLOGY_CHANGED_EVENT,
-        NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT, NETWORK_TOPOLOGY_PATH,
+        NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT,
+        NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE, NETWORK_TOPOLOGY_PATH,
         NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NETWORK_TOPOLOGY_WITHDRAWN_EVENT, NetworkTopologyEvent,
         NetworkTopologyHeartbeat, NetworkTopologySnapshot, NetworkTopologyWithdrawalReason,
         NetworkTopologyWithdrawn, PeerCapability, REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT,
@@ -83,10 +84,6 @@ use crate::{
 
 static NEXT_REMOTE_TOPOLOGY_REVISION: AtomicU64 = AtomicU64::new(1);
 static SERVER_REMOTE_TOPOLOGY_EPOCH: OnceLock<u64> = OnceLock::new();
-
-/// Maximum total stagger delay for initial snapshot subscription openings so
-/// multi-reporter fleets still meet the 1 s remote display target (`#1296`).
-const MAX_STAGGER_DELAY: Duration = Duration::from_millis(500);
 
 fn server_remote_topology_epoch() -> u64 {
     *SERVER_REMOTE_TOPOLOGY_EPOCH.get_or_init(|| {
@@ -241,11 +238,60 @@ fn peer_has_live_network_read(state: &AppState, peer_fingerprint: &str) -> bool 
     })
 }
 
+/// Per-subscription opaque identifier translator (`#1250`, `#1296`).
+///
+/// Maps process-local `connection_id` and `path_id` strings to sequential
+/// subscription-local opaque IDs (`"c1"`, `"c2"`, ..., `"p1"`, `"p2"`, ...)
+/// strictly AFTER authorization and mutual-sharing filtering, so hidden
+/// pairings or connections never advance any counter seen by the viewer.
+/// Promotion preserves the same opaque connection and path IDs within the
+/// subscription, while replacement mints a fresh opaque connection ID.
+#[derive(Default)]
+struct SubscriptionIdTranslator {
+    next_conn_seq: u64,
+    next_path_seq: u64,
+    conn_ids: HashMap<String, String>,
+    path_ids: HashMap<String, String>,
+}
+
+impl SubscriptionIdTranslator {
+    fn translate_conn(&mut self, local_id: &str) -> String {
+        if let Some(existing) = self.conn_ids.get(local_id) {
+            return existing.clone();
+        }
+        self.next_conn_seq = self.next_conn_seq.saturating_add(1);
+        let opaque = format!("c{}", self.next_conn_seq);
+        self.conn_ids.insert(local_id.to_owned(), opaque.clone());
+        opaque
+    }
+
+    fn translate_path(&mut self, local_id: &str) -> String {
+        if let Some(existing) = self.path_ids.get(local_id) {
+            return existing.clone();
+        }
+        self.next_path_seq = self.next_path_seq.saturating_add(1);
+        let opaque = format!("p{}", self.next_path_seq);
+        self.path_ids.insert(local_id.to_owned(), opaque.clone());
+        opaque
+    }
+
+    /// Prunes closed local IDs while keeping monotonic sequence counters so
+    /// replacement connections/paths never reuse a retired opaque ID.
+    fn retain_live(&mut self, live_conns: &HashSet<&str>, live_paths: &HashSet<&str>) {
+        self.conn_ids
+            .retain(|local_id, _| live_conns.contains(local_id.as_str()));
+        self.path_ids
+            .retain(|local_id, _| live_paths.contains(local_id.as_str()));
+    }
+}
+
 /// Converts a local [`LiveConnectionRecord`] into a Pairing-wire
-/// [`DisclosedConnection`], keeping primary/backup path identity and promotion
-/// continuity while stripping work/session activity, addresses, and interfaces
-/// (`#1250`, `#1296`).
-fn disclosed_connection_from_live(record: &LiveConnectionRecord) -> DisclosedConnection {
+/// [`DisclosedConnection`] using `translator` so process-local counters never
+/// cross the Pairing wire (`#1250`, `#1296`).
+fn disclosed_connection_from_live(
+    record: &LiveConnectionRecord,
+    translator: &mut SubscriptionIdTranslator,
+) -> DisclosedConnection {
     let state = match record.work_state {
         ConnectionWorkState::Draining => DisclosedConnectionState::Draining,
         ConnectionWorkState::CarryingWork | ConnectionWorkState::Idle => {
@@ -254,16 +300,18 @@ fn disclosed_connection_from_live(record: &LiveConnectionRecord) -> DisclosedCon
         ConnectionWorkState::Unknown => DisclosedConnectionState::Unknown,
     };
     let primary = record.primary.as_ref().map(|p| DisclosedPath {
-        path_id: p.path_id.clone(),
+        path_id: translator.translate_path(&p.path_id),
         kind: DisclosedPathKind::from(p.kind),
         reporter_leg_carrier: p.this_device_carrier.map(DisclosedRelayLegCarrier::from),
         peer_leg_carrier: p.remote_carrier.map(DisclosedRelayLegCarrier::from),
     });
-    let mut backups: Vec<DisclosedBackupPath> = record
-        .backups
-        .iter()
+    let mut sorted_backups: Vec<&crate::protocol::BackupPathObservation> =
+        record.backups.iter().collect();
+    sorted_backups.sort_by(|a, b| a.path_id.cmp(&b.path_id));
+    let mut backups: Vec<DisclosedBackupPath> = sorted_backups
+        .into_iter()
         .map(|b| DisclosedBackupPath {
-            path_id: b.path_id.clone(),
+            path_id: translator.translate_path(&b.path_id),
             kind: DisclosedPathKind::from(b.kind),
             reporter_leg_carrier: b.this_device_carrier.map(DisclosedRelayLegCarrier::from),
             peer_leg_carrier: b.remote_carrier.map(DisclosedRelayLegCarrier::from),
@@ -272,7 +320,7 @@ fn disclosed_connection_from_live(record: &LiveConnectionRecord) -> DisclosedCon
         .collect();
     backups.sort_by(|a, b| a.path_id.cmp(&b.path_id));
     DisclosedConnection {
-        connection_id: record.connection_id.clone(),
+        connection_id: translator.translate_conn(&record.connection_id),
         state,
         primary,
         backups,
@@ -288,6 +336,14 @@ fn disclosed_connection_from_live(record: &LiveConnectionRecord) -> DisclosedCon
 /// constructing any counts, identifiers, or ordering. Remotely discovered
 /// relationships are never read or forwarded.
 pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopologySnapshot {
+    let mut translator = SubscriptionIdTranslator::default();
+    build_filtered_topology_snapshot_with_translator(state, &mut translator)
+}
+
+fn build_filtered_topology_snapshot_with_translator(
+    state: &AppState,
+    translator: &mut SubscriptionIdTranslator,
+) -> NetworkTopologySnapshot {
     let reporter_fingerprint = state
         .serving
         .redeemer()
@@ -298,29 +354,31 @@ pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopol
     let live_outgoing = state.serving.redeemer().live_outgoing_connections();
     let live_incoming = state.serving.live_incoming_connections();
 
-    let mut outgoing_conns_by_fp: HashMap<&str, Vec<DisclosedConnection>> = HashMap::new();
+    // Index raw live connections by fingerprint without minting any opaque IDs
+    // yet; IDs are minted ONLY for pairings that pass the sharing filter below.
+    let mut raw_outgoing_by_fp: HashMap<&str, Vec<&LiveConnectionRecord>> = HashMap::new();
     for conn in &live_outgoing {
         if conn.direction == ConnectionDirection::Outgoing {
-            outgoing_conns_by_fp
+            raw_outgoing_by_fp
                 .entry(conn.peer_fingerprint.as_str())
                 .or_default()
-                .push(disclosed_connection_from_live(conn));
+                .push(conn);
         }
     }
-    for conns in outgoing_conns_by_fp.values_mut() {
+    for conns in raw_outgoing_by_fp.values_mut() {
         conns.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
     }
 
-    let mut incoming_conns_by_fp: HashMap<&str, Vec<DisclosedConnection>> = HashMap::new();
+    let mut raw_incoming_by_fp: HashMap<&str, Vec<&LiveConnectionRecord>> = HashMap::new();
     for conn in &live_incoming {
         if conn.direction == ConnectionDirection::Incoming {
-            incoming_conns_by_fp
+            raw_incoming_by_fp
                 .entry(conn.peer_fingerprint.as_str())
                 .or_default()
-                .push(disclosed_connection_from_live(conn));
+                .push(conn);
         }
     }
-    for conns in incoming_conns_by_fp.values_mut() {
+    for conns in raw_incoming_by_fp.values_mut() {
         conns.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
     }
 
@@ -336,7 +394,7 @@ pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopol
         if !remote.network_sharing.is_confirmed_shared(paused) {
             continue;
         }
-        let has_live = outgoing_conns_by_fp.contains_key(remote.fingerprint.as_str());
+        let has_live = raw_outgoing_by_fp.contains_key(remote.fingerprint.as_str());
         let conn = if has_live {
             DisclosedConnectivity::Connected
         } else if remote.status == RemoteStatus::Unavailable {
@@ -369,7 +427,7 @@ pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopol
         if !peer.network_sharing.is_confirmed_shared(paused) {
             continue;
         }
-        let has_live = incoming_conns_by_fp.contains_key(peer.fingerprint.as_str());
+        let has_live = raw_incoming_by_fp.contains_key(peer.fingerprint.as_str());
         let conn = if peer.connected || has_live {
             DisclosedConnectivity::Connected
         } else {
@@ -388,11 +446,25 @@ pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopol
             .or_insert((peer.name, conn));
     }
 
+    let mut live_disclosed_conns: HashSet<&str> = HashSet::new();
+    let mut live_disclosed_paths: HashSet<&str> = HashSet::new();
     let mut relationships = Vec::with_capacity(outgoing_by_fp.len() + incoming_by_fp.len());
+
     for (peer_fingerprint, (peer_name, connectivity)) in outgoing_by_fp {
-        let connections = outgoing_conns_by_fp
-            .remove(peer_fingerprint.as_str())
-            .unwrap_or_default();
+        let mut connections = Vec::new();
+        if let Some(raw_conns) = raw_outgoing_by_fp.get(peer_fingerprint.as_str()) {
+            for raw in raw_conns {
+                live_disclosed_conns.insert(raw.connection_id.as_str());
+                if let Some(p) = &raw.primary {
+                    live_disclosed_paths.insert(p.path_id.as_str());
+                }
+                for b in &raw.backups {
+                    live_disclosed_paths.insert(b.path_id.as_str());
+                }
+                connections.push(disclosed_connection_from_live(raw, translator));
+            }
+            connections.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        }
         relationships.push(DisclosedRelationship {
             direction: DisclosedDirection::Outgoing,
             peer_fingerprint,
@@ -402,9 +474,20 @@ pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopol
         });
     }
     for (peer_fingerprint, (peer_name, connectivity)) in incoming_by_fp {
-        let connections = incoming_conns_by_fp
-            .remove(peer_fingerprint.as_str())
-            .unwrap_or_default();
+        let mut connections = Vec::new();
+        if let Some(raw_conns) = raw_incoming_by_fp.get(peer_fingerprint.as_str()) {
+            for raw in raw_conns {
+                live_disclosed_conns.insert(raw.connection_id.as_str());
+                if let Some(p) = &raw.primary {
+                    live_disclosed_paths.insert(p.path_id.as_str());
+                }
+                for b in &raw.backups {
+                    live_disclosed_paths.insert(b.path_id.as_str());
+                }
+                connections.push(disclosed_connection_from_live(raw, translator));
+            }
+            connections.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        }
         relationships.push(DisclosedRelationship {
             direction: DisclosedDirection::Incoming,
             peer_fingerprint,
@@ -413,6 +496,8 @@ pub(crate) fn build_filtered_topology_snapshot(state: &AppState) -> NetworkTopol
             connections,
         });
     }
+
+    translator.retain_live(&live_disclosed_conns, &live_disclosed_paths);
 
     NetworkTopologySnapshot {
         reporter_fingerprint,
@@ -454,7 +539,9 @@ async fn network_topology_events(State(state): State<AppState>, headers: HeaderM
     let _ = *outgoing_conn_changes.borrow_and_update();
     let _ = *incoming_conn_changes.borrow_and_update();
 
-    let initial_snapshot = build_filtered_topology_snapshot(&state);
+    let mut translator = SubscriptionIdTranslator::default();
+    let initial_snapshot =
+        build_filtered_topology_snapshot_with_translator(&state, &mut translator);
     let now = Instant::now();
     let heartbeat_interval = state.timings.remote_topology_heartbeat_interval;
     let bucket = TokenBucket::new(
@@ -467,6 +554,7 @@ async fn network_topology_events(State(state): State<AppState>, headers: HeaderM
     struct StreamState {
         state: AppState,
         viewer_fingerprint: Option<String>,
+        translator: SubscriptionIdTranslator,
         initial_pending: bool,
         withdrawn_sent: bool,
         last_sent: NetworkTopologySnapshot,
@@ -485,6 +573,7 @@ async fn network_topology_events(State(state): State<AppState>, headers: HeaderM
     let initial_state = StreamState {
         state,
         viewer_fingerprint,
+        translator,
         initial_pending: true,
         withdrawn_sent: false,
         last_sent: initial_snapshot,
@@ -607,7 +696,10 @@ async fn network_topology_events(State(state): State<AppState>, headers: HeaderM
                         }
                         return None;
                     }
-                    let next = build_filtered_topology_snapshot(&s.state);
+                    let next = build_filtered_topology_snapshot_with_translator(
+                        &s.state,
+                        &mut s.translator,
+                    );
                     // Filter BEFORE forming sequence numbers or notifications:
                     // if no visible disclosed relationship or connection changed,
                     // clear any pending flush and emit nothing.
@@ -947,6 +1039,7 @@ enum WorkerMessage {
         reporter_fingerprint: String,
         generation: u64,
         connection_id: String,
+        supports_heartbeats: bool,
     },
     Snapshot {
         reporter_fingerprint: String,
@@ -968,6 +1061,7 @@ enum WorkerMessage {
     Withdrawn {
         reporter_fingerprint: String,
         generation: u64,
+        reason: NetworkTopologyWithdrawalReason,
     },
     /// Sent IMMEDIATELY when an active stream ends, before any coverage
     /// refinement round-trip (`#1296`).
@@ -993,6 +1087,7 @@ enum WorkerMessage {
 struct ActiveReporterWorker {
     generation: u64,
     bound_connection_id: Option<String>,
+    supports_heartbeats: bool,
     handle: JoinHandle<()>,
 }
 
@@ -1006,6 +1101,7 @@ struct RetainedReport {
     snapshot: NetworkTopologySnapshot,
     last_progress_at: Instant,
     stale: bool,
+    supports_heartbeats: bool,
     reporter_delayed: bool,
     viewer_delayed: bool,
 }
@@ -1121,10 +1217,14 @@ impl RemoteTopologyAggregator {
             }
             match redeemer.open_existing_network_topology_events(pin).await {
                 ExistingTopologyStreamOpen::Stream(mut stream) => {
+                    let supports_heartbeats = stream
+                        .reporter_protocol_version()
+                        .is_none_or(|v| v >= NETWORK_TOPOLOGY_LIVE_CONNECTIONS_SINCE);
                     let _ = tx.send(WorkerMessage::Bound {
                         reporter_fingerprint: fp.clone(),
                         generation,
                         connection_id: stream.connection_id().to_owned(),
+                        supports_heartbeats,
                     });
                     let mut last_seq = 0u64;
                     let mut saw_initial = false;
@@ -1212,10 +1312,11 @@ impl RemoteTopologyAggregator {
                                     return;
                                 }
                             }
-                            NetworkTopologyStreamItem::Withdrawn(_) => {
+                            NetworkTopologyStreamItem::Withdrawn(withdrawn) => {
                                 let _ = tx.send(WorkerMessage::Withdrawn {
                                     reporter_fingerprint: fp,
                                     generation,
+                                    reason: withdrawn.reason,
                                 });
                                 return;
                             }
@@ -1294,6 +1395,7 @@ impl RemoteTopologyAggregator {
             ActiveReporterWorker {
                 generation,
                 bound_connection_id: None,
+                supports_heartbeats: true,
                 handle,
             },
         );
@@ -1319,6 +1421,7 @@ impl RemoteTopologyAggregator {
             .retain(|fp| active_fps.contains(fp.as_str()));
 
         let stagger_step = self.state.timings.remote_topology_stagger_step;
+        let max_stagger = self.state.timings.remote_topology_max_stagger_delay;
         let mut newly_spawned: u32 = 0;
 
         for server in &servers {
@@ -1373,9 +1476,7 @@ impl RemoteTopologyAggregator {
                     )
                 );
             if should_spawn {
-                let stagger = stagger_step
-                    .saturating_mul(newly_spawned)
-                    .min(MAX_STAGGER_DELAY);
+                let stagger = stagger_step.saturating_mul(newly_spawned).min(max_stagger);
                 newly_spawned = newly_spawned.saturating_add(1);
                 self.spawn_worker(server, stagger);
             }
@@ -1394,12 +1495,14 @@ impl RemoteTopologyAggregator {
                 reporter_fingerprint,
                 generation,
                 connection_id,
+                supports_heartbeats,
             } => {
                 let worker = self.workers.get_mut(&reporter_fingerprint)?;
                 if worker.generation != generation {
                     return None;
                 }
                 worker.bound_connection_id = Some(connection_id);
+                worker.supports_heartbeats = supports_heartbeats;
                 return None;
             }
             WorkerMessage::Snapshot {
@@ -1409,13 +1512,21 @@ impl RemoteTopologyAggregator {
                 wire_bytes,
                 is_initial,
             } => {
-                let active_gen = self.workers.get(&reporter_fingerprint)?.generation;
+                let (active_gen, supports_heartbeats) = {
+                    let worker = self.workers.get(&reporter_fingerprint)?;
+                    (worker.generation, worker.supports_heartbeats)
+                };
                 if active_gen != generation {
                     return None;
                 }
-                if is_initial {
-                    // Initial snapshots are excluded from the 32 KiB/s viewer
-                    // sustained budget.
+                let was_stale = self
+                    .reports
+                    .get(&reporter_fingerprint)
+                    .is_some_and(|r| r.stale);
+                if is_initial || was_stale {
+                    // Initial snapshots (and recovery snapshots after
+                    // staleness) are excluded from the 32 KiB/s viewer
+                    // sustained budget and apply immediately.
                     self.clear_pending_for(&reporter_fingerprint);
                     self.reports.insert(
                         reporter_fingerprint.clone(),
@@ -1423,6 +1534,7 @@ impl RemoteTopologyAggregator {
                             snapshot: event.snapshot,
                             last_progress_at: now,
                             stale: false,
+                            supports_heartbeats,
                             reporter_delayed: event.delayed,
                             viewer_delayed: false,
                         },
@@ -1440,9 +1552,10 @@ impl RemoteTopologyAggregator {
                     if let Some(wait) = self.viewer_bucket.try_consume(wire_bytes, priority, now) {
                         // Coalesce routine update per reporter and mark
                         // viewer-delayed so the UI surfaces capacity delays.
+                        // Never clear `stale` here; stale reports already took
+                        // the immediate recovery branch above.
                         if let Some(existing) = self.reports.get_mut(&reporter_fingerprint) {
                             existing.last_progress_at = now;
-                            existing.stale = false;
                             existing.reporter_delayed = event.delayed;
                             existing.viewer_delayed = true;
                         }
@@ -1476,6 +1589,7 @@ impl RemoteTopologyAggregator {
                                 snapshot: event.snapshot,
                                 last_progress_at: now,
                                 stale: false,
+                                supports_heartbeats,
                                 reporter_delayed: event.delayed,
                                 viewer_delayed: false,
                             },
@@ -1502,11 +1616,32 @@ impl RemoteTopologyAggregator {
                     TopologyUpdatePriority::Withdrawal,
                     now,
                 );
+                // Once staleness has withdrawn live connection claims, a
+                // heartbeat alone MUST NEVER clear `stale` or restore
+                // `Reporting` with empty connections; trigger a fresh snapshot
+                // on an independently available carrier instead (`#1296`).
+                if self
+                    .reports
+                    .get(&reporter_fingerprint)
+                    .is_some_and(|r| r.stale)
+                {
+                    self.workers.remove(&reporter_fingerprint);
+                    let servers = distinct_outgoing_servers(&self.state);
+                    if let Some(server) = servers
+                        .iter()
+                        .find(|s| s.fingerprint == reporter_fingerprint)
+                        && server.static_block.is_none()
+                        && server.has_existing_connection()
+                    {
+                        self.spawn_worker(server, Duration::ZERO);
+                    }
+                    return None;
+                }
                 let mut changed = false;
                 if let Some(report) = self.reports.get_mut(&reporter_fingerprint) {
                     report.last_progress_at = now;
-                    if report.stale || report.reporter_delayed != delayed {
-                        report.stale = false;
+                    report.supports_heartbeats = true;
+                    if report.reporter_delayed != delayed {
                         report.reporter_delayed = delayed;
                         changed = true;
                     }
@@ -1541,19 +1676,25 @@ impl RemoteTopologyAggregator {
             WorkerMessage::Withdrawn {
                 reporter_fingerprint,
                 generation,
+                reason,
             } => {
                 let active_gen = self.workers.get(&reporter_fingerprint)?.generation;
                 if active_gen != generation {
                     return None;
                 }
-                // Known withdrawal: purge immediately.
+                // Known withdrawal: purge immediately. Map known revocation to
+                // `AccessRestricted` and unknown future reasons to
+                // `Unavailable`.
+                let state = match reason {
+                    NetworkTopologyWithdrawalReason::AccessRevoked => {
+                        ReporterCoverageState::AccessRestricted
+                    }
+                    NetworkTopologyWithdrawalReason::Unknown => ReporterCoverageState::Unavailable,
+                };
                 self.workers.remove(&reporter_fingerprint);
                 self.clear_pending_for(&reporter_fingerprint);
                 self.reports.remove(&reporter_fingerprint);
-                self.worker_states.insert(
-                    reporter_fingerprint,
-                    ReporterCoverageState::AccessRestricted,
-                );
+                self.worker_states.insert(reporter_fingerprint, state);
             }
             WorkerMessage::StreamEnded {
                 reporter_fingerprint,
@@ -1674,12 +1815,18 @@ impl RemoteTopologyAggregator {
                 self.pending_viewer_updates.insert(fp.clone(), update);
                 remaining.push_back(fp);
             } else {
+                let supports_heartbeats = self
+                    .workers
+                    .get(&fp)
+                    .map(|w| w.supports_heartbeats)
+                    .unwrap_or(true);
                 self.reports.insert(
                     fp.clone(),
                     RetainedReport {
                         snapshot: update.snapshot,
                         last_progress_at: update.received_at,
                         stale: false,
+                        supports_heartbeats,
                         reporter_delayed: update.reporter_delayed,
                         viewer_delayed: false,
                     },
@@ -1705,6 +1852,11 @@ impl RemoteTopologyAggregator {
     /// Evaluates silence staleness (30 s default) and expiry (60 s default
     /// from last valid progress, including time before staleness) across all
     /// retained reports.
+    ///
+    /// Reporters on v157 (`!supports_heartbeats`) do not emit v158 reporting
+    /// heartbeats, so healthy active v157 streams are never falsely marked
+    /// stale or expired for silence; once a v157 stream actually drops
+    /// (`report.stale == true`), normal expiry applies (`#1296`).
     fn evaluate_freshness(&mut self) -> Option<RemoteNetworkTopologySnapshot> {
         let now = Instant::now();
         let stale_after = self.state.timings.remote_topology_stale_after;
@@ -1714,6 +1866,10 @@ impl RemoteTopologyAggregator {
         let mut expired_fps = Vec::new();
 
         for (fp, report) in &mut self.reports {
+            // Skip silence staleness/expiry for healthy active v157 streams.
+            if !report.supports_heartbeats && !report.stale && self.workers.contains_key(fp) {
+                continue;
+            }
             let elapsed = now.saturating_duration_since(report.last_progress_at);
             if elapsed >= expire_after {
                 expired_fps.push(fp.clone());
@@ -1749,7 +1905,10 @@ impl RemoteTopologyAggregator {
         let stale_after = self.state.timings.remote_topology_stale_after;
         let expire_after = self.state.timings.remote_topology_expire_after;
         let mut earliest: Option<Instant> = None;
-        for report in self.reports.values() {
+        for (fp, report) in &self.reports {
+            if !report.supports_heartbeats && !report.stale && self.workers.contains_key(fp) {
+                continue;
+            }
             let deadline = if !report.stale {
                 (report.last_progress_at + stale_after).min(report.last_progress_at + expire_after)
             } else {
@@ -2058,5 +2217,25 @@ mod tests {
             bucket.try_consume(1024, TopologyUpdatePriority::Routine, later),
             None
         );
+    }
+
+    #[test]
+    fn subscription_id_translator_mints_sequential_opaque_ids_preserves_promotion_and_never_reuses()
+    {
+        let mut t = SubscriptionIdTranslator::default();
+        // Process-local counters with huge gaps (e.g., hidden connections 1..6)
+        // must map to strictly sequential "c1", "p1", "p2".
+        assert_eq!(t.translate_conn("conn-out-7"), "c1");
+        assert_eq!(t.translate_path("path-out-7-direct-1"), "p1");
+        assert_eq!(t.translate_path("path-out-7-relay-2"), "p2");
+
+        // Promotion keeps exact same opaque connection_id and path_id.
+        assert_eq!(t.translate_conn("conn-out-7"), "c1");
+        assert_eq!(t.translate_path("path-out-7-relay-2"), "p2");
+
+        // Prune old connection when replaced; replacement gets "c2" (no gap, no reuse).
+        t.retain_live(&HashSet::new(), &HashSet::new());
+        assert_eq!(t.translate_conn("conn-out-42"), "c2");
+        assert_eq!(t.translate_path("path-out-42-h2-9"), "p3");
     }
 }

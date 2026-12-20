@@ -63,6 +63,11 @@ pub const DEFAULT_REMOTE_TOPOLOGY_EXPIRE_AFTER: Duration = Duration::from_secs(6
 /// subscriptions across multiple connected servers (`#1250`, `#1296`).
 pub const DEFAULT_REMOTE_TOPOLOGY_STAGGER_STEP: Duration = Duration::from_millis(50);
 
+/// Default ceiling on total initial-subscription stagger delay across a fleet
+/// of reporters so multi-reporter fleets stay within the 1 s remote display
+/// target (`#1250`, `#1296`).
+pub const DEFAULT_REMOTE_TOPOLOGY_MAX_STAGGER_DELAY: Duration = Duration::from_millis(500);
+
 /// Sustained per-reporter observation traffic budget excluding initial
 /// snapshots (`4 KiB/s`; `#1250`, `#1296`).
 pub const DEFAULT_REPORTER_BUDGET_BYTES_PER_SEC: u64 = 4 * 1024;
