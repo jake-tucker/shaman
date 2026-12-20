@@ -3513,6 +3513,7 @@ impl NetworkMapWindow {
                 .map(SelectedMeaningfulState::from_live);
             self.selection = selection;
             self.notice = None;
+            self.handoff_emphasis = None;
             if self
                 .group_rename
                 .as_ref()
@@ -3640,6 +3641,7 @@ impl NetworkMapWindow {
         self.selection = entry.selection;
         self.presentation = entry.presentation;
         self.notice = None;
+        self.handoff_emphasis = None;
         self.hide_and_release_network_details();
         self.copied_diagnostics = false;
         self.reconcile(snapshot);
@@ -3662,6 +3664,7 @@ impl NetworkMapWindow {
         self.selection = entry.selection;
         self.presentation = entry.presentation;
         self.notice = None;
+        self.handoff_emphasis = None;
         self.hide_and_release_network_details();
         self.copied_diagnostics = false;
         self.reconcile(snapshot);
@@ -3672,6 +3675,26 @@ impl NetworkMapWindow {
             self.rebuild_graph(snapshot);
         }
         true
+    }
+
+    /// Counts down the brief handoff emphasis banner by `dt_secs`, clearing it
+    /// once expired. Returns `(expired_now, next_wake)` so `poll` can schedule
+    /// a wakeup for exact expiry without keeping the banner permanently.
+    pub(crate) fn advance_handoff_emphasis(
+        &mut self,
+        dt_secs: f32,
+    ) -> (bool, Option<std::time::Duration>) {
+        let Some(emph) = &mut self.handoff_emphasis else {
+            return (false, None);
+        };
+        emph.remaining_secs -= dt_secs.max(0.0);
+        if emph.remaining_secs <= 0.0 {
+            self.handoff_emphasis = None;
+            (true, None)
+        } else {
+            let wake = std::time::Duration::from_secs_f32(emph.remaining_secs.max(0.001));
+            (false, Some(wake))
+        }
     }
 
     pub(crate) fn set_filter(&mut self, filter: MapFilter, snapshot: &NetworkMapSnapshot) {
@@ -4209,6 +4232,7 @@ impl NetworkMapWindow {
                                 remaining_secs: 1.2,
                             });
                         } else if prev.ready_backup_kinds != next_meaningful.ready_backup_kinds {
+                            self.handoff_emphasis = None;
                             let count = next_meaningful.ready_backup_kinds.len();
                             self.announcement = Some(if count == 0 {
                                 format!(
@@ -4228,6 +4252,7 @@ impl NetworkMapWindow {
                                 )
                             });
                         } else if prev.work_state != next_meaningful.work_state {
+                            self.handoff_emphasis = None;
                             self.announcement = Some(format!(
                                 "Connection {} is now {}.",
                                 live.connection_id,
@@ -4239,6 +4264,7 @@ impl NetworkMapWindow {
                     self.last_selected_connection = Some(Box::new(live.clone()));
                     self.ended_connection = None;
                 } else {
+                    self.handoff_emphasis = None;
                     let pairing_exists = match direction {
                         ConnectionDirection::Outgoing => {
                             snapshot.outgoing(&fingerprint, &pairing_key).is_some()

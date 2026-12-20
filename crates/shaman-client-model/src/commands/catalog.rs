@@ -1450,7 +1450,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: None,
         slash: None,
         terminal: None,
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('f'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::NetworkMapZoomIn,
@@ -1498,7 +1498,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: None,
         slash: None,
         terminal: None,
-        window: None,
+        window: Some(WindowChord::everywhere(Chord::primary('0'))),
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::NetworkMapCentre,

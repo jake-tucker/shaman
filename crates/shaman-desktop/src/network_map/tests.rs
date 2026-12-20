@@ -8907,3 +8907,125 @@ fn crowded_scenes_render_cleanly_on_mac_windows_and_linux() {
         }
     }
 }
+
+#[test]
+fn handoff_emphasis_expires_on_timer_and_clears_on_selection_change_and_connection_end() {
+    use super::model::{MapPresentation, MapSelection};
+    use super::view::MAP_HANDOFF_EMPHASIS_KEY;
+    use shaman_protocol::{
+        BackupEvidence, ConnectionWorkState, LocalConnectivitySnapshot, PathInstance,
+        PathLatencyReading, PathLossReading, RelayLegCarrier, ServingPathKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    let mut rt = Opening::new().open().rt;
+    rt.set_viewport((1120.0, 780.0), 2.0);
+    rt.update(|w, _| {
+        crate::scenes::pose_network_map_crowded(w, 5, MapPresentation::Graph);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Seed initial poll clock at t = 10.0s.
+    rt.update(|w, tx| {
+        super::poll(w, 10.0, tx);
+    });
+    rt.frame(1.0 / 60.0);
+
+    let set_a_path =
+        |rt: &mut rune::Runtime<crate::window::Window>, rev: u64, kind: ServingPathKind| {
+            let mut conns = rt.state.settings.serving.live_connections().to_vec();
+            for c in &mut conns {
+                if c.peer_fingerprint == STUDIO_FP && c.connection_id == "A" {
+                    c.primary = Some(PathInstance {
+                        path_id: format!("studio-a-{rev}"),
+                        kind,
+                        this_device_carrier: kind.is_relay().then_some(RelayLegCarrier::Udp),
+                        remote_carrier: kind.is_relay().then_some(RelayLegCarrier::Udp),
+                        last_response_age_ms: Some(1_000),
+                        latency: PathLatencyReading::Measured {
+                            smoothed_ms: if kind.is_relay() { 48 } else { 14 },
+                            sample_age_ms: 1_000,
+                        },
+                        loss: PathLossReading::Unavailable,
+                        traffic_counters: None,
+                        tailscale_match: None,
+                    });
+                    c.work_state = ConnectionWorkState::CarryingWork;
+                    c.backup_evidence = BackupEvidence::Complete;
+                }
+            }
+            rt.update(|w, _| {
+                w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+                    server_epoch: 1,
+                    revision: rev,
+                    connections: conns,
+                    ..Default::default()
+                });
+            });
+            rt.frame(1.0 / 60.0);
+        };
+
+    // 1. Promote A -> emphasis banner appears, remains mid-duration, then expires cleanly
+    //    after > 1.2s through the normal frame poll loop.
+    set_a_path(&mut rt, 2, ServingPathKind::RelayQuic);
+    assert!(
+        rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some(),
+        "handoff promotion must show the emphasis banner"
+    );
+    rt.frame(0.5);
+    assert!(
+        rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some(),
+        "emphasis banner should still be visible mid-duration"
+    );
+    rt.frame(0.8);
+    assert!(
+        rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_none(),
+        "emphasis banner must expire and clear after its duration"
+    );
+
+    // 2. Promote back to DirectQuic -> changing selection clears the banner immediately.
+    set_a_path(&mut rt, 3, ServingPathKind::DirectQuic);
+    assert!(rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some());
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.select(MapSelection::ThisMachine, &snap);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_none(),
+        "changing selection must clear handoff emphasis immediately"
+    );
+
+    // 3. Return to A via Back, promote A again, then end connection A -> banner clears immediately.
+    rt.update(|w, tx| {
+        w.network_map_step_back(&MapTarget::InPlace, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    set_a_path(&mut rt, 4, ServingPathKind::RelayQuic);
+    assert!(rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some());
+    let without_a: Vec<_> = rt
+        .state
+        .settings
+        .serving
+        .live_connections()
+        .iter()
+        .filter(|c| !(c.peer_fingerprint == STUDIO_FP && c.connection_id == "A"))
+        .cloned()
+        .collect();
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 5,
+            connections: without_a,
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_none(),
+        "ending the emphasised connection must clear handoff emphasis immediately"
+    );
+}

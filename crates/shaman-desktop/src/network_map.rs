@@ -453,6 +453,11 @@ fn detached_focus(window: &mut Window, focused: bool, tx: &mut Tx) {
 /// refreshes while any network map window (in-place or detached) is open
 /// (`#1286`). Performs zero work when all map windows are closed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
+    let dt_secs = window
+        .network_map
+        .last_clock
+        .map(|prev| (clock - prev).max(0.0) as f32)
+        .unwrap_or(0.0);
     window.network_map.last_clock = Some(clock);
     let any_visible = (window.network_map.is_open_in_place() && tx.window_visible())
         || window.network_map.detached.values().any(|w| w.visible);
@@ -466,6 +471,32 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 
     let mut changed = false;
     let mut next_wake: Option<std::time::Duration> = None;
+
+    // 0. Count down and expire any brief handoff emphasis banners (#1284).
+    if let Some(in_place) = window.network_map.in_place.as_mut() {
+        let (expired, wake) = in_place.advance_handoff_emphasis(dt_secs);
+        if expired {
+            changed = true;
+        }
+        if let Some(w) = wake {
+            next_wake = Some(match next_wake {
+                Some(existing) => existing.min(w),
+                None => w,
+            });
+        }
+    }
+    for detached in window.network_map.detached.values_mut() {
+        let (expired, wake) = detached.advance_handoff_emphasis(dt_secs);
+        if expired {
+            changed = true;
+        }
+        if let Some(w) = wake {
+            next_wake = Some(match next_wake {
+                Some(existing) => existing.min(w),
+                None => w,
+            });
+        }
+    }
 
     // 1. Check 30 s local connectivity stream staleness (`#1280`): if no
     //    snapshot, update, or 10 s delivery heartbeat has arrived within

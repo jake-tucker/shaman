@@ -197,19 +197,25 @@ pub(crate) fn pressed(platform: Platform, ev: &KeyEvent) -> Option<SemanticComma
 
 /// Resolves a key press inside an open network map window to its semantic command
 /// using platform-aware chords (`Cmd` on macOS, `Ctrl` on Windows/Linux).
+///
+/// Chorded map bindings (`NetworkMapBack`, `NetworkMapForward`, `NetworkMapSearch`,
+/// `NetworkMapResetLayout`) are declared in the shared command catalog and matched
+/// via [`pressed`]. View-local single-character shortcuts (`/`, `+`, `=`, `-`, `0`,
+/// `c`, `f`, `g`, `l`) stay scoped here — following the same precedent as
+/// [`list_step`] — because declaring bare characters as global `window` chords in
+/// the catalog would cause [`pressed`] to hijack them app-wide.
 pub(crate) fn network_map_command(platform: Platform, ev: &KeyEvent) -> Option<SemanticCommandId> {
-    if let Some(id @ (SemanticCommandId::NetworkMapBack | SemanticCommandId::NetworkMapForward)) =
-        pressed(platform, ev)
+    if let Some(
+        id @ (SemanticCommandId::NetworkMapBack
+        | SemanticCommandId::NetworkMapForward
+        | SemanticCommandId::NetworkMapSearch
+        | SemanticCommandId::NetworkMapResetLayout),
+    ) = pressed(platform, ev)
     {
         return Some(id);
     }
-    if matches(platform, ev, Chord::primary('f'))
-        || matches(platform, ev, bare_chord(Key::Char('/')))
-    {
+    if matches(platform, ev, bare_chord(Key::Char('/'))) {
         return Some(SemanticCommandId::NetworkMapSearch);
-    }
-    if matches(platform, ev, Chord::primary('0')) {
-        return Some(SemanticCommandId::NetworkMapResetLayout);
     }
     if matches(platform, ev, bare_chord(Key::Char('+')))
         || matches(platform, ev, bare_chord(Key::Char('=')))

@@ -470,6 +470,14 @@ fn every_window_chord_matches_the_specs_table_on_every_platform() {
                 SemanticCommandId::NetworkMapForward,
                 Chord::new(Key::Right, Modifiers::ALT),
             ),
+            (
+                SemanticCommandId::NetworkMapSearch,
+                Chord::new(Key::Char('f'), primary),
+            ),
+            (
+                SemanticCommandId::NetworkMapResetLayout,
+                Chord::new(Key::Char('0'), primary),
+            ),
         ];
         if platform == Platform::MacOs {
             expected.push((
