@@ -2071,10 +2071,7 @@ fn leaving_serve_during_a_login_leaves_it_under_way_and_reopening_serve_finds_it
     press(&mut application, KeyCode::Esc);
     let shown = prose(&application);
     assert!(shown.contains("Choose invite addresses"), "{shown}");
-    assert!(
-        shown.contains(&format!("Logging in · enter {CODE}")),
-        "{shown}"
-    );
+    assert!(shown.contains("Login in progress"), "{shown}");
     assert!(shown.contains("Space show login"), "{shown}");
 
     // Esc again closes /serve, and reopening finds the same login: shown
@@ -2083,7 +2080,7 @@ fn leaving_serve_during_a_login_leaves_it_under_way_and_reopening_serve_finds_it
     open_serve(&mut application, vec![direct()]);
     press(&mut application, KeyCode::Down);
     assert!(
-        prose(&application).contains(&format!("Logging in · enter {CODE}")),
+        prose(&application).contains("Login in progress"),
         "{}",
         prose(&application)
     );
@@ -2139,7 +2136,7 @@ fn a_login_left_in_serve_is_found_by_relay() {
         "/relay does not follow again the login /serve follows"
     );
     assert!(
-        prose(&application).contains(&format!("Logging in · enter {CODE}")),
+        prose(&application).contains("Login in progress"),
         "{}",
         prose(&application)
     );
@@ -2168,10 +2165,7 @@ fn a_login_left_in_relay_is_found_by_serve() {
     open_serve(&mut application, vec![direct()]);
     press(&mut application, KeyCode::Down);
     let shown = prose(&application);
-    assert!(
-        shown.contains(&format!("Logging in · enter {CODE}")),
-        "{shown}"
-    );
+    assert!(shown.contains("Login in progress"), "{shown}");
     assert_eq!(
         press(&mut application, KeyCode::Char(' ')),
         ApplicationTransition::Continue,

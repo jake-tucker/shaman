@@ -2923,7 +2923,7 @@ fn serve_picker_lines(
     if let Some(error) = overlay.error() {
         said.extend(wrapped_lines(error, content_width, theme.feedback.error));
     }
-    if let Some(last_invite) = overlay.last_invite_said(&state.invite_standing) {
+    if let Some(last_invite) = overlay.last_invite_said(&state.model.access_reading().invite) {
         said.extend(wrapped_lines(
             &last_invite,
             content_width,

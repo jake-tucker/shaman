@@ -30,6 +30,9 @@ pub const INTERACTIVE_DESKTOP_EVENT: &str = "interactive_desktop";
 /// SSE event name for Laptop (`L`) interactive pairing state updates.
 pub const INTERACTIVE_LAPTOP_EVENT: &str = "interactive_laptop";
 
+/// Local lifecycle only. Whether an owning attempt stream is open.
+pub const INTERACTIVE_BUSY_EVENT: &str = "interactive_busy";
+
 /// Exact 32-symbol verification alphabet (all digits and uppercase ASCII
 /// letters excluding `0`, `O`, `1`, and `I`).
 pub const INTERACTIVE_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";

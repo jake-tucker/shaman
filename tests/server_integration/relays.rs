@@ -592,8 +592,12 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
     assert_eq!(login.outcome, RelayLoginOutcome::Pending);
     assert_eq!(
         server.relay(&address).await.unwrap().login,
-        Some(login.clone()),
-        "where the login stands is listed with the Relay"
+        Some(shaman::protocol::RelayLogin {
+            user_code: String::new(),
+            verification_uri: String::new(),
+            outcome: RelayLoginOutcome::Pending,
+        }),
+        "a listing shares progress without the login instructions"
     );
     assert!(
         relay.running().store().logins().await.unwrap().is_empty(),
@@ -615,7 +619,10 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
     let listed = server.relay(&address).await.unwrap();
     assert_eq!(listed.state, RelayState::LoggedIn);
     assert_eq!(listed.account, Some(account("octocat")));
-    assert_eq!(listed.login, Some(done));
+    let progress = listed.login.unwrap();
+    assert_eq!(progress.outcome, done.outcome);
+    assert!(progress.user_code.is_empty());
+    assert!(progress.verification_uri.is_empty());
 
     let accounts = relay.running().store().accounts().await.unwrap();
     assert_eq!(accounts.len(), 1);
@@ -2258,8 +2265,12 @@ async fn a_relay_saying_its_login_lasts_forever_upsets_none_of_the_servers_relay
     assert_eq!(login.outcome, RelayLoginOutcome::Pending);
     assert_eq!(
         server.relay(&address).await.unwrap().login,
-        Some(login),
-        "the Server's Relays are listed as before"
+        Some(shaman::protocol::RelayLogin {
+            user_code: String::new(),
+            verification_uri: String::new(),
+            outcome: RelayLoginOutcome::Pending,
+        }),
+        "a listing shares progress without the login instructions"
     );
     assert!(
         server

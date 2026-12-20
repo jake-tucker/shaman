@@ -1642,3 +1642,29 @@ fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_i
         vec!["198.51.100.10:8443".to_owned()]
     );
 }
+
+#[test]
+fn disconnect_hides_an_invite_even_if_the_next_server_reuses_its_serial() {
+    let mut application = showing_a_direct_invite(7);
+    assert!(
+        rendered_application_rows(&application)
+            .join(" ")
+            .contains("shaman-v2-direct-string")
+    );
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Recovering(
+            shaman::managed_client::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_millis(5),
+                unreachable: None,
+            },
+        )))
+        .unwrap();
+    told_invite(&mut application, 7, InviteState::Standing);
+    let shown = rendered_application_rows(&application).join(" ");
+    assert!(!shown.contains("shaman-v2-direct-string"));
+    assert!(!matches!(
+        press_with(&mut application, KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ApplicationTransition::CopyToClipboard(_)
+    ));
+}

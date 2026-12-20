@@ -775,7 +775,8 @@ async fn killing_the_command_leaves_the_login_under_way_where_a_client_finds_it(
     .expect("attach a Client");
     let listing = client.list_relays().await.expect("list the Relays");
     let under_way = listing.relays[0].login.as_ref().expect("a login under way");
-    assert_eq!(under_way.user_code, code);
+    assert!(under_way.user_code.is_empty());
+    assert!(under_way.verification_uri.is_empty());
     assert_eq!(under_way.outcome, RelayLoginOutcome::Pending);
 
     relay.approve(&code, "1", "octocat");

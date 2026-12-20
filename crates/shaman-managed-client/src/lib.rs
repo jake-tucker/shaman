@@ -1420,6 +1420,13 @@ impl ManagedClient {
     pub fn administration(&self) -> Administration {
         Administration::new(self.http.clone(), self.descriptor.clone())
     }
+
+    /// Pin an access effect to the local server that was reviewed. A task
+    /// first polled after recovery must never follow a replacement descriptor.
+    pub fn attached_administration(&self) -> Administration {
+        let (_, descriptor) = tokio::sync::watch::channel(self.descriptor.borrow().clone());
+        Administration::new(self.http.clone(), descriptor)
+    }
 }
 
 impl OutlookClient {

@@ -288,6 +288,10 @@ impl KnownRemotes {
         self.own_fingerprint.as_deref()
     }
 
+    pub(crate) fn forget_own_fingerprint(&mut self) {
+        self.own_fingerprint = None;
+    }
+
     /// Takes the fingerprint of the Client's own Server's key.
     pub(crate) fn know_own_fingerprint(&mut self, fingerprint: String) {
         self.own_fingerprint = Some(fingerprint);

@@ -159,11 +159,18 @@ fn a_relay_that_needs_a_login_offers_one_and_one_merely_unreachable_does_not() {
     assert!(keys_taught(&application).contains("Enter show login"));
 
     // The keys wrap on a narrow terminal rather than run off the box.
+    // Ignore cells behind the overlay on either side of its borders.
     let narrow = rendered_application_rows_at(&application, 40, 24)
         .iter()
-        .map(|row| row.trim().trim_matches('│').trim().to_owned())
+        .filter_map(|row| {
+            row.split_once('│')?
+                .1
+                .rsplit_once('│')
+                .map(|(body, _)| body.trim())
+        })
         .collect::<Vec<_>>()
         .join(" ");
+    assert!(!narrow.contains(CODE));
     assert!(
         narrow.contains("Enter show login · s serve through · x remove · Esc close"),
         "{narrow}"

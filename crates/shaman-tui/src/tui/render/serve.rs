@@ -145,7 +145,13 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
         },
         Part {
             gives_way: 2,
-            lines: serving_lines(state, width, theme),
+            lines: {
+                let mut lines = serving_lines(state, width, theme);
+                for detail in state.model.access_reading().outstanding() {
+                    lines.extend(wrapped_lines(&detail, width, theme.text.subdued));
+                }
+                lines
+            },
         },
         Part {
             gives_way: u8::from(asked.is_some()) * 4,
@@ -301,7 +307,7 @@ pub(super) fn turned_on_lines(state: &TuiState, width: u16, theme: &Theme) -> Ve
 fn invite_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     let overlay = &state.serve_overlay;
     let another = || {
-        if overlay.another_stands(&state.invite_standing) {
+        if overlay.another_stands(&state.model.access_reading().invite) {
             wrapped_lines(
                 "An invite not shown here still stands; issuing another replaces it",
                 width,

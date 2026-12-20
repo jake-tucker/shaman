@@ -327,7 +327,7 @@ pub(crate) fn carry_out(
     managed: &ManagedClient,
     answers: UnboundedSender<OwnAnswer>,
 ) {
-    let administration = managed.administration();
+    let administration = managed.attached_administration();
     let commands = managed.session_commands();
     tokio::spawn(async move {
         let failure = |error: anyhow::Error| ProviderFailure::of(&error);
@@ -439,6 +439,8 @@ pub(crate) fn carry_out(
                 });
             }
             OwnRequest::Peers(request) => {
+                use shaman_client_model::client::PeerChange;
+                use shaman_client_runtime::access::change_peer;
                 let answer = match request {
                     PeersRequest::Update {
                         request_id,
@@ -446,10 +448,8 @@ pub(crate) fn carry_out(
                         request,
                     } => PeersAnswer::Updated {
                         request_id,
-                        result: administration
-                            .update_peer(&peer_id, &request)
+                        result: change_peer(&administration, PeerChange::Update(peer_id, request))
                             .await
-                            .map(drop)
                             .map_err(failure),
                     },
                     PeersRequest::SetNetworkSharing {
@@ -458,11 +458,12 @@ pub(crate) fn carry_out(
                         share,
                     } => PeersAnswer::NetworkSharingSet {
                         request_id,
-                        result: administration
-                            .set_peer_network_sharing(&peer_id, share)
-                            .await
-                            .map(drop)
-                            .map_err(failure),
+                        result: change_peer(
+                            &administration,
+                            PeerChange::Share(peer_id.clone(), share),
+                        )
+                        .await
+                        .map_err(failure),
                         peer_id,
                     },
                     PeersRequest::Remove {
@@ -470,14 +471,14 @@ pub(crate) fn carry_out(
                         peer_id,
                     } => PeersAnswer::Removed {
                         request_id,
-                        result: administration.remove_peer(&peer_id).await.map_err(failure),
+                        result: change_peer(&administration, PeerChange::Remove(peer_id))
+                            .await
+                            .map_err(failure),
                     },
                     PeersRequest::RemoveEvery { request_id } => PeersAnswer::Removed {
                         request_id,
-                        result: administration
-                            .remove_every_peer()
+                        result: change_peer(&administration, PeerChange::RemoveEvery)
                             .await
-                            .map(drop)
                             .map_err(failure),
                     },
                 };

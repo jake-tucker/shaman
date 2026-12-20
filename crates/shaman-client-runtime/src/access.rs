@@ -1,0 +1,218 @@
+//! Local administration shared by both clients.
+use shaman_client_model::client::PeerChange;
+use shaman_managed_client::Administration;
+use std::time::Duration;
+
+pub async fn change_peer(commands: &Administration, change: PeerChange) -> anyhow::Result<()> {
+    match change {
+        PeerChange::Update(id, update) => commands.update_peer(&id, &update).await.map(drop),
+        PeerChange::Remove(id) => commands.remove_peer(&id).await,
+        PeerChange::RemoveEvery => commands.remove_every_peer().await.map(drop),
+        PeerChange::Share(id, share) => commands
+            .set_peer_network_sharing(&id, share)
+            .await
+            .map(drop),
+    }
+}
+/// How often the Server is told again of a Notice raised that it has yet to
+/// hear of: each wait twice the last, from `first`, up to `longest`.
+#[derive(Clone, Copy, Debug)]
+struct TellingPace {
+    first: Duration,
+    longest: Duration,
+}
+
+const TELLING_PACE: TellingPace = TellingPace {
+    first: Duration::from_secs(1),
+    longest: Duration::from_secs(30),
+};
+
+/// What came of telling the Server once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Told {
+    /// It heard, or there is nothing left to tell it: the Relay or the offer
+    /// is gone.
+    Heard,
+    /// It did not hear — it could not store it, or was not reached — and is
+    /// to be told again.
+    Unheard,
+}
+
+impl Told {
+    fn of<T>(result: &anyhow::Result<T>) -> Self {
+        match result {
+            Ok(_) => Self::Heard,
+            Err(error)
+                if error
+                    .downcast_ref::<shaman_protocol::SessionError>()
+                    .is_some_and(|refused| {
+                        matches!(
+                            refused.code,
+                            shaman_protocol::SessionErrorCode::RelayNotFound
+                                | shaman_protocol::SessionErrorCode::OfferNotFound
+                        )
+                    }) =>
+            {
+                Self::Heard
+            }
+            Err(_) => Self::Unheard,
+        }
+    }
+}
+
+/// Tells the Server by `tell` until it hears, waiting between tries as
+/// `pace` says.
+async fn tell_until_heard<Tell, Telling>(mut tell: Tell, pace: TellingPace)
+where
+    Tell: FnMut() -> Telling,
+    Telling: std::future::Future<Output = Told>,
+{
+    let mut wait = pace.first;
+    while tell().await == Told::Unheard {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(pace.longest);
+    }
+}
+
+/// Claims of the Client's own Server, as the Client run `claimant`, the Notice
+/// of the offer to pair back `id`, again and again while it does not hear, as a
+/// Relay's is, answering on `answers` whether it gave it this Client.
+pub fn spawn_offer_notice_claim<A: Send + 'static>(
+    commands: Administration,
+    id: uuid::Uuid,
+    claimant: uuid::Uuid,
+    answers: tokio::sync::mpsc::UnboundedSender<A>,
+    answer: fn(uuid::Uuid, bool) -> A,
+) {
+    let channel = answers.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = channel.closed() => {}
+            _ = tell_until_heard(
+            move || {
+                let commands = commands.clone();
+                let answers = answers.clone();
+                async move {
+                    let claim = commands.claim_offer_notice(id, claimant).await;
+                    if let Ok(claimed) = claim {
+                        let _ = answers.send(answer(id, claimed));
+                    }
+                    Told::of(&claim)
+                }
+            },
+            TELLING_PACE,
+        ) => {} }
+    });
+}
+
+/// Claims of the Client's own Server, as the Client run `claimant`, the
+/// Notice of the Relay at `address` coming to need a login in `lapse` — again
+/// and again while it does not hear, so a Server that could not store its
+/// giving at first is asked once it can, and one that gave it as an answer
+/// was lost says so again — answering on `answers` whether it gave it this
+/// Client.
+pub fn spawn_relay_notice_claim<A: Send + 'static>(
+    commands: Administration,
+    address: String,
+    lapse: uuid::Uuid,
+    claimant: uuid::Uuid,
+    answers: tokio::sync::mpsc::UnboundedSender<A>,
+    answer: fn(String, uuid::Uuid, bool) -> A,
+) {
+    let channel = answers.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = channel.closed() => {}
+            _ = tell_until_heard(
+            move || {
+                let commands = commands.clone();
+                let address = address.clone();
+                let answers = answers.clone();
+                // Why it was not heard is not Logged: it names the Relay
+                // (ADR-0008).
+                async move {
+                    let claim = commands
+                        .claim_relay_login_needed_notice(&address, lapse, claimant)
+                        .await;
+                    if let Ok(claimed) = claim {
+                        let _ = answers.send(answer(address, lapse, claimed));
+                    }
+                    Told::of(&claim)
+                }
+            },
+            TELLING_PACE,
+        ) => {} }
+    });
+}
+
+#[cfg(test)]
+mod relay_notice_tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use shaman_protocol::{SessionError, SessionErrorCode};
+
+    use super::{TellingPace, Told, tell_until_heard};
+
+    /// Claiming a Notice of the Server goes on, at a pace that slows but is
+    /// bounded, until it hears — a Server that could not store its giving at
+    /// first is asked again until it can — and stops as soon as it has.
+    #[tokio::test]
+    async fn a_notice_the_server_did_not_hear_claimed_is_claimed_again_until_it_does() {
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counted = tries.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tell_until_heard(
+                move || {
+                    let tried = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        if tried < 4 {
+                            Told::Unheard
+                        } else {
+                            Told::Heard
+                        }
+                    }
+                },
+                TellingPace {
+                    first: Duration::from_millis(1),
+                    longest: Duration::from_millis(2),
+                },
+            ),
+        )
+        .await
+        .expect("the server is told until it hears");
+        assert_eq!(tries.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn only_a_relay_gone_ends_the_telling_without_the_server_hearing() {
+        let refused = |code| {
+            Err::<bool, _>(anyhow::Error::new(SessionError::new(
+                code,
+                "the server's own words",
+            )))
+        };
+        assert_eq!(
+            Told::of(&refused(SessionErrorCode::RelayNotFound)),
+            Told::Heard
+        );
+        assert_eq!(
+            Told::of(&refused(SessionErrorCode::RelayRecordsUnwritable)),
+            Told::Unheard,
+            "a server that could not store it is told again"
+        );
+        assert_eq!(
+            Told::of::<bool>(&Err(anyhow::anyhow!(
+                "send relay login-needed notice claim"
+            ))),
+            Told::Unheard,
+            "nor a server not reached"
+        );
+    }
+}

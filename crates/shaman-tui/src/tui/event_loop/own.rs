@@ -7,7 +7,11 @@
 //! deleting. Each travels through the runtime as an own request, is carried
 //! out here with what the runtime reaches, and comes back as an own answer.
 
-use std::{collections::HashMap, future::Future, time::Duration};
+use shaman_client_model::client::PeerChange;
+use shaman_client_runtime::access::{
+    change_peer, spawn_offer_notice_claim, spawn_relay_notice_claim,
+};
+use std::{collections::HashMap, future::Future};
 
 use anyhow::Result;
 use shaman_client_runtime::{Client, OwnRequestContext, Refusals, Whereabouts};
@@ -223,21 +227,74 @@ impl Client for TuiClient {
     type DrawnAt = ThumbnailAsk;
     type Drawable = crate::tui::Thumbnail;
 
+    fn access_request(request: &TuiRequest) -> bool {
+        use ApplicationTransition::*;
+        matches!(
+            request,
+            TuiRequest::ClaimOfferNotice(_)
+                | TuiRequest::ClaimRelayNotice { .. }
+                | TuiRequest::ReadServingStanding
+                | TuiRequest::Transition(
+                    BeginServing { .. }
+                        | IssueInvite { .. }
+                        | UpdatePeer { .. }
+                        | RemovePeer(_)
+                        | RemoveEveryPeer
+                        | RemoveRemote(_)
+                        | CheckRemoteConnectivity(_)
+                        | AnswerOffer { .. }
+                        | WithdrawOffer(_)
+                        | ListRelays(_)
+                        | AddRelay { .. }
+                        | BeginRelayLogin { .. }
+                        | FollowRelayLogins(_)
+                        | ActOnIdentity { .. }
+                        | BeginFirstUseIdentity { .. }
+                        | PrepareFirstUseIdentity(_)
+                        | RetryFirstUseIdentityProbe
+                        | RemoveRelay { .. }
+                        | SetRelayServeThrough { .. }
+                        | BeginConnecting
+                        | BeginPairing(_)
+                        | FindMachines(_)
+                        | OpenInteractiveDesktop(_)
+                        | SubmitInteractiveDesktopCode(_)
+                        | CancelInteractiveDesktop { .. }
+                        | StartInteractiveLaptop(_)
+                        | SubmitInteractiveLaptopCode(_)
+                        | CancelInteractiveLaptop { .. }
+                        | PreviewInvite { .. }
+                        | PrepareInvite { .. }
+                        | RedeemInvite { .. }
+                )
+        )
+    }
+
     fn carry_out(&mut self, request: TuiRequest, context: OwnRequestContext<'_, TuiAnswer>) {
         match request {
             TuiRequest::Transition(transition) => self.transition(transition, &context),
             TuiRequest::ClaimOfferNotice(id) => spawn_offer_notice_claim(
-                context.managed.administration(),
+                context.managed.attached_administration(),
                 id,
                 self.notice_claimant,
-                Answers::to(&context, TuiAnswer::Relay),
+                context.answers(),
+                |id, claimed| {
+                    TuiAnswer::Relay(ApplicationEvent::OfferNoticeClaimed { id, claimed })
+                },
             ),
             TuiRequest::ClaimRelayNotice { address, lapse } => spawn_relay_notice_claim(
-                context.managed.administration(),
+                context.managed.attached_administration(),
                 address,
                 lapse,
                 self.notice_claimant,
-                Answers::to(&context, TuiAnswer::Relay),
+                context.answers(),
+                |address, lapse, claimed| {
+                    TuiAnswer::Relay(ApplicationEvent::RelayLoginNeededNoticeClaimed {
+                        address,
+                        lapse,
+                        claimed,
+                    })
+                },
             ),
             TuiRequest::KeepTitleProposal(awaited) => {
                 if let Some((_, task)) = self
@@ -263,7 +320,7 @@ impl Client for TuiClient {
             }
             TuiRequest::ReadServingStanding => {
                 spawn_serving_standing(
-                    context.managed.administration(),
+                    context.managed.attached_administration(),
                     Answers::to(&context, TuiAnswer::Pairing),
                 );
             }
@@ -367,13 +424,20 @@ impl Client for TuiClient {
         crate::tui::Thumbnail::decode(&bytes, at.cell_size, at.protocol)
     }
 
-    fn shutdown(&mut self) {
+    fn access_detached(&mut self) {
+        for (_, (_, task)) in self.relay_followers.drain() {
+            task.abort();
+        }
         if let Some((_, task)) = self.interactive_desktop.take() {
             task.abort();
         }
         if let Some((_, task)) = self.interactive_laptop.take() {
             task.abort();
         }
+    }
+
+    fn shutdown(&mut self) {
+        self.access_detached();
         self.clipboard_reader.shutdown();
         for (_, task) in self.visual_still_decodes.drain() {
             task.abort();
@@ -576,11 +640,16 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::BeginServing { request } => {
-                spawn_serving_standing(managed.administration(), pairing());
-                spawn_serving_preparation(managed.administration(), request, pairing());
+                spawn_serving_standing(managed.attached_administration(), pairing());
+                spawn_serving_preparation(managed.attached_administration(), request, pairing());
             }
             ApplicationTransition::IssueInvite { request, issuance } => {
-                spawn_invite_issuance(managed.administration(), request, issuance, pairing());
+                spawn_invite_issuance(
+                    managed.attached_administration(),
+                    request,
+                    issuance,
+                    pairing(),
+                );
             }
             ApplicationTransition::UpdatePeer {
                 request,
@@ -588,7 +657,7 @@ impl TuiClient {
                 update,
             } => {
                 spawn_peer_update(
-                    managed.administration(),
+                    managed.attached_administration(),
                     request,
                     peer_id,
                     update,
@@ -596,19 +665,19 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::RemovePeer(peer_id) => {
-                spawn_peer_removal(managed.administration(), Some(peer_id), pairing());
+                spawn_peer_removal(managed.attached_administration(), Some(peer_id), pairing());
             }
             ApplicationTransition::RemoveEveryPeer => {
-                spawn_peer_removal(managed.administration(), None, pairing());
+                spawn_peer_removal(managed.attached_administration(), None, pairing());
             }
             ApplicationTransition::RemoveRemote(name) => {
-                spawn_remote_removal(managed.administration(), name, pairing());
+                spawn_remote_removal(managed.attached_administration(), name, pairing());
             }
             ApplicationTransition::CheckRemoteConnectivity(name) => {
-                spawn_check_connectivity(managed.administration(), name, pairing());
+                spawn_check_connectivity(managed.attached_administration(), name, pairing());
             }
             ApplicationTransition::AnswerOffer { id, answer } => {
-                let commands = managed.administration();
+                let commands = managed.attached_administration();
                 spawn_offer_act(
                     async move { commands.answer_offer(id, answer).await },
                     move |error| ApplicationEvent::OfferAnswered { id, error },
@@ -616,7 +685,7 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::WithdrawOffer(id) => {
-                let commands = managed.administration();
+                let commands = managed.attached_administration();
                 spawn_offer_act(
                     async move { commands.withdraw_offer(id).await },
                     |error| ApplicationEvent::OfferWithdrawn { error },
@@ -624,22 +693,33 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::ListRelays(request) => {
-                spawn_relay_listing(managed.administration(), request, relays());
+                spawn_relay_listing(managed.attached_administration(), request, relays());
             }
             ApplicationTransition::AddRelay { request, address } => {
-                spawn_relay_addition(managed.administration(), request, address, relays());
+                spawn_relay_addition(
+                    managed.attached_administration(),
+                    request,
+                    address,
+                    relays(),
+                );
             }
             ApplicationTransition::BeginRelayLogin {
                 request,
                 address,
                 afresh,
             } => {
-                spawn_relay_login(managed.administration(), request, address, afresh, relays());
+                spawn_relay_login(
+                    managed.attached_administration(),
+                    request,
+                    address,
+                    afresh,
+                    relays(),
+                );
             }
             ApplicationTransition::FollowRelayLogins(follows) => {
                 for follow in follows {
                     let follower = spawn_relay_login_follower(
-                        managed.administration(),
+                        managed.attached_administration(),
                         follow.request,
                         follow.address.clone(),
                         relays(),
@@ -653,7 +733,7 @@ impl TuiClient {
                 }
             }
             ApplicationTransition::ActOnIdentity { request, act } => {
-                let commands = managed.administration();
+                let commands = managed.attached_administration();
                 let answers = Answers::to(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
                     let result = match act {
@@ -673,26 +753,34 @@ impl TuiClient {
                 if let Some(next) = follow {
                     match *next {
                         ApplicationTransition::BeginConnecting => {
-                            spawn_remote_listing(managed.administration(), pairing());
+                            spawn_remote_listing(managed.attached_administration(), pairing());
                         }
                         ApplicationTransition::BeginPairing(request) => {
-                            spawn_remote_listing(managed.administration(), pairing());
-                            spawn_machine_finding(managed.administration(), request, pairing());
+                            spawn_remote_listing(managed.attached_administration(), pairing());
+                            spawn_machine_finding(
+                                managed.attached_administration(),
+                                request,
+                                pairing(),
+                            );
                         }
                         ApplicationTransition::ListRelays(request) => {
-                            spawn_relay_listing(managed.administration(), request, relays());
+                            spawn_relay_listing(
+                                managed.attached_administration(),
+                                request,
+                                relays(),
+                            );
                         }
                         _ => {}
                     }
                 }
                 let answers = Answers::to(context, TuiAnswer::Identity);
-                self.spawn_first_use_identity_probe(managed.administration(), answers);
+                self.spawn_first_use_identity_probe(managed.attached_administration(), answers);
             }
             ApplicationTransition::PrepareFirstUseIdentity(target) => {
                 if let Some(probe) = self.first_use_probe.take() {
                     probe.abort();
                 }
-                let commands = managed.administration();
+                let commands = managed.attached_administration();
                 let answers = Answers::to(context, TuiAnswer::Identity);
                 tokio::spawn(async move {
                     let event = prepare_first_use_identity(&commands, target).await;
@@ -701,10 +789,15 @@ impl TuiClient {
             }
             ApplicationTransition::RetryFirstUseIdentityProbe => {
                 let answers = Answers::to(context, TuiAnswer::Identity);
-                self.spawn_first_use_identity_probe(managed.administration(), answers);
+                self.spawn_first_use_identity_probe(managed.attached_administration(), answers);
             }
             ApplicationTransition::RemoveRelay { request, address } => {
-                spawn_relay_removal(managed.administration(), request, address, relays());
+                spawn_relay_removal(
+                    managed.attached_administration(),
+                    request,
+                    address,
+                    relays(),
+                );
             }
             ApplicationTransition::SetRelayServeThrough {
                 request,
@@ -712,7 +805,7 @@ impl TuiClient {
                 serve_through,
             } => {
                 spawn_relay_serve_through(
-                    managed.administration(),
+                    managed.attached_administration(),
                     request,
                     address,
                     serve_through,
@@ -720,32 +813,43 @@ impl TuiClient {
                 );
             }
             ApplicationTransition::BeginConnecting => {
-                spawn_remote_listing(managed.administration(), pairing());
+                spawn_remote_listing(managed.attached_administration(), pairing());
             }
             ApplicationTransition::BeginPairing(request) => {
-                spawn_remote_listing(managed.administration(), pairing());
-                spawn_machine_finding(managed.administration(), request, pairing());
+                spawn_remote_listing(managed.attached_administration(), pairing());
+                spawn_machine_finding(managed.attached_administration(), request, pairing());
             }
             ApplicationTransition::FindMachines(request) => {
-                spawn_machine_finding(managed.administration(), request, pairing());
+                spawn_machine_finding(managed.attached_administration(), request, pairing());
             }
             ApplicationTransition::ListEverywhereRemotes(request_id) => {
-                spawn_everywhere_remote_listing(managed.administration(), request_id, pairing());
+                spawn_everywhere_remote_listing(
+                    managed.attached_administration(),
+                    request_id,
+                    pairing(),
+                );
             }
             ApplicationTransition::OpenInteractiveDesktop(request) => {
                 if let Some((_, previous)) = self.interactive_desktop.take() {
                     previous.abort();
                 }
                 let owner_id = request.owner_id;
-                let task =
-                    spawn_interactive_desktop_stream(managed.administration(), request, pairing());
+                let task = spawn_interactive_desktop_stream(
+                    managed.attached_administration(),
+                    request,
+                    pairing(),
+                );
                 self.interactive_desktop = Some((owner_id, task));
             }
             ApplicationTransition::SubmitInteractiveDesktopCode(request) => {
-                spawn_interactive_desktop_code(managed.administration(), request, pairing());
+                spawn_interactive_desktop_code(
+                    managed.attached_administration(),
+                    request,
+                    pairing(),
+                );
             }
             ApplicationTransition::CancelInteractiveDesktop { owner_id } => {
-                let commands = managed.administration();
+                let commands = managed.attached_administration();
                 let results = pairing();
                 let stream_task = self
                     .interactive_desktop
@@ -781,15 +885,22 @@ impl TuiClient {
                     previous.abort();
                 }
                 let owner_id = request.owner_id;
-                let task =
-                    spawn_interactive_laptop_stream(managed.administration(), request, pairing());
+                let task = spawn_interactive_laptop_stream(
+                    managed.attached_administration(),
+                    request,
+                    pairing(),
+                );
                 self.interactive_laptop = Some((owner_id, task));
             }
             ApplicationTransition::SubmitInteractiveLaptopCode(request) => {
-                spawn_interactive_laptop_code(managed.administration(), request, pairing());
+                spawn_interactive_laptop_code(
+                    managed.attached_administration(),
+                    request,
+                    pairing(),
+                );
             }
             ApplicationTransition::CancelInteractiveLaptop { owner_id } => {
-                let commands = managed.administration();
+                let commands = managed.attached_administration();
                 let stream_task = self
                     .interactive_laptop
                     .take_if(|(active, _)| *active == owner_id)
@@ -808,16 +919,31 @@ impl TuiClient {
                 });
             }
             ApplicationTransition::PreviewInvite { request, invite } => {
-                spawn_invite_preview(managed.administration(), request, invite, pairing());
+                spawn_invite_preview(
+                    managed.attached_administration(),
+                    request,
+                    invite,
+                    pairing(),
+                );
             }
             ApplicationTransition::PrepareInvite { request, prepare } => {
-                spawn_invite_prepare(managed.administration(), request, prepare, pairing());
+                spawn_invite_prepare(
+                    managed.attached_administration(),
+                    request,
+                    prepare,
+                    pairing(),
+                );
             }
             ApplicationTransition::RedeemInvite {
                 request,
                 redemption,
             } => {
-                spawn_invite_redemption(managed.administration(), request, redemption, pairing());
+                spawn_invite_redemption(
+                    managed.attached_administration(),
+                    request,
+                    redemption,
+                    pairing(),
+                );
             }
             // The loop's `asks_for` hands every other transition to the
             // runtime as its own or the model's, so none reaches here.
@@ -1558,10 +1684,8 @@ fn spawn_peer_update(
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let result = commands
-            .update_peer(&peer_id, &update)
+        let result = change_peer(&commands, PeerChange::Update(peer_id, update))
             .await
-            .map(drop)
             .map_err(|error| error.to_string());
         let _ = results.send(PairingResult::PeerUpdateAnswered { request, result });
     });
@@ -1575,10 +1699,11 @@ fn spawn_peer_removal(
     results: Answers<PairingResult>,
 ) {
     tokio::spawn(async move {
-        let removed = match peer_id {
-            Some(peer_id) => commands.remove_peer(&peer_id).await,
-            None => commands.remove_every_peer().await.map(drop),
-        };
+        let removed = change_peer(
+            &commands,
+            peer_id.map_or(PeerChange::RemoveEvery, PeerChange::Remove),
+        )
+        .await;
         let _ = results.send(match removed {
             Ok(()) => PairingResult::PeersRemoved,
             Err(error) => PairingResult::OperationFailed(error.to_string()),
@@ -1714,91 +1839,6 @@ fn spawn_relay_serve_through(
     });
 }
 
-/// How often the Server is told again of a Notice raised that it has yet to
-/// hear of: each wait twice the last, from `first`, up to `longest`.
-#[derive(Clone, Copy, Debug)]
-struct TellingPace {
-    first: Duration,
-    longest: Duration,
-}
-
-const TELLING_PACE: TellingPace = TellingPace {
-    first: Duration::from_secs(1),
-    longest: Duration::from_secs(30),
-};
-
-/// What came of telling the Server once.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Told {
-    /// It heard, or there is nothing left to tell it: the Relay or the offer
-    /// is gone.
-    Heard,
-    /// It did not hear — it could not store it, or was not reached — and is
-    /// to be told again.
-    Unheard,
-}
-
-impl Told {
-    fn of<T>(result: &anyhow::Result<T>) -> Self {
-        match result {
-            Ok(_) => Self::Heard,
-            Err(error)
-                if error
-                    .downcast_ref::<crate::protocol::SessionError>()
-                    .is_some_and(|refused| {
-                        matches!(
-                            refused.code,
-                            crate::protocol::SessionErrorCode::RelayNotFound
-                                | crate::protocol::SessionErrorCode::OfferNotFound
-                        )
-                    }) =>
-            {
-                Self::Heard
-            }
-            Err(_) => Self::Unheard,
-        }
-    }
-}
-
-/// Tells the Server by `tell` until it hears, waiting between tries as
-/// `pace` says.
-async fn tell_until_heard<Tell, Telling>(mut tell: Tell, pace: TellingPace)
-where
-    Tell: FnMut() -> Telling,
-    Telling: std::future::Future<Output = Told>,
-{
-    let mut wait = pace.first;
-    while tell().await == Told::Unheard {
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(pace.longest);
-    }
-}
-
-/// Claims of the Client's own Server, as the Client run `claimant`, the Notice
-/// of the offer to pair back `id`, again and again while it does not hear, as a
-/// Relay's is, answering on `answers` whether it gave it this Client.
-fn spawn_offer_notice_claim(
-    commands: Administration,
-    id: uuid::Uuid,
-    claimant: uuid::Uuid,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(tell_until_heard(
-        move || {
-            let commands = commands.clone();
-            let answers = answers.clone();
-            async move {
-                let claim = commands.claim_offer_notice(id, claimant).await;
-                if let Ok(claimed) = claim {
-                    let _ = answers.send(ApplicationEvent::OfferNoticeClaimed { id, claimed });
-                }
-                Told::of(&claim)
-            }
-        },
-        TELLING_PACE,
-    ));
-}
-
 /// Does what a reader asked of an offer to pair back, answering on `answers` as
 /// `answered` says of why it was refused, if it was.
 fn spawn_offer_act(
@@ -1810,44 +1850,6 @@ fn spawn_offer_act(
         let error = act.await.err().map(|error| error.to_string());
         let _ = answers.send(answered(error));
     });
-}
-
-/// Claims of the Client's own Server, as the Client run `claimant`, the
-/// Notice of the Relay at `address` coming to need a login in `lapse` — again
-/// and again while it does not hear, so a Server that could not store its
-/// giving at first is asked once it can, and one that gave it as an answer
-/// was lost says so again — answering on `answers` whether it gave it this
-/// Client.
-fn spawn_relay_notice_claim(
-    commands: Administration,
-    address: String,
-    lapse: uuid::Uuid,
-    claimant: uuid::Uuid,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(tell_until_heard(
-        move || {
-            let commands = commands.clone();
-            let address = address.clone();
-            let answers = answers.clone();
-            // Why it was not heard is not Logged: it names the Relay
-            // (ADR-0008).
-            async move {
-                let claim = commands
-                    .claim_relay_login_needed_notice(&address, lapse, claimant)
-                    .await;
-                if let Ok(claimed) = claim {
-                    let _ = answers.send(ApplicationEvent::RelayLoginNeededNoticeClaimed {
-                        address,
-                        lapse,
-                        claimed,
-                    });
-                }
-                Told::of(&claim)
-            }
-        },
-        TELLING_PACE,
-    ));
 }
 
 /// Asks the Client's own Server to re-read every Provider for Onboarding, the
@@ -2440,78 +2442,6 @@ mod redemption_refusal_tests {
         assert_eq!(
             relay_login_needed(&anyhow::anyhow!("Invite redemption failed with HTTP 502")),
             None
-        );
-    }
-}
-
-#[cfg(test)]
-mod relay_notice_tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
-
-    use crate::protocol::{SessionError, SessionErrorCode};
-
-    use super::{TellingPace, Told, tell_until_heard};
-
-    /// Claiming a Notice of the Server goes on, at a pace that slows but is
-    /// bounded, until it hears — a Server that could not store its giving at
-    /// first is asked again until it can — and stops as soon as it has.
-    #[tokio::test]
-    async fn a_notice_the_server_did_not_hear_claimed_is_claimed_again_until_it_does() {
-        let tries = Arc::new(AtomicUsize::new(0));
-        let counted = tries.clone();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tell_until_heard(
-                move || {
-                    let tried = counted.fetch_add(1, Ordering::SeqCst) + 1;
-                    async move {
-                        if tried < 4 {
-                            Told::Unheard
-                        } else {
-                            Told::Heard
-                        }
-                    }
-                },
-                TellingPace {
-                    first: Duration::from_millis(1),
-                    longest: Duration::from_millis(2),
-                },
-            ),
-        )
-        .await
-        .expect("the server is told until it hears");
-        assert_eq!(tries.load(Ordering::SeqCst), 4);
-    }
-
-    #[test]
-    fn only_a_relay_gone_ends_the_telling_without_the_server_hearing() {
-        let refused = |code| {
-            Err::<bool, _>(anyhow::Error::new(SessionError::new(
-                code,
-                "the server's own words",
-            )))
-        };
-        assert_eq!(
-            Told::of(&refused(SessionErrorCode::RelayNotFound)),
-            Told::Heard
-        );
-        assert_eq!(
-            Told::of(&refused(SessionErrorCode::RelayRecordsUnwritable)),
-            Told::Unheard,
-            "a server that could not store it is told again"
-        );
-        assert_eq!(
-            Told::of::<bool>(&Err(anyhow::anyhow!(
-                "send relay login-needed notice claim"
-            ))),
-            Told::Unheard,
-            "nor a server not reached"
         );
     }
 }

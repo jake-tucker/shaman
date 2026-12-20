@@ -63,6 +63,23 @@ async fn interactive_status(State(state): State<AppState>, headers: HeaderMap) -
     .into_response()
 }
 
+// The owning response stream drops its guard on completion or loss.
+// Neither the owner ID nor any verification material enters the broadcast.
+struct Activity(watch::Sender<u32>);
+
+impl Activity {
+    fn begin(sender: watch::Sender<u32>) -> Self {
+        sender.send_modify(|n| *n += 1);
+        Self(sender)
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 async fn open_desktop(State(state): State<AppState>, request: Request) -> Response {
     let request = match decode_session_command::<OpenInteractiveDesktopRequest>(
         &state,
@@ -75,9 +92,13 @@ async fn open_desktop(State(state): State<AppState>, request: Request) -> Respon
         Err(response) => return response,
     };
     match state.interactive_pairing.open_desktop(request).await {
-        Ok(handle) => Sse::new(desktop_events(handle, state.shutdown.subscribe_to_intent()))
-            .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
-            .into_response(),
+        Ok(handle) => Sse::new(desktop_events(
+            handle,
+            state.shutdown.subscribe_to_intent(),
+            Activity::begin(state.interactive_activity.clone()),
+        ))
+        .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
+        .into_response(),
         Err(failure) => open_failure_response(failure),
     }
 }
@@ -124,9 +145,13 @@ async fn start_laptop(State(state): State<AppState>, request: Request) -> Respon
         Err(response) => return response,
     };
     match state.interactive_pairing.start_laptop(request).await {
-        Ok(handle) => Sse::new(laptop_events(handle, state.shutdown.subscribe_to_intent()))
-            .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
-            .into_response(),
+        Ok(handle) => Sse::new(laptop_events(
+            handle,
+            state.shutdown.subscribe_to_intent(),
+            Activity::begin(state.interactive_activity.clone()),
+        ))
+        .keep_alive(KeepAlive::new().interval(state.timings.sse_keepalive_interval))
+        .into_response(),
         Err(failure) => open_failure_response(failure),
     }
 }
@@ -179,12 +204,13 @@ fn open_failure_response(failure: InteractiveOpenFailure) -> Response {
 fn desktop_events(
     handle: DesktopAttemptHandle,
     shutdown: watch::Receiver<Option<ServerShutdown>>,
+    activity: Activity,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let state_rx = handle.subscribe_state();
     stream::unfold(
-        Some((handle, state_rx, shutdown, true)),
+        Some(((handle, activity), state_rx, shutdown, true)),
         |following| async move {
-            let (handle, mut state_rx, mut shutdown, first) = following?;
+            let ((handle, activity), mut state_rx, mut shutdown, first) = following?;
             if shutdown.borrow().is_some() {
                 drop(handle);
                 return None;
@@ -213,7 +239,7 @@ fn desktop_events(
                 drop(handle);
                 None
             } else {
-                Some((handle, state_rx, shutdown, false))
+                Some(((handle, activity), state_rx, shutdown, false))
             };
             Some((Ok(event), next))
         },
@@ -223,12 +249,13 @@ fn desktop_events(
 fn laptop_events(
     handle: ActiveLaptopStreamHandle,
     shutdown: watch::Receiver<Option<ServerShutdown>>,
+    activity: Activity,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let state_rx = handle.subscribe_state();
     stream::unfold(
-        Some((handle, state_rx, shutdown, true)),
+        Some(((handle, activity), state_rx, shutdown, true)),
         |following| async move {
-            let (mut handle, mut state_rx, mut shutdown, first) = following?;
+            let ((mut handle, activity), mut state_rx, mut shutdown, first) = following?;
             if shutdown.borrow().is_some() {
                 drop(handle);
                 return None;
@@ -267,7 +294,7 @@ fn laptop_events(
                 drop(handle);
                 None
             } else {
-                Some((handle, state_rx, shutdown, false))
+                Some(((handle, activity), state_rx, shutdown, false))
             };
             Some((Ok(event), next))
         },

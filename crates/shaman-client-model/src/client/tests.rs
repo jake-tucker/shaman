@@ -2244,3 +2244,47 @@ fn hydrated_open_remote_session_requests_resubscribe_when_its_remote_answers() {
     );
     assert_eq!(recovered.resubscribe, Some(reference));
 }
+
+#[test]
+fn two_clients_follow_renames_and_forget_absent_access_on_reattachment() {
+    use crate::fixtures::{apply, health, model, moment, paired};
+    let mut clients = [model(), model()];
+    let first = SessionId::new();
+    let second = SessionId::new();
+    for client in &mut clients {
+        let hear = |client: &mut ClientModel, event| {
+            apply(
+                client,
+                crate::entrance::ClientEvent::Lifecycle {
+                    event: Box::new(event),
+                    moment: moment(),
+                },
+            );
+        };
+        hear(client, ManagedEvent::Connected(health(first)));
+        hear(client, ManagedEvent::OwnFingerprint("local".into()));
+        hear(
+            client,
+            ManagedEvent::InviteStanding(shaman_protocol::InviteStanding {
+                serial: 1,
+                ..Default::default()
+            }),
+        );
+        for name in ["desk", "studio"] {
+            hear(client, ManagedEvent::Remotes(vec![paired(name, "key")]));
+            assert_eq!(client.remotes().listed(), &[paired(name, "key")]);
+        }
+        hear(client, ManagedEvent::Remotes(vec![]));
+        assert!(client.remotes().listed().is_empty());
+        hear(client, ManagedEvent::Recovering(recovering(1)));
+        hear(client, ManagedEvent::Connected(health(second)));
+        assert_eq!(client.access_reading().invite.serial, 0);
+        assert!(client.access_reading().outstanding().is_empty());
+        assert!(!client.access_reading().ready);
+        hear(client, ManagedEvent::Remotes(vec![]));
+        hear(client, ManagedEvent::Peers(vec![]));
+        assert_eq!(client.remotes().own_fingerprint(), None);
+        assert!(client.peers().is_empty());
+        assert!(client.remotes().listed().is_empty());
+    }
+}

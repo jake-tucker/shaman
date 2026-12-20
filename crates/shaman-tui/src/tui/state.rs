@@ -46,13 +46,13 @@ use shaman_client_model::{
 use crate::{
     protocol::{
         Activity, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
-        AttachmentId, ComposerReference, CreateSessionRequest, EffectiveSettings, ListenerState,
-        MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId,
-        QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode, SessionId,
-        SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SettingsDiagnostic,
-        SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy, UnreachableReason,
-        UpdateAgentSelectionRequest, UsageMetricsBreakdown, UsageMetricsModelView, Workspace,
-        WorkspaceId, one_line_title, settings::SettingChoiceSurface,
+        AttachmentId, ComposerReference, CreateSessionRequest, EffectiveSettings, MAX_TITLE_CHARS,
+        MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId, QuestionnaireId, RelayState,
+        ResolveWorkspaceRequest, SessionErrorCode, SessionId, SessionListItem, SessionReference,
+        SessionSnapshot, SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog,
+        SkillCatalogRequest, TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest,
+        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        settings::SettingChoiceSurface,
     },
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
     theme::{Theme, ThemeCatalog},
@@ -748,20 +748,12 @@ pub struct TuiState {
     /// that not having been asked, or having been refused, for want of its
     /// directories being allowed to be read.
     outlook_unresolved: bool,
-    /// How the Server's Serving listener stands, as it last pushed it, which
-    /// is what `/serve` offers this machine's addresses by.
-    pub(super) serving_listener: ListenerState,
     /// Actual local UDP listener bind status for direct HTTP/3 (passive local read).
     pub(super) serving_udp_listener: crate::protocol::UdpBindStatus,
     /// Active serving forwarding warnings (e.g. external port mismatch on rebind).
     pub(super) serving_forwarding_warnings: Vec<crate::protocol::ServingForwardingWarning>,
     /// Passive local connectivity snapshots keyed by remote name (ADR-0124, #1190).
     pub(super) remote_connectivity: HashMap<String, crate::protocol::RemoteConnectivitySnapshot>,
-    /// How the Client's own Server's latest Invite stands, as it last said.
-    pub(super) invite_standing: crate::protocol::InviteStanding,
-    /// The offers to pair back the Client's own Server holds and has made, as
-    /// it last said.
-    pub(super) offers: crate::protocol::PairBackOffers,
     pub(super) relay_overlay: RelayOverlay,
     pub(super) context_overlay: ContextOverlay,
     /// `/update`, the confirmation over it, and what they ask of this
@@ -941,12 +933,9 @@ impl TuiState {
             interactive_now_override: None,
             access_moved: AccessMoved::default(),
             outlook_unresolved: false,
-            serving_listener: ListenerState::default(),
             serving_udp_listener: crate::protocol::UdpBindStatus::default(),
             serving_forwarding_warnings: Vec::new(),
             remote_connectivity: HashMap::new(),
-            invite_standing: crate::protocol::InviteStanding::default(),
-            offers: crate::protocol::PairBackOffers::default(),
             relay_overlay: RelayOverlay::default(),
             context_overlay: ContextOverlay::default(),
             update: super::update::UpdateSurface::default(),
@@ -2274,8 +2263,7 @@ impl TuiState {
         self.offer_notices_claiming.retain(|id| standing(*id));
         self.application_notice
             .withdraw_unshown_pair_back_offered(|id| !standing(id));
-        self.connect_overlay.take_offers(offers.clone());
-        self.offers = offers;
+        self.connect_overlay.take_offers(offers);
     }
 
     /// Takes the Client's own Server's Relays as it pushed them. The `/relay`
@@ -2335,17 +2323,17 @@ impl TuiState {
         )
     }
 
-    fn serve_ways_from<'a>(
-        listener: &'a ListenerState,
-        relays: &'a RelayOverlay,
-        model: &'a ClientModel,
-    ) -> ServeWays<'a> {
-        ServeWays::with_hostnames(listener, relays, &model.settings().serving.hostnames)
+    fn serve_ways_from<'a>(relays: &'a RelayOverlay, model: &'a ClientModel) -> ServeWays<'a> {
+        ServeWays::with_hostnames(
+            model.serving_listener(),
+            relays,
+            &model.settings().serving.hostnames,
+        )
     }
 
     /// What the ways `/serve` may offer stand on, as they stand now.
     pub(super) fn serve_ways(&self) -> ServeWays<'_> {
-        Self::serve_ways_from(&self.serving_listener, &self.relay_overlay, &self.model)
+        Self::serve_ways_from(&self.relay_overlay, &self.model)
     }
 
     /// Has `/serve`'s overlay do `act` with the ways as they stand now.
@@ -2358,7 +2346,7 @@ impl TuiState {
         &mut self,
         act: impl FnOnce(&mut ServeOverlay, ServeWays<'_>) -> T,
     ) -> T {
-        let ways = Self::serve_ways_from(&self.serving_listener, &self.relay_overlay, &self.model);
+        let ways = Self::serve_ways_from(&self.relay_overlay, &self.model);
         act(&mut self.serve_overlay, ways)
     }
 
@@ -2371,7 +2359,7 @@ impl TuiState {
 
     /// Moves the keys `step` rows on in `/serve`'s overlay.
     fn step_serve(&mut self, step: isize) {
-        let ways = Self::serve_ways_from(&self.serving_listener, &self.relay_overlay, &self.model);
+        let ways = Self::serve_ways_from(&self.relay_overlay, &self.model);
         self.serve_overlay.step(ways, self.model.peers(), step);
     }
 
@@ -2713,7 +2701,6 @@ impl TuiState {
                 // The Server tells of the offers it holds right after this,
                 // and says nothing where none stand. Nothing in hand is given
                 // up for that: one that has ended says so as it is answered.
-                self.offers = crate::protocol::PairBackOffers::default();
                 self.connect_overlay.forget_offers();
                 if *self.model.outlook() == Outlook::Local {
                     self.model
@@ -2732,7 +2719,6 @@ impl TuiState {
                     // resolutions and Move pickers waiting on it are let go
                     // of. The reader stays where they were, with what they
                     // had selected and open.
-                    self.invite_standing = crate::protocol::InviteStanding::default();
                     self.serve_overlay.server_replaced();
                     self.questionnaires.discard_origin(&Outlook::Local);
                     self.forget_route_resolutions();
@@ -2790,9 +2776,19 @@ impl TuiState {
             }
             // The local Server refuses its own Clients nothing so; a Remote's
             // refusal is taken in `apply_origin_catalog`.
-            ManagedEvent::Recovering(_)
-            | ManagedEvent::RemoteRecovered
-            | ManagedEvent::RemoteForbidden(_) => {}
+            ManagedEvent::Recovering(_) => {
+                self.serve_overlay.disconnect();
+                self.connect_overlay.close();
+                self.relay_overlay = Default::default();
+                self.remote_connectivity.clear();
+                self.offer_notice_claims.clear();
+                self.offer_notices_claiming.clear();
+                self.offer_notices_heard.clear();
+                self.relay_notice_claims.clear();
+                self.relay_notices_claiming.clear();
+                self.relay_notices_heard.clear();
+            }
+            ManagedEvent::RemoteRecovered | ManagedEvent::RemoteForbidden(_) => {}
             // The local Server is never newer than this Client, whose wire to
             // it matches exactly, so its catalog has nothing to pass over.
             ManagedEvent::ChangeSkipped => {}
@@ -2801,7 +2797,7 @@ impl TuiState {
             // on screen; a Remote's is taken in `apply_origin_catalog`.
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
-            ManagedEvent::ServingListener(state) => self.serving_listener = state,
+            ManagedEvent::ServingListener(_) => {}
             ManagedEvent::ServingDirectAddresses(addresses) => {
                 self.serve_overlay.update_live_direct_addresses(addresses);
             }
@@ -2812,7 +2808,6 @@ impl TuiState {
                 .receive_identity_notices(self.model.notices().active()),
             ManagedEvent::InviteStanding(standing) => {
                 self.serve_overlay.hear_invite_standing(&standing);
-                self.invite_standing = standing;
             }
             ManagedEvent::PairBack(offers) => self.receive_offers(offers),
             ManagedEvent::RemoteFailed { message, .. } => self.settle_remote_failure(message),
@@ -2830,7 +2825,7 @@ impl TuiState {
             // it, and an apply it began, are asked for here.
             ManagedEvent::UpdateStatus(_) => self.after_update_standing(),
             // Live WSL snapshot updates from the local Windows Server.
-            ManagedEvent::WslStatus(_) => {}
+            ManagedEvent::WslStatus(_) | ManagedEvent::InteractiveBusy(_) => {}
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there
@@ -5611,6 +5606,11 @@ impl ApplicationTransition {
 }
 
 impl Application {
+    /// The live readings behind the terminal, independent of its private overlays.
+    pub fn client_model(&self) -> &ClientModel {
+        &self.state.model
+    }
+
     pub fn new(workspace: impl AsRef<Path>, terminal_facts: TerminalFacts) -> Self {
         Self::from_state(TuiState::new(workspace), terminal_facts)
     }
@@ -6772,7 +6772,7 @@ impl Application {
                 self.state
                     .with_serve_ways(|overlay, ways| overlay.show_invite(request, invite, ways));
                 // The Server may have told of what came of it before this.
-                let standing = self.state.invite_standing.clone();
+                let standing = self.state.model.access_reading().invite.clone();
                 self.state.serve_overlay.hear_invite_standing(&standing);
                 Ok(ApplicationTransition::Continue)
             }
@@ -7018,7 +7018,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingStandingRead(standing) => {
-                self.state.serving_listener = standing.listener;
+                // Listener changes arrive in order over the lifecycle stream.
                 self.state.serving_udp_listener = standing.udp_listener;
                 self.state.serving_forwarding_warnings = standing.forwarding_warnings;
                 Ok(ApplicationTransition::Continue)
@@ -7230,7 +7230,14 @@ impl Application {
                 let awaited = self.state.offer_notices_claiming.remove(&id);
                 if claimed
                     && awaited
-                    && let Some(offer) = self.state.offers.held.iter().find(|offer| offer.id == id)
+                    && let Some(offer) = self
+                        .state
+                        .model
+                        .access_reading()
+                        .offers
+                        .held
+                        .iter()
+                        .find(|offer| offer.id == id)
                 {
                     let peer = offer.peer.clone();
                     self.state

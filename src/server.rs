@@ -2226,6 +2226,8 @@ struct ServerParts {
     /// scoped to viewer, active SSE subscription, and already-disclosed live
     /// connection (`#1298`).
     topology_detail_refs: network_topology::TopologyDetailRefRegistry,
+    /// Count of owning streams. No challenge or owner identifier is broadcast.
+    interactive_activity: watch::Sender<u32>,
     /// Experimental post-quantum interactive pairing bridge bound to
     /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
     interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
@@ -3347,6 +3349,7 @@ async fn started(
         local_connectivity_cache: std::sync::Mutex::new(None),
         remote_topology_hub: network_topology::SharedRemoteTopologyHub::new(),
         topology_detail_refs: network_topology::TopologyDetailRefRegistry::new(),
+        interactive_activity: watch::channel(0).0,
         interactive_pairing,
         wsl: wsl.clone(),
         wsl_service: wsl_service.clone(),
@@ -3810,6 +3813,8 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .get(crate::protocol::APP_EVENTS_HEADER)
         .is_some_and(|value| value == "1")
         .then(|| state.serving.redeemer().open_app(state.relays.subscribe()));
+    let run = state.descriptor.identity.instance_id;
+    let mut sequence = 0_u64;
     Sse::new(
         event_stream(
             shutdown,
@@ -3819,6 +3824,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             ServingEvents {
                 listener: state.serving.listener(),
                 direct_addresses: state.serving.subscribe_direct_addresses(),
+                interactive: state.interactive_activity.subscribe(),
                 invite: state.serving.invite_standing(),
                 offers: state.serving.offers(),
                 remotes: state.serving.redeemer().clone(),
@@ -3830,12 +3836,26 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 updates: state.updates.subscribe(),
                 wsl: state.wsl_service.subscribe(),
             },
-            state.timings.sse_keepalive_interval,
         )
         .map(move |event| {
             let _keep_alive = &app;
-            event
+            // The connected comment is first. Keepalive comments are
+            // added outside this stream and never advance its sequence.
+            let index = sequence;
+            sequence += 1;
+            event.map(|item| {
+                if index == 0 {
+                    item
+                } else {
+                    item.id(format!("{run}/{index}"))
+                }
+            })
         }),
+    )
+    .keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(state.timings.sse_keepalive_interval)
+            .text("keep-alive"),
     )
     .into_response()
 }
@@ -3844,6 +3864,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
 struct ServingEvents {
     listener: watch::Receiver<ListenerState>,
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
+    interactive: watch::Receiver<u32>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     /// The Remotes this Server is paired with, which its Clients are told of
@@ -3879,6 +3900,7 @@ struct EventStreamState {
     listener: watch::Receiver<ListenerState>,
     direct_addresses: watch::Receiver<crate::serving::direct_addresses::DirectAddressSnapshot>,
     pushed_direct_addresses: Vec<std::net::SocketAddr>,
+    interactive: watch::Receiver<u32>,
     invite: watch::Receiver<crate::protocol::InviteStanding>,
     offers: watch::Receiver<crate::protocol::PairBackOffers>,
     onboarded: watch::Receiver<bool>,
@@ -3902,15 +3924,22 @@ struct EventStreamState {
     /// How the Windows WSL2 service stands, told as it changes and never as
     /// the stream opens: a Client reads it once from `GET /v1/wsl`.
     wsl: watch::Receiver<crate::protocol::wsl::WslSnapshot>,
-    keepalive: tokio::time::Interval,
+
     finished: bool,
 }
 
 fn relays_event(listing: &RelayListing) -> Event {
     Event::default()
         .event(RELAYS_EVENT)
-        .json_data(listing)
+        .json_data(listing.public_progress())
         .expect("Relay listings always serialize")
+}
+
+fn interactive_event(active: u32) -> Event {
+    Event::default()
+        .event(crate::protocol::interactive_pairing::INTERACTIVE_BUSY_EVENT)
+        .json_data(active != 0)
+        .expect("a boolean serializes")
 }
 
 fn invite_standing_event(standing: &crate::protocol::InviteStanding) -> Event {
@@ -3993,6 +4022,7 @@ fn event_stream(
     ServingEvents {
         mut listener,
         mut direct_addresses,
+        mut interactive,
         mut invite,
         mut offers,
         remotes,
@@ -4004,7 +4034,6 @@ fn event_stream(
         mut updates,
         mut wsl,
     }: OnboardingAndUpdates,
-    keepalive_interval: Duration,
 ) -> impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> {
     // Every connecting client receives the effective-settings snapshot before
     // any other protocol event; later replacements re-push through the watch.
@@ -4029,19 +4058,10 @@ fn event_stream(
         .borrow_and_update()
         .active_direct_addresses();
     let initial_direct_addresses = serving_direct_addresses_event(&pushed_direct_addresses);
-    // How its latest Invite stands too, for a Client that comes back to one it
-    // was showing to hear what became of it while it was away.
-    let invite_standing = {
-        let standing = invite.borrow_and_update();
-        (standing.serial > 0).then(|| invite_standing_event(&standing))
-    };
-    // The offers to pair back it holds and has made follow where there are
-    // any, and then each change of them: a Client takes hearing nothing, as it
-    // connects, to mean none stand.
-    let offering = {
-        let offers = offers.borrow_and_update();
-        (!offers.held.is_empty() || !offers.made.is_empty()).then(|| offers_event(&offers))
-    };
+    // Empty readings replace anything a previous attachment held.
+    let invite_standing = invite_standing_event(&invite.borrow_and_update());
+    let offering = offers_event(&offers.borrow_and_update());
+    let busy = interactive_event(*interactive.borrow_and_update());
     // Whether the Server has been onboarded comes last, and then each change
     // of it. A Client read it in its health before the stream opened, so
     // another Client may have marked the Server between the two: what the
@@ -4094,12 +4114,7 @@ fn event_stream(
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(initial_direct_addresses)
     }))
-    .chain(stream::iter(
-        invite_standing.map(Ok::<_, std::convert::Infallible>),
-    ))
-    .chain(stream::iter(
-        offering.map(Ok::<_, std::convert::Infallible>),
-    ))
+    .chain(stream::iter([Ok(invite_standing), Ok(offering), Ok(busy)]))
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(onboarding)
     }))
@@ -4123,6 +4138,7 @@ fn event_stream(
         listener,
         direct_addresses,
         pushed_direct_addresses,
+        interactive,
         invite,
         offers,
         onboarded,
@@ -4142,10 +4158,6 @@ fn event_stream(
             wsl.mark_unchanged();
             wsl
         },
-        keepalive: tokio::time::interval_at(
-            Instant::now() + keepalive_interval,
-            keepalive_interval,
-        ),
         finished: false,
     };
     let updates = stream::unfold(state, |mut state| async move {
@@ -4209,6 +4221,12 @@ fn event_stream(
                     }
                     let event = offers_event(&state.offers.borrow_and_update());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.interactive.changed(), if state.interactive.has_changed().is_ok() => {
+                    if changed.is_ok() {
+                        let event = interactive_event(*state.interactive.borrow_and_update());
+                        return Some((Ok(event), state));
+                    }
                 }
                 changed = state.invite.changed() => {
                     if changed.is_err() {
@@ -4299,12 +4317,6 @@ fn event_stream(
                         .expect("WSL snapshot always serializes");
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
-                _ = state.keepalive.tick() => return Some((
-                    Ok::<_, std::convert::Infallible>(
-                        Event::default().comment("keep-alive"),
-                    ),
-                    state,
-                )),
             }
         }
     });
@@ -8192,6 +8204,7 @@ mod tests {
             ServingEvents {
                 listener: listener.subscribe(),
                 direct_addresses: direct_addresses.subscribe(),
+                interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes,
@@ -8203,7 +8216,6 @@ mod tests {
                 updates: updates.subscribe(),
                 wsl: watch::channel(test_wsl_snapshot()).1,
             },
-            Duration::from_secs(60),
         );
         pin_mut!(stream);
         let mut next = async || {
@@ -8218,7 +8230,7 @@ mod tests {
         // addresses, onboarded: with no key made, the Remotes follow at once,
         // and then the Peers and how the identity key stands.
         let mut connect = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..13 {
             connect.push(next().await);
         }
         assert!(
@@ -8232,15 +8244,15 @@ mod tests {
             "connect burst emits initial direct addresses: {connect:?}"
         );
         assert!(
-            names(&connect[7], crate::protocol::REMOTES_EVENT),
+            names(&connect[10], crate::protocol::REMOTES_EVENT),
             "{connect:?}"
         );
         assert!(
-            names(&connect[8], crate::protocol::PEERS_EVENT),
+            names(&connect[11], crate::protocol::PEERS_EVENT),
             "{connect:?}"
         );
         assert!(
-            names(&connect[9], crate::protocol::IDENTITY_STANDING_EVENT),
+            names(&connect[12], crate::protocol::IDENTITY_STANDING_EVENT),
             "{connect:?}"
         );
 
@@ -8358,6 +8370,7 @@ mod tests {
             ServingEvents {
                 listener: listener.subscribe(),
                 direct_addresses: direct_addresses.subscribe(),
+                interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
@@ -8369,7 +8382,6 @@ mod tests {
                 updates: updates.subscribe(),
                 wsl: watch::channel(test_wsl_snapshot()).1,
             },
-            Duration::from_secs(60),
         );
         let second = event_stream(
             shutdown.subscribe(),
@@ -8379,6 +8391,7 @@ mod tests {
             ServingEvents {
                 listener: listener.subscribe(),
                 direct_addresses: direct_addresses.subscribe(),
+                interactive: watch::channel(0).1,
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
@@ -8390,7 +8403,6 @@ mod tests {
                 updates: updates.subscribe(),
                 wsl: watch::channel(test_wsl_snapshot()).1,
             },
-            Duration::from_secs(60),
         );
         pin_mut!(first);
         pin_mut!(second);
@@ -8410,6 +8422,9 @@ mod tests {
             first.next().await.is_some(),
             "first direct addresses snapshot arrives"
         );
+        for _ in 0..3 {
+            assert!(first.next().await.is_some());
+        }
         assert!(
             first.next().await.is_some(),
             "whether the Server has been onboarded arrives first"
@@ -8445,6 +8460,9 @@ mod tests {
             second.next().await.is_some(),
             "second direct addresses snapshot arrives"
         );
+        for _ in 0..3 {
+            assert!(second.next().await.is_some());
+        }
         assert!(
             second.next().await.is_some(),
             "whether the Server has been onboarded arrives second"

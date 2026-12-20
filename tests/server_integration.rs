@@ -6530,7 +6530,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
     // events, in their order, and — anywhere among them — the one Workspace
     // listing the Session catalog's snapshot carries.
     let mut told = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..13 {
         told.push(
             timeout(PROGRESS_DEADLINE, client.next())
                 .await
@@ -6555,6 +6555,9 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::Relays(_),
                 ManagedEvent::ServingListener(ListenerState::Off),
                 ManagedEvent::ServingDirectAddresses(direct_addresses),
+                ManagedEvent::InviteStanding(invite),
+                ManagedEvent::PairBack(offers),
+                ManagedEvent::InteractiveBusy(false),
                 ManagedEvent::Onboarded(true),
                 ManagedEvent::Remotes(remotes),
                 ManagedEvent::Peers(peers),
@@ -6562,7 +6565,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
                     backing: IdentityBacking::None,
                     ..
                 }),
-            ] if direct_addresses.is_empty() && remotes.is_empty() && peers.is_empty()
+            ] if invite.serial == 0 && offers.held.is_empty() && offers.made.is_empty() && direct_addresses.is_empty() && remotes.is_empty() && peers.is_empty()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
          Serving listener stands, its current direct addresses, whether it has been onboarded, \
@@ -6631,7 +6634,18 @@ async fn sse_keepalive_comments_are_periodic_and_event_neutral() {
     );
     assert!(text.contains("event: settings_snapshot\n"));
     assert!(text.contains("event: model_catalog\n"));
-    assert!(!text.contains("id:"));
+    let mut sequence = 0;
+    for frame in text.split("\n\n").filter(|frame| !frame.is_empty()) {
+        let id = frame.lines().find_map(|line| line.strip_prefix("id: "));
+        if frame.starts_with(':') {
+            assert_eq!(id, None, "comments never consume a sequence number");
+        } else {
+            sequence += 1;
+            let expected = format!("{}/{sequence}", descriptor.identity.instance_id);
+            assert_eq!(id, Some(expected.as_str()));
+        }
+    }
+    assert!(sequence > 0);
 
     server.shutdown().await.expect("shut down server");
 }
