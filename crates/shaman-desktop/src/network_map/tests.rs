@@ -8970,12 +8970,12 @@ fn handoff_emphasis_expires_on_timer_and_clears_on_selection_change_and_connecti
         rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some(),
         "handoff promotion must show the emphasis banner"
     );
-    rt.frame(emphasis_duration.as_secs_f32() * 0.4);
+    rt.frame(emphasis_duration.as_secs_f64() * 0.4);
     assert!(
         rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_some(),
         "emphasis banner should still be visible mid-duration"
     );
-    rt.frame(emphasis_duration.as_secs_f32() * 0.7);
+    rt.frame(emphasis_duration.as_secs_f64() * 0.7);
     assert!(
         rt.find(MAP_HANDOFF_EMPHASIS_KEY).is_none(),
         "emphasis banner must expire and clear after its configured Timings duration"

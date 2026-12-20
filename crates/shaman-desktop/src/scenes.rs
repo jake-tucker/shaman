@@ -8270,6 +8270,8 @@ fn pose_network_map_tailscale_exit_node(w: &mut Window) {
             route_kind: TailscaleRouteKind::ExitNode,
             peer_carrier: TailscalePeerCarrier::PeerRelay,
         },
+    );
+}
 
 pub(crate) fn pose_network_map_crowded(
     w: &mut Window,

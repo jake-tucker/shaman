@@ -29,13 +29,9 @@ use super::model::{
     AttributedRelationship, DiscoveredMachineNode, DiscoveryGroupNode, DiscoveryLabelSource,
     EvidenceStanding, IncomingPairing, MIN_ZOOM_SCALE, MachineDiscoveryAssociation, MachineNode,
     MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
-    EvidenceStanding, IncomingPairing, MIN_ZOOM_SCALE, MachineDiscoveryAssociation, MachineNode,
-    MapFilter, MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow,
     OutgoingPairing, RemoteConnectionDetailState, SourceFilter, THIS_MACHINE_NODE_ID,
     TransportFilter, connection_edge_label, short_fingerprint, spoken_backup_label,
     spoken_connection_label, spoken_incoming_label, spoken_machine_label, spoken_outgoing_label,
-    short_fingerprint, spoken_backup_label, spoken_connection_label, spoken_incoming_label,
-    spoken_machine_label, spoken_outgoing_label,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
