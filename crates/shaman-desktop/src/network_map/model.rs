@@ -31,13 +31,14 @@ use shaman_client_model::{
     network_topology::{disclosed_edge_label, disclosed_stale_edge_label},
 };
 use shaman_protocol::{
-    BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnection,
-    DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, LiveConnectionRecord,
-    LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerCapability,
-    PeerGrant, RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
-    RemoteDiagnosticReason, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
-    ServingPathKind, SessionTimestamp, TrafficRateReading, TrafficRateSampler, Way,
+    BackupEvidence, ConnectionDirection, ConnectionWorkState, DEFAULT_TAILSCALE_SAMPLE_TTL,
+    DisclosedConnection, DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection,
+    LiveConnectionRecord, LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind,
+    LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer,
+    PeerActivePath, PeerCapability, PeerGrant, RedactedHistoryEntry, Remote, RemoteAttemptDetail,
+    RemoteConnectivitySnapshot, RemoteDiagnosticReason, RemoteNetworkTopologySnapshot,
+    RemoteStatus, ReporterCoverage, ServingPathKind, SessionTimestamp, TailscaleStatusStanding,
+    TrafficRateReading, TrafficRateSampler, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -888,6 +889,9 @@ pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) remote_topology: &'a RemoteNetworkTopologySnapshot,
     pub(crate) traffic_sampler: &'a TrafficRateSampler,
     pub(crate) check_standings: &'a HashMap<String, ExplicitCheckStanding>,
+    pub(crate) tailscale_enabled: bool,
+    pub(crate) tailscale_status: TailscaleStatusStanding,
+    pub(crate) tailscale_sample_age_ms: Option<u64>,
 }
 
 /// Coherent local snapshot of this machine's pairings, read passively from existing state.
@@ -898,6 +902,10 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) evidence: EvidenceStanding,
     pub(crate) connectivity_stream_stale: bool,
     pub(crate) connection_traffic: HashMap<String, TrafficRateReading>,
+    /// Passive standing of local Tailscale status collection (`#1288`).
+    pub(crate) tailscale_status: TailscaleStatusStanding,
+    /// Elapsed age in milliseconds of the last accepted Tailscale status sample (`#1288`).
+    pub(crate) tailscale_sample_age_ms: Option<u64>,
     pub(crate) discovery_standing: LocalDiscoveryStanding,
     pub(crate) discovery_browse_generation: u64,
     pub(crate) discovery_correlation_support: LocalDiscoveryPlatformSupport,
@@ -949,6 +957,24 @@ impl NetworkMapSnapshot {
         let passive_loaded = evidence.passive_loaded;
         let connectivity_elapsed_ms = evidence.connectivity_elapsed_ms;
         let connectivity_stream_stale = evidence.connectivity_stream_stale;
+        let tailscale_ttl_ms = DEFAULT_TAILSCALE_SAMPLE_TTL.as_millis() as u64;
+        let tailscale_sample_age_ms = evidence
+            .tailscale_sample_age_ms
+            .map(|ms| ms.saturating_add(connectivity_elapsed_ms));
+        let tailscale_sample_expired =
+            tailscale_sample_age_ms.is_some_and(|ms| ms > tailscale_ttl_ms);
+        let effective_tailscale_status = if !evidence.tailscale_enabled {
+            TailscaleStatusStanding::Disabled
+        } else if connectivity_stream_stale
+            || (evidence.tailscale_status == TailscaleStatusStanding::Available
+                && tailscale_sample_expired)
+        {
+            TailscaleStatusStanding::Stale
+        } else {
+            evidence.tailscale_status
+        };
+        let allow_tailscale_match =
+            effective_tailscale_status == TailscaleStatusStanding::Available;
         let mut by_fp: BTreeMap<String, (Vec<&Remote>, Vec<&Peer>)> = BTreeMap::new();
         for remote in remotes {
             by_fp
@@ -990,7 +1016,14 @@ impl NetworkMapSnapshot {
                             && c.remote_alias.as_deref() == Some(remote.name.as_str())
                     })
                     .cloned()
-                    .map(|c| advance_connection_ages(c, connectivity_elapsed_ms))
+                    .map(|c| {
+                        advance_connection_ages(
+                            c,
+                            connectivity_elapsed_ms,
+                            allow_tailscale_match,
+                            tailscale_ttl_ms,
+                        )
+                    })
                     .collect();
                 let passive = passive_connectivity.get(&remote.name);
                 let connectivity =
@@ -1063,7 +1096,14 @@ impl NetworkMapSnapshot {
                             && c.peer_id.as_deref() == Some(peer.id.as_str())
                     })
                     .cloned()
-                    .map(|c| advance_connection_ages(c, connectivity_elapsed_ms))
+                    .map(|c| {
+                        advance_connection_ages(
+                            c,
+                            connectivity_elapsed_ms,
+                            allow_tailscale_match,
+                            tailscale_ttl_ms,
+                        )
+                    })
                     .collect();
                 let connectivity = incoming_connectivity(peer, &connections);
                 let access = access_from_grant(peer.grant.grant());
@@ -1148,6 +1188,12 @@ impl NetworkMapSnapshot {
             evidence: evidence.standing,
             connectivity_stream_stale,
             connection_traffic,
+            tailscale_status: effective_tailscale_status,
+            tailscale_sample_age_ms: if allow_tailscale_match {
+                tailscale_sample_age_ms
+            } else {
+                None
+            },
             discovery_standing: evidence.local_discovery.standing,
             discovery_browse_generation: evidence.local_discovery.browse_generation,
             discovery_correlation_support: evidence.local_discovery.correlation_support,
@@ -4222,6 +4268,13 @@ fn relay_edge_leg_labels(
     };
     let mut local_parts = vec![local_leg, prefix.clone()];
     if !is_backup {
+        if let Some(ts_match) = conn
+            .primary
+            .as_ref()
+            .and_then(|p| p.tailscale_match.as_ref())
+        {
+            local_parts.push(ts_match.tag_label().to_owned());
+        }
         local_parts.push(conn.work_state.label().to_owned());
         if paused {
             local_parts.push("Paused".to_owned());
@@ -4234,31 +4287,53 @@ fn relay_edge_leg_labels(
 fn advance_connection_ages(
     mut conn: LiveConnectionRecord,
     elapsed_ms: u64,
+    allow_tailscale_match: bool,
+    tailscale_ttl_ms: u64,
 ) -> LiveConnectionRecord {
-    if elapsed_ms == 0 {
-        return conn;
-    }
     if let Some(primary) = &mut conn.primary {
-        if let Some(age) = &mut primary.last_response_age_ms {
-            *age = age.saturating_add(elapsed_ms);
+        if elapsed_ms > 0 {
+            if let Some(age) = &mut primary.last_response_age_ms {
+                *age = age.saturating_add(elapsed_ms);
+            }
+            primary.latency.advance_age_ms(elapsed_ms);
         }
-        primary.latency.advance_age_ms(elapsed_ms);
+        if !allow_tailscale_match {
+            primary.tailscale_match = None;
+        } else if let Some(ts_match) = &mut primary.tailscale_match {
+            if elapsed_ms > 0 {
+                ts_match.advance_age_ms(elapsed_ms);
+            }
+            if ts_match.sample_age_ms > tailscale_ttl_ms {
+                primary.tailscale_match = None;
+            }
+        }
     }
-    for backup in &mut conn.backups {
-        if let Some(age) = &mut backup.last_validation_age_ms {
-            *age = age.saturating_add(elapsed_ms);
+    if elapsed_ms > 0 {
+        for backup in &mut conn.backups {
+            if let Some(age) = &mut backup.last_validation_age_ms {
+                *age = age.saturating_add(elapsed_ms);
+            }
+            backup.latency.advance_age_ms(elapsed_ms);
         }
-        backup.latency.advance_age_ms(elapsed_ms);
     }
     conn
 }
 
 pub(crate) fn connection_edge_label(conn: &LiveConnectionRecord, paused: bool) -> String {
-    let mut parts = vec![
-        format!("{} {}", conn.direction.arrow(), conn.primary_label()),
-        conn.work_state.label().to_owned(),
-        conn.backup_summary_label(),
-    ];
+    let mut parts = vec![format!(
+        "{} {}",
+        conn.direction.arrow(),
+        conn.primary_label()
+    )];
+    if let Some(ts_match) = conn
+        .primary
+        .as_ref()
+        .and_then(|p| p.tailscale_match.as_ref())
+    {
+        parts.push(ts_match.tag_label().to_owned());
+    }
+    parts.push(conn.work_state.label().to_owned());
+    parts.push(conn.backup_summary_label());
     if !conn.subscriptions.is_empty() {
         let count = conn.subscriptions.len();
         parts.push(if count == 1 {

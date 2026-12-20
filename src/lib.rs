@@ -52,6 +52,7 @@ mod sidekick;
 mod skill_catalog;
 pub mod source_control;
 mod storage;
+pub mod tailscale;
 pub mod updater;
 pub mod visual_preview;
 pub mod wsl;

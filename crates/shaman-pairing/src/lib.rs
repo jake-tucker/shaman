@@ -311,9 +311,61 @@ pub const SERVING_IDENTITY_NAME: &str = "shaman-server";
 /// A byte stream a Pairing connection runs over, whatever carries it: the
 /// pinned-key TLS runs over it on both sides, and the Pairing's HTTP inside
 /// that.
-pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any + 'static {}
 
-impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> ByteStream for T {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any + 'static> ByteStream for T {}
+
+/// Wrapper carrying the actual connected remote `SocketAddr` observed on an
+/// unproxied live TCP socket, so passive Tailscale correlation reads the live
+/// socket peer address rather than a saved way or hostname (`#1288`).
+pub struct ObservedSocketStream<S> {
+    inner: S,
+    remote_addr: std::net::SocketAddr,
+}
+
+impl<S> ObservedSocketStream<S> {
+    pub fn new(inner: S, remote_addr: std::net::SocketAddr) -> Self {
+        Self { inner, remote_addr }
+    }
+
+    pub fn remote_addr(&self) -> std::net::SocketAddr {
+        self.remote_addr
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ObservedSocketStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedSocketStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// This Server's Relays, as they are given to Serving once the Server has
 /// them.

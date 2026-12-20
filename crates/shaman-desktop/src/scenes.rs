@@ -2787,6 +2787,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-remote-handoff", |w| {
         pose_network_map_remote_handoff(w);
     }),
+    ("network-map-tailscale-match", |w| {
+        pose_network_map_tailscale_match(w);
+    }),
+    ("network-map-tailscale-denied", |w| {
+        pose_network_map_tailscale_denied(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6702,6 +6708,7 @@ fn pose_network_map_connections(
                         bytes_received: 250_000,
                         sampled_at_ms: 1_000,
                     }),
+                    tailscale_match: None,
                 }),
                 backups: vec![
                     BackupPathObservation {
@@ -6813,6 +6820,7 @@ fn pose_network_map_connections(
                         bytes_received: 12_000,
                         sampled_at_ms: 1_000,
                     }),
+                    tailscale_match: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -6826,6 +6834,7 @@ fn pose_network_map_connections(
         ],
         remotes: Vec::new(),
         incoming_history: Vec::new(),
+        ..Default::default()
     });
     w.panes.lend_aside_whatever_the_room();
     let selection = if select_connection {
@@ -6911,6 +6920,7 @@ fn pose_network_map_handoff(w: &mut Window) {
                         eligible_sent_packets: 0,
                     },
                     traffic_counters: None,
+                    tailscale_match: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -6945,6 +6955,7 @@ fn pose_network_map_handoff(w: &mut Window) {
         ],
         remotes: Vec::new(),
         incoming_history: Vec::new(),
+        ..Default::default()
     });
     w.panes.lend_aside_whatever_the_room();
     w.pose_network_map(
@@ -7016,6 +7027,7 @@ fn pose_network_map_connection_ended(w: &mut Window) {
         ],
         remotes: Vec::new(),
         incoming_history: Vec::new(),
+        ..Default::default()
     });
 }
 
@@ -7094,6 +7106,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
             ..RemoteConnectivitySnapshot::default()
         }],
         incoming_history: Vec::new(),
+        ..Default::default()
     });
     w.panes.lend_aside_whatever_the_room();
     w.pose_network_map(
@@ -7186,6 +7199,7 @@ fn pose_network_map_remote_topology(
         }],
         remotes: Vec::new(),
         incoming_history: Vec::new(),
+        ..Default::default()
     });
     w.panes.lend_aside_whatever_the_room();
     w.pose_network_map(
@@ -7297,6 +7311,7 @@ fn pose_network_map_recent_changes(w: &mut Window) {
                     latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                     loss: shaman_protocol::PathLossReading::Unavailable,
                     traffic_counters: None,
+                    tailscale_match: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -7400,6 +7415,7 @@ fn pose_network_map_recent_changes(w: &mut Window) {
             ..RemoteConnectivitySnapshot::default()
         }],
         incoming_history: Vec::new(),
+        ..Default::default()
     });
     w.network_map.pose_recent_changes(true, Some(5));
 }
@@ -7586,4 +7602,127 @@ fn pose_network_map_evidence_inspector(w: &mut Window, revealed: bool) {
     });
 
     w.network_map.pose_network_details_revealed(revealed);
+}
+
+fn pose_network_map_tailscale_match(w: &mut Window) {
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance, RelayLegCarrier,
+        ServingPathKind, TailscaleAddressMatch, TailscaleStatusStanding,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
+    let mut direct_primary = PathInstance::new("path-out-ts-1", ServingPathKind::DirectQuic);
+    direct_primary.last_response_age_ms = Some(1_200);
+    direct_primary.tailscale_match = Some(TailscaleAddressMatch {
+        sample_age_ms: 3_000,
+        relay_local_leg_only: false,
+    });
+    let mut relay_primary = PathInstance::new("path-out-ts-2", ServingPathKind::RelayQuic);
+    relay_primary.this_device_carrier = Some(RelayLegCarrier::Udp);
+    relay_primary.last_response_age_ms = Some(2_400);
+    relay_primary.tailscale_match = Some(TailscaleAddressMatch {
+        sample_age_ms: 3_000,
+        relay_local_leg_only: true,
+    });
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
+        revision: 30,
+        connections: vec![
+            LiveConnectionRecord {
+                connection_id: "conn-out-ts-direct".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(direct_primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            },
+            LiveConnectionRecord {
+                connection_id: "conn-out-ts-relay".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(relay_primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::Idle,
+                subscriptions: Vec::new(),
+                missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+            },
+        ],
+        tailscale_status: TailscaleStatusStanding::Available,
+        tailscale_sample_age_ms: Some(3_000),
+        ..Default::default()
+    });
+    let snap = w.network_map.snapshot().clone();
+    if let Some(map) = w
+        .network_map
+        .window_mut(&crate::network_map::MapTarget::InPlace)
+    {
+        map.select(
+            crate::network_map::model::MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "conn-out-ts-direct".to_owned(),
+            },
+            &snap,
+        );
+    }
+}
+
+fn pose_network_map_tailscale_denied(w: &mut Window) {
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        LocalConnectivitySnapshot, PathInstance, ServingPathKind, TailscaleStatusStanding,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
+    let mut direct_primary = PathInstance::new("path-out-denied-1", ServingPathKind::DirectQuic);
+    direct_primary.last_response_age_ms = Some(900);
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
+        revision: 31,
+        connections: vec![LiveConnectionRecord {
+            connection_id: "conn-out-denied".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: STUDIO_FP.to_owned(),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: Some(direct_primary),
+            backups: Vec::new(),
+            backup_evidence: BackupEvidence::Complete,
+            work_state: ConnectionWorkState::CarryingWork,
+            subscriptions: Vec::new(),
+            missing_evidence: Vec::new(),
+        }],
+        tailscale_status: TailscaleStatusStanding::Denied,
+        tailscale_sample_age_ms: None,
+        ..Default::default()
+    });
+    let snap = w.network_map.snapshot().clone();
+    if let Some(map) = w
+        .network_map
+        .window_mut(&crate::network_map::MapTarget::InPlace)
+    {
+        map.select(
+            crate::network_map::model::MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: "conn-out-denied".to_owned(),
+            },
+            &snap,
+        );
+    }
 }

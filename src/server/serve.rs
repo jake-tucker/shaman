@@ -92,8 +92,18 @@ fn assemble_local_connectivity_snapshot(
         .as_millis()
         .min(u128::from(u64::MAX))
         .max(1) as u64;
-    let mut connections = state.serving.redeemer().live_outgoing_connections();
-    connections.extend(state.serving.live_incoming_connections());
+    let mut connections_with_sockets = state
+        .serving
+        .redeemer()
+        .live_outgoing_connections_with_sockets();
+    connections_with_sockets.extend(state.serving.live_incoming_connections_with_sockets());
+    let (tailscale_status, tailscale_sample_age_ms) = state
+        .tailscale
+        .correlate_connections(&mut connections_with_sockets);
+    let mut connections: Vec<_> = connections_with_sockets
+        .into_iter()
+        .map(|(conn, _)| conn)
+        .collect();
     for conn in &mut connections {
         if let Some(primary) = &mut conn.primary
             && let Some(counters) = &mut primary.traffic_counters
@@ -110,16 +120,18 @@ fn assemble_local_connectivity_snapshot(
         connections,
         remotes,
         incoming_history,
+        tailscale_status,
+        tailscale_sample_age_ms,
     }
 }
 
-/// Reuses the shared revision for unchanged structural `(out_seq, in_seq)`
+/// Reuses the shared revision for unchanged structural `(out_seq, in_seq, ts_seq)`
 /// while ALWAYS rebuilding live connection ages and backup readiness from
 /// current transport timestamps so real responses, body frames, and backup
 /// revalidations since the last structural change are never hidden (`#1280`).
 fn shared_local_connectivity_snapshot(
     state: &AppState,
-    seq_pair: (u64, u64),
+    seq_triple: (u64, u64, u64),
 ) -> LocalConnectivitySnapshot {
     let revision = {
         let mut cache = state
@@ -127,7 +139,7 @@ fn shared_local_connectivity_snapshot(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.as_ref()
-            && entry.seq_pair == seq_pair
+            && entry.seq_triple == seq_triple
         {
             entry.revision
         } else {
@@ -136,7 +148,7 @@ fn shared_local_connectivity_snapshot(
                 .local_connectivity_latest_revision
                 .fetch_max(next, Ordering::AcqRel);
             *cache = Some(super::CachedConnectivityRevision {
-                seq_pair,
+                seq_triple,
                 revision: next,
             });
             next
@@ -150,10 +162,12 @@ struct ConnectivityEventStreamState {
     last_revision: u64,
     last_out: u64,
     last_in: u64,
+    last_ts: u64,
     heartbeat: tokio::time::Interval,
     state: AppState,
     outgoing_changes: tokio::sync::watch::Receiver<u64>,
     incoming_changes: tokio::sync::watch::Receiver<u64>,
+    tailscale_changes: tokio::sync::watch::Receiver<u64>,
     shutdown: tokio::sync::watch::Receiver<Option<super::ServerShutdown>>,
 }
 
@@ -169,9 +183,10 @@ async fn local_connectivity_snapshot(
     }
     let out_seq = *state.serving.redeemer().connectivity_changes().borrow();
     let in_seq = *state.serving.incoming_connectivity_changes().borrow();
+    let ts_seq = *state.tailscale.subscribe().borrow();
     Json(shared_local_connectivity_snapshot(
         &state,
-        (out_seq, in_seq),
+        (out_seq, in_seq, ts_seq),
     ))
     .into_response()
 }
@@ -179,8 +194,9 @@ async fn local_connectivity_snapshot(
 /// Authenticated loopback SSE stream publishing an initial coherent
 /// [`LocalConnectivitySnapshot`] followed by revisioned updates whenever any
 /// outgoing or incoming connection establishes, changes path, drains,
-/// binds/unbinds a subscription, invalidates on wake/roam, or closes, plus a
-/// local delivery heartbeat every 10 s (`#1278`, `#1280`).
+/// binds/unbinds a subscription, invalidates on wake/roam, or closes, or when
+/// passive Tailscale status standing changes, plus a local delivery heartbeat
+/// every 10 s (`#1278`, `#1280`, `#1288`).
 ///
 /// Uses bounded coalescing (`watch`) so slow viewers coalesce safely to the
 /// latest coherent snapshot (resnapshotting when multiple updates coalesce)
@@ -194,11 +210,13 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
     };
     let mut outgoing_changes = state.serving.redeemer().connectivity_changes();
     let mut incoming_changes = state.serving.incoming_connectivity_changes();
+    let mut tailscale_changes = state.tailscale.subscribe();
     // Mark current values seen before building the initial snapshot so changes
     // racing with snapshot assembly are not missed.
     let initial_out = *outgoing_changes.borrow_and_update();
     let initial_in = *incoming_changes.borrow_and_update();
-    let initial = shared_local_connectivity_snapshot(&state, (initial_out, initial_in));
+    let initial_ts = *tailscale_changes.borrow_and_update();
+    let initial = shared_local_connectivity_snapshot(&state, (initial_out, initial_in, initial_ts));
     let initial_revision = initial.revision;
     let heartbeat_interval = state
         .timings
@@ -215,10 +233,12 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
         last_revision: initial_revision,
         last_out: initial_out,
         last_in: initial_in,
+        last_ts: initial_ts,
         heartbeat,
         state,
         outgoing_changes,
         incoming_changes,
+        tailscale_changes,
         shutdown,
     };
     let stream = futures_util::stream::unfold(stream_state, |mut s| async move {
@@ -235,6 +255,7 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
                 tokio::select! {
                     r = s.outgoing_changes.changed() => r,
                     r = s.incoming_changes.changed() => r,
+                    r = s.tailscale_changes.changed() => r,
                 }
             };
             tokio::select! {
@@ -250,13 +271,19 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
                     }
                     let cur_out = *s.outgoing_changes.borrow_and_update();
                     let cur_in = *s.incoming_changes.borrow_and_update();
+                    let cur_ts = *s.tailscale_changes.borrow_and_update();
                     let coalesced = cur_out
                         .wrapping_sub(s.last_out)
                         .saturating_add(cur_in.wrapping_sub(s.last_in))
+                        .saturating_add(cur_ts.wrapping_sub(s.last_ts))
                         > 1;
                     s.last_out = cur_out;
                     s.last_in = cur_in;
-                    let snapshot = shared_local_connectivity_snapshot(&s.state, (cur_out, cur_in));
+                    s.last_ts = cur_ts;
+                    let snapshot = shared_local_connectivity_snapshot(
+                        &s.state,
+                        (cur_out, cur_in, cur_ts),
+                    );
                     s.last_revision = snapshot.revision;
                     if let Ok(json) = serde_json::to_string(&snapshot) {
                         let event_name = if coalesced {

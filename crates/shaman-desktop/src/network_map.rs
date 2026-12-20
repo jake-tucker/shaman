@@ -131,6 +131,9 @@ impl Default for NetworkMapHost {
                     remote_topology: &empty_remote,
                     traffic_sampler: &empty_sampler,
                     check_standings: &empty_checks,
+                    tailscale_enabled: true,
+                    tailscale_status: shaman_protocol::TailscaleStatusStanding::Unavailable,
+                    tailscale_sample_age_ms: None,
                 },
             ),
             local_group_labels: HashMap::new(),
@@ -619,6 +622,9 @@ impl Window {
                 remote_topology: &self.network_map.remote_topology,
                 traffic_sampler: &self.network_map.traffic_sampler,
                 check_standings: &check_standings,
+                tailscale_enabled: self.model.settings().network_map.tailscale,
+                tailscale_status: self.settings.serving.tailscale_status(),
+                tailscale_sample_age_ms: self.settings.serving.tailscale_sample_age_ms(),
             },
         );
         self.network_map.refresh_snapshot(snapshot);

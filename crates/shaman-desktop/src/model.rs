@@ -830,7 +830,10 @@ impl Window {
         let peers_told = matches!(event, ManagedEvent::Peers(_));
         let map_evidence_changed = matches!(
             event,
-            ManagedEvent::Remotes(_) | ManagedEvent::Peers(_) | ManagedEvent::OwnFingerprint(_)
+            ManagedEvent::Remotes(_)
+                | ManagedEvent::Peers(_)
+                | ManagedEvent::OwnFingerprint(_)
+                | ManagedEvent::SettingsSnapshot(_)
         );
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();

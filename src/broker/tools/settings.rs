@@ -1164,6 +1164,7 @@ mod tests {
                 "broker.subagentInactivityTimeout",
                 "broker.maxDepth",
                 "broker.maxConcurrentSubagents",
+                "networkMap.tailscale",
                 "server.description",
             ],
             "the Serving Settings beside them are left out"

@@ -434,6 +434,35 @@ impl CustomCarrier for DirectH3Carrier {
         })
     }
 
+    fn primary_remote_addr(&self) -> Option<std::net::SocketAddr> {
+        if self.is_closed() {
+            return None;
+        }
+        let path_id = if let Some(paths) = self.conn.paths() {
+            paths.handle.observed.borrow().primary_path_id?
+        } else {
+            noq::PathId::ZERO
+        };
+        let remote = self.conn.quic_connection().path_remote_address(path_id)?;
+        if remote.ip().is_unspecified() {
+            return None;
+        }
+        if let Some(paths) = self.conn.paths() {
+            let snap = paths.handle.observed_paths.borrow().clone();
+            if let Some((_, owner)) = snap.primary
+                && owner.is_relay()
+            {
+                // Packet-relay multipath encapsulates through a local mux
+                // loopback address; never treat a synthetic loopback address
+                // as a Tailscale peer socket (#1288).
+                if remote.ip().is_loopback() {
+                    return None;
+                }
+            }
+        }
+        Some(remote)
+    }
+
     fn reset_measurements(&self) {
         self.conn.quic_connection().reset_all_path_measurements();
     }

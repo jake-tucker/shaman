@@ -102,19 +102,20 @@ pub use connectivity::{
     DEFAULT_LATENCY_HISTORICAL_AFTER, DEFAULT_LOCAL_DISPLAY_TARGET,
     DEFAULT_LOCAL_PERFORMANCE_SAMPLE_INTERVAL, DEFAULT_LOCAL_STREAM_HEARTBEAT_INTERVAL,
     DEFAULT_LOCAL_STREAM_STALE_AFTER, DEFAULT_RECONNECTING_AFTER, DEFAULT_SESSION_REFRESH_AFTER,
-    DEFAULT_UNREACHABLE_AFTER, EMPTY_CONNECTIVITY_HISTORY_MESSAGE, IncomingPeerHistorySnapshot,
-    InterruptionPhase, LISTENER_CLOSED_REMEDY, LOCAL_CONNECTIVITY_CHANGED_EVENT,
-    LOCAL_CONNECTIVITY_HEARTBEAT_EVENT, LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, LiveConnectionRecord,
-    LocalConnectivityHeartbeat, LocalConnectivitySnapshot, LocalDiscoveryAssociation,
-    LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup,
-    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL,
-    MIN_ELIGIBLE_LOSS_PACKETS, MissingConnectionEvidence, PathInstance, PathLatencyReading,
-    PathLossReading, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
-    RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
-    SubscriptionKind, TrafficRateReading, TrafficRateSampler, TransportByteCounters,
-    UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path, format_bytes_per_sec,
-    format_check_age, format_elapsed_age,
+    DEFAULT_TAILSCALE_REFRESH_INTERVAL, DEFAULT_TAILSCALE_SAMPLE_TTL, DEFAULT_UNREACHABLE_AFTER,
+    EMPTY_CONNECTIVITY_HISTORY_MESSAGE, IncomingPeerHistorySnapshot, InterruptionPhase,
+    LISTENER_CLOSED_REMEDY, LOCAL_CONNECTIVITY_CHANGED_EVENT, LOCAL_CONNECTIVITY_HEARTBEAT_EVENT,
+    LOCAL_CONNECTIVITY_SNAPSHOT_EVENT, LiveConnectionRecord, LocalConnectivityHeartbeat,
+    LocalConnectivitySnapshot, LocalDiscoveryAssociation, LocalDiscoveryCorroborationKind,
+    LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind,
+    LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot, LocalDiscoveryStanding,
+    MAX_HISTORY_EVENTS_PER_REMOTE, MAX_HISTORY_EVENTS_TOTAL, MIN_ELIGIBLE_LOSS_PACKETS,
+    MissingConnectionEvidence, PathInstance, PathLatencyReading, PathLossReading, PeerActivePath,
+    RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail, RemoteConnectivitySnapshot,
+    RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind, SubscriptionKind,
+    TailscaleAddressMatch, TailscaleStatusStanding, TrafficRateReading, TrafficRateSampler,
+    TransportByteCounters, UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path,
+    format_bytes_per_sec, format_check_age, format_elapsed_age,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
@@ -4098,6 +4099,28 @@ impl Default for ComposerSettings {
     }
 }
 
+const fn default_network_map_tailscale() -> bool {
+    true
+}
+
+/// Desktop network map settings (`#1288`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct NetworkMapSettings {
+    /// Whether to read local Tailscale status under existing permissions to
+    /// identify when a live socket matches a Tailscale peer (`#1288`).
+    /// Enabled by default on desktop; turning it off stops reads and clears
+    /// derived labels immediately.
+    #[serde(default = "default_network_map_tailscale")]
+    pub tailscale: bool,
+}
+
+impl Default for NetworkMapSettings {
+    fn default() -> Self {
+        Self { tailscale: true }
+    }
+}
+
 /// The effective value of every defined Setting: what a Config Document
 /// pinned where it did, the built-in default everywhere else.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -4119,6 +4142,8 @@ pub struct EffectiveSettings {
     pub workspace: WorkspaceSettings,
     pub provider: ProviderSettings,
     pub serving: ServingSettings,
+    #[serde(default)]
+    pub network_map: NetworkMapSettings,
     #[serde(default)]
     pub server: ServerSettings,
     pub broker: BrokerSettings,
@@ -4512,6 +4537,12 @@ pub enum SettingMutation {
     /// Pins whether this Server advertises private LAN discovery while the
     /// Serving listener is open and Peers are enrolled (ADR-0120, #1176).
     ServingDiscovery {
+        value: Option<bool>,
+    },
+    /// Pins whether desktop reads local Tailscale status under existing
+    /// permissions to identify Tailscale address matches in the network map
+    /// (`#1288`).
+    NetworkMapTailscale {
         value: Option<bool>,
     },
     /// Pins every Forge Host's configuration at once, by the host's name

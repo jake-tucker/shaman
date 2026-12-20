@@ -200,6 +200,8 @@ pub(crate) struct ServingStretch {
     pub(crate) number: u64,
 }
 
+type WakeInvalidationHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct ServingController {
     data_dir: PathBuf,
@@ -229,6 +231,9 @@ pub(crate) struct ServingController {
     /// to the bound UDP socket opened by [`ServingController`].
     packet_endpoint: Arc<StdMutex<Option<PacketEndpoint>>>,
     direct_quic_hook: Arc<StdMutex<Option<Arc<dyn DirectQuicServerHook>>>>,
+    /// Optional callback invoked alongside incoming measurement invalidation on
+    /// wake or network roam (used to invalidate passive Tailscale status; `#1288`).
+    wake_invalidation_hook: Arc<StdMutex<Option<WakeInvalidationHook>>>,
     /// Single injectable live source of the Serving TCP listener's direct
     /// addresses, shared by `/serve`, CLI issuance, pair-back, and staged
     /// Phase 1 consumers.
@@ -1803,6 +1808,7 @@ impl ServingController {
             direct_quic_hook: Arc::new(StdMutex::new(Some(
                 Arc::new(DirectH3ServerHook) as Arc<dyn DirectQuicServerHook>
             ))),
+            wake_invalidation_hook: Arc::default(),
             direct_addresses,
             direct_address_scanner,
             direct_address_refresh_interval,
@@ -2186,10 +2192,36 @@ impl ServingController {
         self.peers.live_connections()
     }
 
+    pub(crate) fn live_incoming_connections_with_sockets(
+        &self,
+    ) -> Vec<(
+        crate::protocol::LiveConnectionRecord,
+        Option<std::net::SocketAddr>,
+    )> {
+        self.peers.live_connections_with_sockets()
+    }
+
     /// Withdraws current measurements across live incoming connections on
-    /// system wake or network roam (`#1252`, `#1282`).
+    /// system wake or network roam (`#1252`, `#1282`), and notifies any
+    /// registered wake invalidation hook (such as passive Tailscale status,
+    /// `#1288`).
     pub(crate) fn invalidate_incoming_measurements(&self) {
         self.peers.invalidate_measurements();
+        let hook = self
+            .wake_invalidation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn set_wake_invalidation_hook(&self, hook: Option<WakeInvalidationHook>) {
+        *self
+            .wake_invalidation_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     pub(crate) fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {
@@ -5024,15 +5056,15 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
-    let path_kind = match &stream.from {
-        ArrivedFrom::Direct(_) => crate::protocol::ServingPathKind::DirectTcp,
-        ArrivedFrom::Wsl { .. } => crate::protocol::ServingPathKind::DirectWsl,
-        ArrivedFrom::Relay(_) => crate::protocol::ServingPathKind::RelayHttp2WebSocket,
+    let (path_kind, remote_addr) = match &stream.from {
+        ArrivedFrom::Direct(addr) => (crate::protocol::ServingPathKind::DirectTcp, Some(*addr)),
+        ArrivedFrom::Wsl { .. } => (crate::protocol::ServingPathKind::DirectWsl, None),
+        ArrivedFrom::Relay(_) => (crate::protocol::ServingPathKind::RelayHttp2WebSocket, None),
     };
     let revocation = Arc::clone(&stream.connection_revocation);
     let connected = connection
         .peer_pin
-        .map(|pin| peers.connected_on(pin, path_kind));
+        .map(|pin| peers.connected_on_socket(pin, path_kind, remote_addr));
     let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
     let draining_handle = connected
         .as_ref()

@@ -89,6 +89,7 @@ pub mod keys {
     pub const SERVING_RELAYS: &str = "serving.relays";
     pub const SERVING_HOSTNAMES: &str = "serving.hostnames";
     pub const SERVING_DISCOVERY: &str = "serving.discovery";
+    pub const NETWORK_MAP_TAILSCALE: &str = "networkMap.tailscale";
     pub const SERVER_DESCRIPTION: &str = "server.description";
     pub const BROKER_ENABLED: &str = "broker.enabled";
     pub const BROKER_CROSS_WORKSPACE_SUBAGENTS: &str = "broker.crossWorkspaceSubagents";
@@ -1344,6 +1345,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         },
         SettingMutation::ServingDiscovery { .. } => SettingMutation::ServingDiscovery {
             value: Some(settings.serving.discovery),
+        },
+        SettingMutation::NetworkMapTailscale { .. } => SettingMutation::NetworkMapTailscale {
+            value: Some(settings.network_map.tailscale),
         },
         SettingMutation::ForgeHosts { .. } => SettingMutation::ForgeHosts {
             value: Some(settings.forge.hosts.clone()),
@@ -2932,6 +2936,29 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         reset: SettingMutation::ServingDiscovery { value: None },
     },
     SettingDescriptor {
+        key: NETWORK_MAP_TAILSCALE,
+        label: "Tailscale address matching",
+        description: "Whether to read local Tailscale status under existing permissions to identify when a live socket matches a Tailscale peer in the network map; turning this off stops reads and clears derived labels",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::DESKTOP,
+        sidekick: SidekickAccess::ReadOnly {
+            why: "reading local Tailscale status is a privacy choice that only the user changes",
+        },
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::NetworkMapTailscale { value: Some(true) },
+            },
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::NetworkMapTailscale { value: Some(false) },
+            },
+        ]),
+        reset: SettingMutation::NetworkMapTailscale { value: None },
+    },
+    SettingDescriptor {
         key: FORGE_HOSTS,
         label: "Forge hosts",
         description: "The GitHub hosts this server reaches, each by its name: whether it is on, the account gh is asked for, and the SSH aliases a remote names it by. Tokens are never kept here",
@@ -3621,6 +3648,7 @@ mod tests {
                 keys::SERVING_RELAYS,
                 keys::SERVING_HOSTNAMES,
                 keys::SERVING_DISCOVERY,
+                keys::NETWORK_MAP_TAILSCALE,
                 keys::SERVER_DESCRIPTION,
             ]
         );

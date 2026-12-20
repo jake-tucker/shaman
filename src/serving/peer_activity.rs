@@ -46,6 +46,9 @@ struct LiveIncomingConnection {
     route_instance: Option<u64>,
     kind: ServingPathKind,
     this_device_carrier: Option<RelayLegCarrier>,
+    /// Actual live remote `SocketAddr` observed on this incoming connection's
+    /// current outer socket (`None` for WSL or synthetic/unknown sockets; `#1288`).
+    remote_addr: Option<std::net::SocketAddr>,
     backups: Vec<IncomingBackupPath>,
     backup_evidence: BackupEvidence,
     last_response_at: std::time::Instant,
@@ -146,6 +149,7 @@ impl LiveIncomingConnection {
                 latency: primary_latency,
                 loss: primary_loss,
                 traffic_counters: primary_traffic_counters,
+                tailscale_match: None,
             })
         };
         let backups = self
@@ -503,6 +507,11 @@ impl PeerConnection {
                     conn.invalidated_at = Some(std::time::Instant::now());
                     resetter_to_call = conn.perf_resetter.clone();
                 }
+                if conn.kind != kind || conn.route_instance != route_instance {
+                    // Invalidate pre-handoff socket address so stale Tailscale
+                    // correlation never carries across a path handoff (#1288).
+                    conn.remote_addr = None;
+                }
                 conn.kind = kind;
                 conn.this_device_carrier = local;
                 conn.route_instance = route_instance;
@@ -639,6 +648,22 @@ impl PeerRecords {
     /// Takes that the holder of `pin` connected over `path`, until what this
     /// answers is let go.
     pub(super) fn connected_on(&self, pin: Fingerprint, path: ServingPathKind) -> PeerConnection {
+        self.connected_on_socket(pin, path, None)
+    }
+
+    /// Like [`Self::connected_on`], also recording the actual live remote
+    /// `SocketAddr` observed on the incoming socket (never for WSL; `#1288`).
+    pub(super) fn connected_on_socket(
+        &self,
+        pin: Fingerprint,
+        path: ServingPathKind,
+        remote_addr: Option<std::net::SocketAddr>,
+    ) -> PeerConnection {
+        let remote_addr = if path == ServingPathKind::DirectWsl {
+            None
+        } else {
+            remote_addr
+        };
         let this_device_carrier =
             (path == ServingPathKind::RelayHttp2WebSocket).then_some(RelayLegCarrier::WebSocket);
         let id = pin.to_hex();
@@ -655,6 +680,7 @@ impl PeerRecords {
                     route_instance: None,
                     kind: path,
                     this_device_carrier,
+                    remote_addr,
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
                     last_response_at: std::time::Instant::now(),
@@ -752,6 +778,22 @@ impl PeerRecords {
     }
 
     pub(super) fn live_connections_at(&self, now: std::time::Instant) -> Vec<LiveConnectionRecord> {
+        self.live_connections_with_sockets_at(now)
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect()
+    }
+
+    pub(super) fn live_connections_with_sockets(
+        &self,
+    ) -> Vec<(LiveConnectionRecord, Option<std::net::SocketAddr>)> {
+        self.live_connections_with_sockets_at(std::time::Instant::now())
+    }
+
+    pub(super) fn live_connections_with_sockets_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<(LiveConnectionRecord, Option<std::net::SocketAddr>)> {
         let enrolled: HashSet<String> = self.read().iter().map(|peer| peer.id.clone()).collect();
         let connections = self.connections();
         let mut records = Vec::new();
@@ -760,10 +802,10 @@ impl PeerRecords {
                 continue;
             }
             for conn in peer_conns.values() {
-                records.push(conn.to_record(peer_id, peer_id, now));
+                records.push((conn.to_record(peer_id, peer_id, now), conn.remote_addr));
             }
         }
-        records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        records.sort_by(|a, b| a.0.connection_id.cmp(&b.0.connection_id));
         records
     }
 

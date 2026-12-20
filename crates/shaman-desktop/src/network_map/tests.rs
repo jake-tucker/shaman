@@ -2383,6 +2383,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
             connections: Vec::new(),
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 5);
@@ -2396,6 +2397,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
             connections: Vec::new(),
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2478,6 +2480,7 @@ fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_r
             }],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2572,6 +2575,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2634,6 +2638,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                         loss: shaman_protocol::PathLossReading::Unavailable,
                         traffic_counters: None,
+                        tailscale_match: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2668,6 +2673,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2744,6 +2750,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                         loss: shaman_protocol::PathLossReading::Unavailable,
                         traffic_counters: None,
+                        tailscale_match: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2759,6 +2766,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2796,6 +2804,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                     latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                     loss: shaman_protocol::PathLossReading::Unavailable,
                     traffic_counters: None,
+                    tailscale_match: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
@@ -2805,6 +2814,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             }],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2868,6 +2878,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                         latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                         loss: shaman_protocol::PathLossReading::Unavailable,
                         traffic_counters: None,
+                        tailscale_match: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -2884,6 +2895,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -2928,6 +2940,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             connections: vec![conn_b_for_drain, conn_c],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3145,6 +3158,7 @@ fn heartbeat_revision_gap_marks_stale_and_old_revisions_are_rejected() {
             }],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3324,6 +3338,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
                 connections: Vec::new(),
                 remotes: Vec::new(),
                 incoming_history: Vec::new(),
+                ..Default::default()
             });
         });
         rt.frame(1.0 / 60.0);
@@ -3361,6 +3376,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
             }],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -3391,6 +3407,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
             }],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.update(|w, _| {
@@ -4010,6 +4027,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                         latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                         loss: shaman_protocol::PathLossReading::Unavailable,
                         traffic_counters: None,
+                        tailscale_match: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4040,6 +4058,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 ..RemoteConnectivitySnapshot::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
         w.pose_network_map(
             MapSelection::Connection {
@@ -4125,6 +4144,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                         latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
                         loss: shaman_protocol::PathLossReading::Unavailable,
                         traffic_counters: None,
+                        tailscale_match: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4155,6 +4175,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 ..RemoteConnectivitySnapshot::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -4229,6 +4250,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 ..RemoteConnectivitySnapshot::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -4305,6 +4327,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 ..RemoteConnectivitySnapshot::default()
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -4373,6 +4396,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
             latency,
             loss,
             traffic_counters: counters,
+            tailscale_match: None,
         }),
         backups: vec![
             BackupPathObservation {
@@ -4442,6 +4466,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
         let snap = w.network_map.snapshot().clone();
         w.network_map
@@ -4513,6 +4538,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -4552,6 +4578,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
             ],
             remotes: Vec::new(),
             incoming_history: Vec::new(),
+            ..Default::default()
         });
     });
     rt.frame(1.0 / 60.0);
@@ -5880,4 +5907,197 @@ fn network_map_logs_history_and_diagnostics_copy_redact_identifiers_credentials_
             );
         }
     }
+}
+
+#[test]
+fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
+    use crate::network_map::model;
+    use crate::testing::{land, pose, server};
+    use shaman_managed_client::ManagedEvent;
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, EffectiveSettings,
+        LiveConnectionRecord, LocalConnectivitySnapshot, MissingConnectionEvidence, PathInstance,
+        ServingPathKind, SettingsSnapshot, TailscaleAddressMatch, TailscaleStatusStanding,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    // 1. Named scenes pose and draw cleanly with separate Shaman transport and Tailscale rows.
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map-tailscale-match");
+    let ts_row_text = collect_all_text(&rt, view::MAP_CONNECTION_TAILSCALE_KEY);
+    assert!(
+        ts_row_text.contains("Address match"),
+        "inspector must label Address match separately: {ts_row_text}"
+    );
+    let ts_detail_text = collect_all_text(&rt, view::MAP_CONNECTION_TAILSCALE_DETAIL_KEY);
+    assert!(
+        ts_detail_text.contains("Address matches a Tailscale peer")
+            && ts_detail_text.contains("Exact carriage remains unknown"),
+        "inspector detail must explain address match without claiming carriage: {ts_detail_text}"
+    );
+
+    // Relay connection in the same scene must apply Tailscale badge ONLY to the local leg.
+    let relay_conn = rt
+        .state
+        .network_map
+        .snapshot()
+        .connection(
+            STUDIO_FP,
+            ConnectionDirection::Outgoing,
+            "Studio",
+            "conn-out-ts-relay",
+        )
+        .expect("relay connection present")
+        .clone();
+    assert!(
+        relay_conn
+            .primary
+            .as_ref()
+            .and_then(|p| p.tailscale_match.as_ref())
+            .is_some_and(|m| m.relay_local_leg_only),
+        "relay connection must scope Tailscale match to local leg only"
+    );
+    let relay_label = model::connection_edge_label(&relay_conn, false);
+    assert!(
+        relay_label.contains("Relay · QUIC")
+            && relay_label.contains("Local leg · Tailscale: Address match"),
+        "relay edge label must keep Shaman transport separate and scope Tailscale to local leg: {relay_label}"
+    );
+
+    // Switch to searchable list: both connections render with separate Shaman transport + Tailscale tag.
+    rt.update(|w, tx| {
+        crate::network_map::mutate_target(w, &MapTarget::InPlace, tx, |m, _, _| {
+            m.presentation = MapPresentation::List;
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let direct_list_el = element(&rt, &view::list_connection_key("conn-out-ts-direct"));
+    let direct_list_label = direct_list_el.label.as_deref().unwrap_or("");
+    assert!(
+        direct_list_label.contains("Direct · QUIC")
+            && direct_list_label.contains("Tailscale: Address match"),
+        "list row must keep Shaman transport and Tailscale address match separate: {direct_list_label}"
+    );
+
+    // 2. Opt-out mid-view via SettingsSnapshot immediately clears derived Address match labels
+    //    across graph, list, and inspector without waiting for a new connectivity snapshot.
+    let mut opted_out = EffectiveSettings::default();
+    opted_out.network_map.tailscale = false;
+    let settings_snap = SettingsSnapshot {
+        settings: opted_out,
+        ..Default::default()
+    };
+    land(
+        &mut rt,
+        server(ManagedEvent::SettingsSnapshot(settings_snap)),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.network_map.snapshot().tailscale_status,
+        TailscaleStatusStanding::Disabled
+    );
+    assert!(
+        rt.find(view::MAP_CONNECTION_TAILSCALE_KEY).is_none(),
+        "opting out mid-view must hide Tailscale inspector row immediately"
+    );
+    let direct_list_after_opt_out = element(&rt, &view::list_connection_key("conn-out-ts-direct"));
+    let opt_out_label = direct_list_after_opt_out.label.as_deref().unwrap_or("");
+    assert!(
+        !opt_out_label.contains("Address match") && opt_out_label.contains("Direct · QUIC"),
+        "opting out mid-view must clear derived Address match while preserving Shaman transport: {opt_out_label}"
+    );
+
+    // 3. Denied scene explains permission denial while keeping Shaman transport healthy.
+    let mut rt_denied = Opening::new().open().rt;
+    pose(&mut rt_denied, "network-map-tailscale-denied");
+    let denied_row_text = collect_all_text(&rt_denied, view::MAP_CONNECTION_TAILSCALE_KEY);
+    assert!(
+        denied_row_text.contains("Permission denied"),
+        "denied scene must explain permission denial: {denied_row_text}"
+    );
+    let denied_detail_text =
+        collect_all_text(&rt_denied, view::MAP_CONNECTION_TAILSCALE_DETAIL_KEY);
+    assert!(
+        denied_detail_text.contains("existing permissions"),
+        "denied detail must explain existing permissions: {denied_detail_text}"
+    );
+
+    // 4. Stale TTL expiry: advancing the UI clock past 30s clears derived Address match and
+    //    transitions standing to Stale.
+    let mut rt_stale = Opening::new().open().rt;
+    pose(&mut rt_stale, "network-map-tailscale-match");
+    rt_stale.update(|w, _| {
+        let mut primary = PathInstance::new("path-out-stale", ServingPathKind::DirectQuic);
+        primary.tailscale_match = Some(TailscaleAddressMatch {
+            sample_age_ms: 29_500,
+            relay_local_leg_only: false,
+        });
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 40,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-ts-direct".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            tailscale_status: TailscaleStatusStanding::Available,
+            tailscale_sample_age_ms: Some(29_500),
+            ..Default::default()
+        });
+    });
+    rt_stale.frame(1.0 / 60.0);
+    assert!(
+        collect_all_text(&rt_stale, view::MAP_CONNECTION_TAILSCALE_KEY).contains("Address match")
+    );
+    // Advance clock by 2 seconds (total age 31.5 s > 30 s TTL).
+    rt_stale.frame(2.0);
+    assert_eq!(
+        rt_stale.state.network_map.snapshot().tailscale_status,
+        TailscaleStatusStanding::Stale
+    );
+    assert!(
+        collect_all_text(&rt_stale, view::MAP_CONNECTION_TAILSCALE_KEY).contains("Stale"),
+        "expired Tailscale sample must clear Address match and show Stale"
+    );
+
+    // 5. Absent (`Unavailable`) hides enrichment quietly.
+    rt_stale.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 41,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-ts-direct".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-absent",
+                    ServingPathKind::DirectQuic,
+                )),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: vec![MissingConnectionEvidence::Backups],
+            }],
+            tailscale_status: TailscaleStatusStanding::Unavailable,
+            tailscale_sample_age_ms: None,
+            ..Default::default()
+        });
+    });
+    rt_stale.frame(1.0 / 60.0);
+    assert!(
+        rt_stale.find(view::MAP_CONNECTION_TAILSCALE_KEY).is_none(),
+        "absent Tailscale installation must hide enrichment quietly"
+    );
 }

@@ -533,6 +533,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::NetworkMapTailscale { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |tailscale| {
+                    settings.network_map.tailscale = tailscale;
+                })
+            },
+        },
         SettingMutation::ForgeHosts { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| apply_forge_hosts(value, &mut settings.forge.hosts),
@@ -1507,6 +1515,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::ServingRelays { value } => (SERVING_RELAYS, pinned(value)),
         SettingMutation::ServingHostnames { value } => (SERVING_HOSTNAMES, pinned(value)),
         SettingMutation::ServingDiscovery { value } => (SERVING_DISCOVERY, pinned(value)),
+        SettingMutation::NetworkMapTailscale { value } => (NETWORK_MAP_TAILSCALE, pinned(value)),
         SettingMutation::ForgeHosts { value } => (FORGE_HOSTS, pinned(value)),
         SettingMutation::ServerDescription { value } => (SERVER_DESCRIPTION, pinned(value)),
         SettingMutation::BrokerEnabled { value } => (BROKER_ENABLED, pinned(value)),
@@ -2451,6 +2460,7 @@ mod tests {
                 "a list of up to 16 hostnames (HOST or HOST:PORT), without IP addresses or URLs"
                     .to_owned(),
                 "one of true or false".to_owned(),
+                "one of true or false".to_owned(),
                 // An object-valued Setting says what each of its entries holds.
                 "an object naming each host, with its enabled, preferredUser and sshAliases"
                     .to_owned(),
@@ -3243,6 +3253,7 @@ mod tests {
                 "broker.crossWorkspaceSubagents",
                 "broker.forgeWrites",
                 "broker.subagentInactivityTimeout",
+                "networkMap.tailscale",
                 "forge.hosts",
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
@@ -3255,7 +3266,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 28
+            SCHEMA.len() - 29
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick {
@@ -3300,7 +3311,11 @@ mod tests {
         );
         assert_eq!(
             governing(SettingScope::DESKTOP),
-            ["visuals.display", "notifications.events"]
+            [
+                "visuals.display",
+                "notifications.events",
+                "networkMap.tailscale",
+            ]
         );
         for key in [
             "appearance.mode",

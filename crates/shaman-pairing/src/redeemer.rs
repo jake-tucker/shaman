@@ -1315,12 +1315,37 @@ impl Redeemer {
         self.live_outgoing_connections_at(std::time::Instant::now())
     }
 
+    /// Like [`Self::live_outgoing_connections`], also returning each live
+    /// connection's current actual remote socket address for local passive
+    /// Tailscale correlation (`#1288`).
+    pub fn live_outgoing_connections_with_sockets(
+        &self,
+    ) -> Vec<(
+        shaman_protocol::LiveConnectionRecord,
+        Option<std::net::SocketAddr>,
+    )> {
+        self.live_outgoing_connections_with_sockets_at(std::time::Instant::now())
+    }
+
     /// Like [`Self::live_outgoing_connections`], using an explicit timestamp
     /// for deterministic injected-clock tests (`#1280`).
     pub fn live_outgoing_connections_at(
         &self,
         now: std::time::Instant,
     ) -> Vec<shaman_protocol::LiveConnectionRecord> {
+        self.live_outgoing_connections_with_sockets_at(now)
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect()
+    }
+
+    pub fn live_outgoing_connections_with_sockets_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<(
+        shaman_protocol::LiveConnectionRecord,
+        Option<std::net::SocketAddr>,
+    )> {
         let active_clients: Vec<(String, Arc<PairingHttpClient>)> = {
             let clients = self
                 .remote_clients
@@ -1333,9 +1358,9 @@ impl Redeemer {
         };
         let mut records = Vec::new();
         for (name, client) in active_clients {
-            records.extend(client.live_connection_records_at(&name, now));
+            records.extend(client.live_connection_records_with_sockets_at(&name, now));
         }
-        records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        records.sort_by(|a, b| a.0.connection_id.cmp(&b.0.connection_id));
         records
     }
 

@@ -215,6 +215,16 @@ impl std::fmt::Debug for SharedPreviewBrowserManager {
     }
 }
 
+/// Shared injectable passive Tailscale status provider for [`ServerTimings`] (`#1288`).
+#[derive(Clone)]
+pub struct SharedTailscaleStatusProvider(pub Arc<dyn crate::tailscale::TailscaleStatusProvider>);
+
+impl std::fmt::Debug for SharedTailscaleStatusProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedTailscaleStatusProvider(..)")
+    }
+}
+
 /// Wall-clock intervals the server schedules against; injectable so tests can
 /// observe periodic behavior without waiting out production-scale delays.
 #[derive(Clone, Debug)]
@@ -252,6 +262,15 @@ pub struct ServerTimings {
     pub remote_topology_viewer_bytes_per_sec: u64,
     /// Bounded per-viewer burst allowance in bytes (default `64 KiB`; `#1296`).
     pub remote_topology_viewer_burst_bytes: u64,
+    /// Bounded periodic cadence for passive local Tailscale status collection,
+    /// shared independently of network map visibility (`#1288`).
+    pub tailscale_refresh_interval: Duration,
+    /// Freshness window for a local Tailscale status sample before derived
+    /// address matches become stale and are cleared (`#1288`).
+    pub tailscale_sample_ttl: Duration,
+    /// Optional injectable Tailscale status provider for deterministic tests.
+    /// When `None`, production uses [`crate::tailscale::SystemTailscaleProvider`].
+    pub tailscale_provider: Option<SharedTailscaleStatusProvider>,
     pub checkout_observation_interval: Duration,
     /// How long after a discovery of the Repositories within the Workspace
     /// Roots finished the Workspace listings that follow reuse it before one
@@ -652,6 +671,9 @@ impl Default for ServerTimings {
             remote_topology_viewer_bytes_per_sec:
                 crate::protocol::DEFAULT_VIEWER_BUDGET_BYTES_PER_SEC,
             remote_topology_viewer_burst_bytes: crate::protocol::DEFAULT_VIEWER_BURST_BYTES,
+            tailscale_refresh_interval: crate::protocol::DEFAULT_TAILSCALE_REFRESH_INTERVAL,
+            tailscale_sample_ttl: crate::protocol::DEFAULT_TAILSCALE_SAMPLE_TTL,
+            tailscale_provider: None,
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
@@ -2092,7 +2114,7 @@ impl std::ops::Deref for AppState {
 }
 
 struct CachedConnectivityRevision {
-    seq_pair: (u64, u64),
+    seq_triple: (u64, u64, u64),
     revision: u64,
 }
 
@@ -2132,15 +2154,18 @@ struct ServerParts {
     /// Latest connectivity snapshot revision published by this Server process,
     /// used by local delivery heartbeats so forward revision gaps are detected (`#1280`).
     local_connectivity_latest_revision: std::sync::atomic::AtomicU64,
-    /// Shared per-server revision cache keyed by `(outgoing_seq, incoming_seq)`
+    /// Shared per-server revision cache keyed by `(outgoing_seq, incoming_seq, tailscale_seq)`
     /// so concurrent local viewers share revision numbering while every read
     /// rebuilds fresh live connection ages and backup readiness from current
-    /// transport timestamps (`#1280`).
+    /// transport timestamps (`#1280`, `#1288`).
     local_connectivity_cache: std::sync::Mutex<Option<CachedConnectivityRevision>>,
     /// Shared viewer-side remote topology hub so all open maps on this Server
     /// share one subscription per available authorised reporter and clear all
     /// remote state when the last map closes (`#1296`).
     remote_topology_hub: network_topology::SharedRemoteTopologyHub,
+    /// Shared passive local Tailscale status observer, bounded independently of
+    /// network map visibility (`#1288`).
+    tailscale: Arc<crate::tailscale::TailscaleObserver>,
     /// Experimental post-quantum interactive pairing bridge bound to
     /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
     interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
@@ -2223,8 +2248,16 @@ pub fn spawn_with_timings(config: ServerConfig, timings: ServerTimings) -> impl 
 /// installed on this machine once it has started. Every other way of spawning
 /// a Server hosts only what it is handed and looks at nothing on the machine
 /// it runs on, so a test's Server finds nothing its developer installed.
-pub fn spawn_on_this_machine(config: ServerConfig, timings: ServerTimings) -> impl ServerLaunch {
+pub fn spawn_on_this_machine(
+    config: ServerConfig,
+    mut timings: ServerTimings,
+) -> impl ServerLaunch {
     let config = election::follow_last_stop(config);
+    if timings.tailscale_provider.is_none() {
+        timings.tailscale_provider = Some(SharedTailscaleStatusProvider(Arc::new(
+            crate::tailscale::SystemTailscaleProvider::default(),
+        )));
+    }
     let pricing = Arc::new(crate::pricing::PricingSource::new(config.data_dir()));
     let runtimes = crate::provider::built_in_runtimes_priced_by(pricing.clone());
     let machine = crate::provider::detection::Machine::this_one(config.home_dir());
@@ -3216,6 +3249,7 @@ async fn started(
             serving.subscribe_interactive_pairing(),
         ),
     };
+    let initial_tailscale_enabled = settings.borrow().settings.network_map.tailscale;
     let state = AppState(Arc::new(ServerParts {
         channel: Arc::<str>::from(config.channel()),
         preparations,
@@ -3235,6 +3269,11 @@ async fn started(
         skill_catalog,
         landing_agent_selection,
         onboarded,
+        tailscale: Arc::new(crate::tailscale::TailscaleObserver::with_ttl_and_clock(
+            initial_tailscale_enabled,
+            timings.tailscale_sample_ttl,
+            Arc::new(std::time::Instant::now),
+        )),
         settings,
         serving: serving.clone(),
         local_connectivity_epoch: (uuid::Uuid::new_v4().as_u128() as u64) | 1,
@@ -3288,6 +3327,56 @@ async fn started(
             () = wait_for_shutdown(&mut peers_stopping) => {}
         }
     });
+    // Bounded shared passive Tailscale status collection independent of map
+    // visibility (`#1288`). Watches `networkMap.tailscale` for immediate
+    // opt-out invalidation and stops cleanly on shutdown.
+    {
+        let tailscale_bg = Arc::clone(&state.tailscale);
+        let tailscale_for_wake = Arc::clone(&state.tailscale);
+        serving.set_wake_invalidation_hook(Some(Arc::new(move || {
+            tailscale_for_wake.invalidate_on_wake_or_roam();
+        })));
+        let provider = state
+            .timings
+            .tailscale_provider
+            .as_ref()
+            .map(|p| Arc::clone(&p.0));
+        let refresh_interval = state
+            .timings
+            .tailscale_refresh_interval
+            .max(Duration::from_millis(5));
+        let mut settings_rx = state.settings.subscribe();
+        let mut ts_stopping = shutdown.provider_shutdown.subscribe();
+        if let Some(provider) = provider {
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(refresh_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut ts_stopping) => break,
+                        changed = settings_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            let enabled = settings_rx.borrow_and_update().settings.network_map.tailscale;
+                            let was_enabled = tailscale_bg.is_enabled();
+                            tailscale_bg.set_enabled(enabled);
+                            if enabled && !was_enabled {
+                                tailscale_bg.refresh_once(provider.as_ref()).await;
+                                ticker.reset();
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if tailscale_bg.is_enabled() {
+                                tailscale_bg.refresh_once(provider.as_ref()).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
     let (app, _) = served_routes(Some(&state)).into_parts();
     let app = app
         .layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT))

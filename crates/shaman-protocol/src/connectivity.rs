@@ -65,6 +65,14 @@ pub const MIN_ELIGIBLE_LOSS_PACKETS: u64 = 100;
 /// (`#1252`, `#1282`).
 pub const DEFAULT_LOCAL_PERFORMANCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Default bounded periodic cadence for passive local Tailscale status
+/// collection, shared independently of network map visibility (`#1288`).
+pub const DEFAULT_TAILSCALE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Default freshness window for a local Tailscale status sample before derived
+/// address matches are treated as stale and cleared (`#1288`).
+pub const DEFAULT_TAILSCALE_SAMPLE_TTL: Duration = Duration::from_secs(30);
+
 /// Maximum in-memory retention window for connectivity history entries
 /// (ADR-0124, #1163: 15 minutes).
 pub const CONNECTIVITY_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
@@ -1974,6 +1982,114 @@ pub fn classify_subscription_path(
     None
 }
 
+/// Standing of passive local Tailscale status collection on this machine
+/// (`#1288`). Strictly local administration; never crosses the Pairing wire.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleStatusStanding {
+    /// Tailscale address matching is turned off in desktop settings.
+    Disabled,
+    /// Tailscale is not installed, not running, signed out, or unsupported on
+    /// this machine. Enrichment is hidden quietly.
+    #[default]
+    Unavailable,
+    /// Local Tailscale status access was explicitly denied under existing
+    /// permissions. Explained in details without prompting or elevating.
+    Denied,
+    /// A fresh local Tailscale status sample was read and correlated against
+    /// live sockets.
+    Available,
+    /// The last Tailscale status refresh failed, timed out, or expired
+    /// (including after wake, roam, or profile change); derived matches are
+    /// cleared until fresh status arrives.
+    Stale,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TailscaleStatusStanding {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Unavailable => "Unavailable",
+            Self::Denied => "Permission denied",
+            Self::Available => "Available",
+            Self::Stale => "Stale",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Plain-English explanation shown in inspector details when enrichment is
+    /// unavailable due to permission denial or stale evidence. Returns `None`
+    /// when enrichment should be hidden quietly (`Disabled`, `Unavailable`,
+    /// `Available`, `Unknown`).
+    pub const fn detail_words(self) -> Option<&'static str> {
+        match self {
+            Self::Denied => Some(
+                "Local Tailscale status access was denied under existing permissions. Shaman will not prompt or elevate.",
+            ),
+            Self::Stale => Some(
+                "Local Tailscale status is stale; derived address matches are withheld until a fresh status sample arrives.",
+            ),
+            Self::Disabled | Self::Unavailable | Self::Available | Self::Unknown => None,
+        }
+    }
+}
+
+/// Passive Tailscale address match for one live path's actual current socket,
+/// kept strictly separate from Shaman's own transport (`#1288`).
+///
+/// Contains NO peer names, IP addresses, profile identifiers, or raw inventory
+/// so redaction holds structurally across snapshots, history, and copies.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TailscaleAddressMatch {
+    /// Elapsed milliseconds since the local Tailscale status sample used for
+    /// this correlation was taken.
+    pub sample_age_ms: u64,
+    /// `true` when this match applies ONLY to the observed local leg to a
+    /// Shaman relay (`RelayQuic` / `RelayHttp2WebSocket`), never transferring
+    /// to the destination machine or far leg.
+    #[serde(default)]
+    pub relay_local_leg_only: bool,
+}
+
+impl TailscaleAddressMatch {
+    /// Short badge label rendered beside (never replacing) Shaman transport.
+    pub const fn badge_label(&self) -> &'static str {
+        "Address match"
+    }
+
+    /// Graph/list segment label kept distinct from Shaman transport.
+    pub const fn tag_label(&self) -> &'static str {
+        if self.relay_local_leg_only {
+            "Local leg · Tailscale: Address match"
+        } else {
+            "Tailscale: Address match"
+        }
+    }
+
+    /// Inspector explanation distinguishing address correlation from exact flow
+    /// carriage and keeping relay matches scoped to the observed local leg.
+    pub fn inspector_summary(&self) -> String {
+        let age = format_elapsed_age(self.sample_age_ms);
+        if self.relay_local_leg_only {
+            format!(
+                "Local relay leg address matches a Tailscale peer · sampled {age}. Far leg and destination machine are unaffected. Exact carriage remains unknown."
+            )
+        } else {
+            format!(
+                "Address matches a Tailscale peer · sampled {age}. Exact carriage remains unknown."
+            )
+        }
+    }
+
+    pub fn advance_age_ms(&mut self, elapsed_ms: u64) {
+        self.sample_age_ms = self.sample_age_ms.saturating_add(elapsed_ms);
+    }
+}
+
 /// One actual transport path instance backing a live connection's primary path
 /// (`#1248`, `#1278`). Distinct path instances keep distinct `path_id` values
 /// even when their [`ServingPathKind`] matches.
@@ -2007,6 +2123,10 @@ pub struct PathInstance {
     /// measurable (local expanded details only; `#1252`, `#1282`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_counters: Option<TransportByteCounters>,
+    /// Passive Tailscale address match for this path's actual live socket,
+    /// strictly separate from Shaman transport (`#1288`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_match: Option<TailscaleAddressMatch>,
 }
 
 impl PathInstance {
@@ -2020,6 +2140,7 @@ impl PathInstance {
             latency: PathLatencyReading::Unavailable,
             loss: PathLossReading::Unavailable,
             traffic_counters: None,
+            tailscale_match: None,
         }
     }
 
@@ -2276,6 +2397,13 @@ pub struct LocalConnectivitySnapshot {
     /// Bounded redacted history snapshots for incoming peers (`#1281`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incoming_history: Vec<IncomingPeerHistorySnapshot>,
+    /// Passive standing of local Tailscale status collection (`#1288`).
+    #[serde(default)]
+    pub tailscale_status: TailscaleStatusStanding,
+    /// Age in milliseconds of the last accepted local Tailscale status sample,
+    /// when available (`#1288`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_sample_age_ms: Option<u64>,
 }
 
 /// Shared interruption presentation phase across clients (ADR-0123, ADR-0124).

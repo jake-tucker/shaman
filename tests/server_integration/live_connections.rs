@@ -1107,3 +1107,177 @@ async fn loopback_connectivity_history_records_changes_while_map_closed_and_clea
         "identity replacement must clear all pairings and retained history: {after_rotate:?}"
     );
 }
+
+#[tokio::test]
+async fn tailscale_address_match_passive_correlation_opt_out_denied_and_redaction() {
+    use shaman::protocol::{SettingMutation, TailscaleStatusStanding};
+    use shaman::server::{ServerTimings, SharedTailscaleStatusProvider, spawn_with_timings};
+    use shaman::tailscale::{TailscaleStatusProvider, TailscaleStatusReadError};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ScriptedTailscaleProvider {
+        reads: AtomicUsize,
+        response: Mutex<Result<String, TailscaleStatusReadError>>,
+    }
+
+    impl TailscaleStatusProvider for ScriptedTailscaleProvider {
+        fn read_status(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, TailscaleStatusReadError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            let res = self.response.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    let initial_json = r#"{
+        "BackendState": "Running",
+        "CurrentTailnet": {"Name": "corp-secret.ts.net"},
+        "Self": {"ID": "self-1", "PublicKey": "nodekey:self1", "TailscaleIPs": ["100.64.0.1"]},
+        "Peer": {
+            "nodekey:peer1": {
+                "ID": "peer-1",
+                "HostName": "secret-workstation-name",
+                "DNSName": "secret-workstation.corp-secret.ts.net.",
+                "TailscaleIPs": ["127.0.0.1"]
+            },
+            "nodekey:unrelated": {
+                "ID": "peer-2",
+                "HostName": "secret-unrelated-nas",
+                "TailscaleIPs": ["100.80.0.99"]
+            }
+        }
+    }"#
+    .to_owned();
+
+    let provider = Arc::new(ScriptedTailscaleProvider {
+        reads: AtomicUsize::new(0),
+        response: Mutex::new(Ok(initial_json)),
+    });
+
+    // Spawn a real server with bounded Tailscale refresh interval (long enough
+    // that opening the map clearly adds ZERO extra reads).
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let config = ServerConfig::new(state_dir.path(), "tailscale-passive-boundary")
+        .expect("server config")
+        .with_data_dir(data_dir.path())
+        .with_config_dir(config_dir.path());
+    let timings = ServerTimings {
+        tailscale_refresh_interval: Duration::from_secs(60),
+        tailscale_sample_ttl: Duration::from_secs(120),
+        tailscale_provider: Some(SharedTailscaleStatusProvider(Arc::clone(&provider) as _)),
+        ..ServerTimings::default()
+    };
+    let _server = spawn_with_timings(config, timings)
+        .await
+        .expect("spawn server with scripted Tailscale provider");
+    let client = ManagedClient::connect(
+        ManagedClientConfig::new(state_dir.path(), "tailscale-passive-boundary")
+            .expect("client config"),
+    )
+    .await
+    .expect("attach managed client");
+    let admin = client.administration();
+
+    // Wait for the initial bounded background read (while NO map is open).
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = admin.local_connectivity_snapshot().await.expect("snapshot");
+            if snap.tailscale_status == TailscaleStatusStanding::Available {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial bounded Tailscale read completes independently of map visibility");
+
+    let reads_before_open = provider.reads.load(Ordering::Acquire);
+    assert_eq!(reads_before_open, 1);
+
+    // Opening 2 concurrent SSE map viewers + fetching snapshots must start ZERO
+    // additional Tailscale CLI reads/commands/lookups (#1288).
+    let mut viewer1 = admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer1");
+    let mut viewer2 = admin
+        .local_connectivity_events()
+        .await
+        .expect("open viewer2");
+    let snap1 = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer1))
+        .await
+        .expect("viewer1 initial snapshot");
+    let snap2 = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer2))
+        .await
+        .expect("viewer2 initial snapshot");
+    let snap_http = admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("http snapshot");
+    assert_eq!(snap1.tailscale_status, TailscaleStatusStanding::Available);
+    assert_eq!(snap2.tailscale_status, TailscaleStatusStanding::Available);
+    assert_eq!(
+        provider.reads.load(Ordering::Acquire),
+        reads_before_open,
+        "opening map viewers and fetching snapshots must start zero Tailscale commands"
+    );
+
+    // Verify redaction: serialized snapshot contains zero peer names, IPs, or tailnet names.
+    let raw_json = serde_json::to_string(&snap_http).expect("serialize snapshot");
+    assert!(!raw_json.contains("corp-secret.ts.net"));
+    assert!(!raw_json.contains("secret-workstation"));
+    assert!(!raw_json.contains("secret-unrelated-nas"));
+    assert!(!raw_json.contains("100.80.0.99"));
+    assert!(!raw_json.contains("127.0.0.1"));
+
+    // Opt-out mid-view via mutate_setting: immediately transitions to Disabled
+    // on SSE + snapshot and performs zero further reads.
+    client
+        .mutate_setting(SettingMutation::NetworkMapTailscale { value: Some(false) })
+        .await
+        .expect("opt out of Tailscale");
+
+    let disabled_snap = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            if s.tailscale_status == TailscaleStatusStanding::Disabled {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("SSE immediately publishes Disabled standing on opt-out");
+    assert!(disabled_snap.tailscale_sample_age_ms.is_none());
+    assert_eq!(provider.reads.load(Ordering::Acquire), reads_before_open);
+
+    // Switch provider to Denied and re-enable: SSE publishes Denied without leaking raw errors.
+    *provider.response.lock().unwrap() = Err(TailscaleStatusReadError::Denied);
+    client
+        .mutate_setting(SettingMutation::NetworkMapTailscale { value: Some(true) })
+        .await
+        .expect("re-enable Tailscale");
+
+    let denied_snap = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            if s.tailscale_status == TailscaleStatusStanding::Denied {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("SSE publishes Denied standing when status access is denied");
+    assert!(denied_snap.tailscale_sample_age_ms.is_none());
+}

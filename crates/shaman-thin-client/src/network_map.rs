@@ -399,6 +399,7 @@ impl NetworkMapProjectorHandle {
                     latency: shaman_protocol::PathLatencyReading::Unavailable,
                     loss: shaman_protocol::PathLossReading::Unavailable,
                     traffic_counters: None,
+                    tailscale_match: None,
                 });
                 let backups = conn
                     .backups
@@ -1384,6 +1385,7 @@ mod tests {
                 latency: shaman_protocol::PathLatencyReading::Unavailable,
                 loss: shaman_protocol::PathLossReading::Unavailable,
                 traffic_counters: None,
+                tailscale_match: None,
             }),
             backups,
             backup_evidence: BackupEvidence::Complete,

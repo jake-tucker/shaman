@@ -156,6 +156,9 @@ pub(crate) const MAP_CONNECTION_PRIMARY_LATENCY_KEY: &str =
 pub(crate) const MAP_CONNECTION_PERF_TOGGLE_KEY: &str = "network-map-connection-perf-toggle";
 pub(crate) const MAP_CONNECTION_TRAFFIC_KEY: &str = "network-map-connection-traffic";
 pub(crate) const MAP_CONNECTION_LOSS_KEY: &str = "network-map-connection-loss";
+pub(crate) const MAP_CONNECTION_TAILSCALE_KEY: &str = "network-map-connection-tailscale";
+pub(crate) const MAP_CONNECTION_TAILSCALE_DETAIL_KEY: &str =
+    "network-map-connection-tailscale-detail";
 
 pub(crate) fn connection_backup_key(path_id: &str) -> String {
     format!("network-map-connection-backup-{path_id}")
@@ -2599,6 +2602,29 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             &far_leg,
                             kit,
                         ));
+                }
+
+                if let Some(primary) = &conn.primary
+                    && let Some(ts_match) = &primary.tailscale_match
+                {
+                    panel = panel
+                        .child(section_label("Tailscale", kit))
+                        .child(
+                            inspector_row("Tailscale", ts_match.badge_label(), kit)
+                                .key(MAP_CONNECTION_TAILSCALE_KEY),
+                        )
+                        .child(
+                            muted_note(&ts_match.inspector_summary(), kit)
+                                .key(MAP_CONNECTION_TAILSCALE_DETAIL_KEY),
+                        );
+                } else if let Some(detail) = snapshot.tailscale_status.detail_words() {
+                    panel = panel
+                        .child(section_label("Tailscale", kit))
+                        .child(
+                            inspector_row("Tailscale", snapshot.tailscale_status.label(), kit)
+                                .key(MAP_CONNECTION_TAILSCALE_KEY),
+                        )
+                        .child(muted_note(detail, kit).key(MAP_CONNECTION_TAILSCALE_DETAIL_KEY));
                 }
 
                 panel = panel.child(section_label("Validated backups", kit));

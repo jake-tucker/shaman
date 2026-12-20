@@ -449,10 +449,10 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
         }
     }
 
-    // Total non-Providers listed Settings offered to Desktop: 43 (28 Fixed + 4 pure Numeric + 5 hybrid Numeric +
+    // Total non-Providers listed Settings offered to Desktop: 44 (29 Fixed + 4 pure Numeric + 5 hybrid Numeric +
     // serving.bindAddress + 3 TextList + 1 Text + 1 AgentSelection, including visuals.display, visuals.previewBrowser,
-    // serving.udpPort, serving.hostnames, serving.discovery, and interactive_pairing).
-    assert_eq!(all_seen.len(), 43);
+    // serving.udpPort, serving.hostnames, serving.discovery, networkMap.tailscale, and interactive_pairing).
+    assert_eq!(all_seen.len(), 44);
 
     // All Fixed Server and Desktop visual Settings plus the 4 pure Numeric, 5 hybrid Numeric, serving.bindAddress,
     // 3 TextList, and AgentSelection Open Settings are present.
@@ -5152,7 +5152,7 @@ fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicate
         .filter(|d| !d.scope.offered_to(ClientKind::Desktop))
         .map(|d| d.key)
         .collect();
-    assert_eq!(expected_in_scope.len(), 51);
+    assert_eq!(expected_in_scope.len(), 52);
     assert_eq!(
         expected_unlisted,
         std::collections::BTreeSet::from([keys::FORGE_HOSTS, keys::SERVER_DESCRIPTION])

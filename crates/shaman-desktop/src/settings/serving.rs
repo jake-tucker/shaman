@@ -27,7 +27,7 @@ use shaman_protocol::{
     LiveConnectionRecord, LocalConnectivityHeartbeat, LocalConnectivitySnapshot,
     LocalDiscoverySnapshot, LocalDiscoveryStanding, RedactedHistoryEntry, Remote,
     RemoteConnectivitySnapshot, RemoteHealth, RemoteStatus, ServingForwardingWarning,
-    UdpBindStatus, UnreachableReason, Way,
+    TailscaleStatusStanding, UdpBindStatus, UnreachableReason, Way,
 };
 
 use crate::run::Ask;
@@ -135,6 +135,11 @@ pub(crate) struct ServingView {
     /// stale due to a known discontinuity, revision gap, or 30 s stall without
     /// stream progress (`#1280`).
     connectivity_stream_stale: bool,
+    /// Passive standing of local Tailscale status collection (`#1288`).
+    tailscale_status: TailscaleStatusStanding,
+    /// Age in milliseconds of the last accepted local Tailscale status sample
+    /// (`#1288`).
+    tailscale_sample_age_ms: Option<u64>,
     /// Whether passive loopback serving diagnostics have been read at least once
     /// during this connection.
     passive_diagnostics_loaded: bool,
@@ -165,6 +170,8 @@ impl ServingView {
             connectivity_received_at_clock: self.connectivity_received_at_clock,
             connectivity_stream_progress_at_clock: self.connectivity_stream_progress_at_clock,
             connectivity_stream_stale: self.connectivity_stream_stale,
+            tailscale_status: self.tailscale_status,
+            tailscale_sample_age_ms: self.tailscale_sample_age_ms,
             passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
@@ -314,6 +321,14 @@ impl ServingView {
 
     pub(crate) fn connectivity_stream_stale(&self) -> bool {
         self.connectivity_stream_stale
+    }
+
+    pub(crate) fn tailscale_status(&self) -> TailscaleStatusStanding {
+        self.tailscale_status
+    }
+
+    pub(crate) fn tailscale_sample_age_ms(&self) -> Option<u64> {
+        self.tailscale_sample_age_ms
     }
 
     /// Read-only view of the latest passive loopback per-remote connectivity snapshots.
@@ -493,6 +508,8 @@ impl Window {
         }
         self.settings.serving.local_connectivity_revision = snapshot.revision;
         self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.tailscale_status = snapshot.tailscale_status;
+        self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
         self.settings.serving.connectivity_received_at_clock = clock;
         self.settings.serving.connectivity_stream_progress_at_clock = clock;
         self.settings.serving.connectivity_stream_stale = false;
@@ -548,6 +565,8 @@ impl Window {
         }
         self.settings.serving.local_connectivity_revision = snapshot.revision;
         self.settings.serving.live_connections = snapshot.connections;
+        self.settings.serving.tailscale_status = snapshot.tailscale_status;
+        self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
         self.settings.serving.connectivity_received_at_clock = clock;
         let previously_recorded = self.settings.serving.remotes_with_server_check_age();
         self.settings.serving.connectivity.clear();

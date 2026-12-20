@@ -830,6 +830,17 @@ impl Connection {
         self.0.lock_without_waking("path_stats").path_stats(path_id)
     }
 
+    /// Returns the actual live remote `SocketAddr` for `path_id`, if active
+    /// (`#1288`).
+    pub fn path_remote_address(&self, path_id: PathId) -> Option<SocketAddr> {
+        self.0
+            .lock_without_waking("path_remote_address")
+            .inner
+            .network_path(path_id)
+            .ok()
+            .map(|p| p.remote())
+    }
+
     /// Resets displayable RTT sample state and the rolling 30-second sending
     /// loss window for `path_id` (e.g. on relay carrier change; `#1252`, `#1282`).
     pub fn reset_path_measurements(&self, path_id: PathId) {
