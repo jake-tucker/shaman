@@ -739,30 +739,22 @@ fn a_late_beginning_lands_nowhere() {
 
 #[test]
 fn a_login_outlives_the_client_and_reopening_shows_where_it_stands() {
-    // A fresh Client, as after closing the one that began these logins.
-    let mut application = super::support::access_application();
-    let listing = open(&mut application);
-    let follower = followed_at(
-        list(
-            &mut application,
-            listing,
-            vec![
-                Relay {
-                    login: Some(pending()),
-                    ..relay(COMPANY)
+    let progress = RelayListing {
+        instance: SERVER,
+        revision: LISTED,
+        relays: vec![
+            with_login(relay(COMPANY), pending()),
+            with_login(
+                relay(HOME),
+                RelayLogin {
+                    outcome: not_admitted(),
+                    ..pending()
                 },
-                Relay {
-                    login: Some(RelayLogin {
-                        outcome: not_admitted(),
-                        ..pending()
-                    }),
-                    ..relay(HOME)
-                },
-            ],
-        ),
-        COMPANY,
-    );
-
+            ),
+        ],
+    }
+    .public_progress();
+    let mut application = open_on(progress.relays);
     let list = rendered_application_rows(&application).join("\n");
     assert!(
         entry(&list, COMPANY).contains("Login in progress"),
@@ -773,12 +765,11 @@ fn a_login_outlives_the_client_and_reopening_shows_where_it_stands() {
         "{list}"
     );
 
-    assert_eq!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::Continue,
-        "the login under way is shown again rather than begun anew"
-    );
+    assert!(!list.contains(CODE) && !list.contains(VISIT));
+    // Enter explicitly requests the pending login's private instructions.
+    let follower = log_in(&mut application, COMPANY, pending());
     let display = rendered_application_rows(&application).join("\n");
+    assert!(display.contains(VISIT), "{display}");
     assert!(display.contains(CODE), "{display}");
     assert_eq!(
         press(&mut application, KeyCode::Char('c')),

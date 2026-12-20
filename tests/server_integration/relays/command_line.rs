@@ -215,20 +215,6 @@ async fn shown_login(login: &mut Child) -> (String, String) {
     parsed_login(&line)
 }
 
-/// A second client follows the attempt without receiving the initiator's code.
-async fn follows_login(login: &mut Child) {
-    let mut lines = BufReader::new(login.stderr.as_mut().unwrap()).lines();
-    timeout(PROGRESS_DEADLINE, async {
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("Following the login") {
-                return;
-            }
-        }
-        panic!("second client did not follow");
-    })
-    .await
-    .unwrap();
-}
 /// The address and the code a login's line says, as the docs say it does.
 fn parsed_login(line: &str) -> (String, String) {
     let (address, code) = line
@@ -658,15 +644,17 @@ async fn a_login_already_under_way_is_followed_and_a_standing_login_is_said_to_s
     machine.succeed(&["relay", "add", &address]).await;
 
     let mut first = machine.begin_login(&address);
-    let (_, code) = shown_login(&mut first).await;
+    let (uri, code) = shown_login(&mut first).await;
 
     // A second command follows that login rather than giving it up for another.
     let mut second = machine.begin_login(&address);
-    follows_login(&mut second).await;
+    let (uri_again, code_again) = shown_login(&mut second).await;
+    assert_eq!(uri_again, uri);
+    assert_eq!(code_again, code);
+
     relay.approve(&code, "1", "octocat");
     for login in [first, second] {
         let output = settled(login).await;
-        assert!(!said(&output.stdout).contains(&code));
         assert_eq!(
             output.status.code(),
             Some(SUCCESS),
@@ -760,7 +748,7 @@ async fn a_relay_that_cannot_be_reached_fails_a_login_as_a_failure() {
 }
 
 /// A login is the Server's, so its command ending takes nothing from it: the
-/// next command follows the same attempt, as a Client would (ADR-0048).
+/// next command finds the same code, as a Client would (ADR-0048).
 #[tokio::test]
 async fn killing_the_command_leaves_the_login_under_way_where_a_client_finds_it() {
     let relay = TestRelay::start().await;
@@ -774,7 +762,8 @@ async fn killing_the_command_leaves_the_login_under_way_where_a_client_finds_it(
     login.wait().await.expect("the command ends");
 
     let mut found = machine.begin_login(&address);
-    follows_login(&mut found).await;
+    let (_, found_code) = shown_login(&mut found).await;
+    assert_eq!(found_code, code, "the same login, still under way");
 
     // A Client attached to the same Server finds it, by the Server's own list.
     let client = shaman::managed_client::ManagedClient::connect(
@@ -791,9 +780,7 @@ async fn killing_the_command_leaves_the_login_under_way_where_a_client_finds_it(
     assert_eq!(under_way.outcome, RelayLoginOutcome::Pending);
 
     relay.approve(&code, "1", "octocat");
-    let output = settled(found).await;
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.status.code(), Some(SUCCESS));
+    assert_eq!(settled(found).await.status.code(), Some(SUCCESS));
 }
 
 #[cfg(unix)]
@@ -821,11 +808,9 @@ async fn interrupting_the_command_says_the_login_goes_on_and_exits_as_interrupte
     assert!(told.contains("relay login"), "{told}");
 
     let mut found = machine.begin_login(&address);
-    follows_login(&mut found).await;
+    assert_eq!(shown_login(&mut found).await.1, code);
     relay.approve(&code, "1", "octocat");
-    let output = settled(found).await;
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.status.code(), Some(SUCCESS));
+    assert_eq!(settled(found).await.status.code(), Some(SUCCESS));
 }
 
 /// `shaman relay login | head -1`: whatever reads the line goes, and the command
@@ -1808,29 +1793,22 @@ async fn clients_asking_for_a_login_at_once_share_it_and_only_afresh_replaces_a_
         server.client.log_in_at_relay(&address, false),
         server.client.log_in_at_relay(&address, false),
     );
-    let code_of = |lead: RelayLoginLead| match lead.standing {
-        RelayLoginStanding::Begun { login } => {
-            (login.attempt, Some(login.instructions.unwrap().user_code))
-        }
-        RelayLoginStanding::UnderWay { login } => {
-            assert!(login.instructions.is_none());
-            (login.attempt, None)
-        }
+    let login_of = |lead: RelayLoginLead| match lead.standing {
+        RelayLoginStanding::Begun { login } => (true, login),
+        RelayLoginStanding::UnderWay { login } => (false, login),
         RelayLoginStanding::Standing { relay } => panic!("no Login stands yet: {relay:?}"),
     };
-    let (first, second) = (code_of(first.unwrap()), code_of(second.unwrap()));
-    assert_eq!(first.0, second.0, "one login");
-    let code = first
-        .1
-        .xor(second.1)
-        .expect("only the initiator receives the code");
+    let (first, second) = (login_of(first.unwrap()), login_of(second.unwrap()));
+    assert_eq!(first.1, second.1, "one login");
+    assert_ne!(first.0, second.0, "begun once");
 
     // Nor does asking afresh end one under way.
     let afresh = server.client.log_in_at_relay(&address, true).await.unwrap();
-    assert_eq!(code_of(afresh), (first.0, None));
+    assert_eq!(login_of(afresh), (false, first.1.clone()));
 
-    relay.approve(&code, "1", "octocat");
+    relay.approve(&first.1.instructions.unwrap().user_code, "1", "octocat");
     let ended = server.client.follow_relay_login(&address).await.unwrap();
+    assert!(ended.instructions.is_none());
     assert!(matches!(ended.outcome, RelayLoginOutcome::Done { .. }));
 
     let standing = server
@@ -1845,10 +1823,12 @@ async fn clients_asking_for_a_login_at_once_share_it_and_only_afresh_replaces_a_
 
     // To stand under another Account a reader asks for one where a Login stands.
     let afresh = server.client.log_in_at_relay(&address, true).await.unwrap();
-    let (attempt, code) = code_of(afresh);
-    assert_ne!(attempt, first.0);
-    relay.approve(&code.unwrap(), "2", "hubot");
+    let (begun, login) = login_of(afresh);
+    assert!(begun);
+    assert_ne!(login.attempt, first.1.attempt);
+    relay.approve(&login.instructions.unwrap().user_code, "2", "hubot");
     let ended = server.client.follow_relay_login(&address).await.unwrap();
+    assert!(ended.instructions.is_none());
     assert!(matches!(ended.outcome, RelayLoginOutcome::Done { .. }));
     assert_eq!(
         server
