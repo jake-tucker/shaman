@@ -16,8 +16,9 @@ use shaman_client_model::{
     connection::{relay_login_command, unreachable_reason_actionable_in_full},
     connectivity::{
         BrowsingDiscoveryState, CHECK_CONNECTIVITY_LABEL, COPY_REDACTED_HISTORY_LABEL,
-        PAUSED_ACCESS_REMEDY, PassiveRemoteDetails, PassiveServingSummary, PresentedWay,
-        PresentedWayOrigin, PresentedWayStanding, WRONG_PIN_ATTEMPT_MESSAGE,
+        ExplicitCheckOutcome, ExplicitCheckStanding, PAUSED_ACCESS_REMEDY, PassiveRemoteDetails,
+        PassiveServingSummary, PresentedWay, PresentedWayOrigin, PresentedWayStanding,
+        WRONG_PIN_ATTEMPT_MESSAGE,
     },
     identity_copy::describe_saved_identity,
     status::StatusRole,
@@ -61,13 +62,15 @@ pub(crate) fn remote_part_key(name: &str, part: &str) -> String {
     format!("settings-remote-{name}-{part}")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct RemoteObservation {
     fingerprint: String,
     ways: Vec<Way>,
     base_status: RemoteStatus,
     health: Result<RemoteHealth, String>,
     wrong_pin: bool,
+    outcome: ExplicitCheckOutcome,
+    checked_at_clock: Option<f64>,
 }
 
 /// Transient view state for the passive Serving status and Paired remotes
@@ -228,6 +231,58 @@ impl ServingView {
 
     pub(crate) fn connectivity_stream_progress_at(&self) -> Option<f64> {
         self.connectivity_stream_progress_at_clock
+    }
+
+    /// Whether any outgoing remote currently has an explicit connectivity check
+    /// in flight or completed (`#1283`), so the map's 1 s tick can advance
+    /// check ages and transition fresh checks to stale at 30 s.
+    pub(crate) fn has_explicit_checks(&self) -> bool {
+        !self.checking_remotes.is_empty()
+            || !self.observations.is_empty()
+            || self
+                .connectivity
+                .values()
+                .any(|c| c.last_check_age_ms.is_some())
+    }
+
+    /// Computes typed explicit-check standings for every outgoing remote with
+    /// an in-flight, completed, or server-recorded check (`#1283`).
+    pub(crate) fn check_standings(
+        &self,
+        now_clock: Option<f64>,
+        connectivity_elapsed_ms: u64,
+    ) -> HashMap<String, ExplicitCheckStanding> {
+        let mut standings = HashMap::new();
+        for (name, snapshot) in &self.connectivity {
+            if let Some(base_age_ms) = snapshot.last_check_age_ms {
+                let age_ms = base_age_ms.saturating_add(connectivity_elapsed_ms);
+                standings.insert(
+                    name.clone(),
+                    ExplicitCheckStanding::completed(ExplicitCheckOutcome::Recorded, age_ms),
+                );
+            }
+        }
+        for (name, obs) in &self.observations {
+            let age_ms = match (obs.checked_at_clock, now_clock) {
+                (Some(checked_at), Some(now)) if now > checked_at => {
+                    ((now - checked_at) * 1000.0) as u64
+                }
+                _ => self
+                    .connectivity
+                    .get(name)
+                    .and_then(|c| c.last_check_age_ms)
+                    .map(|ms| ms.saturating_add(connectivity_elapsed_ms))
+                    .unwrap_or(0),
+            };
+            standings.insert(
+                name.clone(),
+                ExplicitCheckStanding::completed(obs.outcome, age_ms),
+            );
+        }
+        for name in &self.checking_remotes {
+            standings.insert(name.clone(), ExplicitCheckStanding::Checking);
+        }
+        standings
     }
 
     pub(crate) fn stamp_connectivity_stream_progress(&mut self, clock: f64) {
@@ -547,6 +602,7 @@ impl Window {
         }
         self.settings.serving.observations.remove(name);
         let request_id = self.settings.serving.take_request_id();
+        self.reconcile_network_map();
         self.reply(vec![Ask::Own(OwnRequest::CheckRemoteConnectivity {
             request_id,
             remote: name.to_owned(),
@@ -562,12 +618,18 @@ impl Window {
         self.settings.serving.checking_remotes.remove(&remote);
         let Some(listed) = self.model.remotes().named(&remote) else {
             self.settings.serving.observations.remove(&remote);
+            self.reconcile_network_map();
             return;
         };
         let fingerprint = listed.fingerprint.clone();
         let ways = listed.ways.clone();
         let base_status = listed.status;
         let wrong_pin = result.as_ref().is_ok_and(|health| health.wrong_pin);
+        let outcome = match &result {
+            Ok(health) => ExplicitCheckOutcome::from_health(health),
+            Err(failure) => ExplicitCheckOutcome::from_failure_message(&failure.message),
+        };
+        let checked_at_clock = self.network_map.last_clock();
         self.settings.serving.observations.insert(
             remote,
             RemoteObservation {
@@ -576,8 +638,11 @@ impl Window {
                 base_status,
                 health: result.map_err(|failure| failure.message),
                 wrong_pin,
+                outcome,
+                checked_at_clock,
             },
         );
+        self.reconcile_network_map();
     }
 
     /// Expires cached Check connectivity observations whenever a remote is

@@ -1308,6 +1308,9 @@ impl Window {
         if focused && !self.model.notifications().has_attention() {
             self.settings.notification_permission.refresh();
         }
+        if !focused {
+            self.hide_in_place_network_map_revealed_details();
+        }
         self.pr.inactive = !focused;
         self.withdrawn_on_focus = None;
         let applied = self

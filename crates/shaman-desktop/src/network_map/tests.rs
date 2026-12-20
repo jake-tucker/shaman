@@ -4956,3 +4956,412 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
         "stale report must withdraw live connection claims"
     );
 }
+
+#[test]
+fn evidence_inspector_separates_offered_ways_attempts_stale_checks_access_recovery_and_limitations()
+{
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    crate::testing::pose(&mut rt, "network-map-evidence-inspector");
+
+    let inspector_text = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
+    // Live path, access, offered ways, attempts, stale check, recovery, and evidence limitations
+    // are each rendered in their own separated sections.
+    assert!(
+        inspector_text.contains("Relay · QUIC"),
+        "live path must be shown: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Access"),
+        "access standing must be shown: {inspector_text}"
+    );
+
+    let offered_text = collect_all_text(&rt, view::MAP_OFFERED_WAYS_KEY);
+    assert!(
+        offered_text.contains("Offered ways (not live paths)"),
+        "offered ways must be clearly separated: {offered_text}"
+    );
+    assert!(
+        offered_text.contains("Addresses and technical hostnames are hidden until revealed."),
+        "offered ways must explain hidden details: {offered_text}"
+    );
+    // Permitted technical details MUST remain hidden before explicit reveal.
+    for hidden in ["192.168.1.40", "studio.local", "en0"] {
+        assert!(
+            !inspector_text.contains(hidden),
+            "technical detail {hidden:?} must stay hidden before reveal:\n{inspector_text}"
+        );
+    }
+
+    let attempts_text = collect_all_text(&rt, view::MAP_ATTEMPTS_KEY);
+    assert!(
+        attempts_text.contains("Direct QUIC attempt"),
+        "attempts must be shown separately: {attempts_text}"
+    );
+
+    let check_text = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(
+        check_text.contains("Stale check"),
+        "45s-old check must be marked stale: {check_text}"
+    );
+    assert!(
+        check_text.contains("45s ago"),
+        "stale check must show age: {check_text}"
+    );
+
+    let recovery_text = collect_all_text(&rt, view::MAP_RECOVERY_KEY);
+    assert!(
+        recovery_text.contains("UDP didn't answer"),
+        "recovery/fallback evidence must be shown separately: {recovery_text}"
+    );
+
+    let limitations_text = collect_all_text(&rt, view::MAP_EVIDENCE_LIMITATIONS_KEY);
+    assert!(
+        limitations_text.contains("Backup evidence is incomplete on this connection."),
+        "incomplete backup evidence must be explained: {limitations_text}"
+    );
+    assert!(
+        limitations_text.contains("Remote relay carrier unknown"),
+        "missing evidence must be explained: {limitations_text}"
+    );
+}
+
+#[test]
+fn reveal_technical_details_on_demand_and_release_on_leaving_inspection() {
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    crate::testing::pose(&mut rt, "network-map-evidence-inspector");
+
+    // 1. Before reveal: no revealed panel, no IP/hostname/interface in inspector.
+    assert!(rt.find(view::MAP_NETWORK_DETAILS_PANEL_KEY).is_none());
+    assert!(
+        !rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .network_details_revealed()
+    );
+
+    // 2. Press "Show network details": permitted addresses, hostnames, and interfaces appear.
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    let revealed_text = collect_all_text(&rt, view::MAP_NETWORK_DETAILS_PANEL_KEY);
+    assert!(
+        revealed_text.contains("192.168.1.40:7443") || revealed_text.contains("studio.local"),
+        "permitted offered ways must appear on reveal: {revealed_text}"
+    );
+    assert!(
+        revealed_text.contains("en0"),
+        "permitted receiving interface must appear on reveal: {revealed_text}"
+    );
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .revealed_details
+            .is_some()
+    );
+
+    // 3a. Leaving inspection via window switch (focus lost) hides and releases details immediately.
+    rt.window_focus(false);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .revealed_details
+            .is_none(),
+        "window focus loss must hide and release revealed technical details"
+    );
+    assert!(rt.find(view::MAP_NETWORK_DETAILS_PANEL_KEY).is_none());
+
+    // 3b. Reveal again, then leave inspection via selection change -> released immediately.
+    rt.window_focus(true);
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    assert!(rt.find(view::MAP_NETWORK_DETAILS_PANEL_KEY).is_some());
+
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(MapSelection::ThisMachine, &snap);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .revealed_details
+            .is_none(),
+        "selection change must hide and release revealed technical details"
+    );
+
+    // 3c. Re-select connection, reveal, then close inspector -> released immediately.
+    crate::testing::pose(&mut rt, "network-map-evidence-revealed");
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .revealed_details
+            .is_some()
+    );
+    rt.update(|w, _| {
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .set_inspector_open(false);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .revealed_details
+            .is_none(),
+        "closing inspector must hide and release revealed technical details"
+    );
+
+    // 3d. Re-pose revealed, then close map -> released and fresh open starts unrevealed.
+    crate::testing::pose(&mut rt, "network-map-evidence-revealed");
+    rt.update(|w, tx| {
+        w.close_network_map(tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.network_map.is_open_in_place());
+    rt.update(|w, tx| {
+        w.open_network_map(tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .revealed_details
+            .is_none(),
+        "reopening map must start with technical details hidden"
+    );
+}
+
+#[test]
+fn explicit_connectivity_check_outgoing_only_coalesces_and_never_becomes_live_path() {
+    let fp = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let remote = make_remote(
+        "Studio",
+        fp,
+        RemoteStatus::Available,
+        Some(PeerGrantPreset::Full.grant()),
+    );
+    let peer = make_peer(
+        "peer-studio-in",
+        "Studio",
+        fp,
+        false,
+        Vec::new(),
+        PeerGrantPreset::Full.grant(),
+    );
+    let (mut rt, mut asks) = attach_with_pairings(vec![remote], vec![peer]);
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 1,
+            connections: Vec::new(),
+            remotes: Vec::new(),
+            incoming_history: Vec::new(),
+        });
+        w.pose_network_map(
+            MapSelection::Outgoing {
+                fingerprint: fp.to_owned(),
+                alias: "Studio".to_owned(),
+            },
+            MapPresentation::Graph,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let _ = asked(&mut asks);
+
+    // 1. Outgoing pairing offers explicit Check connectivity and coalesces concurrent requests.
+    assert!(rt.find(view::MAP_CHECK_CONNECTIVITY_KEY).is_some());
+    press(&mut rt, view::MAP_CHECK_CONNECTIVITY_KEY);
+    // Second concurrent attempt while first check is in flight MUST coalesce.
+    rt.update(|w, _| {
+        w.check_remote_connectivity("Studio");
+    });
+    rt.frame(1.0 / 60.0);
+    let check_asks: Vec<_> = asked(&mut asks)
+        .into_iter()
+        .filter(|ask| {
+            matches!(
+                ask,
+                crate::run::Ask::Own(crate::run::own::OwnRequest::CheckRemoteConnectivity { .. })
+            )
+        })
+        .collect();
+    assert_eq!(
+        check_asks.len(),
+        1,
+        "concurrent Check connectivity requests for the same outgoing pairing must coalesce"
+    );
+    let checking_text = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(
+        checking_text.contains("Checking connectivity"),
+        "in-flight check must be shown: {checking_text}"
+    );
+
+    // 2. Successful check NEVER turns into a live path.
+    rt.update(|w, _| {
+        w.land_remote_connectivity_checked(
+            "Studio".to_owned(),
+            Ok(shaman_protocol::RemoteHealth {
+                protocol_version: Some(shaman_protocol::PROTOCOL_VERSION),
+                status: RemoteStatus::Available,
+                unreachable: None,
+                host: None,
+                wrong_pin: false,
+            }),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let out = rt
+        .state
+        .network_map
+        .snapshot()
+        .outgoing(fp, "Studio")
+        .expect("outgoing pairing present");
+    assert!(
+        out.connections.is_empty(),
+        "successful connectivity check must NEVER turn into a live connection"
+    );
+    assert!(
+        matches!(out.connectivity, OutgoingConnectivity::Idle),
+        "successful connectivity check must leave idle pairing idle, got {:?}",
+        out.connectivity
+    );
+    let fresh_check_text = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(
+        fresh_check_text.contains("Reachable")
+            && fresh_check_text.contains("does not establish a live path"),
+        "fresh check must say Reachable without claiming a live path: {fresh_check_text}"
+    );
+
+    // 3. Failure case: raw error with IP and token MUST NOT appear in inspector.
+    rt.update(|w, _| {
+        w.check_remote_connectivity("Studio");
+        w.land_remote_connectivity_checked(
+            "Studio".to_owned(),
+            Err(crate::run::own::ProviderFailure {
+                kind: None,
+                message: "TLS dial failed to 192.168.1.40:7443 bearer=sk-secret-raw-err".to_owned(),
+            }),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let failed_text = collect_all_text(&rt, view::MAP_EXPLICIT_CHECK_KEY);
+    assert!(
+        failed_text.contains("Check failed"),
+        "failed check must use typed category: {failed_text}"
+    );
+    for raw in ["TLS dial failed", "192.168.1.40", "sk-secret-raw-err"] {
+        assert!(
+            !failed_text.contains(raw),
+            "raw error text {raw:?} must not leak into inspector: {failed_text}"
+        );
+    }
+
+    // 4. Incoming pairing MUST NOT offer Check connectivity.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        w.network_map
+            .window_mut(&MapTarget::InPlace)
+            .unwrap()
+            .select(
+                MapSelection::Incoming {
+                    fingerprint: fp.to_owned(),
+                    peer_id: "peer-studio-in".to_owned(),
+                },
+                &snap,
+            );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(view::MAP_CHECK_CONNECTIVITY_KEY).is_none(),
+        "incoming pairings must NOT offer Check connectivity"
+    );
+    let incoming_limits = collect_all_text(&rt, view::MAP_EVIDENCE_LIMITATIONS_KEY);
+    assert!(
+        incoming_limits.contains("only available for this machine's outgoing pairings"),
+        "incoming pairing must explain why explicit check is unavailable: {incoming_limits}"
+    );
+
+    // 5. Discovered (reported-only) machine MUST NOT offer Check connectivity.
+    crate::testing::pose(&mut rt, "network-map-discovered-inspector");
+    assert!(
+        rt.find(view::MAP_CHECK_CONNECTIVITY_KEY).is_none(),
+        "reported-only machines must NOT offer Check connectivity"
+    );
+}
+
+#[test]
+fn copy_diagnostics_uses_redacted_allowlist_even_after_reveal() {
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let copied_log = opened.recorded.copied;
+
+    // Pose the revealed scene where IP, hostname, and interface name ARE visible on screen.
+    crate::testing::pose(&mut rt, "network-map-evidence-revealed");
+    let revealed_panel = collect_all_text(&rt, view::MAP_NETWORK_DETAILS_PANEL_KEY);
+    assert!(
+        revealed_panel.contains("en0"),
+        "precondition: interface name is revealed in inspector: {revealed_panel}"
+    );
+
+    // Press "Copy diagnostics" while technical details are revealed.
+    press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+    let copied = copied_log
+        .borrow()
+        .last()
+        .cloned()
+        .expect("Copy diagnostics must write to clipboard");
+
+    // Allowlisted diagnostic fields MUST be present.
+    assert!(
+        copied.contains("Shaman network diagnostics (redacted)"),
+        "{copied}"
+    );
+    assert!(copied.contains("Relay · QUIC"), "{copied}");
+    assert!(copied.contains("26 ms"), "{copied}");
+    assert!(copied.contains("0.5%"), "{copied}");
+    assert!(copied.contains("Local leg: UDP"), "{copied}");
+    assert!(copied.contains("Far leg: WebSocket"), "{copied}");
+    assert!(copied.contains("connection-1"), "{copied}");
+    assert!(copied.contains("Stale check"), "{copied}");
+    assert!(copied.contains("UDP didn't answer"), "{copied}");
+    assert!(copied.contains("Direct attempt"), "{copied}");
+    assert!(copied.contains("remote-1 · conn-1 · Fallback"), "{copied}");
+
+    // Forbidden identifiers, rates, credentials, and raw errors MUST NOT appear
+    // even though technical details were revealed on screen!
+    for forbidden in [
+        "Studio",
+        "aaaa1111",
+        "192.168.1.40",
+        "7443",
+        "relay.shaman.example",
+        "en0",
+        "conn-out-1",
+        "path-out-evidence-1",
+        "B/s",
+        "KiB/s",
+    ] {
+        assert!(
+            !copied.contains(forbidden),
+            "Copy diagnostics leaked forbidden token {forbidden:?} after reveal:\n{copied}"
+        );
+    }
+}

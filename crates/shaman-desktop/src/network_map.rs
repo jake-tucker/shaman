@@ -106,6 +106,7 @@ impl Default for NetworkMapHost {
         let empty_remote = shaman_protocol::RemoteNetworkTopologySnapshot::default();
         let empty_incoming_history = HashMap::new();
         let empty_sampler = shaman_protocol::TrafficRateSampler::default();
+        let empty_checks = HashMap::new();
         Self {
             in_place: None,
             detached: BTreeMap::new(),
@@ -129,6 +130,7 @@ impl Default for NetworkMapHost {
                     local_group_labels: &empty_labels,
                     remote_topology: &empty_remote,
                     traffic_sampler: &empty_sampler,
+                    check_standings: &empty_checks,
                 },
             ),
             local_group_labels: HashMap::new(),
@@ -154,6 +156,17 @@ impl NetworkMapHost {
         if let Some(map) = self.in_place.as_mut() {
             map.recent_changes_expanded = expanded;
             map.selected_history_sequence = selected_sequence;
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_network_details_revealed(&mut self, revealed: bool) {
+        if let Some(map) = self.in_place.as_mut() {
+            if revealed {
+                map.reveal_network_details(&self.snapshot);
+            } else {
+                map.hide_and_release_network_details();
+            }
         }
     }
 
@@ -381,6 +394,16 @@ fn detached_visibility(window: &mut Window, visible: bool, tx: &mut Tx) {
     }
 }
 
+fn detached_focus(window: &mut Window, focused: bool, tx: &mut Tx) {
+    if !focused && let Some(key) = tx.window_key().map(str::to_owned) {
+        if let Some(detached) = window.network_map.detached.get_mut(&key) {
+            detached.hide_and_release_network_details();
+            detached.copied_diagnostics = false;
+        }
+        tx.local_only();
+    }
+}
+
 /// Drives live discovery age ticks, local TTL expiry, and passive loopback
 /// refreshes while any network map window (in-place or detached) is open
 /// (`#1286`). Performs zero work when all map windows are closed.
@@ -442,14 +465,21 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         .settings
         .serving
         .stamp_and_connectivity_elapsed_ms(clock);
-    if !window.settings.serving.live_connections().is_empty() {
-        let conn_sec = conn_elapsed_ms / 1000;
+    if !window.settings.serving.live_connections().is_empty()
+        || window.settings.serving.has_explicit_checks()
+    {
+        let tick_ms = if !window.settings.serving.live_connections().is_empty() {
+            conn_elapsed_ms
+        } else {
+            (clock.max(0.0) * 1000.0) as u64
+        };
+        let conn_sec = tick_ms / 1000;
         if window.network_map.last_connectivity_tick_sec != Some(conn_sec) {
             window.network_map.last_connectivity_tick_sec = Some(conn_sec);
             window.reconcile_network_map();
             changed = true;
         }
-        let ms_to_next_sec = (1000 - (conn_elapsed_ms % 1000)).max(1);
+        let ms_to_next_sec = (1000 - (tick_ms % 1000)).max(1);
         let age_wake = std::time::Duration::from_millis(ms_to_next_sec);
         next_wake = Some(match next_wake {
             Some(existing) => existing.min(age_wake),
@@ -569,6 +599,10 @@ impl Window {
             .settings
             .serving
             .connectivity_elapsed_ms(self.network_map.last_clock);
+        let check_standings = self
+            .settings
+            .serving
+            .check_standings(self.network_map.last_clock, connectivity_elapsed_ms);
         let snapshot = NetworkMapSnapshot::from_local(
             &self.model,
             model::LocalNetworkEvidence {
@@ -584,6 +618,7 @@ impl Window {
                 local_group_labels: &self.network_map.local_group_labels,
                 remote_topology: &self.network_map.remote_topology,
                 traffic_sampler: &self.network_map.traffic_sampler,
+                check_standings: &check_standings,
             },
         );
         self.network_map.refresh_snapshot(snapshot);
@@ -668,6 +703,10 @@ impl Window {
     pub(crate) fn set_detached_network_map_visible(&mut self, key: &str, visible: bool) {
         if let Some(detached) = self.network_map.detached.get_mut(key) {
             detached.visible = visible;
+            if !visible {
+                detached.hide_and_release_network_details();
+                detached.copied_diagnostics = false;
+            }
         }
         if !visible
             && !self.network_map.is_open_in_place()
@@ -675,6 +714,35 @@ impl Window {
         {
             self.network_map.last_passive_refresh_at = None;
             self.network_map.invalidate_traffic_rates();
+        }
+    }
+
+    /// Hides and releases any revealed technical network details on the
+    /// in-place network map when the window loses focus (`#1253`, `#1283`).
+    pub(crate) fn hide_in_place_network_map_revealed_details(&mut self) {
+        if let Some(in_place) = self.network_map.in_place.as_mut() {
+            in_place.hide_and_release_network_details();
+            in_place.copied_diagnostics = false;
+        }
+    }
+
+    /// Copies a redacted diagnostic summary for the currently inspected pairing
+    /// or connection in `target` using the strict `#1252` / `#1283` allowlist,
+    /// even when technical network details are currently revealed.
+    pub(crate) fn copy_network_map_diagnostics(&mut self, target: &MapTarget, tx: &mut Tx) {
+        let text = self.network_map.window(target).and_then(|map| {
+            self.network_map
+                .snapshot
+                .redacted_diagnostics_for(&map.selection, map.ended_connection.as_deref())
+        });
+        if let Some(text) = text {
+            self.services.clipboard.copy(tx, text);
+            if let Some(map) = self.network_map.window_mut(target) {
+                map.copied_diagnostics = true;
+            }
+            if matches!(target, MapTarget::Detached(_)) {
+                tx.local_only();
+            }
         }
     }
 
@@ -844,6 +912,7 @@ impl Window {
             SharedWindowSpec::new(key.clone(), "Network map", (1120.0, 740.0), detached_view)
                 .min_size((640.0, 480.0))
                 .on_key(detached_on_key)
+                .on_focus(detached_focus)
                 .on_visibility(detached_visibility);
         let spec = SharedWindowSpec::on_close(spec, detached_closed);
         let handle = tx.open_shared_window(spec);

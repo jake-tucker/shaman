@@ -5,6 +5,10 @@ use rune::{Cursor, El, LiveRegion, ScrollSpec, TextStyle, Tx, col, el, row, text
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, NodeGraph, NodeGraphChange, PortTone, SegmentedControl,
 };
+use shaman_client_model::connectivity::{
+    CHECK_CONNECTIVITY_LABEL, COPIED_DIAGNOSTICS_LABEL, COPY_DIAGNOSTICS_LABEL,
+    HIDE_NETWORK_DETAILS_LABEL, OfferedWayCategory, SHOW_NETWORK_DETAILS_LABEL,
+};
 use shaman_client_model::network_topology::{
     DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE, REMOTE_STALE_NOTE,
     coverage_entry_label, coverage_status_role, coverage_summary_label,
@@ -62,6 +66,15 @@ pub(crate) const MAP_RECENT_CHANGES_TOGGLE_KEY: &str = "network-map-recent-chang
 pub(crate) const MAP_RECENT_CHANGES_LIST_KEY: &str = "network-map-recent-changes-list";
 pub(crate) const MAP_HISTORY_DETAIL_KEY: &str = "network-map-history-detail";
 pub(crate) const MAP_ENDED_INSPECT_REPLACEMENT_KEY: &str = "network-map-ended-inspect-replacement";
+pub(crate) const MAP_OFFERED_WAYS_KEY: &str = "network-map-offered-ways";
+pub(crate) const MAP_ATTEMPTS_KEY: &str = "network-map-attempts";
+pub(crate) const MAP_EXPLICIT_CHECK_KEY: &str = "network-map-explicit-check";
+pub(crate) const MAP_CHECK_CONNECTIVITY_KEY: &str = "network-map-check-connectivity";
+pub(crate) const MAP_RECOVERY_KEY: &str = "network-map-recovery";
+pub(crate) const MAP_EVIDENCE_LIMITATIONS_KEY: &str = "network-map-evidence-limitations";
+pub(crate) const MAP_NETWORK_DETAILS_TOGGLE_KEY: &str = "network-map-network-details-toggle";
+pub(crate) const MAP_NETWORK_DETAILS_PANEL_KEY: &str = "network-map-network-details-panel";
+pub(crate) const MAP_COPY_DIAGNOSTICS_KEY: &str = "network-map-copy-diagnostics";
 
 pub(crate) fn inspector_history_event_key(sequence: u64) -> String {
     format!("network-map-history-event-{sequence}")
@@ -106,9 +119,8 @@ fn inspector_machine_discovery_associations(
                 ""
             };
             Button::new(format!(
-                "{} · {}{} · {}",
+                "{}{} · {}",
                 assoc.group_label,
-                assoc.interface_name,
                 inferred_tag,
                 format_elapsed_age(assoc.age_ms)
             ))
@@ -400,7 +412,7 @@ fn toolbar(
                 .control_size(ControlSize::Small)
                 .on_press(move |w: &mut Window, tx: &mut Tx| {
                     mutate_target(w, &toggle_target, tx, |m, _, _| {
-                        m.inspector_open = !m.inspector_open;
+                        m.set_inspector_open(!m.inspector_open);
                     });
                 })
                 .build(kit)
@@ -1817,16 +1829,12 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
     let c = &kit.c;
 
     let mut panel = col()
-        .key(MAP_INSPECTOR_KEY)
-        .role("region")
-        .label("Network map inspector")
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .fill(c.bg_base)
+        .padding(14.0)
+        .gap(8.0)
         .scroll(ScrollSpec::default());
 
     match &map.selection {
@@ -2115,13 +2123,14 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         );
                     }
                 }
-                panel = panel.child(section_label("Saved ways (not live connections)", kit));
-                if out.saved_ways.is_empty() {
-                    panel = panel.child(muted_note("No saved ways recorded.", kit));
-                } else {
-                    for way in &out.saved_ways {
-                        panel = panel.child(inspector_row(way.kind, &way.address, kit));
-                    }
+                for el in view_outgoing_diagnostics_sections(out, target, kit) {
+                    panel = panel.child(el);
+                }
+                if let Some(el) = view_evidence_limitations_section(snapshot, map, kit) {
+                    panel = panel.child(el);
+                }
+                if let Some(el) = view_revealed_network_details_panel(map, kit) {
+                    panel = panel.child(el);
                 }
 
                 panel = panel.child(
@@ -2203,6 +2212,13 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             .key(inspector_connection_key(&conn.connection_id)),
                         );
                     }
+                }
+
+                if let Some(el) = view_evidence_limitations_section(snapshot, map, kit) {
+                    panel = panel.child(el);
+                }
+                if let Some(el) = view_revealed_network_details_panel(map, kit) {
+                    panel = panel.child(el);
                 }
 
                 panel = panel.child(
@@ -2524,9 +2540,23 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     ConnectionDirection::Outgoing => "Outgoing connection",
                     ConnectionDirection::Incoming => "Incoming connection",
                 };
+                let access_label = match direction {
+                    ConnectionDirection::Outgoing => snapshot
+                        .outgoing(fingerprint, pairing_key)
+                        .map(|o| o.access.label())
+                        .unwrap_or("Access unknown"),
+                    ConnectionDirection::Incoming => snapshot
+                        .incoming(fingerprint, pairing_key)
+                        .map(|i| i.access.label())
+                        .unwrap_or("Access unknown"),
+                };
                 panel = panel
                     .child(inspector_heading(&heading, kit))
-                    .child(inspector_row("Direction", dir_label, kit))
+                    .child(inspector_row(
+                        "Direction",
+                        &format!("{dir_label} · Access: {access_label}"),
+                        kit,
+                    ))
                     .child(inspector_row("Connection ID", &conn.connection_id, kit))
                     .child(muted_note(
                         "Process-local opaque identity scoped to this directed pairing.",
@@ -2705,6 +2735,20 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     &conn.connection_id,
                     kit,
                 ));
+
+                if *direction == ConnectionDirection::Outgoing
+                    && let Some(out) = snapshot.outgoing(fingerprint, pairing_key)
+                {
+                    for el in view_outgoing_diagnostics_sections(out, target, kit) {
+                        panel = panel.child(el);
+                    }
+                }
+                if let Some(el) = view_evidence_limitations_section(snapshot, map, kit) {
+                    panel = panel.child(el);
+                }
+                if let Some(el) = view_revealed_network_details_panel(map, kit) {
+                    panel = panel.child(el);
+                }
 
                 let back_fp = fingerprint.clone();
                 let back_key = pairing_key.clone();
@@ -2889,6 +2933,20 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     &ended.record.connection_id,
                     kit,
                 ));
+
+                if *direction == ConnectionDirection::Outgoing
+                    && let Some(out) = snapshot.outgoing(fingerprint, pairing_key)
+                {
+                    for el in view_outgoing_diagnostics_sections(out, target, kit) {
+                        panel = panel.child(el);
+                    }
+                }
+                if let Some(el) = view_evidence_limitations_section(snapshot, map, kit) {
+                    panel = panel.child(el);
+                }
+                if let Some(el) = view_revealed_network_details_panel(map, kit) {
+                    panel = panel.child(el);
+                }
 
                 let back_fp = fingerprint.clone();
                 let back_key = pairing_key.clone();
@@ -3132,7 +3190,27 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
         }
     }
 
-    panel
+    let mut container = col()
+        .key(MAP_INSPECTOR_KEY)
+        .role("region")
+        .label("Network map inspector")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(c.bg_base)
+        .child(panel);
+
+    if matches!(
+        map.selection,
+        MapSelection::Outgoing { .. }
+            | MapSelection::Incoming { .. }
+            | MapSelection::Connection { .. }
+    ) {
+        container = container.child(view_inspector_diagnostics_footer(map, target, kit));
+    }
+
+    container
 }
 
 fn stale_stream_banner(kit: &Kit) -> El {
@@ -3297,6 +3375,189 @@ fn view_recent_changes_section(
     }
 
     section
+}
+
+fn view_outgoing_diagnostics_sections(
+    out: &OutgoingPairing,
+    target: &MapTarget,
+    kit: &Kit,
+) -> Vec<El> {
+    let mut sections = Vec::new();
+
+    // 1. Offered ways (strictly separate from live paths; technical details hidden by default).
+    let offered_summary = OfferedWayCategory::redacted_summary(&out.way_categories);
+    let mut offered_col = col()
+        .w_full()
+        .gap(4.0)
+        .key(MAP_OFFERED_WAYS_KEY)
+        .child(section_label("Offered ways (not live paths)", kit))
+        .child(inspector_row("Offered ways", &offered_summary, kit));
+    if !out.saved_ways.is_empty() {
+        offered_col = offered_col.child(muted_note(
+            "Addresses and technical hostnames are hidden until revealed.",
+            kit,
+        ));
+    }
+    sections.push(offered_col);
+
+    // 2. Attempts currently in progress (strictly separate from offered ways and live paths).
+    let mut attempts_col = col()
+        .w_full()
+        .gap(4.0)
+        .key(MAP_ATTEMPTS_KEY)
+        .child(section_label("Attempts", kit));
+    if out.attempts.is_empty() {
+        attempts_col = attempts_col.child(muted_note("No attempts in progress.", kit));
+    } else {
+        for attempt in &out.attempts {
+            attempts_col = attempts_col.child(inspector_row("In progress", &attempt.label, kit));
+        }
+    }
+    sections.push(attempts_col);
+
+    // 3. Explicit bounded connectivity check (outgoing pairings only; never becomes a live path).
+    let check_alias = out.alias.clone();
+    let check_target = target.clone();
+    let check_btn = Button::new(if out.check_standing.is_checking() {
+        "Checking connectivity…"
+    } else {
+        CHECK_CONNECTIVITY_LABEL
+    })
+    .variant(ButtonVariant::Outline)
+    .control_size(ControlSize::Small)
+    .disabled(out.check_standing.is_checking())
+    .on_press(move |w: &mut Window, tx: &mut Tx| {
+        w.check_remote_connectivity(&check_alias);
+        if matches!(check_target, MapTarget::Detached(_)) {
+            tx.local_only();
+        }
+    })
+    .build(kit)
+    .key(MAP_CHECK_CONNECTIVITY_KEY);
+
+    let check_col = col()
+        .w_full()
+        .gap(4.0)
+        .key(MAP_EXPLICIT_CHECK_KEY)
+        .child(section_label("Explicit check", kit))
+        .child(inspector_row(
+            "Check status",
+            &out.check_standing.label(),
+            kit,
+        ))
+        .child(check_btn);
+    sections.push(check_col);
+
+    // 4. Recovery & fallback evidence (separate from live paths).
+    let mut recovery_col = col()
+        .w_full()
+        .gap(4.0)
+        .key(MAP_RECOVERY_KEY)
+        .child(section_label("Recovery", kit));
+    if let Some(note) = &out.diagnostic_note {
+        recovery_col = recovery_col.child(inspector_row("Status", note, kit));
+    } else {
+        recovery_col = recovery_col.child(muted_note("No active recovery issues.", kit));
+    }
+    sections.push(recovery_col);
+
+    sections
+}
+
+fn view_evidence_limitations_section(
+    snapshot: &NetworkMapSnapshot,
+    map: &NetworkMapWindow,
+    kit: &Kit,
+) -> Option<El> {
+    let limitations =
+        snapshot.evidence_limitations_for(&map.selection, map.ended_connection.as_deref());
+    if limitations.is_empty() {
+        return None;
+    }
+    let mut col_el = col()
+        .w_full()
+        .gap(4.0)
+        .key(MAP_EVIDENCE_LIMITATIONS_KEY)
+        .child(section_label("Evidence limitations", kit));
+    for note in limitations {
+        col_el = col_el.child(muted_note(&note, kit));
+    }
+    Some(col_el)
+}
+
+fn view_revealed_network_details_panel(map: &NetworkMapWindow, kit: &Kit) -> Option<El> {
+    let details = map.revealed_details.as_ref()?;
+    let mut revealed_panel = col()
+        .w_full()
+        .gap(4.0)
+        .key(MAP_NETWORK_DETAILS_PANEL_KEY)
+        .child(section_label("Network details", kit))
+        .child(muted_note(
+            "Permitted technical details (hidden and released automatically when leaving inspection).",
+            kit,
+        ));
+    if details.ways.is_empty() && details.interfaces.is_empty() {
+        revealed_panel = revealed_panel.child(muted_note(
+            "No permitted addresses, hostnames, or interfaces recorded for this inspection.",
+            kit,
+        ));
+    } else {
+        for way in &details.ways {
+            revealed_panel = revealed_panel.child(inspector_row(way.kind, &way.address, kit));
+        }
+        for iface in &details.interfaces {
+            revealed_panel = revealed_panel.child(inspector_row(
+                &format!("Interface ({})", iface.group_label),
+                &iface.interface_name,
+                kit,
+            ));
+        }
+    }
+    Some(revealed_panel)
+}
+
+fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget, kit: &Kit) -> El {
+    let c = &kit.c;
+    let revealed = map.network_details_revealed();
+    let toggle_target = target.clone();
+    let copy_target = target.clone();
+    row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .child(
+            Button::new(if revealed {
+                HIDE_NETWORK_DETAILS_LABEL
+            } else {
+                SHOW_NETWORK_DETAILS_LABEL
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                mutate_target(w, &toggle_target, tx, |m, snap, _| {
+                    m.toggle_network_details(snap);
+                });
+            })
+            .build(kit)
+            .key(MAP_NETWORK_DETAILS_TOGGLE_KEY),
+        )
+        .child(
+            Button::new(if map.copied_diagnostics {
+                COPIED_DIAGNOSTICS_LABEL
+            } else {
+                COPY_DIAGNOSTICS_LABEL
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                w.copy_network_map_diagnostics(&copy_target, tx);
+            })
+            .build(kit)
+            .key(MAP_COPY_DIAGNOSTICS_KEY)
+            .help("Copies a redacted summary using the allowlist, even while technical details are revealed."),
+        )
 }
 
 fn inspector_heading(title: &str, kit: &Kit) -> El {

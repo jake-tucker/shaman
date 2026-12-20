@@ -19,13 +19,14 @@
 use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use shaman_protocol::{
-    ActiveConnectionDetail, DirectAddressPolicy, DirectIpEndpoint, DirectPorts,
+    ActiveConnectionDetail, BackupEvidence, DirectAddressPolicy, DirectIpEndpoint, DirectPorts,
     EMPTY_CONNECTIVITY_HISTORY_MESSAGE, HostnameProvenance, HostnameSpec, IpProvenance,
-    LISTENER_CLOSED_REMEDY as PROTOCOL_LISTENER_CLOSED_REMEDY, ListenerState, ManualIpEndpoint,
-    RedactedHistoryEntry, Remote, RemoteAttemptDetail, RemoteConnectivitySnapshot,
-    RemoteDiagnosticReason, RemoteStatus, ServingForwardingWarning, ServingPathKind,
-    ServingSettings, StagedDirectWay, StagedOffer, StagedOfferError, StagedOfferInput, StagedWay,
-    UdpBindStatus, UnreachableReason, Way, format_check_age,
+    LISTENER_CLOSED_REMEDY as PROTOCOL_LISTENER_CLOSED_REMEDY, ListenerState, LiveConnectionRecord,
+    LocalDiscoveryStanding, ManualIpEndpoint, RedactedHistoryEntry, Remote, RemoteAttemptDetail,
+    RemoteConnectivitySnapshot, RemoteDiagnosticReason, RemoteHealth, RemoteStatus,
+    ServingForwardingWarning, ServingPathKind, ServingSettings, StagedDirectWay, StagedOffer,
+    StagedOfferError, StagedOfferInput, StagedWay, UdpBindStatus, UnreachableReason, Way,
+    format_check_age, format_elapsed_age,
 };
 
 use crate::remote_access::{Barred, RemoteAccess};
@@ -73,6 +74,524 @@ pub const LISTENER_CLOSED_REMEDY: &str = PROTOCOL_LISTENER_CLOSED_REMEDY;
 
 /// Label for copying a redacted connectivity history account (ADR-0124).
 pub const COPY_REDACTED_HISTORY_LABEL: &str = "Copy redacted history";
+
+/// Label for revealing permitted technical network details on demand (`#1253`, `#1283`).
+pub const SHOW_NETWORK_DETAILS_LABEL: &str = "Show network details";
+
+/// Label for hiding and releasing revealed technical network details (`#1253`, `#1283`).
+pub const HIDE_NETWORK_DETAILS_LABEL: &str = "Hide network details";
+
+/// Label for copying a redacted diagnostic summary (`#1252`, `#1253`, `#1283`).
+pub const COPY_DIAGNOSTICS_LABEL: &str = "Copy diagnostics";
+
+/// Confirmation label after copying redacted diagnostics (`#1283`).
+pub const COPIED_DIAGNOSTICS_LABEL: &str = "Copied diagnostics";
+
+/// Age in milliseconds after which an explicit connectivity check is marked
+/// stale (`#1252`, `#1283`).
+pub const CHECK_STALE_THRESHOLD_MS: u64 = 30_000;
+
+/// Non-identifying category of a saved/offered way (`#1283`).
+///
+/// Shown by default in the inspector and in redacted diagnostic copies so
+/// addresses, technical hostnames, relay URLs, and WSL distro names remain
+/// hidden until explicitly revealed.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OfferedWayCategory {
+    Direct,
+    Hostname,
+    Relay,
+    Wsl,
+    Unknown,
+}
+
+impl OfferedWayCategory {
+    pub fn from_way(way: &Way) -> Self {
+        match way {
+            Way::Direct(_) => Self::Direct,
+            Way::Hostname { .. } => Self::Hostname,
+            Way::Relay(_) => Self::Relay,
+            Way::Wsl { .. } => Self::Wsl,
+            Way::Unknown => Self::Unknown,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct address",
+            Self::Hostname => "Hostname",
+            Self::Relay => "Relay",
+            Self::Wsl => "WSL",
+            Self::Unknown => "Saved way",
+        }
+    }
+
+    /// Formats a safe, non-identifying count summary of offered ways (never
+    /// includes IP addresses, hostnames, relay URLs, or WSL distro names).
+    pub fn redacted_summary(categories: &[Self]) -> String {
+        if categories.is_empty() {
+            return "No offered ways recorded".to_owned();
+        }
+        let mut direct = 0usize;
+        let mut hostname = 0usize;
+        let mut relay = 0usize;
+        let mut wsl = 0usize;
+        let mut unknown = 0usize;
+        for cat in categories {
+            match cat {
+                Self::Direct => direct += 1,
+                Self::Hostname => hostname += 1,
+                Self::Relay => relay += 1,
+                Self::Wsl => wsl += 1,
+                Self::Unknown => unknown += 1,
+            }
+        }
+        let mut parts = Vec::new();
+        if direct > 0 {
+            parts.push(if direct == 1 {
+                "1 direct address".to_owned()
+            } else {
+                format!("{direct} direct addresses")
+            });
+        }
+        if hostname > 0 {
+            parts.push(if hostname == 1 {
+                "1 hostname".to_owned()
+            } else {
+                format!("{hostname} hostnames")
+            });
+        }
+        if relay > 0 {
+            parts.push(if relay == 1 {
+                "1 relay".to_owned()
+            } else {
+                format!("{relay} relays")
+            });
+        }
+        if wsl > 0 {
+            parts.push(if wsl == 1 {
+                "1 WSL way".to_owned()
+            } else {
+                format!("{wsl} WSL ways")
+            });
+        }
+        if unknown > 0 {
+            parts.push(if unknown == 1 {
+                "1 saved way".to_owned()
+            } else {
+                format!("{unknown} saved ways")
+            });
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Safe, non-identifying unreachable category derived from [`UnreachableReason`]
+/// without retaining relay URLs, account names, WSL distro names, or raw detail
+/// strings (`#1283`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExplicitCheckUnreachableKind {
+    RelayCapReached,
+    RelayDifferentAccounts,
+    RelayLoginNeeded,
+    WslDistroMissing,
+    WslServerStopped,
+    WslDistroStopped,
+    WslUnavailable,
+    Unknown,
+}
+
+impl ExplicitCheckUnreachableKind {
+    pub fn from_reason(reason: &UnreachableReason) -> Self {
+        match reason {
+            UnreachableReason::RelayCapReached { .. } => Self::RelayCapReached,
+            UnreachableReason::RelayDifferentAccounts { .. } => Self::RelayDifferentAccounts,
+            UnreachableReason::RelayLoginNeeded { .. } => Self::RelayLoginNeeded,
+            UnreachableReason::WslDistroMissing { .. } => Self::WslDistroMissing,
+            UnreachableReason::WslServerStopped { .. } => Self::WslServerStopped,
+            UnreachableReason::WslDistroStopped { .. } => Self::WslDistroStopped,
+            UnreachableReason::WslUnavailable { .. } => Self::WslUnavailable,
+            UnreachableReason::Unknown => Self::Unknown,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RelayCapReached => "Relay connection limit reached",
+            Self::RelayDifferentAccounts => "Relay accounts differ",
+            Self::RelayLoginNeeded => "Relay login needed",
+            Self::WslDistroMissing => "WSL distribution missing",
+            Self::WslServerStopped => "WSL server is stopped",
+            Self::WslDistroStopped => "WSL distribution is stopped",
+            Self::WslUnavailable => "WSL is unavailable",
+            Self::Unknown => "Unavailable",
+        }
+    }
+}
+
+/// Typed, raw-error-free outcome of an explicit bounded connectivity check
+/// (`#1283`). Never carries raw error text, addresses, or identifiers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExplicitCheckOutcome {
+    /// Explicit check reached the remote. Does NOT establish a live path.
+    Reachable,
+    /// Passive server snapshot recorded a previous explicit check age without
+    /// a local in-window outcome detail.
+    Recorded,
+    /// Explicit check could not reach the remote.
+    Unavailable {
+        reason: Option<ExplicitCheckUnreachableKind>,
+        wrong_pin: bool,
+    },
+    /// Authenticated revocation reported by the remote.
+    Revoked,
+    /// Remote needs an update (ADR-0078: names the side to update).
+    NeedsRemoteUpdate,
+    /// Local machine needs an update (ADR-0078: names the side to update).
+    NeedsLocalUpdate,
+    /// Bounded check exceeded its deadline.
+    TimedOut,
+    /// Check failed for a non-specific transport or local reason.
+    Failed,
+}
+
+impl ExplicitCheckOutcome {
+    pub fn from_health(health: &RemoteHealth) -> Self {
+        let reason = health
+            .unreachable
+            .as_ref()
+            .map(ExplicitCheckUnreachableKind::from_reason);
+        if health.wrong_pin {
+            return Self::Unavailable {
+                reason,
+                wrong_pin: true,
+            };
+        }
+        match health.status {
+            RemoteStatus::Available => Self::Reachable,
+            RemoteStatus::Unavailable => Self::Unavailable {
+                reason,
+                wrong_pin: false,
+            },
+            RemoteStatus::Revoked => Self::Revoked,
+            RemoteStatus::Behind => Self::NeedsRemoteUpdate,
+            RemoteStatus::Ahead => Self::NeedsLocalUpdate,
+        }
+    }
+
+    /// Maps an arbitrary check error message to a safe typed category without
+    /// retaining raw error strings, addresses, hostnames, or credentials.
+    pub fn from_failure_message(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline") {
+            Self::TimedOut
+        } else {
+            Self::Failed
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Reachable => "Reachable",
+            Self::Recorded => "Checked",
+            Self::Unavailable {
+                wrong_pin: true, ..
+            } => "Wrong server identity on this attempt",
+            Self::Unavailable {
+                reason: Some(kind), ..
+            } => kind.label(),
+            Self::Unavailable { .. } => "Unavailable",
+            Self::Revoked => "Pairing revoked",
+            Self::NeedsRemoteUpdate => "Update the other machine",
+            Self::NeedsLocalUpdate => "Update Shaman on this machine",
+            Self::TimedOut => "Check timed out",
+            Self::Failed => "Check failed",
+        }
+    }
+}
+
+/// Standing of explicit bounded `Check connectivity` for one outgoing pairing,
+/// strictly separate from live paths (`#1283`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExplicitCheckStanding {
+    #[default]
+    NotRun,
+    Checking,
+    Completed {
+        outcome: ExplicitCheckOutcome,
+        age_ms: u64,
+        stale: bool,
+    },
+}
+
+impl ExplicitCheckStanding {
+    pub fn completed(outcome: ExplicitCheckOutcome, age_ms: u64) -> Self {
+        Self::Completed {
+            outcome,
+            age_ms,
+            stale: age_ms >= CHECK_STALE_THRESHOLD_MS,
+        }
+    }
+
+    pub const fn is_checking(self) -> bool {
+        matches!(self, Self::Checking)
+    }
+
+    pub const fn is_stale(self) -> bool {
+        matches!(self, Self::Completed { stale: true, .. })
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::NotRun => "Not checked".to_owned(),
+            Self::Checking => "Checking connectivity…".to_owned(),
+            Self::Completed {
+                outcome,
+                age_ms,
+                stale,
+            } => {
+                let age = format_elapsed_age(age_ms);
+                if stale {
+                    format!("Stale check · {} · last checked {age}", outcome.label())
+                } else if outcome == ExplicitCheckOutcome::Reachable {
+                    format!(
+                        "{} · checked {age} (explicit check only; does not establish a live path)",
+                        outcome.label()
+                    )
+                } else {
+                    format!("{} · checked {age}", outcome.label())
+                }
+            }
+        }
+    }
+}
+
+/// Maps a raw attempt label to a safe transport category for redacted
+/// diagnostic copy so addresses, hostnames, and raw errors never leak.
+pub fn sanitized_attempt_category(raw_label: &str) -> &'static str {
+    let lower = raw_label.to_ascii_lowercase();
+    if lower.contains("relay") {
+        "Relay attempt"
+    } else if lower.contains("wsl") {
+        "WSL attempt"
+    } else if lower.contains("quic") || lower.contains("direct") || lower.contains("tcp") {
+        "Direct attempt"
+    } else {
+        "Connection attempt"
+    }
+}
+
+/// Scope of a redacted diagnostic copy (`#1252`, `#1283`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedactedDiagnosticsScope {
+    OutgoingPairing,
+    IncomingPairing,
+    OutgoingConnection,
+    IncomingConnection,
+}
+
+impl RedactedDiagnosticsScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OutgoingPairing => "Outgoing pairing",
+            Self::IncomingPairing => "Incoming pairing",
+            Self::OutgoingConnection => "Outgoing connection",
+            Self::IncomingConnection => "Incoming connection",
+        }
+    }
+}
+
+/// Safe, non-identifying access standing category for redacted diagnostic copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedactedAccessCategory {
+    Allowed,
+    ReadOnly,
+    Paused,
+    Unknown,
+}
+
+impl RedactedAccessCategory {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed",
+            Self::ReadOnly => "Read-only",
+            Self::Paused => "Paused",
+            Self::Unknown => "Access unknown",
+        }
+    }
+}
+
+/// One connection included in a redacted diagnostic copy, keyed only by an
+/// ephemeral anonymous reference (`connection-1`, `connection-2`, …).
+#[derive(Clone, Debug)]
+pub struct RedactedDiagnosticsConnection<'a> {
+    pub anonymous_ref: String,
+    pub record: &'a LiveConnectionRecord,
+    pub ended: bool,
+}
+
+/// Allowlisted inputs for user-initiated **Copy diagnostics** (`#1252`, `#1283`).
+///
+/// Deliberately omits traffic rates, IP addresses, hostnames, relay URLs,
+/// interface names, Wi-Fi names, machine aliases, fingerprints, session IDs,
+/// subscription IDs, credentials, and raw error strings so copying can never
+/// leak them even when technical details are revealed in the inspector.
+#[derive(Clone, Debug)]
+pub struct RedactedDiagnosticsInput<'a> {
+    pub scope: RedactedDiagnosticsScope,
+    pub access: RedactedAccessCategory,
+    pub connections: Vec<RedactedDiagnosticsConnection<'a>>,
+    pub aggregate_backup: Option<ServingPathKind>,
+    pub offered_ways: &'a [OfferedWayCategory],
+    pub attempts: &'a [RemoteAttemptDetail],
+    pub check_standing: ExplicitCheckStanding,
+    pub udp_suppressed: bool,
+    pub diagnostic_reason: Option<RemoteDiagnosticReason>,
+    pub discovery_standing: LocalDiscoveryStanding,
+    pub evidence_limitations: Vec<String>,
+    pub history: &'a [RedactedHistoryEntry],
+}
+
+/// Formats a user-initiated redacted diagnostic summary using the strict
+/// `#1252` / `#1283` allowlist: available latency, estimated loss, measurement
+/// ages, transport kinds, anonymous connection references, relative timing,
+/// and typed reason categories.
+pub fn format_redacted_diagnostics(input: &RedactedDiagnosticsInput<'_>) -> String {
+    let mut lines = Vec::new();
+    lines.push("Shaman network diagnostics (redacted)".to_owned());
+    lines.push(format!("Scope: {}", input.scope.label()));
+    lines.push(format!("Access: {}", input.access.label()));
+
+    if input.connections.is_empty() {
+        lines.push("Live paths: none".to_owned());
+    } else {
+        for conn in &input.connections {
+            let state = if conn.ended { "ended" } else { "live" };
+            let primary = conn.record.primary_label();
+            let response_age = conn
+                .record
+                .primary
+                .as_ref()
+                .and_then(|p| p.last_response_age_ms)
+                .map(format_elapsed_age)
+                .unwrap_or_else(|| "not observed".to_owned());
+            let latency = conn
+                .record
+                .primary
+                .as_ref()
+                .map(|p| p.latency.label())
+                .unwrap_or_else(|| "Unavailable".to_owned());
+            let loss = conn
+                .record
+                .primary
+                .as_ref()
+                .map(|p| p.loss.label())
+                .unwrap_or_else(|| "Unavailable".to_owned());
+            lines.push(format!(
+                "Connection {} ({state}): {primary} · last response: {response_age} · latency: {latency} · estimated loss: {loss}",
+                conn.anonymous_ref
+            ));
+            if let Some(primary_path) = &conn.record.primary
+                && let Some((local_leg, far_leg)) =
+                    primary_path.relay_leg_labels(&conn.anonymous_ref)
+            {
+                lines.push(format!("  Relay legs: {local_leg}; {far_leg}"));
+            }
+            if !conn.record.backups.is_empty() {
+                for (idx, backup) in conn.record.backups.iter().enumerate() {
+                    let age = backup
+                        .last_validation_age_ms
+                        .map(|ms| format!("validated {}", format_elapsed_age(ms)))
+                        .unwrap_or_else(|| backup.state.label().to_owned());
+                    lines.push(format!(
+                        "  Backup {}: {} · {} · {} · latency: {}",
+                        idx + 1,
+                        backup.label(),
+                        backup.state.label(),
+                        age,
+                        backup.latency.label()
+                    ));
+                }
+            } else if conn.record.backup_evidence == BackupEvidence::Complete {
+                lines.push("  Backup: No backup".to_owned());
+            } else {
+                lines.push("  Backup: Backup unknown".to_owned());
+            }
+            for missing in &conn.record.missing_evidence {
+                lines.push(format!("  Missing evidence: {}", missing.label()));
+            }
+        }
+    }
+
+    if let Some(agg) = input.aggregate_backup {
+        lines.push(format!(
+            "Aggregate backup: {} (ownership unknown across connections)",
+            agg.label()
+        ));
+    }
+
+    if matches!(
+        input.scope,
+        RedactedDiagnosticsScope::OutgoingPairing | RedactedDiagnosticsScope::OutgoingConnection
+    ) {
+        lines.push(format!(
+            "Offered ways: {}",
+            OfferedWayCategory::redacted_summary(input.offered_ways)
+        ));
+        if input.attempts.is_empty() {
+            lines.push("Attempts: none".to_owned());
+        } else {
+            let categories: Vec<&str> = input
+                .attempts
+                .iter()
+                .map(|a| sanitized_attempt_category(&a.label))
+                .collect();
+            lines.push(format!("Attempts: {}", categories.join(", ")));
+        }
+        lines.push(format!("Explicit check: {}", input.check_standing.label()));
+    } else {
+        lines.push("Explicit check: unavailable for incoming pairings".to_owned());
+    }
+
+    if input.udp_suppressed {
+        lines.push(format!(
+            "Recovery: {}; preferring TCP for this destination on this network.",
+            shaman_protocol::UDP_DID_NOT_ANSWER
+        ));
+    } else if let Some(note) = input
+        .diagnostic_reason
+        .and_then(RemoteDiagnosticReason::detail_note)
+    {
+        lines.push(format!("Recovery: {note}"));
+    } else {
+        lines.push("Recovery: none".to_owned());
+    }
+
+    let discovery_note = match input.discovery_standing {
+        LocalDiscoveryStanding::Active => None,
+        LocalDiscoveryStanding::DeniedOrDisabled => {
+            Some("Local discovery is turned off or local-network permission was denied.")
+        }
+        LocalDiscoveryStanding::Unavailable => Some("Local discovery is unavailable."),
+    };
+    if let Some(note) = discovery_note {
+        lines.push(format!("Evidence limitation: {note}"));
+    }
+    for limitation in &input.evidence_limitations {
+        lines.push(format!("Evidence limitation: {limitation}"));
+    }
+
+    lines.push("Recent changes:".to_owned());
+    if input.history.is_empty() {
+        lines.push(format!("  {EMPTY_CONNECTIVITY_HISTORY_MESSAGE}"));
+    } else {
+        for entry in input.history {
+            lines.push(format!("  - {}", entry.format_line()));
+        }
+    }
+
+    lines.join("\n")
+}
 
 /// Snapshot of the Serving listener's actual TCP state (Phase 1 makes no UDP
 /// claims).
@@ -1808,5 +2327,182 @@ mod tests {
         assert_eq!(timeline_b[0].title, "Connected");
         assert_eq!(timeline_b[1].sequence, 6);
         assert_eq!(timeline_b[1].title, "Access changed");
+    }
+
+    #[test]
+    fn redacted_diagnostics_copy_uses_allowlist_and_excludes_identifiers_rates_credentials_and_raw_errors()
+     {
+        use shaman_protocol::{
+            BackupPathObservation, ConnectionDirection, ConnectivityTransitionKind,
+            MissingConnectionEvidence, PathInstance, PathLatencyReading, PathLossReading,
+            RelayLegCarrier, TransportByteCounters,
+        };
+
+        let mut primary = PathInstance::new("path-secret-studio-1", ServingPathKind::RelayQuic);
+        primary.last_response_age_ms = Some(4_000);
+        primary.latency = PathLatencyReading::Measured {
+            smoothed_ms: 28,
+            sample_age_ms: 3_000,
+        };
+        primary.loss = PathLossReading::Measured {
+            lost_packets: 1,
+            eligible_sent_packets: 200,
+        };
+        primary.this_device_carrier = Some(RelayLegCarrier::Udp);
+        primary.remote_carrier = Some(RelayLegCarrier::WebSocket);
+        primary.traffic_counters = Some(TransportByteCounters {
+            bytes_sent: 987_654,
+            bytes_received: 654_321,
+            sampled_at_ms: 10_000,
+        });
+
+        let mut backup =
+            BackupPathObservation::ready("backup-secret-2", ServingPathKind::DirectQuic);
+        backup.last_validation_age_ms = Some(6_000);
+        backup.latency = PathLatencyReading::Measured {
+            smoothed_ms: 14,
+            sample_age_ms: 2_000,
+        };
+
+        let record = LiveConnectionRecord {
+            connection_id: "conn-studio-192.168.1.40".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+                .to_owned(),
+            remote_alias: Some("Studio-Secret-Name".to_owned()),
+            peer_id: Some("peer-secret-99".to_owned()),
+            primary: Some(primary),
+            backups: vec![backup],
+            backup_evidence: BackupEvidence::Complete,
+            work_state: shaman_protocol::ConnectionWorkState::CarryingWork,
+            subscriptions: vec![shaman_protocol::BoundSubscription {
+                subscription_id: "sub-secret-token-42".to_owned(),
+                session_id: Some("sess-secret-token-42".to_owned()),
+                kind: shaman_protocol::SubscriptionKind::SessionEvents,
+            }],
+            missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+        };
+
+        let ways = vec![
+            OfferedWayCategory::Direct,
+            OfferedWayCategory::Hostname,
+            OfferedWayCategory::Relay,
+        ];
+        let attempts = vec![RemoteAttemptDetail {
+            label: "Dialing direct 192.168.1.40:7443 (bearer=tok_secret_123)".to_owned(),
+        }];
+        let history = vec![RedactedHistoryEntry {
+            sequence: 1,
+            remote_slot: 1,
+            connection_id: Some(record.connection_id.clone()),
+            connection_slot: Some(1),
+            direction: Some(ConnectionDirection::Outgoing),
+            transition: ConnectivityTransitionKind::PathChanged,
+            previous_path: Some(ServingPathKind::DirectQuic),
+            path: Some(ServingPathKind::RelayQuic),
+            reason: RemoteDiagnosticReason::StalePath,
+            repeat_count: 1,
+            elapsed_ms: 9_000,
+            ..Default::default()
+        }];
+
+        let failed_outcome = ExplicitCheckOutcome::from_failure_message(
+            "TLS handshake error to studio.internal.corp (192.168.1.40:7443) token=sk-live-secret",
+        );
+        assert_eq!(failed_outcome, ExplicitCheckOutcome::Failed);
+
+        let copy = format_redacted_diagnostics(&RedactedDiagnosticsInput {
+            scope: RedactedDiagnosticsScope::OutgoingConnection,
+            access: RedactedAccessCategory::Paused,
+            connections: vec![RedactedDiagnosticsConnection {
+                anonymous_ref: "connection-1".to_owned(),
+                record: &record,
+                ended: false,
+            }],
+            aggregate_backup: None,
+            offered_ways: &ways,
+            attempts: &attempts,
+            check_standing: ExplicitCheckStanding::completed(failed_outcome, 45_000),
+            udp_suppressed: true,
+            diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            discovery_standing: LocalDiscoveryStanding::DeniedOrDisabled,
+            evidence_limitations: vec!["Local traffic rates are excluded from copies.".to_owned()],
+            history: &history,
+        });
+
+        // Allowlist items MUST be present.
+        assert!(
+            copy.contains("Shaman network diagnostics (redacted)"),
+            "{copy}"
+        );
+        assert!(copy.contains("Outgoing connection"), "{copy}");
+        assert!(copy.contains("Access: Paused"), "{copy}");
+        assert!(
+            copy.contains("Connection connection-1 (live): Relay · QUIC"),
+            "{copy}"
+        );
+        assert!(copy.contains("28 ms"), "{copy}");
+        assert!(copy.contains("0.5%"), "{copy}");
+        assert!(copy.contains("Local leg: UDP"), "{copy}");
+        assert!(copy.contains("Far leg: WebSocket"), "{copy}");
+        assert!(copy.contains("Backup 1: Direct · QUIC"), "{copy}");
+        assert!(copy.contains("14 ms"), "{copy}");
+        assert!(
+            copy.contains("1 direct address · 1 hostname · 1 relay"),
+            "{copy}"
+        );
+        assert!(copy.contains("Attempts: Direct attempt"), "{copy}");
+        assert!(
+            copy.contains("Stale check · Check failed · last checked 45s ago"),
+            "{copy}"
+        );
+        assert!(copy.contains("UDP didn't answer"), "{copy}");
+        assert!(
+            copy.contains("Local discovery is turned off or local-network permission was denied."),
+            "{copy}"
+        );
+        assert!(copy.contains("remote-1 · conn-1 · Path changed"), "{copy}");
+
+        // Identifiers, rates, credentials, and raw errors MUST NOT appear.
+        for forbidden in [
+            "Studio-Secret-Name",
+            "deadbeef",
+            "192.168.1.40",
+            "7443",
+            "studio.internal.corp",
+            "tok_secret_123",
+            "sk-live-secret",
+            "sess-secret-token-42",
+            "peer-secret-99",
+            "path-secret-studio-1",
+            "backup-secret-2",
+            "987654",
+            "987_654",
+            "654321",
+            "B/s",
+            "KiB/s",
+            "TLS handshake",
+        ] {
+            assert!(
+                !copy.contains(forbidden),
+                "redacted copy leaked forbidden token {forbidden:?}:\n{copy}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_check_standing_marks_stale_after_threshold_and_never_claims_live_path() {
+        let fresh = ExplicitCheckStanding::completed(ExplicitCheckOutcome::Reachable, 5_000);
+        assert!(!fresh.is_stale());
+        assert!(fresh.label().contains("Reachable"));
+        assert!(fresh.label().contains("does not establish a live path"));
+
+        let stale = ExplicitCheckStanding::completed(
+            ExplicitCheckOutcome::Reachable,
+            CHECK_STALE_THRESHOLD_MS,
+        );
+        assert!(stale.is_stale());
+        assert!(stale.label().contains("Stale check"));
+        assert!(stale.label().contains("last checked 30s ago"));
     }
 }

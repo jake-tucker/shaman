@@ -2750,6 +2750,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-recent-changes", |w| {
         pose_network_map_recent_changes(w);
     }),
+    ("network-map-evidence-inspector", |w| {
+        pose_network_map_evidence_inspector(w, false);
+    }),
+    ("network-map-evidence-revealed", |w| {
+        pose_network_map_evidence_inspector(w, true);
+    }),
     ("network-map-connection-performance", |w| {
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
         // Feed a second sample 1s later so the shared traffic rate sampler shows live rates.
@@ -7484,4 +7490,100 @@ fn pose_network_map_remote_handoff(w: &mut Window) {
             &snap,
         );
     }
+}
+
+fn pose_network_map_evidence_inspector(w: &mut Window, revealed: bool) {
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, ConnectivityTransitionKind,
+        LiveConnectionRecord, LocalConnectivitySnapshot, LocalDiscoveryAssociation,
+        LocalDiscoveryInterfaceGroup, LocalDiscoveryInterfaceKind, LocalDiscoverySnapshot,
+        LocalDiscoveryStanding, MissingConnectionEvidence, PathInstance, PathLatencyReading,
+        PathLossReading, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
+        RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingPathKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
+
+    let mut primary = PathInstance::new("path-out-evidence-1", ServingPathKind::RelayQuic);
+    primary.this_device_carrier = Some(RelayLegCarrier::Udp);
+    primary.remote_carrier = Some(RelayLegCarrier::WebSocket);
+    primary.last_response_age_ms = Some(4_000);
+    primary.latency = PathLatencyReading::Measured {
+        smoothed_ms: 26,
+        sample_age_ms: 3_000,
+    };
+    primary.loss = PathLossReading::Measured {
+        lost_packets: 1,
+        eligible_sent_packets: 200,
+    };
+
+    w.settings
+        .serving
+        .set_local_discovery_for_test(LocalDiscoverySnapshot {
+            standing: LocalDiscoveryStanding::Active,
+            browse_generation: 1,
+            groups: vec![LocalDiscoveryInterfaceGroup {
+                interface_index: 4,
+                interface_name: "en0".to_owned(),
+                interface_kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+                interface_description: Some("Ethernet".to_owned()),
+                wifi_name: None,
+                browse_generation: 1,
+                continuity_generation: 1,
+                freshest_age_ms: 5_000,
+                associations: vec![LocalDiscoveryAssociation {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    remote_name: "Studio".to_owned(),
+                    age_ms: 5_000,
+                    expires_in_ms: 55_000,
+                }],
+            }],
+            ..LocalDiscoverySnapshot::default()
+        });
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
+        revision: 12,
+        connections: vec![LiveConnectionRecord {
+            connection_id: "conn-out-1".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: STUDIO_FP.to_owned(),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: Some(primary),
+            backups: Vec::new(),
+            backup_evidence: BackupEvidence::Incomplete,
+            work_state: ConnectionWorkState::CarryingWork,
+            subscriptions: Vec::new(),
+            missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
+        }],
+        remotes: vec![RemoteConnectivitySnapshot {
+            remote: "Studio".to_owned(),
+            attempts: vec![RemoteAttemptDetail {
+                label: "Direct QUIC attempt".to_owned(),
+            }],
+            last_check_age_ms: Some(45_000),
+            udp_suppressed: true,
+            diagnostic_reason: Some(RemoteDiagnosticReason::UdpDidNotAnswer),
+            history: vec![RedactedHistoryEntry {
+                sequence: 1,
+                remote_slot: 1,
+                connection_id: Some("conn-out-1".to_owned()),
+                connection_slot: Some(1),
+                direction: Some(ConnectionDirection::Outgoing),
+                transition: ConnectivityTransitionKind::Fallback,
+                previous_path: Some(ServingPathKind::DirectQuic),
+                path: Some(ServingPathKind::RelayQuic),
+                reason: RemoteDiagnosticReason::UdpDidNotAnswer,
+                repeat_count: 1,
+                elapsed_ms: 14_000,
+                ..Default::default()
+            }],
+            ..RemoteConnectivitySnapshot::default()
+        }],
+        incoming_history: Vec::new(),
+    });
+
+    w.network_map.pose_network_details_revealed(revealed);
 }
