@@ -725,6 +725,7 @@ pub fn network_read_only_update_request(grant_read: bool) -> UpdatePeerRequest {
                 posture_ceiling: None,
             },
             add_capabilities: vec![PeerCapability::NetworkRead],
+            expected_revision: None,
             remove_capabilities: Vec::new(),
         }
     } else {
@@ -734,6 +735,7 @@ pub fn network_read_only_update_request(grant_read: bool) -> UpdatePeerRequest {
                 posture_ceiling: None,
             },
             add_capabilities: Vec::new(),
+            expected_revision: None,
             remove_capabilities: vec![PeerCapability::NetworkRead],
         }
     }
@@ -798,6 +800,8 @@ mod tests {
             name: name.to_owned(),
             fingerprint: fingerprint.to_owned(),
             connected,
+            saved_grant: None,
+            grant_revision: 0,
             active_paths: Vec::new(),
             paired_at: None,
             last_seen_at: None,

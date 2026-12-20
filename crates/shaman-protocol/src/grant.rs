@@ -438,6 +438,8 @@ impl From<PeerGrant> for StatedGrant {
 /// stands; they are refused beside Capabilities given.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UpdatePeerRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     #[serde(flatten)]
     pub grant: StatedGrant,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

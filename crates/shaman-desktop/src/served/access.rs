@@ -40,6 +40,7 @@ fn says(grant: PeerGrant) -> UpdatePeerRequest {
     UpdatePeerRequest {
         grant: StatedGrant::from(grant),
         add_capabilities: Vec::new(),
+        expected_revision: None,
         remove_capabilities: Vec::new(),
     }
 }
@@ -113,6 +114,24 @@ fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
     served.until("the Peer stands paused", |rt| {
         (text_of(rt, &part("access")) == "Paused").then_some(())
     });
+
+    let paused = peer_of(&tokio, &studio);
+    assert_eq!(paused.saved_grant.as_ref(), Some(&held));
+    press(&mut served.rt, &part("edit"));
+    served.until("saved access opens for review", |rt| {
+        find(rt, peers::SAVE_KEY)
+    });
+    assert!(peer_of(&tokio, &studio).grant.grant().unwrap().is_paused());
+    if held.reads_network() {
+        press(&mut served.rt, peers::NETWORK_REVIEW_CONFIRM_KEY);
+    }
+    press(&mut served.rt, peers::SAVE_KEY);
+    served.until("the peer resumes without pairing again", |rt| {
+        (find(rt, peers::SAVE_KEY).is_none()
+            && grant_read_by(&tokio, &laptop).as_ref() == Some(&held))
+        .then_some(())
+    });
+    assert!(peer_of(&tokio, &studio).saved_grant.is_none());
 
     press(&mut served.rt, &part("remove"));
     served.until("the removal is asked about", |rt| {

@@ -1317,6 +1317,8 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         last_seen_at: None,
         grant: Default::default(),
         identity: None,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         network_sharing: Default::default(),
     };

@@ -302,6 +302,8 @@ impl PqStoredPeer {
             name: self.name.clone(),
             behind: false,
             connected,
+            saved_grant: None,
+            grant_revision: 0,
             active_paths: Vec::new(),
             paired_at: Some(self.paired_at),
             last_seen_at: Some(self.last_seen_at),

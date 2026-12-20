@@ -211,6 +211,7 @@ impl UpdateArguments {
                 posture_ceiling: self.posture_ceiling,
             },
             add_capabilities: added.clone(),
+            expected_revision: None,
             remove_capabilities: removed.clone(),
         }
     }
@@ -636,6 +637,8 @@ mod tests {
             name: name.to_owned(),
             behind: false,
             connected: false,
+            saved_grant: None,
+            grant_revision: 0,
             active_paths: Vec::new(),
             paired_at: None,
             last_seen_at: None,

@@ -122,6 +122,8 @@ fn the_smoke_pictures_every_settings_parity_scene() {
         "settings-source-control",
         "settings-orchestration",
         "settings-remote-access",
+        "settings-peer-resume",
+        "settings-peer-confirm",
         "settings-access-discard",
         "settings-remote-saving",
         "settings-remote-icons",

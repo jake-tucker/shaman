@@ -327,6 +327,8 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
             last_seen_at: None,
             grant: PeerGrantPreset::Operate.grant().into(),
             identity: None,
+            saved_grant: None,
+            grant_revision: 0,
             active_paths: Vec::new(),
             network_sharing: Default::default(),
         })
@@ -603,6 +605,8 @@ fn a_peer_refused_as_too_old_is_listed_as_the_side_to_update() {
         last_seen_at: None,
         grant: Default::default(),
         identity: None,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         network_sharing: Default::default(),
     };
@@ -702,6 +706,8 @@ fn peer(name: &str) -> Peer {
         last_seen_at: None,
         grant: PeerGrantPreset::Operate.grant().into(),
         identity: None,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         network_sharing: Default::default(),
     }

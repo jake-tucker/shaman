@@ -215,8 +215,10 @@ fn an_edit_is_saved_whole_or_let_go_of_whole() {
     pick(&mut rt, CEILINGS_KEY, "Routine");
     assert_eq!(
         text_of(&rt, WARNING_KEY),
-        "Saving stops whatever its agents have running here."
+        "Saving stops and deletes this peer's delegated work. Top-level sessions stay."
     );
+    press(&mut rt, SAVE_KEY);
+    assert!(requests(&mut replies).is_empty());
     press(&mut rt, SAVE_KEY);
     let asked_for = requests(&mut replies);
     let [
@@ -238,6 +240,7 @@ fn an_edit_is_saved_whole_or_let_go_of_whole() {
                 posture_ceiling: Some(PostureCeiling::Routine),
             },
             add_capabilities: Vec::new(),
+            expected_revision: Some(0),
             remove_capabilities: vec![PeerCapability::AgentsRemote],
         }
     );
@@ -1333,4 +1336,15 @@ fn vanished_outbound_control_returns_to_the_nearest_machine() {
         focused(&rt),
         Some(part_key(&laptop().fingerprint, "manage"))
     );
+}
+
+#[test]
+fn resume_and_destructive_confirmation_are_reviewable() {
+    let mut rt = opened().rt;
+    crate::testing::pose(&mut rt, "settings-peer-resume");
+    assert!(text_of(&rt, "settings-peer-changes").contains("Review saved access"));
+    let mut rt = opened().rt;
+    crate::testing::pose(&mut rt, "settings-peer-confirm");
+    assert!(text_of(&rt, WARNING_KEY).contains("deletes"));
+    assert!(rt.state.settings.peers.edit().unwrap().confirming());
 }

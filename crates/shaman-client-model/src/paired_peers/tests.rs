@@ -22,6 +22,8 @@ fn laptop(grant: PeerGrant) -> Peer {
         name: "laptop".to_owned(),
         behind: false,
         connected: false,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         paired_at: before(3 * DAY),
         last_seen_at: before(2 * HOUR),
@@ -51,6 +53,7 @@ fn asking(
             posture_ceiling: ceiling,
         },
         add_capabilities: added.to_vec(),
+        expected_revision: None,
         remove_capabilities: removed.to_vec(),
     })
 }
@@ -270,7 +273,7 @@ fn saving_warns_of_what_its_agents_lose_here() {
     draft.set_posture_ceiling(PostureCeiling::Ask);
     assert_eq!(
         draft.warning(),
-        Some("Saving stops whatever its agents have running here.")
+        Some("Saving stops and deletes this peer's delegated work. Top-level sessions stay.")
     );
 
     let mut draft = full();
@@ -793,4 +796,27 @@ fn a_pending_offer_grants_nothing_and_leaves_the_notice_for_the_terminal() {
             .ends_with("Answer in /connect in the TUI.")
     );
     assert!(flow.offers.held[0].notice);
+}
+
+#[test]
+fn resume_reviews_exact_saved_terms_and_stale_reviews_expire() {
+    let mut peer = laptop(PeerGrant::new([], PostureCeiling::Ask));
+    assert!(!editing(&peer).can_save());
+    let saved = PeerGrant::new([PeerCapability::UsageRead], PostureCeiling::Contained);
+    peer.saved_grant = Some(saved.clone());
+    let mut edit = editing(&peer);
+    assert_eq!(edit.draft().grant(), saved);
+    assert!(edit.can_save());
+    peer.grant_revision += 1;
+    assert!(!edit.follow(&[peer]));
+
+    let mut peer = laptop(PeerGrantPreset::Full.grant());
+    let mut edit = editing(&peer);
+    edit.change_draft(|d| d.choose(GrantChoice::Paused));
+    assert!(edit.save(1).is_none());
+    assert!(edit.confirming());
+    edit.change_draft(|d| d.choose(GrantChoice::Paused));
+    assert!(!edit.confirming());
+    peer.grant_revision += 1;
+    assert!(!edit.follow(&[peer]));
 }
