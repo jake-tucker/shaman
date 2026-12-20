@@ -2315,6 +2315,12 @@ pub struct LiveConnectionRecord {
     /// pairing. Never reused across replacement connections, even at the same
     /// address.
     pub connection_id: String,
+    /// Separate opaque connection identifier agreed by both endpoints over the
+    /// authenticated TLS session (`#1297`), preserved through handoff and
+    /// replaced on reconnect. Never derived from `connection_id` and never
+    /// used as a credential or lookup key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
     pub direction: ConnectionDirection,
     /// Full 64-char hex identity fingerprint of the remote/peer machine.
     pub peer_fingerprint: String,
@@ -2679,6 +2685,7 @@ mod tests {
     fn live_connection_record_labels_missing_primary_and_backup_evidence_explicitly() {
         let rec = LiveConnectionRecord {
             connection_id: "conn-out-1".to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: "a".repeat(64),
             remote_alias: Some("Studio".to_owned()),
@@ -2747,6 +2754,7 @@ mod tests {
 
         let rec = LiveConnectionRecord {
             connection_id: "conn-out-1".to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: "b".repeat(64),
             remote_alias: Some("Studio".to_owned()),
@@ -2977,6 +2985,7 @@ mod tests {
             primary.traffic_counters = counters;
             LiveConnectionRecord {
                 connection_id: id.to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: "a".repeat(64),
                 remote_alias: Some("Studio".to_owned()),

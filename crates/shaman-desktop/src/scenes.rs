@@ -2796,6 +2796,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-tailscale-denied", |w| {
         pose_network_map_tailscale_denied(w);
     }),
+    // Desktop network map reconciling overlapping reports across multiple machines with a
+    // positive correlation match showing Reports differ and full coverage states (#1297).
+    ("network-map-reconciled", |w| {
+        pose_network_map_reconciled(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -6691,6 +6696,7 @@ fn pose_network_map_connections(
         connections: vec![
             LiveConnectionRecord {
                 connection_id: "conn-out-1".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6754,6 +6760,7 @@ fn pose_network_map_connections(
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-2".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6767,6 +6774,7 @@ fn pose_network_map_connections(
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-3".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6784,6 +6792,7 @@ fn pose_network_map_connections(
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-4".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6801,6 +6810,7 @@ fn pose_network_map_connections(
             },
             LiveConnectionRecord {
                 connection_id: "conn-in-1".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Incoming,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: None,
@@ -6908,6 +6918,7 @@ fn pose_network_map_handoff(w: &mut Window) {
         connections: vec![
             LiveConnectionRecord {
                 connection_id: "conn-out-A".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6937,6 +6948,7 @@ fn pose_network_map_handoff(w: &mut Window) {
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-B".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6989,6 +7001,7 @@ fn pose_network_map_connection_ended(w: &mut Window) {
         connections: vec![
             LiveConnectionRecord {
                 connection_id: "conn-out-B".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7009,6 +7022,7 @@ fn pose_network_map_connection_ended(w: &mut Window) {
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-C".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7072,6 +7086,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
         connections: vec![
             LiveConnectionRecord {
                 connection_id: "conn-out-A".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7088,6 +7103,7 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-B".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7186,6 +7202,7 @@ fn pose_network_map_remote_topology(
         revision: 12,
         connections: vec![LiveConnectionRecord {
             connection_id: "conn-studio-1".to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: STUDIO_FP.to_owned(),
             remote_alias: Some("Studio".to_owned()),
@@ -7306,6 +7323,7 @@ fn pose_network_map_recent_changes(w: &mut Window) {
         connections: vec![
             LiveConnectionRecord {
                 connection_id: "conn-out-A".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7333,6 +7351,7 @@ fn pose_network_map_recent_changes(w: &mut Window) {
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-B".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7480,6 +7499,7 @@ fn pose_network_map_remote_handoff(w: &mut Window) {
                 connectivity: DisclosedConnectivity::Connected,
                 connections: vec![DisclosedConnection {
                     connection_id: "remote-conn-1".to_owned(),
+                    correlation_id: None,
                     state: DisclosedConnectionState::Active,
                     primary: Some(DisclosedPath {
                         path_id: "relay-1".to_owned(),
@@ -7683,6 +7703,7 @@ fn pose_network_map_evidence_inspector(w: &mut Window, revealed: bool) {
         revision: 12,
         connections: vec![LiveConnectionRecord {
             connection_id: "conn-out-1".to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: STUDIO_FP.to_owned(),
             remote_alias: Some("Studio".to_owned()),
@@ -7754,6 +7775,7 @@ fn pose_network_map_tailscale_match(w: &mut Window) {
         connections: vec![
             LiveConnectionRecord {
                 connection_id: "conn-out-ts-direct".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7767,6 +7789,7 @@ fn pose_network_map_tailscale_match(w: &mut Window) {
             },
             LiveConnectionRecord {
                 connection_id: "conn-out-ts-relay".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -7816,6 +7839,7 @@ fn pose_network_map_tailscale_denied(w: &mut Window) {
         revision: 31,
         connections: vec![LiveConnectionRecord {
             connection_id: "conn-out-denied".to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: STUDIO_FP.to_owned(),
             remote_alias: Some("Studio".to_owned()),
@@ -7842,6 +7866,178 @@ fn pose_network_map_tailscale_denied(w: &mut Window) {
                 direction: ConnectionDirection::Outgoing,
                 pairing_key: "Studio".to_owned(),
                 connection_id: "conn-out-denied".to_owned(),
+            },
+            &snap,
+        );
+    }
+}
+
+fn pose_network_map_reconciled(w: &mut Window) {
+    use shaman_protocol::{
+        DisclosedBackupEvidence, DisclosedBackupPath, DisclosedBackupState, DisclosedConnection,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedPath,
+        DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+    const MINI_FP: &str = "bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111";
+    const LAB_FP: &str = "cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222";
+    const LEGACY_FP: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const NEWER_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const IDLE_FP: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const STALE_FP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const CORR_ID: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    pose_network_map_remote_topology(w, crate::network_map::model::MapPresentation::Graph, false);
+    w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 3,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: true,
+                last_progress_age_ms: Some(2_000),
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: MINI_FP.to_owned(),
+                reporter_name: "Mini".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(6_000),
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: LAB_FP.to_owned(),
+                reporter_name: "Lab".to_owned(),
+                state: ReporterCoverageState::AccessRestricted,
+                disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: LEGACY_FP.to_owned(),
+                reporter_name: "Legacy".to_owned(),
+                state: ReporterCoverageState::ReporterNeedsUpdate,
+                disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: NEWER_FP.to_owned(),
+                reporter_name: "Newer".to_owned(),
+                state: ReporterCoverageState::LocalNeedsUpdate,
+                disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: IDLE_FP.to_owned(),
+                reporter_name: "IdleBox".to_owned(),
+                state: ReporterCoverageState::NoExistingConnection,
+                disclosed_relationship_count: 0,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: None,
+                expires_in_ms: None,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: STALE_FP.to_owned(),
+                reporter_name: "StaleBox".to_owned(),
+                state: ReporterCoverageState::Stale,
+                disclosed_relationship_count: 0,
+                stale: true,
+                delayed: false,
+                last_progress_age_ms: Some(35_000),
+                expires_in_ms: Some(25_000),
+            },
+        ],
+        reports: vec![
+            RemoteTopologyReport {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                stale: false,
+                delayed: true,
+                last_progress_age_ms: Some(2_000),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Outgoing,
+                    peer_fingerprint: MINI_FP.to_owned(),
+                    peer_name: "Mini".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                    connections: vec![DisclosedConnection {
+                        connection_id: "c1".to_owned(),
+                        correlation_id: Some(CORR_ID.to_owned()),
+                        state: DisclosedConnectionState::Active,
+                        primary: Some(DisclosedPath {
+                            path_id: "p1".to_owned(),
+                            kind: DisclosedPathKind::DirectQuic,
+                            reporter_leg_carrier: None,
+                            peer_leg_carrier: None,
+                        }),
+                        backups: vec![DisclosedBackupPath {
+                            path_id: "p2".to_owned(),
+                            kind: DisclosedPathKind::RelayQuic,
+                            reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                            peer_leg_carrier: None,
+                            state: DisclosedBackupState::Ready,
+                        }],
+                        backup_evidence: DisclosedBackupEvidence::Complete,
+                    }],
+                }],
+            },
+            RemoteTopologyReport {
+                reporter_fingerprint: MINI_FP.to_owned(),
+                reporter_name: "Mini".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(6_000),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    peer_name: "Studio".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                    connections: vec![DisclosedConnection {
+                        connection_id: "c9".to_owned(),
+                        correlation_id: Some(CORR_ID.to_owned()),
+                        state: DisclosedConnectionState::Active,
+                        primary: Some(DisclosedPath {
+                            path_id: "p9".to_owned(),
+                            kind: DisclosedPathKind::RelayQuic,
+                            reporter_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                            peer_leg_carrier: None,
+                        }),
+                        backups: Vec::new(),
+                        backup_evidence: DisclosedBackupEvidence::Complete,
+                    }],
+                }],
+            },
+        ],
+    });
+    let snap = w.network_map.snapshot().clone();
+    if let Some(map) = w
+        .network_map
+        .window_mut(&crate::network_map::MapTarget::InPlace)
+    {
+        map.select(
+            crate::network_map::model::MapSelection::ReportedConnection {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Outgoing,
+                peer_fingerprint: MINI_FP.to_owned(),
+                connection_id: "c1".to_owned(),
             },
             &snap,
         );

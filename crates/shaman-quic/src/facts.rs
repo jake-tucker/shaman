@@ -175,6 +175,7 @@ pub struct CompletedQuicTlsFacts {
     peer_identity: CanonicalIdentity,
     proof_scheme: SignatureScheme,
     enrollment_token: Option<InviteToken>,
+    correlation_id: Option<String>,
 }
 
 impl CompletedQuicTlsFacts {
@@ -233,6 +234,12 @@ impl CompletedQuicTlsFacts {
     /// present. Always `None` when `peer_role() == LeafRole::Server`.
     pub fn enrollment_token(&self) -> Option<&InviteToken> {
         self.enrollment_token.as_ref()
+    }
+
+    /// Separate opaque connection correlation identifier derived from this
+    /// authenticated QUIC TLS 1.3 session (`#1297`).
+    pub fn correlation_id(&self) -> Option<&str> {
+        self.correlation_id.as_deref()
     }
 
     /// QUIC connections never carry a host-only WSL assertion.
@@ -387,6 +394,15 @@ pub fn extract_completed_facts_from_rustls_quic(
         ));
     }
 
+    let correlation_id = conn
+        .export_keying_material(
+            [0u8; 16],
+            shaman_protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+            Some(b""),
+        )
+        .ok()
+        .map(|bytes| shaman_protocol::format_correlation_id(&bytes));
+
     Ok(CompletedQuicTlsFacts {
         protocol_version: ProtocolVersion::TLSv1_3,
         handshake_kind: HandshakeKind::Full,
@@ -398,6 +414,7 @@ pub fn extract_completed_facts_from_rustls_quic(
         peer_identity: parsed.identity,
         proof_scheme,
         enrollment_token: parsed.enrollment_token,
+        correlation_id,
     })
 }
 

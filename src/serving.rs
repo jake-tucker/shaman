@@ -962,7 +962,8 @@ impl DirectH3Binder {
             facts.peer_identity().clone(),
             facts.enrollment_token().cloned(),
             facts.arrived_via_wsl(),
-        );
+        )
+        .with_correlation_id(facts.correlation_id().map(str::to_owned));
         let (router, cut, activity) = self
             .seam
             .bind_direct_connection_on_socket(
@@ -994,7 +995,8 @@ impl DirectH3Binder {
             facts.peer_identity().clone(),
             facts.enrollment_token().cloned(),
             false,
-        );
+        )
+        .with_correlation_id(facts.correlation_id().map(str::to_owned));
         let client = facts.peer_identity().fingerprint().short_hex();
         let path_kind = |owner: shaman_quic::RouteOwner| {
             if owner.is_relay() {
@@ -5117,10 +5119,23 @@ async fn serve_connection(
         ArrivedFrom::Wsl { .. } => (crate::protocol::ServingPathKind::DirectWsl, None),
         ArrivedFrom::Relay(_) => (crate::protocol::ServingPathKind::RelayHttp2WebSocket, None),
     };
+    let correlation_id = stream
+        .stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            [0u8; 16],
+            crate::protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+            Some(b""),
+        )
+        .ok()
+        .map(|bytes| crate::protocol::format_correlation_id(&bytes));
     let revocation = Arc::clone(&stream.connection_revocation);
     let connected = connection
         .peer_pin
-        .map(|pin| peers.connected_on_socket(pin, path_kind, remote_addr));
+        .map(|pin| {
+            peers.connected_on_socket_with_correlation(pin, path_kind, remote_addr, correlation_id)
+        });
     let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
     let draining_handle = connected
         .as_ref()
@@ -5989,6 +6004,7 @@ pub struct VerifiedPeerFacts {
     peer_identity: CanonicalIdentity,
     enrollment_token: Option<InviteToken>,
     arrived_via_wsl: bool,
+    correlation_id: Option<String>,
 }
 
 impl VerifiedPeerFacts {
@@ -6004,7 +6020,15 @@ impl VerifiedPeerFacts {
             peer_identity,
             enrollment_token,
             arrived_via_wsl,
+            correlation_id: None,
         }
+    }
+
+    /// Attaches the TLS-derived opaque connection correlation identifier for
+    /// this authenticated connection lifetime (`#1297`).
+    pub fn with_correlation_id(mut self, correlation_id: Option<String>) -> Self {
+        self.correlation_id = correlation_id;
+        self
     }
 
     /// The proven canonical identity of the connected peer.
@@ -6285,10 +6309,12 @@ impl ServingTransportSeam {
         let connection_revocation = self.controller.external_connections.register();
         self.controller
             .answer_to_peer(pin.to_hex(), &connection_revocation);
-        let activity = self
-            .controller
-            .peers
-            .connected_on_socket(pin, path_kind, remote_addr);
+        let activity = self.controller.peers.connected_on_socket_with_correlation(
+            pin,
+            path_kind,
+            remote_addr,
+            facts.correlation_id.clone(),
+        );
         let handle = activity.handle();
         let connection = ServingConnectionInfo {
             peer_pin: Some(pin),

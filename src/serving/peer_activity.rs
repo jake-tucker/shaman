@@ -41,6 +41,7 @@ pub(super) struct IncomingBackupPath {
 #[derive(Clone)]
 struct LiveIncomingConnection {
     connection_id: u64,
+    correlation_id: Option<String>,
     path_id: u64,
     observation_seq: u64,
     route_instance: Option<u64>,
@@ -181,6 +182,7 @@ impl LiveIncomingConnection {
         };
         LiveConnectionRecord {
             connection_id: format!("conn-in-{}", self.connection_id),
+            correlation_id: self.correlation_id.clone(),
             direction: ConnectionDirection::Incoming,
             peer_fingerprint: peer_fingerprint.to_owned(),
             remote_alias: None,
@@ -688,16 +690,30 @@ impl PeerRecords {
     /// answers is let go.
     #[cfg(test)]
     pub(super) fn connected_on(&self, pin: Fingerprint, path: ServingPathKind) -> PeerConnection {
-        self.connected_on_socket(pin, path, None)
+        self.connected_on_socket_with_correlation(pin, path, None, None)
     }
 
     /// Like [`Self::connected_on`], also recording the actual live remote
     /// `SocketAddr` observed on the incoming socket (never for WSL; `#1288`).
+    #[cfg(test)]
     pub(super) fn connected_on_socket(
         &self,
         pin: Fingerprint,
         path: ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
+    ) -> PeerConnection {
+        self.connected_on_socket_with_correlation(pin, path, remote_addr, None)
+    }
+
+    /// Takes that the holder of `pin` connected over `path`, recording the
+    /// live remote `SocketAddr` (`#1288`) and TLS-derived opaque correlation ID
+    /// (`#1297`).
+    pub(super) fn connected_on_socket_with_correlation(
+        &self,
+        pin: Fingerprint,
+        path: ServingPathKind,
+        remote_addr: Option<std::net::SocketAddr>,
+        correlation_id: Option<String>,
     ) -> PeerConnection {
         let remote_addr = if path == ServingPathKind::DirectWsl {
             None
@@ -715,6 +731,7 @@ impl PeerRecords {
                 connection_id,
                 LiveIncomingConnection {
                     connection_id,
+                    correlation_id,
                     path_id,
                     observation_seq: 0,
                     route_instance: None,

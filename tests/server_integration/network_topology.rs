@@ -1793,6 +1793,7 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                                 connectivity: DisclosedConnectivity::Connected,
                                                 connections: vec![DisclosedConnection {
                                                     connection_id: "conn-1".to_owned(),
+                                                    correlation_id: None,
                                                     state: DisclosedConnectionState::Active,
                                                     primary: Some(DisclosedPath {
                                                         path_id: "direct-1".to_owned(),
@@ -1860,6 +1861,7 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                                 connectivity: DisclosedConnectivity::Connected,
                                                 connections: vec![DisclosedConnection {
                                                     connection_id: "conn-1".to_owned(),
+                                                    correlation_id: None,
                                                     state: DisclosedConnectionState::Active,
                                                     primary: Some(DisclosedPath {
                                                         path_id: "relay-1".to_owned(),
@@ -2334,6 +2336,7 @@ async fn heartbeat_after_silence_staleness_never_clears_stale_without_fresh_snap
                             connectivity: DisclosedConnectivity::Connected,
                             connections: vec![DisclosedConnection {
                                 connection_id: "c1".to_owned(),
+                                correlation_id: None,
                                 state: DisclosedConnectionState::Active,
                                 primary: Some(DisclosedPath {
                                     path_id: path_id.to_owned(),
@@ -3174,4 +3177,197 @@ async fn reconnect_twice_deduplicates_event_with_original_expiry_and_last_map_cl
     drop(events);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(stream_opens.load(Ordering::Acquire) >= 3);
+}
+
+#[tokio::test]
+async fn correlation_id_matches_across_real_endpoints_never_leaks_local_ids_and_replaces_on_reconnect()
+ {
+    let viewer = ManagedServer::spawn("corr-mac", false).await;
+    let studio = ManagedServer::spawn("corr-studio", true).await;
+    let nas = ManagedServer::spawn("corr-nas", true).await;
+
+    let (studio_fp, mac_on_studio) = viewer.pair_to(&studio, "Studio").await;
+    let (nas_fp, mac_on_nas) = viewer.pair_to(&nas, "NAS").await;
+    let (_nas_fp_from_studio, studio_on_nas) = studio.pair_to(&nas, "NAS").await;
+
+    // Grant Mac `network:read` on both Studio and NAS.
+    for (srv, peer_id) in [(&studio, &mac_on_studio), (&nas, &mac_on_nas)] {
+        srv.client
+            .administration()
+            .update_peer(
+                peer_id,
+                &UpdatePeerRequest::holding([
+                    PeerCapability::SessionsRead,
+                    PeerCapability::NetworkRead,
+                ]),
+            )
+            .await
+            .expect("grant network:read");
+    }
+
+    // Mutually share Studio -> NAS on both endpoints.
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_on_nas)
+        .await;
+
+    let http = support::loopback_client();
+    // Open standing connections Mac -> Studio, Mac -> NAS, and Studio -> NAS.
+    let _mac_to_studio = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio");
+    let _mac_to_nas = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            viewer.server.descriptor().base_url
+        ))
+        .bearer_auth(&viewer.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> NAS");
+    let studio_to_nas = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Studio -> NAS");
+
+    // Wait until Mac sees BOTH Studio and NAS reporting the live Studio -> NAS
+    // connection with a positively matching TLS-derived correlation_id.
+    let first_corr = timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = viewer
+                .client
+                .administration()
+                .local_remote_topology_snapshot()
+                .await
+                .expect("fetch remote topology");
+            let studio_conn = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp)
+                .and_then(|r| {
+                    r.relationships.iter().find(|rel| {
+                        rel.direction == DisclosedDirection::Outgoing
+                            && rel.peer_fingerprint == nas_fp
+                    })
+                })
+                .and_then(|rel| rel.connections.first());
+            let nas_conn = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == nas_fp)
+                .and_then(|r| {
+                    r.relationships.iter().find(|rel| {
+                        rel.direction == DisclosedDirection::Incoming
+                            && rel.peer_fingerprint == studio_fp
+                    })
+                })
+                .and_then(|rel| rel.connections.first());
+
+            if let (Some(sc), Some(nc)) = (studio_conn, nas_conn)
+                && let (Some(s_corr), Some(n_corr)) = (&sc.correlation_id, &nc.correlation_id)
+            {
+                assert_eq!(
+                    s_corr, n_corr,
+                    "both endpoints must agree on the same TLS correlation_id"
+                );
+                assert_eq!(s_corr.len(), 32, "correlation_id is 32 lowercase hex chars");
+                assert!(s_corr.chars().all(|c| c.is_ascii_hexdigit()));
+                // Process-local IDs must never cross the Pairing wire.
+                assert!(!sc.connection_id.contains("conn-out-"));
+                assert!(!nc.connection_id.contains("conn-in-"));
+                assert_ne!(sc.connection_id, *s_corr);
+                assert_ne!(nc.connection_id, *n_corr);
+                break s_corr.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Mac observed matching correlation_id from both Studio and NAS");
+
+    // Force a genuine reconnect on Studio -> NAS by pausing and resuming Studio
+    // on NAS (which cuts the existing mTLS connection) and opening a fresh stream.
+    drop(studio_to_nas);
+    nas.client
+        .administration()
+        .update_peer(&studio_on_nas, &UpdatePeerRequest::holding([]))
+        .await
+        .expect("pause Studio on NAS to cut existing connection");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    nas.client
+        .administration()
+        .update_peer(
+            &studio_on_nas,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("resume Studio on NAS");
+
+    let _studio_to_nas_reconnected = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("reopen Studio -> NAS");
+
+    // Wait until both endpoints agree on a FRESH correlation_id distinct from `first_corr`.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let snap = viewer
+                .client
+                .administration()
+                .local_remote_topology_snapshot()
+                .await
+                .expect("fetch remote topology after reconnect");
+            let studio_conn = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp)
+                .and_then(|r| {
+                    r.relationships.iter().find(|rel| {
+                        rel.direction == DisclosedDirection::Outgoing
+                            && rel.peer_fingerprint == nas_fp
+                    })
+                })
+                .and_then(|rel| rel.connections.first());
+            let nas_conn = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == nas_fp)
+                .and_then(|r| {
+                    r.relationships.iter().find(|rel| {
+                        rel.direction == DisclosedDirection::Incoming
+                            && rel.peer_fingerprint == studio_fp
+                    })
+                })
+                .and_then(|rel| rel.connections.first());
+
+            if let (Some(sc), Some(nc)) = (studio_conn, nas_conn)
+                && let (Some(s_corr), Some(n_corr)) = (&sc.correlation_id, &nc.correlation_id)
+                && s_corr == n_corr
+                && *s_corr != first_corr
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("reconnected Studio -> NAS must agree on a fresh correlation_id");
 }

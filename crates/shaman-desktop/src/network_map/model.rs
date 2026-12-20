@@ -28,7 +28,11 @@ use shaman_client_model::{
         RedactedDiagnosticsConnection, RedactedDiagnosticsInput, RedactedDiagnosticsScope,
         connection_timeline, format_redacted_diagnostics,
     },
-    network_topology::{disclosed_edge_label, disclosed_stale_edge_label},
+    network_topology::{
+        AttributedConnectionAccount, REPORTS_DIFFER_LABEL, ReconciledConnection,
+        ReconciledDirectedPairing, disclosed_edge_label, disclosed_stale_edge_label,
+        reconcile_directed_pairing,
+    },
 };
 use shaman_protocol::{
     BackupEvidence, ConnectionDirection, ConnectionWorkState, DEFAULT_TAILSCALE_SAMPLE_TTL,
@@ -929,6 +933,9 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) discovered_machines: Vec<DiscoveredMachineNode>,
     /// All attributed directed relationships disclosed by authorised reporters (`#1295`).
     pub(crate) reported_relationships: Vec<AttributedRelationship>,
+    /// Reconciled per-directed-pairing connection accounts across local and
+    /// authorised remote observations (`#1250`, `#1297`).
+    pub(crate) reconciled_pairings: Vec<ReconciledDirectedPairing>,
 }
 
 impl NetworkMapSnapshot {
@@ -1184,6 +1191,11 @@ impl NetworkMapSnapshot {
             &machines,
             evidence.remote_topology,
         );
+        let reconciled_pairings = build_reconciled_pairings(
+            own_fingerprint.as_deref(),
+            &machines,
+            &reported_relationships,
+        );
         let mut connection_traffic = HashMap::new();
         if !connectivity_stream_stale {
             for conn in live_connections {
@@ -1216,6 +1228,7 @@ impl NetworkMapSnapshot {
             coverage,
             discovered_machines,
             reported_relationships,
+            reconciled_pairings,
         }
     }
 
@@ -1255,6 +1268,106 @@ impl NetworkMapSnapshot {
         let rel = self.reported_relationship(reporter_fingerprint, direction, peer_fingerprint)?;
         let conn = rel.connection(connection_id)?;
         Some((rel, conn))
+    }
+
+    pub(crate) fn canonical_directed_endpoints<'a>(
+        reporter_fingerprint: &'a str,
+        direction: DisclosedDirection,
+        peer_fingerprint: &'a str,
+    ) -> (&'a str, &'a str) {
+        match direction {
+            DisclosedDirection::Incoming => (peer_fingerprint, reporter_fingerprint),
+            DisclosedDirection::Outgoing | DisclosedDirection::Unknown => {
+                (reporter_fingerprint, peer_fingerprint)
+            }
+        }
+    }
+
+    pub(crate) fn reconciled_pairing(
+        &self,
+        source_fingerprint: &str,
+        target_fingerprint: &str,
+    ) -> Option<&ReconciledDirectedPairing> {
+        self.reconciled_pairings.iter().find(|p| {
+            p.source_fingerprint == source_fingerprint && p.target_fingerprint == target_fingerprint
+        })
+    }
+
+    pub(crate) fn reconciled_match_for_local_connection(
+        &self,
+        direction: ConnectionDirection,
+        peer_fingerprint: &str,
+        local_connection_id: &str,
+    ) -> Option<&ReconciledConnection> {
+        let own_fp = self.this_machine.fingerprint.as_deref()?;
+        let (src_fp, dst_fp) = match direction {
+            ConnectionDirection::Outgoing => (own_fp, peer_fingerprint),
+            ConnectionDirection::Incoming => (peer_fingerprint, own_fp),
+        };
+        let pairing = self.reconciled_pairing(src_fp, dst_fp)?;
+        pairing.connections.iter().find(|conn| {
+            matches!(
+                conn,
+                ReconciledConnection::Matched {
+                    primary_account,
+                    ..
+                } if primary_account.is_local && primary_account.connection_id == local_connection_id
+            )
+        })
+    }
+
+    pub(crate) fn reconciled_match_for_reported_connection(
+        &self,
+        reporter_fingerprint: &str,
+        direction: DisclosedDirection,
+        peer_fingerprint: &str,
+        connection_id: &str,
+    ) -> Option<&ReconciledConnection> {
+        let (src_fp, dst_fp) =
+            Self::canonical_directed_endpoints(reporter_fingerprint, direction, peer_fingerprint);
+        let pairing = self.reconciled_pairing(src_fp, dst_fp)?;
+        pairing.connections.iter().find(|conn| match conn {
+            ReconciledConnection::Matched {
+                primary_account,
+                secondary_account,
+                ..
+            } => {
+                (!primary_account.is_local
+                    && primary_account.source_fingerprint == reporter_fingerprint
+                    && primary_account.connection_id == connection_id)
+                    || (!secondary_account.is_local
+                        && secondary_account.source_fingerprint == reporter_fingerprint
+                        && secondary_account.connection_id == connection_id)
+            }
+            ReconciledConnection::Unmatched(_) => false,
+        })
+    }
+
+    /// Returns `true` when a reported connection positively matched another
+    /// account (either local evidence on this machine or the canonical source
+    /// endpoint of a remote-to-remote match) so the graph/list counts and
+    /// draws that connection once instead of duplicating it (`#1297`).
+    pub(crate) fn is_reported_connection_absorbed(
+        &self,
+        reporter_fingerprint: &str,
+        direction: DisclosedDirection,
+        peer_fingerprint: &str,
+        connection_id: &str,
+    ) -> bool {
+        let Some(ReconciledConnection::Matched {
+            primary_account, ..
+        }) = self.reconciled_match_for_reported_connection(
+            reporter_fingerprint,
+            direction,
+            peer_fingerprint,
+            connection_id,
+        )
+        else {
+            return false;
+        };
+        primary_account.is_local
+            || primary_account.source_fingerprint != reporter_fingerprint
+            || primary_account.connection_id != connection_id
     }
 
     pub(crate) fn discovery_group(&self, group_id: &str) -> Option<&DiscoveryGroupNode> {
@@ -1865,6 +1978,94 @@ fn build_remote_topology(
     });
 
     (coverage, discovered_machines, reported_relationships)
+}
+
+fn build_reconciled_pairings(
+    own_fingerprint: Option<&str>,
+    local_machines: &[MachineNode],
+    reported_relationships: &[AttributedRelationship],
+) -> Vec<ReconciledDirectedPairing> {
+    #[derive(Default)]
+    struct PairingAccounts {
+        source_accounts: Vec<AttributedConnectionAccount>,
+        target_accounts: Vec<AttributedConnectionAccount>,
+    }
+
+    let mut by_directed: BTreeMap<(String, String), PairingAccounts> = BTreeMap::new();
+
+    if let Some(own_fp) = own_fingerprint {
+        for machine in local_machines {
+            for out in &machine.outgoing {
+                for conn in &out.connections {
+                    let entry = by_directed
+                        .entry((own_fp.to_owned(), out.fingerprint.clone()))
+                        .or_default();
+                    entry
+                        .source_accounts
+                        .push(AttributedConnectionAccount::from_local(
+                            conn,
+                            own_fp,
+                            "This machine",
+                        ));
+                }
+            }
+            for inc in &machine.incoming {
+                for conn in &inc.connections {
+                    let entry = by_directed
+                        .entry((inc.fingerprint.clone(), own_fp.to_owned()))
+                        .or_default();
+                    entry
+                        .target_accounts
+                        .push(AttributedConnectionAccount::from_local(
+                            conn,
+                            own_fp,
+                            "This machine",
+                        ));
+                }
+            }
+        }
+    }
+
+    for rel in reported_relationships {
+        if rel.stale {
+            continue;
+        }
+        let (src_fp, dst_fp) = NetworkMapSnapshot::canonical_directed_endpoints(
+            &rel.reporter_fingerprint,
+            rel.direction,
+            &rel.peer_fingerprint,
+        );
+        for conn in &rel.connections {
+            let account = AttributedConnectionAccount::from_disclosed(
+                conn,
+                &rel.reporter_fingerprint,
+                &rel.reporter_name,
+                rel.direction,
+                rel.last_progress_age_ms,
+            );
+            let entry = by_directed
+                .entry((src_fp.to_owned(), dst_fp.to_owned()))
+                .or_default();
+            match rel.direction {
+                DisclosedDirection::Incoming => entry.target_accounts.push(account),
+                DisclosedDirection::Outgoing | DisclosedDirection::Unknown => {
+                    entry.source_accounts.push(account);
+                }
+            }
+        }
+    }
+
+    by_directed
+        .into_iter()
+        .map(|((src_fp, dst_fp), accounts)| {
+            reconcile_directed_pairing(
+                src_fp,
+                dst_fp,
+                accounts.source_accounts,
+                accounts.target_accounts,
+            )
+        })
+        .collect()
 }
 
 fn outgoing_connectivity(
@@ -3711,6 +3912,19 @@ impl NetworkMapWindow {
                                 far_lbl,
                             );
                         } else {
+                            let mut label = connection_edge_label(conn, out.access.is_paused());
+                            let mut edge_tone = tone;
+                            if snapshot
+                                .reconciled_match_for_local_connection(
+                                    ConnectionDirection::Outgoing,
+                                    &out.fingerprint,
+                                    &conn.connection_id,
+                                )
+                                .is_some_and(ReconciledConnection::reports_differ)
+                            {
+                                label.push_str(&format!(" · {REPORTS_DIFFER_LABEL}"));
+                                edge_tone = PortTone::Warning;
+                            }
                             add_graph_edge(
                                 &mut graph,
                                 &mut centre_node,
@@ -3721,9 +3935,9 @@ impl NetworkMapWindow {
                                 ),
                                 (centre_side, offset),
                                 (peer_side, offset),
-                                tone,
+                                edge_tone,
                                 EdgeStyle::Straight,
-                                connection_edge_label(conn, out.access.is_paused()),
+                                label,
                             );
                         }
 
@@ -3883,9 +4097,34 @@ impl NetworkMapWindow {
                                 ),
                                 (peer_side, offset),
                                 (centre_side, offset),
-                                tone,
+                                if snapshot
+                                    .reconciled_match_for_local_connection(
+                                        ConnectionDirection::Incoming,
+                                        &inc.fingerprint,
+                                        &conn.connection_id,
+                                    )
+                                    .is_some_and(ReconciledConnection::reports_differ)
+                                {
+                                    PortTone::Warning
+                                } else {
+                                    tone
+                                },
                                 EdgeStyle::Straight,
-                                connection_edge_label(conn, inc.access.is_paused()),
+                                if snapshot
+                                    .reconciled_match_for_local_connection(
+                                        ConnectionDirection::Incoming,
+                                        &inc.fingerprint,
+                                        &conn.connection_id,
+                                    )
+                                    .is_some_and(ReconciledConnection::reports_differ)
+                                {
+                                    format!(
+                                        "{} · {REPORTS_DIFFER_LABEL}",
+                                        connection_edge_label(conn, inc.access.is_paused())
+                                    )
+                                } else {
+                                    connection_edge_label(conn, inc.access.is_paused())
+                                },
                             );
                         }
 
@@ -4071,11 +4310,32 @@ impl NetworkMapWindow {
             let (from_side, to_side) =
                 sides_for_vector(to_pos[0] - from_pos[0], to_pos[1] - from_pos[1]);
             if !rel.stale && !rel.connections.is_empty() {
-                let conn_count = rel.connections.len();
-                for (idx, conn) in rel.connections.iter().enumerate() {
+                let visible_conns: Vec<&DisclosedConnection> = rel
+                    .connections
+                    .iter()
+                    .filter(|conn| {
+                        !snapshot.is_reported_connection_absorbed(
+                            &rel.reporter_fingerprint,
+                            rel.direction,
+                            &rel.peer_fingerprint,
+                            &conn.connection_id,
+                        )
+                    })
+                    .collect();
+                let conn_count = visible_conns.len();
+                for (idx, conn) in visible_conns.into_iter().enumerate() {
                     let offset = (idx as f32 + 1.0) / (conn_count as f32 + 1.0);
                     let edge_id = rel.connection_edge_id(&conn.connection_id);
-                    let tone = if conn.state == DisclosedConnectionState::Draining {
+                    let reconciled = snapshot.reconciled_match_for_reported_connection(
+                        &rel.reporter_fingerprint,
+                        rel.direction,
+                        &rel.peer_fingerprint,
+                        &conn.connection_id,
+                    );
+                    let reports_differ =
+                        reconciled.is_some_and(ReconciledConnection::reports_differ);
+                    let tone = if reports_differ || conn.state == DisclosedConnectionState::Draining
+                    {
                         PortTone::Warning
                     } else {
                         PortTone::Success
@@ -4096,8 +4356,31 @@ impl NetworkMapWindow {
                                 .tone(tone),
                         );
                     }
-                    let mut label =
-                        format!("→ {} · via {}", conn.primary_label(), rel.reporter_name);
+                    let mut label = match reconciled {
+                        Some(ReconciledConnection::Matched {
+                            primary_account,
+                            secondary_account,
+                            ..
+                        }) if reports_differ => {
+                            format!(
+                                "→ {REPORTS_DIFFER_LABEL} · {} & {}",
+                                primary_account.source_name, secondary_account.source_name
+                            )
+                        }
+                        Some(ReconciledConnection::Matched {
+                            primary_account,
+                            secondary_account,
+                            ..
+                        }) => {
+                            format!(
+                                "→ {} · {}, {}",
+                                conn.primary_label(),
+                                primary_account.source_name,
+                                secondary_account.source_name
+                            )
+                        }
+                        _ => format!("→ {} · via {}", conn.primary_label(), rel.reporter_name),
+                    };
                     if conn.state == DisclosedConnectionState::Draining {
                         label.push_str(" · Draining");
                     }

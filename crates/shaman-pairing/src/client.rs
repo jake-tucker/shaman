@@ -4455,6 +4455,7 @@ static NEXT_OUTGOING_SUBSCRIPTION_ID: AtomicU64 = AtomicU64::new(1);
 /// prolong a connection or keep standby alive.
 pub struct CarrierObservation {
     connection_id: u64,
+    correlation_id: Option<String>,
     base_path_id: u64,
     initial_kind: CarrierKind,
     draining: AtomicBool,
@@ -4488,10 +4489,18 @@ pub struct CarrierObservation {
 
 impl CarrierObservation {
     pub fn new_http2(kind: CarrierKind) -> Arc<Self> {
-        Self::new_http2_with_addr(kind, None)
+        Self::new_http2_with_metadata(kind, None, None)
     }
 
     pub fn new_http2_with_addr(kind: CarrierKind, remote_addr: Option<SocketAddr>) -> Arc<Self> {
+        Self::new_http2_with_metadata(kind, remote_addr, None)
+    }
+
+    pub fn new_http2_with_metadata(
+        kind: CarrierKind,
+        remote_addr: Option<SocketAddr>,
+        correlation_id: Option<String>,
+    ) -> Arc<Self> {
         let remote_addr = if kind == CarrierKind::Http2Wsl {
             None
         } else {
@@ -4499,6 +4508,7 @@ impl CarrierObservation {
         };
         Arc::new(Self {
             connection_id: NEXT_OUTGOING_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            correlation_id,
             base_path_id: NEXT_OUTGOING_PATH_ID.fetch_add(1, Ordering::Relaxed),
             initial_kind: kind,
             draining: AtomicBool::new(false),
@@ -4524,6 +4534,7 @@ impl CarrierObservation {
             .or_else(|| Some(std::time::Instant::now()));
         Arc::new(Self {
             connection_id: NEXT_OUTGOING_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            correlation_id: custom.correlation_id(),
             base_path_id: NEXT_OUTGOING_PATH_ID.fetch_add(1, Ordering::Relaxed),
             initial_kind: custom.kind(),
             draining: AtomicBool::new(false),
@@ -5279,6 +5290,7 @@ impl CarrierObservation {
         };
         Some(LiveConnectionRecord {
             connection_id: self.connection_id(),
+            correlation_id: self.correlation_id.clone(),
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: peer_fingerprint.to_owned(),
             remote_alias: Some(remote_alias.to_owned()),
@@ -6269,6 +6281,17 @@ async fn start_h2_carrier(
             "the Serving Server would not carry what is asked of it together",
         )));
     }
+    let correlation_id = paired
+        .stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            [0u8; 16],
+            shaman_protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+            Some(b""),
+        )
+        .ok()
+        .map(|bytes| shaman_protocol::format_correlation_id(&bytes));
     let server = paired.server.clone();
     let remote_addr = paired.remote_addr;
     let (transport, liveness) = Liveness::watch(paired, Preface::of_server());
@@ -6301,7 +6324,8 @@ async fn start_h2_carrier(
     // what it carries has ended, or as it fails, and its places close
     // with it, so nothing waits on one any longer.
     let places = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize));
-    let observation = CarrierObservation::new_http2_with_addr(kind, remote_addr);
+    let observation =
+        CarrierObservation::new_http2_with_metadata(kind, remote_addr, correlation_id);
     let closing = places.clone();
     let obs_close = observation.clone();
     tokio::spawn(async move {

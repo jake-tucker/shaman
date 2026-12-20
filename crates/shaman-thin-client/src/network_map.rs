@@ -749,6 +749,7 @@ impl NetworkMapProjectorHandle {
                 };
                 LiveConnectionRecord {
                     connection_id: conn.connection_id,
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: conn.peer_fingerprint,
                     remote_alias: None,
@@ -2481,6 +2482,7 @@ mod tests {
     ) -> LiveConnectionRecord {
         LiveConnectionRecord {
             connection_id: id.to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: fp.to_owned(),
             remote_alias: None,

@@ -194,6 +194,13 @@ pub trait CustomCarrier: Send + Sync + 'static {
         None
     }
 
+    /// Separate opaque connection correlation identifier agreed by both
+    /// endpoints over the authenticated TLS 1.3 session (`#1297`), preserved
+    /// across path handoffs and replaced on reconnect.
+    fn correlation_id(&self) -> Option<String> {
+        None
+    }
+
     /// Process-local identifier for the scheduler's current primary path
     /// instance, when the transport tracks distinct path instances.
     fn primary_path_instance_id(&self) -> Option<u64> {

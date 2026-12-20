@@ -358,6 +358,7 @@ fn disclosed_connection_from_live(
     backups.sort_by(|a, b| a.path_id.cmp(&b.path_id));
     DisclosedConnection {
         connection_id: translator.translate_conn(&record.connection_id),
+        correlation_id: record.correlation_id.clone(),
         state,
         primary,
         backups,

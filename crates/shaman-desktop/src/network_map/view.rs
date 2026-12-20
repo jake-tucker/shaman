@@ -10,11 +10,12 @@ use shaman_client_model::connectivity::{
     HIDE_NETWORK_DETAILS_LABEL, OfferedWayCategory, SHOW_NETWORK_DETAILS_LABEL,
 };
 use shaman_client_model::network_topology::{
-    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE,
-    REMOTE_EMPTY_HISTORY_NOTE, REMOTE_HISTORY_GAP_NOTE, REMOTE_LATENCY_LOCAL_ONLY_NOTE,
-    REMOTE_STALE_NOTE, coverage_entry_label, coverage_status_role, coverage_summary_label,
-    disclosed_connectivity_label, disclosed_direction_label, disclosed_latency_label,
-    reported_by_label,
+    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, LOCAL_PRECEDENCE_NOTE,
+    PARTIAL_COVERAGE_NOTE, REMOTE_EMPTY_HISTORY_NOTE, REMOTE_HISTORY_GAP_NOTE,
+    REMOTE_LATENCY_LOCAL_ONLY_NOTE, REMOTE_STALE_NOTE, REPORTS_AGREE_LABEL, REPORTS_DIFFER_LABEL,
+    ReconciledConnection, ReconciliationAgreement, UNMATCHED_ACCOUNTS_NOTE, coverage_entry_label,
+    coverage_status_role, coverage_summary_label, disclosed_connectivity_label,
+    disclosed_direction_label, disclosed_latency_label, reported_by_label,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
@@ -2630,6 +2631,61 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         .child(muted_note(detail, kit).key(MAP_CONNECTION_TAILSCALE_DETAIL_KEY));
                 }
 
+                if let Some(ReconciledConnection::Matched {
+                    primary_account,
+                    secondary_account,
+                    agreement,
+                    ..
+                }) = snapshot.reconciled_match_for_local_connection(
+                    *direction,
+                    fingerprint,
+                    &conn.connection_id,
+                ) {
+                    let mut rec_section = col()
+                        .key("network-map-inspector-reconciliation")
+                        .w_full()
+                        .gap(4.0)
+                        .child(section_label("Endpoint reconciliation", kit));
+                    match agreement {
+                        ReconciliationAgreement::ReportsDiffer => {
+                            rec_section = rec_section
+                                .child(inspector_row("Standing", REPORTS_DIFFER_LABEL, kit))
+                                .child(muted_note(LOCAL_PRECEDENCE_NOTE, kit))
+                                .child(inspector_row(
+                                    &primary_account.attribution_label(),
+                                    &primary_account.observation_summary(),
+                                    kit,
+                                ))
+                                .child(inspector_row(
+                                    &secondary_account.attribution_label(),
+                                    &secondary_account.observation_summary(),
+                                    kit,
+                                ));
+                        }
+                        ReconciliationAgreement::Agreed => {
+                            rec_section = rec_section
+                                .child(inspector_row("Standing", REPORTS_AGREE_LABEL, kit))
+                                .child(inspector_row(
+                                    &secondary_account.attribution_label(),
+                                    &secondary_account.observation_summary(),
+                                    kit,
+                                ));
+                        }
+                    }
+                    panel = panel.child(rec_section);
+                } else if let Some(own_fp) = snapshot.this_machine.fingerprint.as_deref() {
+                    let (src_fp, dst_fp) = match direction {
+                        ConnectionDirection::Outgoing => (own_fp, fingerprint.as_str()),
+                        ConnectionDirection::Incoming => (fingerprint.as_str(), own_fp),
+                    };
+                    if snapshot
+                        .reconciled_pairing(src_fp, dst_fp)
+                        .is_some_and(|p| p.exact_connection_count.is_none())
+                    {
+                        panel = panel.child(muted_note(UNMATCHED_ACCOUNTS_NOTE, kit));
+                    }
+                }
+
                 panel = panel.child(section_label("Validated backups", kit));
                 if !conn.backups.is_empty() {
                     for backup in &conn.backups {
@@ -3095,6 +3151,17 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 if rel.stale {
                     panel = panel.child(muted_note(REMOTE_STALE_NOTE, kit));
                 }
+                let (canon_src, canon_dst) = NetworkMapSnapshot::canonical_directed_endpoints(
+                    &rel.reporter_fingerprint,
+                    rel.direction,
+                    &rel.peer_fingerprint,
+                );
+                if snapshot
+                    .reconciled_pairing(canon_src, canon_dst)
+                    .is_some_and(|p| p.exact_connection_count.is_none())
+                {
+                    panel = panel.child(muted_note(UNMATCHED_ACCOUNTS_NOTE, kit));
+                }
                 if !rel.stale && !rel.connections.is_empty() {
                     panel = panel.child(section_label("Live connections", kit));
                     for conn in &rel.connections {
@@ -3103,13 +3170,24 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         let p_fp = rel.peer_fingerprint.clone();
                         let c_id = conn.connection_id.clone();
                         let t = target.clone();
-                        let label = format!(
+                        let differs = snapshot
+                            .reconciled_match_for_reported_connection(
+                                &rel.reporter_fingerprint,
+                                rel.direction,
+                                &rel.peer_fingerprint,
+                                &conn.connection_id,
+                            )
+                            .is_some_and(ReconciledConnection::reports_differ);
+                        let mut label = format!(
                             "{} · {} · {} · {}",
                             conn.connection_id,
                             conn.state.label(),
                             conn.primary_label(),
                             conn.backup_summary_label(),
                         );
+                        if differs {
+                            label.push_str(&format!(" · {REPORTS_DIFFER_LABEL}"));
+                        }
                         panel = panel.child(
                             Button::new(label)
                                 .variant(ButtonVariant::Outline)
@@ -3196,6 +3274,41 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         panel =
                             panel.child(inspector_row(backup.state.label(), &backup_value, kit));
                     }
+                }
+
+                if let Some(ReconciledConnection::Matched {
+                    primary_account,
+                    secondary_account,
+                    agreement,
+                    ..
+                }) = snapshot.reconciled_match_for_reported_connection(
+                    reporter_fingerprint,
+                    *direction,
+                    peer_fingerprint,
+                    connection_id,
+                ) {
+                    let mut rec_section = col()
+                        .key("network-map-inspector-reconciliation")
+                        .w_full()
+                        .gap(4.0)
+                        .child(section_label("Endpoint reconciliation", kit));
+                    let standing = match agreement {
+                        ReconciliationAgreement::ReportsDiffer => REPORTS_DIFFER_LABEL,
+                        ReconciliationAgreement::Agreed => REPORTS_AGREE_LABEL,
+                    };
+                    rec_section = rec_section
+                        .child(inspector_row("Standing", standing, kit))
+                        .child(inspector_row(
+                            &primary_account.attribution_label(),
+                            &primary_account.observation_summary(),
+                            kit,
+                        ))
+                        .child(inspector_row(
+                            &secondary_account.attribution_label(),
+                            &secondary_account.observation_summary(),
+                            kit,
+                        ));
+                    panel = panel.child(rec_section);
                 }
 
                 panel = panel.child(muted_note(REMOTE_LATENCY_LOCAL_ONLY_NOTE, kit));

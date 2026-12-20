@@ -5243,6 +5243,12 @@
         "connection_id": {
           "type": "string"
         },
+        "correlation_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "$ref": "#/$defs/DisclosedConnectionState",
           "default": "unknown"

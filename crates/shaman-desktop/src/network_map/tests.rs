@@ -2464,6 +2464,7 @@ fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_r
             revision: 1,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-fresh".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -2526,6 +2527,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-A".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -2554,6 +2556,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 },
                 LiveConnectionRecord {
                     connection_id: "conn-out-B".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -2625,6 +2628,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-A".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -2652,6 +2656,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
                 },
                 LiveConnectionRecord {
                     connection_id: "conn-out-B".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -2737,6 +2742,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-A".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -2791,6 +2797,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             revision: 26,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-A".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -2840,6 +2847,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
         .clone();
     let conn_c = LiveConnectionRecord {
         connection_id: "conn-out-C".to_owned(),
+        correlation_id: None,
         direction: ConnectionDirection::Outgoing,
         peer_fingerprint: STUDIO_FP.to_owned(),
         remote_alias: Some("Studio".to_owned()),
@@ -2865,6 +2873,7 @@ fn handoff_promotes_a_atomically_keeps_selection_labels_relay_legs_and_links_rep
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-A".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -3145,6 +3154,7 @@ fn heartbeat_revision_gap_marks_stale_and_old_revisions_are_rejected() {
             revision: 15,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-15".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -3363,6 +3373,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
             revision: 9,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-stale".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -3394,6 +3405,7 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
             revision: 10,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-in-missing-backups".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Incoming,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: None,
@@ -4029,6 +4041,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-A".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -4052,6 +4065,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 },
                 LiveConnectionRecord {
                     connection_id: "conn-out-B".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -4146,6 +4160,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-A".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -4169,6 +4184,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 },
                 LiveConnectionRecord {
                     connection_id: "conn-out-B".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -4228,6 +4244,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-B".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -4244,6 +4261,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                 },
                 LiveConnectionRecord {
                     connection_id: "conn-out-C".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -4322,6 +4340,7 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
             revision: 13,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-C".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -4397,6 +4416,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                   loss: PathLossReading,
                   counters: Option<TransportByteCounters>| LiveConnectionRecord {
         connection_id: "conn-out-A".to_owned(),
+        correlation_id: None,
         direction: ConnectionDirection::Outgoing,
         peer_fingerprint: STUDIO_FP.to_owned(),
         remote_alias: Some("Studio".to_owned()),
@@ -4443,6 +4463,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
     };
     let conn_b = LiveConnectionRecord {
         connection_id: "conn-out-B".to_owned(),
+        correlation_id: None,
         direction: ConnectionDirection::Outgoing,
         peer_fingerprint: STUDIO_FP.to_owned(),
         remote_alias: Some("Studio".to_owned()),
@@ -4809,6 +4830,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                 connectivity: DisclosedConnectivity::Connected,
                 connections: vec![DisclosedConnection {
                     connection_id: "conn-A".to_owned(),
+                    correlation_id: None,
                     state: DisclosedConnectionState::Active,
                     primary: Some(DisclosedPath {
                         path_id: "direct-1".to_owned(),
@@ -4877,6 +4899,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                 connectivity: DisclosedConnectivity::Connected,
                 connections: vec![DisclosedConnection {
                     connection_id: "conn-A".to_owned(),
+                    correlation_id: None,
                     state: DisclosedConnectionState::Active,
                     primary: Some(DisclosedPath {
                         path_id: "relay-1".to_owned(),
@@ -4942,6 +4965,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                 connectivity: DisclosedConnectivity::Connected,
                 connections: vec![DisclosedConnection {
                     connection_id: "conn-B".to_owned(),
+                    correlation_id: None,
                     state: DisclosedConnectionState::Active,
                     primary: Some(DisclosedPath {
                         path_id: "h2-1".to_owned(),
@@ -5747,6 +5771,7 @@ fn copied_diagnostics_aligns_connection_slot_distinguishes_quic_loss_and_classif
             connections: vec![
                 LiveConnectionRecord {
                     connection_id: "conn-out-1".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -5760,6 +5785,7 @@ fn copied_diagnostics_aligns_connection_slot_distinguishes_quic_loss_and_classif
                 },
                 LiveConnectionRecord {
                     connection_id: "conn-out-2".to_owned(),
+                    correlation_id: None,
                     direction: ConnectionDirection::Outgoing,
                     peer_fingerprint: STUDIO_FP.to_owned(),
                     remote_alias: Some("Studio".to_owned()),
@@ -6076,6 +6102,7 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
             revision: 40,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-ts-direct".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6134,6 +6161,7 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
             revision: 41,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-ts-direct".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6260,5 +6288,427 @@ fn remote_latency_history_scene_renders_latency_gap_history_redacted_copy_and_pu
             .reported_relationships
             .is_empty(),
         "withdrawn remote relationships and history must be cleared"
+    );
+}
+
+#[test]
+fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_ages_and_full_coverage()
+ {
+    use shaman_protocol::{
+        DisclosedBackupEvidence, DisclosedConnection, DisclosedConnectionState,
+        DisclosedConnectivity, DisclosedDirection, DisclosedPath, DisclosedPathKind,
+        DisclosedRelationship, DisclosedRelayLegCarrier, RemoteNetworkTopologySnapshot,
+        RemoteTopologyReport, ReporterCoverage, ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+    const MINI_FP: &str = "bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111";
+    const CORR_ID: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    let mut rt = Opening::new().os(Form::Dark).open().rt;
+    crate::testing::pose(&mut rt, "network-map-reconciled");
+
+    // 1. Coverage banner explains all gap kinds without ever mentioning "version" or "floor".
+    let coverage_text = collect_all_text(&rt, super::view::MAP_COVERAGE_BANNER_KEY);
+    assert!(
+        coverage_text.contains("2 of 7 servers reporting"),
+        "expected distinct outgoing server coverage summary: {coverage_text}"
+    );
+    assert!(coverage_text.contains("Studio · Reporting · updates delayed"));
+    assert!(coverage_text.contains("Mini · Reporting"));
+    assert!(coverage_text.contains("Lab · Access restricted · network read not allowed"));
+    assert!(coverage_text.contains("Legacy · Shaman on Legacy needs updating"));
+    assert!(coverage_text.contains("Newer · Shaman on this machine needs updating"));
+    assert!(coverage_text.contains("IdleBox · Not connected · no existing connection"));
+    assert!(coverage_text.contains("StaleBox · Stale · waiting for fresh report"));
+    let lower_cov = coverage_text.to_ascii_lowercase();
+    assert!(
+        !lower_cov.contains("version"),
+        "coverage leaked version: {coverage_text}"
+    );
+    assert!(
+        !lower_cov.contains("floor"),
+        "coverage leaked floor: {coverage_text}"
+    );
+
+    // 2. Positively matched Studio -> Mini connection is counted ONCE (1 edge, not 2).
+    {
+        let w = &rt.state;
+        let snap = w.network_map.snapshot();
+        let reconciled = snap
+            .reconciled_pairing(STUDIO_FP, MINI_FP)
+            .expect("Studio -> Mini reconciled pairing exists");
+        assert_eq!(reconciled.exact_connection_count, Some(1));
+        assert!(reconciled.has_disagreement);
+
+        let map = w
+            .network_map
+            .window(&MapTarget::InPlace)
+            .expect("in-place map");
+        let studio_to_mini_edges: Vec<_> = map
+            .graph
+            .edges()
+            .iter()
+            .filter(|e| e.from.node.as_str() == STUDIO_FP && e.to.node.as_str() == MINI_FP)
+            .collect();
+        assert_eq!(
+            studio_to_mini_edges.len(),
+            1,
+            "positively matched connection must be drawn once, not duplicated: {studio_to_mini_edges:?}"
+        );
+        assert!(
+            studio_to_mini_edges[0]
+                .label
+                .as_deref()
+                .is_some_and(|l| l.contains("Reports differ")),
+            "matched disagreeing edge must say Reports differ: {:?}",
+            studio_to_mini_edges[0].label
+        );
+    }
+
+    // 3. Inspector shows Reports differ with both sources and ages, without splicing primary/backup.
+    let inspector_text = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        inspector_text.contains("Reports differ"),
+        "inspector must show Reports differ: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Studio · 2 s ago"),
+        "inspector must attribute Studio with age: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Direct · QUIC · Backup ready · Relay · QUIC"),
+        "Studio's primary and backup must stay intact: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Mini · 6 s ago"),
+        "inspector must attribute Mini with age: {inspector_text}"
+    );
+    assert!(
+        inspector_text.contains("Relay · QUIC · WebSocket on reporter · No backup"),
+        "Mini's primary and backup must stay intact (never spliced): {inspector_text}"
+    );
+
+    // 4. Loss of Studio (stale) withdraws Studio's live claims while preserving
+    //    Mini's independent observation without implying disconnection.
+    let studio_lost = RemoteNetworkTopologySnapshot {
+        server_epoch: 1,
+        revision: 4,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Stale,
+                disclosed_relationship_count: 0,
+                stale: true,
+                delayed: false,
+                last_progress_age_ms: Some(32_000),
+                expires_in_ms: Some(28_000),
+            },
+            ReporterCoverage {
+                reporter_fingerprint: MINI_FP.to_owned(),
+                reporter_name: "Mini".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(1_000),
+                expires_in_ms: None,
+            },
+        ],
+        reports: vec![
+            RemoteTopologyReport {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                stale: true,
+                delayed: false,
+                last_progress_age_ms: Some(32_000),
+                relationships: Vec::new(),
+            },
+            RemoteTopologyReport {
+                reporter_fingerprint: MINI_FP.to_owned(),
+                reporter_name: "Mini".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(1_000),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: STUDIO_FP.to_owned(),
+                    peer_name: "Studio".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                    connections: vec![DisclosedConnection {
+                        connection_id: "c9".to_owned(),
+                        correlation_id: Some(CORR_ID.to_owned()),
+                        state: DisclosedConnectionState::Active,
+                        primary: Some(DisclosedPath {
+                            path_id: "p9".to_owned(),
+                            kind: DisclosedPathKind::RelayQuic,
+                            reporter_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                            peer_leg_carrier: None,
+                        }),
+                        backups: Vec::new(),
+                        backup_evidence: DisclosedBackupEvidence::Complete,
+                    }],
+                }],
+            },
+        ],
+    };
+    rt.update(|w, _| w.land_remote_topology_snapshot(studio_lost));
+    rt.frame(1.0 / 60.0);
+
+    let after_loss = rt.state.network_map.snapshot();
+    let reconciled_after = after_loss
+        .reconciled_pairing(STUDIO_FP, MINI_FP)
+        .expect("Mini's independent observation must survive Studio going stale");
+    assert_eq!(reconciled_after.exact_connection_count, Some(1));
+    assert!(!reconciled_after.has_disagreement);
+    assert_eq!(
+        reconciled_after.connections[0]
+            .primary_account()
+            .source_name,
+        "Mini"
+    );
+}
+
+#[test]
+fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_exact_count() {
+    use shaman_protocol::{
+        BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
+        ConnectionWorkState, DisclosedBackupEvidence, DisclosedConnection,
+        DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedPath,
+        DisclosedPathKind, DisclosedRelationship, LiveConnectionRecord, LocalConnectivitySnapshot,
+        PathInstance, PathLatencyReading, PathLossReading, RelayLegCarrier,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState, ServingPathKind,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+    const MINI_FP: &str = "bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111";
+    const LOCAL_CORR: &str = "11223344556677889900aabbccddeeff";
+
+    let mut rt = Opening::new().os(Form::Dark).open().rt;
+    crate::testing::pose(&mut rt, "network-map-remote-topology");
+
+    let own_fp = rt
+        .state
+        .network_map
+        .snapshot()
+        .this_machine
+        .fingerprint
+        .clone()
+        .expect("local fingerprint posed");
+
+    // 1. Local outgoing connection This machine -> Studio positively matches
+    //    Studio's incoming report, but Studio disagrees (and has a newer age).
+    //    Local evidence MUST take precedence while exposing Reports differ.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 20,
+            remotes: Vec::new(),
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-1".to_owned(),
+                correlation_id: Some(LOCAL_CORR.to_owned()),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance {
+                    path_id: "path-out-1-r1".to_owned(),
+                    kind: ServingPathKind::DirectQuic,
+                    this_device_carrier: None,
+                    remote_carrier: None,
+                    last_response_age_ms: Some(4_000),
+                    latency: PathLatencyReading::Unavailable,
+                    loss: PathLossReading::Unavailable,
+                    traffic_counters: None,
+                }),
+                backups: vec![BackupPathObservation {
+                    path_id: "path-out-1-r2".to_owned(),
+                    kind: ServingPathKind::RelayQuic,
+                    this_device_carrier: Some(RelayLegCarrier::Udp),
+                    remote_carrier: None,
+                    state: BackupPathState::Ready,
+                    last_validation_age_ms: Some(4_000),
+                    latency: PathLatencyReading::Unavailable,
+                }],
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            incoming_history: Vec::new(),
+        });
+        w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+            server_epoch: 1,
+            revision: 20,
+            coverage: vec![
+                ReporterCoverage {
+                    reporter_fingerprint: STUDIO_FP.to_owned(),
+                    reporter_name: "Studio".to_owned(),
+                    state: ReporterCoverageState::Reporting,
+                    disclosed_relationship_count: 2,
+                    stale: false,
+                    delayed: false,
+                    last_progress_age_ms: Some(500),
+                    expires_in_ms: None,
+                },
+                ReporterCoverage {
+                    reporter_fingerprint: MINI_FP.to_owned(),
+                    reporter_name: "Mini".to_owned(),
+                    state: ReporterCoverageState::Reporting,
+                    disclosed_relationship_count: 1,
+                    stale: false,
+                    delayed: false,
+                    last_progress_age_ms: Some(500),
+                    expires_in_ms: None,
+                },
+            ],
+            reports: vec![
+                RemoteTopologyReport {
+                    reporter_fingerprint: STUDIO_FP.to_owned(),
+                    reporter_name: "Studio".to_owned(),
+                    stale: false,
+                    delayed: false,
+                    last_progress_age_ms: Some(500),
+                    relationships: vec![
+                        // Matches local This machine -> Studio via LOCAL_CORR, but disagrees.
+                        DisclosedRelationship {
+                            direction: DisclosedDirection::Incoming,
+                            peer_fingerprint: own_fp.clone(),
+                            peer_name: "Mac".to_owned(),
+                            connectivity: DisclosedConnectivity::Connected,
+                            connections: vec![DisclosedConnection {
+                                connection_id: "c1".to_owned(),
+                                correlation_id: Some(LOCAL_CORR.to_owned()),
+                                state: DisclosedConnectionState::Active,
+                                primary: Some(DisclosedPath {
+                                    path_id: "p1".to_owned(),
+                                    kind: DisclosedPathKind::RelayQuic,
+                                    reporter_leg_carrier: None,
+                                    peer_leg_carrier: None,
+                                }),
+                                backups: Vec::new(),
+                                backup_evidence: DisclosedBackupEvidence::Complete,
+                            }],
+                        },
+                        // Unmatched Studio -> Mini (missing correlation_id, e.g. older build).
+                        DisclosedRelationship {
+                            direction: DisclosedDirection::Outgoing,
+                            peer_fingerprint: MINI_FP.to_owned(),
+                            peer_name: "Mini".to_owned(),
+                            connectivity: DisclosedConnectivity::Connected,
+                            connections: vec![DisclosedConnection {
+                                connection_id: "c2".to_owned(),
+                                correlation_id: None,
+                                state: DisclosedConnectionState::Active,
+                                primary: Some(DisclosedPath {
+                                    path_id: "p2".to_owned(),
+                                    kind: DisclosedPathKind::DirectQuic,
+                                    reporter_leg_carrier: None,
+                                    peer_leg_carrier: None,
+                                }),
+                                backups: Vec::new(),
+                                backup_evidence: DisclosedBackupEvidence::Complete,
+                            }],
+                        },
+                    ],
+                },
+                RemoteTopologyReport {
+                    reporter_fingerprint: MINI_FP.to_owned(),
+                    reporter_name: "Mini".to_owned(),
+                    stale: false,
+                    delayed: false,
+                    last_progress_age_ms: Some(500),
+                    relationships: vec![
+                        // Same path kind and same age as Studio's report, but no positive match!
+                        DisclosedRelationship {
+                            direction: DisclosedDirection::Incoming,
+                            peer_fingerprint: STUDIO_FP.to_owned(),
+                            peer_name: "Studio".to_owned(),
+                            connectivity: DisclosedConnectivity::Connected,
+                            connections: vec![DisclosedConnection {
+                                connection_id: "c2".to_owned(),
+                                correlation_id: Some("fedcba9876543210fedcba9876543210".to_owned()),
+                                state: DisclosedConnectionState::Active,
+                                primary: Some(DisclosedPath {
+                                    path_id: "p2".to_owned(),
+                                    kind: DisclosedPathKind::DirectQuic,
+                                    reporter_leg_carrier: None,
+                                    peer_leg_carrier: None,
+                                }),
+                                backups: Vec::new(),
+                                backup_evidence: DisclosedBackupEvidence::Complete,
+                            }],
+                        },
+                    ],
+                },
+            ],
+        });
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.select(
+                MapSelection::Connection {
+                    fingerprint: STUDIO_FP.to_owned(),
+                    direction: ConnectionDirection::Outgoing,
+                    pairing_key: "Studio".to_owned(),
+                    connection_id: "conn-out-1".to_owned(),
+                },
+                &snap,
+            );
+        }
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Local inspector prefers local Direct · QUIC and exposes Reports differ + both sources.
+    let local_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        local_inspector.contains("Direct · QUIC"),
+        "local primary path must take precedence: {local_inspector}"
+    );
+    assert!(
+        local_inspector.contains("Reports differ"),
+        "disagreement with Studio must be exposed on local connection: {local_inspector}"
+    );
+    assert!(
+        local_inspector.contains("Showing this machine's observation"),
+        "local precedence note must be shown: {local_inspector}"
+    );
+    assert!(
+        local_inspector.contains("This machine · 4 s ago")
+            && local_inspector.contains("Studio · Just now"),
+        "both attributed sources and ages must be shown: {local_inspector}"
+    );
+
+    // Unmatched Studio -> Mini accounts are retained separately without claiming an exact count.
+    {
+        let snap = rt.state.network_map.snapshot();
+        let unmatched = snap
+            .reconciled_pairing(STUDIO_FP, MINI_FP)
+            .expect("unmatched Studio -> Mini pairing exists");
+        assert_eq!(unmatched.exact_connection_count, None);
+        assert_eq!(unmatched.connections.len(), 2);
+        assert!(unmatched.connections.iter().all(|c| !c.is_matched()));
+    }
+
+    // Selecting Studio's unmatched relationship displays the honest no-exact-count note.
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.select(
+                MapSelection::ReportedRelationship {
+                    reporter_fingerprint: STUDIO_FP.to_owned(),
+                    direction: DisclosedDirection::Outgoing,
+                    peer_fingerprint: MINI_FP.to_owned(),
+                },
+                &snap,
+            );
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let unmatched_inspector = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(
+        unmatched_inspector.contains("combined count cannot be confirmed"),
+        "unmatched overlapping reports must avoid claiming an exact combined count: {unmatched_inspector}"
     );
 }

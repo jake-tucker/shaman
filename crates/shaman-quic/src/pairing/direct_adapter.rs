@@ -65,6 +65,7 @@ type ObservationHookSlot = Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Syn
 /// `shaman_pairing`'s transport-agnostic [`CustomCarrier`] seam.
 pub struct DirectH3Carrier {
     conn: H3PairingConnection,
+    correlation_id: Option<String>,
     relay_dial: Option<String>,
     closed: AtomicBool,
     /// Keeps an ephemeral per-dial LAN-confined `noq::Endpoint` alive for as
@@ -147,8 +148,20 @@ impl DirectH3Carrier {
                 }
             });
         }
+        let correlation_id = {
+            let mut out = [0u8; 16];
+            conn.quic_connection()
+                .export_keying_material(
+                    &mut out,
+                    shaman_protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+                    b"",
+                )
+                .ok()
+                .map(|()| shaman_protocol::format_correlation_id(&out))
+        };
         Arc::new(Self {
             conn,
+            correlation_id,
             relay_dial: shaman_pairing::traversal::current_relay_dial(),
             closed: AtomicBool::new(false),
             _owned_endpoint: endpoint,
@@ -279,6 +292,10 @@ impl CustomCarrier for DirectH3Carrier {
     fn give_up(&self) {
         self.closed.store(true, Ordering::Release);
         self.conn.close(H3ErrorCode::H3_NO_ERROR, b"carrier closed");
+    }
+
+    fn correlation_id(&self) -> Option<String> {
+        self.correlation_id.clone()
     }
 
     fn set_observation_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {

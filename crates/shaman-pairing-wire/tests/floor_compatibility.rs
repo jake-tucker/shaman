@@ -1260,4 +1260,33 @@ fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
         shaman_protocol::DisclosedDiagnosticReason::Unknown
     );
     assert_eq!(rel159.recent_changes[0].repeat_count, 1);
+
+    // v160 additive optional `correlation_id` on DisclosedConnection remains
+    // mutually compatible with v159 across the unchanged floor (151; #1297).
+    let v159 = shaman_pairing::PairingProtocol {
+        version: shaman_protocol::NETWORK_TOPOLOGY_CORRELATION_SINCE - 1,
+        floor: PROTOCOL_FLOOR,
+    };
+    assert!(current.speaks_with(v159.version));
+    assert!(v159.speaks_with(current.version));
+    assert!(current.judge_peer(&v159.stated()).is_ok());
+    assert!(v159.judge_peer(&current.stated()).is_ok());
+
+    // v159 payload omitting `correlation_id` decodes cleanly as `None` (no
+    // invented correlation ID).
+    assert_eq!(rel159.connections[0].correlation_id, None);
+    assert_eq!(conn.correlation_id, None);
+
+    // v160 payload carrying `correlation_id` round-trips cleanly.
+    let v160_conn: shaman_protocol::DisclosedConnection = serde_json::from_value(json!({
+        "connection_id": "c1",
+        "correlation_id": "0123456789abcdef0123456789abcdef",
+        "state": "active",
+        "future_field": "ignored"
+    }))
+    .expect("v160 DisclosedConnection with correlation_id decodes");
+    assert_eq!(
+        v160_conn.correlation_id.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
 }

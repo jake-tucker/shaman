@@ -60,6 +60,37 @@ pub const NETWORK_TOPOLOGY_LATENCY_AND_HISTORY_SINCE: u32 = 159;
 /// probes, wakeups, or viewing demand.
 pub const DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// First pairing protocol version carrying an optional TLS-derived opaque
+/// connection correlation identifier on [`DisclosedConnection`] so viewers can
+/// positively reconcile observations from both endpoints of a directed pairing
+/// without matching by time, address, name, or process-local IDs (ADR-0078,
+/// #1297).
+pub const NETWORK_TOPOLOGY_CORRELATION_SINCE: u32 = 160;
+
+/// RFC 8446 TLS 1.3 exporter label used by both endpoints of an authenticated
+/// pairing connection (mTLS HTTP/2 or QUIC) to derive a separate opaque
+/// correlation identifier scoped to that directed pairing and authenticated
+/// connection lifetime (`#1297`).
+///
+/// Preserved across QUIC multipath handoffs (same TLS 1.3 session), replaced
+/// automatically on reconnect (new TLS 1.3 handshake), never derived from
+/// process-local connection counters, and never used as a credential or lookup
+/// key.
+pub const CONNECTION_CORRELATION_EXPORTER_LABEL: &[u8] =
+    b"EXPORTER-shaman-connection-correlation-v1";
+
+/// Formats 16 bytes of TLS 1.3 exporter keying material as a 32-character
+/// lowercase hex opaque correlation identifier (`#1297`).
+pub fn format_correlation_id(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Target end-to-end latency from a remote transport transition to display on
 /// the viewer under normal conditions (`#1250`, `#1296`).
 pub const DEFAULT_REMOTE_DISPLAY_TARGET: Duration = Duration::from_secs(1);
@@ -823,6 +854,14 @@ pub struct DisclosedConnection {
     /// Reporter-scoped opaque connection identifier. Preserved across handoff
     /// promotion; replaced on a new/replacement connection.
     pub connection_id: String,
+    /// Separate opaque connection identifier agreed by both endpoints over the
+    /// authenticated TLS session (`PROTOCOL_VERSION >= 160`, `#1297`).
+    ///
+    /// Scoped to one directed pairing and authenticated connection lifetime:
+    /// preserved across handoffs, replaced on reconnect, never derived from
+    /// process-local IDs, and never used as a credential or lookup key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
     /// Lifecycle standing (`Active` or `Draining`).
     #[serde(default)]
     pub state: DisclosedConnectionState,
@@ -1412,6 +1451,7 @@ mod tests {
     fn classify_topology_change_prioritises_withdrawals_then_handoffs_then_routine() {
         let conn_direct_with_backup = DisclosedConnection {
             connection_id: "c-1".to_owned(),
+            correlation_id: None,
             state: DisclosedConnectionState::Active,
             primary: Some(DisclosedPath {
                 path_id: "p-direct".to_owned(),
