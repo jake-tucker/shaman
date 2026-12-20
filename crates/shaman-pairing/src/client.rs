@@ -1157,13 +1157,10 @@ pub struct PairingHttpClient {
     /// Exponentially backed-off background direct QUIC upgrade state while a
     /// standing direct TCP connection carries work.
     pub(crate) direct_quic_upgrade: Arc<StdMutex<DirectQuicUpgrade>>,
-    /// `true` only while a background direct QUIC probe (dial + `/health`) is
-    /// actively in flight (not while sleeping in backoff), surfaced by
-    /// `active_attempts` (ADR-0124).
-    pub(crate) direct_quic_upgrade_probing: Arc<AtomicBool>,
-    /// Tracks whether the latest `PacketDemand` permits speculative upgrades
-    /// (defaults to `true` for standalone clients that never receive
-    /// `set_packet_demand`, and drops to `false` when the last app leaves).
+    /// Tracks whether the latest `PacketDemand` / app demand permits
+    /// speculative upgrades (defaults to `true` for standalone clients that
+    /// never receive demand updates, and drops to `false` when the last app
+    /// leaves or the app is backgrounded).
     pub(crate) demand_allows_upgrades: Arc<AtomicBool>,
     /// Wake active readers after a carrier is visible, even if its path
     /// and health were already reported before installation.
@@ -1437,6 +1434,37 @@ impl PairingHttpClient {
         live
     }
 
+    /// Updates foreground/upgrade demand for direct TCP → direct QUIC upgrades
+    /// even when no relay ways are configured on the `Redeemer`.
+    pub(crate) fn set_direct_quic_upgrade_demand(
+        self: &Arc<Self>,
+        foreground: bool,
+        upgrades: bool,
+        direct_context: impl FnOnce() -> DirectQuicUpgradeContext,
+    ) -> bool {
+        let demand_allows = foreground && upgrades;
+        self.demand_allows_upgrades
+            .store(demand_allows, Ordering::Release);
+        if !demand_allows || !self.speculative_upgrades_allowed() {
+            self.direct_quic_upgrade
+                .lock()
+                .expect("direct QUIC upgrade lock is not poisoned")
+                .cancel_in_flight();
+            self.late_upgrade.cancel();
+            false
+        } else if self.tls.enrollment_token().is_none() && self.needs_direct_quic_upgrade() {
+            // If a standing direct TCP carrier (with no standing WSL or direct
+            // QUIC carrier ahead of it) survived a network change, wake, or
+            // foreground / Low Data Mode transition with no new HTTP requests,
+            // resume its timer-driven background QUIC upgrade with fresh ways,
+            // limits, and hook.
+            self.ensure_direct_quic_upgrade_timer(direct_context());
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn set_packet_demand(
         self: &Arc<Self>,
         demand: crate::PacketDemand,
@@ -1450,21 +1478,7 @@ impl PairingHttpClient {
             }
         }
 
-        let demand_allows = demand.foreground && demand.upgrades;
-        self.demand_allows_upgrades
-            .store(demand_allows, Ordering::Release);
-        if !demand_allows || !self.speculative_upgrades_allowed() {
-            self.direct_quic_upgrade
-                .lock()
-                .expect("direct QUIC upgrade lock is not poisoned")
-                .cancel_in_flight();
-        } else if self.tls.enrollment_token().is_none() && self.needs_direct_quic_upgrade() {
-            // If a standing direct TCP carrier (with no standing WSL or direct
-            // QUIC carrier ahead of it) survived a network change, wake, or
-            // foreground / Low Data Mode transition with no new HTTP requests,
-            // resume its timer-driven background QUIC upgrade with fresh ways,
-            // limits, and hook.
-            self.ensure_direct_quic_upgrade_timer(direct_context());
+        if self.set_direct_quic_upgrade_demand(demand.foreground, demand.upgrades, direct_context) {
             self.cancel_relay_upgrade();
             return;
         }
@@ -1684,9 +1698,7 @@ impl PairingHttpClient {
     /// without starting any network I/O (ADR-0124, #1190).
     pub fn active_attempts(&self) -> Vec<shaman_protocol::RemoteAttemptDetail> {
         let mut attempts = Vec::new();
-        if self.late_upgrade.is_in_flight()
-            || self.direct_quic_upgrade_probing.load(Ordering::Acquire)
-        {
+        if self.late_upgrade.is_in_flight() {
             attempts.push(shaman_protocol::RemoteAttemptDetail {
                 label: "Trying direct HTTP/3".to_owned(),
             });
@@ -3508,6 +3520,12 @@ impl PairingHttpClient {
         on_upgraded: Option<ConnectionUpgradedHook>,
         quic_upgrade_backoff: [std::time::Duration; 4],
     ) {
+        // Never overlap an in-flight bounded late upgrade with a background
+        // timer probe in either direction.
+        self.direct_quic_upgrade
+            .lock()
+            .expect("direct QUIC upgrade lock is not poisoned")
+            .cancel_in_flight();
         let (my_late_id, mut cancel_rx) = self.late_upgrade.begin();
         let late_upgrade = Arc::clone(&self.late_upgrade);
         let weak_client = Arc::downgrade(self);
@@ -3590,7 +3608,10 @@ impl PairingHttpClient {
                 winner.carrier.give_up();
                 return;
             }
-            let Some(client) = weak_client.upgrade() else {
+            let Some(client) = weak_client
+                .upgrade()
+                .filter(|c| c.needs_direct_quic_upgrade())
+            else {
                 winner.carrier.give_up();
                 return;
             };
@@ -3716,7 +3737,6 @@ impl PairingHttpClient {
     ) {
         let weak_client = Arc::downgrade(self);
         let upgrade_state = Arc::clone(&self.direct_quic_upgrade);
-        let probing = Arc::clone(&self.direct_quic_upgrade_probing);
         let tls = self.tls.clone();
         let dialer = self.dialer.clone();
         let health_protocol = self.health_protocol;
@@ -3734,12 +3754,6 @@ impl PairingHttpClient {
                         .lock()
                         .expect("direct QUIC upgrade lock is not poisoned")
                         .finish_pass(self.pass_gen);
-                }
-            }
-            struct ProbingGuard(Arc<AtomicBool>);
-            impl Drop for ProbingGuard {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
                 }
             }
             let _finish_guard = FinishPass {
@@ -3823,8 +3837,6 @@ impl PairingHttpClient {
 
                 let (pass_wanted_tx, pass_wanted_rx) = watch::channel(());
                 let total_deadline = tokio::time::Instant::now() + dialer.handshake_timeout;
-                probing.store(true, Ordering::Release);
-                let probing_guard = ProbingGuard(Arc::clone(&probing));
                 let dial_and_verify = async {
                     let (dialed, failed_udp_keys) = dial_direct_quic_only_with_permits(
                         context.input,
@@ -3871,7 +3883,6 @@ impl PairingHttpClient {
                         outcome
                     }
                 };
-                drop(probing_guard);
 
                 match outcome {
                     BgOutcome::Winner(winner) => {
@@ -6571,7 +6582,6 @@ impl PairingHttpClient {
             interest: watch::Sender::new(()),
             direct_retry: Arc::default(),
             direct_quic_upgrade: Arc::default(),
-            direct_quic_upgrade_probing: Arc::new(AtomicBool::new(false)),
             demand_allows_upgrades: Arc::new(AtomicBool::new(true)),
             carrier_installed: watch::Sender::new(()),
             relay_upgrade: StdMutex::default(),

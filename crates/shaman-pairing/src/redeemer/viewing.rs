@@ -51,9 +51,7 @@ impl Redeemer {
     }
 
     fn refresh_apps(&self, apps: &mut Apps) {
-        let Some(ways) = self.relays.get() else {
-            return;
-        };
+        let ways = self.relays.get();
         let mut live = Vec::new();
         for remote in self.records() {
             if remote.uncommitted {
@@ -66,12 +64,20 @@ impl Redeemer {
                 continue;
             }
             let interested = apps.count != 0 && client.has_live_carrier();
-            self.apply_packet_demand(
-                &client,
-                &remote,
-                ways,
-                super::PacketInterest::Local(interested),
-            );
+            if let Some(ways) = ways {
+                self.apply_packet_demand(
+                    &client,
+                    &remote,
+                    ways,
+                    super::PacketInterest::Local(interested),
+                );
+            } else {
+                self.apply_direct_quic_upgrade_demand(
+                    &client,
+                    &remote,
+                    super::PacketInterest::Local(interested),
+                );
+            }
             if interested
                 && remote
                     .remote

@@ -840,27 +840,21 @@ impl Redeemer {
     /// Report device facts to existing connections. An eligible byte fallback
     /// may try one packet upgrade. Never acquire a client or wake an idle remote.
     pub fn update_phone_demand(&self, name: &str, origin: &str, demand: PhonePacketDemand) {
-        let (Some(client), Ok(remote), Some(ways)) = (
-            self.client_of(name),
-            self.stored_remote(name),
-            self.relays.get(),
-        ) else {
+        let (Some(client), Ok(remote)) = (self.client_of(name), self.stored_remote(name)) else {
             return;
         };
         if origin != remote.remote.fingerprint || !client.pins(remote.server_pin, remote.generation)
         {
             return;
         }
-        self.apply_packet_demand(&client, &remote, ways, PacketInterest::Phone(demand));
+        if let Some(ways) = self.relays.get() {
+            self.apply_packet_demand(&client, &remote, ways, PacketInterest::Phone(demand));
+        } else {
+            self.apply_direct_quic_upgrade_demand(&client, &remote, PacketInterest::Phone(demand));
+        }
     }
 
-    fn apply_packet_demand(
-        &self,
-        client: &StrongClient,
-        remote: &StoredRemote,
-        ways: &Arc<dyn crate::RelayWays>,
-        interest: PacketInterest,
-    ) {
+    fn demand_flags(&self, remote: &StoredRemote, interest: &PacketInterest) -> (bool, bool, bool) {
         let foreground = !matches!(
             interest,
             PacketInterest::Phone(PhonePacketDemand::Suspended)
@@ -881,6 +875,34 @@ impl Redeemer {
             && paired
             && !self.is_low_data_mode()
             && !self.is_withdrawing(remote);
+        (foreground, paired, upgrades)
+    }
+
+    fn apply_direct_quic_upgrade_demand(
+        &self,
+        client: &StrongClient,
+        remote: &StoredRemote,
+        interest: PacketInterest,
+    ) {
+        let (foreground, _paired, upgrades) = self.demand_flags(remote, &interest);
+        client.set_direct_quic_upgrade_demand(foreground, upgrades, || {
+            crate::client::DirectQuicUpgradeContext {
+                input: self.staged_dial_input_for(remote),
+                resolver: Arc::clone(&self.host_resolver),
+                limits: self.direct_dial_limits,
+                on_upgraded: Some(self.connection_upgraded_hook(remote)),
+            }
+        });
+    }
+
+    fn apply_packet_demand(
+        &self,
+        client: &StrongClient,
+        remote: &StoredRemote,
+        ways: &Arc<dyn crate::RelayWays>,
+        interest: PacketInterest,
+    ) {
+        let (foreground, paired, upgrades) = self.demand_flags(remote, &interest);
         let relay = if !paired {
             None
         } else {
