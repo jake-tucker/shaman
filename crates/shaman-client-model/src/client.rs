@@ -1462,12 +1462,13 @@ impl ClientModel {
     }
 
     /// Takes the start of a Session from an issue onto the Landing: the issue
-    /// is attached to it, and a new Worktree is what it begins in wherever it
-    /// comes to stand, until the reader says otherwise. Where it stands is
-    /// the Client's to settle: in the Workspace the issue names, or one the
-    /// reader picks.
+    /// is attached to it, and where `worktree.newForIssues` says so a new
+    /// Worktree is what it begins in wherever it comes to stand, until the
+    /// reader says otherwise. Where it stands is the Client's to settle: in
+    /// the Workspace the issue names, or one the reader picks.
     pub fn begin_from_issue(&mut self, start: &crate::issues::StartFromIssue) {
-        self.landing.attach_issue(start.link.clone());
+        let new_worktree = self.settings().worktree.new_for_issues;
+        self.landing.attach_issue(start.link.clone(), new_worktree);
         self.intend_worktree_for_issue();
     }
 

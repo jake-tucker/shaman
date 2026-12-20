@@ -383,6 +383,7 @@ fn another_repository(name: &str) -> ResolvedWorkspace {
 #[test]
 fn a_session_from_an_issue_begins_in_a_new_worktree_of_the_repository_chosen() {
     let mut model = with_an_agent();
+    set_new_worktree_for_issues(&mut model, true);
     let start = start_from_issue("The menu wobbles");
     model.begin_from_issue(&start);
     assert!(
@@ -415,6 +416,7 @@ fn a_session_from_an_issue_begins_in_a_new_worktree_of_the_repository_chosen() {
 #[test]
 fn the_reader_chooses_where_an_issues_session_begins_over_the_new_worktree() {
     let mut model = with_an_agent();
+    set_new_worktree_for_issues(&mut model, true);
     model.adopt_landing(in_a_repository(root(), root(), "main"));
     model.begin_from_issue(&start_from_issue("The menu wobbles"));
     assert!(
@@ -440,6 +442,7 @@ fn the_reader_chooses_where_an_issues_session_begins_over_the_new_worktree() {
 #[test]
 fn a_worktree_for_an_issue_waits_for_an_agent_to_make_it_for() {
     let mut model = model();
+    set_new_worktree_for_issues(&mut model, true);
     model.adopt_landing(in_a_repository(root(), root(), "main"));
     model.begin_from_issue(&start_from_issue("The menu wobbles"));
     assert!(model.landing().new_worktree().is_none());
@@ -484,6 +487,7 @@ fn an_issue_begins_a_session_with_nothing_written_and_is_linked_to_it() {
 #[test]
 fn words_written_stand_over_the_issues_own_and_a_worktree_is_named_from_both() {
     let mut model = with_an_agent();
+    set_new_worktree_for_issues(&mut model, true);
     model.adopt_landing(in_a_repository(root(), root(), "main"));
     let start = start_from_issue("The menu wobbles");
     model.begin_from_issue(&start);
@@ -586,6 +590,7 @@ fn a_session_made_takes_its_own_issue_off_the_landing_and_no_other() {
 
     // One walked away from, another issue attached before its answer comes.
     let mut model = with_an_agent();
+    set_new_worktree_for_issues(&mut model, true);
     model.begin_from_issue(&start_from_issue("First"));
     let first = begin(&mut model);
     crate::fixtures::open_landing(&mut model);
@@ -597,5 +602,73 @@ fn a_session_made_takes_its_own_issue_off_the_landing_and_no_other() {
     assert!(
         model.landing().new_worktree().is_some(),
         "it begins in the worktree it was to"
+    );
+}
+
+fn set_new_worktree_for_issues(model: &mut ClientModel, enabled: bool) {
+    let mut snapshot = shaman_protocol::SettingsSnapshot::default();
+    snapshot.settings.worktree.new_for_issues = enabled;
+    apply(model, ClientEvent::SettingsReported(Box::new(snapshot)));
+}
+
+#[test]
+fn a_session_from_an_issue_stays_at_the_current_location_by_default() {
+    let mut model = with_an_agent();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    let start = start_from_issue("The menu wobbles");
+    model.begin_from_issue(&start);
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "default setting leaves the landing at the current location"
+    );
+    assert_eq!(model.landing().issues(), std::slice::from_ref(&start.link));
+
+    model.adopt_landing(another_repository("widgets"));
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "adopting a repository afterward does not intend a new worktree while off"
+    );
+    assert_eq!(model.landing().issues(), [start.link]);
+}
+
+#[test]
+fn a_session_from_an_issue_keeps_a_pending_new_worktree_selection_in_the_same_workspace() {
+    let mut model = with_an_agent();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    let chosen = intent();
+    model.landing_mut().set_new_worktree(Some(chosen.clone()));
+
+    let start = start_from_issue("The menu wobbles");
+    model.begin_from_issue(&start);
+    assert_eq!(
+        model.landing().new_worktree(),
+        Some(&chosen),
+        "attaching an issue preserves an existing new-worktree selection on the landing"
+    );
+    assert_eq!(model.landing().issues(), [start.link]);
+
+    // Moving to a different Workspace still clears the old Workspace's intent.
+    model.adopt_landing(another_repository("widgets"));
+    assert!(model.landing().new_worktree().is_none());
+}
+
+#[test]
+fn toggling_new_worktree_for_issues_leaves_an_already_staged_issue_landing_untouched() {
+    let mut model = with_an_agent();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    model.begin_from_issue(&start_from_issue("First"));
+    assert!(model.landing().new_worktree().is_none());
+    set_new_worktree_for_issues(&mut model, true);
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "enabling the setting does not mutate an already-staged landing"
+    );
+
+    model.begin_from_issue(&start_from_issue("Second"));
+    assert!(model.landing().new_worktree().is_some());
+    set_new_worktree_for_issues(&mut model, false);
+    assert!(
+        model.landing().new_worktree().is_some(),
+        "disabling the setting does not clear an already-staged new worktree"
     );
 }

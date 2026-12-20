@@ -365,6 +365,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::WorktreeNewForIssues { .. } => ServerDeclaration {
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |new_for_issues| {
+                    settings.worktree.new_for_issues = new_for_issues;
+                })
+            },
+        },
         SettingMutation::SourceControlWritingStyle { .. } => ServerDeclaration {
             outside_edit: OutsideEdit::AtNextStart,
             apply: |settings, value| {
@@ -1467,6 +1475,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::WorktreeAfterCreation { value } => {
             (WORKTREE_AFTER_CREATION, pinned(value))
         }
+        SettingMutation::WorktreeNewForIssues { value } => (WORKTREE_NEW_FOR_ISSUES, pinned(value)),
         SettingMutation::SourceControlWritingStyle { value } => {
             (SOURCE_CONTROL_WRITING_STYLE, pinned(value))
         }
@@ -2418,6 +2427,7 @@ mod tests {
                 "one of \"all\", \"attention\", or \"none\"".to_owned(),
                 "one of \"off\" or a whole number of days, at least 1".to_owned(),
                 "one of \"return\" or \"stay\"".to_owned(),
+                "one of false or true".to_owned(),
                 // A list names what each of its entries must be.
                 "a list of absolute paths or paths beginning with ~".to_owned(),
                 "one of \"repositoryConventions\", \"conventionalCommits\", or \"customInstructions\""

@@ -296,17 +296,15 @@ async fn an_issue_is_listed_read_commented_on_and_a_session_begun_from_it() {
         1
     );
 
-    // The Landing is ready to begin from it, in a worktree of its own.
+    // The Landing is ready to begin from it, standing in the current checkout.
     reader.press(KeyCode::Char('S'), KeyModifiers::NONE);
-    reader
-        .sees(&["#7 Menu 7 wobbles [×]", "New worktree on submit"])
-        .await;
+    reader.sees(&["#7 Menu 7 wobbles [×]", "main"]).await;
     reader.press(KeyCode::Enter, KeyModifiers::NONE);
     let started = reader.waiting_on(server.provider.next_start()).await;
-    assert_ne!(
-        started.execution_directory(),
-        widgets,
-        "it works in a worktree made for it, not the main one"
+    assert_eq!(
+        std::fs::canonicalize(started.execution_directory()).expect("canonical execution dir"),
+        std::fs::canonicalize(&widgets).expect("canonical widgets dir"),
+        "by default it works in the current checkout rather than creating a new worktree"
     );
     let mut session = started.succeed(identity());
     let turn = reader.waiting_on(session.next_turn()).await;

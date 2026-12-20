@@ -1406,6 +1406,13 @@ fn a_remote_not_signed_in_is_named_above_this_machines_issues() {
 #[test]
 fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
     let mut desk = beside_a_remote();
+    let mut settings = shaman_protocol::SettingsSnapshot::default();
+    settings.settings.worktree.new_for_issues = true;
+    desk.app
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::SettingsSnapshot(
+            settings,
+        )))
+        .expect("settings enable new worktrees for issues");
     let studio = Outlook::Remote("studio".to_owned());
     let gears = workspace(&desk.holder, "gears");
     // What this machine holds is of no account to it.
@@ -1876,18 +1883,23 @@ fn a_session_begins_from_an_issue_on_a_landing_made_ready_for_it() {
     let widgets = workspace(&desk.holder, "widgets");
     resolve(&mut desk.app, &transition, widgets);
     let frame = desk.frame(WIDE);
-    assert_shows(
+    assert_shows(&frame, &["#12 The menu wobbles [×]"]);
+    assert_hides(
         &frame,
-        &["#12 The menu wobbles [×]", "New worktree on submit"],
+        &[
+            "New worktree on submit",
+            "preamble",
+            "context",
+            "first turn",
+        ],
     );
-    assert_hides(&frame, &["preamble", "context", "first turn"]);
 
     // With nothing written, what it is asked is the issue's own.
-    let ApplicationTransition::PrepareCheckout { request, .. } = desk.press(KeyCode::Enter) else {
-        panic!("a worktree is prepared for it")
+    let ApplicationTransition::CreateSession(request) = desk.press(KeyCode::Enter) else {
+        panic!("a session begins directly in the current checkout")
     };
     assert_eq!(request.prompt.text, "Work on #12: The menu wobbles");
-    assert_eq!(request.prompt.linked_issues.len(), 1);
+    assert_eq!(request.linked_issues.len(), 1);
 }
 
 #[test]

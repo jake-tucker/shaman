@@ -2387,6 +2387,7 @@ travels_as!(AutoReclaim, AutoReclaimDocument);
 pub struct WorktreeSettings {
     pub auto_reclaim: AutoReclaim,
     pub after_creation: AfterWorktreeCreation,
+    pub new_for_issues: bool,
 }
 
 /// How the commit messages and pull requests written for the user read.
@@ -4437,6 +4438,9 @@ pub enum SettingMutation {
     },
     WorktreeAfterCreation {
         value: Option<AfterWorktreeCreation>,
+    },
+    WorktreeNewForIssues {
+        value: Option<bool>,
     },
     SourceControlWritingStyle {
         value: Option<WritingStyle>,

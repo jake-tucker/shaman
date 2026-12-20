@@ -201,13 +201,12 @@ impl Landing {
     }
 
     /// Has the next Session begin from the issue `link` names, and from no
-    /// other, in a new Worktree where it can.
-    pub(crate) fn attach_issue(&mut self, link: IssueLinkRequest) {
+    /// other, intending a new Worktree where `new_worktree` asks for one and
+    /// keeping any pending Worktree intent already on the Landing.
+    pub(crate) fn attach_issue(&mut self, link: IssueLinkRequest, new_worktree: bool) {
         self.issues = vec![link];
         self.issues_sent_with = None;
-        self.worktree_for_issue = true;
-        // A Worktree intended for what was begun before is that one's.
-        self.new_worktree = None;
+        self.worktree_for_issue = new_worktree;
     }
 
     /// Has the next Session begin to work on the pull request `link` names,

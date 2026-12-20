@@ -68,6 +68,7 @@ pub mod keys {
     pub const NOTIFICATIONS_EVENTS: &str = "notifications.events";
     pub const WORKTREE_AUTO_RECLAIM: &str = "worktree.autoReclaim";
     pub const WORKTREE_AFTER_CREATION: &str = "worktree.afterCreation";
+    pub const WORKTREE_NEW_FOR_ISSUES: &str = "worktree.newForIssues";
     pub const WORKSPACE_ROOTS: &str = "workspace.roots";
     pub const SOURCE_CONTROL_WRITING_STYLE: &str = "sourceControl.writingStyle";
     pub const SOURCE_CONTROL_WRITING_STYLE_INSTRUCTIONS: &str =
@@ -1323,6 +1324,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::WorktreeAfterCreation { .. } => SettingMutation::WorktreeAfterCreation {
             value: Some(settings.worktree.after_creation),
         },
+        SettingMutation::WorktreeNewForIssues { .. } => SettingMutation::WorktreeNewForIssues {
+            value: Some(settings.worktree.new_for_issues),
+        },
         SettingMutation::SourceControlWritingStyle { .. } => {
             SettingMutation::SourceControlWritingStyle {
                 value: Some(settings.source_control.writing_style),
@@ -2209,6 +2213,27 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             },
         ]),
         reset: SettingMutation::WorktreeAfterCreation { value: None },
+    },
+    SettingDescriptor {
+        key: WORKTREE_NEW_FOR_ISSUES,
+        label: "New worktree for issues",
+        description: "Default to creating a new worktree when starting a session from an issue",
+        group: SettingGroup::SourceControl,
+        scope: SettingScope::EVERY_CLIENT,
+        sidekick: SidekickAccess::ReadAndChange,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::WorktreeNewForIssues { value: Some(false) },
+            },
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::WorktreeNewForIssues { value: Some(true) },
+            },
+        ]),
+        reset: SettingMutation::WorktreeNewForIssues { value: None },
     },
     SettingDescriptor {
         key: WORKSPACE_ROOTS,

@@ -288,11 +288,11 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
         .count();
     assert_eq!(checked, 1, "both issues name one, read of GitHub once");
 
-    // The Landing is ready to begin from it, in a Worktree of its own.
+    // The Landing is ready to begin from it, standing in the Repository's current checkout.
     push(&mut served, &inspector::item_key(&InspectorItem::Start));
     served.until("the Landing stands in the issue's Repository", |rt| {
         (said_by(rt, "landing-issue-words").as_deref() == Some("#7 Menu 7 wobbles")
-            && rt.state.model.landing().new_worktree().is_some()
+            && rt.state.model.landing().new_worktree().is_none()
             && rt.state.landing_wait().is_none())
         .then_some(())
     });
