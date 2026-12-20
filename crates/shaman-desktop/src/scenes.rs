@@ -1034,6 +1034,15 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // A remote Subagent open inside its parent's tree on this machine: the band naming its Remote, Workspace and
     // branch after the trail, the Subagent bar reading its inherited posture and the Delegations queued behind it.
+    ("subagent-remote-management", |w| {
+        pose_remote_tree(w, RemoteTreePose::RemoteUnreachable);
+        w.settings.pose_open();
+        w.settings.group = shaman_protocol::settings::SettingGroup::RemoteAccess;
+        w.settings
+            .peers
+            .manage(fixtures::remote_tree::STUDIO_FP.to_owned());
+        w.settings.peers.preview_machines = true;
+    }),
     ("subagent-remote-open", |w| {
         pose_remote_tree(w, RemoteTreePose::RemoteOpen);
     }),

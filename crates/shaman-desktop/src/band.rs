@@ -768,13 +768,27 @@ fn place(window: &Window, header: &OwnedSessionHeader, fit: Fit, kit: &Kit) -> O
         .shrink();
     if let Some(remote) = &header.remote {
         let remote_icon = crate::sessions::remote_icon(window, remote);
+        let origin = header.origin.clone();
         place = place
             .child(icons::glyph(remote_icon, GLYPH, c.icon_muted))
             .child(
-                text(remote.clone())
-                    .key("band-remote")
-                    .font(kit.ty.small)
-                    .color(c.text_muted),
+                kit.interactive(
+                    text(remote.clone())
+                        .key("band-remote")
+                        .font(kit.ty.small)
+                        .color(c.text_muted),
+                )
+                .role("button")
+                .label(format!("Manage remote access for {remote}"))
+                .focusable(true)
+                .press_on_return()
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    w.open_remote_access(
+                        shaman_client_model::commands::SemanticCommandId::RemoteAccessOpen,
+                        Some(&origin),
+                        tx,
+                    );
+                }),
             );
         if header.remote_unreachable {
             place = place.child(unreachable_badge(kit));

@@ -672,9 +672,17 @@ pub(crate) struct PendingEdit {
     pub(crate) intent: PendingIntent,
 }
 
+#[derive(Clone, Copy)]
+enum AccessOpener {
+    Sidebar,
+    Session,
+    Surface(shaman_client_model::keys::KeySurface),
+}
+
 /// State held on [`Window`] for the desktop app's settings view.
 #[derive(Clone)]
 pub(crate) struct SettingsView {
+    access_opener: Option<AccessOpener>,
     open: bool,
     schema: &'static [SettingDescriptor],
     /// The OS permission behind the Notifications row while the sheet is open.
@@ -735,6 +743,7 @@ impl Default for SettingsView {
     fn default() -> Self {
         Self {
             open: false,
+            access_opener: None,
             schema: SCHEMA,
             notification_permission: Default::default(),
             group: SettingGroup::General,
@@ -961,6 +970,7 @@ impl SettingsView {
     /// Closes the settings sheet without touching focus (used when a notification press dismisses all overlays).
     pub(crate) fn close(&mut self) {
         self.open = false;
+        self.access_opener = None;
         self.reset_navigation();
         self.errors.clear();
         self.providers.shut();
@@ -1487,15 +1497,65 @@ impl Window {
         if !self.settings.open {
             return;
         }
-        self.settings.open = false;
-        self.settings.reset_navigation();
-        self.settings.errors.clear();
-        self.settings.providers.shut();
-        self.settings.peers.clear();
-        self.settings.identity.clear();
-        self.settings.serving.clear();
-        self.settings.fleet_sharing.clear();
-        self.focus_main_foot(tx);
+        let opener = self.settings.access_opener.take();
+        self.settings.close();
+        match opener {
+            Some(AccessOpener::Sidebar)
+                if self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking() =>
+            {
+                self.synced_surface = Some(self.model.key_surface());
+                tx.focus_when_shown("sidebar-scope", true);
+            }
+            Some(AccessOpener::Session)
+                if self
+                    .model
+                    .open()
+                    .route()
+                    .is_some_and(|r| r.origin.remote_name().is_some()) =>
+            {
+                self.synced_surface = Some(self.model.key_surface());
+                tx.focus_when_shown("band-remote", true);
+            }
+            Some(AccessOpener::Surface(surface)) => self.restore_focus_to(surface, tx),
+            _ => self.focus_main_foot(tx),
+        }
+    }
+
+    pub(crate) fn manage_from_sidebar(&mut self, tx: &mut Tx) {
+        self.sidebar.choosing_scope = false;
+        if self.open_remote_access(SemanticCommandId::RemoteAccessOpen, None, tx) {
+            self.settings.access_opener = Some(AccessOpener::Sidebar);
+        }
+    }
+
+    pub(crate) fn open_remote_access(
+        &mut self,
+        command: SemanticCommandId,
+        origin: Option<&Outlook>,
+        tx: &mut Tx,
+    ) -> bool {
+        // A covered window must never replace another workflow's private input.
+        if self.settings.is_open() {
+            return false;
+        }
+        let surface = self.model.key_surface();
+        self.open_settings(tx);
+        if !self.settings.is_open() {
+            return false;
+        }
+        self.settings.access_opener = if origin.is_some() {
+            Some(AccessOpener::Session)
+        } else {
+            Some(AccessOpener::Surface(surface))
+        };
+        self.show_settings_group(SettingGroup::RemoteAccess, true, tx);
+        let pin = self.model.access_target(command, origin);
+        self.focus_machine(
+            pin,
+            origin.is_some() || command == SemanticCommandId::PeersOpen,
+            tx,
+        );
+        true
     }
 
     /// Opens Settings on the Remote access group and scrolls directly to the
@@ -2468,7 +2528,7 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_text_draft(&setting_key, tx);
-            } else if !window.cancel_peer_edit(tx) && !window.step_back_in_settings(tx) {
+            } else if !window.back_in_access(tx) && !window.step_back_in_settings(tx) {
                 window.close_settings(tx);
             }
         }
