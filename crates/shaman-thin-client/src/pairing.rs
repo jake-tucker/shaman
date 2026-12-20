@@ -305,12 +305,23 @@ pub(crate) async fn prepare(inner: &Arc<Inner>, text: &str) -> PreparePairingOut
     }
     let ways = invite.ways.clone();
     let held_name = held_as(inner, &invite);
+    let prepared_key = (
+        invite.server_pin.to_string(),
+        invite.token.enrollment_common_name().as_str().to_owned(),
+    );
     match inner
         .redeemer
         .prepare_parsed_invite(invite, Vec::new())
         .await
     {
         Ok(prepared) => {
+            inner.prepared_pairings.lock().unwrap().insert(
+                prepared_key,
+                (
+                    prepared.supports_network_sharing_review,
+                    prepared.serving_share,
+                ),
+            );
             let display_name = held_name.as_deref().unwrap_or(&prepared.hostname);
             let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
                 &prepared,
@@ -438,6 +449,20 @@ pub(crate) async fn confirm(
 
     // One pairing at a time, so two never replace one another's Remote.
     let _pairing = inner.pairing.lock().await;
+    let prepared_key = (
+        invite.server_pin.to_string(),
+        invite.token.enrollment_common_name().as_str().to_owned(),
+    );
+    let prepared_state = inner
+        .prepared_pairings
+        .lock()
+        .unwrap()
+        .remove(&prepared_key);
+    let (network_sharing_reviewed, effective_sharing, acked_serving_share) =
+        match (reviewed_network_sharing, prepared_state) {
+            (Some(choice), Some((true, serving_share))) => (true, Some(choice), serving_share),
+            _ => (false, None, None),
+        };
     let replaced = held_as(inner, &invite);
     let ways = invite.ways.clone();
     let remote = match keep_dialling(
@@ -445,7 +470,9 @@ pub(crate) async fn confirm(
         invite,
         &remote_name,
         &device_name,
-        reviewed_network_sharing,
+        effective_sharing,
+        network_sharing_reviewed,
+        acked_serving_share,
     )
     .await
     {
@@ -518,6 +545,8 @@ async fn keep_dialling(
     remote_name: &str,
     device_name: &str,
     reviewed_network_sharing: Option<bool>,
+    network_sharing_reviewed: bool,
+    acked_serving_share: Option<bool>,
 ) -> Result<shaman_protocol::Remote, PairingFailure> {
     let until = tokio::time::Instant::now() + inner.timings.pairing_keeps_dialling;
     loop {
@@ -531,7 +560,8 @@ async fn keep_dialling(
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: reviewed_network_sharing,
-                    acked_serving_share: None,
+                    network_sharing_reviewed,
+                    acked_serving_share,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
                     pair_back_reviewed: false,
@@ -540,7 +570,8 @@ async fn keep_dialling(
                     peer_name: Some(device_name.to_owned()),
                     replacing: true,
                     reviewed_network_sharing,
-                    acked_serving_share: None,
+                    network_sharing_reviewed,
+                    acked_serving_share,
                 },
             )
             .await;

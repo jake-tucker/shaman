@@ -596,6 +596,7 @@ async fn read_visual_guide_works_across_roles_postures_remote_and_disabled_previ
             ways: Vec::new(),
             pair_back: false,
             network_sharing: None,
+            network_sharing_reviewed: false,
             acked_serving_share: None,
             pair_back_grant: None,
             pair_back_network_sharing: None,

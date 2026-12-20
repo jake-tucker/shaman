@@ -117,6 +117,7 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             ways: Vec::new(),
             pair_back: false,
             network_sharing: None,
+            network_sharing_reviewed: false,
             acked_serving_share: None,
             pair_back_grant: None,
             pair_back_network_sharing: None,

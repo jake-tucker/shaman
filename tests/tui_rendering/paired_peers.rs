@@ -213,6 +213,10 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
     press_each(&mut application, [KeyCode::Right; 2]);
     press_each(&mut application, [KeyCode::Enter]);
     assert_says(&application, "Whoever redeems it gets: Custom · contained");
+    // Render at a standard 80×24 terminal so the inline sharing disclosure is
+    // visible before pressing Enter (assert_says finishes on a tiny terminal
+    // where the disclosure intentionally yields).
+    let _ = said(&application, (80, 24));
 
     let ApplicationTransition::IssueInvite { request, issuance } =
         press(&mut application, KeyCode::Enter)

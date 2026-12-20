@@ -12,9 +12,9 @@ use shaman::{
         IdentityAlgorithmTag, IdentityBacking, IdentityBlastRadius, IdentityKeyProblem,
         IdentityKindId, IdentityNoticeDismissal, IdentityProblemDisposition, IdentityStanding,
         IdentityStatus, IdentityStrategyTag, IdentityUpgradeOffer, InvitePreview, IssuedInvite,
-        LocalIdentityRecordState, Peer, PeerGrantPreset, PqCapabilityProbeStatus, Relay,
-        RelayListing, RelayState, Remote, RemoteStatus, SavedIdentityDetails, SoftwareFallbackTier,
-        Way,
+        LocalIdentityRecordState, Peer, PeerGrantPreset, PqCapabilityProbeStatus, PreparedInvite,
+        Relay, RelayListing, RelayState, Remote, RemoteStatus, SavedIdentityDetails,
+        SoftwareFallbackTier, Way,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CANCELLED_IN_PLACE,
@@ -483,7 +483,26 @@ fn a_redemption_refused_for_want_of_the_key_is_redeemed_again_once_put_right() {
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    let ApplicationTransition::PrepareInvite { request, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter prepares the invite");
+    };
+    application
+        .handle_event(ApplicationEvent::InvitePrepared {
+            request,
+            prepared: PreparedInvite {
+                hostname: "studio".to_owned(),
+                fingerprint: "fingerprint".to_owned(),
+                grant: PeerGrantPreset::Operate.grant().into(),
+                serving_share: Some(true),
+                supports_network_sharing_review: true,
+                retained_identity: false,
+                existing_local_share: None,
+                initial_local_share: true,
+            },
+        })
+        .unwrap();
     let ApplicationTransition::RedeemInvite { request, .. } =
         press(&mut application, KeyCode::Enter)
     else {

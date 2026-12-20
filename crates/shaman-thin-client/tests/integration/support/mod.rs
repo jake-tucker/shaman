@@ -364,6 +364,7 @@ impl ServingServer {
                 ways: Vec::new(),
                 pair_back: false,
                 network_sharing: None,
+                network_sharing_reviewed: false,
                 acked_serving_share: None,
                 pair_back_grant: None,
                 pair_back_network_sharing: None,
@@ -461,6 +462,17 @@ impl ServingServer {
             )
             .await
             .expect("issue an Invite")
+            .invite
+            .0
+    }
+
+    pub async fn invite_reviewed(&self, ways: Vec<Way>) -> String {
+        self.client
+            .issue_invite(
+                IssueInviteRequest::offering(ways).with_reviewed_sharing(true, false, false),
+            )
+            .await
+            .expect("issue a reviewed Invite")
             .invite
             .0
     }

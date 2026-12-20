@@ -3778,6 +3778,10 @@ pub struct RedeemInviteRequest {
     /// choices for retained pairings; #1274, #1292).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_sharing: Option<bool>,
+    /// Whether the redeemer explicitly completed authenticated `Prepare` and
+    /// reviewed the proposed access and sharing choices before commit (#1292).
+    #[serde(default)]
+    pub network_sharing_reviewed: bool,
     /// The Serving Server's `serving_share` observed during `Prepare`, echoed
     /// on `Commit` so mutual agreement confirms only if it has not changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3810,6 +3814,7 @@ impl RedeemInviteRequest {
             ways,
             pair_back,
             network_sharing: None,
+            network_sharing_reviewed: false,
             acked_serving_share: None,
             pair_back_grant: None,
             pair_back_network_sharing: None,

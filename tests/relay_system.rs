@@ -280,6 +280,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
             ways: vec![Way::Relay(address.clone())],
             pair_back: false,
             network_sharing: None,
+            network_sharing_reviewed: false,
             acked_serving_share: None,
             pair_back_grant: None,
             pair_back_network_sharing: None,

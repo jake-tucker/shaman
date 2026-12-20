@@ -614,6 +614,7 @@ async fn wsl_enable_serving_and_wsl_redeem_are_stdin_only_host_only_and_pair_bid
             ways: Vec::new(),
             pair_back: false,
             network_sharing: None,
+            network_sharing_reviewed: false,
             acked_serving_share: None,
             pair_back_grant: None,
             pair_back_network_sharing: None,

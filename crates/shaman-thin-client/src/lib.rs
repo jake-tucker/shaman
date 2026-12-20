@@ -262,6 +262,8 @@ pub struct ThinClient {
     inner: Arc<Inner>,
 }
 
+type PreparedPairings = HashMap<(String, String), (bool, Option<bool>)>;
+
 /// Everything the core holds, shared by the acts running on its runtime.
 pub(crate) struct Inner {
     records: Records,
@@ -281,6 +283,11 @@ pub(crate) struct Inner {
     /// The Relays the Invite last read offers, at which a login may be asked
     /// for before its Server is a Remote.
     invited_relays: Mutex<Vec<String>>,
+    /// Invites that completed authenticated `Prepare` in this process, keyed
+    /// by `(server_pin_hex, invite_token)` -> `(supports_review, serving_share)`,
+    /// so un-prepared `confirm` calls never signal `network_sharing_reviewed`
+    /// (#1292).
+    prepared_pairings: Mutex<PreparedPairings>,
     remotes: Remotes,
     /// Every Remote's Sessions, merged into the one listing each window
     /// narrows as it will.
@@ -1239,6 +1246,7 @@ impl ThinClient {
             redeemer,
             relays,
             invited_relays: Mutex::default(),
+            prepared_pairings: Mutex::default(),
             remotes,
             listing,
             pairing: AsyncMutex::new(()),

@@ -2409,7 +2409,7 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
     let area = |height: u16| {
         centered_rect(
             main,
-            main.width.saturating_sub(4).min(96),
+            main.width.saturating_sub(4).min(112),
             main.height.saturating_sub(2).min(height),
         )
     };
@@ -2837,11 +2837,6 @@ fn serve_picker_lines(
             wrapped_lines(no_way, content_width, theme.feedback.error)
         });
     let turned_on = serve::turned_on_lines(state, content_width, theme);
-    let mut access = wrapped_lines(
-        &format!("Whoever redeems it gets: {}", grant.summary()),
-        content_width,
-        theme.text.primary,
-    );
     let sharing_review = shaman_client_model::paired_peers::InviteCreationSharingReview::of(
         grant.reads_network(),
         state.model.peers(),
@@ -2852,22 +2847,26 @@ fn serve_picker_lines(
     } else {
         " "
     };
-    access.extend(wrapped_lines(
-        &format!(
-            "[{share_mark}] {} (s to toggle)",
+    let access_text = if overlay.error().is_some() && content_width < 70 {
+        format!("Whoever redeems it gets: {}", grant.summary())
+    } else if content_width >= 88 {
+        format!(
+            "Whoever redeems it gets: {} · [{share_mark}] {} (s to toggle)",
+            grant.summary(),
             sharing_review.share_toggle_label
-        ),
-        content_width,
-        theme.text.primary,
-    ));
-    if let Some(eligible) = &sharing_review.eligible_relationships_summary {
-        access.extend(wrapped_lines(eligible, content_width, theme.text.primary));
-    }
-    access.extend(wrapped_lines(
-        sharing_review.disclosure,
-        content_width,
-        theme.text.subdued,
-    ));
+        )
+    } else {
+        format!(
+            "Whoever redeems it gets: {} · [{share_mark}] Share details (s)",
+            grant.summary()
+        )
+    };
+    let access = wrapped_lines(&access_text, content_width, theme.text.primary);
+    let disclosure_text = match &sharing_review.eligible_relationships_summary {
+        Some(eligible) => format!("{eligible} {}", sharing_review.disclosure),
+        None => sharing_review.disclosure.to_owned(),
+    };
+    let sharing_disclosure = wrapped_lines(&disclosure_text, content_width, theme.text.subdued);
     let no_relay = overlay.no_relay(ways).map_or_else(Vec::new, |no_relay| {
         wrapped_lines(no_relay, content_width, theme.text.subdued)
     });
@@ -2952,6 +2951,7 @@ fn serve_picker_lines(
         too_small: too_small.len(),
         turned_on: turned_on.len(),
         grant: access.len(),
+        sharing_disclosure: sharing_disclosure.len(),
         no_relay: no_relay.len(),
         no_way: no_way.len(),
         said: said.len() + usize::from(no_address),
@@ -2972,7 +2972,7 @@ fn serve_picker_lines(
         }
     }
 
-    if layout.grant {
+    if layout.grant && layout.sharing_disclosure {
         overlay.drew_disclosure();
     }
     if statement > 0 {
@@ -3031,6 +3031,9 @@ fn serve_picker_lines(
     }
     if layout.grant {
         lines.extend(access);
+    }
+    if layout.sharing_disclosure {
+        lines.extend(sharing_disclosure);
     }
     if layout.no_way {
         lines.extend(no_way);

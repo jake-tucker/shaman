@@ -1183,14 +1183,15 @@ impl ConnectOverlay {
         let request = self.issue();
         let (
             network_sharing,
+            network_sharing_reviewed,
             acked_serving_share,
             pair_back_grant,
             pair_back_network_sharing,
             pair_back_reviewed,
         ) = match &draft.prepared {
             Some(prepared) => {
-                let pb_reviewed =
-                    draft.pair_back.chosen() && prepared.supports_network_sharing_review;
+                let reviewed = prepared.supports_network_sharing_review;
+                let pb_reviewed = draft.pair_back.chosen() && reviewed;
                 let pb_grant = pb_reviewed.then(|| {
                     if draft.pair_back_network_read {
                         crate::protocol::PeerGrantPreset::Operate.grant().into()
@@ -1201,14 +1202,15 @@ impl ConnectOverlay {
                     }
                 });
                 (
-                    Some(draft.network_sharing),
-                    prepared.serving_share,
+                    reviewed.then_some(draft.network_sharing),
+                    reviewed,
+                    reviewed.then_some(prepared.serving_share).flatten(),
                     pb_grant,
                     pb_reviewed.then_some(draft.pair_back_network_sharing),
                     pb_reviewed,
                 )
             }
-            None => (None, None, None, None, false),
+            None => (None, false, None, None, None, false),
         };
         let redemption = RedeemInviteRequest {
             invite: draft.invite.clone(),
@@ -1216,6 +1218,7 @@ impl ConnectOverlay {
             ways: draft.ways.clone(),
             pair_back: draft.pair_back.chosen(),
             network_sharing,
+            network_sharing_reviewed,
             acked_serving_share,
             pair_back_grant,
             pair_back_network_sharing,

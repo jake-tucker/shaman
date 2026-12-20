@@ -1424,3 +1424,116 @@ async fn double_redemption_and_stale_tokens_require_new_invite_and_preserve_pair
     short_lived.shutdown().await;
     server.shutdown().await;
 }
+
+/// Redeeming through the phone's un-prepared `confirm_pairing` or
+/// `confirm_pairing_reviewed` path (without first running `prepare_pairing`)
+/// must NEVER gain `network:read` or activate network sharing; running
+/// `prepare_pairing` first and then `confirm_pairing_reviewed` activates both
+/// (#1292).
+#[tokio::test(flavor = "multi_thread")]
+async fn unprepared_phone_confirm_stays_private_and_prepared_review_activates_sharing() {
+    use shaman_protocol::PeerCapability;
+    use shaman_thin_client::PreparePairingOutcome;
+
+    let server = ServingServer::start("thin-review-guard").await;
+    let ways = vec![Way::Direct(server.serving_address())];
+
+    // 1. Un-prepared `confirm_pairing_reviewed(..., true)` without `prepare_pairing`
+    //    must NOT signal `network_sharing_reviewed: true`, must NOT gain `network:read`,
+    //    and must keep sharing private.
+    let invite_unprepared = server.invite_reviewed(ways.clone()).await;
+    let phone_unprepared = Phone::new();
+    let outcome = phone_unprepared
+        .window
+        .confirm_pairing_reviewed(
+            invite_unprepared,
+            DESK.to_owned(),
+            "Unprepared-Phone".to_owned(),
+            true,
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        PairingOutcome::Paired {
+            name: DESK.to_owned()
+        }
+    );
+    let peers = server.peers().await;
+    let unprepared_peer = peers
+        .iter()
+        .find(|p| p.name == "Unprepared-Phone")
+        .expect("unprepared phone enrolled");
+    assert!(
+        !unprepared_peer
+            .grant
+            .grant()
+            .expect("peer grant")
+            .capabilities()
+            .contains(&PeerCapability::NetworkRead),
+        "un-prepared confirm_pairing_reviewed must never gain network:read: {:?}",
+        unprepared_peer.grant
+    );
+    assert!(
+        !unprepared_peer.network_sharing.local_share,
+        "server must keep sharing private when phone did not run prepare_pairing"
+    );
+    assert!(
+        !unprepared_peer.network_sharing.is_confirmed_shared(false),
+        "un-prepared pairing must not mutually confirm sharing"
+    );
+    phone_unprepared.shutdown();
+
+    // 2. Running `prepare_pairing` first, then `confirm_pairing_reviewed(..., true)`,
+    //    activates `network:read` and confirms mutual sharing.
+    let invite_prepared = server.invite_reviewed(ways).await;
+    let phone_prepared = Phone::new();
+    let PreparePairingOutcome::Prepared { prepared } = phone_prepared
+        .window
+        .prepare_pairing(invite_prepared.clone())
+        .await
+    else {
+        panic!("expected Prepared outcome from prepare_pairing");
+    };
+    assert!(prepared.supports_review);
+    assert!(prepared.initial_local_share);
+    assert_eq!(prepared.proposed_read_access, "Network read: allowed");
+
+    let outcome = phone_prepared
+        .window
+        .confirm_pairing_reviewed(
+            invite_prepared,
+            DESK.to_owned(),
+            "Prepared-Phone".to_owned(),
+            true,
+        )
+        .await;
+    assert_eq!(
+        outcome,
+        PairingOutcome::Paired {
+            name: DESK.to_owned()
+        }
+    );
+    let peers = server.peers().await;
+    let prepared_peer = peers
+        .iter()
+        .find(|p| p.name == "Prepared-Phone")
+        .expect("prepared phone enrolled");
+    assert!(
+        prepared_peer
+            .grant
+            .grant()
+            .expect("peer grant")
+            .capabilities()
+            .contains(&PeerCapability::NetworkRead),
+        "prepared & reviewed phone must gain network:read: {:?}",
+        prepared_peer.grant
+    );
+    assert!(
+        prepared_peer.network_sharing.is_confirmed_shared(false),
+        "prepared & reviewed phone must mutually confirm sharing: {:?}",
+        prepared_peer.network_sharing
+    );
+
+    phone_prepared.shutdown();
+    server.shutdown().await;
+}

@@ -23,8 +23,9 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         EffectiveSettings, InvitePreview, IssueInviteRequest, IssuedInvite, ListenerState,
-        RedeemInviteRequest, Relay, RelayAccount, RelayListing, RelayLogin, RelayLoginOutcome,
-        RelayLoginRefusal, RelayState, Remote, RemoteStatus, SidebarVisibility, Way,
+        PeerGrantPreset, PreparedInvite, RedeemInviteRequest, Relay, RelayAccount, RelayListing,
+        RelayLogin, RelayLoginOutcome, RelayLoginRefusal, RelayState, Remote, RemoteStatus,
+        SidebarVisibility, Way,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, ConnectRequest,
@@ -333,7 +334,7 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
     );
     open_serve(&mut application, vec![direct()]);
 
-    let ways = rendered_application_rows(&application).join("\n");
+    let ways = rendered_application_rows_at(&application, 120, 26).join("\n");
     assert!(ways.contains("Choose invite addresses"), "{ways}");
     assert!(
         ways.contains("[x] Automatic direct ways (10.0.0.8:7777)"),
@@ -350,9 +351,12 @@ fn serve_offers_each_relay_served_through_and_logged_in_at_and_the_invite_carrie
     );
 
     // The address left out, the Invite offers the Relay alone.
-    press(&mut application, KeyCode::Char(' '));
-    let (request, issuance) = issuance(press(&mut application, KeyCode::Enter));
-    assert_eq!(issuance, offering(vec![Way::Relay(COMPANY.to_owned())]));
+    press_with_no_frame(&mut application, KeyCode::Char(' '));
+    let (request, issuance) = issuance(press_with_no_frame(&mut application, KeyCode::Enter));
+    assert_eq!(
+        issuance,
+        offering(vec![Way::Relay(COMPANY.to_owned())]).with_reviewed_sharing(true, false, false)
+    );
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
@@ -809,8 +813,9 @@ fn redeeming_through_a_relay_this_server_is_not_logged_in_at_logs_in_there_and_c
             name: Some("studio".to_owned()),
             ways: vec![Way::Relay(COMPANY.to_owned())],
             pair_back: false,
-            network_sharing: None,
-            acked_serving_share: None,
+            network_sharing: Some(true),
+            network_sharing_reviewed: true,
+            acked_serving_share: Some(true),
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
@@ -1333,7 +1338,7 @@ fn the_invite_preview_shows_each_relays_whole_address_however_narrow() {
         );
 
         // And as the Remote's ways are ordered, once it is trusted.
-        press(&mut application, KeyCode::Enter);
+        prepare_after_confirm(&mut application);
         let shown = unbroken_at(&application, width);
         assert!(shown.contains("Configure remote"), "{shown}");
         assert!(
@@ -1387,10 +1392,7 @@ fn every_way_an_invite_offers_can_be_read_before_it_is_trusted() {
         "{}",
         prose(&application)
     );
-    assert_eq!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::Continue
-    );
+    prepare_after_confirm(&mut application);
     assert!(
         prose(&application).contains("Configure remote"),
         "{}",
@@ -1404,7 +1406,7 @@ fn the_relay_being_added_and_logged_in_at_is_shown_by_its_whole_address() {
     push(&mut application, 1, Vec::new());
     begin_pairing(&mut application);
     preview(&mut application, vec![Way::Relay(LONG.to_owned())]);
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application);
     let (request, _) = redemption(press(&mut application, KeyCode::Enter));
     let ApplicationTransition::AddRelay { request, .. } =
         refused_for_login_at(&mut application, request, LONG)
@@ -1761,7 +1763,7 @@ fn a_long_refusal_on_the_remotes_details_reads_whole_with_the_keys_in_view() {
     push(&mut application, 1, vec![logged_in(LONG)]);
     begin_pairing(&mut application);
     preview(&mut application, vec![Way::Relay(LONG.to_owned())]);
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application);
     let (request, _) = redemption(press(&mut application, KeyCode::Enter));
     application
         .handle_event(ApplicationEvent::InviteRedemptionFailed {
@@ -3692,12 +3694,34 @@ fn previewed(
         .expect("show the preview");
 }
 
+fn prepare_after_confirm(application: &mut Application) {
+    let ApplicationTransition::PrepareInvite { request, .. } = press(application, KeyCode::Enter)
+    else {
+        panic!("Enter prepares the invite after fingerprint confirmation");
+    };
+    application
+        .handle_event(ApplicationEvent::InvitePrepared {
+            request,
+            prepared: PreparedInvite {
+                hostname: "studio".to_owned(),
+                fingerprint: FINGERPRINT.to_owned(),
+                grant: PeerGrantPreset::Operate.grant().into(),
+                serving_share: Some(true),
+                supports_network_sharing_review: true,
+                retained_identity: false,
+                existing_local_share: None,
+                initial_local_share: true,
+            },
+        })
+        .expect("deliver prepared invite");
+}
+
 /// Pastes the Invite into `/pair`, previews it offering `ways`, trusts it,
 /// and pairs, answering the redemption asked for.
 fn pair(application: &mut Application, ways: Vec<Way>) -> (ConnectRequest, RedeemInviteRequest) {
     begin_pairing(application);
     preview(application, ways);
-    press(application, KeyCode::Enter);
+    prepare_after_confirm(application);
     redemption(press(application, KeyCode::Enter))
 }
 

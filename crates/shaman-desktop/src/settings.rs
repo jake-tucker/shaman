@@ -66,7 +66,6 @@ pub(crate) mod fleet_sharing;
 pub(crate) mod identity;
 pub(crate) mod integrations;
 mod notification_permission;
-pub(crate) mod pairing;
 pub(crate) mod peers;
 pub(crate) mod providers;
 pub(crate) mod serving;
@@ -687,8 +686,6 @@ pub(crate) struct SettingsView {
     pub(crate) identity: identity::IdentityView,
     /// What "Paired peers" holds beneath the Orchestration group's rows.
     pub(crate) peers: peers::PeersView,
-    /// Reviewed invite creation, prepare-before-commit, and pair-back offer review.
-    pub(crate) pairing: pairing::PairingView,
     /// What "Serving status" and "Paired remotes" hold beneath the Orchestration group's rows.
     pub(crate) serving: serving::ServingView,
     /// What "Network sharing" holds beneath the Orchestration group's rows (#1293).
@@ -742,7 +739,6 @@ impl Default for SettingsView {
             providers: providers::ProvidersView::default(),
             identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
-            pairing: pairing::PairingView::default(),
             serving: serving::ServingView::default(),
             fleet_sharing: fleet_sharing::FleetSharingView::default(),
             integrations: integrations::IntegrationsView::default(),
@@ -966,7 +962,6 @@ impl SettingsView {
         self.errors.clear();
         self.providers.shut();
         self.peers.clear();
-        self.pairing.clear();
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -981,7 +976,6 @@ impl SettingsView {
         self.agent_picker_target = None;
         self.providers.clear_transient();
         self.peers.clear();
-        self.pairing.clear();
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -996,7 +990,6 @@ impl SettingsView {
         self.errors.clear();
         self.providers.clear_transient();
         self.peers.clear();
-        self.pairing.clear();
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -1492,7 +1485,6 @@ impl Window {
         self.settings.errors.clear();
         self.settings.providers.shut();
         self.settings.peers.clear();
-        self.settings.pairing.clear();
         self.settings.identity.clear();
         self.settings.serving.clear();
         self.settings.fleet_sharing.clear();
@@ -3265,12 +3257,6 @@ fn group_content(
                 .pt(4.0)
                 .child(crate::update::card::summary_view(window, kit)),
         );
-    }
-
-    if group == SettingGroup::Orchestration
-        && let Some(pairing_card) = pairing::section(window, stacked, kit)
-    {
-        scroll = scroll.child(pairing_card);
     }
 
     scroll = scroll.child(group_rows_view(

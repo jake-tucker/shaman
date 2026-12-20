@@ -2035,19 +2035,6 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-network-sharing-refusal", |w| {
         access::pose_network_sharing_refusal(w);
     }),
-    // Pairing network-sharing review panels inside Orchestration settings (#1292).
-    ("settings-pairing-invite-review", |w| {
-        access::pose_pairing_invite_review(w);
-    }),
-    ("settings-pairing-prepare-review", |w| {
-        access::pose_pairing_prepare_review(w);
-    }),
-    ("settings-pairing-offer-review", |w| {
-        access::pose_pairing_offer_review(w);
-    }),
-    ("settings-pairing-offer-legacy", |w| {
-        access::pose_pairing_offer_legacy(w);
-    }),
     // A Remote's Session that may only be read, an Approval waiting in it: the line in the composer's place, no panel.
     ("access-read-only", |w| {
         access::pose_read_only(w);

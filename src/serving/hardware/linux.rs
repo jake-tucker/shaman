@@ -5564,6 +5564,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,

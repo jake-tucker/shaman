@@ -980,6 +980,8 @@ pub(super) struct ServePickerNeeds {
     pub(super) turned_on: usize,
     /// What whoever redeems the Invite may do here.
     pub(super) grant: usize,
+    /// Inline network-sharing disclosure and local eligible-relationships preview.
+    pub(super) sharing_disclosure: usize,
     pub(super) no_relay: usize,
     pub(super) no_way: usize,
     /// What went wrong, and what has no row to be said on.
@@ -1006,6 +1008,7 @@ pub(super) struct ServePickerLayout {
     pub(super) no_way: bool,
     pub(super) turned_on: bool,
     pub(super) grant: bool,
+    pub(super) sharing_disclosure: bool,
     pub(super) heading: bool,
     pub(super) no_relay: bool,
     pub(super) listener: bool,
@@ -1079,6 +1082,12 @@ impl ServePickerLayout {
         } else {
             false
         };
+        let sharing_disclosure = if needs.sharing_disclosure <= left {
+            left -= needs.sharing_disclosure;
+            true
+        } else {
+            false
+        };
         let no_relay = if needs.no_relay <= left {
             left -= needs.no_relay;
             true
@@ -1093,6 +1102,7 @@ impl ServePickerLayout {
             no_way,
             turned_on,
             grant,
+            sharing_disclosure,
             heading,
             no_relay,
             listener,

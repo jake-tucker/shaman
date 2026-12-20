@@ -54,6 +54,7 @@ async fn pair_unreviewed(phone: &Phone, server: &ServingServer, name: &str) {
 }
 
 async fn pair_reviewed(phone: &Phone, invite: String, name: &str, share_connection_details: bool) {
+    let _ = phone.window.prepare_pairing(invite.clone()).await;
     let outcome = phone
         .window
         .confirm_pairing_reviewed(
@@ -117,13 +118,9 @@ async fn reviewed_pairing_supports_sharing_and_declining_while_unreviewed_stays_
         row.network_sharing.effective_label,
         "Private on this machine"
     );
-    // Studio's default Operate invite grants `network:read`, which is shown
-    // separately from connection sharing (which stays private on unreviewed pairing).
-    assert_eq!(
-        row.network_sharing.network_read_label,
-        "Network read: allowed"
-    );
-    assert!(row.network_sharing.network_read_allowed);
+    // Unreviewed pairing keeps both `network:read` and connection sharing off (#1292).
+    assert_eq!(row.network_sharing.network_read_label, "Network read: off");
+    assert!(!row.network_sharing.network_read_allowed);
 
     // 3. Studio revokes `network:read` (Observe), then re-grants it and enables
     //    sharing independently. Changing `network:read` never alters sharing,

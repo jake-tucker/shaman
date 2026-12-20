@@ -239,6 +239,9 @@ pub struct Redemption {
     /// on retained re-pairing). Clamped to private whenever the serving server
     /// does not support network sharing (#1274, #1294).
     pub reviewed_network_sharing: Option<bool>,
+    /// Whether the redeemer explicitly completed authenticated `Prepare` and
+    /// reviewed proposed access and sharing choices before commit (#1292).
+    pub network_sharing_reviewed: bool,
     /// Serving Server's `serving_share` observed during `Prepare`, echoed on
     /// `Commit` so mutual agreement confirms only if it did not change (#1292).
     pub acked_serving_share: Option<bool>,
@@ -4207,10 +4210,15 @@ impl Redeemer {
         // redemption rather than leaving a record made under it.
         let epoch = self.identity_epoch.load(Ordering::Acquire);
         let identity = self.identity.material().await?;
-        let reviewed_sharing = redemption
-            .reviewed_network_sharing
-            .or(request.network_sharing);
-        let redeemer_reviewed = reviewed_sharing.is_some();
+        let redeemer_reviewed =
+            redemption.network_sharing_reviewed || request.network_sharing_reviewed;
+        let reviewed_sharing = redeemer_reviewed
+            .then(|| {
+                redemption
+                    .reviewed_network_sharing
+                    .or(request.network_sharing)
+            })
+            .flatten();
         let existing_sharing = self.network_sharing_for_pin(invite.server_pin);
         let prepare = EnrollmentRequest {
             protocol_version: self.protocol.version,
@@ -8079,6 +8087,7 @@ mod tests {
                 ways: Vec::new(),
                 pair_back: false,
                 network_sharing: None,
+                network_sharing_reviewed: false,
                 acked_serving_share: None,
                 pair_back_grant: None,
                 pair_back_network_sharing: None,
@@ -10513,6 +10522,7 @@ mod tests {
                         ways: Vec::new(),
                         pair_back: false,
                         network_sharing: None,
+                        network_sharing_reviewed: false,
                         acked_serving_share: None,
                         pair_back_grant: None,
                         pair_back_network_sharing: None,
@@ -10859,6 +10869,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: true,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -10907,6 +10918,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -10930,6 +10942,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: true,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -10971,6 +10984,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: true,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11030,6 +11044,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11078,6 +11093,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11101,6 +11117,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11125,6 +11142,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11144,6 +11162,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11239,6 +11258,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: true,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11421,6 +11441,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
@@ -11496,6 +11517,7 @@ mod tests {
                     ways: Vec::new(),
                     pair_back: false,
                     network_sharing: None,
+                    network_sharing_reviewed: false,
                     acked_serving_share: None,
                     pair_back_grant: None,
                     pair_back_network_sharing: None,
