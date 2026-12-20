@@ -396,6 +396,9 @@ impl NetworkMapProjectorHandle {
                     this_device_carrier: conn.primary_local_carrier.map(Into::into),
                     remote_carrier: conn.primary_remote_carrier.map(Into::into),
                     last_response_age_ms: conn.primary_response_age_ms,
+                    latency: shaman_protocol::PathLatencyReading::Unavailable,
+                    loss: shaman_protocol::PathLossReading::Unavailable,
+                    traffic_counters: None,
                 });
                 let backups = conn
                     .backups
@@ -413,6 +416,7 @@ impl NetworkMapProjectorHandle {
                             BackupPathState::Unavailable
                         },
                         last_validation_age_ms: backup.last_validation_age_ms,
+                        latency: shaman_protocol::PathLatencyReading::Unavailable,
                     })
                     .collect();
                 let work_state = if conn.draining {
@@ -1377,6 +1381,9 @@ mod tests {
                 this_device_carrier: kind.is_relay().then_some(RelayLegCarrier::Udp),
                 remote_carrier: None,
                 last_response_age_ms: Some(1_000),
+                latency: shaman_protocol::PathLatencyReading::Unavailable,
+                loss: shaman_protocol::PathLossReading::Unavailable,
+                traffic_counters: None,
             }),
             backups,
             backup_evidence: BackupEvidence::Complete,
