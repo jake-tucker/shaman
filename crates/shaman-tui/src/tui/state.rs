@@ -4582,12 +4582,6 @@ pub enum ApplicationEvent {
     Peers(PeerAnswer<ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
-    /// The Client's own Server has kept the Icon a reader chose for the
-    /// Remote `name`.
-    RemoteIconSet {
-        name: String,
-        icon: String,
-    },
     /// The paired-Remote list requested specifically for an Everywhere
     /// Session surface. It is distinct from the Connect overlay's listing,
     /// which also probes the Remotes it presents.
@@ -4921,6 +4915,12 @@ pub enum ApplicationEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandId {
+    EditRemote,
+    RemoteEditInsert(String),
+    RemoteEditDelete,
+    RemoteEditCycle(bool),
+    RemoteEditSave,
+    RemoteEditCancel,
     Palette(PaletteInput),
     QuestionnaireInsert(String),
     QuestionnaireDelete,
@@ -5154,13 +5154,6 @@ pub enum ApplicationTransition {
     SetWorkspaceIcon {
         origin: Outlook,
         workspace_id: WorkspaceId,
-        icon: String,
-    },
-    /// A user's own choice of a Remote's Icon by Icon Catalog name, made
-    /// through the Icon Picker. Sent to the Client's own Server, which keeps
-    /// it beside the Remote's name, whichever way the Outlook is turned.
-    SetRemoteIcon {
-        name: String,
         icon: String,
     },
     /// What a reader wrote as a Workspace's Description in the Workspace
@@ -5592,6 +5585,10 @@ impl Application {
     /// The live readings behind the terminal, independent of its private overlays.
     pub fn client_model(&self) -> &ClientModel {
         &self.state.model
+    }
+
+    pub fn take_remote_edit(&mut self) -> Option<crate::protocol::RemoteEdit> {
+        self.state.model.remote_editor().take()
     }
 
     pub fn new(workspace: impl AsRef<Path>, terminal_facts: TerminalFacts) -> Self {
@@ -6822,10 +6819,6 @@ impl Application {
                     .load_remotes(remotes, self.state.model.outlook());
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::RemoteIconSet { name, icon } => {
-                self.state.remote_icons.insert(name, icon);
-                Ok(ApplicationTransition::Continue)
-            }
             ApplicationEvent::RemoteListingFailed(error) => {
                 self.state.connect_overlay.fail_invite_entry(error);
                 Ok(ApplicationTransition::Continue)
@@ -7675,6 +7668,39 @@ impl Application {
                 let transition = self.invoke_semantic(SemanticCommandId::TextSelectionCopy)?;
                 self.invoke_semantic(SemanticCommandId::TextSelectionClear)?;
                 Ok(transition)
+            }
+            CommandId::EditRemote => {
+                if let Some(super::pair_back::PickerRow::Remote(remote)) =
+                    self.state.connect_overlay.selected_row()
+                {
+                    self.state.model.remote_editor().open(remote);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::RemoteEditCancel => {
+                self.state.model.remote_editor().close();
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::RemoteEditSave => {
+                self.state.model.save_remote();
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::RemoteEditCycle(forward) => {
+                self.state.model.remote_editor().cycle(forward);
+                Ok(ApplicationTransition::Continue)
+            }
+            CommandId::RemoteEditInsert(_) | CommandId::RemoteEditDelete => {
+                let editor = self.state.model.remote_editor();
+                if !editor.busy()
+                    && let Some(edit) = &mut editor.draft
+                {
+                    if let CommandId::RemoteEditInsert(text) = command {
+                        edit.name.push_str(&text);
+                    } else {
+                        edit.name.pop();
+                    }
+                }
+                Ok(ApplicationTransition::Continue)
             }
             CommandId::Palette(input) => self.handle_palette(input),
             CommandId::QuestionnaireInsert(text) => {
@@ -13812,7 +13838,10 @@ impl Application {
                 self.state.close_composer_mode();
                 if self.state.settings().appearance.show_icons
                     && let SemanticSubject::Origin(Outlook::Remote(name)) = invocation.subject
+                    && !self.state.model.access_reading().editor.busy()
+                    && let Some(remote) = self.state.model.remotes().named(&name).cloned()
                 {
+                    self.state.model.remote_editor().open(&remote);
                     self.state.icon_picker.open(IconPickerTarget::Remote(name));
                 }
                 Ok(ApplicationTransition::Continue)
@@ -14777,7 +14806,15 @@ impl Application {
                 }
             }
             SemanticCommandId::IconPickerSearchDelete => self.state.icon_picker.delete_backward(),
-            SemanticCommandId::IconPickerClose => self.state.icon_picker.close(),
+            SemanticCommandId::IconPickerClose => {
+                if matches!(
+                    self.state.icon_picker.target(),
+                    Some(IconPickerTarget::Remote(_))
+                ) {
+                    self.state.model.remote_editor().close();
+                }
+                self.state.icon_picker.close();
+            }
             SemanticCommandId::IconPickerChoose => return self.choose_icon(),
             _ => {}
         }
@@ -14822,7 +14859,25 @@ impl Application {
                 workspace_id,
                 icon,
             },
-            IconPickerTarget::Remote(name) => ApplicationTransition::SetRemoteIcon { name, icon },
+            IconPickerTarget::Remote(_) => {
+                if let Some(edit) = &mut self.state.model.remote_editor().draft {
+                    edit.icon = Some(icon);
+                    if !self.state.model.save_remote() {
+                        let error = self
+                            .state
+                            .model
+                            .access_reading()
+                            .editor
+                            .error
+                            .clone()
+                            .unwrap_or_default();
+                        self.state.model.remote_editor().close();
+                        return self.state.refuse(&error);
+                    }
+                }
+                self.state.model.remote_editor().close();
+                ApplicationTransition::Continue
+            }
         }
     }
 
@@ -15486,6 +15541,30 @@ impl Application {
             || self.state.reconnect_overlay_visible()
         {
             return super::keymap::command_for_blocking_overlay_event(event);
+        }
+        if self.state.connect_overlay.is_open()
+            && self.state.model.access_reading().editor.draft.is_some()
+        {
+            return match event {
+                InputEvent::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+                    KeyCode::Esc => Some(CommandId::RemoteEditCancel),
+                    KeyCode::Enter => Some(CommandId::RemoteEditSave),
+                    KeyCode::Left | KeyCode::Right => {
+                        Some(CommandId::RemoteEditCycle(key.code == KeyCode::Right))
+                    }
+                    KeyCode::Backspace => Some(CommandId::RemoteEditDelete),
+                    KeyCode::Char(ch)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        Some(CommandId::RemoteEditInsert(ch.to_string()))
+                    }
+                    _ => None,
+                },
+                InputEvent::Paste(text) => Some(CommandId::RemoteEditInsert(text)),
+                _ => None,
+            };
         }
         if let InputEvent::Key(key) = &event
             && key.kind == KeyEventKind::Press

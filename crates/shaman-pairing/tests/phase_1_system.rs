@@ -503,6 +503,7 @@ async fn link_local_only_and_vpn_policy_filtering_across_invites_updates_and_lan
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "vpn-host".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -705,6 +706,7 @@ async fn hostname_churn_follows_changing_dns_across_dials_and_stays_transient() 
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "churn-host".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: Vec::new(),
@@ -916,6 +918,7 @@ async fn relay_healing_coalesced_direct_retry_preserves_inflight_relay_work() {
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "relay-healed".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -1038,6 +1041,7 @@ async fn listener_suspension_and_fresh_lan_match_reopening_with_real_sockets() {
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "suspended-lan".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: Vec::new(),
@@ -1171,6 +1175,7 @@ async fn overlapping_subnets_per_interface_privacy_and_stale_callback_fencing() 
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "dual-nic".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: Vec::new(),
@@ -1331,6 +1336,7 @@ async fn offline_secret_rotation_rejects_stale_secret_and_recovers_via_authentic
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "rotated-srv".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -1526,6 +1532,7 @@ async fn wsl_preference_preserved_alongside_dynamic_direct_ways_and_hostnames() 
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "wsl-box".to_owned(),
                 fingerprint: server_id.fingerprint().to_hex(),
                 ways: vec![Way::Wsl { port: 4096 }, Way::Direct(direct_srv.addr)],
@@ -1604,6 +1611,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
             &redeemer,
             StoredRemote {
                 remote: Remote {
+                    edit_revision: Default::default(),
                     name: "ttl-host".to_owned(),
                     fingerprint: server_id.fingerprint().to_hex(),
                     ways: Vec::new(),
@@ -1708,6 +1716,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
             &redeemer_ok,
             StoredRemote {
                 remote: Remote {
+                    edit_revision: Default::default(),
                     name: "dns-ok".to_owned(),
                     fingerprint: server_id.fingerprint().to_hex(),
                     ways: Vec::new(),
@@ -1770,6 +1779,7 @@ async fn seeded_deadline_boundaries_before_at_and_after_deadlines_with_real_sock
             &redeemer_slow,
             StoredRemote {
                 remote: Remote {
+                    edit_revision: Default::default(),
                     name: "dns-slow".to_owned(),
                     fingerprint: server_id.fingerprint().to_hex(),
                     ways: Vec::new(),

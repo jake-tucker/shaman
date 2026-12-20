@@ -309,6 +309,7 @@ pub enum RuntimeRequest {
     /// WSL2 discovery, bootstrap, consent, lifecycle, pair-back, update, or
     /// removal, answering with [`crate::RuntimeEvent::Wsl`].
     Wsl(shaman_client_model::wsl::WslAsk),
+    RemoteEdit(shaman_protocol::RemoteEdit),
     RelayEntries(shaman_client_model::relays::Request),
     Identity(shaman_client_model::identity_step::IdentityAsk),
     /// Carry out what the model asks of a Forge: this machine's Server's

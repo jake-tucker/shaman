@@ -913,6 +913,7 @@ fn under_everywhere_a_remote_turned_away_from_is_judged_by_its_own_stream() {
         .load_everywhere_remotes(
             discovery,
             vec![shaman_protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "fingerprint".to_owned(),
                 ways: Vec::new(),

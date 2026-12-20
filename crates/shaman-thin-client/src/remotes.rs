@@ -1398,6 +1398,7 @@ mod tests {
         };
 
         let saved = Remote {
+            edit_revision: Default::default(),
             name: "workstation".to_owned(),
             ways: vec![Way::Direct("192.168.1.20:7791".parse().unwrap())],
             fingerprint: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"

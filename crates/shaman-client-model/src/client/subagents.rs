@@ -697,6 +697,7 @@ mod tests {
         // Pair `studio` first.
         let _ = model.apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "fp-studio".to_owned(),
                 ways: Vec::new(),

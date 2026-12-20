@@ -2069,6 +2069,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                 remotes.clear();
                 remotes.push(StoredRemote {
                     remote: shaman_protocol::Remote {
+                        edit_revision: Default::default(),
                         name: "desk".to_owned(),
                         fingerprint: "desk-key".to_owned(),
                         ways: Vec::new(),

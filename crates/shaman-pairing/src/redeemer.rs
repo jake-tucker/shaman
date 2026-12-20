@@ -4330,6 +4330,7 @@ impl Redeemer {
             _ => (None, None),
         };
         let mut remote = Remote {
+            edit_revision: Uuid::new_v4(),
             name: name.clone(),
             fingerprint: invite.server_pin.to_hex(),
             ways,
@@ -5036,6 +5037,9 @@ impl Redeemer {
                     "Remote not found",
                 ));
             };
+            if stored.remote.icon.as_deref() != Some(icon) {
+                stored.remote.edit_revision = Uuid::new_v4();
+            }
             stored.remote.icon = Some(icon.to_owned());
             Ok(())
         })
@@ -5225,12 +5229,22 @@ impl Redeemer {
         new_name: &str,
         before_notify: impl FnOnce(),
     ) -> std::result::Result<(), PairingFailure> {
+        self.edit_remote_before_notify(name, new_name, None, before_notify)
+    }
+
+    pub fn edit_remote_before_notify(
+        &self,
+        name: &str,
+        new_name: &str,
+        edit: Option<&crate::protocol::RemoteEdit>,
+        before_notify: impl FnOnce(),
+    ) -> std::result::Result<(), PairingFailure> {
         validate_remote_name(new_name)?;
-        if name == new_name {
+        if name == new_name && edit.is_none() {
             return self.stored_remote(name).map(|_| ());
         }
         let ((), changed) = self.persist_remotes(|remotes| {
-            if remotes.iter().any(|stored| stored.remote.name == new_name) {
+            if name != new_name && remotes.iter().any(|stored| stored.remote.name == new_name) {
                 return Err(remote_name_conflict(new_name));
             }
             let Some(stored) = remotes.iter_mut().find(|stored| stored.remote.name == name) else {
@@ -5239,9 +5253,26 @@ impl Redeemer {
                     "Remote not found",
                 ));
             };
+            if let Some(edit) = edit {
+                if !edit.matches(&stored.remote) {
+                    return Err(PairingFailure::new(
+                        SessionErrorCode::RemoteNotFound,
+                        "Remote changed. Review it again.",
+                    ));
+                }
+                stored.remote.icon.clone_from(&edit.icon);
+            }
+            stored.remote.edit_revision = Uuid::new_v4();
             new_name.clone_into(&mut stored.remote.name);
             Ok(())
         })?;
+        if name == new_name {
+            if changed {
+                self.note_listing_change();
+                self.hooked(|hooks| hooks.changed(self));
+            }
+            return Ok(());
+        }
         rekey(&self.remote_clients, name, new_name);
         rekey(&self.remote_tls, name, new_name);
         rekey(&self.awaiting, name, new_name);
@@ -8078,6 +8109,7 @@ mod tests {
     fn stored(name: &str, server_pin: Fingerprint) -> StoredRemote {
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: name.to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(SocketAddr::from(([192, 0, 2, 1], 7000)))],
@@ -8381,6 +8413,7 @@ mod tests {
         let data = tempfile::tempdir().expect("create a data directory");
         let stored = |status: &str| StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: format!("{status}-remote"),
                 fingerprint: "ab12".to_owned(),
                 ways: vec![Way::Direct(SocketAddr::from(([192, 0, 2, 1], 7000)))],
@@ -8685,6 +8718,7 @@ mod tests {
         let serving_identity = IdentityMaterial::fresh();
         let remote = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "workstation".to_owned(),
                 fingerprint: serving_identity.fingerprint().to_hex(),
                 ways: vec![way.clone()],
@@ -8931,6 +8965,7 @@ mod tests {
             .change_remotes(|remotes| {
                 remotes.push(StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "workstation".to_owned(),
                         fingerprint: server_pin.to_hex(),
                         ways: vec![way],
@@ -9402,6 +9437,7 @@ mod tests {
             .change_remotes(|remotes| {
                 remotes.push(StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "silent".to_owned(),
                         fingerprint: server_pin.to_hex(),
                         ways: vec![way],
@@ -9593,6 +9629,7 @@ mod tests {
         let redeemer = redeemer.with_direct_proxies(DirectProxies::given("", ""));
         let server_pin = serving.fingerprint();
         let mut remote = Remote {
+            edit_revision: Default::default(),
             name: "workstation".to_owned(),
             fingerprint: server_pin.to_hex(),
             ways,
@@ -11354,6 +11391,7 @@ mod tests {
         let stored = vec![
             StoredRemote {
                 remote: Remote {
+                    edit_revision: Default::default(),
                     name: "mixed".to_owned(),
                     fingerprint: pin_a.to_hex(),
                     ways: vec![
@@ -11390,6 +11428,7 @@ mod tests {
             },
             StoredRemote {
                 remote: Remote {
+                    edit_revision: Default::default(),
                     name: "only-ineligible".to_owned(),
                     fingerprint: pin_b.to_hex(),
                     ways: vec![
@@ -13544,6 +13583,7 @@ mod tests {
         let direct_offer = DirectIpOffer::from_socket_addr(direct_addr, policy).unwrap();
         let stored = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "workstation".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(direct_addr), relay_way.clone()],
@@ -13713,6 +13753,7 @@ mod tests {
         let server_pin = serving.fingerprint();
         let stored = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],

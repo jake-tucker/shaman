@@ -391,6 +391,7 @@ fn a_remote_outlook_keeps_reading_the_clients_config_root() {
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: vec![Way::Direct(

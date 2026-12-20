@@ -648,6 +648,7 @@ async fn run_lan_rediscovery_scenario(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "lan-peer".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -782,6 +783,7 @@ async fn run_listener_suspension_scenario(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "closed-peer".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -1064,6 +1066,7 @@ async fn run_relay_healing_scenario(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "relay-peer".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: vec![Way::Relay(relay_addr.clone())],
@@ -1248,6 +1251,7 @@ async fn run_hostname_churn_scenario(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "dns-peer".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -1364,6 +1368,7 @@ async fn run_offline_secret_rotation_scenario(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "rot-peer".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -1524,6 +1529,7 @@ async fn run_overlapping_privacy_and_stale_fencing_scenario(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "dual-nic".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -1915,6 +1921,7 @@ async fn run_seeded_deadline_boundaries(
                 &redeemer,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "seeded-ttl".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -2016,6 +2023,7 @@ async fn run_seeded_deadline_boundaries(
                 &r_ok,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "seeded-dns".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),
@@ -2095,6 +2103,7 @@ async fn run_seeded_deadline_boundaries(
                 &r_slow,
                 StoredRemote {
                     remote: Remote {
+                        edit_revision: Default::default(),
                         name: "seeded-dns-slow".to_owned(),
                         fingerprint: server_id.fingerprint().to_hex(),
                         ways: Vec::new(),

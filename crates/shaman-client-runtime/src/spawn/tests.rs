@@ -126,6 +126,7 @@ fn a_refusal_for_what_is_not_allowed_is_said_in_the_shared_words() {
 /// What each Remote allows where "desk" grants `grant`.
 fn granting(grant: PeerGrant) -> KnownAccess {
     KnownAccess::of(&[shaman_protocol::Remote {
+        edit_revision: Default::default(),
         capabilities: Some(grant.capabilities().to_vec()),
         posture_ceiling: Some(grant.posture_ceiling()),
         name: "desk".to_owned(),

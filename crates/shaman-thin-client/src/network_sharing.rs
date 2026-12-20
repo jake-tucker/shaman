@@ -373,6 +373,7 @@ mod tests {
 
     fn remote_with(name: &str, grant: Option<PeerGrant>, sharing: NetworkSharingState) -> Remote {
         let mut remote = Remote {
+            edit_revision: Default::default(),
             name: name.to_owned(),
             ways: Vec::new(),
             fingerprint: format!("fp-{name}"),

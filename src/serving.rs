@@ -11676,6 +11676,7 @@ mod tests {
         // Seed committed remote records in A's, B's, and C's redeemers.
         let make_stored = |name: &str, pin: Fingerprint| StoredRemote {
             remote: crate::protocol::Remote {
+                edit_revision: Default::default(),
                 name: name.to_owned(),
                 fingerprint: pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -11894,6 +11895,7 @@ mod tests {
 
         let stored_remote = StoredRemote {
             remote: crate::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "remote-y".to_owned(),
                 fingerprint: remote_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],

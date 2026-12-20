@@ -786,6 +786,7 @@ fn turning_the_outlook_away_from_an_unreachable_remote_still_works() {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Direct(
@@ -935,6 +936,7 @@ fn local_work_is_untouched_while_a_remote_is_unreachable() {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Direct(
@@ -1299,6 +1301,7 @@ fn turn_toward_studio(application: &mut Application) {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Direct(
@@ -1605,6 +1608,7 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Direct(

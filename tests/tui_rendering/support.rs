@@ -467,6 +467,7 @@ pub fn remote_granting(
         posture_ceiling,
     } = grant.map(Into::into).unwrap_or_default();
     shaman::protocol::Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: format!("{name}-fingerprint"),
         ways: Vec::new(),
@@ -1199,6 +1200,7 @@ pub fn application_looking_at_studio() -> Application {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Direct(

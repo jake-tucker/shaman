@@ -110,6 +110,21 @@ pub(super) fn pose_peers(window: &mut Window) {
     fixtures::remotes(window, vec![studio]);
 }
 
+pub(super) fn pose_edit(window: &mut Window, invalid: bool) {
+    pose_peers(window);
+    window.settings.peers.preview_machines = false;
+    window.settings.peers.preview_editor = true;
+    let remote = window.model.remotes().listed()[0].clone();
+    window.settings.peers.manage(remote.fingerprint.clone());
+    window.model.remote_editor().open(&remote);
+    let name = if invalid { "Everywhere" } else { "studio" };
+    window.settings.remote_name = rune::TextEdit::new(name);
+    if invalid {
+        window.model.remote_editor().draft.as_mut().unwrap().name = name.into();
+        window.model.save_remote();
+    }
+}
+
 fn pose_managed_peers(window: &mut Window) {
     pose_peer_list(window);
     for peer in window.model.peers() {

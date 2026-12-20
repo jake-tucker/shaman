@@ -642,6 +642,7 @@ fn turn_toward_studio(application: &mut Application) {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: vec![shaman::protocol::Way::Direct(

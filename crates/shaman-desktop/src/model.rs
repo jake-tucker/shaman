@@ -243,6 +243,9 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
+        asks.extend(self.model.remote_editor().take().map(|edit| {
+            crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RemoteEdit(edit))
+        }));
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
         asks.extend(self.work_asks());
@@ -287,6 +290,9 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
+        asks.extend(self.model.remote_editor().take().map(|edit| {
+            crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RemoteEdit(edit))
+        }));
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
         asks.extend(self.work_asks());
@@ -563,6 +569,16 @@ impl Window {
             RuntimeEvent::Update(answer) => {
                 if let Some(handoff) = self.take_update_answer(answer) {
                     self.follow_update(tx, handoff);
+                }
+                return Vec::new();
+            }
+            RuntimeEvent::RemoteEdit(answer) => {
+                if let Some(error) = self.model.remote_editor().finish(answer) {
+                    self.model.say(error);
+                }
+                if self.model.access_reading().editor.error.is_some() {
+                    self.settings.remote_name.focused = true;
+                    tx.focus_when_shown("remote-edit-name", true);
                 }
                 return Vec::new();
             }

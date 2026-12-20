@@ -424,6 +424,7 @@ async fn provenance_overlap_and_suspended_manual_ways_survive_closed_reopen_and_
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![
@@ -618,6 +619,7 @@ async fn seven_axis_fencing_blocks_resurrection_across_rename_removal_grant_stre
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "old-name".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -749,6 +751,7 @@ async fn seven_axis_fencing_blocks_resurrection_across_rename_removal_grant_stre
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "new-name".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -1010,6 +1013,7 @@ async fn changed_address_learned_through_relay_triggers_one_coalesced_direct_ret
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![
@@ -1397,6 +1401,7 @@ async fn rapid_changed_offers_coalesce_into_one_active_direct_retry_and_follow_u
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -1664,6 +1669,7 @@ async fn hostname_only_changed_offer_via_relay_triggers_direct_retry_and_upgrade
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -1923,6 +1929,7 @@ async fn total_retry_budget_bounds_multiple_stalled_addresses_and_slow_health_bo
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -2181,6 +2188,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -2300,6 +2308,7 @@ async fn newer_offer_immediately_supersedes_inflight_retry_and_closed_cancels_su
         &redeemer2,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "desktop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -2527,6 +2536,7 @@ async fn note_network_change_causes_follow_staged_pairing_updates_to_return_lost
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -2624,6 +2634,7 @@ async fn concurrent_scheduled_store_told_and_sync_flush_never_lose_final_update(
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -2858,6 +2869,7 @@ async fn standing_hostname_503_falls_back_to_relay_without_looping() {
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -3064,6 +3076,7 @@ async fn withdrawn_empty_offer_cancels_inflight_hostname_retry_and_never_install
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],
@@ -3312,6 +3325,7 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
         &redeemer,
         StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "laptop".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay(relay_addr.clone())],

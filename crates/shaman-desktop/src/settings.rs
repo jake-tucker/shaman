@@ -697,6 +697,8 @@ pub(crate) struct SettingsView {
     pub(crate) identity: identity::IdentityView,
     /// What "Paired peers" holds beneath the Remote access group's rows.
     pub(crate) peers: peers::PeersView,
+    pub(crate) remote_icon_query: TextEdit,
+    pub(crate) remote_name: TextEdit,
     pub(crate) relay_input: TextEdit,
     /// What "Serving status" and "Paired remotes" hold beneath the Remote access group's rows.
     pub(crate) serving: serving::ServingView,
@@ -753,6 +755,8 @@ impl Default for SettingsView {
             providers: providers::ProvidersView::default(),
             identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
+            remote_icon_query: TextEdit::new(""),
+            remote_name: TextEdit::new(""),
             relay_input: TextEdit::new(""),
             serving: serving::ServingView::default(),
             fleet_sharing: fleet_sharing::FleetSharingView::default(),
@@ -1498,6 +1502,9 @@ impl Window {
 
     /// Shuts the settings view, resets per-group row memory, and returns keyboard focus to the main view's foot.
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
+        self.model.remote_editor().close();
+        self.settings.remote_icon_query = TextEdit::new("");
+        self.settings.remote_name = TextEdit::new("");
         self.model.cancel_relay_review();
         if !self.settings.open {
             return;
@@ -1612,6 +1619,7 @@ impl Window {
         }
         let was = self.settings.group;
         if was != group {
+            self.model.remote_editor().close();
             self.model.cancel_relay_review();
         }
         self.settings.group = group;
@@ -3363,24 +3371,33 @@ fn group_content(
         );
     }
 
-    scroll = scroll.child(group_rows_view(
-        window,
-        group,
-        &rows,
-        has_update_card,
-        stacked,
-        paths,
-        kit,
-    ));
-    if group == SettingGroup::RemoteAccess {
-        scroll = scroll
-            .child(serving::summary_section(window, stacked, kit))
-            .child(identity::section(window, stacked, kit))
-            .child(relays::section(window, kit))
-            .child(peers::section(window, stacked, kit))
-            .child(fleet_sharing::section(window, stacked, kit));
+    // A single-frame scene cannot wait for a post-layout scroll.
+    #[cfg(any(debug_assertions, test))]
+    let preview_editor =
+        group == SettingGroup::RemoteAccess && window.settings.peers.preview_editor;
+    #[cfg(not(any(debug_assertions, test)))]
+    let preview_editor = false;
+    if preview_editor {
+        scroll = scroll.child(peers::section(window, stacked, kit));
+    } else {
+        scroll = scroll.child(group_rows_view(
+            window,
+            group,
+            &rows,
+            has_update_card,
+            stacked,
+            paths,
+            kit,
+        ));
+        if group == SettingGroup::RemoteAccess {
+            scroll = scroll
+                .child(serving::summary_section(window, stacked, kit))
+                .child(identity::section(window, stacked, kit))
+                .child(relays::section(window, kit))
+                .child(peers::section(window, stacked, kit))
+                .child(fleet_sharing::section(window, stacked, kit));
+        }
     }
-
     let mut pane = col()
         .grow(1.0)
         .shrink()

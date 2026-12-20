@@ -1534,6 +1534,7 @@ mod tests {
             let studio_pin = shaman_identity::Fingerprint::from_bytes([3; 32]);
             let remote = StoredRemote {
                 remote: Remote {
+                    edit_revision: Default::default(),
                     name: "studio".to_owned(),
                     fingerprint: studio_pin.to_hex(),
                     ways: vec![crate::protocol::Way::Direct(remote_way)],

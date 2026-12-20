@@ -2286,6 +2286,7 @@ impl Listings {
         // The redeemer holds it too, as it holds every Remote followed.
         let stored = StoredRemote {
             remote: shaman_protocol::Remote {
+                edit_revision: Default::default(),
                 name: answered.name.clone(),
                 fingerprint: answered.fingerprint.clone(),
                 ways: Vec::new(),

@@ -58,6 +58,7 @@ fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListIt
 
 fn remote(name: &str, status: RemoteStatus) -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: "fingerprint".to_owned(),
         ways: Vec::new(),

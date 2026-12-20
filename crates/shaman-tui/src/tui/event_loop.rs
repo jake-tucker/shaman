@@ -583,6 +583,9 @@ impl RunLoop {
     fn asks_for(&mut self, transition: ApplicationTransition, asks: &mut Vec<TuiAsk>) {
         // What the surfaces presenting the Providers asked beside the
         // transition goes out with it, whichever event it answered.
+        if let Some(edit) = self.application.take_remote_edit() {
+            asks.push(Ask::Runtime(RuntimeRequest::RemoteEdit(edit)));
+        }
         for ask in self.application.take_provider_asks() {
             self.asks_for(ask, asks);
         }
@@ -1656,6 +1659,12 @@ impl RunLoop {
                 self.needs_redraw = true;
                 self.apply(ApplicationEvent::Update(answer), asks)?;
             }
+            RuntimeEvent::RemoteEdit(answer) => {
+                if let Some(error) = self.application.state.model.remote_editor().finish(answer) {
+                    self.application.state.model.say(error);
+                }
+                self.needs_redraw = true;
+            }
             RuntimeEvent::RelayEntries(answer) => {
                 use shaman_client_model::relays::Outcome;
                 if let Some((caller, outcome)) =
@@ -1980,27 +1989,6 @@ impl RunLoop {
                     return Ok(());
                 }
                 // A Workspace's Icon is no Session's, so whichever is open says so.
-                let asked_from = self.application.session_reference();
-                self.application
-                    .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
-            }
-            OwnSubmissionResult::RemoteIconSet { name, icon } => {
-                let name = match self
-                    .application
-                    .resolve_origin(&crate::protocol::Outlook::Remote(name))
-                {
-                    crate::protocol::Outlook::Remote(resolved) => resolved,
-                    crate::protocol::Outlook::Local => {
-                        unreachable!("resolving a Remote origin always stays Remote")
-                    }
-                };
-                self.application
-                    .handle_event(ApplicationEvent::RemoteIconSet { name, icon })?;
-            }
-            // A Remote's Icon is no Session's, so whichever is open says so,
-            // whichever way the Outlook is turned: the Icon is the local
-            // Server's to keep.
-            OwnSubmissionResult::RemoteIconSetFailed { error } => {
                 let asked_from = self.application.session_reference();
                 self.application
                     .handle_event(ApplicationEvent::SessionOperationFailed { asked_from, error })?;
@@ -2841,6 +2829,7 @@ mod tests {
             .handle_event(ApplicationEvent::EverywhereRemotesListed {
                 request: discovery.expect("Everywhere discovers its remotes"),
                 remotes: vec![crate::protocol::Remote {
+                    edit_revision: Default::default(),
                     name: "studio".to_owned(),
                     fingerprint: "studio-fingerprint".to_owned(),
                     ways: Vec::new(),

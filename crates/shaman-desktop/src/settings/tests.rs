@@ -6098,6 +6098,7 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
         })),
     );
     let remote = Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "a".repeat(64),
         ways: vec![
@@ -6423,6 +6424,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
         })),
     );
     let remote = Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "a".repeat(64),
         ways: vec![Way::Direct("192.168.1.20:7443".parse().unwrap())],
@@ -6518,4 +6520,64 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
     assert!(history.contains("UDP didn't answer"), "{history}");
     assert!(!history.contains("studio"), "{history}");
     assert!(!history.contains("192.168."), "{history}");
+}
+
+#[test]
+fn remote_edit_close_keeps_pending_work() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-remote-saving");
+    settled(&mut rt);
+    scroll_list_to(&mut rt, "remote-edit-cancel");
+    press(&mut rt, "remote-edit-cancel");
+    let editor = &rt.state.model.access_reading().editor;
+    assert!(editor.busy() && editor.draft.is_none());
+}
+
+#[test]
+fn remote_icon_search_only_changes_the_private_draft() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-remote-icons");
+    settled(&mut rt);
+    let key = "remote-edit-choose-md-bug";
+    scroll_list_to(&mut rt, key);
+    press(&mut rt, key);
+    assert_eq!(
+        rt.state
+            .model
+            .access_reading()
+            .editor
+            .draft
+            .as_ref()
+            .unwrap()
+            .icon
+            .as_deref(),
+        Some("md-bug")
+    );
+    assert!(
+        rt.state
+            .model
+            .remotes()
+            .named("studio")
+            .unwrap()
+            .icon
+            .is_none()
+    );
+}
+
+#[test]
+fn remote_edit_keeps_reserved_input_focused() {
+    let mut rt = Opening::new().open().rt;
+    for scene in ["settings-remote-edit", "settings-remote-invalid"] {
+        crate::testing::pose(&mut rt, scene);
+        settled(&mut rt);
+        assert!(find(&rt, "remote-edit-name").is_some());
+    }
+    scroll_list_to(&mut rt, "remote-edit-save");
+    press(&mut rt, "remote-edit-save");
+    assert!(rt.state.settings.remote_name.focused);
+    assert_eq!(rt.state.settings.remote_name.text, "Everywhere");
+    assert!(text_of(&rt, "remote-edit-error").contains("reserved"));
+    send_text(&mut rt, "X");
+    assert!(rt.state.settings.remote_name.text.contains('X'));
+    assert!(rt.state.settings.remote_icon_query.text.is_empty());
 }

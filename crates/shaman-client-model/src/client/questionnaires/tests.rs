@@ -555,6 +555,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
     model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "aa".to_owned(),
                 ways: Vec::new(),

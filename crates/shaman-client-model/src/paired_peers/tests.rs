@@ -541,6 +541,7 @@ fn eligible_relationships_preview_excludes_private_paused_and_revoked_pairings()
     private_peer.name = "secret-peer".to_owned();
 
     let mut shared_remote = Remote {
+        edit_revision: Default::default(),
         name: "studio".to_owned(),
         fingerprint: "aa".repeat(32),
         ways: Vec::new(),
@@ -707,6 +708,7 @@ fn machine_access_joins_only_full_pins_and_keeps_each_direction_independent() {
     let mut peer = laptop(PeerGrant::new([], PostureCeiling::Routine));
     peer.connected = true;
     let mut remote = Remote {
+        edit_revision: Default::default(),
         name: "studio".into(),
         fingerprint: peer.fingerprint.clone(),
         status: RemoteStatus::Unavailable,

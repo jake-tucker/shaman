@@ -41,6 +41,7 @@ fn make_peer(id: &str, name: &str, fp: &str, grant: PeerGrant, connected: bool) 
 
 fn make_remote(name: &str, fp: &str, status: RemoteStatus, paused: bool) -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         ways: Vec::new(),
         fingerprint: fp.to_owned(),

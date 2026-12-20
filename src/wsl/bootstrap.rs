@@ -2226,6 +2226,7 @@ impl WslService {
             )));
         }
         let remote: Remote = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| Remote {
+            edit_revision: Default::default(),
             name: windows_remote_name
                 .unwrap_or(DEFAULT_WINDOWS_REMOTE_NAME)
                 .to_owned(),

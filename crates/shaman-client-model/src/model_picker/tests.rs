@@ -1250,6 +1250,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(crate::events::ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "fp-studio".to_owned(),
                 ways: Vec::new(),
@@ -1322,6 +1323,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(crate::events::ManagedEvent::Remotes(vec![Remote {
+                edit_revision: Default::default(),
                 name: "lab".to_owned(),
                 fingerprint: "fp-studio".to_owned(),
                 ways: Vec::new(),

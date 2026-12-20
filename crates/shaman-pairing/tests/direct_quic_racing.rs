@@ -997,6 +997,7 @@ impl RelayFixture {
         let origin = server.fingerprint().to_hex();
         let stored = shaman_pairing::StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "desk".into(),
                 fingerprint: origin.clone(),
                 ways: vec![way.clone()],

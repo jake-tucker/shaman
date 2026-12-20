@@ -4662,6 +4662,60 @@ async fn a_remote_renamed_removed_and_paired_by_one_client_is_told_to_another() 
 /// name: it is listed from then on and survives in the record, and a name
 /// the Catalog does not carry or a Remote never paired is refused.
 #[tokio::test]
+async fn remote_edit_receipt_survives_a_lost_reply_and_a_stale_editor() {
+    let pair = paired_servers("remote-edit").await;
+    let local = pair.connecting_client.administration();
+    let remote = &pair.connecting_client.list_remotes().await.unwrap()[0];
+    let edit = shaman_protocol::RemoteEdit {
+        revision: remote.edit_revision,
+        id: uuid::Uuid::new_v4(),
+        reviewed_name: remote.name.clone(),
+        fingerprint: remote.fingerprint.clone(),
+        reviewed_icon: None,
+        name: "studio".into(),
+        icon: Some("md-bug".into()),
+    };
+    let _lost = local
+        .remote_edit(shaman_protocol::RemoteEditRequest::Apply(edit.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        local
+            .remote_edit(shaman_protocol::RemoteEditRequest::Lookup(edit.id))
+            .await
+            .unwrap(),
+        Some(Ok(()))
+    );
+    pair.connecting_client
+        .rename_remote("studio", "workstation")
+        .await
+        .unwrap();
+    let mut stale = edit.clone();
+    stale.id = uuid::Uuid::new_v4();
+    // Even the original name and the current icon cannot revive an old review.
+    stale.reviewed_icon = Some("md-bug".into());
+    assert!(
+        local
+            .remote_edit(shaman_protocol::RemoteEditRequest::Apply(stale))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        local
+            .remote_edit(shaman_protocol::RemoteEditRequest::Apply(edit))
+            .await
+            .unwrap(),
+        Some(Ok(()))
+    );
+    let current = &pair.connecting_client.list_remotes().await.unwrap()[0];
+    assert_eq!(current.name, "workstation");
+    assert_eq!(current.icon.as_deref(), Some("md-bug"));
+    pair.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_remotes_chosen_icon_is_kept_beside_its_name() {
     let pair = paired_servers("remote-icon").await;
     assert_eq!(

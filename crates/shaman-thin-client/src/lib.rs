@@ -3047,6 +3047,7 @@ mod tests {
             .enumerate()
             .map(|(idx, name)| shaman_pairing::StoredRemote {
                 remote: shaman_protocol::Remote {
+                    edit_revision: Default::default(),
                     name: (*name).to_owned(),
                     fingerprint: format!("{name}-key"),
                     ways: Vec::new(),
@@ -3270,6 +3271,7 @@ mod tests {
         );
         let mut stored = shaman_pairing::StoredRemote {
             remote: shaman_protocol::Remote {
+                edit_revision: Default::default(),
                 name: "workstation".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![
@@ -3437,6 +3439,7 @@ mod tests {
         );
         let stored = shaman_pairing::StoredRemote {
             remote: shaman_protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![
@@ -3891,6 +3894,7 @@ mod tests {
         let saved_ip: SocketAddr = "192.168.10.20:7777".parse().unwrap();
         let stored = shaman_pairing::StoredRemote {
             remote: shaman_protocol::Remote {
+                edit_revision: Default::default(),
                 name: "lab".to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Direct(saved_ip)],

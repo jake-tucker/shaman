@@ -1983,6 +1983,7 @@ mod tests {
         let redacted_copy = RemoteConnectivitySnapshot::format_redacted_history_copy(&entries);
 
         let mut remote = Remote {
+            edit_revision: Default::default(),
             name: "studio-mac".to_owned(),
             fingerprint: "abcd1234ef567890".to_owned(),
             icon: None,

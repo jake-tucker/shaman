@@ -95,6 +95,7 @@ impl PqStoredRemote {
         status: shaman_protocol::RemoteStatus,
     ) -> shaman_protocol::Remote {
         let mut remote = shaman_protocol::Remote {
+            edit_revision: Default::default(),
             name: self.name.clone(),
             fingerprint: self.fingerprint.to_hex(),
             ways: self.ways.clone(),

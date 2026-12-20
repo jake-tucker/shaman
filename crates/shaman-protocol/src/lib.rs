@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 167;
+pub const PROTOCOL_VERSION: u32 = 168;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3830,6 +3830,10 @@ impl RedeemInviteRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Remote {
+    /// Local pairing record and presentation revision. Replaced on pairing,
+    /// rename or icon change, never on a connectivity update.
+    #[serde(default, skip_serializing_if = "Uuid::is_nil")]
+    pub edit_revision: Uuid,
     pub name: String,
     pub fingerprint: String,
     /// The ways of reaching it, in the order to dial them: the direct ways
@@ -3875,6 +3879,33 @@ pub struct Remote {
     /// #1291).
     #[serde(default, skip_serializing_if = "NetworkSharingState::is_default")]
     pub network_sharing: NetworkSharingState,
+}
+
+/// Local administration only. A lookup never repeats an edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteEdit {
+    pub revision: Uuid,
+    pub id: Uuid,
+    pub reviewed_name: String,
+    pub fingerprint: String,
+    pub reviewed_icon: Option<String>,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RemoteEditRequest {
+    Apply(RemoteEdit),
+    Lookup(Uuid),
+}
+
+impl RemoteEdit {
+    pub fn matches(&self, remote: &Remote) -> bool {
+        self.revision == remote.edit_revision
+            && self.reviewed_name == remote.name
+            && self.fingerprint == remote.fingerprint
+            && self.reviewed_icon == remote.icon
+    }
 }
 
 impl Remote {

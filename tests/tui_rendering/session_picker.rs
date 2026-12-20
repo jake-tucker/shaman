@@ -1765,6 +1765,7 @@ fn client_showing_icons(workspace: &std::path::Path) -> Application {
 
 fn remote(name: &str, status: RemoteStatus) -> Remote {
     Remote {
+        edit_revision: Default::default(),
         name: name.to_owned(),
         fingerprint: format!("{name}-fingerprint"),
         ways: Vec::new(),

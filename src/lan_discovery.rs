@@ -2928,6 +2928,7 @@ mod tests {
     ) -> StoredRemote {
         let stored = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: name.to_owned(),
                 fingerprint: server_pin.to_hex(),
                 ways: vec![Way::Relay("https://relay.example.com".to_owned())],
@@ -3724,6 +3725,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let stored = StoredRemote {
             remote: Remote {
+                edit_revision: Default::default(),
                 name: "offline-lan".to_owned(),
                 fingerprint: server_identity.fingerprint().to_hex(),
                 ways: vec![], // ZERO relays!

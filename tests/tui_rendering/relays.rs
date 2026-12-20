@@ -1710,6 +1710,7 @@ fn renewal_keeps_the_account_and_standing_login_visible_and_remotes_disarm_remov
     press(&mut application, KeyCode::Char('x'));
     assert!(prose(&application).contains("x confirm removal"));
     let remote = shaman::protocol::Remote {
+        edit_revision: Default::default(),
         name: "desk".into(),
         fingerprint: "a".repeat(64),
         ways: vec![shaman::protocol::Way::Relay(COMPANY.into())],

@@ -685,6 +685,7 @@ mod tests {
     #[test]
     fn choose_wsl_redeem_name_keeps_same_key_name_and_suffixes_different_key_collisions() {
         let remote = |name: &str, fingerprint: &str| Remote {
+            edit_revision: Default::default(),
             name: name.to_owned(),
             fingerprint: fingerprint.to_owned(),
             ways: vec![Way::Wsl { port: 0x5349_0001 }],

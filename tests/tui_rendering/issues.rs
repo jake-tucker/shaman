@@ -1335,6 +1335,7 @@ fn beside_a_remote() -> Desk {
     .expect("the Server says which agent the Landing begins on");
     app.handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
         Remote {
+            edit_revision: Default::default(),
             name: "studio".to_owned(),
             fingerprint: "studio-fingerprint".to_owned(),
             ways: Vec::new(),

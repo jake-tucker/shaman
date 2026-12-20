@@ -438,6 +438,7 @@ mod tests {
 
     fn remote(name: &str, fingerprint: &str) -> Remote {
         Remote {
+            edit_revision: Default::default(),
             name: name.to_owned(),
             fingerprint: fingerprint.to_owned(),
             ways: Vec::new(),
@@ -448,6 +449,22 @@ mod tests {
             identity: None,
             network_sharing: Default::default(),
         }
+    }
+
+    #[test]
+    fn local_edit_checks_the_review_and_exact_name() {
+        use crate::remote_edit::{Editor, problem};
+        let listed = [remote("studio", "a"), remote("desk", "b")];
+        let mut editor = Editor::default();
+        editor.open(&listed[0]);
+        let mut edit = editor.draft.unwrap();
+        for name in ["", " ", " desk", "desk ", "EvErYwHeRe", "desk"] {
+            edit.name = name.into();
+            assert!(problem(&edit, &listed).is_some());
+        }
+        edit.name = "Build machine".into();
+        assert!(problem(&edit, &listed).is_none());
+        assert!(problem(&edit, &[remote("studio", "c")]).is_some());
     }
 
     #[test]

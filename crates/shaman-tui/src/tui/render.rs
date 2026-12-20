@@ -763,6 +763,35 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         main.width.saturating_sub(4).min(88),
         main.height.saturating_sub(2).min(22),
     );
+    let editor = &state.model.access_reading().editor;
+    if let Some(edit) = &editor.draft {
+        let lines = vec![
+            Line::raw(format!("Local name: {}▏", edit.name)),
+            Line::raw(format!(
+                "Icon: {} · ← → choose",
+                edit.icon.as_deref().unwrap_or("Default")
+            )),
+            Line::styled(
+                editor.error.clone().unwrap_or_default(),
+                theme.feedback.warning,
+            ),
+            Line::raw(if editor.busy() {
+                "Saving… · Esc close"
+            } else {
+                "Enter save · Esc cancel"
+            }),
+        ];
+        render_overlay_box(
+            frame,
+            state,
+            SelectionSurface::Connect,
+            area,
+            lines,
+            " Edit remote ",
+            theme,
+        );
+        return;
+    }
     if (state.identity_step.is_open_for(RequestingOverlay::Pair)
         || state.identity_step.is_open_for(RequestingOverlay::Connect))
         && let Some(lines) = state
@@ -1534,12 +1563,12 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             "↑↓ choose · Enter name & accept · x decline · Esc close"
         }
         (false, _, true) => {
-            "↑↓ choose · c check · a pair another · w withdraw offer · x remove · Esc close"
+            "↑↓ choose · c check · a pair another · w withdraw offer · e edit · x remove · Esc close"
         }
         (false, Some(PickerRow::Remote(_)), false) => {
-            "↑↓ choose · c check · v details · a pair another · x remove · Esc close"
+            "↑↓ choose · c check · v details · a pair another · e edit · x remove · Esc close"
         }
-        (false, _, false) => "↑↓ choose · a pair another · x remove · Esc close",
+        (false, _, false) => "↑↓ choose · a pair another · e edit · x remove · Esc close",
     };
     let footer_lines = wrapped_lines(
         footer_text,

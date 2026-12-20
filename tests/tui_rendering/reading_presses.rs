@@ -315,6 +315,9 @@ fn the_remotes_name_in_the_session_header_leads_into_connect() {
 fn the_remotes_icon_in_the_session_header_chooses_the_remotes_icon() {
     let workspace = workspace_dir();
     let mut application = remote_session(workspace.path());
+    let mut remote = super::support::remote_granting("studio", None);
+    remote.fingerprint = "studio-fingerprint".into();
+    super::support::deliver_remotes(&mut application, vec![remote.clone()]);
     let cell = highest_cell(&application, &MONITOR.to_string());
     press_at(&mut application, cell);
     assert!(
@@ -329,22 +332,18 @@ fn the_remotes_icon_in_the_session_header_chooses_the_remotes_icon() {
             )))
             .expect("type the query");
     }
-    let ApplicationTransition::SetRemoteIcon { name, icon } = application
+    application
         .handle_terminal_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Enter,
             KeyModifiers::NONE,
         )))
-        .expect("choose the icon")
-    else {
-        panic!("choosing over a remote asks to set its icon");
-    };
-    assert_eq!(name, "studio");
-    assert_eq!(icon, "md-bug");
-    assert!(!picker_is_drawn(&application), "choosing closes the picker");
-
-    application
-        .handle_event(ApplicationEvent::RemoteIconSet { name, icon })
-        .expect("the server keeps the icon");
+        .expect("choose the icon");
+    let edit = application.take_remote_edit().expect("the reviewed edit");
+    assert!(edit.matches(&remote));
+    assert_eq!(edit.icon.as_deref(), Some("md-bug"));
+    assert!(!picker_is_drawn(&application));
+    remote.icon = edit.icon;
+    super::support::deliver_remotes(&mut application, vec![remote]);
     let header = rendered_application_rows_at(&application, SIZE.0, SIZE.1)
         .into_iter()
         .find(|row| row.contains("studio"))
@@ -364,6 +363,7 @@ fn a_listing_of_the_remotes_says_which_icon_each_is_drawn_beside() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
             shaman::protocol::Remote {
+                edit_revision: Default::default(),
                 name: "studio".to_owned(),
                 fingerprint: "studio-fingerprint".to_owned(),
                 ways: Vec::new(),

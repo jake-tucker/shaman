@@ -2176,6 +2176,9 @@ struct CachedConnectivityRevision {
 
 /// The parts of a running Server its routes reach.
 struct ServerParts {
+    remote_edits: std::sync::Mutex<
+        std::collections::VecDeque<(crate::protocol::RemoteEdit, Result<(), String>)>,
+    >,
     channel: Arc<str>,
     preparations: crate::source_control::PreparationStore,
     orphan_checks: reclaim::OrphanChecks,
@@ -3318,6 +3321,7 @@ async fn started(
     };
     let initial_tailscale_enabled = settings.borrow().settings.network_map.tailscale;
     let state = AppState(Arc::new(ServerParts {
+        remote_edits: Default::default(),
         channel: Arc::<str>::from(config.channel()),
         preparations,
         orphan_checks,
@@ -4697,24 +4701,80 @@ async fn rename_remote(
         Ok(request) => request,
         Err(response) => return response,
     };
+    match apply_remote_edit(&state, &name, &request.name, None) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => pairing_error_response(error),
+    }
+}
+
+async fn remote_edit(State(state): State<AppState>, request: Request) -> Response {
+    use crate::protocol::RemoteEditRequest::{self, Apply, Lookup};
+    let query =
+        match decode_session_command::<RemoteEditRequest>(&state, request, "Remote edit").await {
+            Ok(query) => query,
+            Err(response) => return response,
+        };
+    let id = match &query {
+        Apply(edit) => edit.id,
+        Lookup(id) => *id,
+    };
+    // Local edits are synchronous. A lookup racing a commit waits for its receipt.
+    let mut receipts = state.remote_edits.lock().expect("remote edits");
+    let result = if let Some((prior, result)) = receipts.iter().find(|(e, _)| e.id == id) {
+        Some(if matches!(&query,Apply(edit) if edit!=prior) {
+            Err("Operation already used".to_owned())
+        } else {
+            result.clone()
+        })
+    } else if let Apply(edit) = query {
+        let result = if edit
+            .icon
+            .as_deref()
+            .is_some_and(|icon| shaman_icons::glyph(icon).is_none())
+        {
+            Err("Choose a catalogue icon.".to_owned())
+        } else {
+            apply_remote_edit(&state, &edit.reviewed_name, &edit.name, Some(&edit))
+                .map_err(|failure| failure.message)
+        };
+        if receipts.len() >= 256 {
+            receipts.pop_front();
+        }
+        receipts.push_back((edit, result.clone()));
+        Some(result)
+    } else {
+        None
+    };
+    Json(result).into_response()
+}
+
+fn apply_remote_edit(
+    state: &AppState,
+    name: &str,
+    new_name: &str,
+    edit: Option<&crate::protocol::RemoteEdit>,
+) -> Result<(), crate::pairing::PairingFailure> {
     match state
         .serving
         .redeemer()
-        .rename_remote_before_notify(&name, &request.name, || {
-            state.sessions.rename_remote(&name, &request.name);
+        .edit_remote_before_notify(name, new_name, edit, || {
+            state.sessions.rename_remote(name, new_name);
         }) {
         Ok(()) => {
-            if let Err(error) = state.wsl.on_remote_renamed(&name, &request.name) {
+            if name == new_name {
+                return Ok(());
+            }
+            if let Err(error) = state.wsl.on_remote_renamed(name, new_name) {
                 tracing::warn!(
                     old = %name,
-                    new = %request.name,
+                    new = %new_name,
                     "could not update WSL distro record after remote rename: {error:#}"
                 );
             }
-            state.operations.finish_rename_remote(&name, &request.name);
-            StatusCode::NO_CONTENT.into_response()
+            state.operations.finish_rename_remote(name, new_name);
+            Ok(())
         }
-        Err(error) => pairing_error_response(error),
+        Err(error) => Err(error),
     }
 }
 
@@ -5152,6 +5212,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
             await_allowed_at_remote,
         )
         .post("/v1/pairing/remotes/{name}/icon", set_remote_icon)
+        .post("/v1/pairing/remote-edit", remote_edit)
         .post("/v1/pairing/remotes/{name}/name", rename_remote)
         .put(
             "/v1/pairing/remotes/{name}/network-sharing",

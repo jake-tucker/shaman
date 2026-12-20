@@ -1061,6 +1061,9 @@ pub(super) fn command_for_connect_overlay_event(
         (ConnectInputMode::Picker, KeyCode::Char('x'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectRemoveRemote),
         ),
+        (ConnectInputMode::Picker, KeyCode::Char('e'), KeyModifiers::NONE) => {
+            Some(CommandId::EditRemote)
+        }
         (ConnectInputMode::Picker, KeyCode::Char('w'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::ConnectWithdrawOffer),
         ),
