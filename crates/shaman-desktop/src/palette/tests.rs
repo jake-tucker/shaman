@@ -453,7 +453,6 @@ fn query_matches_aliases_omits_headers_and_shows_the_tuis_commands_last_and_dimm
         ("connect", SemanticCommandId::ConnectOpen),
         ("pair", SemanticCommandId::PairOpen),
         ("serve", SemanticCommandId::ServeOpen),
-        ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
     ];
     assert_eq!(tui_queries.len(), tui_slash_commands().count());

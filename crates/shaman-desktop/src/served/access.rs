@@ -241,7 +241,10 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
     let mut terminal = Application::default();
     let (mut window, _holder) = on_its_landing(&local);
 
-    let mut converge = |server: &TestServer, expected: &[&str], populated: bool| {
+    let mut converge = |server: &TestServer, expected: &[&str], serial: u64| {
+        // The first invite can still be standing in the terminal stream
+        // when the window has already received its replacement.
+        let populated = serial != 0;
         let run = server.server.descriptor().identity.instance_id;
         let current = |model: &ClientModel| {
             model
@@ -254,7 +257,7 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
                 && model.access_reading().offers.made.is_empty()
                 && if populated {
                     model.access_reading().invite.state == shaman_protocol::InviteState::Standing
-                        && model.access_reading().invite.serial > 0
+                        && model.access_reading().invite.serial == serial
                 } else {
                     model.access_reading().invite.serial == 0
                 }
@@ -300,16 +303,16 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
                 .then_some(())
         });
     };
-    converge(&local, &["studio"], false);
+    converge(&local, &["studio"], 0);
     tokio
         .block_on(local.user.rename_remote("studio", "desk"))
         .unwrap();
-    converge(&local, &["desk"], false);
+    converge(&local, &["desk"], 0);
     tokio.block_on(local.user.remove_remote("desk")).unwrap();
-    converge(&local, &[], false);
+    converge(&local, &[], 0);
     // Leave all four collections populated when the server disappears.
     let laptop = start("access-laptop");
-    tokio.block_on(async {
+    let serial = tokio.block_on(async {
         use shaman_protocol::{IssueInviteRequest, RedeemInviteRequest, Way};
         local.pair_with("studio", &studio, address).await;
         let here = local.enable_serving().await;
@@ -337,9 +340,9 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
             })
             .await
             .unwrap();
-        issue().await.unwrap();
+        issue().await.unwrap().serial
     });
-    converge(&local, &["studio"], true);
+    converge(&local, &["studio"], serial);
     let (state, root, _data, channel) = tokio.block_on(local.stop_for_replacement());
     let replacement = tokio.block_on(TestServer::start_in(
         state,
@@ -347,6 +350,6 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
         tempfile::tempdir().unwrap(),
         channel,
     ));
-    converge(&replacement, &[], false);
+    converge(&replacement, &[], 0);
     window.close();
 }

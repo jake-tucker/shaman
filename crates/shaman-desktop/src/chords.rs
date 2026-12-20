@@ -718,6 +718,10 @@ impl Window {
             SemanticCommandId::UpdateOpen | SemanticCommandId::UpdateCheck => {
                 self.run_update_command(id)
             }
+            SemanticCommandId::RelayOpen => {
+                self.open_relays(tx);
+                true
+            }
             SemanticCommandId::WslOpen => {
                 if !tx.key_repeat() {
                     self.open_wsl_dialog(tx)

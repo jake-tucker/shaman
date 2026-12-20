@@ -325,6 +325,18 @@ fn relay_lists_the_clients_own_server_whichever_way_the_outlook_is_turned() {
 }
 
 #[test]
+fn a_duplicate_address_selects_the_existing_entry_without_adding_or_logging_in() {
+    let mut application = open_on(vec![relay(HOME), relay(COMPANY)]);
+    press(&mut application, KeyCode::Char('a'));
+    type_terminal_text(&mut application, &format!("{COMPANY}/"));
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue
+    );
+    let list = rendered_application_rows(&application).join("\n");
+    assert!(entry(&list, COMPANY).contains('›'), "{list}");
+}
+#[test]
 fn a_relay_is_added_by_its_address() {
     let mut application = open_on(Vec::new());
     let empty = rendered_application_rows(&application).join("\n");
@@ -1396,6 +1408,7 @@ fn removal(transition: ApplicationTransition, address: &str) -> RelayRequest {
     match transition {
         ApplicationTransition::RemoveRelay {
             request,
+            review: _,
             address: asked,
         } if asked == address => request,
         other => panic!("expected the relay at {address} removed, got {other:?}"),
@@ -1599,6 +1612,27 @@ fn not_admitted() -> RelayLoginOutcome {
     }
 }
 
+#[test]
+fn removal_retires_a_private_login_before_the_address_is_reused() {
+    let mut application = open_on(vec![relay(COMPANY)]);
+    let follower = log_in(&mut application, COMPANY, pending());
+    for (revision, relays) in [(LISTED + 1, vec![]), (LISTED + 2, vec![relay(COMPANY)])] {
+        application
+            .handle_event(ApplicationEvent::Managed(
+                shaman::managed_client::ManagedEvent::Relays(RelayListing {
+                    instance: SERVER,
+                    revision,
+                    relays,
+                }),
+            ))
+            .unwrap();
+        assert!(!prose(&application).contains(CODE));
+    }
+    assert!(matches!(
+        settle(&mut application, follower, done(pending())),
+        ApplicationTransition::Continue
+    ));
+}
 #[test]
 fn public_progress_closes_the_private_login_and_retires_its_follower() {
     let mut application = open_on(vec![relay(COMPANY)]);

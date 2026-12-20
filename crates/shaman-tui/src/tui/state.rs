@@ -5448,6 +5448,7 @@ pub enum ApplicationTransition {
     /// Remove the Relay at `address`, which the reader confirmed by pressing
     /// the removal key a second time.
     RemoveRelay {
+        review: crate::protocol::RelayReview,
         request: RelayRequest,
         address: String,
     },
@@ -12874,13 +12875,16 @@ impl Application {
                 .map_or(ApplicationTransition::Continue, |code| {
                     ApplicationTransition::CopyToClipboard(code.into())
                 })),
-            SemanticCommandId::RelayRemove => Ok(self
-                .state
-                .relay_overlay
-                .remove_selected()
-                .map_or(ApplicationTransition::Continue, |(request, address)| {
-                    ApplicationTransition::RemoveRelay { request, address }
-                })),
+            SemanticCommandId::RelayRemove => {
+                Ok(self.state.relay_overlay.remove_selected().map_or(
+                    ApplicationTransition::Continue,
+                    |(request, address, review)| ApplicationTransition::RemoveRelay {
+                        request,
+                        address,
+                        review,
+                    },
+                ))
+            }
             SemanticCommandId::RelayServeThroughToggle => Ok(serve_through_transition(
                 self.state.relay_overlay.toggle_serve_through(),
             )),

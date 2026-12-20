@@ -381,7 +381,20 @@ pub struct RelayRemoval {
     pub address_unusable: bool,
 }
 
+/// Snapshot the local user reviewed before removing an entry.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RelayReview {
+    pub instance: Uuid,
+    pub revision: u64,
+}
 impl RelayListing {
+    pub fn review(&self) -> RelayReview {
+        RelayReview {
+            instance: self.instance,
+            revision: self.revision,
+        }
+    }
+
     /// Login progress for attached observers. Only a direct login
     /// response may carry the challenge needed to complete the login.
     pub fn public_progress(&self) -> Self {

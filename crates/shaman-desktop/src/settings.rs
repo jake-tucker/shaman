@@ -68,6 +68,7 @@ pub(crate) mod integrations;
 mod notification_permission;
 pub(crate) mod peers;
 pub(crate) mod providers;
+pub(crate) mod relays;
 pub(crate) mod serving;
 mod sharing;
 pub(crate) mod split;
@@ -686,6 +687,7 @@ pub(crate) struct SettingsView {
     pub(crate) identity: identity::IdentityView,
     /// What "Paired peers" holds beneath the Remote access group's rows.
     pub(crate) peers: peers::PeersView,
+    pub(crate) relays: relays::View,
     /// What "Serving status" and "Paired remotes" hold beneath the Remote access group's rows.
     pub(crate) serving: serving::ServingView,
     /// What "Network sharing" holds beneath the Remote access group's rows (#1293).
@@ -739,6 +741,7 @@ impl Default for SettingsView {
             providers: providers::ProvidersView::default(),
             identity: identity::IdentityView::default(),
             peers: peers::PeersView::default(),
+            relays: relays::View::default(),
             serving: serving::ServingView::default(),
             fleet_sharing: fleet_sharing::FleetSharingView::default(),
             integrations: integrations::IntegrationsView::default(),
@@ -1477,6 +1480,7 @@ impl Window {
 
     /// Shuts the settings view, resets per-group row memory, and returns keyboard focus to the main view's foot.
     pub(crate) fn close_settings(&mut self, tx: &mut Tx) {
+        self.settings.relays.entries.review = None;
         if !self.settings.open {
             return;
         }
@@ -1527,6 +1531,9 @@ impl Window {
             return;
         }
         let was = self.settings.group;
+        if was != group {
+            self.settings.relays.entries.review = None;
+        }
         self.settings.group = group;
         self.settings.providers.leave_subview();
         if was != SettingGroup::Providers && group == SettingGroup::Providers {
@@ -3280,6 +3287,7 @@ fn group_content(
         scroll = scroll
             .child(serving::summary_section(window, stacked, kit))
             .child(identity::section(window, stacked, kit))
+            .child(relays::section(window, kit))
             .child(peers::section(window, stacked, kit))
             .child(fleet_sharing::section(window, stacked, kit));
     }

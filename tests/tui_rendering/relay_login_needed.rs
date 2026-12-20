@@ -426,8 +426,9 @@ fn a_late_answer_to_a_removal_takes_away_no_relay_added_again_since() {
     let listing = open(&mut application);
     list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
     press(&mut application, KeyCode::Char('x'));
-    let ApplicationTransition::RemoveRelay { request, address } =
-        press(&mut application, KeyCode::Char('x'))
+    let ApplicationTransition::RemoveRelay {
+        request, address, ..
+    } = press(&mut application, KeyCode::Char('x'))
     else {
         panic!("a second x removes the relay");
     };
@@ -478,7 +479,7 @@ fn a_relay_removed_elsewhere_while_its_login_is_shown_resolves_the_display_as_th
     // is heard to end.
     push(&mut application, 3, Vec::new());
     assert!(
-        prose(&application).contains(CODE),
+        !prose(&application).contains(CODE),
         "{}",
         prose(&application)
     );
@@ -497,10 +498,7 @@ fn a_relay_removed_elsewhere_while_its_login_is_shown_resolves_the_display_as_th
     let shown = prose(&application);
     assert!(
         !shown.contains(CODE)
-            && shown.contains(&format!(
-                "The login at {COMPANY} ended: the login was given up as its relay was being \
-                 removed"
-            )),
+            && shown.contains(&format!("Login stopped because {COMPANY} was removed.")),
         "{shown}"
     );
 }

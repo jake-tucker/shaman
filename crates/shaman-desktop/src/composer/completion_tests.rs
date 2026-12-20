@@ -674,11 +674,6 @@ fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_k
             "/serve isn't in the desktop app yet. Run `shaman serve invite`, or run `shaman` in a terminal and use /serve there.",
         ),
         (
-            "/relay",
-            SemanticCommandId::RelayOpen,
-            "/relay isn't in the desktop app yet. Run `shaman relay`, or run `shaman` in a terminal and use /relay there.",
-        ),
-        (
             "/themes",
             SemanticCommandId::ThemeList,
             "/themes isn't in the desktop app yet. Run `shaman` in a terminal and use /themes there.",

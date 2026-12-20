@@ -309,6 +309,7 @@ pub enum RuntimeRequest {
     /// WSL2 discovery, bootstrap, consent, lifecycle, pair-back, update, or
     /// removal, answering with [`crate::RuntimeEvent::Wsl`].
     Wsl(shaman_client_model::wsl::WslAsk),
+    RelayEntries(shaman_client_model::relays::Request),
     /// Carry out what the model asks of a Forge: this machine's Server's
     /// administration of its Forge Hosts, or the redacted standing of the
     /// Server an Outlook names, answering with
@@ -375,7 +376,9 @@ pub enum RuntimeRequest {
     /// Skills being listed and every Workspace resolution in flight, and
     /// keep a catalog stream open for each of `catalog_origins` and for no
     /// other.
-    TurnOutlook { catalog_origins: HashSet<Outlook> },
+    TurnOutlook {
+        catalog_origins: HashSet<Outlook>,
+    },
     /// Ask `outlook`'s Server to read its Skills again.
     RefreshSkills {
         outlook: Outlook,
@@ -398,7 +401,10 @@ pub enum RuntimeRequest {
     },
     /// Ask `outlook`'s Server for its Sidekick Workspace, as the Sidekick
     /// resolution `request_id`.
-    ResolveSidekickWorkspace { outlook: Outlook, request_id: u64 },
+    ResolveSidekickWorkspace {
+        outlook: Outlook,
+        request_id: u64,
+    },
     /// Stop what `surface` was resolving.
     CancelWorkspaceResolution(WorkspaceResolutionSurface),
     /// Read the host clipboard for `paste`, through the Client.
@@ -517,7 +523,9 @@ pub enum RuntimeRequest {
     /// Delete `session` on its Origin, answering with
     /// [`crate::RuntimeEvent::SessionDeleted`] or
     /// [`crate::RuntimeEvent::SessionDeletionFailed`].
-    DeleteSession { session: SessionReference },
+    DeleteSession {
+        session: SessionReference,
+    },
     /// Set `session`'s Icon to `icon` on its Origin, answering with
     /// [`crate::RuntimeEvent::SessionIconSet`] or
     /// [`crate::RuntimeEvent::SessionIconSetFailed`].

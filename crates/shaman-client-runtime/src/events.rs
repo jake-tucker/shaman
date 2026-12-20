@@ -287,6 +287,7 @@ pub enum RuntimeEvent {
     /// What one of the model's asks of this machine's WSL2 administration
     /// routes came to.
     Wsl(shaman_client_model::wsl::WslAnswer),
+    RelayEntries(shaman_client_model::relays::Answer),
     /// What one of the model's asks of a Forge came to.
     Forge(shaman_client_model::integrations::ForgeAnswer),
     /// What fetching a Forge's image came to: its bytes, or why its Server

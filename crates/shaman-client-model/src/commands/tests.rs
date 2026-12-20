@@ -582,10 +582,11 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
             CommandGroup::View,
         ),
         (SemanticCommandId::ComposerPasteExpand, CommandGroup::View),
-        // App (8)
+        // App (9)
         (SemanticCommandId::SettingsOpen, CommandGroup::App),
         (SemanticCommandId::UpdateOpen, CommandGroup::App),
         (SemanticCommandId::UpdateCheck, CommandGroup::App),
+        (SemanticCommandId::RelayOpen, CommandGroup::App),
         (SemanticCommandId::WslOpen, CommandGroup::App),
         (SemanticCommandId::OnboardingOpen, CommandGroup::App),
         (SemanticCommandId::RemoteRetry, CommandGroup::App),
@@ -732,7 +733,6 @@ fn client_only_commands_declare_their_client() {
         SemanticCommandId::ConnectOpen,
         SemanticCommandId::PairOpen,
         SemanticCommandId::ServeOpen,
-        SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
     ]
     .into_iter()
@@ -762,11 +762,7 @@ fn client_only_commands_declare_their_client() {
             .unwrap()
             .contains("shaman serve invite")
     );
-    assert!(
-        tui_command_unavailable_message(SemanticCommandId::RelayOpen)
-            .unwrap()
-            .contains("shaman relay")
-    );
+    assert!(tui_command_unavailable_message(SemanticCommandId::RelayOpen).is_none());
 
     let desktop_only: HashSet<_> = descriptors()
         .filter(|command| command.only == Some(ClientKind::Desktop))

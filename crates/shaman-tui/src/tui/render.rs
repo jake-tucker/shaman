@@ -2086,7 +2086,15 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         // out. They wrap rather than run off a narrow box, and are laid out
         // before the list, which is given only the Rows they leave it.
         let keys = if overlay.removal_armed() {
-            "x confirm removal · any other key cancels".to_owned()
+            let entry = &relays[overlay.selected()];
+            let affected = shaman_client_model::relays::affected_machines(
+                &entry.address,
+                state.model.remotes().listed(),
+            );
+            format!(
+                "Remove {}? Any pending login ends. Pairings and grants remain. Other ways may work.{affected}\nx confirm removal · any other key cancels",
+                entry.address
+            )
         } else if relays.is_empty() {
             "a add · Esc close".to_owned()
         } else {
@@ -2124,8 +2132,8 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 .enumerate()
                 .map(|(index, relay)| {
                     let status = overlay.status(relay);
-                    let status = if relay.pinned_in.is_some() {
-                        format!("{status} · pinned")
+                    let status = if let Some(document) = &relay.pinned_in {
+                        format!("{status} · pinned in {document}")
                     } else {
                         status
                     };

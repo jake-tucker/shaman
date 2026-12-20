@@ -518,8 +518,21 @@ impl RelayController {
     pub(crate) async fn remove(
         &self,
         address: &str,
+        review: Option<crate::protocol::RelayReview>,
     ) -> std::result::Result<RelayRemoval, RelayFailure> {
-        self.client.remove(address).await
+        self.client
+            .remove_checked(address, || {
+                if review
+                    .is_some_and(|expected| self.layer().published.borrow().review() != expected)
+                {
+                    return Err(RelayFailure::new(
+                        SessionErrorCode::RelayNotFound,
+                        "Relays changed. Refresh and review the entry again.",
+                    ));
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// How many Relays the Server holds a Login at.

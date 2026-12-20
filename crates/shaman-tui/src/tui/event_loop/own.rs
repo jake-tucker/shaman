@@ -729,8 +729,18 @@ impl TuiClient {
                 let answers = Answers::access(context, TuiAnswer::Identity);
                 self.spawn_first_use_identity_probe(context.access_commands(), answers);
             }
-            ApplicationTransition::RemoveRelay { request, address } => {
-                spawn_relay_removal(context.access_commands(), request, address, relays());
+            ApplicationTransition::RemoveRelay {
+                request,
+                address,
+                review,
+            } => {
+                spawn_relay_removal(
+                    context.access_commands(),
+                    request,
+                    address,
+                    review,
+                    relays(),
+                );
             }
             ApplicationTransition::SetRelayServeThrough {
                 request,
@@ -1576,7 +1586,7 @@ fn spawn_relay_listing(
     answers: Answers<ApplicationEvent>,
 ) {
     tokio::spawn(async move {
-        let answer = match commands.list_relays().await {
+        let answer = match shaman_client_runtime::relays::list(&commands).await {
             Ok(listing) => ApplicationEvent::RelaysListed { request, listing },
             Err(error) => ApplicationEvent::RelayListingFailed {
                 request,
@@ -1594,7 +1604,7 @@ fn spawn_relay_addition(
     answers: Answers<ApplicationEvent>,
 ) {
     tokio::spawn(async move {
-        let answer = match commands.add_relay(address).await {
+        let answer = match shaman_client_runtime::relays::add(&commands, address).await {
             Ok(relay) => ApplicationEvent::RelayAdded { request, relay },
             Err(error) => ApplicationEvent::RelayAdditionFailed {
                 request,
@@ -1661,13 +1671,11 @@ fn spawn_relay_removal(
     commands: Administration,
     request: crate::tui::RelayRequest,
     address: String,
+    review: crate::protocol::RelayReview,
     answers: Answers<ApplicationEvent>,
 ) {
     tokio::spawn(async move {
-        let result = commands
-            .remove_relay(&address)
-            .await
-            .map_err(|error| error.to_string());
+        let result = shaman_client_runtime::relays::remove(&commands, &address, review).await;
         let _ = answers.send(ApplicationEvent::RelayRemoved { request, result });
     });
 }

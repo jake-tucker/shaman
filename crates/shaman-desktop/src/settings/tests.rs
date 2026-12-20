@@ -3154,6 +3154,48 @@ fn metadata_disclosure_tab_order_copy_and_selection_preservation() {
 // ---- #1020: TextList Open Settings and Directory Browser (FromListEditor) integration ----
 
 #[test]
+fn relay_command_opens_local_entries_and_requires_a_second_decision_after_a_change() {
+    use shaman_client_model::relays::Answer;
+    use shaman_protocol::{Relay, RelayListing, RelayState};
+    let (mut rt, _replies) = attached_window(Platform::Mac);
+    let address = "https://relay.example";
+    let mut list = RelayListing {
+        instance: uuid::Uuid::new_v4(),
+        revision: 1,
+        relays: vec![Relay {
+            address: address.into(),
+            state: RelayState::LoginNeeded,
+            unreachable: None,
+            account: None,
+            login: None,
+            serve_through: false,
+            login_needed_notice: None,
+            pinned_in: None,
+        }],
+    };
+    rt.update(|w, tx| {
+        assert!(w.run_command(
+            shaman_client_model::commands::SemanticCommandId::RelayOpen,
+            tx
+        ));
+        w.relay_answer(Answer::List(Ok(list.clone())), tx);
+    });
+    rt.frame(0.);
+    assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
+    let key = format!("relay-entry-action-{address}");
+    scroll_list_to(&mut rt, &key);
+    press(&mut rt, &key);
+    assert!(rt.state.settings.relays.entries.review.is_some());
+    list.revision += 1;
+    list.relays[0].pinned_in = Some("shaman.jsonc".into());
+    rt.update(|w, _| w.settings.relays.entries.receive(list));
+    rt.frame(0.);
+    assert!(rt.state.settings.relays.entries.review.is_none());
+    press(&mut rt, &key);
+    assert_eq!(focused(&rt), Some(row_key("serving.relays")));
+}
+
+#[test]
 fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and_reset() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     rt.update(|window, tx| window.open_settings(tx));

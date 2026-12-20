@@ -68,6 +68,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::SettingsOpen,
     SemanticCommandId::UpdateOpen,
     SemanticCommandId::UpdateCheck,
+    SemanticCommandId::RelayOpen,
     SemanticCommandId::WslOpen,
     SemanticCommandId::OnboardingOpen,
     SemanticCommandId::RemoteRetry,
@@ -76,7 +77,6 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ConnectOpen,
     SemanticCommandId::PairOpen,
     SemanticCommandId::ServeOpen,
-    SemanticCommandId::RelayOpen,
 ];
 
 const fn numeric_insert_descriptor(
@@ -3534,8 +3534,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // is turned, so a Remote that has stopped answering refuses nothing.
         reach: SemanticReach::Client,
         description: "List this server's relays, add one, log in there, or remove one",
-        only: Some(ClientKind::Tui),
-        listed: Some(ListedCommand::terminal(CommandGroup::App)),
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
         slash: Some(SlashCommand {
             name: "relay",
             aliases: &[],
