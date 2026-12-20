@@ -15,7 +15,7 @@ use shaman_client_model::network_topology::{
     REMOTE_LATENCY_LOCAL_ONLY_NOTE, REMOTE_STALE_NOTE, REPORTS_AGREE_LABEL, REPORTS_DIFFER_LABEL,
     ReconciledConnection, ReconciliationAgreement, UNMATCHED_ACCOUNTS_NOTE, coverage_entry_label,
     coverage_status_role, coverage_summary_label, disclosed_connectivity_label,
-    disclosed_direction_label, disclosed_latency_label, reported_by_label,
+    disclosed_direction_label, disclosed_latency_label, reported_by_label, reports_differ_summary,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
@@ -66,6 +66,7 @@ pub(crate) const MAP_GROUP_RENAME_RESET_KEY: &str = "network-map-group-rename-re
 pub(crate) const MAP_COVERAGE_BANNER_KEY: &str = "network-map-coverage-banner";
 pub(crate) const MAP_LIST_COVERAGE_KEY: &str = "network-map-list-coverage";
 pub(crate) const MAP_LIST_DISCOVERED_KEY: &str = "network-map-list-discovered";
+pub(crate) const MAP_LIST_REPORTED_KEY: &str = "network-map-list-reported";
 pub(crate) const MAP_RECENT_CHANGES_TOGGLE_KEY: &str = "network-map-recent-changes-toggle";
 pub(crate) const MAP_RECENT_CHANGES_LIST_KEY: &str = "network-map-recent-changes-list";
 pub(crate) const MAP_HISTORY_DETAIL_KEY: &str = "network-map-history-detail";
@@ -1221,7 +1222,191 @@ fn list_surface(
     }
 
     for machine in visible {
-        list = list.child(list_machine_card(machine, map, target, kit));
+        list = list.child(list_machine_card(machine, snapshot, map, target, kit));
+    }
+
+    let visible_reported: Vec<&AttributedRelationship> = snapshot
+        .reported_relationships
+        .iter()
+        .filter(|r| {
+            !r.stale
+                && !r.connections.is_empty()
+                && r.matches_query(&map.search.text)
+                && r.matches_filter(map.filter)
+        })
+        .collect();
+    let mut reported_rows: Vec<El> = Vec::new();
+    let mut unmatched_notes_shown: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for rel in visible_reported {
+        let dir_words =
+            disclosed_direction_label(rel.direction, &rel.reporter_name, &rel.peer_name);
+        if let Some((canon_src, canon_dst)) = NetworkMapSnapshot::canonical_directed_endpoints(
+            &rel.reporter_fingerprint,
+            rel.direction,
+            &rel.peer_fingerprint,
+        ) && snapshot
+            .reconciled_pairing(canon_src, canon_dst)
+            .is_some_and(|p| p.exact_connection_count.is_none())
+            && unmatched_notes_shown.insert((canon_src.to_owned(), canon_dst.to_owned()))
+        {
+            reported_rows.push(
+                text(format!("{dir_words} · {UNMATCHED_ACCOUNTS_NOTE}"))
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+        for conn in &rel.connections {
+            if snapshot.is_reported_connection_absorbed(
+                &rel.reporter_fingerprint,
+                rel.direction,
+                &rel.peer_fingerprint,
+                &conn.connection_id,
+            ) {
+                continue;
+            }
+            let reconciled = snapshot.reconciled_match_for_reported_connection(
+                &rel.reporter_fingerprint,
+                rel.direction,
+                &rel.peer_fingerprint,
+                &conn.connection_id,
+            );
+            let conn_selected = matches!(
+                &map.selection,
+                MapSelection::ReportedConnection {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                    connection_id,
+                } if reporter_fingerprint == &rel.reporter_fingerprint
+                    && *direction == rel.direction
+                    && peer_fingerprint == &rel.peer_fingerprint
+                    && connection_id == &conn.connection_id
+            );
+            let r_fp = rel.reporter_fingerprint.clone();
+            let r_dir = rel.direction;
+            let p_fp = rel.peer_fingerprint.clone();
+            let c_id = conn.connection_id.clone();
+            let r_target = target.clone();
+            let (headline, detail_lines, tone) = match reconciled {
+                Some(ReconciledConnection::Matched {
+                    primary_account,
+                    secondary_account,
+                    agreement: ReconciliationAgreement::ReportsDiffer,
+                    ..
+                }) => (
+                    format!(
+                        "{dir_words} · {}",
+                        reports_differ_summary(primary_account, secondary_account)
+                    ),
+                    vec![
+                        format!(
+                            "{}: {}",
+                            primary_account.attribution_label(),
+                            primary_account.observation_summary()
+                        ),
+                        format!(
+                            "{}: {}",
+                            secondary_account.attribution_label(),
+                            secondary_account.observation_summary()
+                        ),
+                    ],
+                    PortTone::Warning,
+                ),
+                Some(ReconciledConnection::Matched {
+                    primary_account,
+                    secondary_account,
+                    agreement: ReconciliationAgreement::Agreed,
+                    ..
+                }) => (
+                    format!(
+                        "{dir_words} · {} · {REPORTS_AGREE_LABEL} ({}, {})",
+                        conn.primary_label(),
+                        primary_account.attribution_label(),
+                        secondary_account.attribution_label()
+                    ),
+                    Vec::new(),
+                    PortTone::Success,
+                ),
+                _ => (
+                    format!(
+                        "{dir_words} · {} · {} · {}",
+                        conn.primary_label(),
+                        conn.backup_summary_label(),
+                        reported_by_label(&rel.reporter_name)
+                    ),
+                    Vec::new(),
+                    rel.tone(),
+                ),
+            };
+            let mut item = col()
+                .key(format!(
+                    "network-map-list-remote-conn-{}-{}",
+                    rel.edge_id(),
+                    conn.connection_id
+                ))
+                .role("button")
+                .label(headline.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(kit.radius.md)
+                .fill(if conn_selected { c.layer_03 } else { c.bg_base })
+                .border(
+                    1.0,
+                    if conn_selected {
+                        c.border_focus
+                    } else {
+                        c.border_base
+                    },
+                )
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    let sel = MapSelection::ReportedConnection {
+                        reporter_fingerprint: r_fp.clone(),
+                        direction: r_dir,
+                        peer_fingerprint: p_fp.clone(),
+                        connection_id: c_id.clone(),
+                    };
+                    mutate_target(w, &r_target, tx, |m, snap, _| {
+                        m.select(sel, snap);
+                    });
+                })
+                .child(
+                    text(headline)
+                        .font(kit.ty.small_medium)
+                        .color(tone_ink(kit, tone))
+                        .wrap(),
+                );
+            for detail in detail_lines {
+                item = item.child(text(detail).font(kit.ty.small).color(c.text_muted).wrap());
+            }
+            reported_rows.push(item);
+        }
+    }
+    if !reported_rows.is_empty() {
+        let mut reported_section = col()
+            .key(MAP_LIST_REPORTED_KEY)
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .gap(6.0)
+            .radius(kit.radius.lg)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(
+                text("Reported connections")
+                    .font(kit.ty.small_medium)
+                    .color(c.text_muted),
+            );
+        for item in reported_rows {
+            reported_section = reported_section.child(item);
+        }
+        list = list.child(reported_section);
     }
 
     if !visible_discovered.is_empty() {
@@ -1483,6 +1668,7 @@ fn list_discovery_group_card(
 
 fn list_machine_card(
     machine: &MachineNode,
+    snapshot: &NetworkMapSnapshot,
     map: &NetworkMapWindow,
     target: &MapTarget,
     kit: &Kit,
@@ -1607,10 +1793,24 @@ fn list_machine_card(
                 &out.fingerprint,
                 &out.alias,
                 out.access.is_paused(),
+                snapshot,
                 map,
                 target,
                 kit,
             ));
+        }
+        if let Some(own_fp) = snapshot.this_machine.fingerprint.as_deref()
+            && snapshot
+                .reconciled_pairing(own_fp, &out.fingerprint)
+                .is_some_and(|p| p.exact_connection_count.is_none())
+        {
+            card = card.child(
+                text(UNMATCHED_ACCOUNTS_NOTE)
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .pl(20.0)
+                    .wrap(),
+            );
         }
     }
     for inc in &machine.incoming {
@@ -1621,10 +1821,24 @@ fn list_machine_card(
                 &inc.fingerprint,
                 &inc.peer_id,
                 inc.access.is_paused(),
+                snapshot,
                 map,
                 target,
                 kit,
             ));
+        }
+        if let Some(own_fp) = snapshot.this_machine.fingerprint.as_deref()
+            && snapshot
+                .reconciled_pairing(&inc.fingerprint, own_fp)
+                .is_some_and(|p| p.exact_connection_count.is_none())
+        {
+            card = card.child(
+                text(UNMATCHED_ACCOUNTS_NOTE)
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .pl(20.0)
+                    .wrap(),
+            );
         }
     }
 
@@ -1745,11 +1959,13 @@ fn list_incoming_row(
         .child(text(line).font(kit.ty.small).color(c.text_base).wrap())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_connection_row(
     conn: &LiveConnectionRecord,
     fingerprint: &str,
     pairing_key: &str,
     paused: bool,
+    snapshot: &NetworkMapSnapshot,
     map: &NetworkMapWindow,
     target: &MapTarget,
     kit: &Kit,
@@ -1785,6 +2001,30 @@ fn list_connection_row(
             .collect::<Vec<_>>()
             .join(", ");
         line.push_str(&format!(" · {missing}"));
+    }
+    let mut is_disagreeing = false;
+    if let Some(ReconciledConnection::Matched {
+        primary_account,
+        secondary_account,
+        agreement,
+        ..
+    }) = snapshot.reconciled_match_for_local_connection(
+        conn.direction,
+        fingerprint,
+        &conn.connection_id,
+    ) {
+        match agreement {
+            ReconciliationAgreement::ReportsDiffer => {
+                is_disagreeing = true;
+                line.push_str(&format!(
+                    " · {}",
+                    reports_differ_summary(primary_account, secondary_account)
+                ));
+            }
+            ReconciliationAgreement::Agreed => {
+                line.push_str(&format!(" · {REPORTS_AGREE_LABEL}"));
+            }
+        }
     }
     let fp = fingerprint.to_owned();
     let dir = conn.direction;
@@ -1824,7 +2064,16 @@ fn list_connection_row(
                 m.select(sel, snap);
             });
         })
-        .child(text(line).font(kit.ty.small).color(c.text_base).wrap())
+        .child(
+            text(line)
+                .font(kit.ty.small)
+                .color(if is_disagreeing {
+                    tone_ink(kit, PortTone::Warning)
+                } else {
+                    c.text_base
+                })
+                .wrap(),
+        )
 }
 
 /// Draws the right inspector for the active selection in `target`.
@@ -3151,14 +3400,15 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 if rel.stale {
                     panel = panel.child(muted_note(REMOTE_STALE_NOTE, kit));
                 }
-                let (canon_src, canon_dst) = NetworkMapSnapshot::canonical_directed_endpoints(
-                    &rel.reporter_fingerprint,
-                    rel.direction,
-                    &rel.peer_fingerprint,
-                );
-                if snapshot
-                    .reconciled_pairing(canon_src, canon_dst)
-                    .is_some_and(|p| p.exact_connection_count.is_none())
+                if let Some((canon_src, canon_dst)) =
+                    NetworkMapSnapshot::canonical_directed_endpoints(
+                        &rel.reporter_fingerprint,
+                        rel.direction,
+                        &rel.peer_fingerprint,
+                    )
+                    && snapshot
+                        .reconciled_pairing(canon_src, canon_dst)
+                        .is_some_and(|p| p.exact_connection_count.is_none())
                 {
                     panel = panel.child(muted_note(UNMATCHED_ACCOUNTS_NOTE, kit));
                 }

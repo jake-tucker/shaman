@@ -2388,6 +2388,7 @@ mod tests {
 
         let record = LiveConnectionRecord {
             connection_id: "conn-studio-192.168.1.40".to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
                 .to_owned(),

@@ -6360,20 +6360,20 @@ fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_age
             studio_to_mini_edges[0]
                 .label
                 .as_deref()
-                .is_some_and(|l| l.contains("Reports differ")),
-            "matched disagreeing edge must say Reports differ: {:?}",
+                .is_some_and(|l| l.contains("Reports differ · Studio (2s ago) vs Mini (6s ago)")),
+            "matched disagreeing edge must include Reports differ with both sources and ages: {:?}",
             studio_to_mini_edges[0].label
         );
     }
 
-    // 3. Inspector shows Reports differ with both sources and ages, without splicing primary/backup.
+    // 3. Inspector shows Reports differ with both sources and compact ages, without splicing primary/backup.
     let inspector_text = collect_all_text(&rt, MAP_INSPECTOR_KEY);
     assert!(
         inspector_text.contains("Reports differ"),
         "inspector must show Reports differ: {inspector_text}"
     );
     assert!(
-        inspector_text.contains("Studio · 2 s ago"),
+        inspector_text.contains("Studio · 2s ago"),
         "inspector must attribute Studio with age: {inspector_text}"
     );
     assert!(
@@ -6381,13 +6381,54 @@ fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_age
         "Studio's primary and backup must stay intact: {inspector_text}"
     );
     assert!(
-        inspector_text.contains("Mini · 6 s ago"),
+        inspector_text.contains("Mini · 6s ago"),
         "inspector must attribute Mini with age: {inspector_text}"
     );
     assert!(
         inspector_text.contains("Relay · QUIC · WebSocket on reporter · No backup"),
         "Mini's primary and backup must stay intact (never spliced): {inspector_text}"
     );
+
+    // 3b. List mode presents the matched connection ONCE with Reports differ, both sources, and ages.
+    rt.update(|w, _| {
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.presentation = MapPresentation::List;
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let list_reported = collect_all_text(&rt, super::view::MAP_LIST_REPORTED_KEY);
+    assert!(
+        list_reported.contains("Reports differ · Studio (2s ago) vs Mini (6s ago)"),
+        "list mode must surface Reports differ with both sources and ages: {list_reported}"
+    );
+    assert!(
+        list_reported.contains("Studio · 2s ago: Direct · QUIC · Backup ready · Relay · QUIC"),
+        "list mode must preserve Studio's complete account: {list_reported}"
+    );
+    assert!(
+        list_reported.contains("Mini · 6s ago: Relay · QUIC · WebSocket on reporter · No backup"),
+        "list mode must preserve Mini's complete account without splicing: {list_reported}"
+    );
+    assert!(
+        rt.find(&format!(
+            "network-map-list-remote-conn-remote:{STUDIO_FP}:out:{MINI_FP}-c1"
+        ))
+        .is_some(),
+        "canonical reconciled Studio -> Mini row must be present in list mode"
+    );
+    assert!(
+        rt.find(&format!(
+            "network-map-list-remote-conn-remote:{MINI_FP}:in:{STUDIO_FP}-c9"
+        ))
+        .is_none(),
+        "absorbed duplicate Mini -> Studio report must not produce a second row in list mode"
+    );
+    rt.update(|w, _| {
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.presentation = MapPresentation::Graph;
+        }
+    });
+    rt.frame(1.0 / 60.0);
 
     // 4. Loss of Studio (stale) withdraws Studio's live claims while preserving
     //    Mini's independent observation without implying disconnection.
@@ -6423,6 +6464,7 @@ fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_age
                 stale: true,
                 delayed: false,
                 last_progress_age_ms: Some(32_000),
+                history_gap: false,
                 relationships: Vec::new(),
             },
             RemoteTopologyReport {
@@ -6431,6 +6473,7 @@ fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_age
                 stale: false,
                 delayed: false,
                 last_progress_age_ms: Some(1_000),
+                history_gap: false,
                 relationships: vec![DisclosedRelationship {
                     direction: DisclosedDirection::Incoming,
                     peer_fingerprint: STUDIO_FP.to_owned(),
@@ -6445,10 +6488,13 @@ fn reconciled_scene_counts_matched_connection_once_shows_reports_differ_with_age
                             kind: DisclosedPathKind::RelayQuic,
                             reporter_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
                             peer_leg_carrier: None,
+                            latency: None,
                         }),
                         backups: Vec::new(),
                         backup_evidence: DisclosedBackupEvidence::Complete,
                     }],
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 }],
             },
         ],
@@ -6522,6 +6568,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                     latency: PathLatencyReading::Unavailable,
                     loss: PathLossReading::Unavailable,
                     traffic_counters: None,
+                    tailscale_match: None,
                 }),
                 backups: vec![BackupPathObservation {
                     path_id: "path-out-1-r2".to_owned(),
@@ -6538,6 +6585,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                 missing_evidence: Vec::new(),
             }],
             incoming_history: Vec::new(),
+            ..Default::default()
         });
         w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
             server_epoch: 1,
@@ -6571,6 +6619,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                     stale: false,
                     delayed: false,
                     last_progress_age_ms: Some(500),
+                    history_gap: false,
                     relationships: vec![
                         // Matches local This machine -> Studio via LOCAL_CORR, but disagrees.
                         DisclosedRelationship {
@@ -6587,10 +6636,13 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                                     kind: DisclosedPathKind::RelayQuic,
                                     reporter_leg_carrier: None,
                                     peer_leg_carrier: None,
+                                    latency: None,
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
                             }],
+                            recent_changes: Vec::new(),
+                            history_truncated: false,
                         },
                         // Unmatched Studio -> Mini (missing correlation_id, e.g. older build).
                         DisclosedRelationship {
@@ -6607,10 +6659,13 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                                     kind: DisclosedPathKind::DirectQuic,
                                     reporter_leg_carrier: None,
                                     peer_leg_carrier: None,
+                                    latency: None,
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
                             }],
+                            recent_changes: Vec::new(),
+                            history_truncated: false,
                         },
                     ],
                 },
@@ -6620,6 +6675,7 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                     stale: false,
                     delayed: false,
                     last_progress_age_ms: Some(500),
+                    history_gap: false,
                     relationships: vec![
                         // Same path kind and same age as Studio's report, but no positive match!
                         DisclosedRelationship {
@@ -6636,10 +6692,13 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
                                     kind: DisclosedPathKind::DirectQuic,
                                     reporter_leg_carrier: None,
                                     peer_leg_carrier: None,
+                                    latency: None,
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
                             }],
+                            recent_changes: Vec::new(),
+                            history_truncated: false,
                         },
                     ],
                 },
@@ -6675,10 +6734,38 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
         "local precedence note must be shown: {local_inspector}"
     );
     assert!(
-        local_inspector.contains("This machine · 4 s ago")
-            && local_inspector.contains("Studio · Just now"),
-        "both attributed sources and ages must be shown: {local_inspector}"
+        local_inspector.contains("This machine · just now")
+            && local_inspector.contains("Studio · just now"),
+        "local observation age must reflect local snapshot (just now, not 4s idle response age) alongside Studio's age: {local_inspector}"
     );
+
+    // List mode also shows reconciled status on local connections and unmatched note on Studio -> Mini.
+    rt.update(|w, _| {
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.presentation = MapPresentation::List;
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let local_row_text = collect_all_text(&rt, &super::view::list_connection_key("conn-out-1"));
+    assert!(
+        local_row_text.contains("Reports differ · This machine (just now) vs Studio (just now)"),
+        "list mode local connection row must show Reports differ with both sources and ages: {local_row_text}"
+    );
+    let list_reported = collect_all_text(&rt, super::view::MAP_LIST_REPORTED_KEY);
+    assert!(
+        list_reported.contains("combined count cannot be confirmed"),
+        "list mode must show unmatched note for Studio -> Mini without claiming an exact combined count: {list_reported}"
+    );
+    assert!(
+        !list_reported.contains("Mac → Studio"),
+        "matched incoming report for local connection must be absorbed and not duplicated in list mode: {list_reported}"
+    );
+    rt.update(|w, _| {
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.presentation = MapPresentation::Graph;
+        }
+    });
+    rt.frame(1.0 / 60.0);
 
     // Unmatched Studio -> Mini accounts are retained separately without claiming an exact count.
     {

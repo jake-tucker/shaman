@@ -5131,11 +5131,9 @@ async fn serve_connection(
         .ok()
         .map(|bytes| crate::protocol::format_correlation_id(&bytes));
     let revocation = Arc::clone(&stream.connection_revocation);
-    let connected = connection
-        .peer_pin
-        .map(|pin| {
-            peers.connected_on_socket_with_correlation(pin, path_kind, remote_addr, correlation_id)
-        });
+    let connected = connection.peer_pin.map(|pin| {
+        peers.connected_on_socket_with_correlation(pin, path_kind, remote_addr, correlation_id)
+    });
     let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
     let draining_handle = connected
         .as_ref()

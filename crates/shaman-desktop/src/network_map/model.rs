@@ -29,9 +29,9 @@ use shaman_client_model::{
         connection_timeline, format_redacted_diagnostics,
     },
     network_topology::{
-        AttributedConnectionAccount, REPORTS_DIFFER_LABEL, ReconciledConnection,
-        ReconciledDirectedPairing, disclosed_edge_label, disclosed_stale_edge_label,
-        reconcile_directed_pairing,
+        AttributedConnectionAccount, ReconciledConnection, ReconciledDirectedPairing,
+        disclosed_edge_label, disclosed_stale_edge_label, reconcile_directed_pairing,
+        reports_differ_summary,
     },
 };
 use shaman_protocol::{
@@ -1274,12 +1274,11 @@ impl NetworkMapSnapshot {
         reporter_fingerprint: &'a str,
         direction: DisclosedDirection,
         peer_fingerprint: &'a str,
-    ) -> (&'a str, &'a str) {
+    ) -> Option<(&'a str, &'a str)> {
         match direction {
-            DisclosedDirection::Incoming => (peer_fingerprint, reporter_fingerprint),
-            DisclosedDirection::Outgoing | DisclosedDirection::Unknown => {
-                (reporter_fingerprint, peer_fingerprint)
-            }
+            DisclosedDirection::Outgoing => Some((reporter_fingerprint, peer_fingerprint)),
+            DisclosedDirection::Incoming => Some((peer_fingerprint, reporter_fingerprint)),
+            DisclosedDirection::Unknown => None,
         }
     }
 
@@ -1324,7 +1323,7 @@ impl NetworkMapSnapshot {
         connection_id: &str,
     ) -> Option<&ReconciledConnection> {
         let (src_fp, dst_fp) =
-            Self::canonical_directed_endpoints(reporter_fingerprint, direction, peer_fingerprint);
+            Self::canonical_directed_endpoints(reporter_fingerprint, direction, peer_fingerprint)?;
         let pairing = self.reconciled_pairing(src_fp, dst_fp)?;
         pairing.connections.iter().find(|conn| match conn {
             ReconciledConnection::Matched {
@@ -2006,6 +2005,7 @@ fn build_reconciled_pairings(
                             conn,
                             own_fp,
                             "This machine",
+                            Some(0),
                         ));
                 }
             }
@@ -2020,6 +2020,7 @@ fn build_reconciled_pairings(
                             conn,
                             own_fp,
                             "This machine",
+                            Some(0),
                         ));
                 }
             }
@@ -2030,27 +2031,30 @@ fn build_reconciled_pairings(
         if rel.stale {
             continue;
         }
-        let (src_fp, dst_fp) = NetworkMapSnapshot::canonical_directed_endpoints(
+        let Some((src_fp, dst_fp)) = NetworkMapSnapshot::canonical_directed_endpoints(
             &rel.reporter_fingerprint,
             rel.direction,
             &rel.peer_fingerprint,
-        );
+        ) else {
+            continue;
+        };
         for conn in &rel.connections {
-            let account = AttributedConnectionAccount::from_disclosed(
+            let Some(account) = AttributedConnectionAccount::from_disclosed(
                 conn,
                 &rel.reporter_fingerprint,
                 &rel.reporter_name,
                 rel.direction,
                 rel.last_progress_age_ms,
-            );
+            ) else {
+                continue;
+            };
             let entry = by_directed
                 .entry((src_fp.to_owned(), dst_fp.to_owned()))
                 .or_default();
             match rel.direction {
+                DisclosedDirection::Outgoing => entry.source_accounts.push(account),
                 DisclosedDirection::Incoming => entry.target_accounts.push(account),
-                DisclosedDirection::Outgoing | DisclosedDirection::Unknown => {
-                    entry.source_accounts.push(account);
-                }
+                DisclosedDirection::Unknown => {}
             }
         }
     }
@@ -3914,7 +3918,15 @@ impl NetworkMapWindow {
                         } else {
                             let mut label = connection_edge_label(conn, out.access.is_paused());
                             let mut edge_tone = tone;
-                            if snapshot
+                            if let Some(ReconciledConnection::Matched {
+                                primary_account,
+                                secondary_account,
+                                ..
+                            }) = snapshot.reconciled_match_for_local_connection(
+                                ConnectionDirection::Outgoing,
+                                &out.fingerprint,
+                                &conn.connection_id,
+                            ) && snapshot
                                 .reconciled_match_for_local_connection(
                                     ConnectionDirection::Outgoing,
                                     &out.fingerprint,
@@ -3922,7 +3934,10 @@ impl NetworkMapWindow {
                                 )
                                 .is_some_and(ReconciledConnection::reports_differ)
                             {
-                                label.push_str(&format!(" · {REPORTS_DIFFER_LABEL}"));
+                                label.push_str(&format!(
+                                    " · {}",
+                                    reports_differ_summary(primary_account, secondary_account)
+                                ));
                                 edge_tone = PortTone::Warning;
                             }
                             add_graph_edge(
@@ -4087,6 +4102,21 @@ impl NetworkMapWindow {
                                 local_lbl,
                             );
                         } else {
+                            let mut inc_label = connection_edge_label(conn, inc.access.is_paused());
+                            let mut inc_tone = tone;
+                            if let Some(matched) = snapshot.reconciled_match_for_local_connection(
+                                ConnectionDirection::Incoming,
+                                &inc.fingerprint,
+                                &conn.connection_id,
+                            ) && matched.reports_differ()
+                                && let Some(secondary) = matched.secondary_account()
+                            {
+                                inc_label.push_str(&format!(
+                                    " · {}",
+                                    reports_differ_summary(matched.primary_account(), secondary)
+                                ));
+                                inc_tone = PortTone::Warning;
+                            }
                             add_graph_edge(
                                 &mut graph,
                                 &mut node,
@@ -4097,34 +4127,9 @@ impl NetworkMapWindow {
                                 ),
                                 (peer_side, offset),
                                 (centre_side, offset),
-                                if snapshot
-                                    .reconciled_match_for_local_connection(
-                                        ConnectionDirection::Incoming,
-                                        &inc.fingerprint,
-                                        &conn.connection_id,
-                                    )
-                                    .is_some_and(ReconciledConnection::reports_differ)
-                                {
-                                    PortTone::Warning
-                                } else {
-                                    tone
-                                },
+                                inc_tone,
                                 EdgeStyle::Straight,
-                                if snapshot
-                                    .reconciled_match_for_local_connection(
-                                        ConnectionDirection::Incoming,
-                                        &inc.fingerprint,
-                                        &conn.connection_id,
-                                    )
-                                    .is_some_and(ReconciledConnection::reports_differ)
-                                {
-                                    format!(
-                                        "{} · {REPORTS_DIFFER_LABEL}",
-                                        connection_edge_label(conn, inc.access.is_paused())
-                                    )
-                                } else {
-                                    connection_edge_label(conn, inc.access.is_paused())
-                                },
+                                inc_label,
                             );
                         }
 
@@ -4363,8 +4368,8 @@ impl NetworkMapWindow {
                             ..
                         }) if reports_differ => {
                             format!(
-                                "→ {REPORTS_DIFFER_LABEL} · {} & {}",
-                                primary_account.source_name, secondary_account.source_name
+                                "→ {}",
+                                reports_differ_summary(primary_account, secondary_account)
                             )
                         }
                         Some(ReconciledConnection::Matched {

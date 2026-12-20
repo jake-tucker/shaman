@@ -223,4 +223,210 @@ mod performance_tests {
         pair.client_conn.close(0u32.into(), b"done");
         pair.server_conn.close(0u32.into(), b"done");
     }
+
+    #[tokio::test]
+    async fn quic_correlation_id_matches_across_endpoints_survives_direct_to_relay_handoff_and_replaces_on_reconnect()
+     {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        use crate::{
+            ClientMultipathCoordinator, RouteDescriptor, RouteOwner, RoutePolicy,
+            ServerMultipathCoordinator, ServerRouteRegistry, extract_completed_peer_facts,
+            extract_completed_server_facts,
+        };
+
+        let derive_from_conn = |conn: &noq::Connection| -> String {
+            let mut out = [0u8; 16];
+            conn.export_keying_material(
+                &mut out,
+                shaman_protocol::CONNECTION_CORRELATION_EXPORTER_LABEL,
+                b"",
+            )
+            .expect("QUIC TLS 1.3 exporter succeeds");
+            shaman_protocol::format_correlation_id(&out)
+        };
+
+        let server_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x81; 32]);
+        let client_signer: IdentitySigner =
+            deterministic_signer(IdentityKind::SoftwareMlDsa87, [0x82; 32]);
+        let server_pin = server_signer.identity().fingerprint();
+
+        let endpoints = MultipathTestEndpoints::bind(
+            &server_signer,
+            &client_signer,
+            &MultipathConfig::default(),
+            H3Limits::default(),
+        )
+        .expect("bind loopback endpoints");
+        let server_addr = endpoints.server_addr().expect("server addr");
+
+        // Tiny loopback UDP relay forwarder so the standby relay path has a distinct remote address.
+        let relay_client_sock =
+            tokio::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .expect("bind relay front socket");
+        let relay_server_sock =
+            tokio::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .await
+                .expect("bind relay back socket");
+        let relay_front_addr = relay_client_sock.local_addr().expect("relay front addr");
+        let relay_back_addr = relay_server_sock.local_addr().expect("relay back addr");
+        let relay_task = tokio::spawn(async move {
+            let mut client_peer: Option<SocketAddr> = None;
+            let mut buf_c = vec![0u8; 65_536];
+            let mut buf_s = vec![0u8; 65_536];
+            loop {
+                tokio::select! {
+                    res = relay_client_sock.recv_from(&mut buf_c) => {
+                        let Ok((n, from)) = res else { break };
+                        client_peer = Some(from);
+                        let _ = relay_server_sock.send_to(&buf_c[..n], server_addr).await;
+                    }
+                    res = relay_server_sock.recv_from(&mut buf_s) => {
+                        let Ok((n, _)) = res else { break };
+                        if let Some(peer) = client_peer {
+                            let _ = relay_client_sock.send_to(&buf_s[..n], peer).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        // 1. Establish initial QUIC connection over Direct path.
+        let pair1 = endpoints
+            .establish(server_addr, Duration::from_secs(5))
+            .await
+            .expect("establish first QUIC pair");
+
+        let client_corr_before = derive_from_conn(&pair1.client_conn);
+        let server_facts_before =
+            extract_completed_peer_facts(&pair1.server_conn).expect("server completed peer facts");
+        let client_facts_before = extract_completed_server_facts(&pair1.client_conn, &server_pin)
+            .expect("client completed server facts");
+        assert_eq!(
+            server_facts_before.correlation_id(),
+            Some(client_corr_before.as_str()),
+            "server (rustls) and client (noq) must derive the exact same QUIC correlation_id"
+        );
+        assert_eq!(
+            client_facts_before.correlation_id(),
+            Some(client_corr_before.as_str())
+        );
+        assert_eq!(client_corr_before.len(), 32);
+
+        // 2. Open and validate a Relay backup path, then promote it to primary (direct -> relay handoff).
+        let relay_owner = RouteOwner::Relay {
+            association_id: 7,
+            generation: 1,
+        };
+        let registry = ServerRouteRegistry::new(Some(RouteOwner::Direct));
+        registry.register_remote(relay_back_addr, relay_owner);
+
+        let (server_coord, server_driver) = ServerMultipathCoordinator::attach(
+            pair1.server_conn.clone(),
+            RouteOwner::Direct,
+            registry,
+            RoutePolicy::default(),
+            MultipathConfig::default(),
+        )
+        .expect("attach server multipath coordinator");
+        let server_coord_task = tokio::spawn(server_driver.run());
+
+        let (client_coord, client_driver, _direct_route) = ClientMultipathCoordinator::attach(
+            pair1.client_conn.clone(),
+            RouteDescriptor::from_remote(RouteOwner::Direct, server_addr),
+            RoutePolicy::default(),
+            MultipathConfig::default(),
+        )
+        .expect("attach client multipath coordinator");
+        let client_coord_task = tokio::spawn(client_driver.run());
+
+        // Wait for reserved path CIDs before opening standby.
+        let cid_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pair1
+            .client_conn
+            .multipath_capacity()
+            .is_none_or(|c| c.usable_replacement_paths != c.remaining_path_ids)
+        {
+            assert!(
+                tokio::time::Instant::now() < cid_deadline,
+                "timed out waiting for QUIC multipath CIDs"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (relay_route_id, relay_path_id) = client_coord
+            .open_and_validate_standby(RouteDescriptor::from_remote(relay_owner, relay_front_addr))
+            .await
+            .expect("open and validate relay standby path");
+        assert_ne!(relay_path_id, noq::PathId::ZERO);
+
+        let promoted_path_id = client_coord
+            .promote_route(relay_route_id)
+            .await
+            .expect("promote validated relay path to primary");
+        assert_eq!(promoted_path_id, relay_path_id);
+        assert_eq!(
+            client_coord
+                .snapshot()
+                .await
+                .expect("client snapshot")
+                .active_primary,
+            Some(relay_path_id)
+        );
+        let _ = server_coord.snapshot().await.expect("server snapshot");
+
+        // Correlation ID MUST remain identical on BOTH endpoints after direct -> relay handoff.
+        assert_eq!(
+            derive_from_conn(&pair1.client_conn),
+            client_corr_before,
+            "client QUIC correlation_id must survive direct-to-relay handoff"
+        );
+        assert_eq!(
+            derive_from_conn(&pair1.server_conn),
+            client_corr_before,
+            "server QUIC correlation_id must survive direct-to-relay handoff"
+        );
+        assert_eq!(
+            extract_completed_peer_facts(&pair1.server_conn)
+                .expect("server facts after handoff")
+                .correlation_id(),
+            Some(client_corr_before.as_str())
+        );
+
+        // 3. Reconnect (fresh QUIC connection between same identities) MUST mint a fresh correlation_id.
+        let endpoints2 = MultipathTestEndpoints::bind(
+            &server_signer,
+            &client_signer,
+            &MultipathConfig::default(),
+            H3Limits::default(),
+        )
+        .expect("bind second loopback endpoints for reconnect");
+        let server_addr2 = endpoints2.server_addr().expect("second server addr");
+        let pair2 = endpoints2
+            .establish(server_addr2, Duration::from_secs(5))
+            .await
+            .expect("establish reconnected QUIC pair");
+        let client_corr_reconnect = derive_from_conn(&pair2.client_conn);
+        let server_facts_reconnect =
+            extract_completed_peer_facts(&pair2.server_conn).expect("reconnected server facts");
+        assert_eq!(
+            server_facts_reconnect.correlation_id(),
+            Some(client_corr_reconnect.as_str()),
+            "both endpoints must agree on the reconnected QUIC correlation_id"
+        );
+        assert_ne!(
+            client_corr_reconnect, client_corr_before,
+            "reconnected QUIC connection must receive a fresh correlation_id"
+        );
+
+        pair1.client_conn.close(0u32.into(), b"done");
+        pair1.server_conn.close(0u32.into(), b"done");
+        pair2.client_conn.close(0u32.into(), b"done");
+        pair2.server_conn.close(0u32.into(), b"done");
+        client_coord_task.abort();
+        server_coord_task.abort();
+        relay_task.abort();
+    }
 }

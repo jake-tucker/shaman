@@ -751,6 +751,7 @@ mod tests {
         LiveConnectionWithSocket {
             record: LiveConnectionRecord {
                 connection_id: id.to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: "a".repeat(64),
                 remote_alias: Some("studio".to_owned()),

@@ -7581,6 +7581,7 @@ fn pose_network_map_remote_latency_history(w: &mut Window) {
                 connectivity: DisclosedConnectivity::Connected,
                 connections: vec![DisclosedConnection {
                     connection_id: "c1".to_owned(),
+                    correlation_id: None,
                     state: DisclosedConnectionState::Active,
                     primary: Some(DisclosedPath {
                         path_id: "p2".to_owned(),
@@ -7973,6 +7974,7 @@ fn pose_network_map_reconciled(w: &mut Window) {
                 stale: false,
                 delayed: true,
                 last_progress_age_ms: Some(2_000),
+                history_gap: false,
                 relationships: vec![DisclosedRelationship {
                     direction: DisclosedDirection::Outgoing,
                     peer_fingerprint: MINI_FP.to_owned(),
@@ -7987,6 +7989,7 @@ fn pose_network_map_reconciled(w: &mut Window) {
                             kind: DisclosedPathKind::DirectQuic,
                             reporter_leg_carrier: None,
                             peer_leg_carrier: None,
+                            latency: None,
                         }),
                         backups: vec![DisclosedBackupPath {
                             path_id: "p2".to_owned(),
@@ -7994,9 +7997,12 @@ fn pose_network_map_reconciled(w: &mut Window) {
                             reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
                             peer_leg_carrier: None,
                             state: DisclosedBackupState::Ready,
+                            latency: None,
                         }],
                         backup_evidence: DisclosedBackupEvidence::Complete,
                     }],
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 }],
             },
             RemoteTopologyReport {
@@ -8005,6 +8011,7 @@ fn pose_network_map_reconciled(w: &mut Window) {
                 stale: false,
                 delayed: false,
                 last_progress_age_ms: Some(6_000),
+                history_gap: false,
                 relationships: vec![DisclosedRelationship {
                     direction: DisclosedDirection::Incoming,
                     peer_fingerprint: STUDIO_FP.to_owned(),
@@ -8019,10 +8026,13 @@ fn pose_network_map_reconciled(w: &mut Window) {
                             kind: DisclosedPathKind::RelayQuic,
                             reporter_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
                             peer_leg_carrier: None,
+                            latency: None,
                         }),
                         backups: Vec::new(),
                         backup_evidence: DisclosedBackupEvidence::Complete,
                     }],
+                    recent_changes: Vec::new(),
+                    history_truncated: false,
                 }],
             },
         ],

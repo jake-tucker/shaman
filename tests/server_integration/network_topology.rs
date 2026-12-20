@@ -3023,6 +3023,7 @@ async fn reconnect_twice_deduplicates_event_with_original_expiry_and_last_map_cl
                             connectivity: DisclosedConnectivity::Connected,
                             connections: vec![DisclosedConnection {
                                 connection_id: conn_id.to_owned(),
+                                correlation_id: None,
                                 state: DisclosedConnectionState::Active,
                                 primary: Some(DisclosedPath {
                                     path_id: "p1".to_owned(),
@@ -3303,7 +3304,54 @@ async fn correlation_id_matches_across_real_endpoints_never_leaks_local_ids_and_
         .update_peer(&studio_on_nas, &UpdatePeerRequest::holding([]))
         .await
         .expect("pause Studio on NAS to cut existing connection");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait for the cut connection to be withdrawn from remote topology reports
+    // before resuming and opening the replacement connection.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = viewer
+                .client
+                .administration()
+                .local_remote_topology_snapshot()
+                .await
+                .expect("fetch remote topology while paused");
+            let studio_still_has_old = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp)
+                .and_then(|r| {
+                    r.relationships.iter().find(|rel| {
+                        rel.direction == DisclosedDirection::Outgoing
+                            && rel.peer_fingerprint == nas_fp
+                    })
+                })
+                .is_some_and(|rel| {
+                    rel.connections
+                        .iter()
+                        .any(|c| c.correlation_id.as_deref() == Some(first_corr.as_str()))
+                });
+            let nas_still_has_old = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == nas_fp)
+                .and_then(|r| {
+                    r.relationships.iter().find(|rel| {
+                        rel.direction == DisclosedDirection::Incoming
+                            && rel.peer_fingerprint == studio_fp
+                    })
+                })
+                .is_some_and(|rel| {
+                    rel.connections
+                        .iter()
+                        .any(|c| c.correlation_id.as_deref() == Some(first_corr.as_str()))
+                });
+            if !studio_still_has_old && !nas_still_has_old {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("old Studio -> NAS connection withdrawn after pause");
     nas.client
         .administration()
         .update_peer(

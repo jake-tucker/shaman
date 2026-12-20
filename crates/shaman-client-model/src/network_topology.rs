@@ -12,7 +12,7 @@ use shaman_protocol::{
     DisclosedBackupState, DisclosedConnection, DisclosedConnectionState, DisclosedConnectivity,
     DisclosedDirection, DisclosedHistoryEvent, DisclosedLatencyReading, DisclosedPath,
     DisclosedPathKind, DisclosedRelayLegCarrier, LiveConnectionRecord, ReporterCoverage,
-    ReporterCoverageState,
+    ReporterCoverageState, format_elapsed_age,
 };
 
 use crate::status::StatusRole;
@@ -284,15 +284,28 @@ pub const UNMATCHED_ACCOUNTS_NOTE: &str = "Separate endpoint reports without a s
 pub const LOCAL_PRECEDENCE_NOTE: &str =
     "Showing this machine's observation; the other endpoint reported a different state.";
 
-/// Formats an observation age in milliseconds in ordinary English sentence case.
+/// Formats an observation age in milliseconds using Shaman's compact elapsed
+/// age format (`"just now"`, `"2s ago"`, `"1m 5s ago"`, or `"age unknown"`).
 pub fn format_observation_age(age_ms: Option<u64>) -> String {
     match age_ms {
-        None => "Age unknown".to_owned(),
-        Some(ms) if ms < 1_000 => "Just now".to_owned(),
-        Some(ms) if ms < 60_000 => format!("{} s ago", ms / 1_000),
-        Some(ms) if ms < 3_600_000 => format!("{} min ago", ms / 60_000),
-        Some(ms) => format!("{} h ago", ms / 3_600_000),
+        None => "age unknown".to_owned(),
+        Some(ms) => format_elapsed_age(ms),
     }
+}
+
+/// Concise summary shown when two positively matched endpoints disagree,
+/// naming both sources and their observation ages (`#1250`, `#1297`).
+pub fn reports_differ_summary(
+    primary: &AttributedConnectionAccount,
+    secondary: &AttributedConnectionAccount,
+) -> String {
+    format!(
+        "{REPORTS_DIFFER_LABEL} · {} ({}) vs {} ({})",
+        primary.source_name,
+        primary.age_label(),
+        secondary.source_name,
+        secondary.age_label(),
+    )
 }
 
 /// Which endpoint of a directed pairing (`source -> target`) produced an
@@ -329,10 +342,16 @@ pub struct AttributedConnectionAccount {
 impl AttributedConnectionAccount {
     /// Builds a local attributed account from this machine's own
     /// [`LiveConnectionRecord`].
+    ///
+    /// Uses the age of this machine's own observation (`observation_age_ms`,
+    /// e.g. `Some(0)` for a current local snapshot) rather than
+    /// `primary.last_response_age_ms`, so an idle live connection does not
+    /// appear stale beside a recently received remote report (`#1297`).
     pub fn from_local(
         record: &LiveConnectionRecord,
         local_fingerprint: &str,
         local_name: &str,
+        observation_age_ms: Option<u64>,
     ) -> Self {
         let endpoint_role = match record.direction {
             ConnectionDirection::Outgoing => EndpointAccountRole::Source,
@@ -350,6 +369,7 @@ impl AttributedConnectionAccount {
             kind: DisclosedPathKind::from(p.kind),
             reporter_leg_carrier: p.this_device_carrier.map(DisclosedRelayLegCarrier::from),
             peer_leg_carrier: p.remote_carrier.map(DisclosedRelayLegCarrier::from),
+            latency: None,
         });
         let backups = record
             .backups
@@ -360,13 +380,9 @@ impl AttributedConnectionAccount {
                 reporter_leg_carrier: b.this_device_carrier.map(DisclosedRelayLegCarrier::from),
                 peer_leg_carrier: b.remote_carrier.map(DisclosedRelayLegCarrier::from),
                 state: DisclosedBackupState::from(b.state),
+                latency: None,
             })
             .collect();
-        let observation_age_ms = record
-            .primary
-            .as_ref()
-            .and_then(|p| p.last_response_age_ms)
-            .or(Some(0));
         Self {
             source_fingerprint: local_fingerprint.to_owned(),
             source_name: local_name.to_owned(),
@@ -384,20 +400,23 @@ impl AttributedConnectionAccount {
 
     /// Builds a remote attributed account from a reporting server's
     /// [`DisclosedConnection`].
+    ///
+    /// Returns `None` when `direction` is [`DisclosedDirection::Unknown`] so an
+    /// unknown direction is never filed under outgoing or incoming matching
+    /// (`#1297`).
     pub fn from_disclosed(
         conn: &DisclosedConnection,
         reporter_fingerprint: &str,
         reporter_name: &str,
         direction: DisclosedDirection,
         observation_age_ms: Option<u64>,
-    ) -> Self {
+    ) -> Option<Self> {
         let endpoint_role = match direction {
+            DisclosedDirection::Outgoing => EndpointAccountRole::Source,
             DisclosedDirection::Incoming => EndpointAccountRole::Target,
-            DisclosedDirection::Outgoing | DisclosedDirection::Unknown => {
-                EndpointAccountRole::Source
-            }
+            DisclosedDirection::Unknown => return None,
         };
-        Self {
+        Some(Self {
             source_fingerprint: reporter_fingerprint.to_owned(),
             source_name: reporter_name.to_owned(),
             is_local: false,
@@ -409,7 +428,7 @@ impl AttributedConnectionAccount {
             backups: conn.backups.clone(),
             backup_evidence: conn.backup_evidence,
             observation_age_ms,
-        }
+        })
     }
 
     pub fn primary_label(&self) -> String {
@@ -833,6 +852,7 @@ mod tests {
                 kind,
                 reporter_leg_carrier: None,
                 peer_leg_carrier: None,
+                latency: None,
             }),
             backups: ready_backup
                 .map(|kind| {
@@ -842,6 +862,7 @@ mod tests {
                         reporter_leg_carrier: None,
                         peer_leg_carrier: None,
                         state: DisclosedBackupState::Ready,
+                        latency: None,
                     }]
                 })
                 .unwrap_or_default(),
@@ -904,12 +925,16 @@ mod tests {
                     primary_account.backup_summary_label(),
                     "Backup ready · Relay · QUIC"
                 );
-                assert_eq!(primary_account.age_label(), "2 s ago");
+                assert_eq!(primary_account.age_label(), "2s ago");
 
                 assert_eq!(secondary_account.source_name, "NAS");
                 assert_eq!(secondary_account.primary_label(), "Relay · QUIC");
                 assert_eq!(secondary_account.backup_summary_label(), "No backup");
-                assert_eq!(secondary_account.age_label(), "5 s ago");
+                assert_eq!(secondary_account.age_label(), "5s ago");
+                assert_eq!(
+                    reports_differ_summary(primary_account, secondary_account),
+                    "Reports differ · Studio (2s ago) vs NAS (5s ago)"
+                );
             }
             ReconciledConnection::Unmatched(_) => panic!("expected positive match"),
         }
@@ -1041,5 +1066,85 @@ mod tests {
             accounts_agree(&studio, &nas),
             ReconciliationAgreement::Agreed
         );
+    }
+
+    #[test]
+    fn unknown_direction_is_never_filed_under_outgoing_or_incoming() {
+        let conn = DisclosedConnection {
+            connection_id: "c1".to_owned(),
+            correlation_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            state: DisclosedConnectionState::Active,
+            primary: Some(DisclosedPath {
+                path_id: "p1".to_owned(),
+                kind: DisclosedPathKind::DirectQuic,
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                latency: None,
+            }),
+            backups: Vec::new(),
+            backup_evidence: DisclosedBackupEvidence::Complete,
+        };
+        assert!(
+            AttributedConnectionAccount::from_disclosed(
+                &conn,
+                "studio",
+                "Studio",
+                DisclosedDirection::Unknown,
+                Some(1_000),
+            )
+            .is_none(),
+            "DisclosedDirection::Unknown must not be filed under outgoing or incoming"
+        );
+        assert_eq!(
+            AttributedConnectionAccount::from_disclosed(
+                &conn,
+                "studio",
+                "Studio",
+                DisclosedDirection::Outgoing,
+                Some(1_000),
+            )
+            .unwrap()
+            .endpoint_role,
+            EndpointAccountRole::Source
+        );
+        assert_eq!(
+            AttributedConnectionAccount::from_disclosed(
+                &conn,
+                "nas",
+                "NAS",
+                DisclosedDirection::Incoming,
+                Some(1_000),
+            )
+            .unwrap()
+            .endpoint_role,
+            EndpointAccountRole::Target
+        );
+    }
+
+    #[test]
+    fn from_local_uses_local_observation_age_not_idle_response_age() {
+        let mut primary = shaman_protocol::PathInstance::new(
+            "path-out-1",
+            shaman_protocol::ServingPathKind::DirectQuic,
+        );
+        primary.last_response_age_ms = Some(45_000);
+        let record = LiveConnectionRecord {
+            connection_id: "conn-out-1".to_owned(),
+            correlation_id: Some("corr-idle".to_owned()),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: "studio".to_owned(),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: Some(primary),
+            backups: Vec::new(),
+            backup_evidence: shaman_protocol::BackupEvidence::Complete,
+            work_state: ConnectionWorkState::Idle,
+            subscriptions: Vec::new(),
+            missing_evidence: Vec::new(),
+        };
+        let account =
+            AttributedConnectionAccount::from_local(&record, "local", "This machine", Some(0));
+        assert_eq!(account.observation_age_ms, Some(0));
+        assert_eq!(account.age_label(), "just now");
     }
 }
