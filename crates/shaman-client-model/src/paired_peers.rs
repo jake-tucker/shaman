@@ -426,7 +426,7 @@ pub struct PairBackOfferReview {
     pub other_sharing_line: String,
     pub local_sharing_label: &'static str,
     pub disclosure: &'static str,
-    pub legacy_note: Option<&'static str>,
+    pub legacy_note: Option<String>,
     pub supports_review: bool,
     pub initial_local_share: bool,
 }
@@ -438,14 +438,15 @@ impl PairBackOfferReview {
             return Self {
                 proposed_read_access: "Network read: off".to_owned(),
                 other_sharing_line: format!(
-                    "{}\u{2019}s sharing choice: off (starts private)",
-                    offer.peer
+                    "{}\u{2019}s sharing choice: update {}",
+                    offer.peer, offer.peer
                 ),
                 local_sharing_label: SHARE_CONNECTION_DETAILS_LABEL,
                 disclosure: NETWORK_SHARING_DISCLOSURE,
-                legacy_note: Some(
-                    "This offer came from before network sharing review and starts private.",
-                ),
+                legacy_note: Some(format!(
+                    "Update {} to review network sharing during pairing. This offer starts private.",
+                    offer.peer
+                )),
                 supports_review: false,
                 initial_local_share: false,
             };

@@ -9090,6 +9090,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
         )
         .await
@@ -9178,6 +9180,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
         )
         .await
@@ -9371,6 +9375,8 @@ mod tests {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
 
         let err = dial_enrollment(
@@ -9606,6 +9612,8 @@ mod tests {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
 
         let err = dial_enrollment(
@@ -9688,6 +9696,8 @@ mod tests {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
 
         let (enrolled, proven) = dial_enrollment(
@@ -9846,6 +9856,8 @@ mod tests {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
 
         let err = dial_enrollment(
@@ -9955,6 +9967,8 @@ mod tests {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         };
 
         let err = dial_enrollment(

@@ -296,6 +296,8 @@ impl<'serving> Dialer<'serving> {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         })
         .unwrap();
         self.asks(request(Method::POST, "/v1/pairing/enroll", body.into()))

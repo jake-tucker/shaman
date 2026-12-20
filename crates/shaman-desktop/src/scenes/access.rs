@@ -112,7 +112,6 @@ pub(super) fn pose_peer_sharing_refusal(window: &mut Window) {
         .pose_sharing_refusal(target_id, "Shaman's server isn't answering.".to_owned());
 }
 
-<<<<<<< HEAD
 /// "Network sharing" fleet review section showing mixed incoming and outgoing
 /// directed pairings (online, offline, private, shared, paused, unsupported,
 /// pending offline withdrawal warning, and outgoing aliases).
@@ -231,6 +230,97 @@ pub(super) fn pose_peer_network_read_review(window: &mut Window) {
         .settings
         .peers
         .pose_edit(&target, |draft| draft.toggle(PeerCapability::NetworkRead));
+}
+
+/// Invite-creation review inside Settings -> Orchestration showing inline
+/// disclosure, Operate + sharing on defaults, and the local preview of
+/// confirmed-shared eligible relationships (excluding private ones; #1292).
+pub(super) fn pose_pairing_invite_review(window: &mut Window) {
+    pose_peers(window);
+    window.settings.preview_scroll_bottom = false;
+    let mut shared_remote = fixtures::granting("studio", PeerGrantPreset::Operate.grant());
+    shared_remote.network_sharing.set_local_share(true);
+    shared_remote.network_sharing.apply_remote_choice(true, 1);
+    shared_remote.network_sharing.apply_ack(1);
+    let private_remote = fixtures::granting("vault", PeerGrantPreset::Operate.grant());
+    fixtures::remotes(window, vec![shared_remote, private_remote]);
+    window
+        .settings
+        .pairing
+        .pose_invite_review(vec![shaman_protocol::Way::Direct(
+            "192.168.1.20:7777".parse().expect("valid direct way"),
+        )]);
+}
+
+/// Post-preparation pairing confirmation inside Settings -> Orchestration
+/// showing actual proposed `network:read` access, both sharing choices,
+/// reverse pair-back controls, and cancellation assurance (#1292).
+pub(super) fn pose_pairing_prepare_review(window: &mut Window) {
+    pose_peers(window);
+    window.settings.preview_scroll_bottom = false;
+    let way = shaman_protocol::Way::Direct("192.168.1.20:7777".parse().expect("valid direct way"));
+    window.settings.pairing.pose_prepare_review(
+        shaman_protocol::InviteText("shaman-v2-example".to_owned()),
+        shaman_protocol::InvitePreview {
+            hostname: "Studio".to_owned(),
+            fingerprint: "aa".repeat(32),
+            ways: vec![way],
+            reaches_here: false,
+        },
+        shaman_protocol::PreparedInvite {
+            hostname: "Studio".to_owned(),
+            fingerprint: "aa".repeat(32),
+            grant: PeerGrantPreset::Operate.grant().into(),
+            serving_share: Some(true),
+            supports_network_sharing_review: true,
+            retained_identity: false,
+            existing_local_share: None,
+            initial_local_share: true,
+        },
+    );
+}
+
+/// Reviewing a held reverse pair-back offer from a supporting peer (#1292).
+pub(super) fn pose_pairing_offer_review(window: &mut Window) {
+    pose_peers(window);
+    window.settings.preview_scroll_bottom = false;
+    window
+        .settings
+        .pairing
+        .pose_held_offers(vec![shaman_protocol::HeldOffer {
+            id: uuid::Uuid::from_u128(0x1292_0001),
+            peer: "MacBook".to_owned(),
+            fingerprint: "bb".repeat(32),
+            made_at: shaman_protocol::SessionTimestamp(0),
+            offered_name: "macbook".to_owned(),
+            notice: false,
+            answer: None,
+            proposed_network_read: Some(false),
+            peer_network_sharing: Some(true),
+            supports_network_sharing_review: true,
+        }]);
+}
+
+/// Reviewing a held legacy reverse pair-back offer that starts private and
+/// names the side to update (#1292).
+pub(super) fn pose_pairing_offer_legacy(window: &mut Window) {
+    pose_peers(window);
+    window.settings.preview_scroll_bottom = false;
+    window
+        .settings
+        .pairing
+        .pose_held_offers(vec![shaman_protocol::HeldOffer {
+            id: uuid::Uuid::from_u128(0x1292_0002),
+            peer: "LegacyMac".to_owned(),
+            fingerprint: "cc".repeat(32),
+            made_at: shaman_protocol::SessionTimestamp(0),
+            offered_name: "legacymac".to_owned(),
+            notice: false,
+            answer: None,
+            proposed_network_read: None,
+            peer_network_sharing: None,
+            supports_network_sharing_review: false,
+        }]);
 }
 
 /// The Remote every scene below is turned toward or lists.

@@ -2071,6 +2071,12 @@ impl RunLoop {
                 invite,
                 error,
             },
+            PairingResult::InvitePrepared { request, prepared } => {
+                ApplicationEvent::InvitePrepared { request, prepared }
+            }
+            PairingResult::InvitePrepareFailed { request, error } => {
+                ApplicationEvent::InvitePrepareFailed { request, error }
+            }
             PairingResult::RemoteRedeemed { request, remote } => {
                 ApplicationEvent::RemoteRedeemed { request, remote }
             }

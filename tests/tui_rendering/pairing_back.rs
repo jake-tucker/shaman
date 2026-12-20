@@ -12,8 +12,9 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AnswerOfferRequest, EffectiveSettings, HeldOffer, InvitePreview, ListenerState, MadeOffer,
-        OfferAcceptance, OfferHeldUp, PairBackOffers, RedemptionFailure, Relay, RelayListing,
-        RelayState, Remote, RemoteStatus, SessionTimestamp, SettingMutation, Way,
+        OfferAcceptance, OfferHeldUp, PairBackOffers, PeerCapability, PeerGrantPreset,
+        PreparedInvite, RedemptionFailure, Relay, RelayListing, RelayState, Remote, RemoteStatus,
+        SessionTimestamp, SettingMutation, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
 };
@@ -114,7 +115,25 @@ fn configure_remote(application: &mut Application, reaches_here: bool) {
             },
         })
         .unwrap();
-    press(application, KeyCode::Enter);
+    let ApplicationTransition::PrepareInvite { request, .. } = press(application, KeyCode::Enter)
+    else {
+        panic!("Enter prepares the invite before review");
+    };
+    application
+        .handle_event(ApplicationEvent::InvitePrepared {
+            request,
+            prepared: PreparedInvite {
+                hostname: "studio".to_owned(),
+                fingerprint: "fingerprint".to_owned(),
+                grant: PeerGrantPreset::Operate.grant().into(),
+                serving_share: Some(true),
+                supports_network_sharing_review: true,
+                retained_identity: false,
+                existing_local_share: None,
+                initial_local_share: true,
+            },
+        })
+        .unwrap();
 }
 
 fn redeemed_offering(transition: ApplicationTransition) -> bool {
@@ -815,4 +834,94 @@ fn accepting_and_declining_are_commands_of_their_own() {
         SemanticCommandId::ConnectWithdrawOffer.as_str(),
         "connect.pair-back.withdraw"
     );
+}
+
+#[test]
+fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
+    let mut application = Application::default();
+    serving(&mut application, true, listening());
+    on_the_option(&mut application, false);
+
+    // Enable reverse pair-back offer, then toggle its independent network read (r) and sharing (p).
+    press(&mut application, KeyCode::Char(' '));
+    let before = prose(&application);
+    assert!(
+        before.contains("[x] Read network observations (r)")
+            && before.contains("[x] Share connection details (p)"),
+        "{before}"
+    );
+    press(&mut application, KeyCode::Char('r'));
+    press(&mut application, KeyCode::Char('p'));
+    let after = prose(&application);
+    assert!(
+        after.contains("[ ] Read network observations (r)")
+            && after.contains("[ ] Share connection details (p)"),
+        "{after}"
+    );
+    let ApplicationTransition::RedeemInvite {
+        redemption: redeem, ..
+    } = press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter commits the prepared invite");
+    };
+    assert!(redeem.pair_back);
+    assert!(redeem.pair_back_reviewed);
+    assert_eq!(redeem.pair_back_network_sharing, Some(false));
+    assert!(
+        !redeem
+            .pair_back_grant
+            .as_ref()
+            .expect("explicit reverse grant")
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.contains(&PeerCapability::NetworkRead))
+    );
+
+    // Accepting a held offer shows review details and lets Tab toggle sharing.
+    let mut accepting = Application::default();
+    let mut reviewed_offer = held("laptop", None);
+    reviewed_offer.proposed_network_read = Some(true);
+    reviewed_offer.peer_network_sharing = Some(true);
+    reviewed_offer.supports_network_sharing_review = true;
+    offers(&mut accepting, vec![reviewed_offer], Vec::new());
+    connect(&mut accepting, Vec::new());
+    press(&mut accepting, KeyCode::Down);
+    accepting
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectAcceptOffer,
+        )))
+        .expect("accept offer");
+    let review = prose(&accepting);
+    assert!(review.contains("Share connection details"), "{review}");
+    assert!(review.contains("Tab toggle sharing"), "{review}");
+    press(&mut accepting, KeyCode::Tab);
+    assert_eq!(
+        press(&mut accepting, KeyCode::Enter),
+        ApplicationTransition::AnswerOffer {
+            id: OFFER,
+            answer: AnswerOfferRequest::Accept {
+                name: "laptop".to_owned(),
+                network_sharing: Some(false),
+            },
+        }
+    );
+
+    // Legacy offer names the peer to update and never says "version" or "floor".
+    let mut legacy = Application::default();
+    let mut legacy_offer = held("old-laptop", None);
+    legacy_offer.proposed_network_read = None;
+    legacy_offer.peer_network_sharing = None;
+    legacy_offer.supports_network_sharing_review = false;
+    offers(&mut legacy, vec![legacy_offer], Vec::new());
+    connect(&mut legacy, Vec::new());
+    press(&mut legacy, KeyCode::Down);
+    legacy
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::ConnectAcceptOffer,
+        )))
+        .expect("accept legacy offer");
+    let legacy_text = prose(&legacy);
+    assert!(legacy_text.contains("Update old-laptop"), "{legacy_text}");
+    assert!(!legacy_text.to_ascii_lowercase().contains("version"));
+    assert!(!legacy_text.to_ascii_lowercase().contains("floor"));
 }

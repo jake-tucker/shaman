@@ -377,6 +377,8 @@ async fn covered_interfaces_rebind_explicit_external_ports_and_rc_opt_in_gate() 
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
             peer_pin,
             None,

@@ -1040,7 +1040,10 @@ async fn a_server_paired_back_may_operate_whatever_the_first_pairing_granted() {
         enrolled.grant.grant(),
         Some(PeerGrantPreset::Operate.unreviewed_grant())
     );
-    assert_eq!(servers.peer().await.grant.grant(), Some(full()));
+    assert_eq!(
+        servers.peer().await.grant.grant(),
+        Some(PeerGrantPreset::Full.unreviewed_grant())
+    );
     servers.shutdown().await;
 }
 
@@ -2611,4 +2614,263 @@ async fn pairing_review_reverse_pair_back_independent_across_restart_and_legacy_
 
     mac2.shutdown().await;
     studio2.shutdown().await;
+}
+
+/// Phase 3 (#1292, Spec c2/c3/c4):
+/// 1. Unreviewed redemption from a v162 client redeeming a reviewed v162 invite
+///    MUST stay private (no `network:read`, no sharing).
+/// 2. Legacy (< 162) server holding a pair-back offer from a v162 client, then
+///    upgrading to v162 and accepting, MUST stay private (no legacy upgrade leak).
+/// 3. One-sided retained identity (client-only retained AND server-only retained)
+///    keeps missing choices private rather than applying fresh defaults.
+#[tokio::test]
+async fn pairing_review_unreviewed_v162_legacy_offer_upgrade_and_one_sided_retained_stay_private() {
+    use shaman::protocol::{
+        AnswerOfferRequest, PeerGrantPreset, PrepareInviteRequest, RedeemInviteRequest, Way,
+    };
+    use shaman_pairing::PairingProtocol;
+
+    // 1. Unreviewed v162 redemption of a reviewed v162 invite stays private.
+    {
+        let studio = start_serving_server("review-c2-studio").await;
+        let mac = TestServer::start("review-c2-mac").await;
+        let issued = studio
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(studio.serving_address())])
+                    .with_reviewed_sharing(true, false, false),
+            )
+            .await
+            .unwrap();
+        let remote = mac
+            .client
+            .redeem_invite(RedeemInviteRequest::unreviewed(
+                issued.invite,
+                Some("studio".to_owned()),
+                Vec::new(),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert!(!remote.allows(shaman::protocol::PeerCapability::NetworkRead));
+        assert!(!remote.network_sharing.local_share);
+        let peer = studio.client.list_peers().await.unwrap().pop().unwrap();
+        assert!(!peer.grant.grant().unwrap().reads_network());
+        assert!(!peer.network_sharing.local_share);
+        mac.shutdown().await;
+        studio.shutdown().await;
+    }
+
+    // 2. Real legacy (< 162) server receives pair-back offer from v162 client,
+    //    then upgrades to v162, restarts, and accepts -> stays private!
+    {
+        let legacy_protocol = PairingProtocol {
+            version: shaman::protocol::PAIRING_SHARING_REVIEW_SINCE - 1,
+            floor: shaman::protocol::PROTOCOL_FLOOR,
+        };
+        let mut studio = start_serving_server_with_pair_back("review-c3-studio").await;
+        studio.timings.pairing_protocol = legacy_protocol;
+        studio.restart().await;
+        let mac = start_serving_server_with_pair_back("review-c3-mac").await;
+
+        let invite = studio
+            .client
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                studio.serving_address(),
+            )]))
+            .await
+            .unwrap();
+        mac.client
+            .redeem_invite(RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some("studio".to_owned()),
+                ways: Vec::new(),
+                pair_back: true,
+                network_sharing: Some(true),
+                acked_serving_share: None,
+                pair_back_grant: Some(PeerGrantPreset::Operate.grant().into()),
+                pair_back_network_sharing: Some(true),
+                pair_back_reviewed: true,
+            })
+            .await
+            .unwrap();
+
+        // Upgrade legacy Studio to v162 and restart before accepting.
+        studio.timings.pairing_protocol = PairingProtocol::CURRENT;
+        studio.restart().await;
+        let held = &studio.client.list_offers().await.unwrap().held[0];
+        assert!(!held.supports_network_sharing_review);
+        studio
+            .client
+            .answer_offer(
+                held.id,
+                AnswerOfferRequest::Accept {
+                    name: "mac".to_owned(),
+                    network_sharing: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        let _ = mac.client.probe_remote("studio").await;
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+        let reverse_remote = loop {
+            if let Some(r) = studio
+                .client
+                .list_remotes()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|r| r.name == "mac")
+            {
+                break r;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "upgraded legacy reverse pair-back did not form in time"
+            );
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        };
+        assert!(!reverse_remote.allows(shaman::protocol::PeerCapability::NetworkRead));
+        assert!(!reverse_remote.network_sharing.local_share);
+        let mac_peer = mac.client.list_peers().await.unwrap().pop().unwrap();
+        assert!(!mac_peer.grant.grant().unwrap().reads_network());
+        assert!(!mac_peer.network_sharing.local_share);
+
+        mac.shutdown().await;
+        studio.shutdown().await;
+    }
+
+    // 3a. One-sided retained identity (CLIENT-ONLY retains pairing; server
+    //     removed peer): missing server choices stay private on fresh invite.
+    {
+        let studio = start_serving_server("review-c4a-studio").await;
+        let mac = TestServer::start("review-c4a-mac").await;
+
+        let first = studio
+            .client
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                studio.serving_address(),
+            )]))
+            .await
+            .unwrap();
+        mac.client
+            .redeem_invite(RedeemInviteRequest::unreviewed(
+                first.invite,
+                Some("studio".to_owned()),
+                Vec::new(),
+                false,
+            ))
+            .await
+            .unwrap();
+        // Server removes peer while client still retains the remote!
+        let peer_id = studio.client.list_peers().await.unwrap()[0].id.clone();
+        studio.client.remove_peer(&peer_id).await.unwrap();
+
+        let second = studio
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(studio.serving_address())])
+                    .with_reviewed_sharing(true, false, false),
+            )
+            .await
+            .unwrap();
+        let prepared = mac
+            .client
+            .prepare_invite(PrepareInviteRequest {
+                invite: second.invite.clone(),
+                ways: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(prepared.retained_identity);
+        assert_eq!(prepared.serving_share, Some(false));
+        assert!(!prepared.initial_local_share);
+        assert!(!prepared.grant.grant().unwrap().reads_network());
+
+        let remote = mac
+            .client
+            .redeem_invite(RedeemInviteRequest {
+                invite: second.invite,
+                name: Some("studio-2".to_owned()),
+                ways: Vec::new(),
+                pair_back: false,
+                network_sharing: Some(prepared.initial_local_share),
+                acked_serving_share: prepared.serving_share,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
+            })
+            .await
+            .unwrap();
+        assert!(!remote.allows(shaman::protocol::PeerCapability::NetworkRead));
+        assert!(!remote.network_sharing.local_share);
+        let peer = studio.client.list_peers().await.unwrap().pop().unwrap();
+        assert!(!peer.grant.grant().unwrap().reads_network());
+        assert!(!peer.network_sharing.local_share);
+
+        mac.shutdown().await;
+        studio.shutdown().await;
+    }
+
+    // 3b. One-sided retained identity (SERVER-ONLY retains pairing; client
+    //     removed remote while server was stopped): client's initial_local_share
+    //     does NOT default to on!
+    {
+        let mut studio = start_serving_server_with_pair_back("review-c4b-studio").await;
+        let mac = TestServer::start("review-c4b-mac").await;
+
+        let first = studio
+            .client
+            .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+                studio.serving_address(),
+            )]))
+            .await
+            .unwrap();
+        mac.client
+            .redeem_invite(RedeemInviteRequest::unreviewed(
+                first.invite,
+                Some("studio".to_owned()),
+                Vec::new(),
+                false,
+            ))
+            .await
+            .unwrap();
+        // Stop Studio, remove Remote on Mac (so Studio retains Peer while Mac forgets it),
+        // then restart Studio.
+        studio.stop_running().await;
+        let _ = mac.client.remove_remote("studio").await;
+        studio.start_again().await;
+        assert_eq!(studio.client.list_peers().await.unwrap().len(), 1);
+        assert!(mac.client.list_remotes().await.unwrap().is_empty());
+
+        let second = studio
+            .client
+            .issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(studio.serving_address())])
+                    .with_reviewed_sharing(true, false, false),
+            )
+            .await
+            .unwrap();
+        let prepared = mac
+            .client
+            .prepare_invite(PrepareInviteRequest {
+                invite: second.invite.clone(),
+                ways: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            prepared.retained_identity,
+            "server-only retained identity must be reported to client"
+        );
+        assert!(
+            !prepared.initial_local_share,
+            "missing client choice on server-only retained identity must not default to on"
+        );
+        assert_eq!(prepared.serving_share, Some(false));
+        assert!(!prepared.grant.grant().unwrap().reads_network());
+
+        mac.shutdown().await;
+        studio.shutdown().await;
+    }
 }

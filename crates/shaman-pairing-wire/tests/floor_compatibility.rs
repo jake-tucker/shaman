@@ -1394,6 +1394,8 @@ fn v162_enrollment_sharing_review_fields_are_additive_with_floor() {
     }))
     .expect("floor EnrollmentRequest deserializes on v162");
     assert_eq!(floor_req.phase, EnrollmentPhase::Prepare);
+    assert!(!floor_req.network_sharing_reviewed);
+    assert!(!floor_req.retained_identity);
     assert_eq!(floor_req.network_sharing, None);
     assert_eq!(floor_req.network_sharing_seq, None);
     assert_eq!(floor_req.acked_serving_share, None);
@@ -1408,6 +1410,7 @@ fn v162_enrollment_sharing_review_fields_are_additive_with_floor() {
     }))
     .expect("floor EnrollmentResponse deserializes on v162");
     assert_eq!(floor_resp.serving_share, None);
+    assert!(!floor_resp.server_retained_identity);
     assert_eq!(floor_resp.network_sharing, None);
 
     // A v162 Prepare response carries serving_share and omits discovery_secret and network_sharing.
@@ -1416,6 +1419,7 @@ fn v162_enrollment_sharing_review_fields_are_additive_with_floor() {
         shaman_protocol::PROTOCOL_VERSION,
         shaman_protocol::PeerGrantPreset::Operate.grant().into(),
         Some(true),
+        false,
     );
     let encoded = serde_json::to_value(&v162_prepare).expect("serialize v162 Prepare");
     assert_eq!(encoded["serving_share"], serde_json::json!(true));

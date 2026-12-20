@@ -1896,6 +1896,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -2264,6 +2266,8 @@ mod tests {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         })
         .unwrap();
         assert!(
@@ -2325,6 +2329,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -3040,6 +3046,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -3077,6 +3085,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             })
             .unwrap(),
         );
@@ -3183,6 +3193,8 @@ mod tests {
                     acked_serving_share: None,
                     offer_network_read: None,
                     offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 })
                 .unwrap(),
             ),

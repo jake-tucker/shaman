@@ -12,10 +12,10 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AgentSelection, InvitePreview, ModelAvailability, ModelCatalog, ModelId, Outlook,
-        ProviderCatalogStatus, ProviderId, ProviderModelCatalog, RedeemInviteRequest, Relay,
-        RelayListing, RelayState, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, Session,
-        SessionCreated, SessionId, SessionListItem, SessionReference, SessionStatus,
-        SessionSummary, SessionTimestamp, UnreachableReason, Way, Workspace,
+        PeerGrantPreset, PreparedInvite, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
+        RedeemInviteRequest, Relay, RelayListing, RelayState, Remote, RemoteHealth, RemoteRemoval,
+        RemoteStatus, Session, SessionCreated, SessionId, SessionListItem, SessionReference,
+        SessionStatus, SessionSummary, SessionTimestamp, UnreachableReason, Way, Workspace,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, ConnectRequest,
@@ -1295,7 +1295,7 @@ fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application, "studio");
 
     assert_eq!(
         press(&mut application, KeyCode::Enter),
@@ -1306,6 +1306,30 @@ fn pairing_another_remote_refuses_a_duplicate_prefilled_name_in_the_draft() {
             .join("\n")
             .contains("A remote named `studio` already exists")
     );
+}
+
+/// Confirm the previewed fingerprint, expect `PrepareInvite`, and deliver a
+/// fresh reviewed preparation.
+fn prepare_after_confirm(application: &mut Application, hostname: &str) {
+    let ApplicationTransition::PrepareInvite { request, .. } = press(application, KeyCode::Enter)
+    else {
+        panic!("Enter prepares the invite after fingerprint confirmation");
+    };
+    application
+        .handle_event(ApplicationEvent::InvitePrepared {
+            request,
+            prepared: PreparedInvite {
+                hostname: hostname.to_owned(),
+                fingerprint: "fingerprint".to_owned(),
+                grant: PeerGrantPreset::Operate.grant().into(),
+                serving_share: Some(true),
+                supports_network_sharing_review: true,
+                retained_identity: false,
+                existing_local_share: None,
+                initial_local_share: true,
+            },
+        })
+        .unwrap();
 }
 
 /// The preview `transition` asks for.
@@ -1413,7 +1437,7 @@ fn redemption_in_flight() -> (Application, ConnectRequest) {
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application, "studio");
     let ApplicationTransition::RedeemInvite { request, .. } =
         press(&mut application, KeyCode::Enter)
     else {
@@ -1546,7 +1570,7 @@ fn pairing_another_remote_keeps_every_paired_remote_in_the_picker() {
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application, "laptop");
     let ApplicationTransition::RedeemInvite { request, .. } =
         press(&mut application, KeyCode::Enter)
     else {
@@ -1609,10 +1633,7 @@ fn pasted_invite_shows_its_fingerprint_before_pairing_can_advance() {
     assert!(confirmation.contains("Enter trust"));
     assert!(!confirmation.contains("Remote name"));
 
-    assert_eq!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::Continue
-    );
+    prepare_after_confirm(&mut application, "studio");
     let details = rendered_application_rows(&application).join("\n");
     assert!(details.contains("Remote name"));
     assert!(details.contains("studio"));
@@ -1645,7 +1666,7 @@ fn remote_name_is_editable_and_ways_are_redeemed_in_the_visible_priority_order()
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application, "studio");
 
     for _ in 0.."studio".len() {
         press(&mut application, KeyCode::Backspace);
@@ -1668,8 +1689,8 @@ fn remote_name_is_editable_and_ways_are_redeemed_in_the_visible_priority_order()
             name: Some("desktop".to_owned()),
             ways: vec![preferred, first],
             pair_back: false,
-            network_sharing: None,
-            acked_serving_share: None,
+            network_sharing: Some(true),
+            acked_serving_share: Some(true),
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
@@ -2109,8 +2130,8 @@ fn the_priority_order_is_reorderable_before_the_keys_reach_the_address_list() {
                 Way::Direct("192.168.1.24:7777".parse().unwrap())
             ],
             pair_back: false,
-            network_sharing: None,
-            acked_serving_share: None,
+            network_sharing: Some(true),
+            acked_serving_share: Some(true),
             pair_back_grant: None,
             pair_back_network_sharing: None,
             pair_back_reviewed: false,
@@ -2148,7 +2169,7 @@ fn configure_remote_draft() -> Application {
             },
         })
         .unwrap();
-    press(&mut application, KeyCode::Enter);
+    prepare_after_confirm(&mut application, "studio");
     application
 }
 
@@ -2912,5 +2933,46 @@ fn connect_passive_details_show_paused_access_discovery_ways_and_coalesced_check
     assert!(
         order_a_details.contains("Wrong server identity on this attempt"),
         "{order_a_details}"
+    );
+}
+
+#[test]
+fn tui_prepare_before_commit_reviews_sharing_and_cancel_preserves_invite() {
+    let mut application = configure_remote_draft();
+    let review = rendered_application_rows_at(&application, 100, 30)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(review.contains("Network read: allowed"), "{review}");
+    assert!(review.contains("studio’s sharing choice: on"), "{review}");
+    assert!(
+        review.contains("[x] Share connection details (s to toggle)"),
+        "{review}"
+    );
+    assert!(
+        review.contains("Cancelling leaves the invite unspent"),
+        "{review}"
+    );
+
+    // Move off the name field so `s` toggles local sharing, then cancel without committing.
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Char('s'));
+    let toggled = rendered_application_rows_at(&application, 100, 30)
+        .join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        toggled.contains("[ ] Share connection details (s to toggle)"),
+        "{toggled}"
+    );
+
+    assert_eq!(
+        press(&mut application, KeyCode::Esc),
+        ApplicationTransition::Continue,
+        "Esc during review cancels without committing or spending the invite"
     );
 }

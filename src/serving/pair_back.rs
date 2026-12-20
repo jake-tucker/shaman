@@ -131,9 +131,19 @@ pub(super) fn validate_staged_offered_invite(
     Ok(parsed)
 }
 
+/// Independently reviewed reverse network choices carried on a held pair-back
+/// offer (ADR-0066: one optional value rather than separate flags that can
+/// disagree; #1274, #1292).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedPairBackOffer {
+    proposed_network_read: bool,
+    peer_network_sharing: bool,
+}
+
 /// An offer as the Server it was made to holds it, on the Peer that made it.
-/// Nothing in it came from that Peer but its id: a reader knows it by the name
-/// the Peer is known by.
+/// Nothing in it came from that Peer but its id (and optional reviewed reverse
+/// choices): a reader knows it by the name the Peer is known by.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredHeldOffer {
@@ -142,18 +152,11 @@ pub(super) struct StoredHeldOffer {
     made_at: SessionTimestamp,
     standing: Standing,
     notice: Notice,
-    /// Whether the offering peer proposed `network:read` in the reverse
-    /// pairing (`None` for legacy/unreviewed offers -> starts private).
+    /// Independently reviewed reverse network choices when offered by a
+    /// supporting peer (`None` for legacy/unreviewed offers, which start
+    /// private; ADR-0066, #1274, #1292).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    proposed_network_read: Option<bool>,
-    /// Offering peer's chosen reverse sharing preference (`None` for
-    /// legacy/unreviewed offers -> starts private).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    peer_network_sharing: Option<bool>,
-    /// Whether the offering peer supports reviewed reverse network sharing
-    /// (`false` for legacy offers).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    supports_network_sharing_review: bool,
+    reviewed: Option<ReviewedPairBackOffer>,
 }
 
 /// How an offer held stands with its reader.
@@ -201,9 +204,7 @@ impl StoredHeldOffer {
             made_at: SessionTimestamp::now(),
             standing: Standing::Waiting,
             notice: Notice::Untold,
-            proposed_network_read: None,
-            peer_network_sharing: None,
-            supports_network_sharing_review: false,
+            reviewed: None,
         }
     }
 
@@ -211,17 +212,18 @@ impl StoredHeldOffer {
     /// reverse `network:read` and sharing preferences (#1274, #1292).
     pub(super) fn taken_reviewed(
         id: Uuid,
-        proposed_network_read: Option<bool>,
-        peer_network_sharing: Option<bool>,
+        proposed_network_read: bool,
+        peer_network_sharing: bool,
     ) -> Self {
         Self {
             id,
             made_at: SessionTimestamp::now(),
             standing: Standing::Waiting,
             notice: Notice::Untold,
-            proposed_network_read,
-            peer_network_sharing,
-            supports_network_sharing_review: true,
+            reviewed: Some(ReviewedPairBackOffer {
+                proposed_network_read,
+                peer_network_sharing,
+            }),
         }
     }
 
@@ -585,9 +587,9 @@ impl PairBack {
                     offered_name: offered_remote_name(&peer.name(), &peer.id, &names),
                     notice: offer.notice == Notice::Untold,
                     answer,
-                    proposed_network_read: offer.proposed_network_read,
-                    peer_network_sharing: offer.peer_network_sharing,
-                    supports_network_sharing_review: offer.supports_network_sharing_review,
+                    proposed_network_read: offer.reviewed.map(|r| r.proposed_network_read),
+                    peer_network_sharing: offer.reviewed.map(|r| r.peer_network_sharing),
+                    supports_network_sharing_review: offer.reviewed.is_some(),
                 })
             })
             .collect::<Vec<_>>();
@@ -1360,10 +1362,7 @@ impl PairBack {
                 if matches!(offer.standing, Standing::Redeeming { .. }) {
                     return None;
                 }
-                let network_sharing = offer
-                    .supports_network_sharing_review
-                    .then_some(accepted_network_sharing)
-                    .flatten();
+                let network_sharing = offer.reviewed.and(accepted_network_sharing);
                 offer.standing = Standing::Accepted {
                     name,
                     network_sharing,
@@ -1507,10 +1506,7 @@ impl PairBack {
             };
             let name = name.clone();
             let network_sharing = *network_sharing;
-            let peer_network_sharing = offer
-                .supports_network_sharing_review
-                .then_some(offer.peer_network_sharing)
-                .flatten();
+            let peer_network_sharing = offer.reviewed.map(|r| r.peer_network_sharing);
             offer.standing = Standing::Redeeming {
                 name: name.clone(),
                 network_sharing,
@@ -2766,9 +2762,7 @@ mod tests {
                             network_sharing: None,
                         },
                         notice: Notice::Passed,
-                        proposed_network_read: None,
-                        peer_network_sharing: None,
-                        supports_network_sharing_review: false,
+                        reviewed: None,
                     }),
                     arrived_via_wsl: false,
                     capabilities: crate::protocol::PeerGrantPreset::Operate

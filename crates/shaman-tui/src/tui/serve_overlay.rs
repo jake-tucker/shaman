@@ -206,6 +206,11 @@ pub(super) struct ServeOverlay {
     /// The way whose row the last frame drew whole with what its key does, the
     /// keys on it and nothing over it. Given up as every frame begins.
     statement_drawn: RefCell<Option<Way>>,
+    /// Whether the last frame drew the inline network-sharing disclosure and
+    /// local eligible-relationships preview on `/serve` (#1292). Given up as
+    /// every frame begins; `issue_request` only marks the invite reviewed when
+    /// this is `true`.
+    disclosure_drawn: Cell<bool>,
     /// Most recently observed eligible automatic direct addresses from the
     /// Server, used to detect when an already-issued invite has gone stale.
     live_direct_addresses: Vec<SocketAddr>,
@@ -225,6 +230,7 @@ impl Default for ServeOverlay {
             window: ListWindow::default(),
             last_request: 0,
             statement_drawn: RefCell::new(None),
+            disclosure_drawn: Cell::new(false),
             live_direct_addresses: Vec::new(),
             staged_direct_ways: true,
         }
@@ -2080,6 +2086,40 @@ impl ServeOverlay {
         choice.error = None;
     }
 
+    /// Resets whether the network-sharing disclosure and local preview were
+    /// drawn in the previous frame.
+    pub(super) fn forget_disclosure_frame(&self) {
+        self.disclosure_drawn.set(false);
+    }
+
+    /// Records that this frame drew the inline network-sharing disclosure,
+    /// sharing choice, and local eligible-relationships preview.
+    pub(super) fn drew_disclosure(&self) {
+        self.disclosure_drawn.set(true);
+    }
+
+    /// Current serving-side sharing choice when choosing an invite's ways.
+    pub(super) fn network_sharing(&self) -> Option<bool> {
+        match &self.state {
+            ServeOverlayState::Choosing(choice) => Some(choice.network_sharing),
+            _ => None,
+        }
+    }
+
+    /// Toggles the serving-side connection-sharing preference on `/serve`
+    /// invite creation (#1274, #1292).
+    pub(super) fn toggle_network_sharing(&mut self) -> bool {
+        if let ServeOverlayState::Choosing(choice) = &mut self.state
+            && choice.granting.is_none()
+            && choice.adding_extra.is_none()
+        {
+            choice.network_sharing = !choice.network_sharing;
+            choice.network_sharing_explicit = true;
+            return true;
+        }
+        false
+    }
+
     /// Asks for an Invite offering exactly the ways chosen among those
     /// `ways` leave an Invite able to offer, answering the request that
     /// asks.
@@ -2135,17 +2175,32 @@ impl ServeOverlay {
             return None;
         }
         let choice = std::mem::take(choice);
+        let reviewed = self.disclosure_drawn.get();
         let request = self.issue();
         let issuance = IssueInviteRequest {
             ways: chosen,
             configured_hostnames,
             invite_only_hostnames,
             manual_addresses,
-            grant: choice.grant.grant().into(),
-            network_sharing_reviewed: true,
-            network_sharing: Some(choice.network_sharing),
-            network_sharing_explicit: choice.network_sharing_explicit,
-            network_read_explicit: choice.network_read_explicit,
+            grant: if reviewed {
+                choice.grant.grant().into()
+            } else {
+                // If the disclosure and local eligible-relationships preview
+                // could not be shown, stay private without network:read (#1292).
+                let caps: Vec<crate::protocol::PeerCapability> = choice
+                    .grant
+                    .grant()
+                    .capabilities()
+                    .iter()
+                    .copied()
+                    .filter(|cap| *cap != crate::protocol::PeerCapability::NetworkRead)
+                    .collect();
+                PeerGrant::new(caps, choice.grant.grant().posture_ceiling()).into()
+            },
+            network_sharing_reviewed: reviewed,
+            network_sharing: reviewed.then_some(choice.network_sharing),
+            network_sharing_explicit: reviewed && choice.network_sharing_explicit,
+            network_read_explicit: reviewed && choice.network_read_explicit,
         };
         self.state = ServeOverlayState::Issuing { request, choice };
         Some((request, issuance))

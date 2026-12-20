@@ -755,6 +755,10 @@ impl Window {
                 self.take_peers_answer(answer, tx);
                 return Vec::new();
             }
+            OwnAnswer::Pairing(answer) => {
+                self.handle_pairing_answer(answer);
+                return Vec::new();
+            }
             OwnAnswer::MarkedOnboarded { request_id, result } => {
                 self.onboarding_mark_answered(request_id, result);
                 return Vec::new();

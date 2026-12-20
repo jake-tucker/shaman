@@ -1132,6 +1132,7 @@ async fn mixed_releases_old_peer_v156_and_older_reporter_404_preserve_ordinary_w
                                             discovery_secret: None,
                                             serving_share: None,
                                             network_sharing: None,
+                                            server_retained_identity: false,
                                         })
                                         .unwrap(),
                                     )))
@@ -1765,6 +1766,7 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                 discovery_secret: None,
                                 serving_share: None,
                                 network_sharing: None,
+                                server_retained_identity: false,
                             })
                             .unwrap();
                             return Ok::<_, std::convert::Infallible>(mk_resp(
@@ -2181,6 +2183,7 @@ impl ScriptedMockReporter {
                                     discovery_secret: None,
                                     serving_share: None,
                                     network_sharing: None,
+                                    server_retained_identity: false,
                                 })
                                 .unwrap();
                                 return Ok(mk_resp(http::StatusCode::OK, body));

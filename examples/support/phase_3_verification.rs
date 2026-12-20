@@ -396,6 +396,8 @@ async fn endpoint(current: &Path, bin: &Path) -> Result<()> {
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     let prepare = routes.install(first)?;
     ensure!(matches!(

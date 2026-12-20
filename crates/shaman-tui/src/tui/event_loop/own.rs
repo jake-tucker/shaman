@@ -810,6 +810,9 @@ impl TuiClient {
             ApplicationTransition::PreviewInvite { request, invite } => {
                 spawn_invite_preview(managed.administration(), request, invite, pairing());
             }
+            ApplicationTransition::PrepareInvite { request, prepare } => {
+                spawn_invite_prepare(managed.administration(), request, prepare, pairing());
+            }
             ApplicationTransition::RedeemInvite {
                 request,
                 redemption,
@@ -962,6 +965,14 @@ pub(super) enum PairingResult {
     InvitePreviewFailed {
         request: crate::tui::ConnectRequest,
         invite: crate::protocol::InviteText,
+        error: String,
+    },
+    InvitePrepared {
+        request: crate::tui::ConnectRequest,
+        prepared: crate::protocol::PreparedInvite,
+    },
+    InvitePrepareFailed {
+        request: crate::tui::ConnectRequest,
         error: String,
     },
     RemoteRedeemed {
@@ -1326,6 +1337,24 @@ fn spawn_interactive_laptop_code(
             }
         };
         let _ = results.send(PairingResult::InteractiveLaptopCodeAnswered { owner_id, answer });
+    });
+}
+
+fn spawn_invite_prepare(
+    commands: Administration,
+    request: crate::tui::ConnectRequest,
+    prepare: crate::protocol::PrepareInviteRequest,
+    results: Answers<PairingResult>,
+) {
+    tokio::spawn(async move {
+        let result = match commands.prepare_invite(prepare).await {
+            Ok(prepared) => PairingResult::InvitePrepared { request, prepared },
+            Err(error) => PairingResult::InvitePrepareFailed {
+                request,
+                error: error.to_string(),
+            },
+        };
+        let _ = results.send(result);
     });
 }
 

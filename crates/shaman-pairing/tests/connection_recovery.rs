@@ -1426,6 +1426,8 @@ async fn real_enrollment_commit_lost_reply_never_replays_across_ways() {
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
 
     let err = unwrap_err(

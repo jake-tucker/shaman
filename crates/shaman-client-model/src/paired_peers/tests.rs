@@ -663,7 +663,14 @@ fn pairing_preparation_and_pair_back_reviews_name_side_to_update_without_version
     let legacy_review = PairBackOfferReview::of(&legacy_offer);
     assert!(!legacy_review.supports_review);
     assert!(!legacy_review.initial_local_share);
-    assert!(legacy_review.legacy_note.is_some());
+    let legacy_note = legacy_review
+        .legacy_note
+        .as_deref()
+        .expect("legacy offer includes update note");
+    assert!(legacy_note.contains("Update Mac"), "{legacy_note}");
+    assert!(!legacy_note.to_lowercase().contains("version"));
+    assert!(!legacy_note.to_lowercase().contains("floor"));
+    assert!(legacy_review.other_sharing_line.contains("update Mac"));
     assert!(
         !legacy_review
             .other_sharing_line

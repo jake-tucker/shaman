@@ -302,6 +302,8 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     let (a, leg) = join().await;
     let b = calling.install(leg).unwrap();

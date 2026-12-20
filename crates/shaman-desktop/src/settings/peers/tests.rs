@@ -911,3 +911,182 @@ fn named_sharing_scenes_render_review_warning_unsupported_and_refusal() {
         "private relationship must stay excluded from local preview: {eligible}"
     );
 }
+
+#[test]
+fn desktop_pairing_review_scenes_and_flows_cover_invite_prepare_cancel_and_offers() {
+    use crate::run::own::{OwnRequest, PairingRequest};
+    use crate::settings::pairing::{
+        INVITE_CREATE_KEY, INVITE_DISCLOSURE_KEY, INVITE_ELIGIBLE_KEY, INVITE_REVIEW_KEY,
+        INVITE_SHARE_TOGGLE_KEY, PREPARE_CANCEL_KEY, PREPARE_CANCEL_NOTE_KEY, PREPARE_COMMIT_KEY,
+        PREPARE_LOCAL_SHARE_KEY, PREPARE_OTHER_SHARE_KEY, PREPARE_PAIR_BACK_KEY,
+        PREPARE_PB_READ_KEY, PREPARE_PB_SHARE_KEY, PREPARE_READ_KEY, PREPARE_REVIEW_KEY, offer_key,
+    };
+    use crate::testing::{Opening, asked, pose, running};
+    use shaman_protocol::AnswerOfferRequest;
+
+    // 0. Programmatic entrypoints open invite creation review and issue PrepareInvite.
+    {
+        let mut rt = Opening::new().open().rt;
+        let mut asks = running(&mut rt);
+        rt.state
+            .open_pairing_invite_review(vec![shaman_protocol::Way::Direct(
+                "127.0.0.1:7777".parse().unwrap(),
+            )]);
+        assert!(rt.state.settings.pairing.invite_draft.is_some());
+        rt.state.begin_pairing_prepare(
+            shaman_protocol::InviteText("shaman-v2-sample".to_owned()),
+            shaman_protocol::InvitePreview {
+                hostname: "Studio".to_owned(),
+                fingerprint: "aa".repeat(32),
+                ways: vec![shaman_protocol::Way::Direct(
+                    "127.0.0.1:7777".parse().unwrap(),
+                )],
+                reaches_here: false,
+            },
+        );
+        let sent = asked(&mut asks);
+        assert!(
+            sent.iter().any(|ask| matches!(
+                ask,
+                crate::run::Ask::Own(OwnRequest::Pairing(PairingRequest::PrepareInvite { .. }))
+            )),
+            "expected PrepareInvite ask: {sent:?}"
+        );
+    }
+
+    // 1. Invite creation review: inline disclosure, eligible preview (excluding
+    //    private vault), toggling sharing, and issuing a reviewed invite.
+    let mut rt = Opening::new().open().rt;
+    let mut asks = running(&mut rt);
+    pose(&mut rt, "settings-pairing-invite-review");
+    assert!(find(&rt, INVITE_REVIEW_KEY).is_some());
+    assert!(text_of(&rt, INVITE_DISCLOSURE_KEY).contains("full identity fingerprints"));
+    let eligible = text_of(&rt, INVITE_ELIGIBLE_KEY);
+    assert!(
+        eligible.contains("this machine \u{2192} studio"),
+        "{eligible}"
+    );
+    assert!(!eligible.contains("vault"), "{eligible}");
+    press(&mut rt, INVITE_SHARE_TOGGLE_KEY);
+    press(&mut rt, INVITE_CREATE_KEY);
+    let sent = asked(&mut asks);
+    assert!(
+        sent.iter().any(|ask| matches!(
+            ask,
+            crate::run::Ask::Own(OwnRequest::Pairing(PairingRequest::IssueInvite { request, .. }))
+                if request.network_sharing_reviewed
+                    && request.network_sharing == Some(false)
+                    && request.network_sharing_explicit
+        )),
+        "expected reviewed IssueInvite with sharing toggled off: {sent:?}"
+    );
+
+    // 2. Prepare-before-commit review: cancel leaves zero RedeemInvite requests.
+    let mut rt = Opening::new().open().rt;
+    let mut asks = running(&mut rt);
+    pose(&mut rt, "settings-pairing-prepare-review");
+    assert!(find(&rt, PREPARE_REVIEW_KEY).is_some());
+    assert_eq!(text_of(&rt, PREPARE_READ_KEY), "Network read: allowed");
+    assert_eq!(
+        text_of(&rt, PREPARE_OTHER_SHARE_KEY),
+        "Studio\u{2019}s sharing choice: on"
+    );
+    assert!(text_of(&rt, PREPARE_CANCEL_NOTE_KEY).contains("unspent"));
+    press(&mut rt, PREPARE_CANCEL_KEY);
+    assert!(find(&rt, PREPARE_REVIEW_KEY).is_none());
+    let sent = asked(&mut asks);
+    assert!(
+        !sent.iter().any(|ask| matches!(
+            ask,
+            crate::run::Ask::Own(OwnRequest::Pairing(PairingRequest::RedeemInvite { .. }))
+        )),
+        "cancelling after prepare must not emit RedeemInvite: {sent:?}"
+    );
+
+    // 3. Prepare-before-commit review: toggle local sharing off, enable pair-back
+    //    with reverse network:read off and reverse sharing off, then commit.
+    let mut rt = Opening::new().open().rt;
+    let mut asks = running(&mut rt);
+    pose(&mut rt, "settings-pairing-prepare-review");
+    press(&mut rt, PREPARE_LOCAL_SHARE_KEY);
+    press(&mut rt, PREPARE_PAIR_BACK_KEY);
+    press(&mut rt, PREPARE_PB_READ_KEY);
+    press(&mut rt, PREPARE_PB_SHARE_KEY);
+    press(&mut rt, PREPARE_COMMIT_KEY);
+    let sent = asked(&mut asks);
+    assert!(
+        sent.iter().any(|ask| matches!(
+            ask,
+            crate::run::Ask::Own(OwnRequest::Pairing(PairingRequest::RedeemInvite { request, .. }))
+                if request.network_sharing == Some(false)
+                    && request.acked_serving_share == Some(true)
+                    && request.pair_back
+                    && request.pair_back_reviewed
+                    && request.pair_back_network_sharing == Some(false)
+                    && request
+                        .pair_back_grant
+                        .as_ref()
+                        .and_then(|g| g.grant())
+                        .is_some_and(|g| !g.reads_network())
+        )),
+        "expected reviewed RedeemInvite with independent reverse choices: {sent:?}"
+    );
+
+    // 4. Held reverse pair-back offer review (supported): toggle local sharing off and accept.
+    let mut rt = Opening::new().open().rt;
+    let mut asks = running(&mut rt);
+    let offer_id = uuid::Uuid::from_u128(0x1292_0001);
+    pose(&mut rt, "settings-pairing-offer-review");
+    assert_eq!(
+        text_of(&rt, &offer_key(offer_id, "read")),
+        "Network read: off"
+    );
+    assert_eq!(
+        text_of(&rt, &offer_key(offer_id, "other-share")),
+        "MacBook\u{2019}s sharing choice: on"
+    );
+    press(&mut rt, &offer_key(offer_id, "share-toggle"));
+    press(&mut rt, &offer_key(offer_id, "accept"));
+    let sent = asked(&mut asks);
+    assert!(
+        sent.iter().any(|ask| matches!(
+            ask,
+            crate::run::Ask::Own(OwnRequest::Pairing(PairingRequest::AnswerOffer {
+                id,
+                answer: AnswerOfferRequest::Accept {
+                    network_sharing: Some(false),
+                    ..
+                },
+                ..
+            })) if *id == offer_id
+        )),
+        "expected reviewed AnswerOffer::Accept with network_sharing=Some(false): {sent:?}"
+    );
+
+    // 5. Held legacy reverse pair-back offer: names side to update (no "version"/"floor")
+    //    and accepts with network_sharing=None (private).
+    let mut rt = Opening::new().open().rt;
+    let mut asks = running(&mut rt);
+    let legacy_id = uuid::Uuid::from_u128(0x1292_0002);
+    pose(&mut rt, "settings-pairing-offer-legacy");
+    let legacy_note = text_of(&rt, &offer_key(legacy_id, "legacy"));
+    assert!(legacy_note.contains("Update LegacyMac"), "{legacy_note}");
+    assert!(!legacy_note.to_lowercase().contains("version"));
+    assert!(!legacy_note.to_lowercase().contains("floor"));
+    press(&mut rt, &offer_key(legacy_id, "accept"));
+    let sent = asked(&mut asks);
+    assert!(
+        sent.iter().any(|ask| matches!(
+            ask,
+            crate::run::Ask::Own(OwnRequest::Pairing(PairingRequest::AnswerOffer {
+                id,
+                answer: AnswerOfferRequest::Accept {
+                    network_sharing: None,
+                    ..
+                },
+                ..
+            })) if *id == legacy_id
+        )),
+        "expected legacy AnswerOffer::Accept with network_sharing=None: {sent:?}"
+    );
+}

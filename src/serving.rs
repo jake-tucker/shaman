@@ -1423,6 +1423,7 @@ pub(super) struct InviteSharingPolicy {
 pub(crate) struct EnrollmentOutcome {
     pub(crate) grant: PeerGrant,
     pub(crate) serving_share: bool,
+    pub(crate) server_retained_identity: bool,
     pub(crate) committed_sharing: Option<shaman_pairing::PairingNetworkSharing>,
 }
 
@@ -3493,6 +3494,7 @@ impl ServingController {
                 self.protocol.version,
                 outcome.grant.into(),
                 Some(outcome.serving_share),
+                outcome.server_retained_identity,
             ),
             EnrollmentPhase::Commit => {
                 let secret = self
@@ -3504,6 +3506,7 @@ impl ServingController {
                     outcome.grant.into(),
                     secret,
                     Some(outcome.serving_share),
+                    outcome.server_retained_identity,
                     outcome.committed_sharing,
                 )
             }
@@ -4368,6 +4371,8 @@ impl ServingController {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
             pin,
             None,
@@ -4402,14 +4407,10 @@ impl ServingController {
             .filter(|_| !self.redeemer.holds_remote_of(pin))
             .map(|id| {
                 if supports_review
-                    && (request.offer_network_read.is_some()
-                        || request.offer_network_sharing.is_some())
+                    && let (Some(proposed_read), Some(peer_share)) =
+                        (request.offer_network_read, request.offer_network_sharing)
                 {
-                    StoredHeldOffer::taken_reviewed(
-                        id,
-                        request.offer_network_read,
-                        request.offer_network_sharing,
-                    )
+                    StoredHeldOffer::taken_reviewed(id, proposed_read, peer_share)
                 } else {
                     StoredHeldOffer::taken(id)
                 }
@@ -4455,11 +4456,18 @@ impl ServingController {
         let id = pin.to_hex();
         if matches!(request.phase, EnrollmentPhase::Prepare) {
             let held_before = self.peers.read().iter().find(|peer| peer.id == id).cloned();
-            let (effective_grant, effective_sharing) =
-                resolve_enrollment_policy(issued, held_before.as_ref(), request.protocol_version);
+            let server_retained_identity = held_before.is_some();
+            let (effective_grant, effective_sharing) = resolve_enrollment_policy(
+                issued,
+                held_before.as_ref(),
+                request.protocol_version,
+                request.network_sharing_reviewed,
+                request.retained_identity,
+            );
             return Ok(EnrollmentOutcome {
                 grant: effective_grant,
                 serving_share: effective_sharing.local_share,
+                server_retained_identity,
                 committed_sharing: None,
             });
         }
@@ -4468,73 +4476,82 @@ impl ServingController {
         let identity_details = peer_identity.as_ref().map(saved_identity_details);
         let now = SessionTimestamp::now();
         let serving_pin = self.current_serving_pin();
-        let ((paired, held_before, committed_grant, committed_sharing), changed) =
-            self.peers.change_coordinated(
-                None,
-                || Ok(()),
-                || {
-                    if let Some(serving_pin) = serving_pin {
-                        let _ = self
-                            .discovery_secret
-                            .secret_for_enrolled_peer(pin, serving_pin);
+        let (
+            (paired, held_before, server_retained_identity, committed_grant, committed_sharing),
+            changed,
+        ) = self.peers.change_coordinated(
+            None,
+            || Ok(()),
+            || {
+                if let Some(serving_pin) = serving_pin {
+                    let _ = self
+                        .discovery_secret
+                        .secret_for_enrolled_peer(pin, serving_pin);
+                }
+            },
+            |peers| {
+                let others = peers
+                    .iter()
+                    .filter(|peer| peer.id != id)
+                    .map(StoredPeer::name)
+                    .collect::<Vec<_>>();
+                let name = peer_name(
+                    request.hostname.as_deref(),
+                    &id,
+                    others.iter().map(String::as_str),
+                );
+                let held_before = peers.iter().find(|peer| peer.id == id).cloned();
+                let server_retained_identity = held_before.is_some();
+                let (grant, mut network_sharing) = resolve_enrollment_policy_parts(
+                    &issued_snapshot.0,
+                    issued_snapshot.1,
+                    held_before.as_ref(),
+                    request.protocol_version,
+                    request.network_sharing_reviewed,
+                    request.retained_identity,
+                );
+                if supports_review
+                    && request.network_sharing_reviewed
+                    && let Some(peer_share) = request.network_sharing
+                {
+                    let peer_seq =
+                        request
+                            .network_sharing_seq
+                            .unwrap_or(if peer_share { 1 } else { 0 });
+                    network_sharing.apply_remote_choice(peer_share, peer_seq);
+                    if request.acked_serving_share == Some(network_sharing.local_share) {
+                        network_sharing.apply_ack(network_sharing.local_seq);
                     }
-                },
-                |peers| {
-                    let others = peers
-                        .iter()
-                        .filter(|peer| peer.id != id)
-                        .map(StoredPeer::name)
-                        .collect::<Vec<_>>();
-                    let name = peer_name(
-                        request.hostname.as_deref(),
-                        &id,
-                        others.iter().map(String::as_str),
-                    );
-                    let held_before = peers.iter().find(|peer| peer.id == id).cloned();
-                    let (grant, mut network_sharing) = resolve_enrollment_policy_parts(
-                        &issued_snapshot.0,
-                        issued_snapshot.1,
-                        held_before.as_ref(),
-                        request.protocol_version,
-                    );
-                    if supports_review && let Some(peer_share) = request.network_sharing {
-                        let peer_seq =
-                            request
-                                .network_sharing_seq
-                                .unwrap_or(if peer_share { 1 } else { 0 });
-                        network_sharing.apply_remote_choice(peer_share, peer_seq);
-                        if request.acked_serving_share == Some(network_sharing.local_share) {
-                            network_sharing.apply_ack(network_sharing.local_seq);
-                        }
-                    }
-                    let committed_sharing = network_sharing.clone();
-                    let enrolled = StoredPeer {
-                        id: id.clone(),
-                        pin,
-                        name,
-                        offer,
-                        arrived_via_wsl,
-                        capabilities: grant.capabilities().to_vec(),
-                        posture_ceiling: grant.posture_ceiling(),
-                        paired_at: Some(now),
-                        last_seen_at: Some(now),
-                        identity: identity_details,
-                        network_sharing,
-                        grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
-                    };
-                    let paired = enrolled.listed(false, self.peers.is_connected(&id));
-                    match peers.iter_mut().find(|peer| peer.id == id) {
-                        Some(existing) => *existing = enrolled,
-                        None => peers.push(enrolled),
-                    }
-                    Ok((
-                        paired,
-                        held_before.map(|peer| peer.grant()),
-                        grant,
-                        committed_sharing,
-                    ))
-                },
-            )?;
+                }
+                let committed_sharing = network_sharing.clone();
+                let enrolled = StoredPeer {
+                    id: id.clone(),
+                    pin,
+                    name,
+                    offer,
+                    arrived_via_wsl,
+                    capabilities: grant.capabilities().to_vec(),
+                    posture_ceiling: grant.posture_ceiling(),
+                    paired_at: Some(now),
+                    last_seen_at: Some(now),
+                    identity: identity_details,
+                    network_sharing,
+                    grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
+                };
+                let paired = enrolled.listed(false, self.peers.is_connected(&id));
+                match peers.iter_mut().find(|peer| peer.id == id) {
+                    Some(existing) => *existing = enrolled,
+                    None => peers.push(enrolled),
+                }
+                Ok((
+                    paired,
+                    held_before.map(|peer| peer.grant()),
+                    server_retained_identity,
+                    grant,
+                    committed_sharing,
+                ))
+            },
+        )?;
         if changed {
             self.pair_back.offers_changed(&self.redeemer);
         }
@@ -4585,6 +4602,7 @@ impl ServingController {
         Ok(EnrollmentOutcome {
             grant: committed_grant,
             serving_share: committed_sharing.local_share,
+            server_retained_identity,
             committed_sharing: Some(shaman_pairing::PairingNetworkSharing::from_serving_state(
                 &committed_sharing,
             )),
@@ -4594,19 +4612,24 @@ impl ServingController {
 
 /// Resolves the actual effective [`PeerGrant`] and serving-side
 /// [`NetworkSharingState`] for an enrollment (`Prepare` or `Commit`),
-/// enforcing mixed-release privacy, unreviewed privacy, and the narrow
-/// retained-identity exception (including keeping paused peers from gaining
-/// network access from invite defaults; #1274, #1292).
+/// enforcing mixed-release privacy, explicit redeemer review (unreviewed
+/// creation stays private even on v162), and the narrow retained-identity
+/// exception in both one-sided and two-sided retained cases (including keeping
+/// paused peers from gaining network access from invite defaults; #1274, #1292).
 fn resolve_enrollment_policy(
     issued: &IssuedToken,
     held_before: Option<&StoredPeer>,
     peer_protocol_version: u32,
+    redeemer_reviewed: bool,
+    redeemer_retained_identity: bool,
 ) -> (PeerGrant, crate::protocol::NetworkSharingState) {
     resolve_enrollment_policy_parts(
         &issued.grant,
         issued.sharing,
         held_before,
         peer_protocol_version,
+        redeemer_reviewed,
+        redeemer_retained_identity,
     )
 }
 
@@ -4615,9 +4638,12 @@ fn resolve_enrollment_policy_parts(
     policy: InviteSharingPolicy,
     held_before: Option<&StoredPeer>,
     peer_protocol_version: u32,
+    redeemer_reviewed: bool,
+    redeemer_retained_identity: bool,
 ) -> (PeerGrant, crate::protocol::NetworkSharingState) {
     let supports_review = peer_protocol_version >= crate::protocol::PAIRING_SHARING_REVIEW_SINCE;
     let supports_sharing = peer_protocol_version >= crate::protocol::NETWORK_SHARING_SINCE;
+    let both_reviewed = supports_review && policy.reviewed && redeemer_reviewed;
 
     let effective_grant = if issued_grant.is_paused() {
         issued_grant.clone()
@@ -4632,7 +4658,7 @@ fn resolve_enrollment_policy_parts(
             let existing_reads = existing.grant().reads_network();
             if policy.network_read_explicit {
                 let desired = issued_grant.reads_network();
-                if desired && !existing_reads && !supports_review {
+                if desired && !existing_reads && !both_reviewed {
                     false
                 } else {
                     desired
@@ -4640,10 +4666,14 @@ fn resolve_enrollment_policy_parts(
             } else {
                 existing_reads
             }
-        } else if !supports_review {
-            false
+        } else if redeemer_retained_identity {
+            // One-sided retained identity on the redeeming side: missing server
+            // choice stays private unless explicitly changed in review.
+            policy.network_read_explicit && both_reviewed && issued_grant.reads_network()
         } else {
-            issued_grant.reads_network()
+            // Fresh pairing: require explicit review on BOTH sides so
+            // unreviewed redemptions stay private even on v162 (#1292).
+            both_reviewed && issued_grant.reads_network()
         };
         if allow_network_read {
             caps.push(PeerCapability::NetworkRead);
@@ -4654,7 +4684,7 @@ fn resolve_enrollment_policy_parts(
     let mut sharing = if let Some(existing) = held_before {
         if policy.network_sharing_explicit {
             let desired = policy.local_share.unwrap_or(false);
-            if desired && !existing.network_sharing.local_share && !supports_review {
+            if desired && !existing.network_sharing.local_share && !both_reviewed {
                 existing.network_sharing.retain_local_for_reenrollment()
             } else {
                 existing.network_sharing.for_reenrollment(Some(desired))
@@ -4662,7 +4692,16 @@ fn resolve_enrollment_policy_parts(
         } else {
             existing.network_sharing.retain_local_for_reenrollment()
         }
-    } else if policy.reviewed && supports_review {
+    } else if redeemer_retained_identity {
+        // One-sided retained identity on the redeeming side: missing server
+        // sharing choice stays private unless explicitly changed in review.
+        if policy.network_sharing_explicit && both_reviewed {
+            let desired = policy.local_share.unwrap_or(false);
+            crate::protocol::NetworkSharingState::default().for_reenrollment(Some(desired))
+        } else {
+            crate::protocol::NetworkSharingState::default()
+        }
+    } else if both_reviewed {
         let desired = policy.local_share.unwrap_or(false);
         crate::protocol::NetworkSharingState::default().for_reenrollment(Some(desired))
     } else {
@@ -8580,6 +8619,8 @@ mod tests {
                     acked_serving_share: None,
                     offer_network_read: None,
                     offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 },
                 pins[2],
                 None,
@@ -8646,6 +8687,8 @@ mod tests {
                         acked_serving_share: None,
                         offer_network_read: None,
                         offer_network_sharing: None,
+                        network_sharing_reviewed: false,
+                        retained_identity: false,
                     },
                     pin,
                     None,
@@ -11069,6 +11112,8 @@ mod tests {
                     acked_serving_share: None,
                     offer_network_read: None,
                     offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 },
                 peer_pin,
                 None,
@@ -11105,6 +11150,8 @@ mod tests {
                     acked_serving_share: None,
                     offer_network_read: None,
                     offer_network_sharing: None,
+                    network_sharing_reviewed: false,
+                    retained_identity: false,
                 },
                 peer_pin,
                 None,
@@ -11501,6 +11548,7 @@ mod tests {
                 EnrollmentOutcome {
                     grant: grant_reader,
                     serving_share: false,
+                    server_retained_identity: false,
                     committed_sharing: None,
                 },
             );

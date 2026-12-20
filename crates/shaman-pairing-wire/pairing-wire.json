@@ -6033,6 +6033,12 @@
           ],
           "format": "uuid"
         },
+        "network_sharing_reviewed": {
+          "type": "boolean"
+        },
+        "retained_identity": {
+          "type": "boolean"
+        },
         "network_sharing": {
           "type": [
             "boolean",
@@ -6112,6 +6118,9 @@
             "boolean",
             "null"
           ]
+        },
+        "server_retained_identity": {
+          "type": "boolean"
         },
         "network_sharing": {
           "anyOf": [

@@ -737,7 +737,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let area = centered_rect(
         main,
         main.width.saturating_sub(4).min(88),
-        main.height.saturating_sub(2).min(18),
+        main.height.saturating_sub(2).min(22),
     );
     if (state.identity_step.is_open_for(RequestingOverlay::Pair)
         || state.identity_step.is_open_for(RequestingOverlay::Connect))
@@ -1006,6 +1006,73 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 theme.text.primary
             },
         ));
+        if let Some(prepared) = details.prepared {
+            let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
+                prepared,
+                details.name,
+            );
+            let share_mark = if details.network_sharing { "x" } else { " " };
+            if details.error.is_some() {
+                lines.extend(wrapped_lines(
+                    &format!("{} · [{share_mark}] Share (s)", review.proposed_read_access),
+                    content_width,
+                    theme.text.primary,
+                ));
+            } else {
+                let local_line = if review.supports_review {
+                    format!(
+                        "[{share_mark}] {} (s to toggle)",
+                        review.local_sharing_label
+                    )
+                } else {
+                    format!("[ ] {}", review.local_sharing_label)
+                };
+                lines.extend(wrapped_lines(
+                    &format!(
+                        "{} · {}",
+                        review.proposed_read_access, review.other_sharing_line
+                    ),
+                    content_width,
+                    theme.text.primary,
+                ));
+                lines.extend(wrapped_lines(
+                    &local_line,
+                    content_width,
+                    theme.text.primary,
+                ));
+                if let Some(retained) = &review.retained_note {
+                    lines.extend(wrapped_lines(
+                        retained,
+                        content_width,
+                        theme.feedback.warning,
+                    ));
+                }
+                lines.extend(wrapped_lines(
+                    review.cancellation_note,
+                    content_width,
+                    theme.text.subdued,
+                ));
+            }
+            if details.pair_back.chosen() && review.supports_review {
+                let pb_read = if details.pair_back_network_read {
+                    "x"
+                } else {
+                    " "
+                };
+                let pb_share = if details.pair_back_network_sharing {
+                    "x"
+                } else {
+                    " "
+                };
+                lines.extend(wrapped_lines(
+                    &format!(
+                        "Reverse offer: [{pb_read}] Read network observations (r) · [{pb_share}] Share connection details (p)"
+                    ),
+                    content_width,
+                    theme.text.primary,
+                ));
+            }
+        }
         lines.push(Line::styled("Address priority", theme.text.subdued));
         // Why the redemption was refused — or what has changed since — and
         // the keys are laid out first, wrapped whole, so the ways are given
@@ -1120,6 +1187,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     }
     if let Some(accepting) = overlay.accepting() {
         let (offer, name, error) = (accepting.offer(), accepting.name(), accepting.error());
+        let review = accepting.review();
         let content_width = area.width.saturating_sub(2);
         let mut lines = vec![Line::styled(
             format!(
@@ -1139,13 +1207,47 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             content_width,
             theme.text.subdued,
         ));
+        lines.extend(wrapped_lines(
+            &format!(
+                "{} · {}",
+                review.proposed_read_access, review.other_sharing_line
+            ),
+            content_width,
+            theme.text.primary,
+        ));
+        if let Some(legacy_note) = &review.legacy_note {
+            lines.extend(wrapped_lines(
+                legacy_note,
+                content_width,
+                theme.feedback.warning,
+            ));
+        } else {
+            let share_mark = if accepting.network_sharing() {
+                "x"
+            } else {
+                " "
+            };
+            lines.extend(wrapped_lines(
+                &format!(
+                    "[{share_mark}] {} (Tab to toggle)",
+                    review.local_sharing_label
+                ),
+                content_width,
+                theme.text.primary,
+            ));
+        }
         lines.push(Line::styled("Remote name", theme.text.subdued));
         lines.push(Line::styled(format!("> {name}"), theme.selection.focused));
         if let Some(error) = error {
             lines.extend(wrapped_lines(error, content_width, theme.feedback.error));
         }
+        let accept_keys = if review.supports_review {
+            "Tab toggle sharing · Enter accept · Esc back"
+        } else {
+            "Enter accept · Esc back"
+        };
         lines.extend(wrapped_lines(
-            "Enter accept · Esc back",
+            accept_keys,
             content_width,
             theme.text.subdued,
         ));
@@ -2344,7 +2446,7 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         let area = area(26);
         return draw(area, VIEW, serve::peers_lines(state, area, theme));
     };
-    let area = area(18);
+    let area = area(26);
 
     // A software-backed identity key is said first, whatever else `/serve`
     // shows, and quiet where the key is hardware-backed.
@@ -2693,6 +2795,7 @@ fn serve_picker_lines(
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let overlay = &state.serve_overlay;
+    overlay.forget_disclosure_frame();
     let content_width = area.width.saturating_sub(2);
     let height = usize::from(area.height.saturating_sub(2));
     // The listener and the Relays as the Server last pictured them, so the
@@ -2734,11 +2837,37 @@ fn serve_picker_lines(
             wrapped_lines(no_way, content_width, theme.feedback.error)
         });
     let turned_on = serve::turned_on_lines(state, content_width, theme);
-    let access = wrapped_lines(
+    let mut access = wrapped_lines(
         &format!("Whoever redeems it gets: {}", grant.summary()),
         content_width,
         theme.text.primary,
     );
+    let sharing_review = shaman_client_model::paired_peers::InviteCreationSharingReview::of(
+        grant.reads_network(),
+        state.model.peers(),
+        state.connect_overlay.remotes(),
+    );
+    let share_mark = if overlay.network_sharing().unwrap_or(false) {
+        "x"
+    } else {
+        " "
+    };
+    access.extend(wrapped_lines(
+        &format!(
+            "[{share_mark}] {} (s to toggle)",
+            sharing_review.share_toggle_label
+        ),
+        content_width,
+        theme.text.primary,
+    ));
+    if let Some(eligible) = &sharing_review.eligible_relationships_summary {
+        access.extend(wrapped_lines(eligible, content_width, theme.text.primary));
+    }
+    access.extend(wrapped_lines(
+        sharing_review.disclosure,
+        content_width,
+        theme.text.subdued,
+    ));
     let no_relay = overlay.no_relay(ways).map_or_else(Vec::new, |no_relay| {
         wrapped_lines(no_relay, content_width, theme.text.subdued)
     });
@@ -2843,6 +2972,9 @@ fn serve_picker_lines(
         }
     }
 
+    if layout.grant {
+        overlay.drew_disclosure();
+    }
     if statement > 0 {
         // The row the key acts on is never left out of the window, however it
         // came to stand there.

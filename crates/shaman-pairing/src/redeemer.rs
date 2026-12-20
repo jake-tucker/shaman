@@ -4069,11 +4069,14 @@ impl Redeemer {
         };
         let staged_ways = reorder_staged_ways_to_match(&raw_staged, &ways);
         let identity = self.identity.material().await?;
+        let existing = self.network_sharing_for_pin(invite.server_pin);
         let prepare = EnrollmentRequest {
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
+            network_sharing_reviewed: true,
+            retained_identity: existing.is_some(),
             network_sharing: None,
             network_sharing_seq: None,
             acked_serving_share: None,
@@ -4096,10 +4099,10 @@ impl Redeemer {
             return Err(Behind::Server.pairing_refused());
         }
         let supports_review = enrolled.protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
-        let existing = self.network_sharing_for_pin(invite.server_pin);
-        let retained_identity = existing.is_some();
+        let retained_identity = existing.is_some() || enrolled.server_retained_identity;
         let existing_local_share = existing.as_ref().map(|state| state.local_share);
-        let initial_local_share = existing_local_share.unwrap_or(supports_review);
+        let initial_local_share =
+            existing_local_share.unwrap_or(supports_review && !retained_identity);
         let grant = enrolled
             .grant
             .grant_spoken_at(enrolled.protocol_version)
@@ -4181,7 +4184,7 @@ impl Redeemer {
             validate_remote_name(name)?;
             self.ensure_remote_name_free(name, replaced)?;
         }
-        let offer = request
+        let mut offer = request
             .pair_back
             .then(|| {
                 self.new_offer(invite.server_pin, &ways).map(|mut offer| {
@@ -4204,11 +4207,18 @@ impl Redeemer {
         // redemption rather than leaving a record made under it.
         let epoch = self.identity_epoch.load(Ordering::Acquire);
         let identity = self.identity.material().await?;
+        let reviewed_sharing = redemption
+            .reviewed_network_sharing
+            .or(request.network_sharing);
+        let redeemer_reviewed = reviewed_sharing.is_some();
+        let existing_sharing = self.network_sharing_for_pin(invite.server_pin);
         let prepare = EnrollmentRequest {
             protocol_version: self.protocol.version,
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
+            network_sharing_reviewed: redeemer_reviewed,
+            retained_identity: existing_sharing.is_some(),
             network_sharing: None,
             network_sharing_seq: None,
             acked_serving_share: None,
@@ -4231,18 +4241,24 @@ impl Redeemer {
             return Err(Behind::Server.pairing_refused());
         }
         let supports_review = enrolled.protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
+        // Legacy server (< 162) cannot present reverse pair-back review; clamp
+        // the persisted made offer to unreviewed/private so it never activates
+        // defaults when the server later upgrades (#1292).
+        if let Some(made_offer) = offer.as_mut()
+            && !supports_review
+        {
+            made_offer.grant = None;
+            made_offer.network_sharing = None;
+            made_offer.reviewed = false;
+        }
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
-        let reviewed_sharing = redemption
-            .reviewed_network_sharing
-            .or(request.network_sharing);
         let acked_serving_share = redemption
             .acked_serving_share
             .or(request.acked_serving_share)
             .or(enrolled.serving_share);
-        let existing_sharing = self.network_sharing_for_pin(invite.server_pin);
         let network_sharing = apply_redemption_sharing(
             existing_sharing.clone(),
             reviewed_sharing,
@@ -4253,7 +4269,7 @@ impl Redeemer {
         let commit_acked_serving_share = supports_review
             .then_some(acked_serving_share)
             .flatten()
-            .filter(|_| reviewed_sharing.is_some());
+            .filter(|_| redeemer_reviewed);
         let (offer_network_read, offer_network_sharing) = match offer.as_ref() {
             Some(offer) if offer.reviewed && supports_review => (
                 Some(
@@ -4301,8 +4317,10 @@ impl Redeemer {
             phase: EnrollmentPhase::Commit,
             hostname: Some(redemption.peer_name.unwrap_or_else(machine_hostname)),
             offer: offer_id,
-            network_sharing: commit_share.filter(|_| reviewed_sharing.is_some()),
-            network_sharing_seq: commit_share_seq.filter(|_| reviewed_sharing.is_some()),
+            network_sharing_reviewed: redeemer_reviewed,
+            retained_identity: existing_sharing.is_some(),
+            network_sharing: commit_share.filter(|_| redeemer_reviewed),
+            network_sharing_seq: commit_share_seq.filter(|_| redeemer_reviewed),
             acked_serving_share: commit_acked_serving_share,
             offer_network_read,
             offer_network_sharing,
@@ -8836,6 +8854,8 @@ mod tests {
                 acked_serving_share: None,
                 offer_network_read: None,
                 offer_network_sharing: None,
+                network_sharing_reviewed: false,
+                retained_identity: false,
             },
         )
         .await;

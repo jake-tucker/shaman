@@ -13,9 +13,10 @@ use shaman_client_model::{
 };
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
-    AcpChannel, LocalConnectivityHeartbeat, LocalConnectivitySnapshot, ManualAcpProvider,
-    ManualAcpProviderSaved, ProviderId, ProviderInventory, RegistryCatalog, RegistryInstall,
-    RegistryInstallRequest, RegistryUpdate, RemoteConnectionDetailRequest,
+    AcpChannel, AnswerOfferRequest, IssueInviteRequest, IssuedInvite, LocalConnectivityHeartbeat,
+    LocalConnectivitySnapshot, ManualAcpProvider, ManualAcpProviderSaved, PrepareInviteRequest,
+    PreparedInvite, ProviderId, ProviderInventory, RedeemInviteRequest, RegistryCatalog,
+    RegistryInstall, RegistryInstallRequest, RegistryUpdate, Remote, RemoteConnectionDetailRequest,
     RemoteConnectionDetailResponse, RemoteConnectionDetailStatus, RemoteConnectivitySnapshot,
     RemoteHealth, RemoteNetworkTopologySnapshot, ServingStanding, SessionError, UpdatePeerRequest,
 };
@@ -29,6 +30,7 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 pub enum OwnRequest {
     Providers(ProvidersRequest),
     Peers(PeersRequest),
+    Pairing(PairingRequest),
     /// `PUT /v1/onboarded`: marks this machine's own Server onboarded after finishing or skipping Onboarding.
     MarkOnboarded {
         request_id: u64,
@@ -94,6 +96,7 @@ pub enum PassiveStandingUpdate {
 pub enum OwnAnswer {
     Providers(ProvidersAnswer),
     Peers(PeersAnswer),
+    Pairing(PairingAnswer),
     MarkedOnboarded {
         request_id: u64,
         result: Result<(), ProviderFailure>,
@@ -150,6 +153,51 @@ pub enum OwnAnswer {
     RemoteConnectionDetailsLoaded {
         request_id: u64,
         response: RemoteConnectionDetailResponse,
+    },
+}
+
+/// Pairing review and reverse pair-back offer requests issued from desktop
+/// Settings -> Orchestration (#1274, #1292).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PairingRequest {
+    IssueInvite {
+        request_id: u64,
+        request: IssueInviteRequest,
+    },
+    PrepareInvite {
+        request_id: u64,
+        request: PrepareInviteRequest,
+    },
+    RedeemInvite {
+        request_id: u64,
+        request: RedeemInviteRequest,
+    },
+    AnswerOffer {
+        request_id: u64,
+        id: uuid::Uuid,
+        answer: AnswerOfferRequest,
+    },
+}
+
+/// Answers to [`PairingRequest`]s from this machine's Server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PairingAnswer {
+    InviteIssued {
+        request_id: u64,
+        result: Result<IssuedInvite, ProviderFailure>,
+    },
+    InvitePrepared {
+        request_id: u64,
+        result: Result<PreparedInvite, ProviderFailure>,
+    },
+    InviteRedeemed {
+        request_id: u64,
+        result: Result<Remote, ProviderFailure>,
+    },
+    OfferAnswered {
+        request_id: u64,
+        id: uuid::Uuid,
+        result: Result<(), ProviderFailure>,
     },
 }
 
@@ -482,6 +530,47 @@ pub(crate) fn carry_out(
                     },
                 };
                 let _ = answers.send(OwnAnswer::Peers(answer));
+            }
+            OwnRequest::Pairing(request) => {
+                let answer = match request {
+                    PairingRequest::IssueInvite {
+                        request_id,
+                        request,
+                    } => PairingAnswer::InviteIssued {
+                        request_id,
+                        result: administration.issue_invite(request).await.map_err(failure),
+                    },
+                    PairingRequest::PrepareInvite {
+                        request_id,
+                        request,
+                    } => PairingAnswer::InvitePrepared {
+                        request_id,
+                        result: administration
+                            .prepare_invite(request)
+                            .await
+                            .map_err(failure),
+                    },
+                    PairingRequest::RedeemInvite {
+                        request_id,
+                        request,
+                    } => PairingAnswer::InviteRedeemed {
+                        request_id,
+                        result: administration.redeem_invite(request).await.map_err(failure),
+                    },
+                    PairingRequest::AnswerOffer {
+                        request_id,
+                        id,
+                        answer,
+                    } => PairingAnswer::OfferAnswered {
+                        request_id,
+                        id,
+                        result: administration
+                            .answer_offer(id, answer)
+                            .await
+                            .map_err(failure),
+                    },
+                };
+                let _ = answers.send(OwnAnswer::Pairing(answer));
             }
             OwnRequest::Providers(request) => {
                 let answer = match request {

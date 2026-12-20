@@ -587,6 +587,16 @@ pub struct EnrollmentRequest {
     /// (ADR-0066).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<Uuid>,
+    /// Whether the redeeming side is presenting an interactive network sharing
+    /// review flow (`true` on reviewed `Prepare` and reviewed `Commit`; `false`
+    /// for unreviewed CLI, unattended, or legacy redemptions; ADR-0078, #1292).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_sharing_reviewed: bool,
+    /// Whether the redeeming side already retains a non-revoked Remote for
+    /// this Serving Server's identity, so one-sided retained identity keeps
+    /// missing choices private rather than applying fresh defaults (#1292).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_identity: bool,
     /// Redeeming side's reviewed local network sharing choice, sent ONLY on
     /// `Commit` when reviewed against a supporting server (`>= 162`; ADR-0078,
     /// #1274, #1292). Always omitted on `Prepare`.
@@ -644,6 +654,11 @@ pub struct EnrollmentResponse {
     /// #1274, #1292). `None` from older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving_share: Option<bool>,
+    /// Whether the Serving Server already retains a Peer record for the
+    /// redeeming identity, so one-sided retained identity keeps missing client
+    /// choices private rather than applying fresh defaults (#1292).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_retained_identity: bool,
     /// Serving Server's committed per-pairing network sharing snapshot, sent
     /// ONLY on `Commit` (`>= 162`; #1274, #1292). Always omitted on `Prepare`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,16 +669,17 @@ impl EnrollmentResponse {
     /// Builds a `Prepare` response, which NEVER carries a discovery secret or
     /// committed sharing snapshot.
     pub fn prepare(hostname: String, protocol_version: u32, grant: StatedGrant) -> Self {
-        Self::prepare_with_sharing(hostname, protocol_version, grant, None)
+        Self::prepare_with_sharing(hostname, protocol_version, grant, None, false)
     }
 
     /// Builds a `Prepare` response carrying the Serving Server's proposed
-    /// `serving_share` choice.
+    /// `serving_share` choice and whether the server already retains this peer.
     pub fn prepare_with_sharing(
         hostname: String,
         protocol_version: u32,
         grant: StatedGrant,
         serving_share: Option<bool>,
+        server_retained_identity: bool,
     ) -> Self {
         Self {
             hostname,
@@ -671,6 +687,7 @@ impl EnrollmentResponse {
             grant,
             discovery_secret: None,
             serving_share,
+            server_retained_identity,
             network_sharing: None,
         }
     }
@@ -688,18 +705,20 @@ impl EnrollmentResponse {
             grant,
             discovery_secret,
             None,
+            false,
             None,
         )
     }
 
     /// Builds a `Commit` response carrying `discovery_secret`, `serving_share`,
-    /// and the committed `network_sharing` snapshot.
+    /// `server_retained_identity`, and the committed `network_sharing` snapshot.
     pub fn commit_with_sharing(
         hostname: String,
         protocol_version: u32,
         grant: StatedGrant,
         discovery_secret: Option<discovery::DiscoverySecret>,
         serving_share: Option<bool>,
+        server_retained_identity: bool,
         network_sharing: Option<PairingNetworkSharing>,
     ) -> Self {
         Self {
@@ -708,6 +727,7 @@ impl EnrollmentResponse {
             grant,
             discovery_secret,
             serving_share,
+            server_retained_identity,
             network_sharing,
         }
     }
@@ -724,6 +744,7 @@ impl std::fmt::Debug for EnrollmentResponse {
                 &self.discovery_secret.as_ref().map(|_| "[redacted]"),
             )
             .field("serving_share", &self.serving_share)
+            .field("server_retained_identity", &self.server_retained_identity)
             .field("network_sharing", &self.network_sharing)
             .finish()
     }

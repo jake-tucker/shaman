@@ -303,10 +303,13 @@ impl PairBackChoice {
     }
 }
 
-/// An offer the Server holds being accepted, its Remote being named.
+/// An offer the Server holds being accepted, its Remote being named and its
+/// reverse network-sharing choice reviewed (#1274, #1292).
 #[derive(Clone, Debug)]
 pub(super) struct Accepting {
     offer: HeldOffer,
+    review: shaman_client_model::paired_peers::PairBackOfferReview,
+    network_sharing: bool,
     name: String,
     error: Option<String>,
     /// Whether the Server has been asked, and has yet to answer.
@@ -319,12 +322,20 @@ impl Accepting {
     /// Begins on `offer`, its row at `selected`, under the name it stands
     /// accepted by or is offered under, for the reader to change.
     pub(super) fn of(offer: HeldOffer, selected: usize) -> Self {
+        let review = shaman_client_model::paired_peers::PairBackOfferReview::of(&offer);
+        let network_sharing = offer
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.network_sharing)
+            .unwrap_or(review.initial_local_share);
         let name = offer
             .answer
             .as_ref()
             .map_or_else(|| offer.offered_name.clone(), |answer| answer.name.clone());
         Self {
             offer,
+            review,
+            network_sharing,
             name,
             error: None,
             asked: false,
@@ -334,6 +345,22 @@ impl Accepting {
 
     pub(super) fn offer(&self) -> &HeldOffer {
         &self.offer
+    }
+
+    pub(super) fn review(&self) -> &shaman_client_model::paired_peers::PairBackOfferReview {
+        &self.review
+    }
+
+    pub(super) fn network_sharing(&self) -> bool {
+        self.network_sharing
+    }
+
+    pub(super) fn toggle_network_sharing(&mut self) -> bool {
+        if !self.review.supports_review || self.asked {
+            return false;
+        }
+        self.network_sharing = !self.network_sharing;
+        true
     }
 
     pub(super) fn name(&self) -> &str {
@@ -364,8 +391,9 @@ impl Accepting {
     }
 
     /// Asks for it to be accepted under the name typed, where that can name a
-    /// Remote among those `known`.
-    pub(super) fn ask(&mut self, known: &[String]) -> Option<(uuid::Uuid, String)> {
+    /// Remote among those `known`, carrying this machine's reviewed reverse
+    /// sharing choice (`None` for legacy offers, which stay private).
+    pub(super) fn ask(&mut self, known: &[String]) -> Option<(uuid::Uuid, String, Option<bool>)> {
         if self.asked {
             return None;
         }
@@ -379,7 +407,11 @@ impl Accepting {
             return None;
         }
         self.asked = true;
-        Some((self.offer.id, name))
+        Some((
+            self.offer.id,
+            name,
+            self.review.supports_review.then_some(self.network_sharing),
+        ))
     }
 
     /// Takes that the Server refused it for `error`, with the name to change.

@@ -3467,6 +3467,7 @@ mod tests {
             discovery_secret: Some(secret.clone()),
             serving_share: None,
             network_sharing: None,
+            server_retained_identity: false,
         };
         assert_eq!(
             core.inner.redeemer.apply_staged_commit_discovery(
@@ -3924,6 +3925,7 @@ mod tests {
             discovery_secret: Some(secret.clone()),
             serving_share: None,
             network_sharing: None,
+            server_retained_identity: false,
         };
         assert_eq!(
             core.inner.redeemer.apply_staged_commit_discovery(

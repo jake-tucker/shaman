@@ -598,6 +598,8 @@ pub async fn dial_enroll_prepare_direct(
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     send_enrollment_phase_direct(addr, invite, signer, protocol, &req).await
 }
@@ -621,6 +623,8 @@ pub async fn dial_enroll_commit_direct(
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     send_enrollment_phase_direct(addr, invite, signer, protocol, &req).await
 }
@@ -705,6 +709,8 @@ pub async fn dial_enroll_prepare_carried(
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     send_enrollment_phase_carried(
         dialer,
@@ -743,6 +749,8 @@ pub async fn dial_enroll_commit_carried(
         acked_serving_share: None,
         offer_network_read: None,
         offer_network_sharing: None,
+        network_sharing_reviewed: false,
+        retained_identity: false,
     };
     send_enrollment_phase_carried(
         dialer,

@@ -449,8 +449,10 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     );
     assert_says(&invite_app, "Enter confirm");
 
-    // Esc cancels without granting network:read on the invite.
+    // Esc cancels without granting network:read on the invite; render the picker
+    // so the inline disclosure is shown before issuing.
     press_each(&mut invite_app, [KeyCode::Esc]);
+    assert!(said(&invite_app, (140, 40)).contains("[x] Share connection details (s to toggle)"));
     let ApplicationTransition::IssueInvite { issuance, .. } =
         press(&mut invite_app, KeyCode::Enter)
     else {
@@ -463,7 +465,29 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     assert!(issuance.network_sharing_reviewed);
     assert_eq!(issuance.network_sharing, Some(true));
 
-    // Fresh default invite without edits starts with Operate + network:read + sharing on.
+    // Fresh default invite: after rendering inline disclosure + local eligible
+    // relationships preview, pressing `s` toggles sharing off explicitly;
+    // without rendering disclosure, issuing stays unreviewed/private.
+    let mut unshown_app = self::application(true, Vec::new());
+    let request = begin_invite(&mut unshown_app);
+    deliver_listener(&mut unshown_app, open_at(7777));
+    unshown_app
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![way.clone()],
+            addresses_unavailable: None,
+        })
+        .expect("load the ways");
+    let ApplicationTransition::IssueInvite { issuance, .. } =
+        press(&mut unshown_app, KeyCode::Enter)
+    else {
+        panic!("Enter issues unreviewed private invite when disclosure was never shown");
+    };
+    assert!(!issuance.network_sharing_reviewed);
+    assert_eq!(issuance.network_sharing, None);
+    assert!(!issuance.grant.grant().unwrap().reads_network());
+
     let mut confirmed_app = self::application(true, Vec::new());
     let request = begin_invite(&mut confirmed_app);
     deliver_listener(&mut confirmed_app, open_at(7777));
@@ -475,13 +499,20 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
             addresses_unavailable: None,
         })
         .expect("load the ways");
+    let picker_text = said(&confirmed_app, (140, 40));
+    assert!(picker_text.contains("[x] Share connection details (s to toggle)"));
+    assert!(picker_text.contains("Relationships this machine may currently report:"));
+    assert!(picker_text.contains("full identity fingerprints"));
+    press_each(&mut confirmed_app, [KeyCode::Char('s')]);
+    assert!(said(&confirmed_app, (140, 40)).contains("[ ] Share connection details (s to toggle)"));
     let ApplicationTransition::IssueInvite { issuance, .. } =
         press(&mut confirmed_app, KeyCode::Enter)
     else {
-        panic!("Enter issues the default reviewed invite");
+        panic!("Enter issues the reviewed invite after toggling sharing");
     };
     assert!(issuance.network_sharing_reviewed);
-    assert_eq!(issuance.network_sharing, Some(true));
+    assert_eq!(issuance.network_sharing, Some(false));
+    assert!(issuance.network_sharing_explicit);
     assert!(issuance.grant.grant().unwrap().reads_network());
 }
 

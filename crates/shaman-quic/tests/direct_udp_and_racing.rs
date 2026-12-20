@@ -405,6 +405,8 @@ impl RealServerHarness {
             acked_serving_share: None,
             offer_network_read: None,
             offer_network_sharing: None,
+            network_sharing_reviewed: false,
+            retained_identity: false,
         })
         .unwrap();
         let resp = carrier
