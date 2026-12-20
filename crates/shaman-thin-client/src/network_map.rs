@@ -22,7 +22,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use shaman_client_model::{
@@ -56,6 +56,12 @@ use crate::network_map_remote::{
 
 /// Stable node identifier for this iPhone at the centre of the map.
 pub const THIS_IPHONE_NODE_ID: &str = "this-iphone";
+
+/// Minimum interval between routine measurement-only network map updates while
+/// Low Data Mode (`NWPath.isConstrained`) is active (`#1251`, `#1304`).
+/// Topology changes, handoffs, replacements, withdrawals, and coverage updates
+/// are always delivered immediately without throttling.
+pub const DEFAULT_LOW_DATA_MEASUREMENT_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Maximum ended connections retained in memory per paired server so ended
 /// connections stay inspectable alongside replacements without unbounded
@@ -225,6 +231,7 @@ pub struct NetworkMapWords {
     pub remote_interfaces_heading: String,
     pub loading_details_label: String,
     pub remote_details_heading: String,
+    pub selection_removed_announcement: String,
 }
 
 /// Returns the core-owned words for the iPhone network map.
@@ -287,6 +294,8 @@ pub fn network_map_words() -> NetworkMapWords {
         remote_interfaces_heading: "Observed interfaces".to_owned(),
         loading_details_label: "Loading network details…".to_owned(),
         remote_details_heading: REMOTE_DETAILS_HEADING.to_owned(),
+        selection_removed_announcement: "Selection no longer available. Returned to This iPhone."
+            .to_owned(),
     }
 }
 
@@ -420,6 +429,8 @@ pub struct NetworkMapSnapshot {
     pub revision: u64,
     pub freshness: NetworkMapFreshness,
     pub freshness_banner: Option<String>,
+    pub low_data_mode: bool,
+    pub low_data_banner: Option<String>,
     pub discovery_standing: NetworkMapDiscoveryStanding,
     pub discovery_banner: Option<NetworkMapDiscoveryBanner>,
     pub discovery_groups: Vec<NetworkMapDiscoveryGroup>,
@@ -639,6 +650,13 @@ impl NetworkMapProjectorHandle {
         std::sync::Arc::new(Self {
             projector: Mutex::new(NetworkMapProjector::new()),
         })
+    }
+
+    pub fn set_low_data_mode(&self, enabled: bool) {
+        self.projector
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .set_low_data_mode(enabled);
     }
 
     pub fn project(
@@ -1005,6 +1023,7 @@ pub(crate) struct NetworkMapProjector {
     last_live_by_fp: HashMap<String, Vec<LiveConnectionRecord>>,
     last_discovery_groups: Vec<RetainedDiscoveryGroup>,
     last_remote_snapshot: RemoteNetworkTopologySnapshot,
+    low_data_mode: bool,
 }
 
 impl NetworkMapProjector {
@@ -1020,7 +1039,16 @@ impl NetworkMapProjector {
             last_live_by_fp: HashMap::new(),
             last_discovery_groups: Vec::new(),
             last_remote_snapshot: RemoteNetworkTopologySnapshot::default(),
+            low_data_mode: false,
         }
+    }
+
+    pub(crate) fn set_low_data_mode(&mut self, enabled: bool) {
+        self.low_data_mode = enabled;
+    }
+
+    pub(crate) fn is_low_data_mode(&self) -> bool {
+        self.low_data_mode
     }
 
     pub(crate) fn invalidate_measurements(&mut self) {
@@ -1632,10 +1660,16 @@ impl NetworkMapProjector {
             ),
         };
 
+        let low_data_banner = self.low_data_mode.then(|| {
+            "Low Data Mode · Routine measurements reduced; details load on demand.".to_owned()
+        });
+
         NetworkMapSnapshot {
             revision: self.revision,
             freshness,
             freshness_banner,
+            low_data_mode: self.low_data_mode,
+            low_data_banner,
             discovery_standing: effective_discovery_standing,
             discovery_banner,
             discovery_groups,
@@ -2434,10 +2468,95 @@ struct TrackerInner {
     /// Minimum `Redeemer::connectivity_changes()` sequence required to clear
     /// `Refreshing` back to `Fresh` after a wake or genuine foreground return.
     awaiting_connectivity_seq_after: Option<u64>,
+    low_data_measurement_min_interval: Duration,
+    last_routine_measurement_publish: Option<Instant>,
+}
+
+/// Returns `true` when `next` differs from `prev` ONLY in routine measurement
+/// readings (latency, packet loss, traffic rates, or validation ages) and
+/// carries no topology, standing, handoff, replacement, coverage, freshness,
+/// Low Data Mode, discovery, or withdrawal change.
+///
+/// While Low Data Mode (`NWPath.isConstrained`) is active, routine
+/// measurement-only snapshots are throttled to reduce churn, while topology
+/// changes, handoffs, replacements, coverage updates, and withdrawals are
+/// always published immediately (`#1251`, `#1304`).
+pub(crate) fn is_routine_measurement_only_change(
+    prev: &NetworkMapSnapshot,
+    next: &NetworkMapSnapshot,
+) -> bool {
+    if prev.freshness != next.freshness
+        || prev.low_data_mode != next.low_data_mode
+        || prev.discovery_standing != next.discovery_standing
+        || prev.discovery_banner != next.discovery_banner
+        || prev.coverage_summary != next.coverage_summary
+        || prev.coverage != next.coverage
+        || prev.remote_machines != next.remote_machines
+        || prev.remote_relationships != next.remote_relationships
+        || prev.live_remote_detail_target_ids != next.live_remote_detail_target_ids
+    {
+        return false;
+    }
+
+    if prev.discovery_groups.len() != next.discovery_groups.len() {
+        return false;
+    }
+    for (pg, ng) in prev.discovery_groups.iter().zip(&next.discovery_groups) {
+        if pg.id != ng.id
+            || pg.title != ng.title
+            || pg.member_ids != ng.member_ids
+            || pg.members.len() != ng.members.len()
+        {
+            return false;
+        }
+        for (pm, nm) in pg.members.iter().zip(&ng.members) {
+            if pm.server_id != nm.server_id || pm.uses_relay != nm.uses_relay {
+                return false;
+            }
+        }
+    }
+
+    if prev.servers.len() != next.servers.len() {
+        return false;
+    }
+    for (ps, ns) in prev.servers.iter().zip(&next.servers) {
+        if ps.id != ns.id
+            || ps.name != ns.name
+            || ps.standing != ns.standing
+            || ps.collapsed_summary != ns.collapsed_summary
+            || ps.access_label != ns.access_label
+            || ps.access_paused != ns.access_paused
+            || ps.collapsed_note != ns.collapsed_note
+            || ps.check_standing_label != ns.check_standing_label
+            || ps.can_check_connectivity != ns.can_check_connectivity
+            || ps.offered_ways_summary != ns.offered_ways_summary
+            || ps.unmatched_accounts_note != ns.unmatched_accounts_note
+            || ps.connections.len() != ns.connections.len()
+        {
+            return false;
+        }
+        for (pc, nc) in ps.connections.iter().zip(&ns.connections) {
+            if pc.id != nc.id
+                || pc.badge != nc.badge
+                || pc.state != nc.state
+                || pc.route_label != nc.route_label
+                || pc.work_state_label != nc.work_state_label
+                || pc.backup_label != nc.backup_label
+                || pc.has_ready_backup != nc.has_ready_backup
+                || pc.replacement_connection_id != nc.replacement_connection_id
+                || pc.reconciliation_badge != nc.reconciliation_badge
+                || pc.history_events.len() != nc.history_events.len()
+            {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 impl NetworkMapTracker {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(low_data_measurement_min_interval: Duration) -> Self {
         let mut projector = NetworkMapProjector::new();
         let empty_discovery = LocalDiscoverySnapshot::default();
         let empty_remote = RemoteNetworkTopologySnapshot::default();
@@ -2459,6 +2578,8 @@ impl NetworkMapTracker {
                 projector,
                 freshness: NetworkMapFreshness::Fresh,
                 awaiting_connectivity_seq_after: None,
+                low_data_measurement_min_interval,
+                last_routine_measurement_publish: None,
             }),
             shown,
         }
@@ -2466,6 +2587,49 @@ impl NetworkMapTracker {
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<NetworkMapSnapshot> {
         self.shown.subscribe()
+    }
+
+    /// Updates Low Data Mode (`NWPath.isConstrained`) without invalidating
+    /// current freshness, and publishes immediately when the flag changes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_low_data_mode<F>(
+        &self,
+        enabled: bool,
+        local_phone_fingerprint: &str,
+        servers: &[ServerProjectionInput],
+        live_connections: &[LiveConnectionRecord],
+        local_discovery: &LocalDiscoverySnapshot,
+        discovery_standing: NetworkMapDiscoveryStanding,
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal: F,
+    ) where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
+        let snapshot = {
+            let mut inner = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if inner.projector.is_low_data_mode() == enabled {
+                return;
+            }
+            inner.projector.set_low_data_mode(enabled);
+            inner.last_routine_measurement_publish = enabled.then(Instant::now);
+            let freshness = inner.freshness;
+            inner.projector.project_full(
+                local_phone_fingerprint,
+                servers,
+                live_connections,
+                local_discovery,
+                discovery_standing,
+                freshness,
+                &HashMap::new(),
+                None,
+                remote_snapshot,
+                can_reveal,
+            )
+        };
+        self.shown.send_replace(snapshot);
     }
 
     pub(crate) fn sensitive_details(&self, target_id: &str) -> Option<NetworkMapSensitiveDetails> {
@@ -2488,10 +2652,10 @@ impl NetworkMapTracker {
             .redacted_diagnostics(machine_id, connection_id)
     }
 
-    /// Marks local observations stale (e.g. on wake or genuine foreground
-    /// return) and publishes immediately so no old backup reads as ready and
-    /// no old discovery or measurement survives while awaiting fresh post-wake
-    /// transport evidence (`connectivity_seq` > `pre_wake_connectivity_seq`).
+    /// Marks local observations stale (e.g. on wake, route change, or genuine
+    /// foreground return) and publishes immediately so no old backup reads as
+    /// ready and no old discovery or measurement survives while awaiting fresh
+    /// post-wake transport evidence (`connectivity_seq` > `pre_wake_connectivity_seq`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn mark_refreshing<F>(
         &self,
@@ -2547,7 +2711,36 @@ impl NetworkMapTracker {
     ) where
         F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
     {
-        let snapshot = {
+        self.refresh_on_connectivity_change_at(
+            Instant::now(),
+            local_phone_fingerprint,
+            connectivity_seq,
+            servers,
+            live_connections,
+            local_discovery,
+            discovery_standing,
+            remote_snapshot,
+            can_reveal,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_on_connectivity_change_at<F>(
+        &self,
+        now: Instant,
+        local_phone_fingerprint: &str,
+        connectivity_seq: u64,
+        servers: &[ServerProjectionInput],
+        live_connections: &[LiveConnectionRecord],
+        local_discovery: &LocalDiscoverySnapshot,
+        discovery_standing: NetworkMapDiscoveryStanding,
+        remote_snapshot: &RemoteNetworkTopologySnapshot,
+        can_reveal: F,
+    ) where
+        F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
+    {
+        let prev = self.shown.borrow().clone();
+        let maybe_snapshot = {
             let mut inner = self
                 .state
                 .lock()
@@ -2561,7 +2754,7 @@ impl NetworkMapTracker {
                 inner.freshness = NetworkMapFreshness::Fresh;
             }
             let freshness = inner.freshness;
-            inner.projector.project_full(
+            let candidate = inner.projector.project_full(
                 local_phone_fingerprint,
                 servers,
                 live_connections,
@@ -2572,9 +2765,29 @@ impl NetworkMapTracker {
                 None,
                 remote_snapshot,
                 can_reveal,
-            )
+            );
+            if inner.projector.is_low_data_mode()
+                && is_routine_measurement_only_change(&prev, &candidate)
+            {
+                let within_window = inner.last_routine_measurement_publish.is_some_and(|last| {
+                    now.saturating_duration_since(last) < inner.low_data_measurement_min_interval
+                });
+                if within_window {
+                    None
+                } else {
+                    inner.last_routine_measurement_publish = Some(now);
+                    Some(candidate)
+                }
+            } else {
+                if inner.projector.is_low_data_mode() {
+                    inner.last_routine_measurement_publish = Some(now);
+                }
+                Some(candidate)
+            }
         };
-        self.shown.send_replace(snapshot);
+        if let Some(snapshot) = maybe_snapshot {
+            self.shown.send_replace(snapshot);
+        }
     }
 
     /// Re-projects using the current freshness standing (used when pairings,
@@ -2594,13 +2807,15 @@ impl NetworkMapTracker {
     ) where
         F: Fn(&str, DisclosedDirection, &str, &str) -> bool,
     {
-        let snapshot = {
+        let prev = self.shown.borrow().clone();
+        let now = Instant::now();
+        let maybe_snapshot = {
             let mut inner = self
                 .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let freshness = inner.freshness;
-            inner.projector.project_full(
+            let candidate = inner.projector.project_full(
                 local_phone_fingerprint,
                 servers,
                 live_connections,
@@ -2611,9 +2826,29 @@ impl NetworkMapTracker {
                 None,
                 remote_snapshot,
                 can_reveal,
-            )
+            );
+            if inner.projector.is_low_data_mode()
+                && is_routine_measurement_only_change(&prev, &candidate)
+            {
+                let within_window = inner.last_routine_measurement_publish.is_some_and(|last| {
+                    now.saturating_duration_since(last) < inner.low_data_measurement_min_interval
+                });
+                if within_window {
+                    None
+                } else {
+                    inner.last_routine_measurement_publish = Some(now);
+                    Some(candidate)
+                }
+            } else {
+                if inner.projector.is_low_data_mode() {
+                    inner.last_routine_measurement_publish = Some(now);
+                }
+                Some(candidate)
+            }
         };
-        self.shown.send_replace(snapshot);
+        if let Some(snapshot) = maybe_snapshot {
+            self.shown.send_replace(snapshot);
+        }
     }
 }
 
@@ -3073,10 +3308,157 @@ mod tests {
             &words.check_connectivity_label,
             &words.copy_diagnostics_label,
             &words.show_network_details_label,
+            &words.selection_removed_announcement,
         ] {
             let lower = text.to_ascii_lowercase();
             assert!(!lower.contains("version"), "leaked version: {text}");
             assert!(!lower.contains("floor"), "leaked floor: {text}");
         }
+    }
+
+    #[test]
+    fn low_data_mode_throttles_routine_measurements_but_delivers_handoffs_and_withdrawals_immediately()
+     {
+        let min_interval = Duration::from_millis(500);
+        let tracker = NetworkMapTracker::new(min_interval);
+        let studio = server_input("fp-studio", "Studio");
+        let empty_discovery = LocalDiscoverySnapshot::default();
+        let empty_remote = RemoteNetworkTopologySnapshot::default();
+        let t0 = Instant::now();
+
+        let make_conn = |latency_ms: u64, kind: ServingPathKind, backup_ready: bool| {
+            let mut conn = live_conn(
+                "conn-a",
+                "fp-studio",
+                if kind.is_relay() {
+                    "path-relay"
+                } else {
+                    "path-wifi"
+                },
+                kind,
+                if backup_ready {
+                    vec![BackupPathObservation::ready(
+                        "path-relay",
+                        ServingPathKind::RelayQuic,
+                    )]
+                } else {
+                    vec![]
+                },
+            );
+            if let Some(primary) = conn.primary.as_mut() {
+                primary.latency = PathLatencyReading::Measured {
+                    smoothed_ms: latency_ms,
+                    sample_age_ms: 1_000,
+                };
+            }
+            conn
+        };
+
+        let rx = tracker.subscribe();
+        tracker.refresh_on_connectivity_change_at(
+            t0,
+            THIS_IPHONE_NODE_ID,
+            1,
+            std::slice::from_ref(&studio),
+            &[make_conn(14, ServingPathKind::DirectQuic, true)],
+            &empty_discovery,
+            NetworkMapDiscoveryStanding::Idle,
+            &empty_remote,
+            |_, _, _, _| false,
+        );
+        assert!(!rx.borrow().low_data_mode);
+        assert_eq!(rx.borrow().low_data_banner, None);
+
+        // Enable Low Data Mode without invalidating freshness.
+        tracker.set_low_data_mode(
+            true,
+            THIS_IPHONE_NODE_ID,
+            std::slice::from_ref(&studio),
+            &[make_conn(14, ServingPathKind::DirectQuic, true)],
+            &empty_discovery,
+            NetworkMapDiscoveryStanding::Idle,
+            &empty_remote,
+            |_, _, _, _| false,
+        );
+        let after_low_data = rx.borrow().clone();
+        assert!(after_low_data.low_data_mode);
+        assert!(after_low_data.low_data_banner.is_some());
+        assert_eq!(after_low_data.freshness, NetworkMapFreshness::Fresh);
+
+        // Routine measurement-only change within `min_interval` is suppressed.
+        tracker.refresh_on_connectivity_change_at(
+            t0 + Duration::from_millis(100),
+            THIS_IPHONE_NODE_ID,
+            2,
+            std::slice::from_ref(&studio),
+            &[make_conn(19, ServingPathKind::DirectQuic, true)],
+            &empty_discovery,
+            NetworkMapDiscoveryStanding::Idle,
+            &empty_remote,
+            |_, _, _, _| false,
+        );
+        assert_eq!(
+            rx.borrow().revision,
+            after_low_data.revision,
+            "routine measurement-only update must be throttled inside Low Data Mode window"
+        );
+
+        // Once `min_interval` elapses, routine measurement updates publish again.
+        tracker.refresh_on_connectivity_change_at(
+            t0 + Duration::from_millis(600),
+            THIS_IPHONE_NODE_ID,
+            3,
+            std::slice::from_ref(&studio),
+            &[make_conn(21, ServingPathKind::DirectQuic, true)],
+            &empty_discovery,
+            NetworkMapDiscoveryStanding::Idle,
+            &empty_remote,
+            |_, _, _, _| false,
+        );
+        let after_window = rx.borrow().clone();
+        assert!(after_window.revision > after_low_data.revision);
+        assert!(
+            after_window.servers[0].connections[0]
+                .primary_latency_label
+                .contains("21 ms")
+        );
+
+        // A handoff (Direct -> Relay, backup promoted) lands IMMEDIATELY even
+        // 10ms after the last routine publish!
+        tracker.refresh_on_connectivity_change_at(
+            t0 + Duration::from_millis(610),
+            THIS_IPHONE_NODE_ID,
+            4,
+            std::slice::from_ref(&studio),
+            &[make_conn(45, ServingPathKind::RelayQuic, false)],
+            &empty_discovery,
+            NetworkMapDiscoveryStanding::Idle,
+            &empty_remote,
+            |_, _, _, _| false,
+        );
+        let after_handoff = rx.borrow().clone();
+        assert!(after_handoff.revision > after_window.revision);
+        assert!(
+            after_handoff.servers[0].connections[0]
+                .route_label
+                .contains("Relay")
+        );
+        assert!(!after_handoff.servers[0].connections[0].has_ready_backup);
+
+        // A withdrawal (server removed) also lands IMMEDIATELY even 5ms later.
+        tracker.refresh_on_connectivity_change_at(
+            t0 + Duration::from_millis(615),
+            THIS_IPHONE_NODE_ID,
+            5,
+            &[],
+            &[],
+            &empty_discovery,
+            NetworkMapDiscoveryStanding::Idle,
+            &empty_remote,
+            |_, _, _, _| false,
+        );
+        let after_withdrawal = rx.borrow().clone();
+        assert!(after_withdrawal.revision > after_handoff.revision);
+        assert!(after_withdrawal.servers.is_empty());
     }
 }

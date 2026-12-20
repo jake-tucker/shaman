@@ -566,6 +566,134 @@ struct NetworkMapTests {
     #expect(model.snapshot?.remoteMachines.contains(where: { $0.name == "attic" }) == false)
   }
 
+  @Test(
+    "Background return with access withdrawal and network change preserves supported selection, purges revoked navigation, and moves VoiceOver focus"
+  )
+  func backgroundReturnWithRevocationPreservesSupportedAndPurgesRevoked() async throws {
+    let core = FakeCore(.authorisedNetwork)
+    let mapSupported = NetworkMapModel(device: core, focusRemote: nil)
+    let mapRevoked = NetworkMapModel(device: core, focusRemote: nil)
+    let taskSupported = Task { await mapSupported.follow() }
+    let taskRevoked = Task { await mapRevoked.follow() }
+    defer {
+      taskSupported.cancel()
+      taskRevoked.cancel()
+    }
+
+    try await waitUntil {
+      mapSupported.snapshot?.remoteMachines.contains(where: { $0.name == "attic" }) == true
+        && mapRevoked.snapshot?.remoteMachines.contains(where: { $0.name == "attic" }) == true
+    }
+    let studio = try #require(mapSupported.snapshot?.servers.first(where: { $0.name == "Studio" }))
+    let attic = try #require(mapRevoked.snapshot?.remoteMachines.first(where: { $0.name == "attic" }))
+
+    // Window A inspects paired server Studio with custom zoom/pan; Window B inspects Studio-only attic.
+    mapSupported.selectMachine(studio.id)
+    mapSupported.applyPan(CGSize(width: 28, height: -14))
+    mapSupported.zoomIn()
+
+    mapRevoked.selectMachine(studio.id)
+    mapRevoked.selectMachine(attic.id)
+    let focusBefore = mapRevoked.focusHeadingTick
+
+    // Simulate backgrounding the last map, revoking Studio, switching to cellular + Low Data Mode, and returning.
+    core.triggerNetworkMapBackgroundReturn()
+    try await waitUntil {
+      mapSupported.snapshot?.freshness == .refreshing && mapRevoked.selection.machineId == NetworkMapModel.phoneNodeId
+    }
+
+    // Both windows show Refreshing network and Low Data Mode banner.
+    #expect(mapSupported.snapshot?.freshnessBanner?.contains("Refreshing network") == true)
+    #expect(mapSupported.snapshot?.lowDataMode == true)
+    #expect(mapSupported.snapshot?.lowDataBanner?.contains("Low Data Mode") == true)
+
+    // Window A preserves independently supported Studio selection and in-memory zoom/pan.
+    #expect(mapSupported.selectedServer?.name == "Studio")
+    #expect(mapSupported.selection.pan == CGSize(width: 28, height: -14))
+    #expect(mapSupported.selection.zoom > 1.0)
+
+    // Window B purges revoked attic from selection and Back history, moves VoiceOver focus, and posts announcement.
+    #expect(mapRevoked.selectedRemoteMachine == nil)
+    #expect(mapRevoked.selection.machineId == NetworkMapModel.phoneNodeId)
+    #expect(!mapRevoked.history.contains(where: { $0.machineId == attic.id }))
+    #expect(mapRevoked.focusHeadingTick > focusBefore)
+    #expect(mapRevoked.consumeAnnouncement()?.contains("Returned to This iPhone") == true)
+  }
+
+  @Test("Low Data Mode shows banner, keeps details deferred, and preserves live handoffs and withdrawals")
+  func lowDataModePreservesHandoffsAndWithdrawalsAndDefersDetails() async throws {
+    let core = FakeCore(.networkMap)
+    let model = NetworkMapModel(device: core, focusRemote: "Studio")
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil { model.selectedConnection?.badge == "A" }
+    #expect(model.snapshot?.lowDataMode == false)
+    #expect(model.revealedDetails == nil)
+
+    core.triggerNetworkMapLowDataMode(true)
+    try await waitUntil { model.snapshot?.lowDataMode == true }
+    #expect(model.snapshot?.lowDataBanner?.contains("Low Data Mode") == true)
+    // Optional sensitive details remain deferred until explicitly requested.
+    #expect(model.revealedDetails == nil)
+
+    // Handoff still delivers immediately in Low Data Mode.
+    core.triggerNetworkMapHandoff()
+    try await waitUntil { model.selectedConnection?.routeLabel.contains("Relay") == true }
+    #expect(model.selectedConnection?.badge == "A")
+    #expect(model.selectedConnection?.hasReadyBackup == false)
+
+    // Withdrawal (removing scratch) still delivers immediately in Low Data Mode.
+    let scratch = try #require(model.snapshot?.servers.first(where: { $0.name == "scratch" }))
+    try await core.removeRemote(scratch.id)
+    try await waitUntil { model.snapshot?.servers.contains(where: { $0.name == "scratch" }) == false }
+  }
+
+  @Test("Crowded network layout avoids node collisions and keeps Bonjour regions disjoint from non-members")
+  func crowdedLayoutAvoidsCollisionsAndEnclosesOnlyMembers() async throws {
+    let core = FakeCore(.crowdedNetworkMap)
+    let model = NetworkMapModel(device: core, focusRemote: nil)
+    let task = Task { await model.follow() }
+    defer { task.cancel() }
+
+    try await waitUntil {
+      model.snapshot?.servers.count == 8 && model.snapshot?.remoteMachines.count == 6
+    }
+    let snapshot = try #require(model.snapshot)
+    #expect(NetworkMapLayout.canvasDimension(for: snapshot) >= 1000)
+
+    // Collect every node center (phone + 8 servers + 6 report-only machines) and verify no two collide.
+    var centers: [(String, CGPoint)] = [(snapshot.phone.id, .zero)]
+    for srv in snapshot.servers {
+      centers.append((srv.id, NetworkMapLayout.point(for: srv.id, in: snapshot)))
+    }
+    for remote in snapshot.remoteMachines {
+      centers.append((remote.id, NetworkMapLayout.point(for: remote.id, in: snapshot)))
+    }
+    for i in 0..<centers.count {
+      for j in (i + 1)..<centers.count {
+        let dx = centers[i].1.x - centers[j].1.x
+        let dy = centers[i].1.y - centers[j].1.y
+        let distance = hypot(dx, dy)
+        #expect(distance >= 95, "Nodes \(centers[i].0) and \(centers[j].0) collided at distance \(distance)")
+      }
+    }
+
+    // Every Bonjour region encloses only its own members and never This iPhone or non-member servers.
+    for group in snapshot.discoveryGroups {
+      let memberSet = Set(group.memberIds)
+      let rects = NetworkMapLayout.regionRects(for: group, in: snapshot)
+      #expect(!rects.isEmpty)
+      for rect in rects {
+        #expect(!rect.contains(CGPoint.zero))
+        for srv in snapshot.servers where !memberSet.contains(srv.id) {
+          let pt = NetworkMapLayout.point(for: srv.id, in: snapshot)
+          #expect(!rect.contains(pt))
+        }
+      }
+    }
+  }
+
   private func waitUntil(
     timeout: Duration = .seconds(3),
     _ condition: @MainActor () -> Bool

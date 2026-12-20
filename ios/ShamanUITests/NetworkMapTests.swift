@@ -324,4 +324,63 @@ final class NetworkMapTests: XCTestCase {
     let nasListRow = app.scrolled(to: app.buttons["map.list.remote.NAS"], over: listView)
     XCTAssertTrue(nasListRow.exists)
   }
+
+  @MainActor
+  func testDynamicTypeLowDataModeBackgroundReturnAndCrowdedLayout() {
+    // 1. Accessibility Dynamic Type (AX3) + Low Data Mode + Background return with access withdrawal.
+    let app = launched(
+      "authorisedNetwork",
+      ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityExtraExtraExtraLarge"])
+
+    let openMap = app.buttons["servers.networkMap"]
+    XCTAssertTrue(openMap.waitForExistence(timeout: 20))
+    openMap.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "This iPhone", in: app))
+
+    // Switch to List and select Studio-only report machine `attic`.
+    let listToggle = app.buttons["map.list"]
+    XCTAssertTrue(listToggle.waitForExistence(timeout: 20))
+    listToggle.tap()
+    let listView = app.collectionViews["map.list.view"]
+    let atticRow = app.scrolled(to: app.buttons["map.list.remote.attic"], over: listView)
+    atticRow.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "attic", in: app))
+
+    // Post background+revoke+cellular+Low Data Mode return: Refreshing network and Low Data Mode callouts show,
+    // attic is purged cleanly, and focus returns to This iPhone.
+    notify_post("com.jaketucker.shaman.fake.mapBackgroundReturn")
+    XCTAssertTrue(waitForLabel("map.title", equals: "This iPhone", in: app))
+    XCTAssertTrue(element("map.sheet.freshness", in: app).waitForExistence(timeout: 20))
+    XCTAssertTrue(element("map.sheet.lowData", in: app).waitForExistence(timeout: 20))
+
+    // 2. Crowded layout (8 paired servers + 6 report-only machines) stays navigable in graph and list with zoom controls.
+    let crowdedApp = launched("crowdedNetworkMap")
+    let crowdedOpen = crowdedApp.buttons["servers.networkMap"]
+    XCTAssertTrue(crowdedOpen.waitForExistence(timeout: 20))
+    crowdedOpen.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "This iPhone", in: crowdedApp))
+
+    // Exercise zoom out/in buttons and sheet raise/lower without gesture conflict.
+    let zoomOut = crowdedApp.buttons["map.zoomOut"]
+    XCTAssertTrue(zoomOut.waitForExistence(timeout: 20))
+    zoomOut.tap()
+    let zoomIn = crowdedApp.buttons["map.zoomIn"]
+    zoomIn.tap()
+    let raise = crowdedApp.buttons["map.raise"]
+    raise.tap()
+    let lower = crowdedApp.buttons["map.lower"]
+    lower.tap()
+
+    // Switch to List and scroll to the 8th paired server and 6th report-only machine.
+    let crowdedListToggle = crowdedApp.buttons["map.list"]
+    crowdedListToggle.tap()
+    let crowdedListView = crowdedApp.collectionViews["map.list.view"]
+    let benchRow = crowdedApp.scrolled(to: crowdedApp.buttons["map.list.server.bench"], over: crowdedListView)
+    benchRow.tap()
+    XCTAssertTrue(waitForLabel("map.title", containing: "bench", in: crowdedApp))
+
+    let mirrorRow = crowdedApp.scrolled(to: crowdedApp.buttons["map.list.remote.mirror"], over: crowdedListView)
+    mirrorRow.tap()
+    XCTAssertTrue(waitForLabel("map.title", equals: "mirror", in: crowdedApp))
+  }
 }

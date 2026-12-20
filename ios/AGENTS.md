@@ -165,8 +165,14 @@ Studio and laptop, attic reported solely by Studio), correlated connections (`Th
 diagnostics; posting `com.jaketucker.shaman.fake.mapRevokeStudio` revokes Studio's read access mid-inspection and
 purges attic from selection, history, and Back while preserving local Studio evidence and laptop's report for NAS,
 `com.jaketucker.shaman.fake.mapStaleStudio` marks Studio's report stale without declaring a disconnection,
-`com.jaketucker.shaman.fake.mapDisagree` introduces endpoint disagreement ("Reports differ" with source ages), and
-`com.jaketucker.shaman.fake.mapRestoreRemote` restores fresh reporting. In `sidekick` the `several` phone also lists a Sidekick's
+`com.jaketucker.shaman.fake.mapDisagree` introduces endpoint disagreement ("Reports differ" with source ages),
+`com.jaketucker.shaman.fake.mapRestoreRemote` restores fresh reporting, `com.jaketucker.shaman.fake.mapLowDataOn` and
+`com.jaketucker.shaman.fake.mapLowDataOff` toggle Low Data Mode on the map (preserving handoffs and withdrawals while
+deferring details), and `com.jaketucker.shaman.fake.mapBackgroundReturn` simulates backgrounding the last map,
+withdrawing Studio access, switching networks to cellular with Low Data Mode, and returning with "Refreshing network".
+In `crowdedNetworkMap` the phone is paired with 8 servers alongside 6 report-only machines reported by Studio and two
+Bonjour receiving-interface groups, for verifying crowded graph layout clearance, Dynamic Type, zoom/pan reachability,
+and accessible list navigation. In `sidekick` the `several` phone also lists a Sidekick's
 Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone,
 `/20.2` working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed
 as a row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items

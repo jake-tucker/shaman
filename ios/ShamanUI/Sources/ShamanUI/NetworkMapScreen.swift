@@ -46,7 +46,7 @@ public final class NetworkMapModel {
     }
   }
 
-  public static let minZoom: CGFloat = 0.46
+  public static let minZoom: CGFloat = 0.35
   public static let maxZoom: CGFloat = 2.0
 
   private let device: any DeviceCore
@@ -139,6 +139,7 @@ public final class NetworkMapModel {
         selection = Selection(machineId: next.phone.id)
         sheetLevel = .half
         focusHeadingTick &+= 1
+        pendingAnnouncement = next.words.selectionRemovedAnnouncement
       }
       return
     }
@@ -149,6 +150,7 @@ public final class NetworkMapModel {
       selection = Selection(machineId: next.phone.id)
       sheetLevel = .half
       focusHeadingTick &+= 1
+      pendingAnnouncement = next.words.selectionRemovedAnnouncement
       return
     }
 
@@ -468,16 +470,26 @@ public enum NetworkMapLayout {
     case (4, 3): return CGPoint(x: 88, y: -145)
     default:
       let angle = (Double(index) / Double(max(total, 1))) * (2.0 * .pi) + (.pi / 2.0)
-      let radius: CGFloat = total > 6 ? 210 : 175
+      let radius: CGFloat = max(175, CGFloat(total) * 30)
       return CGPoint(x: cos(angle) * radius, y: sin(angle) * radius)
     }
   }
 
-  public static func remoteMachinePosition(index: Int, total: Int) -> CGPoint {
+  public static func remoteMachinePosition(index: Int, total: Int, serverCount: Int = 4) -> CGPoint {
     let count = max(total, 1)
     let angle = (Double(index) / Double(count)) * (2.0 * .pi) + (.pi / 4.0)
-    let radius: CGFloat = total > 4 ? 320 : 285
+    let innerRadius: CGFloat = serverCount > 4 ? max(175, CGFloat(serverCount) * 30) : 175
+    let radius: CGFloat = max(285, innerRadius + 125, CGFloat(total) * 34)
     return CGPoint(x: cos(angle) * radius, y: sin(angle) * radius)
+  }
+
+  public static func canvasDimension(for snapshot: NetworkMapSnapshot) -> CGFloat {
+    let innerRadius: CGFloat = snapshot.servers.count > 4 ? max(175, CGFloat(snapshot.servers.count) * 30) : 175
+    let outerRadius: CGFloat =
+      snapshot.remoteMachines.isEmpty
+      ? innerRadius
+      : max(285, innerRadius + 125, CGFloat(snapshot.remoteMachines.count) * 34)
+    return max(1000, (outerRadius + 180) * 2)
   }
 
   public static func point(for machineId: String, in snapshot: NetworkMapSnapshot) -> CGPoint {
@@ -486,7 +498,8 @@ public enum NetworkMapLayout {
       return serverPosition(index: index, total: snapshot.servers.count)
     }
     if let index = snapshot.remoteMachines.firstIndex(where: { $0.id == machineId }) {
-      return remoteMachinePosition(index: index, total: snapshot.remoteMachines.count)
+      return remoteMachinePosition(
+        index: index, total: snapshot.remoteMachines.count, serverCount: snapshot.servers.count)
     }
     return .zero
   }
@@ -553,6 +566,7 @@ public struct NetworkMapScreen: View {
   @Environment(\.openURL) private var openURL
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
   @State private var model: NetworkMapModel
   @State private var sheetPresented = true
   @State private var sheetHeight: CGFloat = 180
@@ -572,11 +586,15 @@ public struct NetworkMapScreen: View {
     Self.transitionAnimation(reduceMotion: reduceMotion)
   }
 
+  private var activeCollapsedDetent: PresentationDetent {
+    dynamicTypeSize.isAccessibilitySize ? .height(215) : Self.collapsedDetent
+  }
+
   private var detentBinding: Binding<PresentationDetent> {
     Binding(
       get: {
         switch model.sheetLevel {
-        case .collapsed: Self.collapsedDetent
+        case .collapsed: activeCollapsedDetent
         case .half: .medium
         case .expanded: .large
         }
@@ -656,7 +674,7 @@ public struct NetworkMapScreen: View {
             sheetHeight = height
           }
         }
-        .presentationDetents([Self.collapsedDetent, .medium, .large], selection: detentBinding)
+        .presentationDetents([activeCollapsedDetent, .medium, .large], selection: detentBinding)
         .presentationDragIndicator(.visible)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .interactiveDismissDisabled()
@@ -1039,7 +1057,9 @@ public struct NetworkMapScreen: View {
 
   private func graph(_ snapshot: NetworkMapSnapshot) -> some View {
     GeometryReader { proxy in
-      let center: CGFloat = 500
+      let canvasSize = NetworkMapLayout.canvasDimension(for: snapshot)
+      let center: CGFloat = canvasSize / 2
+      let isPinching = abs(pinchScale - 1.0) > 0.02
       let focus: CGPoint = {
         if let group = model.selectedDiscoveryGroup,
           let rect = NetworkMapLayout.regionRects(for: group, in: snapshot).first
@@ -1048,9 +1068,10 @@ public struct NetworkMapScreen: View {
         }
         return NetworkMapLayout.point(for: model.selection.machineId, in: snapshot)
       }()
+      let effectiveDrag = isPinching ? .zero : dragTranslation
       let origin = CGPoint(
-        x: proxy.size.width / 2 + model.selection.pan.width + dragTranslation.width - focus.x * activeScale,
-        y: proxy.size.height / 2 + model.selection.pan.height + dragTranslation.height - focus.y * activeScale)
+        x: proxy.size.width / 2 + model.selection.pan.width + effectiveDrag.width - focus.x * activeScale,
+        y: proxy.size.height / 2 + model.selection.pan.height + effectiveDrag.height - focus.y * activeScale)
 
       ZStack(alignment: .topLeading) {
         // Subtle dot grid background.
@@ -1213,7 +1234,8 @@ public struct NetworkMapScreen: View {
 
           // Report-only discovered machine nodes in outer ring (#1251, #1303).
           ForEach(Array(snapshot.remoteMachines.enumerated()), id: \.element.id) { index, machine in
-            let pos = NetworkMapLayout.remoteMachinePosition(index: index, total: snapshot.remoteMachines.count)
+            let pos = NetworkMapLayout.remoteMachinePosition(
+              index: index, total: snapshot.remoteMachines.count, serverCount: snapshot.servers.count)
             machineNode(
               id: machine.id,
               title: machine.name,
@@ -1225,7 +1247,7 @@ public struct NetworkMapScreen: View {
             .position(x: center + pos.x, y: center + pos.y)
           }
         }
-        .frame(width: 1000, height: 1000)
+        .frame(width: canvasSize, height: canvasSize)
         .dynamicTypeSize(.large)
         .scaleEffect(activeScale)
         .position(x: origin.x, y: origin.y)
@@ -1233,12 +1255,14 @@ public struct NetworkMapScreen: View {
       .contentShape(Rectangle())
       .clipped()
       .simultaneousGesture(
-        DragGesture()
+        DragGesture(minimumDistance: 12)
           .updating($dragTranslation) { value, state, _ in
             state = value.translation
           }
           .onEnded { value in
-            model.applyPan(value.translation)
+            if abs(pinchScale - 1.0) <= 0.02 {
+              model.applyPan(value.translation)
+            }
           }
       )
       .simultaneousGesture(
@@ -1402,6 +1426,8 @@ public struct NetworkMapScreen: View {
       HStack(spacing: 6) {
         Text(verbatim: model.inspectorTitle)
           .font(.title3.bold())
+          .lineLimit(2)
+          .minimumScaleFactor(0.85)
           .accessibilityAddTraits(.isHeader)
           .accessibilityFocused($headingFocused)
           .accessibilityIdentifier("map.title")
@@ -1435,6 +1461,10 @@ public struct NetworkMapScreen: View {
             if let banner = snapshot.freshnessBanner {
               callout(banner, symbol: "clock")
                 .accessibilityIdentifier("map.sheet.freshness")
+            }
+            if let lowDataBanner = snapshot.lowDataBanner {
+              callout(lowDataBanner, symbol: "antenna.radiowaves.left.and.right.slash")
+                .accessibilityIdentifier("map.sheet.lowData")
             }
 
             if model.showingCoverage {

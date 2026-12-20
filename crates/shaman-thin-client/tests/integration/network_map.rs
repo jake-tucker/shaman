@@ -15,12 +15,12 @@ use std::{
     time::Duration,
 };
 
-use shaman::protocol::Way;
+use shaman::protocol::{PeerGrant, PostureCeiling, Way};
 use shaman_thin_client::{
-    AppSceneState, LanDiscoveryPermission, NetworkMapDiscoveryStanding, NetworkMapFreshness,
-    NetworkMapListener, NetworkMapRemoteDetailStatus, NetworkMapReporterCoverageState,
-    NetworkMapSnapshot, NetworkPathUpdate, NetworkUnsatisfiedReason, PairingOutcome,
-    RemoteViewingMode,
+    AppSceneState, LanDiscoveryPermission, NetworkInterface, NetworkInterfaceKind,
+    NetworkMapDiscoveryStanding, NetworkMapFreshness, NetworkMapListener,
+    NetworkMapRemoteDetailStatus, NetworkMapReporterCoverageState, NetworkMapSnapshot,
+    NetworkPathUpdate, NetworkUnsatisfiedReason, PairingOutcome, RemoteViewingMode,
 };
 use tokio::sync::watch;
 
@@ -435,4 +435,309 @@ async fn authorised_remote_network_shares_one_subscription_and_clears_on_last_de
     .await;
     assert_eq!(backgrounded.servers.len(), 1);
     sub_c.cancel();
+}
+
+fn wifi_path(generation: u64, is_constrained: bool) -> NetworkPathUpdate {
+    NetworkPathUpdate {
+        generation,
+        has_path: true,
+        interface_signature: "en0:4:wifi,v4=1,v6=1".to_owned(),
+        interfaces: vec![NetworkInterface {
+            index: 4,
+            name: "en0".to_owned(),
+            kind: NetworkInterfaceKind::Wifi,
+            is_vpn: false,
+        }],
+        gateways: vec!["192.168.1.1".to_owned()],
+        supports_ipv4: true,
+        supports_ipv6: true,
+        has_vpn: false,
+        is_expensive: false,
+        is_constrained,
+        unsatisfied_reason: NetworkUnsatisfiedReason::None,
+    }
+}
+
+fn cellular_path(generation: u64, is_constrained: bool) -> NetworkPathUpdate {
+    NetworkPathUpdate {
+        generation,
+        has_path: true,
+        interface_signature: "pdp_ip0:9:cellular,v4=1,v6=1".to_owned(),
+        interfaces: vec![NetworkInterface {
+            index: 9,
+            name: "pdp_ip0".to_owned(),
+            kind: NetworkInterfaceKind::Cellular,
+            is_vpn: false,
+        }],
+        gateways: vec!["10.0.0.1".to_owned()],
+        supports_ipv4: true,
+        supports_ipv6: true,
+        has_vpn: false,
+        is_expensive: true,
+        is_constrained,
+        unsatisfied_reason: NetworkUnsatisfiedReason::None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_windows_with_foreground_session_release_backup_demand_and_match_closed_map_transport()
+{
+    let studio = ServingServer::start("thin-netmap-two-win-studio").await;
+    let phone = Phone::new();
+
+    let invite = studio
+        .invite(vec![Way::Direct(studio.serving_address())])
+        .await;
+    let outcome = phone
+        .window
+        .confirm_pairing_reviewed(invite, "Studio".to_owned(), "Pocket".to_owned(), true)
+        .await;
+    assert_eq!(
+        outcome,
+        PairingOutcome::Paired {
+            name: "Studio".to_owned()
+        }
+    );
+    let studio_id = phone.servers().await.remotes[0].remote.clone();
+
+    // Begin a real session on Studio so window 1 can view it in the foreground.
+    let session_dir = tempfile::tempdir().expect("tempdir for session");
+    let session_id = studio.begin(session_dir.path(), "hello").await;
+    let session_ref = format!("{studio_id}/{session_id}");
+
+    // Bind two windows to two foreground scenes.
+    let win2 = phone.another_window();
+    phone.window.bind_scene("scene-1".to_owned());
+    win2.window.bind_scene("scene-2".to_owned());
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone
+        .core
+        .report_scene_state("scene-2".to_owned(), AppSceneState::ForegroundActive);
+    phone.core.network_path_updated(wifi_path(1, false));
+
+    // Baseline with ZERO maps open: idle without session, ActiveViewing with
+    // foreground session, back to ForegroundIdle when leaving the session.
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle
+    );
+    phone.window.set_visible_session(Some(session_ref.clone()));
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ActiveViewing
+    );
+    phone.window.set_visible_session(None);
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle
+    );
+
+    // Open TWO network map watchers (simulating two windows inspecting the map)
+    // alongside the foreground session in window 1.
+    let (collector_a, mut rx_a) = SnapshotCollector::new();
+    let sub_a = phone.core.watch_network_map(collector_a.clone());
+    let (collector_b, mut rx_b) = SnapshotCollector::new();
+    let sub_b = phone.core.watch_network_map(collector_b.clone());
+
+    let _ = wait_for_history("Studio on map A", &collector_a, &mut rx_a, |s| {
+        s.servers.iter().any(|srv| srv.name == "Studio")
+    })
+    .await;
+    let _ = wait_for_history("Studio on map B", &collector_b, &mut rx_b, |s| {
+        s.servers.iter().any(|srv| srv.name == "Studio")
+    })
+    .await;
+
+    // Opening both maps adds zero viewing demand.
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle
+    );
+
+    // Foreground session in window 1 independently elevates viewing demand
+    // (permitting a validated backup).
+    phone.window.set_visible_session(Some(session_ref.clone()));
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ActiveViewing
+    );
+
+    // Leaving the session immediately drops viewing demand back to
+    // ForegroundIdle (releasing backup retention) while BOTH maps stay open!
+    phone.window.set_visible_session(None);
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle,
+        "leaving the session must release backup viewing demand even while two maps stay open"
+    );
+
+    // Switching from Wi-Fi to cellular immediately marks both maps Refreshing
+    // and invalidates stale local paths/backups.
+    phone.core.network_path_updated(cellular_path(2, false));
+    let cell_a = wait_for_history("cellular refreshing on A", &collector_a, &mut rx_a, |s| {
+        s.freshness == NetworkMapFreshness::Refreshing
+    })
+    .await;
+    let cell_b = wait_for_history("cellular refreshing on B", &collector_b, &mut rx_b, |s| {
+        s.freshness == NetworkMapFreshness::Refreshing
+    })
+    .await;
+    assert!(cell_a.freshness_banner.is_some());
+    assert!(cell_b.freshness_banner.is_some());
+    assert!(!cell_a.low_data_mode);
+
+    // Enabling Low Data Mode on cellular updates both maps with the Low Data
+    // Mode banner and keeps viewing demand identical to closed-map behaviour.
+    phone.core.network_path_updated(cellular_path(3, true));
+    let low_data_a = wait_for_history("low data on A", &collector_a, &mut rx_a, |s| {
+        s.low_data_mode && s.low_data_banner.is_some()
+    })
+    .await;
+    let low_data_b = wait_for_history("low data on B", &collector_b, &mut rx_b, |s| {
+        s.low_data_mode && s.low_data_banner.is_some()
+    })
+    .await;
+    assert!(low_data_a.low_data_mode);
+    assert!(low_data_b.low_data_mode);
+    assert!(phone.core.is_low_data_mode());
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle
+    );
+
+    sub_a.cancel();
+    sub_b.cancel();
+    // Transport viewing/Low Data state is identical after closing both maps.
+    assert!(phone.core.is_low_data_mode());
+    assert_eq!(
+        phone.core.viewing_mode(&studio_id),
+        RemoteViewingMode::ForegroundIdle
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_last_map_withdraw_access_and_change_network_requires_fresh_authorised_snapshots()
+ {
+    let studio = ServingServer::start("thin-netmap-bg-studio").await;
+    let nas = ServingServer::start("thin-netmap-bg-nas").await;
+    let phone = Phone::new();
+
+    // Pair Studio -> NAS with mutual sharing so Studio reports NAS.
+    studio.pair_with(&nas, "NAS").await;
+    let nas_peers = nas.peers().await;
+    let studio_fp_on_nas = nas_peers
+        .first()
+        .expect("Studio paired on NAS")
+        .fingerprint
+        .clone();
+    studio.set_remote_network_sharing("NAS", true).await;
+    nas.set_peer_network_sharing(&studio_fp_on_nas, true).await;
+    studio.probe_remote("NAS").await;
+
+    // Pair Phone -> Studio with mutual sharing.
+    let invite = studio
+        .invite(vec![Way::Direct(studio.serving_address())])
+        .await;
+    let outcome = phone
+        .window
+        .confirm_pairing_reviewed(invite, "Studio".to_owned(), "Pocket".to_owned(), true)
+        .await;
+    assert_eq!(
+        outcome,
+        PairingOutcome::Paired {
+            name: "Studio".to_owned()
+        }
+    );
+    let phone_fp = phone.device().await.fingerprint;
+    let studio_remote_id = phone.servers().await.remotes[0].remote.clone();
+    phone
+        .core
+        .set_network_sharing(studio_remote_id.clone(), true)
+        .await
+        .expect("enable sharing");
+    studio.set_peer_network_sharing(&phone_fp, true).await;
+
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    phone.core.network_path_updated(wifi_path(1, false));
+
+    let (collector, mut rx) = SnapshotCollector::new();
+    let sub = phone.core.watch_network_map(collector.clone());
+
+    let before_bg = wait_for_history("Studio reporting NAS", &collector, &mut rx, |s| {
+        s.coverage_summary == "1 of 1 server reporting"
+            && s.remote_machines.iter().any(|m| m.name == "NAS")
+            && !s.live_remote_detail_target_ids.is_empty()
+    })
+    .await;
+    let stale_detail_target = before_bg.live_remote_detail_target_ids[0].clone();
+
+    // 1. Background the last map: remote topology & detail targets purge at once.
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::Background);
+    let bg_cleared = wait_for_history("cleared on background", &collector, &mut rx, |s| {
+        s.revision > before_bg.revision
+            && s.remote_machines.is_empty()
+            && s.live_remote_detail_target_ids.is_empty()
+            && s.coverage_summary == "0 of 1 server reporting"
+    })
+    .await;
+
+    // 2. While backgrounded: withdraw access on Studio AND switch networks from
+    //    Wi-Fi to cellular with Low Data Mode enabled.
+    studio
+        .grant(&phone_fp, PeerGrant::new([], PostureCeiling::Routine))
+        .await;
+    phone.core.network_path_updated(cellular_path(2, true));
+
+    // 3. Return to foreground: immediately shows Refreshing network with
+    //    stale local observations, Low Data Mode active, and zero restored
+    //    report-only machines.
+    phone
+        .core
+        .report_scene_state("scene-1".to_owned(), AppSceneState::ForegroundActive);
+    let returned = wait_for_history("refreshing on return", &collector, &mut rx, |s| {
+        s.revision > bg_cleared.revision
+            && s.freshness == NetworkMapFreshness::Refreshing
+            && s.freshness_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("Refreshing network"))
+            && s.low_data_mode
+    })
+    .await;
+    assert!(returned.remote_machines.is_empty());
+    assert!(returned.live_remote_detail_target_ids.is_empty());
+    for srv in &returned.servers {
+        for conn in &srv.connections {
+            assert!(!conn.has_ready_backup);
+        }
+    }
+
+    // 4. Pre-background / late detail target is rejected after withdrawal.
+    let late_detail = phone
+        .core
+        .network_map_remote_connection_details(stale_detail_target)
+        .await;
+    assert_ne!(
+        late_detail.status,
+        NetworkMapRemoteDetailStatus::Loaded,
+        "late pre-background detail target must be rejected after access withdrawal"
+    );
+
+    // 5. After fresh recovery sees Studio paused, Studio remains locally
+    //    present as access paused while NAS stays purged.
+    let paused_studio = wait_for_history("Studio access paused", &collector, &mut rx, |s| {
+        s.servers
+            .iter()
+            .any(|srv| srv.name == "Studio" && srv.access_paused)
+    })
+    .await;
+    assert!(paused_studio.remote_machines.is_empty());
+    assert!(paused_studio.live_remote_detail_target_ids.is_empty());
+
+    sub.cancel();
 }

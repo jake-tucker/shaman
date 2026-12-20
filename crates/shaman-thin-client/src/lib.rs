@@ -216,6 +216,9 @@ pub struct CoreTimings {
     /// Injectable staleness, expiry, and staggering timings for passive remote
     /// network topology subscriptions (`#1250`, `#1296`, `#1303`).
     pub remote_topology: ThinRemoteTopologyTimings,
+    /// Minimum interval between routine measurement-only network map updates
+    /// while Low Data Mode (`NWPath.isConstrained`) is active (`#1251`, `#1304`).
+    pub low_data_measurement_min_interval: Duration,
 }
 
 impl Default for CoreTimings {
@@ -239,6 +242,8 @@ impl Default for CoreTimings {
             connectivity_check_deadline: shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
             draft_written_after: Duration::from_secs(1),
             remote_topology: ThinRemoteTopologyTimings::default(),
+            low_data_measurement_min_interval:
+                network_map::DEFAULT_LOW_DATA_MEASUREMENT_MIN_INTERVAL,
         }
     }
 }
@@ -933,6 +938,7 @@ impl ThinClient {
             PathChange::IgnoredStale | PathChange::NoOp => {}
             PathChange::ConstraintsOnly { low_data_mode } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
             }
             PathChange::ConnectivityLost {
                 low_data_mode,
@@ -940,18 +946,24 @@ impl ThinClient {
                 ..
             } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
                 if local_network_denied {
                     self.inner.listing.set_local_network_denied(true);
                 }
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(false);
+                self.inner.remote_topology.notify_changed();
+                self.inner.mark_network_map_refreshing();
             }
             PathChange::ConnectivityRestored { low_data_mode, .. } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(true);
+                self.inner.remote_topology.notify_changed();
+                self.inner.mark_network_map_refreshing();
                 if !self.inner.visibility.is_backgrounded() {
                     self.inner
                         .listing
@@ -965,12 +977,19 @@ impl ThinClient {
                 ..
             } => {
                 self.inner.visibility.set_low_data_mode(low_data_mode);
+                self.inner.set_network_map_low_data_mode(low_data_mode);
                 self.inner.listing.set_local_network_denied(
                     directive.permission == LanDiscoveryPermission::Denied || local_network_denied,
                 );
                 self.inner.remotes.forget_all_ways();
                 self.inner.remotes.refresh();
                 self.inner.listing.network_path(true);
+                self.inner.remote_topology.notify_changed();
+                if !is_initial {
+                    self.inner.mark_network_map_refreshing();
+                } else {
+                    self.inner.refresh_network_map_preserving_freshness();
+                }
                 if !self.inner.visibility.is_backgrounded() {
                     self.inner.listing.route_changed(is_initial);
                 }
@@ -1232,7 +1251,9 @@ impl ThinClient {
             ended_unclaimed: Mutex::default(),
             lan_discovery,
             visibility,
-            network_map: network_map::NetworkMapTracker::new(),
+            network_map: network_map::NetworkMapTracker::new(
+                timings.low_data_measurement_min_interval,
+            ),
             remote_topology,
             timings,
         });
@@ -1779,10 +1800,33 @@ impl Inner {
         );
     }
 
-    /// Marks local network map observations stale immediately on wake or
-    /// genuine foreground return, withdrawing backup readiness, discovery
-    /// matches, and measurements until genuine post-wake transport evidence
-    /// arrives.
+    /// Updates Low Data Mode (`NWPath.isConstrained`) on the passive network
+    /// map without invalidating current freshness.
+    fn set_network_map_low_data_mode(&self, enabled: bool) {
+        let local_fp = self.local_phone_fingerprint();
+        let inputs = self.network_map_inputs();
+        let live = self.redeemer.live_outgoing_connections();
+        let (discovery, discovery_standing) = self.network_map_discovery();
+        let remote_snapshot = self.remote_topology.snapshot();
+        self.network_map.set_low_data_mode(
+            enabled,
+            &local_fp,
+            &inputs,
+            &live,
+            &discovery,
+            discovery_standing,
+            &remote_snapshot,
+            |rep, dir, peer, cid| {
+                self.remote_topology
+                    .has_live_detail_ref(rep, dir, peer, cid)
+            },
+        );
+    }
+
+    /// Marks local network map observations stale immediately on wake, route
+    /// change, or genuine foreground return, withdrawing backup readiness,
+    /// discovery matches, and measurements until genuine post-wake transport
+    /// evidence arrives.
     fn mark_network_map_refreshing(&self) {
         let seq = *self.redeemer.connectivity_changes().borrow();
         let local_fp = self.local_phone_fingerprint();

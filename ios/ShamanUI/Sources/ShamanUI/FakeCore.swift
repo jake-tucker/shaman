@@ -122,6 +122,9 @@
       /// reported solely by Studio), correlated connections with disagreement and source ages, attributed desktop
       /// Tailscale observations on reveal, revocation mid-inspection, and stale reporting.
       case authorisedNetwork
+      /// A crowded network with 8 paired servers, 6 report-only machines, and 2 Bonjour interface groups for verifying
+      /// crowded layouts, Dynamic Type, zoom/pan reachability, and accessible list navigation.
+      case crowdedNetworkMap
     }
 
     /// What has the workstation of `pausedThere` pause the phone, and let it go on again, each time it is posted as a
@@ -140,6 +143,10 @@
     public static let mapStaleStudio = "com.jaketucker.shaman.fake.mapStaleStudio"
     public static let mapDisagree = "com.jaketucker.shaman.fake.mapDisagree"
     public static let mapRestoreRemote = "com.jaketucker.shaman.fake.mapRestoreRemote"
+    /// Darwin notifications driving Low Data Mode and background-return lifecycle transitions.
+    public static let mapLowDataOn = "com.jaketucker.shaman.fake.mapLowDataOn"
+    public static let mapLowDataOff = "com.jaketucker.shaman.fake.mapLowDataOff"
+    public static let mapBackgroundReturn = "com.jaketucker.shaman.fake.mapBackgroundReturn"
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
     public static let relay = "https://relay.example.com"
@@ -170,6 +177,7 @@
       var studioRevoked = false
       var studioStale = false
       var reportsDisagree = false
+      var lowDataMode = false
       var remoteGeneration: UInt64 = 1
       var latest: NetworkMapSnapshot?
     }
@@ -316,6 +324,25 @@
         case .emptyServer: [Self.scratch]
         case .networkMap, .authorisedNetwork:
           [Self.workstation(named: "Studio"), Self.laptop, Self.homelab, Self.scratch]
+        case .crowdedNetworkMap:
+          [
+            Self.workstation(named: "Studio"),
+            Self.laptop,
+            Self.homelab,
+            Self.scratch,
+            Self.workstation(
+              named: "buildbox",
+              fingerprint: "1111222233334444555566667777888899990000aaaabbbbccccddddeeee1111"),
+            Self.workstation(
+              named: "render",
+              fingerprint: "222233334444555566667777888899990000aaaabbbbccccddddeeeeffff2222"),
+            Self.workstation(
+              named: "storage",
+              fingerprint: "33334444555566667777888899990000aaaabbbbccccddddeeeeffff11113333"),
+            Self.workstation(
+              named: "bench",
+              fingerprint: "4444555566667777888899990000aaaabbbbccccddddeeeeffff111122224444"),
+          ]
         }
       sidekick = scenario == .sidekick
       onAnAcpProvider = scenario == .acpProvider || scenario == .acpLimited
@@ -372,7 +399,7 @@
           }
         }
       }
-      if scenario == .networkMap || scenario == .authorisedNetwork {
+      if scenario == .networkMap || scenario == .authorisedNetwork || scenario == .crowdedNetworkMap {
         let mapNotifications: [(String, @Sendable (FakeCore) -> Void)] = [
           (Self.mapHandoff, { $0.triggerNetworkMapHandoff() }),
           (Self.mapReplace, { $0.triggerNetworkMapReplacement() }),
@@ -384,6 +411,9 @@
           (Self.mapStaleStudio, { $0.triggerNetworkMapStaleStudio() }),
           (Self.mapDisagree, { $0.triggerNetworkMapDisagreement() }),
           (Self.mapRestoreRemote, { $0.triggerNetworkMapRestoreRemote() }),
+          (Self.mapLowDataOn, { $0.triggerNetworkMapLowDataMode(true) }),
+          (Self.mapLowDataOff, { $0.triggerNetworkMapLowDataMode(false) }),
+          (Self.mapBackgroundReturn, { $0.triggerNetworkMapBackgroundReturn() }),
         ]
         for (name, action) in mapNotifications {
           var token: Int32 = 0
@@ -1264,6 +1294,27 @@
       }
     }
 
+    public func triggerNetworkMapLowDataMode(_ enabled: Bool) {
+      updateNetworkMap { state in
+        state.lowDataMode = enabled
+      }
+    }
+
+    /// Simulates backgrounding the last foreground map, withdrawing Studio's
+    /// remote access, switching networks to cellular + Low Data Mode, and
+    /// returning to foreground (`Refreshing network`, invalidated local paths,
+    /// purged Studio-only report machines, and rejected late replies).
+    public func triggerNetworkMapBackgroundReturn() {
+      updateNetworkMap { state in
+        state.studioRevoked = true
+        state.studioStale = false
+        state.lowDataMode = true
+        state.freshness = .refreshing
+        state.browseGeneration &+= 1
+        state.remoteGeneration &+= 1
+      }
+    }
+
     private func updateNetworkMap(_ mutate: (inout FakeMapState) -> Void) {
       let snapshot = mapState.withLock { state -> NetworkMapSnapshot in
         mutate(&state)
@@ -1519,8 +1570,10 @@
         }
       }
 
+      mapProjector.setLowDataMode(enabled: state.lowDataMode)
       let discovery = NetworkMapDiscoveryObservation(
-        standing: (scenario == .networkMap || scenario == .authorisedNetwork) ? state.discoveryStanding : .idle,
+        standing: (scenario == .networkMap || scenario == .authorisedNetwork || scenario == .crowdedNetworkMap)
+          ? state.discoveryStanding : .idle,
         browseGeneration: state.browseGeneration,
         groups: discoveryGroups)
 
@@ -1534,8 +1587,108 @@
           freshness: freshness)
       }
 
+      if scenario == .crowdedNetworkMap {
+        return projectCrowdedNetworkMapLocked(
+          state: state,
+          rows: rows,
+          serverObs: serverObs,
+          localConnections: connections,
+          freshness: freshness)
+      }
+
       return mapProjector.project(
         servers: serverObs, connections: connections, discovery: discovery, freshness: freshness)
+    }
+
+    private func projectCrowdedNetworkMapLocked(
+      state: FakeMapState,
+      rows: [ServerRow],
+      serverObs: [NetworkMapServerObservation],
+      localConnections: [NetworkMapConnectionObservation],
+      freshness: NetworkMapFreshness
+    ) -> NetworkMapSnapshot {
+      let studioFp = rows.first(where: { $0.name == "Studio" })?.fingerprint ?? "studio-fp"
+      let wifiMembers = rows.prefix(2).map {
+        NetworkMapDiscoveryMemberInput(fingerprint: $0.fingerprint, ageMs: 3_000)
+      }
+      let ethMembers = rows.dropFirst(4).prefix(2).map {
+        NetworkMapDiscoveryMemberInput(fingerprint: $0.fingerprint, ageMs: 5_000)
+      }
+      let discovery = NetworkMapDiscoveryObservation(
+        standing: state.discoveryStanding,
+        browseGeneration: state.browseGeneration,
+        groups: [
+          NetworkMapDiscoveryGroupInput(
+            interfaceIndex: 4,
+            interfaceName: "en0",
+            interfaceDescription: "Wi-Fi",
+            browseGeneration: state.browseGeneration,
+            freshestAgeMs: 3_000,
+            members: wifiMembers),
+          NetworkMapDiscoveryGroupInput(
+            interfaceIndex: 9,
+            interfaceName: "en5",
+            interfaceDescription: "Ethernet",
+            browseGeneration: state.browseGeneration,
+            freshestAgeMs: 5_000,
+            members: ethMembers),
+        ])
+      let remoteNames = ["NAS", "attic", "archive", "runner-1", "runner-2", "mirror"]
+      let remoteRels: [NetworkMapRemoteRelationshipInput] = remoteNames.enumerated().map { idx, name in
+        NetworkMapRemoteRelationshipInput(
+          direction: .outgoing,
+          peerFingerprint: "crowded-remote-\(idx)",
+          peerName: name,
+          connectivity: .connected,
+          connections: [
+            NetworkMapRemoteConnectionInput(
+              connectionId: "conn-crowded-\(idx)",
+              correlationId: nil,
+              draining: false,
+              primaryKind: idx.isMultiple(of: 2) ? .directQuic : .relayQuic,
+              primaryLatencyMs: 20,
+              primaryLatencyAgeMs: 2_000,
+              primaryLatencyAwaiting: false,
+              backups: [],
+              backupEvidenceComplete: true,
+              canRevealDetails: false)
+          ],
+          recentChanges: [],
+          historyTruncated: false)
+      }
+      let coverage: [NetworkMapReporterCoverageInput] = rows.map { row in
+        let reporting = row.name == "Studio" && !state.studioRevoked
+        return NetworkMapReporterCoverageInput(
+          reporterId: row.fingerprint,
+          reporterName: row.name,
+          state: reporting ? .reporting : .accessRestricted,
+          stale: false,
+          delayed: false,
+          lastProgressAgeMs: reporting ? 2_000 : nil,
+          disclosedRelationshipCount: reporting ? UInt32(remoteRels.count) : 0)
+      }
+      let reports: [NetworkMapRemoteReportInput] =
+        state.studioRevoked
+        ? []
+        : [
+          NetworkMapRemoteReportInput(
+            reporterFingerprint: studioFp,
+            reporterName: "Studio",
+            stale: false,
+            delayed: false,
+            lastProgressAgeMs: 2_000,
+            historyGap: false,
+            relationships: remoteRels)
+        ]
+      return mapProjector.projectWithRemote(
+        localPhoneFingerprint: "this-iphone-fake-fp",
+        servers: serverObs,
+        connections: localConnections,
+        discovery: discovery,
+        freshness: freshness,
+        connectionCorrelations: [],
+        coverage: coverage,
+        remoteReports: reports)
     }
 
     private func projectAuthorisedNetworkLocked(
@@ -2374,9 +2527,10 @@
         pendingWithdrawal: false)
     }
 
-    private static func workstation(named name: String) -> ServerRow {
-      ServerRow(
-        remote: fingerprint, name: name, fingerprint: fingerprint, access: "Full", accessRemedy: nil,
+    private static func workstation(named name: String, fingerprint customFingerprint: String? = nil) -> ServerRow {
+      let fp = customFingerprint ?? Self.fingerprint
+      return ServerRow(
+        remote: fp, name: name, fingerprint: fp, access: "Full", accessRemedy: nil,
         checking: false, wrongPinNote: nil, connection: defaultConnection(),
         ways: [
           WayRow(address: "192.168.1.20:7791", state: .answering, words: "answering", login: nil),
