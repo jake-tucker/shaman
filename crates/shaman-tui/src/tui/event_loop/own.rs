@@ -52,10 +52,6 @@ pub(super) struct TuiClient {
     /// Reads the host clipboard for pastes, off the loop's thread.
     clipboard_reader: ClipboardReader,
     pub(super) listing_models: Option<(ModelListRequest, JoinHandle<()>)>,
-    /// What follows the login at each Relay, by the request it answers. A
-    /// later follower there takes the place of an earlier one, which nothing
-    /// awaits any longer, and one that has answered is let go.
-    relay_followers: HashMap<String, (crate::tui::RelayRequest, JoinHandle<()>)>,
     /// Which Client run this is, as it claims Notices of the Server: one for
     /// the whole run, so a claim asked again is known for the same one.
     notice_claimant: uuid::Uuid,
@@ -82,7 +78,7 @@ impl TuiClient {
         Self {
             clipboard_reader: ClipboardReader::new(native_clipboard_source),
             listing_models: None,
-            relay_followers: HashMap::new(),
+
             notice_claimant: uuid::Uuid::new_v4(),
             title_proposal: None,
             interactive_desktop: None,
@@ -321,14 +317,6 @@ impl Client for TuiClient {
                     self.title_proposal = None;
                 }
             }
-            // A follower that has answered has ended, so nothing holds on to it.
-            TuiAnswer::Relay(
-                ApplicationEvent::RelayLoginSettled { request, .. }
-                | ApplicationEvent::RelayLoginLost { request, .. },
-            ) => {
-                self.relay_followers
-                    .retain(|_, (follower, _)| follower != request);
-            }
             TuiAnswer::VisualStill(
                 ApplicationEvent::VisualStill { request, .. }
                 | ApplicationEvent::VisualStillFailed { request, .. },
@@ -354,9 +342,6 @@ impl Client for TuiClient {
     }
 
     fn access_detached(&mut self) {
-        for (_, (_, task)) in self.relay_followers.drain() {
-            task.abort();
-        }
         if let Some((_, task)) = self.interactive_desktop.take() {
             task.abort();
         }
@@ -601,35 +586,6 @@ impl TuiClient {
                     |error| ApplicationEvent::OfferWithdrawn { error },
                     relays(),
                 );
-            }
-            ApplicationTransition::BeginRelayLogin {
-                request,
-                address,
-                afresh,
-            } => {
-                spawn_relay_login(
-                    context.access_commands(),
-                    request,
-                    address,
-                    afresh,
-                    relays(),
-                );
-            }
-            ApplicationTransition::FollowRelayLogins(follows) => {
-                for follow in follows {
-                    let follower = spawn_relay_login_follower(
-                        context.access_commands(),
-                        follow.request,
-                        follow.address.clone(),
-                        relays(),
-                    );
-                    if let Some((_, earlier)) = self
-                        .relay_followers
-                        .insert(follow.address, (follow.request, follower))
-                    {
-                        earlier.abort();
-                    }
-                }
             }
             ApplicationTransition::ActOnIdentity { request, act } => {
                 let commands = context.access_commands();
@@ -1352,56 +1308,6 @@ fn spawn_remote_removal(commands: Administration, name: String, results: Answers
             .map_err(|error| error.to_string());
         let _ = results.send(PairingResult::RemoteRemoved { name, result });
     });
-}
-
-/// Has the Client's own Server log in at a Relay. It decides whether that begins
-/// a login, and carries one out from there, so it outlives this Client.
-fn spawn_relay_login(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    afresh: bool,
-    answers: Answers<ApplicationEvent>,
-) {
-    tokio::spawn(async move {
-        let answer = match commands.log_in_at_relay(&address, afresh).await {
-            Ok(lead) => match lead.standing {
-                crate::protocol::RelayLoginStanding::Begun { login }
-                | crate::protocol::RelayLoginStanding::UnderWay { login } => {
-                    ApplicationEvent::RelayLoginBegun { request, login }
-                }
-                crate::protocol::RelayLoginStanding::Standing { relay } => {
-                    ApplicationEvent::RelayLoginStands { request, relay }
-                }
-            },
-            Err(error) => ApplicationEvent::RelayLoginNotBegun {
-                request,
-                identity_problem: identity_problem(&error),
-                error: error.to_string(),
-                address,
-            },
-        };
-        let _ = answers.send(answer);
-    });
-}
-
-/// Follows the latest login at a Relay until the Server reports it ended.
-fn spawn_relay_login_follower(
-    commands: Administration,
-    request: crate::tui::RelayRequest,
-    address: String,
-    answers: Answers<ApplicationEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let answer = match commands.follow_relay_login(&address).await {
-            Ok(login) => ApplicationEvent::RelayLoginSettled { request, login },
-            Err(error) => ApplicationEvent::RelayLoginLost {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = answers.send(answer);
-    })
 }
 
 /// Chooses whether the Client's own Server Serves through a Relay, answering

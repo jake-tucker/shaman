@@ -1013,8 +1013,24 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             )
         };
         let lines = match step {
-            LoginStep::Waiting(login) => {
-                relay_login_lines(relay, login, Some(CONTEXT), content_width, theme)
+            LoginStep::Waiting(login) => relay_login_lines(
+                relay,
+                login,
+                Some(&format!(
+                    "{CONTEXT}. {}",
+                    shaman_client_model::relays::APPROVAL
+                )),
+                content_width,
+                theme,
+            ),
+            LoginStep::ConfirmAdd(_) => {
+                let mut lines = heading();
+                lines.extend(wrapped_lines(
+                    "This saves the relay on this machine. Enter add and log in · Esc back",
+                    content_width,
+                    theme.text.subdued,
+                ));
+                lines
             }
             LoginStep::Stopped(why) => {
                 let mut lines = heading();
@@ -2095,12 +2111,28 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                     .map(|row| Line::styled(row.text.to_owned(), theme.feedback.error)),
             );
         }
-        lines.push(Line::styled("Enter add · Esc back", theme.text.subdued));
+        lines.extend(wrapped_lines(
+            if overlay.asked_by().is_none() {
+                "Enter add · Ctrl+Enter add and log in · Esc back"
+            } else {
+                "Enter add · Esc back"
+            },
+            content_width,
+            theme.text.subdued,
+        ));
     } else if let Some((address, login)) = overlay.login_display() {
         lines.extend(relay_login_lines(
             address,
             login,
-            None,
+            overlay
+                .held(address)
+                .map(|r| {
+                    shaman_client_model::relays::login_warning(
+                        r,
+                        state.model.settings().serving.enabled,
+                    )
+                })
+                .as_deref(),
             content_width,
             theme,
         ));
@@ -2130,7 +2162,7 @@ fn render_relay_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 .collect::<Vec<_>>()
         });
         // The keys are taught for the Relay the reader is on: a login is
-        // offered only at one that needs it, never at one merely Unreachable.
+        // offered for renewal, never just because the relay is unreachable.
         // An armed removal says so where the keys are taught, so the second
         // press is the reader's own and every other key is plainly the way
         // out. They wrap rather than run off a narrow box, and are laid out
@@ -2292,7 +2324,7 @@ fn relay_login_lines(
     lines.push(Line::styled(login.user_code.clone(), heading));
     lines.push(Line::styled("Waiting for the login…", theme.text.subdued));
     lines.extend(wrapped_lines(
-        "a copy address · c copy code · Esc back",
+        "o open browser · a copy address · c copy code · Esc back",
         width,
         theme.text.subdued,
     ));

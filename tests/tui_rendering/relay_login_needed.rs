@@ -140,7 +140,7 @@ fn a_relay_that_needs_a_login_offers_one_and_one_merely_unreachable_does_not() {
         "a relay merely unreachable is offered no login: {keys}"
     );
     press(&mut application, KeyCode::Down);
-    assert!(!keys_taught(&application).contains("log in"));
+    assert!(keys_taught(&application).contains("log in again"));
 
     // A login under way is shown again rather than begun anew.
     push(

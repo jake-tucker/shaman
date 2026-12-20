@@ -593,6 +593,48 @@ impl RunLoop {
         let runtime = |request| Ask::Runtime(request);
         match transition {
             Transition::Continue => {}
+            Transition::BeginRelayLogin {
+                request,
+                address,
+                afresh,
+            } => {
+                if let Some(operation) = self
+                    .application
+                    .state
+                    .model
+                    .relay_login_operation(&address, afresh)
+                {
+                    self.relay_request(request, operation, asks);
+                } else {
+                    self.application
+                        .state
+                        .relay_overlay
+                        .login_not_begun(request, shaman_client_model::relays::CHANGED);
+                    self.application
+                        .state
+                        .connect_overlay
+                        .login_not_begun(request, shaman_client_model::relays::CHANGED);
+                }
+            }
+            Transition::FollowRelayLogins(follows) => {
+                for follow in follows {
+                    if let Some(login) = self
+                        .application
+                        .state
+                        .relay_overlay
+                        .under_way(&follow.address)
+                    {
+                        self.relay_request(
+                            follow.request,
+                            shaman_client_model::relays::Operation::Follow(
+                                follow.address,
+                                login.attempt,
+                            ),
+                            asks,
+                        );
+                    }
+                }
+            }
             Transition::ListRelays(request) => {
                 self.relay_request(request, shaman_client_model::relays::Operation::List, asks)
             }
@@ -1670,17 +1712,48 @@ impl RunLoop {
                 {
                     let request = crate::tui::RelayRequest(caller);
                     let event = match outcome {
+                        Outcome::Login(reply) => {
+                            use shaman_protocol::RelayLoginStanding;
+                            if let Some(list) = reply.refreshed {
+                                self.application.state.receive_relays(list);
+                            }
+                            match reply.result {
+                                Ok(
+                                    RelayLoginStanding::Begun { login }
+                                    | RelayLoginStanding::UnderWay { login },
+                                ) => ApplicationEvent::RelayLoginBegun { request, login },
+                                Ok(RelayLoginStanding::Standing { relay }) => {
+                                    ApplicationEvent::RelayLoginStands { request, relay }
+                                }
+                                Err(error) => ApplicationEvent::RelayLoginNotBegun {
+                                    request,
+                                    address: reply.address,
+                                    error,
+                                    identity_problem: reply.problem,
+                                },
+                            }
+                        }
+                        Outcome::Followed { result, refreshed } => {
+                            if let Some(list) = refreshed {
+                                self.application.state.receive_relays(list);
+                            }
+                            match result {
+                                Ok(login) => ApplicationEvent::RelayLoginSettled { request, login },
+                                Err(error) => ApplicationEvent::RelayLoginLost { request, error },
+                            }
+                        }
                         Outcome::List(Ok(listing)) => {
                             ApplicationEvent::RelaysListed { request, listing }
                         }
                         Outcome::List(Err(error)) => {
                             ApplicationEvent::RelayListingFailed { request, error }
                         }
-                        Outcome::Added(Ok(relay)) => ApplicationEvent::RelayAdded {
+
+                        Outcome::Added(Ok(relay), _) => ApplicationEvent::RelayAdded {
                             request,
                             relay: *relay,
                         },
-                        Outcome::Added(Err(error)) => {
+                        Outcome::Added(Err(error), _) => {
                             ApplicationEvent::RelayAdditionFailed { request, error }
                         }
                         Outcome::Removed(result) => {

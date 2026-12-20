@@ -9889,7 +9889,7 @@ mod tests {
                 .add(&relay_addr)
                 .unwrap_or_else(|e| panic!("add relay: {}", e.message));
             let lead = relays
-                .log_in(&relay_addr, false)
+                .log_in(&relay_addr, false, None)
                 .await
                 .unwrap_or_else(|e| panic!("start relay login: {}", e.message));
             let user_code = match lead.standing {

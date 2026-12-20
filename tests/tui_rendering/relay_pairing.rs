@@ -90,7 +90,9 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
         "a relay is served through only once its user chooses to: {shown}"
     );
     assert!(
-        prose(&application).contains("↑↓ choose · a add · s serve through · x remove · Esc close"),
+        prose(&application).contains(
+            "↑↓ choose · a add · Enter log in again · s serve through · x remove · Esc close"
+        ),
         "{}",
         prose(&application)
     );
@@ -128,8 +130,9 @@ fn relay_lets_the_user_choose_per_relay_whether_the_server_serves_through_it() {
         "{shown}"
     );
     assert!(
-        prose(&application)
-            .contains("↑↓ choose · a add · s stop serving through · x remove · Esc close"),
+        prose(&application).contains(
+            "↑↓ choose · a add · Enter log in again · s stop serving through · x remove · Esc close"
+        ),
         "{}",
         prose(&application)
     );
@@ -242,7 +245,9 @@ fn the_serve_through_choice_is_only_ever_shown_as_the_server_pictures_it() {
         "nothing the list was answered is written over the server's picture: {shown}"
     );
     assert!(
-        prose(&application).contains("↑↓ choose · a add · s serve through · x remove · Esc close"),
+        prose(&application).contains(
+            "↑↓ choose · a add · Enter log in again · s serve through · x remove · Esc close"
+        ),
         "{}",
         prose(&application)
     );
@@ -856,7 +861,7 @@ fn redeeming_through_a_relay_this_server_is_not_logged_in_at_logs_in_there_and_c
     );
 
     settle(&mut application, follower, done(pending()));
-    let (second, resumed) = resumed(&mut application);
+    let (second, resumed) = confirm_after_login(&mut application);
     assert_ne!(first, second, "the redemption carried on is asked afresh");
     assert_eq!(resumed, redemption, "and is the same redemption");
     assert!(
@@ -880,8 +885,13 @@ fn a_relay_this_server_holds_no_entry_for_is_added_before_its_login_begins() {
     push(&mut application, 1, Vec::new());
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
 
+    assert_eq!(
+        refused_for_login(&mut application, first),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&application).contains("add and log in"));
     let ApplicationTransition::AddRelay { request, address } =
-        refused_for_login(&mut application, first)
+        press(&mut application, KeyCode::Enter)
     else {
         panic!("a relay the server holds no entry for is added first");
     };
@@ -909,7 +919,7 @@ fn a_relay_this_server_holds_no_entry_for_is_added_before_its_login_begins() {
         3,
         vec![with_login(logged_in(COMPANY), done(pending()))],
     );
-    let (second, _) = resumed(&mut application);
+    let (second, _) = confirm_after_login(&mut application);
     settle(&mut application, follower, done(pending()));
     assert!(
         application.take_relay_retries().is_empty(),
@@ -928,8 +938,12 @@ fn an_addition_the_server_refuses_stops_the_redemption_there() {
     let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
-    let ApplicationTransition::AddRelay { request, .. } =
-        refused_for_login(&mut application, first)
+    assert_eq!(
+        refused_for_login(&mut application, first),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&application).contains("add and log in"));
+    let ApplicationTransition::AddRelay { request, .. } = press(&mut application, KeyCode::Enter)
     else {
         panic!("a relay the server holds no entry for is added first");
     };
@@ -1078,7 +1092,7 @@ fn esc_steps_back_from_the_login_and_pairing_again_shows_the_same_login_rather_t
     );
 
     settle(&mut application, follower, done(pending()));
-    let (resumed_request, _) = resumed(&mut application);
+    let (resumed_request, _) = confirm_after_login(&mut application);
     redeemed(&mut application, resumed_request);
     assert!(
         prose(&application).contains("Paired remotes"),
@@ -1154,7 +1168,7 @@ fn a_login_restored_from_another_server_of_the_account_carries_the_redemption_on
     followed_at(begun(&mut application, beginning, pending()), COMPANY);
 
     push(&mut application, 2, vec![logged_in(COMPANY)]);
-    resumed(&mut application);
+    confirm_after_login(&mut application);
 }
 
 #[test]
@@ -1212,7 +1226,7 @@ fn a_refusal_under_different_accounts_is_said_on_the_step_that_failed_in_words_t
         let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
         let follower = followed_at(begun(&mut application, beginning, pending()), COMPANY);
         settle(&mut application, follower, done(pending()));
-        let (second, _) = resumed(&mut application);
+        let (second, _) = confirm_after_login(&mut application);
 
         application
             .handle_event(ApplicationEvent::InviteRedemptionFailed {
@@ -1412,8 +1426,12 @@ fn the_relay_being_added_and_logged_in_at_is_shown_by_its_whole_address() {
     preview(&mut application, vec![Way::Relay(LONG.to_owned())]);
     prepare_after_confirm(&mut application);
     let (request, _) = redemption(press(&mut application, KeyCode::Enter));
-    let ApplicationTransition::AddRelay { request, .. } =
-        refused_for_login_at(&mut application, request, LONG)
+    assert_eq!(
+        refused_for_login_at(&mut application, request, LONG),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&application).contains("add and log in"));
+    let ApplicationTransition::AddRelay { request, .. } = press(&mut application, KeyCode::Enter)
     else {
         panic!("a relay the server holds no entry for is added first");
     };
@@ -1473,7 +1491,7 @@ fn a_login_restored_while_its_login_is_being_begun_carries_the_redemption_on_and
     // Another Server of the Account restores the Login before the Server
     // answers the login begun here.
     push(&mut application, 2, vec![logged_in(COMPANY)]);
-    let (second, _) = resumed(&mut application);
+    let (second, _) = confirm_after_login(&mut application);
     assert_eq!(
         begun(&mut application, beginning, pending()),
         ApplicationTransition::Continue,
@@ -1497,14 +1515,14 @@ fn a_login_the_server_finds_standing_as_it_is_asked_carries_the_redemption_on() 
     push(&mut application, 1, vec![relay(COMPANY)]);
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
     let request = beginning(refused_for_login(&mut application, first), COMPANY);
-    let ApplicationTransition::RedeemInvite { .. } = application
+    let ApplicationTransition::Continue = application
         .handle_event(ApplicationEvent::RelayLoginStands {
             request,
             relay: Box::new(logged_in(COMPANY)),
         })
         .expect("take the login that stands")
     else {
-        panic!("the redemption carries on");
+        panic!("login must stop at review");
     };
     assert!(!prose(&application).contains(CODE));
 }
@@ -1549,13 +1567,17 @@ fn a_login_restored_while_its_relay_is_being_added_carries_the_redemption_on() {
     let mut application = super::support::access_application();
     push(&mut application, 1, Vec::new());
     let (first, _) = pair(&mut application, vec![Way::Relay(COMPANY.to_owned())]);
-    let ApplicationTransition::AddRelay { request, .. } =
-        refused_for_login(&mut application, first)
+    assert_eq!(
+        refused_for_login(&mut application, first),
+        ApplicationTransition::Continue
+    );
+    assert!(prose(&application).contains("add and log in"));
+    let ApplicationTransition::AddRelay { request, .. } = press(&mut application, KeyCode::Enter)
     else {
         panic!("a relay the server holds no entry for is added first");
     };
     push(&mut application, 2, vec![logged_in(COMPANY)]);
-    resumed(&mut application);
+    confirm_after_login(&mut application);
     assert!(
         !matches!(
             application
@@ -1579,7 +1601,11 @@ fn a_login_the_client_already_hears_stands_carries_the_redemption_on_at_once() {
     // The Login was restored between the Server refusing and this Client
     // hearing of it.
     push(&mut application, 2, vec![logged_in(COMPANY)]);
-    let (second, again) = redemption(refused_for_login(&mut application, first));
+    assert_eq!(
+        refused_for_login(&mut application, first),
+        ApplicationTransition::Continue
+    );
+    let (second, again) = confirm_after_login(&mut application);
     assert_ne!(first, second);
     assert_eq!(again, redemption_asked);
 }
@@ -1588,7 +1614,7 @@ fn a_login_the_client_already_hears_stands_carries_the_redemption_on_at_once() {
 
 #[test]
 fn a_follower_that_ends_on_a_later_login_never_leaves_the_redemption_waiting() {
-    for (later, carried_on) in [
+    for (later, succeeded) in [
         (
             RelayLogin {
                 attempt: uuid::Uuid::from_u128(2),
@@ -1629,8 +1655,9 @@ fn a_follower_that_ends_on_a_later_login_never_leaves_the_redemption_waiting() {
             !shown.contains("Waiting for the login…"),
             "nothing is left waiting on a login no follower follows: {shown}"
         );
-        if carried_on {
-            resumed(&mut application);
+        if succeeded {
+            assert!(application.take_relay_retries().is_empty());
+            assert!(shown.contains("replaced this one"), "{shown}");
         } else {
             assert!(
                 shown.contains(&format!(
@@ -1824,7 +1851,7 @@ fn a_redemption_carried_on_and_refused_for_a_login_again_stops_rather_than_log_i
     let beginning = beginning(refused_for_login(&mut application, first), COMPANY);
     let follower = followed_at(begun(&mut application, beginning, pending()), COMPANY);
     settle(&mut application, follower, done(pending()));
-    let (second, _) = resumed(&mut application);
+    let (second, _) = confirm_after_login(&mut application);
 
     assert_eq!(
         refused_for_login(&mut application, second),
@@ -2003,7 +2030,7 @@ fn space_on_a_row_needing_a_login_begins_it_in_place_and_the_row_is_offered_once
 }
 
 #[test]
-fn a_login_done_in_place_ticks_the_relay_and_the_next_invite_offers_it_without_reopening() {
+fn a_login_done_in_place_leaves_the_newly_eligible_relay_unchecked() {
     let mut application = serve_on(vec![serving_through(relay(COMPANY))]);
     let follower = log_in_from_serve(&mut application, COMPANY, pending());
 
@@ -2017,11 +2044,12 @@ fn a_login_done_in_place_ticks_the_relay_and_the_next_invite_offers_it_without_r
 
     let shown = prose(&application);
     assert!(shown.contains("Choose invite addresses"), "{shown}");
-    assert!(shown.contains(&format!("[x] Relay {COMPANY}")), "{shown}");
+    assert!(shown.contains(&format!("[ ] Relay {COMPANY}")), "{shown}");
     assert!(
         shown.contains(&format!("Logged in at {COMPANY} as octocat")),
         "{shown}"
     );
+    press(&mut application, KeyCode::Char(' '));
     let (_, asked) = issuance(press(&mut application, KeyCode::Enter));
     assert_eq!(
         asked.ways,
@@ -2115,7 +2143,7 @@ fn leaving_serve_during_a_login_leaves_it_under_way_and_reopening_serve_finds_it
         vec![serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
@@ -2201,7 +2229,7 @@ fn a_login_another_client_began_is_shown_and_followed_from_serve() {
         vec![serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
@@ -2232,14 +2260,14 @@ fn a_picture_showing_the_login_done_returns_the_display_to_the_picker() {
         )],
     );
     let shown = prose(&application);
-    assert!(shown.contains(&format!("[x] Relay {COMPANY}")), "{shown}");
+    assert!(shown.contains(&format!("[ ] Relay {COMPANY}")), "{shown}");
 
     // The follower's answer, arriving after, moves nothing on screen.
     assert_eq!(
         settled(&mut application, follower, done(pending())),
         ApplicationTransition::Continue
     );
-    assert!(prose(&application).contains(&format!("[x] Relay {COMPANY}")));
+    assert!(prose(&application).contains(&format!("[ ] Relay {COMPANY}")));
 }
 
 #[test]
@@ -2418,10 +2446,9 @@ fn the_serve_rows_actions_are_semantic_commands() {
     assert!(prose(&application).contains("Add a relay"));
 }
 
-/// A way the reader left out is theirs to have left out, until they put that
-/// very Relay right: pressing the key on its row says they want it offered.
+/// Login must preserve the reader's explicit exclusion.
 #[test]
-fn a_relay_put_right_is_ticked_even_where_the_reader_had_left_it_out() {
+fn logging_in_does_not_select_a_relay_the_reader_left_out() {
     let mut application = serve_on(vec![serving_through(logged_in(COMPANY))]);
     press(&mut application, KeyCode::Char(' '));
     assert!(
@@ -2448,12 +2475,12 @@ fn a_relay_put_right_is_ticked_even_where_the_reader_had_left_it_out() {
         vec![serving_through(logged_in(COMPANY))],
     );
     assert!(
-        prose(&application).contains(&format!("[x] Relay {COMPANY}")),
+        prose(&application).contains(&format!("[ ] Relay {COMPANY}")),
         "{}",
         prose(&application)
     );
     let (_, asked) = issuance(press(&mut application, KeyCode::Enter));
-    assert_eq!(asked.ways, vec![direct(), Way::Relay(COMPANY.to_owned())]);
+    assert_eq!(asked.ways, vec![direct()]);
 }
 
 /// Only the Relay put right: what else the reader left out stays left out, and
@@ -2992,7 +3019,7 @@ fn a_login_going_on_beneath_the_address_entry_leaves_it_as_it_is() {
 
     press(&mut application, KeyCode::Esc);
     assert!(
-        prose(&application).contains(&format!("[x] Relay {HOME}")),
+        prose(&application).contains(&format!("[ ] Relay {HOME}")),
         "{}",
         prose(&application)
     );
@@ -3740,11 +3767,11 @@ fn redemption(transition: ApplicationTransition) -> (ConnectRequest, RedeemInvit
     }
 }
 
-/// The redemption carried on once the login it waited on is done.
-fn resumed(application: &mut Application) -> (ConnectRequest, RedeemInviteRequest) {
-    let mut carried = application.take_relay_retries();
-    assert_eq!(carried.len(), 1, "one redemption carried on: {carried:?}");
-    redemption(carried.remove(0))
+/// Login returns to review. Only another explicit press can pair.
+fn confirm_after_login(application: &mut Application) -> (ConnectRequest, RedeemInviteRequest) {
+    assert!(application.take_relay_retries().is_empty());
+    assert!(!prose(application).contains(CODE));
+    redemption(press(application, KeyCode::Enter))
 }
 
 /// Has the Server refuse the redemption `request` asked for, for want of a

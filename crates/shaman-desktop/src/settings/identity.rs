@@ -493,11 +493,17 @@ impl Window {
             IdentityStepAction::Nothing => return,
             IdentityStepAction::Cancelled { explanation, .. } => {
                 view.notice = Some(explanation.into());
+                self.model.hide_relay_login();
                 return;
             }
             IdentityStepAction::Completed(done) => {
                 view.notice = Some(done.notice);
-                if done.resume == IdentityUse::EnableServing
+                if let IdentityUse::RelayLogin(address) = &done.resume
+                    && self.model.access_reading().ready
+                    && let Some(operation) = self.model.resume_relay_login(address)
+                {
+                    self.ask_relays(operation);
+                } else if done.resume == IdentityUse::EnableServing
                     && self.model.access_reading().ready
                     && !self.model.settings().serving.enabled
                 {
@@ -960,6 +966,72 @@ mod tests {
             ask,
             Ask::Runtime(RuntimeRequest::MutateSetting { .. } | RuntimeRequest::Identity(_))
         )));
+    }
+
+    #[test]
+    fn add_and_login_advances_once_to_identity_then_only_to_login() {
+        use shaman_client_model::relays::{Answer, Operation, Outcome};
+        let (mut opened, mut replies) = fresh_identity();
+        let rt = &mut opened.rt;
+        let address = "https://west.example";
+        let mut list = shaman_protocol::RelayListing {
+            instance: uuid::Uuid::nil(),
+            revision: 1,
+            relays: vec![],
+        };
+        land(rt, server(ManagedEvent::Relays(list.clone())));
+        rt.update(|w, _| w.settings.relay_input = rune::TextEdit::new("https://west.example/"));
+        settled(rt);
+        super::super::tests::scroll_list_to(rt, "relay-entry-add-login");
+        press(rt, "relay-entry-add-login");
+        let ticket = asked(&mut replies)
+            .into_iter()
+            .find_map(|ask| match ask {
+                Ask::Runtime(RuntimeRequest::RelayEntries(request))
+                    if request.operation == Operation::Add(address.into()) =>
+                {
+                    Some(request.ticket)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(!rt.state.settings.identity.step.is_open());
+        list.revision += 1;
+        let entry = shaman_protocol::Relay {
+            address: address.into(),
+            state: shaman_protocol::RelayState::LoginNeeded,
+            unreachable: None,
+            account: None,
+            login: None,
+            serve_through: false,
+            login_needed_notice: None,
+            pinned_in: None,
+        };
+        list.relays.push(entry.clone());
+        crate::testing::hand(
+            rt,
+            shaman_client_runtime::RuntimeEvent::RelayEntries(Answer {
+                ticket,
+                outcome: Outcome::Added(Ok(Box::new(entry)), Some(list)),
+            }),
+        );
+        let probe = only_request(&mut replies, IdentityOperation::Probe);
+        for expected in [1, 0] {
+            answer(rt, &probe, IdentityResult::Ready("In hardware".into()));
+            let sent = asked(&mut replies);
+            assert!(
+                !sent
+                    .iter()
+                    .any(|a| matches!(a, Ask::Runtime(RuntimeRequest::MutateSetting { .. })))
+            );
+            let logins = sent.into_iter().filter(|ask| {
+                matches!(ask, Ask::Runtime(RuntimeRequest::RelayEntries(request))
+                    if matches!(&request.operation, Operation::Login {
+                        address: target, afresh: false, revision: 2
+                    } if target == address))
+            });
+            assert_eq!(logins.count(), expected);
+        }
     }
 
     #[test]

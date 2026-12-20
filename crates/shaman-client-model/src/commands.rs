@@ -569,6 +569,8 @@ pub enum SemanticCommandId {
     RelayLogin,
     RelayCopyAddress,
     RelayCopyCode,
+    RelayOpenBrowser,
+    RelayAddLogin,
     /// Arms the selected Relay's removal, and removes it when it is already
     /// armed, as ending a Pairing is asked for twice.
     RelayRemove,
@@ -1250,6 +1252,8 @@ impl SemanticCommandId {
             Self::RelayAddressDeleteBackward => "relay.address.delete-backward",
             Self::RelayLogin => "relay.login",
             Self::RelayCopyAddress => "relay.login.copy-address",
+            Self::RelayOpenBrowser => "relay.login.browser",
+            Self::RelayAddLogin => "relay.add-login",
             Self::RelayCopyCode => "relay.login.copy-code",
             Self::RelayRemove => "relay.remove",
             Self::RelayServeThroughToggle => "relay.serve-through.toggle",

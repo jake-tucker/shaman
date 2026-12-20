@@ -81,10 +81,11 @@ fn relay_opens_the_list_of_the_servers_relays_with_each_ones_state() {
         entry(&list, LAPSED).contains("Unreachable · the relay did not answer"),
         "{list}"
     );
-    // A login is offered at the Relay the keys are on only where it needs
-    // one: not where it stands, nor where it is merely Unreachable.
+    // Renewal is deliberate. An outage alone does not call for a login.
     assert!(
-        list.contains("↑↓ choose · a add · s serve through · x remove · Esc close"),
+        prose(&application).contains(
+            "↑↓ choose · a add · Enter log in again · s serve through · x remove · Esc close"
+        ),
         "{list}"
     );
     press(&mut application, KeyCode::Down);
@@ -337,6 +338,31 @@ fn a_duplicate_address_selects_the_existing_entry_without_adding_or_logging_in()
     assert!(entry(&list, COMPANY).contains('›'), "{list}");
 }
 #[test]
+fn adding_and_logging_in_waits_for_the_saved_entry() {
+    let mut application = open_on(Vec::new());
+    press(&mut application, KeyCode::Char('a'));
+    type_terminal_text(&mut application, COMPANY);
+    let key = InputEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+    let request = addition(
+        application.take_terminal_event(key).unwrap().transition,
+        COMPANY,
+    );
+    let ApplicationTransition::ListRelays(refresh) = application
+        .handle_event(ApplicationEvent::RelayAdded {
+            request,
+            relay: relay(COMPANY),
+        })
+        .unwrap()
+    else {
+        panic!("refresh the saved entry")
+    };
+    beginning(
+        list(&mut application, refresh, vec![relay(COMPANY)]),
+        COMPANY,
+    );
+}
+
+#[test]
 fn a_relay_is_added_by_its_address() {
     let mut application = open_on(Vec::new());
     let empty = rendered_application_rows(&application).join("\n");
@@ -349,7 +375,7 @@ fn a_relay_is_added_by_its_address() {
     let address_entry = rendered_application_rows(&application).join("\n");
     assert!(address_entry.contains("Add a relay"), "{address_entry}");
     assert!(
-        address_entry.contains("Enter add · Esc back"),
+        address_entry.contains("Enter add · Ctrl+Enter add and log in · Esc back"),
         "{address_entry}"
     );
 
@@ -513,6 +539,11 @@ fn the_login_display_shows_where_to_go_and_the_code_each_copyable_and_resolves_o
         "{display}"
     );
     assert!(display.contains(VISIT), "{display}");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('o')),
+        ApplicationTransition::OpenHyperlink(VISIT.into())
+    );
+    assert!(prose(&application).contains(CODE));
     assert!(display.contains(CODE), "{display}");
     assert!(display.contains("Waiting for the login…"), "{display}");
     assert!(

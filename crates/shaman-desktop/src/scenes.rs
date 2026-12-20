@@ -2040,6 +2040,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-relay-pinned", |w| {
         access::pose_relays(w, true, false)
     }),
+    ("settings-relay-expired", access::pose_expired_login),
+    ("settings-relay-login", |w| access::pose_login(w, false)),
+    ("settings-relay-browser-failed", |w| {
+        access::pose_login(w, true)
+    }),
     ("settings-relay-removal", |w| {
         access::pose_relays(w, false, true)
     }),

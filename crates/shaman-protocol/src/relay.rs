@@ -323,6 +323,8 @@ pub struct RelayMachine {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RelayLoginRequest {
     pub afresh: bool,
+    /// The run and revision seen when choosing a login action in a client.
+    pub reviewed: Option<(Uuid, u64)>,
 }
 
 /// Where logging in at a Relay got to, as [`RelayLoginRequest`] asked: the Server

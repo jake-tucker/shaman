@@ -4,14 +4,48 @@ use shaman_managed_client::Administration;
 
 pub(crate) async fn run(local: Administration, request: Request) -> Answer {
     let outcome = match request.operation {
+        Operation::Login {
+            address,
+            afresh,
+            revision,
+        } => {
+            let result = local
+                .reviewed_relay_login(&address, afresh, Some((request.ticket.instance, revision)))
+                .await;
+            let problem = result
+                .as_ref()
+                .err()
+                .and_then(|e| {
+                    e.chain()
+                        .find_map(|cause| cause.downcast_ref::<shaman_protocol::SessionError>())
+                })
+                .and_then(|e| e.identity_problem.clone());
+            // Reconcile even a lost PUT reply, without repeating the mutation.
+            let refreshed = local.list_relays().await.ok();
+            Outcome::Login(Box::new(shaman_client_model::relays::LoginAnswer {
+                address,
+                problem,
+                refreshed,
+                result: result.map(|lead| lead.standing).map_err(|e| e.to_string()),
+            }))
+        }
+        Operation::Follow(address, _) => {
+            let result = local
+                .follow_relay_login(&address)
+                .await
+                .map_err(|e| e.to_string());
+            let refreshed = local.list_relays().await.ok();
+            Outcome::Followed { result, refreshed }
+        }
         Operation::List => Outcome::List(local.list_relays().await.map_err(|e| e.to_string())),
-        Operation::Add(address) => Outcome::Added(
-            local
+        Operation::Add(address) => {
+            let result = local
                 .add_relay(address)
                 .await
                 .map(Box::new)
-                .map_err(|e| e.to_string()),
-        ),
+                .map_err(|e| e.to_string());
+            Outcome::Added(result, local.list_relays().await.ok())
+        }
         Operation::Remove(address, review) => Outcome::Removed(
             local
                 .remove_reviewed_relay(&address, review)

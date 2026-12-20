@@ -213,6 +213,8 @@ impl Services {
             posed_files: drops.posed.clone(),
             copied: clipboard.copied.clone(),
             copied_images: clipboard.copied_images.clone(),
+            #[cfg(test)]
+            fail_links: links.fail.clone(),
             opened: links.opened.clone(),
             forced_or_read: appearance.forced_or_read.clone(),
             quits: quit.quits.clone(),
@@ -414,10 +416,14 @@ pub(crate) trait Clipboard {
 }
 
 /// Opening a link in the system's browser, as one followed in a Message does.
+pub(crate) type OpenFailure = Box<dyn FnOnce(&mut crate::window::Window)>;
 pub(crate) trait OpenLink {
     /// Asks for `url` to be opened by the system's own handler for it once the handler's frame is done: the browser
     /// for `http:` and `https:`, the mail app for `mailto:`. A link of any other scheme opens nothing.
-    fn open(&mut self, tx: &mut Tx, url: &str);
+    fn open(&mut self, tx: &mut Tx, url: &str) {
+        self.try_open(tx, url, None);
+    }
+    fn try_open(&mut self, tx: &mut Tx, url: &str, failure: Option<OpenFailure>) -> bool;
 }
 
 /// Quitting the app, as a whole-window state's "Quit" does.
@@ -699,10 +705,19 @@ impl MenuBar for NoopMenuBar {
 struct RuneLinks;
 
 impl OpenLink for RuneLinks {
-    fn open(&mut self, tx: &mut Tx, url: &str) {
+    fn try_open(&mut self, tx: &mut Tx, url: &str, failure: Option<OpenFailure>) -> bool {
         // Rune refuses a link of any scheme but `http:`, `https:` and `mailto:` here, and opens nothing for it: an
         // Agent's link to anything else is not the browser's to follow.
-        let _ = tx.open_url(url);
+        if let Some(failed) = failure {
+            tx.open_url_then(url, move |w: &mut crate::window::Window, result, _| {
+                if result.is_err() {
+                    failed(w);
+                }
+            })
+            .is_ok()
+        } else {
+            tx.open_url(url).is_ok()
+        }
     }
 }
 
@@ -795,6 +810,8 @@ pub(crate) struct Recorded {
     pub(crate) copied: Rc<RefCell<Vec<String>>>,
     /// Every PNG image payload written to the clipboard, in order.
     pub(crate) copied_images: Rc<RefCell<Vec<Vec<u8>>>>,
+    #[cfg(test)]
+    pub(crate) fail_links: Rc<std::cell::Cell<bool>>,
     /// Every link asked to be opened, in order.
     pub(crate) opened: Rc<RefCell<Vec<String>>>,
     /// Every form forced on the native frame and every read of the OS's appearance, in order.
@@ -944,13 +961,15 @@ impl Clipboard for RecordingClipboard {
 #[cfg(any(debug_assertions, test))]
 #[derive(Default)]
 struct RecordingLinks {
+    fail: Rc<std::cell::Cell<bool>>,
     opened: Rc<RefCell<Vec<String>>>,
 }
 
 #[cfg(any(debug_assertions, test))]
 impl OpenLink for RecordingLinks {
-    fn open(&mut self, _: &mut Tx, url: &str) {
+    fn try_open(&mut self, _: &mut Tx, url: &str, _: Option<OpenFailure>) -> bool {
         self.opened.borrow_mut().push(url.to_owned());
+        !self.fail.get()
     }
 }
 

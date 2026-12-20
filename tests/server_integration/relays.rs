@@ -611,8 +611,26 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
         "nothing is recorded before the user logs in"
     );
 
+    let current = server.client.list_relays().await.unwrap();
+    let mut peer = ManagedClient::connect(
+        ManagedClientConfig::new(server.state.path(), &server.channel).unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_initial_state(&mut peer).await;
+    let other = peer.administration();
+    let review = (current.instance, current.revision);
+    let reopened = other
+        .reviewed_relay_login(&address, false, Some(review))
+        .await
+        .unwrap();
+    let shaman::protocol::RelayLoginStanding::UnderWay { login: revealed } = reopened.standing
+    else {
+        panic!("the second client must follow the pending login")
+    };
+    assert_eq!(revealed, login);
     relay.approve(
-        &login.instructions.as_ref().unwrap().user_code,
+        &revealed.instructions.unwrap().user_code,
         "583231",
         "octocat",
     );
@@ -621,6 +639,13 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
         .follow_relay_login(&address)
         .await
         .expect("follow the login to its end");
+    assert!(
+        other
+            .reviewed_relay_login(&address, true, Some(review))
+            .await
+            .is_err(),
+        "a delayed request to reveal instructions cannot begin a renewal"
+    );
     assert_eq!(
         done.outcome,
         RelayLoginOutcome::Done {
@@ -654,6 +679,39 @@ async fn a_server_logs_in_to_a_relay_through_its_own_api_and_the_relay_records_t
         machine_hostname(),
         "the Server reports its hostname, which labels the Login"
     );
+
+    // Trade roles. Renewal keeps the working login until approval, and
+    // neither client can turn it into a serving choice.
+    let next = peer.begin_relay_login(&address).await.unwrap();
+    let row = server.relay(&address).await.unwrap();
+    assert_eq!(row.state, RelayState::LoggedIn);
+    assert_eq!(row.account, Some(account("octocat")));
+    assert_ne!(next.attempt, login.attempt);
+    assert!(row.login.unwrap().instructions.is_none());
+    let revealed = server.client.begin_relay_login(&address).await.unwrap();
+    assert_eq!(revealed, next);
+    relay.approve(&revealed.instructions.unwrap().user_code, "7123", "alex");
+    let (a, b) = tokio::join!(
+        server.client.follow_relay_login(&address),
+        peer.follow_relay_login(&address)
+    );
+    let done = a.unwrap();
+    assert_eq!(done, b.unwrap());
+    assert_eq!(
+        done.outcome,
+        RelayLoginOutcome::Done {
+            account: account("alex")
+        }
+    );
+    assert!(done.instructions.is_none());
+    for client in [&server.client, &peer] {
+        let listing = client.list_relays().await.unwrap();
+        let row = &listing.relays[0];
+        assert_eq!(row.account, Some(account("alex")));
+        assert!(!row.serve_through);
+        assert_eq!(row.login.as_ref(), Some(&done));
+    }
+    drop(peer);
 
     server.shutdown().await;
 }

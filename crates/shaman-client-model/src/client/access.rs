@@ -576,6 +576,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::RelayAddressDeleteBackward
         | Id::RelayLogin
         | Id::RelayCopyAddress
+        | Id::RelayOpenBrowser
+        | Id::RelayAddLogin
         | Id::RelayCopyCode
         | Id::RelayRemove
         | Id::RelayServeThroughToggle
