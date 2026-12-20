@@ -484,6 +484,8 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::WorkspacePickerMenuNext
         | Id::WorkspacePickerMenuSelect
         | Id::WorkspacePickerMenuClose
+        | Id::RemoteAccessOpen
+        | Id::PeersOpen
         | Id::ConnectOpen
         | Id::PairOpen
         | Id::ConnectConfirm

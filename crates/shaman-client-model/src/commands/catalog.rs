@@ -75,6 +75,8 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ServerRestart,
     SemanticCommandId::ApplicationExit,
     SemanticCommandId::ConnectOpen,
+    SemanticCommandId::RemoteAccessOpen,
+    SemanticCommandId::PeersOpen,
     SemanticCommandId::PairOpen,
     SemanticCommandId::ServeOpen,
 ];
@@ -2692,10 +2694,42 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Choose a remote",
         reach: SemanticReach::Client,
         description: "Turn the outlook toward a paired remote or Local",
-        only: Some(ClientKind::Tui),
-        listed: Some(ListedCommand::terminal(CommandGroup::App)),
+        only: None,
+        listed: Some(
+            ListedCommand::in_group(CommandGroup::App)
+                .window_title("Look into")
+                .opens_picker(),
+        ),
         slash: Some(SlashCommand {
             name: "connect",
+            aliases: &[],
+            takes_text: false,
+        }),
+        terminal: Some(TerminalBinding::after_leader(Chord::plain('s'), "Ctrl+X S")),
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::RemoteAccessOpen,
+        over_issues: OverIssues::Leaves,
+        title: "Manage remote access",
+        reach: SemanticReach::Client,
+        description: "Manage paired machines and access on this machine",
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::PeersOpen,
+        over_issues: OverIssues::Leaves,
+        title: "Manage paired peers",
+        reach: SemanticReach::Client,
+        description: "Review inbound access to this machine",
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
+        slash: Some(SlashCommand {
+            name: "peers",
             aliases: &[],
             takes_text: false,
         }),
@@ -2968,7 +3002,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         listed: Some(ListedCommand::terminal(CommandGroup::App)),
         slash: Some(SlashCommand {
             name: "serve",
-            aliases: &["peers"],
+            aliases: &[],
             takes_text: false,
         }),
         terminal: None,

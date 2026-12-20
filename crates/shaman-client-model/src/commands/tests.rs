@@ -7,7 +7,13 @@ use crate::chord::Platform;
 /// answered to them (plus `QueuedPromptsOpen`, promoted from a bare leader
 /// binding): the command, whether its key follows the Leader, the key, and how
 /// a reader is told it.
-const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 26] = [
+const TERMINAL_BINDINGS: [(SemanticCommandId, bool, Chord, &str); 27] = [
+    (
+        SemanticCommandId::ConnectOpen,
+        true,
+        Chord::plain('s'),
+        "Ctrl+X S",
+    ),
     (
         SemanticCommandId::ApprovalPostureCycle,
         false,
@@ -592,6 +598,9 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::RemoteRetry, CommandGroup::App),
         (SemanticCommandId::ServerRestart, CommandGroup::App),
         (SemanticCommandId::ApplicationExit, CommandGroup::App),
+        (SemanticCommandId::ConnectOpen, CommandGroup::App),
+        (SemanticCommandId::RemoteAccessOpen, CommandGroup::App),
+        (SemanticCommandId::PeersOpen, CommandGroup::App),
     ];
 
     let actual: Vec<_> = listed_commands()
@@ -730,7 +739,6 @@ fn only_what_opens_over_the_issues_browser_leaves_it_standing() {
 fn client_only_commands_declare_their_client() {
     let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
     let expected_tui_slash: HashSet<_> = [
-        SemanticCommandId::ConnectOpen,
         SemanticCommandId::PairOpen,
         SemanticCommandId::ServeOpen,
         SemanticCommandId::ThemeList,

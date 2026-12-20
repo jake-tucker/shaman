@@ -110,6 +110,20 @@ impl ClientModel {
         landing: &LandingPlace,
     ) -> (ClientTransition, SubmissionOutcome) {
         let nothing = (ClientTransition::Continue, SubmissionOutcome::Nothing);
+        // Reserve even malformed inline invites before either queue or history sees
+        // them. Check the expanded draft too, including a wholly collapsed paste.
+        let key = self.draft_in_view();
+        if self.drafts.get(&key).is_some_and(|draft| {
+            draft
+                .expanded_text()
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("/pair"))
+        }) {
+            self.drafts.draft_mut(key).clear();
+            self.say("Open /pair in the terminal first, then paste the invite there.");
+            return nothing;
+        }
         // A Subagent's Session refuses Prompts, and its view offers no way to
         // write one; this guard keeps that true whatever surface asks.
         if self

@@ -186,6 +186,18 @@ fn a_session_that_may_only_be_read_says_so_where_its_composer_was_keeping_the_dr
     assert_says_nothing_of(&application, "words worth keeping");
     assert_says_nothing_of(&application, "Type a prompt");
 
+    application
+        .handle_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        ))
+        .unwrap();
+    assert_eq!(
+        key(&mut application, KeyCode::Char('s')),
+        ApplicationTransition::BeginConnecting
+    );
+    key(&mut application, KeyCode::Esc);
+    assert_says(&application, READ_ONLY);
+
     // Nothing typed there goes anywhere.
     type_terminal_text(&mut application, "more");
     for code in [KeyCode::Enter, KeyCode::Up, KeyCode::Tab] {

@@ -411,6 +411,8 @@ pub enum SemanticCommandId {
     WorkspacePickerMenuSelect,
     /// Dismisses the Workspace Picker row menu, leaving its row alone.
     WorkspacePickerMenuClose,
+    RemoteAccessOpen,
+    PeersOpen,
     ConnectOpen,
     /// Opens the Connect overlay straight on Invite entry, where a Pairing is
     /// formed, rather than on the picker that chooses among formed ones.
@@ -1153,6 +1155,8 @@ impl SemanticCommandId {
             Self::WorkspacePickerMenuNext => "workspace-picker.menu.next",
             Self::WorkspacePickerMenuSelect => "workspace-picker.menu.select",
             Self::WorkspacePickerMenuClose => "workspace-picker.menu.close",
+            Self::RemoteAccessOpen => "remote-access.open",
+            Self::PeersOpen => "peers.open",
             Self::ConnectOpen => "connect.open",
             Self::PairOpen => "pair.open",
             Self::ConnectConfirm => "connect.confirm",
@@ -1739,7 +1743,7 @@ pub fn listed_commands_on(
     listed_commands().filter(move |command| command.offered_on(platform))
 }
 
-/// The TUI-only commands that carry a Slash Command (`/connect`, `/pair`,
+/// The TUI-only commands that carry a Slash Command (`/pair`,
 /// `/serve`, `/relay`, `/themes`): left out of the
 /// desktop app's composer completions and shown last and dimmed in the Command
 /// Palette only when a query matches one.
