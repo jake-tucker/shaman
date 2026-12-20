@@ -12,7 +12,7 @@ While actively viewing over direct QUIC, share one validated relay backup per co
 
 ## Keep the view while the route changes
 
-As soon as a path looks doubtful, check surviving paths and prepare alternatives together under ADR-0121. Losing Wi-Fi can take the backup with it. Move immediately on confirmed failure if another permitted path is ready. Keep streams on the same validated connection, including through a relay carrying QUIC packets over WebSocket. Follow the usual preference for direct QUIC, direct TCP, relayed QUIC and finally the HTTP/2 byte join. Allow one bounded upgrade when TCP answers first.
+As soon as a path looks doubtful, check surviving paths and prepare alternatives together under ADR-0121. Losing Wi-Fi can take the backup with it. Move immediately on confirmed failure if another permitted path is ready. Keep streams on the same validated connection, including through a relay carrying QUIC packets over WebSocket. Follow the usual preference for direct QUIC, direct TCP, relayed QUIC and finally the HTTP/2 byte join. Allow one bounded late upgrade when TCP answers first, and while direct TCP carries foreground work with speculative upgrades permitted, retry direct QUIC in the background with exponential backoff (respecting UDP suppression and stopping when the last app leaves).
 
 A replacement connection must pass fresh pinned mutual TLS and authenticated pairing health. Give each subscription one publisher at a time. Reopen it from a snapshot or a cursor its protocol accepts. A stalled session stream can need its own refresh while the rest of the connection works.
 

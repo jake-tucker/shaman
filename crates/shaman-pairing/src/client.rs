@@ -1161,6 +1161,10 @@ pub struct PairingHttpClient {
     /// actively in flight (not while sleeping in backoff), surfaced by
     /// `active_attempts` (ADR-0124).
     pub(crate) direct_quic_upgrade_probing: Arc<AtomicBool>,
+    /// Tracks whether the latest `PacketDemand` permits speculative upgrades
+    /// (defaults to `true` for standalone clients that never receive
+    /// `set_packet_demand`, and drops to `false` when the last app leaves).
+    pub(crate) demand_allows_upgrades: Arc<AtomicBool>,
     /// Wake active readers after a carrier is visible, even if its path
     /// and health were already reported before installation.
     pub(crate) carrier_installed: watch::Sender<()>,
@@ -1446,16 +1450,20 @@ impl PairingHttpClient {
             }
         }
 
-        // If a standing direct TCP carrier (with no standing WSL or direct QUIC
-        // carrier ahead of it) survived a network change, wake, or foreground /
-        // Low Data Mode transition with no new HTTP requests, resume its
-        // timer-driven background QUIC upgrade with fresh ways, limits, and hook.
-        if demand.foreground
-            && demand.upgrades
-            && self.speculative_upgrades_allowed()
-            && self.tls.enrollment_token().is_none()
-            && self.needs_direct_quic_upgrade()
-        {
+        let demand_allows = demand.foreground && demand.upgrades;
+        self.demand_allows_upgrades
+            .store(demand_allows, Ordering::Release);
+        if !demand_allows || !self.speculative_upgrades_allowed() {
+            self.direct_quic_upgrade
+                .lock()
+                .expect("direct QUIC upgrade lock is not poisoned")
+                .cancel_in_flight();
+        } else if self.tls.enrollment_token().is_none() && self.needs_direct_quic_upgrade() {
+            // If a standing direct TCP carrier (with no standing WSL or direct
+            // QUIC carrier ahead of it) survived a network change, wake, or
+            // foreground / Low Data Mode transition with no new HTTP requests,
+            // resume its timer-driven background QUIC upgrade with fresh ways,
+            // limits, and hook.
             self.ensure_direct_quic_upgrade_timer(direct_context());
             self.cancel_relay_upgrade();
             return;
@@ -3679,6 +3687,7 @@ impl PairingHttpClient {
         let has_quic = has_any_quic_staged_way(&context.input);
         let current_network = self.dialer.direct_quic.current_network_generation();
         let can_start = self.speculative_upgrades_allowed()
+            && self.demand_allows_upgrades.load(Ordering::Acquire)
             && self.dialer.direct_quic.dialer().is_some()
             && has_quic
             && self.needs_direct_quic_upgrade();
@@ -3748,7 +3757,10 @@ impl PairingHttpClient {
                 let Some(client) = weak_client.upgrade() else {
                     break;
                 };
-                if !client.speculative_upgrades_allowed() || !client.needs_direct_quic_upgrade() {
+                if !client.speculative_upgrades_allowed()
+                    || !client.demand_allows_upgrades.load(Ordering::Acquire)
+                    || !client.needs_direct_quic_upgrade()
+                {
                     break;
                 }
 
@@ -4345,6 +4357,16 @@ impl PairingHttpClient {
         drop(retry.cancel_current.take());
     }
 
+    fn cancel_changed_offer_retry(&self) {
+        let mut retry = self
+            .changed_offer_retry
+            .lock()
+            .expect("changed-offer direct retry lock is not poisoned");
+        retry.generation = retry.generation.wrapping_add(1);
+        retry.pending_offer = None;
+        drop(retry.cancel_current.take());
+    }
+
     /// Immediately cancels any in-flight direct retry pass (both changed-offer
     /// and background `retry_direct_staged`) and clears any queued
     /// `pending_offer` (for example when the Serving listener transitions to
@@ -4358,15 +4380,7 @@ impl PairingHttpClient {
             .expect("direct QUIC upgrade lock is not poisoned")
             .cancel_in_flight();
         self.late_upgrade.cancel();
-        {
-            let mut retry = self
-                .changed_offer_retry
-                .lock()
-                .expect("changed-offer direct retry lock is not poisoned");
-            retry.generation = retry.generation.wrapping_add(1);
-            retry.pending_offer = None;
-            drop(retry.cancel_current.take());
-        }
+        self.cancel_changed_offer_retry();
         if clear_standing_hostname {
             *self
                 .standing_direct_hostname
@@ -4509,15 +4523,7 @@ impl PairingHttpClient {
                 // refresh the direct QUIC upgrade timer with the latest
                 // advertised ways (preserving any in-flight PendingLateUpgrade).
                 self.cancel_background_direct_retry();
-                {
-                    let mut retry = self
-                        .changed_offer_retry
-                        .lock()
-                        .expect("changed-offer direct retry lock is not poisoned");
-                    retry.generation = retry.generation.wrapping_add(1);
-                    retry.pending_offer = None;
-                    drop(retry.cancel_current.take());
-                }
+                self.cancel_changed_offer_retry();
                 self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
                     input: request.dial_input,
                     resolver: request.resolver,
@@ -6566,6 +6572,7 @@ impl PairingHttpClient {
             direct_retry: Arc::default(),
             direct_quic_upgrade: Arc::default(),
             direct_quic_upgrade_probing: Arc::new(AtomicBool::new(false)),
+            demand_allows_upgrades: Arc::new(AtomicBool::new(true)),
             carrier_installed: watch::Sender::new(()),
             relay_upgrade: StdMutex::default(),
             changed_offer_retry: Arc::default(),

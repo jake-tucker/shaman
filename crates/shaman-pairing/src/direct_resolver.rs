@@ -729,6 +729,13 @@ pub(crate) async fn dial_direct_quic_only_with_permits(
 ) {
     input.wsl_ports.clear();
     input.relays.clear();
+    let has_udp = |way: &StagedDirectWay| match way {
+        StagedDirectWay::Ip(ip) => ip.ports.udp.is_some(),
+        StagedDirectWay::Hostname(host) => host.ports.udp.is_some(),
+    };
+    input.recent_direct.retain(has_udp);
+    input.unproven_direct.retain(has_udp);
+    input.lan_candidates.retain(|c| c.ports.udp.is_some());
     limits.allow_late_upgrade = false;
     let (result, failed_udp_keys) = dial_staged_input_inner(
         input,
@@ -1502,10 +1509,9 @@ async fn dial_direct_side(
                         .direct_quic
                         .suppression
                         .take_dial_plan(suppression_key, limits.allow_suppressed_active_retry);
-                    match plan {
-                        UdpSuppressionDecision::TryQuicFirst
-                        | UdpSuppressionDecision::PreferTcpWithOneActiveRetry
-                            if ctx.quic_only || plan == UdpSuppressionDecision::TryQuicFirst =>
+                    match (plan, ctx.quic_only) {
+                        (UdpSuppressionDecision::TryQuicFirst, quic_only)
+                        | (UdpSuppressionDecision::PreferTcpWithOneActiveRetry, quic_only @ true) =>
                         {
                             let target_id = next_target_id;
                             next_target_id = next_target_id.wrapping_add(1);
@@ -1521,13 +1527,13 @@ async fn dial_direct_side(
                                 limits.direct_attempt_timeout,
                                 &quic_done_tx,
                             );
-                            if !ctx.quic_only {
+                            if !quic_only {
                                 let tcp_at =
                                     tokio::time::Instant::now() + limits.quic_tcp_head_start;
                                 scheduled_tcp_fallbacks.push((tcp_at, target_id, target));
                             }
                         }
-                        UdpSuppressionDecision::PreferTcpWithOneActiveRetry => {
+                        (UdpSuppressionDecision::PreferTcpWithOneActiveRetry, false) => {
                             // Prefer TCP immediately at t=0; run 1 active QUIC
                             // retry in parallel without delaying TCP.
                             let retry_target = target.clone();
@@ -1545,8 +1551,8 @@ async fn dial_direct_side(
                                 suppression_key,
                             ));
                         }
-                        UdpSuppressionDecision::PreferTcpOnly if ctx.quic_only => drop(permit),
-                        UdpSuppressionDecision::PreferTcpOnly => {
+                        (UdpSuppressionDecision::PreferTcpOnly, true) => drop(permit),
+                        (UdpSuppressionDecision::PreferTcpOnly, false) => {
                             spawn_tcp(
                                 &mut tcp_attempts,
                                 target,
@@ -1556,7 +1562,6 @@ async fn dial_direct_side(
                                 limits.direct_attempt_timeout,
                             );
                         }
-                        UdpSuppressionDecision::TryQuicFirst => unreachable!(),
                     }
                 }
                 None if ctx.quic_only => drop(permit),
