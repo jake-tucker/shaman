@@ -232,6 +232,10 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
     rt.frame(1.0 / 60.0);
     let _ = asked(&mut replies);
 
+    rt.update(|w, _| {
+        w.settings.peers.managing.insert(STUDIO_FP.to_owned());
+    });
+    rt.frame(0.);
     let remote_btn_key = crate::settings::serving::remote_part_key("Studio", "show-on-map");
     rt.update(|_, tx| {
         tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, remote_btn_key.clone());
@@ -266,8 +270,8 @@ fn enter_from_paired_remote_and_peer_settings_buttons_selects_exact_direction_an
 
     // Now press the actual "Show on network map" button on the paired peer card.
     let peer_btn_key = crate::settings::peers::part_key("peer-studio", "show-on-map");
-    rt.update(|w, tx| {
-        w.settings.group = SettingGroup::RemoteAccess;
+    assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
+    rt.update(|_, tx| {
         tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, peer_btn_key.clone());
     });
     rt.frame(1.0 / 60.0);

@@ -975,7 +975,9 @@ impl SettingsView {
         self.numeric_drafts.clear();
         self.agent_picker_target = None;
         self.providers.clear_transient();
+        let managing = std::mem::take(&mut self.peers.managing);
         self.peers.clear();
+        self.peers.managing = managing;
         self.identity.clear();
         self.serving.clear();
         self.fleet_sharing.clear();
@@ -3281,7 +3283,6 @@ fn group_content(
             .child(serving::summary_section(window, stacked, kit))
             .child(identity::section(window, stacked, kit))
             .child(peers::section(window, stacked, kit))
-            .child(serving::remotes_section(window, stacked, kit))
             .child(fleet_sharing::section(window, stacked, kit));
     }
 

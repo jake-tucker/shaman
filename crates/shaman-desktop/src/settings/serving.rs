@@ -45,15 +45,7 @@ pub(crate) const SUMMARY_DISCOVERY_KEY: &str = "settings-serving-summary-discove
 pub(crate) const SUMMARY_HOSTNAMES_KEY: &str = "settings-serving-summary-hostnames";
 pub(crate) const SUMMARY_DISCLOSURE_KEY: &str = "settings-serving-summary-disclosure";
 
-/// Element keys for the passive Paired remotes connectivity section.
-pub(crate) const REMOTES_SECTION_KEY: &str = "settings-remotes";
-pub(crate) const REMOTES_HEADING_KEY: &str = "settings-remotes-heading";
-pub(crate) const REMOTES_EMPTY_KEY: &str = "settings-remotes-empty";
-
 pub(crate) const SUMMARY_HEADING: &str = "Serving status";
-pub(crate) const REMOTES_HEADING: &str = "Paired remotes";
-pub(crate) const NO_REMOTES: &str = "No paired remotes yet.";
-
 pub(crate) fn remote_row_key(name: &str) -> String {
     format!("settings-remote-{name}")
 }
@@ -158,6 +150,19 @@ pub(crate) struct ServingView {
 }
 
 impl ServingView {
+    pub(super) fn close_remote_details(&mut self, name: &str) {
+        if self.expanded_remote.as_deref() == Some(name) {
+            self.expanded_remote = None;
+        }
+        if self
+            .sharing_review
+            .as_ref()
+            .is_some_and(|(remote, _)| remote == name)
+        {
+            self.sharing_review = None;
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self {
             next_request_id: self.next_request_id,
@@ -992,49 +997,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         .child(card)
 }
 
-/// Renders the passive **Paired remotes** section inside `Remote access`
-/// settings with separate connection, access, LAN discovery, and ways display
-/// plus explicit bounded coalesced **Check connectivity**.
-pub(super) fn remotes_section(window: &Window, _stacked: bool, kit: &Kit) -> El {
-    let c = &kit.c;
-    let remotes = window.model.remotes().listed();
-
-    let mut section = col()
-        .key(REMOTES_SECTION_KEY)
-        .role("region")
-        .label(REMOTES_HEADING)
-        .w_full()
-        .min_w(0.0)
-        .px(12.0)
-        .pt(8.0)
-        .pb(16.0)
-        .gap(8.0)
-        .child(
-            text(REMOTES_HEADING)
-                .key(REMOTES_HEADING_KEY)
-                .font(kit.ty.ui_medium)
-                .color(c.text_base)
-                .px(8.0),
-        );
-
-    if remotes.is_empty() {
-        return section.child(
-            text(NO_REMOTES)
-                .key(REMOTES_EMPTY_KEY)
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .px(8.0)
-                .wrap(),
-        );
-    }
-
-    for remote in remotes {
-        section = section.child(remote_card(window, remote, kit));
-    }
-    section
-}
-
-fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
+pub(super) fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
     let c = &kit.c;
     let view = &window.settings.serving;
     let checking = view.checking_remotes.contains(&remote.name);
@@ -1153,6 +1116,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
         .label(format!("Show {} on network map", remote.name));
 
     let header = row()
+        .wrap()
         .w_full()
         .min_w(0.0)
         .gap(8.0)

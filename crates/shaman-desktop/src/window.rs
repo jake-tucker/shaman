@@ -70,6 +70,7 @@ pub(crate) struct Window {
     pub(crate) narrow_picker_preview: bool,
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
+    pub(crate) local_machine: String,
     /// The Sidebar and the Aside: both widths, which of them show, and which the window closed for want of room.
     pub(crate) panes: Panes,
     /// The form the window opened pinned to paint in until its Server's Settings arrive, or none, where it paints in the
@@ -369,6 +370,7 @@ impl Window {
             #[cfg(any(debug_assertions, test))]
             narrow_picker_preview: false,
             platform: opening.platform,
+            local_machine: shaman_pairing::machine_hostname(),
             panes: opening.panes,
             opened_pinned: opening.pinned,
             channel,

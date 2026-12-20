@@ -49,8 +49,29 @@ pub(super) fn paired_peers(now: SessionTimestamp) -> Vec<shaman_protocol::Peer> 
     ]
 }
 
-/// The settings view open on Remote access, scrolled to "Paired peers" at its foot.
+/// The settings view open on Remote access, scrolled to "Paired machines" at its foot.
 pub(super) fn pose_peers(window: &mut Window) {
+    pose_peer_list(window);
+    window.settings.preview_scroll_bottom = false;
+    window.settings.peers.preview_machines = true;
+    let mut studio = fixtures::granting("studio", PeerGrantPreset::Observe.grant());
+    studio
+        .fingerprint
+        .clone_from(&window.model.peers()[0].fingerprint);
+    studio.status = shaman_protocol::RemoteStatus::Unavailable;
+    fixtures::remotes(window, vec![studio]);
+}
+
+fn pose_managed_peers(window: &mut Window) {
+    pose_peer_list(window);
+    window
+        .settings
+        .peers
+        .managing
+        .extend(window.model.peers().iter().map(|p| p.fingerprint.clone()));
+}
+
+fn pose_peer_list(window: &mut Window) {
     working(window, Platform::current());
     let now = window.session_clock.now();
     fixtures::peers(window, paired_peers(now));
@@ -59,9 +80,9 @@ pub(super) fn pose_peers(window: &mut Window) {
     window.settings.preview_scroll_bottom = true;
 }
 
-/// "Paired peers" with the connected Peer's editor open and its agents' access taken away, which says what that stops.
+/// "Paired machines" with the connected Peer's editor open and its agents' access taken away, which says what that stops.
 pub(super) fn pose_peer_edited(window: &mut Window) {
-    pose_peers(window);
+    pose_managed_peers(window);
     let peer = window.model.peers()[0].clone();
     fixtures::peers(window, vec![peer.clone()]);
     window.settings.peers.pose_edit(&peer, |draft| {
@@ -72,23 +93,23 @@ pub(super) fn pose_peer_edited(window: &mut Window) {
 
 /// The confirmation over the settings view before one Peer is removed, or all of them.
 pub(super) fn pose_peer_removal(window: &mut Window, every: bool) {
-    pose_peers(window);
+    pose_managed_peers(window);
     let one = window.model.peers()[0].id.clone();
     window.settings.peers.pose_removal((!every).then_some(one));
 }
 
-/// "Paired peers" with the inline connection-sharing expansion review open,
+/// "Paired machines" with the inline connection-sharing expansion review open,
 /// naming locally known authorised readers and explaining remote/future viewers.
 pub(super) fn pose_peer_sharing_review(window: &mut Window) {
-    pose_peers(window);
+    pose_managed_peers(window);
     let target_id = window.model.peers()[0].id.clone();
     window.settings.peers.pose_sharing_review(target_id, false);
 }
 
-/// "Paired peers" showing a pending offline withdrawal warning on one peer and
+/// "Paired machines" showing a pending offline withdrawal warning on one peer and
 /// an older unsupported peer ("Update …") beside it.
 pub(super) fn pose_peer_sharing_warning(window: &mut Window) {
-    pose_peers(window);
+    pose_managed_peers(window);
     let mut peers = window.model.peers().to_vec();
     if let Some(first) = peers.first_mut() {
         first.network_sharing.set_local_share(true);
@@ -102,9 +123,9 @@ pub(super) fn pose_peer_sharing_warning(window: &mut Window) {
     fixtures::peers(window, peers);
 }
 
-/// "Paired peers" showing a refusal banner after a sharing change failed.
+/// "Paired machines" showing a refusal banner after a sharing change failed.
 pub(super) fn pose_peer_sharing_refusal(window: &mut Window) {
-    pose_peers(window);
+    pose_managed_peers(window);
     let target_id = window.model.peers()[0].id.clone();
     window
         .settings
@@ -116,7 +137,7 @@ pub(super) fn pose_peer_sharing_refusal(window: &mut Window) {
 /// directed pairings (online, offline, private, shared, paused, unsupported,
 /// pending offline withdrawal warning, and outgoing aliases).
 pub(super) fn pose_network_sharing(window: &mut Window) {
-    pose_peers(window);
+    pose_peer_list(window);
     let mut peers = window.model.peers().to_vec();
     if let Some(first) = peers.first_mut() {
         first.network_sharing.set_local_share(true);
@@ -200,11 +221,11 @@ pub(super) fn pose_network_sharing_refusal(window: &mut Window) {
     }
 }
 
-/// "Paired peers" expanding `network:read` on a peer, showing the inline
+/// "Paired machines" expanding `network:read` on a peer, showing the inline
 /// disclosure and local preview of currently eligible shared relationships
 /// (excluding private relationships; #1274, #1292).
 pub(super) fn pose_peer_network_read_review(window: &mut Window) {
-    pose_peers(window);
+    pose_managed_peers(window);
     let mut peers = window.model.peers().to_vec();
     // Ensure the edited peer starts without `network:read` so toggling it on
     // opens the inline expansion review panel with the local eligible preview.

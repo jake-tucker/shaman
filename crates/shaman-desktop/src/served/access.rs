@@ -1,4 +1,4 @@
-//! What a Peer may do, between two real Servers: "Paired peers" in the settings view of the Server that says it, and
+//! What a Peer may do, between two real Servers: "Paired machines" in the settings view of the Server that says it, and
 //! the window of the machine it is said to.
 
 use shaman_protocol::{
@@ -62,6 +62,14 @@ fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
     tokio.block_on(laptop.pair_with("studio", &studio, address));
     let peer = peer_of(&tokio, &studio);
     let part = |part: &str| peers::part_key(&peer.id, part);
+    served.until("the machine is listed", |rt| find(rt, &part("manage")));
+    served
+        .rt
+        .update(|_, tx| tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, part("manage")));
+    for _ in 0..40 {
+        served.pump();
+    }
+    press(&mut served.rt, &part("manage"));
     served.until("the Peer is listed", |rt| {
         find(rt, &part("access")).filter(|_| text_of(rt, &part("access")) == "Full")
     });
@@ -201,6 +209,7 @@ fn a_window_follows_what_a_remote_lets_it_do_as_its_owner_changes_it() {
 
 #[test]
 fn terminal_and_window_follow_the_same_access_across_replacement() {
+    use futures_util::FutureExt;
     use shaman::tui::{Application, ApplicationEvent};
     use shaman_client_model::client::ClientModel;
 
@@ -256,18 +265,6 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
                     .map(|remote| remote.name.as_str())
                     .eq(expected.iter().copied())
         };
-        tokio.block_on(async {
-            tokio::time::timeout(PROGRESS_DEADLINE, async {
-                while !current(terminal.client_model()) {
-                    let event = stream.next().await.expect("terminal remains attached");
-                    terminal
-                        .handle_event(ApplicationEvent::Managed(event))
-                        .unwrap();
-                }
-            })
-            .await
-            .expect("terminal receives current access");
-        });
         // Connections and last-seen times can change between the two stream
         // deliveries. Compare the relationships and access under test.
         let peer_access = |peer: &Peer| {
@@ -279,9 +276,19 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
                 peer.network_sharing.clone(),
             )
         };
-        window.until("window receives the same access", |rt| {
+        // Drain both streams on every pass. Reaching the expected names and
+        // counts can precede the last grant or sharing update on either one.
+        window.until("both clients receive the same access", |rt| {
+            while let Some(event) = stream.next().now_or_never() {
+                terminal
+                    .handle_event(ApplicationEvent::Managed(
+                        event.expect("terminal remains attached"),
+                    ))
+                    .unwrap();
+            }
             let model = &rt.state.model;
             (current(model)
+                && current(terminal.client_model())
                 && model.remotes().listed() == terminal.client_model().remotes().listed()
                 && model.peers().iter().map(peer_access).eq(terminal
                     .client_model()

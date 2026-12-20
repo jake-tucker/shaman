@@ -6089,6 +6089,11 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
     assert_eq!(text_of(&rt, SUMMARY_DISCLOSURE_KEY), ALL_PEER_DISCLOSURE);
     assert!(!text_of(&rt, SUMMARY_TCP_KEY).to_lowercase().contains("udp"));
 
+    let manage = peers::part_key(&"a".repeat(64), "manage");
+    scroll_list_to(&mut rt, &manage);
+    settled(&mut rt);
+    press(&mut rt, &manage);
+    settled(&mut rt);
     // Paused remote access is shown separately from connection state with its remedy.
     let status = text_of(&rt, &remote_part_key("studio", "status"));
     assert!(status.contains("Connection: Connected"), "{status}");
@@ -6414,6 +6419,11 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
     });
     rt.frame(0.0);
 
+    let manage = peers::part_key(&"a".repeat(64), "manage");
+    scroll_list_to(&mut rt, &manage);
+    settled(&mut rt);
+    press(&mut rt, &manage);
+    settled(&mut rt);
     assert!(text_of(&rt, SUMMARY_UDP_KEY).contains("failed to bind fixed UDP port 8443"));
     assert!(text_of(&rt, SUMMARY_WARNINGS_KEY).contains("TCP remains open"));
 

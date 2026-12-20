@@ -151,12 +151,25 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let Some(words) = dialog.words(window.model.peers()) else {
         return;
     };
+    let effects = match &dialog.target {
+        Target::One(id) => window
+            .model
+            .machines()
+            .into_iter()
+            .find(|m| m.peer.is_some_and(|p| p.id == *id))
+            .map(|m| m.removal_effects(&window.local_machine))
+            .unwrap_or_default(),
+        Target::Every => format!(
+            "All inbound access to {} ends. Outbound pairings stay in place.",
+            window.local_machine
+        ),
+    };
     Confirmation {
         key: DIALOG_KEY,
         label: words.question.clone(),
         header: None,
         question: words.question,
-        effects: text(words.effects)
+        effects: text(format!("{effects} {}", words.effects))
             .key(EFFECTS_KEY)
             .font(kit.ty.small)
             .color(kit.c.text_muted)

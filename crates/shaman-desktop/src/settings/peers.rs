@@ -1,4 +1,4 @@
-//! "Paired peers", beneath the Serving rows of the settings view's Remote access group: the machines and phones that
+//! "Paired machines", beneath the Serving rows of the settings view's Remote access group: the machines and phones that
 //! may reach this machine's Server, as it tells them live, what each may do here and how to change or end that.
 //!
 //! What a row says, the Grant being edited and what asks before a removal are the model's
@@ -29,7 +29,7 @@ pub(crate) mod removal;
 mod tests;
 
 /// What heads the section.
-pub(crate) const HEADING: &str = "Paired peers";
+pub(crate) const HEADING: &str = "Paired machines";
 
 /// What the section says where no Peer is paired, and how one comes to be.
 pub(crate) const NONE_PAIRED: &str = "No machine or phone is paired with this one. Run `shaman serve invite` in a \
@@ -82,6 +82,10 @@ pub(crate) fn capability_key(capability: PeerCapability) -> String {
 /// What the window holds of the section beside the Peers the model has.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeersView {
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) preview_machines: bool,
+    /// Expanded machine rows follow the pin across local renames.
+    pub(crate) managing: std::collections::HashSet<String>,
     /// The Peer whose access is being edited, under its own row.
     edit: Option<PeerEdit>,
     /// The removal asked about, while its confirmation stands.
@@ -160,6 +164,41 @@ pub(super) fn peers_ask(request: PeersRequest) -> Ask {
 }
 
 impl Window {
+    fn toggle_machine(&mut self, pin: &str) {
+        let view = &mut self.settings.peers;
+        if !view.managing.remove(pin) {
+            view.managing.insert(pin.to_owned());
+            return;
+        }
+
+        // Closing one machine abandons only its private drafts. An accepted
+        // save still needs to receive its own answer.
+        if let Some(peer) = self.model.peers().iter().find(|p| p.fingerprint == pin) {
+            if view.edits(peer).is_some_and(|edit| !edit.is_saving()) {
+                view.edit = None;
+            }
+            if view
+                .sharing_review
+                .as_ref()
+                .is_some_and(|(id, _)| *id == peer.id)
+            {
+                view.sharing_review = None;
+            }
+            if view.expanded_details.as_ref() == Some(&peer.id) {
+                view.expanded_details = None;
+            }
+        }
+        for remote in self
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .filter(|r| r.fingerprint == pin)
+        {
+            self.settings.serving.close_remote_details(&remote.name);
+        }
+    }
+
     /// Opens the editor of what the Peer `id` may do, letting go of any other's.
     pub(crate) fn edit_peer(&mut self, id: &str, tx: &mut Tx) {
         if !self.model.access_reading().ready {
@@ -384,10 +423,11 @@ fn reached(button: El) -> El {
         .on_key(|_: &mut Window, _, _| false)
 }
 
-/// The section, its Peers in the order the Server lists them.
+/// Paired machines in peer order, followed by outbound-only machines.
 pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let peers = window.model.peers();
+    let machines = window.model.machines();
     let remove_all = reached(
         Button::new(REMOVE_ALL_PEERS)
             .variant(ButtonVariant::Danger)
@@ -409,6 +449,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
         .gap(8.0)
         .child(
             row()
+                .key("settings-peers-header")
                 .w_full()
                 .px(8.0)
                 .gap(6.0)
@@ -422,19 +463,26 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                         .color(c.text_base),
                 )
                 .child(
-                    text(peers.len().to_string())
+                    text(machines.len().to_string())
                         .key(COUNT_KEY)
                         .font(kit.ty.small)
                         .color(c.text_muted)
-                        .label(match peers.len() {
-                            1 => "1 peer".to_owned(),
-                            count => format!("{count} peers"),
+                        .label(match machines.len() {
+                            1 => "1 machine".to_owned(),
+                            count => format!("{count} machines"),
                         }),
                 )
                 .child(el().grow(1.0))
                 .child(remove_all),
         );
-    if peers.is_empty() {
+    #[cfg(any(debug_assertions, test))]
+    if window.settings.peers.preview_machines {
+        list = list.on_layout_tx(|window: &mut Window, _, tx: &mut Tx| {
+            window.settings.peers.preview_machines = false;
+            tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SECTION_KEY);
+        });
+    }
+    if machines.is_empty() {
         return list.child(
             text(NONE_PAIRED)
                 .key(EMPTY_KEY)
@@ -444,10 +492,118 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    for peer in peers {
-        list = list.child(card(window, peer, stacked, kit));
+    for machine in machines {
+        list = list.child(machine_row(window, machine, stacked, kit));
     }
     list
+}
+
+fn machine_row(
+    window: &Window,
+    machine: shaman_client_model::access::MachineAccess<'_>,
+    stacked: bool,
+    kit: &Kit,
+) -> El {
+    let pin = machine.fingerprint;
+    let key = |part: &str| part_key(pin, part);
+    let open = window.settings.peers.managing.contains(pin);
+    let label = machine.label();
+    let target = pin.to_owned();
+    let manage = reached(
+        Button::new(if open {
+            "Close"
+        } else if stacked {
+            "…"
+        } else {
+            "Manage"
+        })
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .on_press(move |w: &mut Window, _tx: &mut Tx| {
+            w.toggle_machine(&target);
+        })
+        .build(kit)
+        .key(key("manage")),
+    )
+    .label(if open {
+        format!("Close management for {label}")
+    } else {
+        format!("Manage {label}")
+    });
+    let title = |part: &str, words: String| {
+        text(words)
+            .key(key(part))
+            .role("heading")
+            .level(4)
+            .font(kit.ty.ui_medium)
+            .color(kit.c.text_base)
+            .wrap()
+    };
+    let direction = |part: &str, heading: &str, reading: String| {
+        col()
+            .key(key(&format!("{part}-column")))
+            .role("group")
+            .label(format!("{heading} · {label}"))
+            .grow(1.)
+            .w(0.)
+            .min_w(0.)
+            .gap(4.)
+            .child(title(&format!("{part}-heading"), heading.to_owned()))
+            .child(
+                text(reading)
+                    .key(key(part))
+                    .font(kit.ty.small)
+                    .color(kit.c.text_muted)
+                    .wrap(),
+            )
+    };
+    let mut body = col()
+        .key(key("machine"))
+        .role("group")
+        .label(label.clone())
+        .w_full()
+        .min_w(0.)
+        .gap(8.)
+        .px(8.)
+        .py(8.)
+        .child(
+            row()
+                .key(key("header"))
+                .w_full()
+                .center_y()
+                .gap(6.)
+                .child(title("machine-name", label.clone()).grow(1.).min_w(0.))
+                .child(manage),
+        )
+        .child(
+            row()
+                .key(key("directions"))
+                .w_full()
+                .gap(10.)
+                .child(direction("outbound", "Outbound", machine.outbound()))
+                .child(direction("inbound", "Inbound", machine.inbound())),
+        );
+    if open {
+        let here = &window.local_machine;
+        if !machine.remotes.is_empty() {
+            body = body.child(title(
+                "from-here",
+                format!("Outbound · {here} → {}", machine.name()),
+            ));
+            for remote in machine.remotes {
+                body = body.child(super::serving::remote_card(window, remote, kit));
+            }
+        }
+        if let Some(peer) = machine.peer {
+            body = body
+                .child(title(
+                    "to-here",
+                    format!("Inbound · {} → {here}", peer.name),
+                ))
+                .child(card(window, peer, stacked, kit));
+        }
+    }
+    body
 }
 
 /// One Peer: its name and how it stands, what it may do here and since when, and, while its access is edited, the
@@ -501,6 +657,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
     let (edited, detailed, removed) = (peer.id.clone(), peer.id.clone(), peer.id.clone());
     let details_open = view.expanded_details.as_deref() == Some(peer.id.as_str());
     let actions = row()
+        .wrap()
         .gap(6.0)
         .center_y()
         .child(
