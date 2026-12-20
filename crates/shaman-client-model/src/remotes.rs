@@ -452,12 +452,60 @@ mod tests {
     }
 
     #[test]
+    fn remote_editor_follows_the_pin_and_retires_a_removed_record() {
+        use crate::remote_edit::{CHANGED, Editor};
+        let mut editor = Editor::default();
+        editor.open(&remote("studio", "a"));
+        let listed = [remote("studio", "b"), remote("desk", "a")];
+        editor.observe(&listed);
+        assert!(editor.for_row(&listed[0], &listed).is_none());
+        assert!(editor.for_row(&listed[1], &listed).is_some());
+        assert_eq!(editor.error(), Some(CHANGED));
+        assert!(!editor.submit(&listed));
+        editor.observe(&listed[..1]);
+        assert!(editor.draft().is_none());
+        assert_eq!(editor.notice(), Some(crate::remote_edit::REMOVED));
+    }
+
+    #[test]
+    fn pending_remote_edit_survives_recovery_only_on_the_same_run() {
+        use crate::{
+            access::AccessFlow,
+            events::ManagedEvent,
+            fixtures::{health, recovering},
+        };
+        use shaman_protocol::SessionId;
+        let mut access = AccessFlow::default();
+        let first = SessionId::new();
+        let listed = [remote("studio", "a")];
+        access.hear(&ManagedEvent::Connected(health(first)));
+        for replaced in [false, true] {
+            access.editor.open(&listed[0]);
+            assert!(access.editor.submit(&listed));
+            let id = access.editor.take().unwrap().id;
+            access.hear(&ManagedEvent::Recovering(recovering(1)));
+            assert!(access.editor.busy());
+            access.hear(&ManagedEvent::Connected(health(if replaced {
+                SessionId::new()
+            } else {
+                first
+            })));
+            assert_eq!(access.editor.busy(), !replaced);
+            assert_eq!(
+                access.editor.finish((id, Err("declined".into()))),
+                (!replaced).then(|| "declined".into())
+            );
+            assert!(!access.editor.busy());
+        }
+    }
+
+    #[test]
     fn local_edit_checks_the_review_and_exact_name() {
         use crate::remote_edit::{Editor, problem};
         let listed = [remote("studio", "a"), remote("desk", "b")];
         let mut editor = Editor::default();
         editor.open(&listed[0]);
-        let mut edit = editor.draft.unwrap();
+        let mut edit = editor.draft().unwrap().clone();
         for name in ["", " ", " desk", "desk ", "EvErYwHeRe", "desk"] {
             edit.name = name.into();
             assert!(problem(&edit, &listed).is_some());

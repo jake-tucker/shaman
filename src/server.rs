@@ -4732,7 +4732,7 @@ async fn remote_edit(State(state): State<AppState>, request: Request) -> Respons
             .as_deref()
             .is_some_and(|icon| shaman_icons::glyph(icon).is_none())
         {
-            Err("Choose a catalogue icon.".to_owned())
+            Err("Choose an icon from the catalog.".to_owned())
         } else {
             apply_remote_edit(&state, &edit.reviewed_name, &edit.name, Some(&edit))
                 .map_err(|failure| failure.message)

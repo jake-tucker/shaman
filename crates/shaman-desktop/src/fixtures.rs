@@ -805,6 +805,21 @@ pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>
     });
 }
 
+/// Last event of the ordered access snapshot.
+pub(crate) fn identity_standing() -> ManagedEvent {
+    ManagedEvent::IdentityStanding(shaman_protocol::IdentityStanding {
+        backing: shaman_protocol::IdentityBacking::None,
+        allow_software: None,
+        release_build: false,
+        blast_radius: Default::default(),
+        startup_serving_blocked: None,
+        runtime_permanent_failure: None,
+        record: None,
+        upgrade_offer: None,
+        software_consent: None,
+    })
+}
+
 /// Populates an Everywhere listing across `by_origin` (Local and paired Remotes) in `window`.
 pub(crate) fn everywhere_listing(
     window: &mut Window,

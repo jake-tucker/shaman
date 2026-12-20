@@ -3966,6 +3966,25 @@ pub fn names_everywhere(name: &str) -> bool {
     name.eq_ignore_ascii_case(EVERYWHERE)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteNameError {
+    Blank,
+    OuterWhitespace,
+    Reserved,
+}
+
+pub fn validate_remote_name(name: &str) -> Result<(), RemoteNameError> {
+    if name.trim().is_empty() {
+        Err(RemoteNameError::Blank)
+    } else if name.trim() != name {
+        Err(RemoteNameError::OuterWhitespace)
+    } else if names_everywhere(name) {
+        Err(RemoteNameError::Reserved)
+    } else {
+        Ok(())
+    }
+}
+
 impl Outlook {
     pub fn remote_name(&self) -> Option<&str> {
         match self {

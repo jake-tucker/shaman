@@ -27,6 +27,10 @@ use crate::{
 mod tests;
 
 impl ClientModel {
+    pub fn save_remote(&mut self) -> bool {
+        self.access_reading.ready && self.access_reading.editor.submit(self.remotes.listed())
+    }
+
     /// What `origin` lets this side do there. This machine's own Server, and
     /// a Remote that says nothing of it, limit nothing.
     pub fn access_on(&self, origin: &Outlook) -> &RemoteAccess {
@@ -497,6 +501,13 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ConnectMoveAddressDown
         | Id::ConnectPairAnother
         | Id::ConnectLookAgain
+        | Id::ConnectEditRemote
+        | Id::RemoteEditInsert
+        | Id::RemoteEditDelete
+        | Id::RemoteEditPreviousIcon
+        | Id::RemoteEditNextIcon
+        | Id::RemoteEditSave
+        | Id::RemoteEditCancel
         | Id::ConnectRemoveRemote
         | Id::ConnectPairBackAct
         | Id::ConnectPairBackAddRelay

@@ -3,6 +3,27 @@ use shaman_client_model::access::{PeerAnswer, PeerAsk};
 use shaman_managed_client::Administration;
 use std::time::Duration;
 
+/// An unanswered submission is reconciled by its original ID, never submitted again.
+pub async fn edit_remote(
+    local: &Administration,
+    edit: shaman_protocol::RemoteEdit,
+) -> crate::RuntimeEvent {
+    let id = edit.id;
+    let result = match local
+        .remote_edit(shaman_protocol::RemoteEditRequest::Apply(edit))
+        .await
+    {
+        Ok(Some(result)) => result,
+        _ => local
+            .remote_edit(shaman_protocol::RemoteEditRequest::Lookup(id))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Err(shaman_client_model::remote_edit::UNKNOWN.to_owned())),
+    };
+    crate::RuntimeEvent::RemoteEdit((id, result))
+}
+
 /// Carry the caller's request token unchanged through exactly one local edit.
 pub async fn answer_peer<R, E>(
     commands: &Administration,

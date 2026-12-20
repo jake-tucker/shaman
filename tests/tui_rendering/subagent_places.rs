@@ -112,6 +112,7 @@ fn client(workspace: &Path, show_icons: bool, paired: Option<Option<&str>>) -> A
     settings.appearance.show_icons = show_icons;
     deliver_settings(&mut application, settings);
     if let Some(icon) = paired {
+        application = super::support::access_ready(application);
         application
             .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
                 Remote {

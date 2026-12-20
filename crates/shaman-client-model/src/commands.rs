@@ -429,6 +429,13 @@ pub enum SemanticCommandId {
     ConnectLookAgain,
     /// Arms the selected Remote's removal, and removes it when it is already
     /// armed: ending a Pairing is asked for twice.
+    ConnectEditRemote,
+    RemoteEditInsert,
+    RemoteEditDelete,
+    RemoteEditPreviousIcon,
+    RemoteEditNextIcon,
+    RemoteEditSave,
+    RemoteEditCancel,
     ConnectRemoveRemote,
     /// Takes what the option to pair back offers: chooses it where it can be
     /// chosen, and otherwise puts right what stands in its way.
@@ -1168,6 +1175,13 @@ impl SemanticCommandId {
             Self::ConnectMoveAddressDown => "connect.address.move-down",
             Self::ConnectPairAnother => "connect.pair-another",
             Self::ConnectLookAgain => "connect.look-again",
+            Self::ConnectEditRemote => "connect.edit",
+            Self::RemoteEditInsert => "remote.edit.insert",
+            Self::RemoteEditDelete => "remote.edit.delete",
+            Self::RemoteEditPreviousIcon => "remote.edit.previous-icon",
+            Self::RemoteEditNextIcon => "remote.edit.next-icon",
+            Self::RemoteEditSave => "remote.edit.save",
+            Self::RemoteEditCancel => "remote.edit.cancel",
             Self::ConnectRemoveRemote => "connect.remove",
             Self::ConnectPairBackAct => "connect.pair-back.act",
             Self::ConnectPairBackAddRelay => "connect.pair-back.add-relay",
