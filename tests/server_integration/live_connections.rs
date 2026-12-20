@@ -1281,3 +1281,300 @@ async fn tailscale_address_match_passive_correlation_opt_out_denied_and_redactio
     .expect("SSE publishes Denied standing when status access is denied");
     assert!(denied_snap.tailscale_sample_age_ms.is_none());
 }
+
+#[tokio::test]
+async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_open_vs_closed() {
+    use shaman::protocol::{
+        IssueInviteRequest, RedeemInviteRequest, SettingMutation, TailscaleStatusStanding, Way,
+    };
+    use shaman::server::{
+        ServerTimings, SharedTailscaleStatusProvider, SharedWakeClock, spawn_with_timings,
+    };
+    use shaman::tailscale::{TailscaleStatusProvider, TailscaleStatusReadError};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    };
+
+    struct CountingProvider {
+        reads: AtomicUsize,
+        json: Mutex<String>,
+    }
+
+    impl TailscaleStatusProvider for CountingProvider {
+        fn read_status(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, TailscaleStatusReadError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            let body = self.json.lock().unwrap().clone();
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    // Synthetic Tailscale status where 127.0.0.1 is a unique peer IP beside an
+    // unrelated tailnet peer whose IP must be discarded upon ingest.
+    let status_json = r#"{
+        "BackendState": "Running",
+        "CurrentTailnet": {"Name": "corp-live.ts.net"},
+        "Self": {"ID": "self-live", "PublicKey": "nodekey:selflive", "TailscaleIPs": ["100.64.0.1"]},
+        "Peer": {
+            "nodekey:studio": {
+                "ID": "peer-studio",
+                "HostName": "secret-studio-tailscale-name",
+                "TailscaleIPs": ["127.0.0.1"]
+            },
+            "nodekey:unrelated": {
+                "ID": "peer-unrelated",
+                "HostName": "secret-nas-unrelated",
+                "TailscaleIPs": ["100.80.0.99"]
+            }
+        }
+    }"#
+    .to_owned();
+
+    let provider = Arc::new(CountingProvider {
+        reads: AtomicUsize::new(0),
+        json: Mutex::new(status_json),
+    });
+
+    // Injectable wall+monotonic wake clock for testing wake invalidation when
+    // `enable_lan_discovery == false` (#1288).
+    let base_wall = std::time::SystemTime::now();
+    let base_mono = std::time::Instant::now();
+    let wall_jump_secs = Arc::new(AtomicU64::new(0));
+    let wake_jump = Arc::clone(&wall_jump_secs);
+    let wake_clock = SharedWakeClock(Arc::new(move || {
+        let elapsed = base_mono.elapsed();
+        let jump = Duration::from_secs(wake_jump.load(Ordering::Acquire));
+        (base_wall + elapsed + jump, base_mono + elapsed)
+    }));
+
+    // 1. Spawn real serving and connecting servers with `enable_lan_discovery: false`.
+    let srv_state = tempfile::tempdir().unwrap();
+    let srv_data = tempfile::tempdir().unwrap();
+    let srv_cfg = tempfile::tempdir().unwrap();
+    let serving_config = ServerConfig::new(srv_state.path(), "ts-live-serving")
+        .unwrap()
+        .with_data_dir(srv_data.path())
+        .with_config_dir(srv_cfg.path());
+    let serving = spawn_with_timings(
+        serving_config,
+        ServerTimings {
+            enable_lan_discovery: false,
+            allow_loopback_direct_ways: true,
+            ..ServerTimings::default()
+        },
+    )
+    .await
+    .expect("spawn serving server");
+    let mut serving_client = ManagedClient::connect(
+        ManagedClientConfig::new(srv_state.path(), "ts-live-serving").unwrap(),
+    )
+    .await
+    .expect("attach serving client");
+    receive_initial_state(&mut serving_client).await;
+    serving_client
+        .mutate_setting(SettingMutation::ServingPort { value: Some(0) })
+        .await
+        .unwrap();
+    serving_client
+        .mutate_setting(SettingMutation::ServingBindAddress {
+            value: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        })
+        .await
+        .unwrap();
+    serving_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .unwrap();
+    let serving_addr = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Some(addr) = serving.serving_address() {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("serving address bound");
+
+    let conn_state = tempfile::tempdir().unwrap();
+    let conn_data = tempfile::tempdir().unwrap();
+    let conn_cfg = tempfile::tempdir().unwrap();
+    let connecting_config = ServerConfig::new(conn_state.path(), "ts-live-connecting")
+        .unwrap()
+        .with_data_dir(conn_data.path())
+        .with_config_dir(conn_cfg.path());
+    let connecting = spawn_with_timings(
+        connecting_config,
+        ServerTimings {
+            enable_lan_discovery: false,
+            allow_loopback_direct_ways: true,
+            tailscale_refresh_interval: Duration::from_millis(35),
+            tailscale_sample_ttl: Duration::from_secs(60),
+            tailscale_provider: Some(SharedTailscaleStatusProvider(Arc::clone(&provider) as _)),
+            tailscale_wake_poll_interval: Duration::from_millis(20),
+            tailscale_wake_clock: Some(wake_clock),
+            ..ServerTimings::default()
+        },
+    )
+    .await
+    .expect("spawn connecting server");
+    let mut connecting_client = ManagedClient::connect(
+        ManagedClientConfig::new(conn_state.path(), "ts-live-connecting").unwrap(),
+    )
+    .await
+    .expect("attach connecting client");
+    receive_initial_state(&mut connecting_client).await;
+
+    // Pair connecting -> serving over loopback Direct TCP.
+    let invite = serving_client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving_addr,
+        )]))
+        .await
+        .expect("issue invite");
+    connecting_client
+        .redeem_invite(RedeemInviteRequest {
+            invite: invite.invite,
+            name: Some("workstation".to_owned()),
+            ways: vec![Way::Direct(serving_addr)],
+            pair_back: false,
+        })
+        .await
+        .expect("redeem invite");
+
+    // 2. Establish a real live paired connection while 0 map viewers are open.
+    let http = support::loopback_client();
+    let sub = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            connecting.descriptor().base_url
+        ))
+        .bearer_auth(&connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open live paired subscription");
+    assert!(sub.status().is_success());
+
+    let admin = connecting_client.administration();
+    let matched_snap = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = admin.local_connectivity_snapshot().await.expect("snapshot");
+            let has_match = snap.connections.iter().any(|c| {
+                c.direction == ConnectionDirection::Outgoing
+                    && c.primary
+                        .as_ref()
+                        .and_then(|p| p.tailscale_match.as_ref())
+                        .is_some_and(|m| !m.relay_local_leg_only)
+            });
+            if has_match {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("real live outgoing TCP connection receives Tailscale Address match");
+    assert_eq!(
+        matched_snap.tailscale_status,
+        TailscaleStatusStanding::Available
+    );
+    assert_eq!(matched_snap.tailscale_sample_ttl_ms, Some(60_000));
+    let baseline_conn_count = matched_snap.connections.len();
+    let baseline_subs: usize = matched_snap
+        .connections
+        .iter()
+        .map(|c| c.subscriptions.len())
+        .sum();
+    assert_eq!(baseline_subs, 1);
+
+    // Verify redaction on the matched snapshot (zero peer names/IPs/tailnet names).
+    let raw_matched = serde_json::to_string(&matched_snap).unwrap();
+    assert!(!raw_matched.contains("corp-live.ts.net"));
+    assert!(!raw_matched.contains("secret-studio-tailscale-name"));
+    assert!(!raw_matched.contains("secret-nas-unrelated"));
+    assert!(!raw_matched.contains("100.80.0.99"));
+
+    // 3. Open 1 and 2 concurrent SSE map viewers: connection count and active
+    //    subscriptions stay identical to the closed-map baseline.
+    let mut viewer1 = admin.local_connectivity_events().await.expect("viewer1");
+    let v1 = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer1))
+        .await
+        .expect("viewer1 snapshot");
+    let mut viewer2 = admin.local_connectivity_events().await.expect("viewer2");
+    let v2 = timeout(PROGRESS_DEADLINE, next_snapshot(&mut viewer2))
+        .await
+        .expect("viewer2 snapshot");
+    assert_eq!(v1.connections.len(), baseline_conn_count);
+    assert_eq!(v2.connections.len(), baseline_conn_count);
+    assert_eq!(
+        v2.connections
+            .iter()
+            .map(|c| c.subscriptions.len())
+            .sum::<usize>(),
+        baseline_subs
+    );
+    assert_eq!(
+        serving_client
+            .administration()
+            .local_connectivity_snapshot()
+            .await
+            .expect("serving snapshot")
+            .connections
+            .len(),
+        1,
+        "opening 2 map viewers must not create additional connections or alter lifetimes"
+    );
+
+    // 4. Simulate a system wake jump (+60s wall clock) with `enable_lan_discovery == false`:
+    //    Tailscale evidence MUST immediately invalidate to Stale and clear `tailscale_match` (#1288).
+    wall_jump_secs.store(60, Ordering::Release);
+    let stale_after_wake = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            if s.tailscale_status == TailscaleStatusStanding::Stale {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("wake invalidates Tailscale status even with enable_lan_discovery = false");
+    assert!(
+        stale_after_wake.connections.iter().all(|c| c
+            .primary
+            .as_ref()
+            .is_none_or(|p| p.tailscale_match.is_none())),
+        "wake invalidation must clear derived tailscale_match on all live connections"
+    );
+
+    // 5. Closing the connection via remote removal clears the matched connection cleanly.
+    drop(sub);
+    let remove = http
+        .delete(format!(
+            "{}/v1/pairing/remotes/workstation",
+            connecting.descriptor().base_url
+        ))
+        .bearer_auth(&connecting.descriptor().token)
+        .send()
+        .await
+        .expect("remove workstation remote");
+    assert!(remove.status().is_success());
+    let after_close = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer1).await;
+            if s.connections.is_empty() {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("closing/removing paired remote clears live matched connection");
+    assert!(after_close.connections.is_empty());
+}

@@ -18,7 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -30,7 +30,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::protocol::{
-    DEFAULT_TAILSCALE_SAMPLE_TTL, LiveConnectionRecord, ServingPathKind, TailscaleAddressMatch,
+    DEFAULT_TAILSCALE_SAMPLE_TTL, LiveConnectionWithSocket, ServingPathKind, TailscaleAddressMatch,
     TailscaleStatusStanding,
 };
 
@@ -298,7 +298,10 @@ enum MatchCardinality {
 #[derive(Debug)]
 struct ParsedTailscaleSnapshot {
     profile_hash: [u8; 32],
-    peer_ips: HashMap<IpAddr, MatchCardinality>,
+    /// Unique peer IPs that matched a current live connection socket at ingest
+    /// time. Unrelated tailnet peer IPs are discarded immediately and never
+    /// retained in memory (`#1288`).
+    matched_ips: HashSet<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -329,11 +332,15 @@ struct RawNode {
     tailscale_ips: Option<Vec<String>>,
 }
 
-/// Parses `tailscale status --json` into a minimal correlation table and
+/// Parses `tailscale status --json` against the current live socket IP set and
 /// immediately discards all raw peer inventory, names, hostnames, users, keys,
-/// and profile strings (`#1288`).
+/// profile strings, and unrelated peer IPs (`#1288`).
+///
+/// Ambiguity is still checked across the entire peer table and `Self` so two
+/// peers sharing an IP never falsely match.
 fn parse_tailscale_status_json(
     raw_json: &str,
+    live_socket_ips: &HashSet<IpAddr>,
 ) -> Result<ParsedTailscaleSnapshot, TailscaleStatusReadError> {
     let parsed: RawTailscaleStatus =
         serde_json::from_str(raw_json).map_err(|_| TailscaleStatusReadError::Failed)?;
@@ -408,16 +415,23 @@ fn parse_tailscale_status_json(
         }
     }
 
+    let matched_ips: HashSet<IpAddr> = peer_ips
+        .into_iter()
+        .filter_map(|(ip, card)| {
+            (card == MatchCardinality::Unique && live_socket_ips.contains(&ip)).then_some(ip)
+        })
+        .collect();
+
     Ok(ParsedTailscaleSnapshot {
         profile_hash,
-        peer_ips,
+        matched_ips,
     })
 }
 
 struct AcceptedSample {
     fetched_at: Instant,
     profile_hash: [u8; 32],
-    peer_ips: HashMap<IpAddr, MatchCardinality>,
+    matched_ips: HashSet<IpAddr>,
 }
 
 struct ObserverState {
@@ -478,6 +492,10 @@ impl TailscaleObserver {
 
     pub fn is_enabled(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).enabled
+    }
+
+    pub fn ttl_ms(&self) -> u64 {
+        self.ttl.as_millis().min(u128::from(u64::MAX)) as u64
     }
 
     fn notify(&self) {
@@ -542,16 +560,20 @@ impl TailscaleObserver {
     }
 
     /// Lands a refresh result if and only if `token` matches the current
-    /// generation and the integration is still enabled. Late callbacks from an
-    /// earlier generation (e.g., before opt-out, wake, or a newer refresh) are
-    /// silently rejected (`#1288`).
+    /// generation and the integration is still enabled. Unrelated peer IPs not
+    /// present in `live_socket_ips` are discarded immediately before storage.
+    /// Late callbacks from an earlier generation (e.g., before opt-out, wake,
+    /// or a newer refresh) are silently rejected (`#1288`).
     pub fn finish_refresh(
         &self,
         token: u64,
         result: Result<String, TailscaleStatusReadError>,
+        live_socket_ips: &HashSet<IpAddr>,
     ) -> bool {
         let now = (self.clock)();
-        let parsed = result.and_then(|json| parse_tailscale_status_json(&json));
+        let normalized_live: HashSet<IpAddr> =
+            live_socket_ips.iter().copied().map(normalize_ip).collect();
+        let parsed = result.and_then(|json| parse_tailscale_status_json(&json, &normalized_live));
         let changed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.enabled || state.generation != token {
@@ -561,15 +583,15 @@ impl TailscaleObserver {
                 Ok(snapshot) => {
                     let prev_standing = state.standing;
                     let prev_hash = state.sample.as_ref().map(|s| s.profile_hash);
-                    let prev_ips = state.sample.as_ref().map(|s| &s.peer_ips);
+                    let prev_ips = state.sample.as_ref().map(|s| &s.matched_ips);
                     let content_changed = prev_standing != TailscaleStatusStanding::Available
                         || prev_hash != Some(snapshot.profile_hash)
-                        || prev_ips != Some(&snapshot.peer_ips);
+                        || prev_ips != Some(&snapshot.matched_ips);
                     state.standing = TailscaleStatusStanding::Available;
                     state.sample = Some(AcceptedSample {
                         fetched_at: now,
                         profile_hash: snapshot.profile_hash,
-                        peer_ips: snapshot.peer_ips,
+                        matched_ips: snapshot.matched_ips,
                     });
                     content_changed
                 }
@@ -609,13 +631,27 @@ impl TailscaleObserver {
         true
     }
 
-    /// Runs one bounded refresh against `provider` if enabled.
-    pub async fn refresh_once(&self, provider: &dyn TailscaleStatusProvider) {
+    /// Runs one bounded refresh against `provider` if enabled, filtering
+    /// unrelated peer IPs against `live_socket_ips` immediately upon ingest.
+    pub async fn refresh_once(
+        &self,
+        provider: &dyn TailscaleStatusProvider,
+        live_socket_ips: impl Fn() -> HashSet<IpAddr>,
+    ) {
         let Some(token) = self.begin_refresh() else {
             return;
         };
         let result = provider.read_status().await;
-        self.finish_refresh(token, result);
+        let current_live = live_socket_ips();
+        self.finish_refresh(token, result, &current_live);
+    }
+
+    fn clear_matches(connections: &mut [LiveConnectionWithSocket]) {
+        for entry in connections.iter_mut() {
+            if let Some(primary) = &mut entry.record.primary {
+                primary.tailscale_match = None;
+            }
+        }
     }
 
     /// Correlates each live connection's actual current socket address against
@@ -632,55 +668,40 @@ impl TailscaleObserver {
     ///   strictly to the observed local leg to the Shaman relay.
     pub fn correlate_connections(
         &self,
-        connections: &mut [(LiveConnectionRecord, Option<SocketAddr>)],
+        connections: &mut [LiveConnectionWithSocket],
     ) -> (TailscaleStatusStanding, Option<u64>) {
+        Self::clear_matches(connections);
         let now = (self.clock)();
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !state.enabled {
-            for (conn, _) in connections.iter_mut() {
-                if let Some(primary) = &mut conn.primary {
-                    primary.tailscale_match = None;
-                }
-            }
             return (TailscaleStatusStanding::Disabled, None);
         }
 
         let Some(sample) = &state.sample else {
-            for (conn, _) in connections.iter_mut() {
-                if let Some(primary) = &mut conn.primary {
-                    primary.tailscale_match = None;
-                }
-            }
             return (state.standing, None);
         };
 
         let elapsed = now.saturating_duration_since(sample.fetched_at);
         let age_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
         if elapsed > self.ttl {
-            for (conn, _) in connections.iter_mut() {
-                if let Some(primary) = &mut conn.primary {
-                    primary.tailscale_match = None;
-                }
-            }
             return (TailscaleStatusStanding::Stale, Some(age_ms));
         }
 
-        for (conn, remote_addr) in connections.iter_mut() {
-            let Some(primary) = &mut conn.primary else {
+        for entry in connections.iter_mut() {
+            let Some(primary) = &mut entry.record.primary else {
                 continue;
             };
-            primary.tailscale_match = None;
             if matches!(
                 primary.kind,
                 ServingPathKind::DirectWsl | ServingPathKind::Unknown
             ) {
                 continue;
             }
-            let Some(addr) = remote_addr else {
+            let Some(addr) = entry.remote_addr else {
                 continue;
             };
             let ip = normalize_ip(addr.ip());
-            if sample.peer_ips.get(&ip) == Some(&MatchCardinality::Unique) {
+            if sample.matched_ips.contains(&ip) {
                 primary.tailscale_match = Some(TailscaleAddressMatch {
                     sample_age_ms: age_ms,
                     relay_local_leg_only: primary.kind.is_relay(),
@@ -695,7 +716,11 @@ impl TailscaleObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BackupEvidence, ConnectionDirection, ConnectionWorkState, PathInstance};
+    use crate::protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        PathInstance,
+    };
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn synthetic_status_json(tailnet: &str, self_id: &str, peers: &[(&str, &[&str])]) -> String {
@@ -718,24 +743,39 @@ mod tests {
         )
     }
 
-    fn live_conn(id: &str, kind: ServingPathKind) -> LiveConnectionRecord {
-        LiveConnectionRecord {
-            connection_id: id.to_owned(),
-            direction: ConnectionDirection::Outgoing,
-            peer_fingerprint: "a".repeat(64),
-            remote_alias: Some("studio".to_owned()),
-            peer_id: None,
-            primary: Some(PathInstance::new(format!("path-{id}"), kind)),
-            backups: Vec::new(),
-            backup_evidence: BackupEvidence::Complete,
-            work_state: ConnectionWorkState::CarryingWork,
-            subscriptions: Vec::new(),
-            missing_evidence: Vec::new(),
+    fn live_conn(
+        id: &str,
+        kind: ServingPathKind,
+        remote_addr: Option<SocketAddr>,
+    ) -> LiveConnectionWithSocket {
+        LiveConnectionWithSocket {
+            record: LiveConnectionRecord {
+                connection_id: id.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: "a".repeat(64),
+                remote_alias: Some("studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(format!("path-{id}"), kind)),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            },
+            remote_addr,
         }
     }
 
+    fn socket_ip_set(conns: &[LiveConnectionWithSocket]) -> HashSet<IpAddr> {
+        conns
+            .iter()
+            .filter_map(|c| c.remote_addr.map(|a| normalize_ip(a.ip())))
+            .collect()
+    }
+
     #[test]
-    fn correlates_unique_live_socket_and_rejects_ambiguous_prefix_or_wsl() {
+    fn correlates_unique_live_socket_discards_unrelated_inventory_and_rejects_ambiguous_prefix_or_wsl()
+     {
         let base = Instant::now();
         let now_ms = Arc::new(AtomicU64::new(0));
         let now_clock = Arc::clone(&now_ms);
@@ -744,6 +784,47 @@ mod tests {
             Duration::from_secs(30),
             Arc::new(move || base + Duration::from_millis(now_clock.load(Ordering::Acquire))),
         );
+
+        let mut conns = vec![
+            // Direct QUIC to unique Tailscale IPv4 peer -> matches.
+            live_conn(
+                "c1",
+                ServingPathKind::DirectQuic,
+                Some("100.80.0.9:7777".parse().unwrap()),
+            ),
+            // Direct TCP to IPv4-mapped IPv6 of same unique peer -> matches.
+            live_conn(
+                "c2",
+                ServingPathKind::DirectTcp,
+                Some("[::ffff:100.80.0.9]:7777".parse().unwrap()),
+            ),
+            // Relay QUIC whose local leg socket matches a Tailscale peer -> matches local leg only.
+            live_conn(
+                "c3",
+                ServingPathKind::RelayQuic,
+                Some("[fd7a:115c:a1e0::9]:443".parse().unwrap()),
+            ),
+            // Ambiguous IP claimed by two peers -> no match.
+            live_conn(
+                "c4",
+                ServingPathKind::DirectQuic,
+                Some("100.80.0.50:7777".parse().unwrap()),
+            ),
+            // Unmatched CGNAT 100.64.0.0/10 address -> prefix alone never matches.
+            live_conn(
+                "c5",
+                ServingPathKind::DirectQuic,
+                Some("100.80.0.200:7777".parse().unwrap()),
+            ),
+            // No live socket (saved address only) -> never matches.
+            live_conn("c6", ServingPathKind::DirectQuic, None),
+            // WSL path -> never matches host Tailscale peer.
+            live_conn(
+                "c7",
+                ServingPathKind::DirectWsl,
+                Some("100.80.0.9:7777".parse().unwrap()),
+            ),
+        ];
 
         let json = synthetic_status_json(
             "example.ts.net",
@@ -755,66 +836,61 @@ mod tests {
                 ("unrelated-nas", &["100.80.0.99"]),
             ],
         );
+        let live_ips = socket_ip_set(&conns);
         let tok = observer.begin_refresh().unwrap();
-        assert!(observer.finish_refresh(tok, Ok(json)));
+        assert!(observer.finish_refresh(tok, Ok(json), &live_ips));
+
+        // Unrelated tailnet peer IPs and ambiguous IPs must NEVER be retained in memory (#1288).
+        {
+            let state = observer.state.lock().unwrap();
+            let sample = state.sample.as_ref().expect("sample stored");
+            assert!(
+                sample
+                    .matched_ips
+                    .contains(&"100.80.0.9".parse::<IpAddr>().unwrap())
+            );
+            assert!(
+                sample
+                    .matched_ips
+                    .contains(&"fd7a:115c:a1e0::9".parse::<IpAddr>().unwrap())
+            );
+            assert!(
+                !sample
+                    .matched_ips
+                    .contains(&"100.80.0.99".parse::<IpAddr>().unwrap()),
+                "unrelated tailnet peer IP must be discarded immediately upon ingest"
+            );
+            assert!(
+                !sample
+                    .matched_ips
+                    .contains(&"100.80.0.50".parse::<IpAddr>().unwrap()),
+                "ambiguous peer IP must never be retained"
+            );
+            assert_eq!(sample.matched_ips.len(), 2);
+        }
 
         now_ms.store(3_000, Ordering::Release);
-
-        let mut conns = vec![
-            // Direct QUIC to unique Tailscale IPv4 peer -> matches.
-            (
-                live_conn("c1", ServingPathKind::DirectQuic),
-                Some("100.80.0.9:7777".parse().unwrap()),
-            ),
-            // Direct TCP to IPv4-mapped IPv6 of same unique peer -> matches.
-            (
-                live_conn("c2", ServingPathKind::DirectTcp),
-                Some("[::ffff:100.80.0.9]:7777".parse().unwrap()),
-            ),
-            // Relay QUIC whose local leg socket matches a Tailscale peer -> matches local leg only.
-            (
-                live_conn("c3", ServingPathKind::RelayQuic),
-                Some("[fd7a:115c:a1e0::9]:443".parse().unwrap()),
-            ),
-            // Ambiguous IP claimed by two peers -> no match.
-            (
-                live_conn("c4", ServingPathKind::DirectQuic),
-                Some("100.80.0.50:7777".parse().unwrap()),
-            ),
-            // Unmatched CGNAT 100.64.0.0/10 address -> prefix alone never matches.
-            (
-                live_conn("c5", ServingPathKind::DirectQuic),
-                Some("100.80.0.200:7777".parse().unwrap()),
-            ),
-            // No live socket (saved address only) -> never matches.
-            (live_conn("c6", ServingPathKind::DirectQuic), None),
-            // WSL path -> never matches host Tailscale peer.
-            (
-                live_conn("c7", ServingPathKind::DirectWsl),
-                Some("100.80.0.9:7777".parse().unwrap()),
-            ),
-        ];
 
         let (standing, age) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Available);
         assert_eq!(age, Some(3_000));
 
         assert_eq!(
-            conns[0].0.primary.as_ref().unwrap().tailscale_match,
+            conns[0].record.primary.as_ref().unwrap().tailscale_match,
             Some(TailscaleAddressMatch {
                 sample_age_ms: 3_000,
                 relay_local_leg_only: false,
             })
         );
         assert_eq!(
-            conns[1].0.primary.as_ref().unwrap().tailscale_match,
+            conns[1].record.primary.as_ref().unwrap().tailscale_match,
             Some(TailscaleAddressMatch {
                 sample_age_ms: 3_000,
                 relay_local_leg_only: false,
             })
         );
         assert_eq!(
-            conns[2].0.primary.as_ref().unwrap().tailscale_match,
+            conns[2].record.primary.as_ref().unwrap().tailscale_match,
             Some(TailscaleAddressMatch {
                 sample_age_ms: 3_000,
                 relay_local_leg_only: true,
@@ -822,7 +898,7 @@ mod tests {
         );
         assert!(
             conns[3]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -831,7 +907,7 @@ mod tests {
         );
         assert!(
             conns[4]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -840,7 +916,7 @@ mod tests {
         );
         assert!(
             conns[5]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -849,7 +925,7 @@ mod tests {
         );
         assert!(
             conns[6]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -859,7 +935,7 @@ mod tests {
 
         // Serialized connection records contain zero Tailscale peer names, IPs, or tailnet names.
         let serialized =
-            serde_json::to_string(&conns.iter().map(|(c, _)| c).collect::<Vec<_>>()).unwrap();
+            serde_json::to_string(&conns.iter().map(|c| &c.record).collect::<Vec<_>>()).unwrap();
         assert!(!serialized.contains("studio-secret-name"));
         assert!(!serialized.contains("unrelated-nas"));
         assert!(!serialized.contains("example.ts.net"));
@@ -878,24 +954,31 @@ mod tests {
             Arc::new(move || base + Duration::from_millis(now_clock.load(Ordering::Acquire))),
         );
 
+        let mut conns = vec![live_conn(
+            "c1",
+            ServingPathKind::DirectQuic,
+            Some("100.80.0.9:7777".parse().unwrap()),
+        )];
+        let live_ips = socket_ip_set(&conns);
+
         let profile_a =
             synthetic_status_json("corp-a.ts.net", "self-a", &[("studio", &["100.80.0.9"])]);
         let late_token = observer.begin_refresh().unwrap();
         // Newer refresh supersedes late_token.
         let tok1 = observer.begin_refresh().unwrap();
-        assert!(observer.finish_refresh(tok1, Ok(profile_a.clone())));
+        assert!(observer.finish_refresh(tok1, Ok(profile_a.clone()), &live_ips));
         // Late callback from earlier generation is rejected.
-        assert!(!observer.finish_refresh(late_token, Err(TailscaleStatusReadError::Denied)));
+        assert!(!observer.finish_refresh(
+            late_token,
+            Err(TailscaleStatusReadError::Denied),
+            &live_ips,
+        ));
 
-        let mut conns = vec![(
-            live_conn("c1", ServingPathKind::DirectQuic),
-            Some("100.80.0.9:7777".parse().unwrap()),
-        )];
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Available);
         assert!(
             conns[0]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -909,7 +992,7 @@ mod tests {
         assert_eq!(standing, TailscaleStatusStanding::Stale);
         assert!(
             conns[0]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -921,12 +1004,12 @@ mod tests {
         let profile_b =
             synthetic_status_json("personal-b.ts.net", "self-b", &[("home", &["100.80.0.10"])]);
         let tok2 = observer.begin_refresh().unwrap();
-        assert!(observer.finish_refresh(tok2, Ok(profile_b)));
+        assert!(observer.finish_refresh(tok2, Ok(profile_b), &live_ips));
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Available);
         assert!(
             conns[0]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -937,22 +1020,22 @@ mod tests {
         // Wake/roam invalidates in-flight refresh and clears sample.
         let tok_pre_wake = observer.begin_refresh().unwrap();
         observer.invalidate_on_wake_or_roam();
-        assert!(!observer.finish_refresh(tok_pre_wake, Ok(profile_a.clone())));
+        assert!(!observer.finish_refresh(tok_pre_wake, Ok(profile_a.clone()), &live_ips));
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Stale);
 
         // Opt-out mid-view clears sample, stops new refreshes, rejects late callbacks.
         let tok_fresh = observer.begin_refresh().unwrap();
-        assert!(observer.finish_refresh(tok_fresh, Ok(profile_a.clone())));
+        assert!(observer.finish_refresh(tok_fresh, Ok(profile_a.clone()), &live_ips));
         let tok_in_flight = observer.begin_refresh().unwrap();
         observer.set_enabled(false);
         assert!(observer.begin_refresh().is_none());
-        assert!(!observer.finish_refresh(tok_in_flight, Ok(profile_a)));
+        assert!(!observer.finish_refresh(tok_in_flight, Ok(profile_a), &live_ips));
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Disabled);
         assert!(
             conns[0]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -964,19 +1047,21 @@ mod tests {
     #[test]
     fn distinguishes_absent_signed_out_and_permission_denied() {
         let observer = TailscaleObserver::new(true);
-        let mut conns = vec![(
-            live_conn("c1", ServingPathKind::DirectQuic),
+        let mut conns = vec![live_conn(
+            "c1",
+            ServingPathKind::DirectQuic,
             Some("100.80.0.9:7777".parse().unwrap()),
         )];
+        let live_ips = socket_ip_set(&conns);
 
         // Denied -> TailscaleStatusStanding::Denied.
         let tok = observer.begin_refresh().unwrap();
-        observer.finish_refresh(tok, Err(TailscaleStatusReadError::Denied));
+        observer.finish_refresh(tok, Err(TailscaleStatusReadError::Denied), &live_ips);
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Denied);
         assert!(
             conns[0]
-                .0
+                .record
                 .primary
                 .as_ref()
                 .unwrap()
@@ -989,13 +1074,14 @@ mod tests {
         observer.finish_refresh(
             tok,
             Ok(r#"{"BackendState":"NeedsLogin","Peer":{}}"#.to_owned()),
+            &live_ips,
         );
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Unavailable);
 
         // Absent -> Unavailable.
         let tok = observer.begin_refresh().unwrap();
-        observer.finish_refresh(tok, Err(TailscaleStatusReadError::Absent));
+        observer.finish_refresh(tok, Err(TailscaleStatusReadError::Absent), &live_ips);
         let (standing, _) = observer.correlate_connections(&mut conns);
         assert_eq!(standing, TailscaleStatusStanding::Unavailable);
     }

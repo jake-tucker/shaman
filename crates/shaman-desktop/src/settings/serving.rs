@@ -140,6 +140,9 @@ pub(crate) struct ServingView {
     /// Age in milliseconds of the last accepted local Tailscale status sample
     /// (`#1288`).
     tailscale_sample_age_ms: Option<u64>,
+    /// Configured freshness TTL in milliseconds for local Tailscale status
+    /// samples reported by the Server (`#1288`).
+    tailscale_sample_ttl_ms: Option<u64>,
     /// Whether passive loopback serving diagnostics have been read at least once
     /// during this connection.
     passive_diagnostics_loaded: bool,
@@ -172,6 +175,7 @@ impl ServingView {
             connectivity_stream_stale: self.connectivity_stream_stale,
             tailscale_status: self.tailscale_status,
             tailscale_sample_age_ms: self.tailscale_sample_age_ms,
+            tailscale_sample_ttl_ms: self.tailscale_sample_ttl_ms,
             passive_diagnostics_loaded: self.passive_diagnostics_loaded,
             ..Self::default()
         };
@@ -329,6 +333,10 @@ impl ServingView {
 
     pub(crate) fn tailscale_sample_age_ms(&self) -> Option<u64> {
         self.tailscale_sample_age_ms
+    }
+
+    pub(crate) fn tailscale_sample_ttl_ms(&self) -> Option<u64> {
+        self.tailscale_sample_ttl_ms
     }
 
     /// Read-only view of the latest passive loopback per-remote connectivity snapshots.
@@ -510,6 +518,7 @@ impl Window {
         self.settings.serving.live_connections = snapshot.connections;
         self.settings.serving.tailscale_status = snapshot.tailscale_status;
         self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
+        self.settings.serving.tailscale_sample_ttl_ms = snapshot.tailscale_sample_ttl_ms;
         self.settings.serving.connectivity_received_at_clock = clock;
         self.settings.serving.connectivity_stream_progress_at_clock = clock;
         self.settings.serving.connectivity_stream_stale = false;
@@ -567,6 +576,7 @@ impl Window {
         self.settings.serving.live_connections = snapshot.connections;
         self.settings.serving.tailscale_status = snapshot.tailscale_status;
         self.settings.serving.tailscale_sample_age_ms = snapshot.tailscale_sample_age_ms;
+        self.settings.serving.tailscale_sample_ttl_ms = snapshot.tailscale_sample_ttl_ms;
         self.settings.serving.connectivity_received_at_clock = clock;
         let previously_recorded = self.settings.serving.remotes_with_server_check_age();
         self.settings.serving.connectivity.clear();

@@ -1320,10 +1320,7 @@ impl Redeemer {
     /// Tailscale correlation (`#1288`).
     pub fn live_outgoing_connections_with_sockets(
         &self,
-    ) -> Vec<(
-        shaman_protocol::LiveConnectionRecord,
-        Option<std::net::SocketAddr>,
-    )> {
+    ) -> Vec<shaman_protocol::LiveConnectionWithSocket> {
         self.live_outgoing_connections_with_sockets_at(std::time::Instant::now())
     }
 
@@ -1335,17 +1332,14 @@ impl Redeemer {
     ) -> Vec<shaman_protocol::LiveConnectionRecord> {
         self.live_outgoing_connections_with_sockets_at(now)
             .into_iter()
-            .map(|(record, _)| record)
+            .map(|entry| entry.record)
             .collect()
     }
 
     pub fn live_outgoing_connections_with_sockets_at(
         &self,
         now: std::time::Instant,
-    ) -> Vec<(
-        shaman_protocol::LiveConnectionRecord,
-        Option<std::net::SocketAddr>,
-    )> {
+    ) -> Vec<shaman_protocol::LiveConnectionWithSocket> {
         let active_clients: Vec<(String, Arc<PairingHttpClient>)> = {
             let clients = self
                 .remote_clients
@@ -1360,7 +1354,7 @@ impl Redeemer {
         for (name, client) in active_clients {
             records.extend(client.live_connection_records_with_sockets_at(&name, now));
         }
-        records.sort_by(|a, b| a.0.connection_id.cmp(&b.0.connection_id));
+        records.sort_by(|a, b| a.record.connection_id.cmp(&b.record.connection_id));
         records
     }
 

@@ -128,6 +128,16 @@ pub trait H3PairingBinder: Send + Sync + 'static {
     /// pairing application service.
     fn bind_peer(&self, facts: CompletedQuicPeerFacts) -> H3BoundPeerService<Self::Service>;
 
+    /// Like [`Self::bind_peer`], also providing the actual live remote
+    /// `SocketAddr` observed on the accepted QUIC connection (`#1288`).
+    fn bind_peer_with_addr(
+        &self,
+        facts: CompletedQuicPeerFacts,
+        _remote_addr: std::net::SocketAddr,
+    ) -> H3BoundPeerService<Self::Service> {
+        self.bind_peer(facts)
+    }
+
     /// Bind the same service with path-specific policy cuts available.
     fn bind_multipath_peer(
         &self,
@@ -136,6 +146,18 @@ pub trait H3PairingBinder: Send + Sync + 'static {
         _paths: crate::ServerMultipathHandle,
     ) -> H3BoundPeerService<Self::Service> {
         self.bind_peer(facts)
+    }
+
+    /// Like [`Self::bind_multipath_peer`], also providing the initial live
+    /// remote `SocketAddr` observed on the accepted QUIC connection (`#1288`).
+    fn bind_multipath_peer_with_addr(
+        &self,
+        facts: CompletedQuicPeerFacts,
+        owner: crate::RouteOwner,
+        paths: crate::ServerMultipathHandle,
+        _remote_addr: std::net::SocketAddr,
+    ) -> H3BoundPeerService<Self::Service> {
+        self.bind_multipath_peer(facts, owner, paths)
     }
 }
 
@@ -715,11 +737,15 @@ async fn serve_admitted_incoming<B>(
     ctx.counters.total_accepted.fetch_add(1, Ordering::AcqRel);
 
     let bound = match paths {
-        Some((owner, handle)) => {
-            ctx.binder
-                .bind_multipath_peer(established.authenticated, owner, handle)
-        }
-        None => ctx.binder.bind_peer(established.authenticated),
+        Some((owner, handle)) => ctx.binder.bind_multipath_peer_with_addr(
+            established.authenticated,
+            owner,
+            handle,
+            remote,
+        ),
+        None => ctx
+            .binder
+            .bind_peer_with_addr(established.authenticated, remote),
     };
     let (h3_server, h3_handle) = match H3ServerConnection::accept_with_observer(
         established.connection.clone(),

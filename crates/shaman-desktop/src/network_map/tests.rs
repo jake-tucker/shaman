@@ -6023,14 +6023,15 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
         "denied detail must explain existing permissions: {denied_detail_text}"
     );
 
-    // 4. Stale TTL expiry: advancing the UI clock past 30s clears derived Address match and
-    //    transitions standing to Stale.
+    // 4. Configured server TTL expiry: a custom `tailscale_sample_ttl_ms` (5 s) is honored
+    //    rather than hardcoding 30 s — advancing the UI clock past 5 s clears Address match
+    //    and transitions standing to Stale.
     let mut rt_stale = Opening::new().open().rt;
     pose(&mut rt_stale, "network-map-tailscale-match");
     rt_stale.update(|w, _| {
         let mut primary = PathInstance::new("path-out-stale", ServingPathKind::DirectQuic);
         primary.tailscale_match = Some(TailscaleAddressMatch {
-            sample_age_ms: 29_500,
+            sample_age_ms: 4_500,
             relay_local_leg_only: false,
         });
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
@@ -6050,7 +6051,8 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
                 missing_evidence: Vec::new(),
             }],
             tailscale_status: TailscaleStatusStanding::Available,
-            tailscale_sample_age_ms: Some(29_500),
+            tailscale_sample_age_ms: Some(4_500),
+            tailscale_sample_ttl_ms: Some(5_000),
             ..Default::default()
         });
     });
@@ -6058,7 +6060,7 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
     assert!(
         collect_all_text(&rt_stale, view::MAP_CONNECTION_TAILSCALE_KEY).contains("Address match")
     );
-    // Advance clock by 2 seconds (total age 31.5 s > 30 s TTL).
+    // Advance clock by 2 seconds (total age 6.5 s > configured 5 s TTL).
     rt_stale.frame(2.0);
     assert_eq!(
         rt_stale.state.network_map.snapshot().tailscale_status,
@@ -6067,6 +6069,25 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
     assert!(
         collect_all_text(&rt_stale, view::MAP_CONNECTION_TAILSCALE_KEY).contains("Stale"),
         "expired Tailscale sample must clear Address match and show Stale"
+    );
+
+    // 5. Redacted diagnostic history copy on a remote with Tailscale match never leaks
+    //    Tailscale peer names, IPs, or tailnet names.
+    let mut history = shaman_protocol::ConnectivityHistory::default();
+    history.record(
+        "Studio",
+        shaman_protocol::ConnectivityTransitionKind::Connected,
+        Some(ServingPathKind::DirectQuic),
+        shaman_protocol::RemoteDiagnosticReason::None,
+        1_000,
+    );
+    let redacted_copy = history.redacted_copy(Some("Studio"), 2_000);
+    assert!(
+        !redacted_copy.contains("100.80.")
+            && !redacted_copy.contains("fd7a:115c")
+            && !redacted_copy.contains("ts.net")
+            && !redacted_copy.contains("Studio"),
+        "redacted diagnostic copy must never leak Tailscale identifiers or names: {redacted_copy}"
     );
 
     // 5. Absent (`Unavailable`) hides enrichment quietly.

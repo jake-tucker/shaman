@@ -134,6 +134,7 @@ impl Default for NetworkMapHost {
                     tailscale_enabled: true,
                     tailscale_status: shaman_protocol::TailscaleStatusStanding::Unavailable,
                     tailscale_sample_age_ms: None,
+                    tailscale_sample_ttl_ms: None,
                 },
             ),
             local_group_labels: HashMap::new(),
@@ -625,6 +626,7 @@ impl Window {
                 tailscale_enabled: self.model.settings().network_map.tailscale,
                 tailscale_status: self.settings.serving.tailscale_status(),
                 tailscale_sample_age_ms: self.settings.serving.tailscale_sample_age_ms(),
+                tailscale_sample_ttl_ms: self.settings.serving.tailscale_sample_ttl_ms(),
             },
         );
         self.network_map.refresh_snapshot(snapshot);

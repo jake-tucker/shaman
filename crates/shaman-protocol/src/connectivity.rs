@@ -2360,6 +2360,15 @@ impl LiveConnectionRecord {
     }
 }
 
+/// One live connection paired with its actual current outer remote socket
+/// address for local server-side passive correlation (`#1288`). Never
+/// serialized on any wire.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveConnectionWithSocket {
+    pub record: LiveConnectionRecord,
+    pub remote_addr: Option<SocketAddr>,
+}
+
 /// Bounded redacted connectivity history for one enrolled incoming peer
 /// (`#1281`). Local loopback administration only; never crosses the Pairing
 /// wire.
@@ -2404,6 +2413,10 @@ pub struct LocalConnectivitySnapshot {
     /// when available (`#1288`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_sample_age_ms: Option<u64>,
+    /// Configured freshness TTL in milliseconds for local Tailscale status
+    /// samples so desktop clients apply the exact server TTL (`#1288`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_sample_ttl_ms: Option<u64>,
 }
 
 /// Shared interruption presentation phase across clients (ADR-0123, ADR-0124).

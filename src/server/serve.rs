@@ -102,7 +102,7 @@ fn assemble_local_connectivity_snapshot(
         .correlate_connections(&mut connections_with_sockets);
     let mut connections: Vec<_> = connections_with_sockets
         .into_iter()
-        .map(|(conn, _)| conn)
+        .map(|entry| entry.record)
         .collect();
     for conn in &mut connections {
         if let Some(primary) = &mut conn.primary
@@ -122,6 +122,7 @@ fn assemble_local_connectivity_snapshot(
         incoming_history,
         tailscale_status,
         tailscale_sample_age_ms,
+        tailscale_sample_ttl_ms: Some(state.tailscale.ttl_ms()),
     }
 }
 

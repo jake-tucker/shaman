@@ -203,6 +203,7 @@ Retire `patches/noq-proto` and remove the `noq-proto` line from root `Cargo.toml
 3. **Bounded `State::stopped` watcher cleanup on locally reset streams (#1184):** In stock `noq 1.7.0`, `SendStream::stopped()` inserts an `Arc<Notify>` into `State::stopped` that is only removed on `StreamEvent::Finished`/`Stopped` or connection close, never on local `SendStream::reset()`. Locally reset streams (handler errors, header timeouts, `GOAWAY` rejections, cancelled uploads) therefore leak entries in `State::stopped` for the connection lifetime, and calling `stopped()` on an already-terminal stream inserts an orphan entry.
 4. **Multipath capacity, progress, probing, and status announcement wrappers (#1186):** Stock `noq 1.7.0` does not expose `noq-proto`'s `multipath_capacity`, `path_progress`, `path_ids`, `remote_status`, `announce_path_status`, `probe_path`, or `cancel_path_probe` on `noq::Connection` / `noq::Path`, and `Path::close` passed wall-clock `Instant::now()` instead of `state.runtime.now()`.
 5. **Runtime-clocked path stats and measurement reset wrappers (#1252, #1282):** `State::path_stats` must evaluate the rolling 30-second sending-path loss window against `self.runtime.now()` via `path_stats_at`, and `Connection::{reset_path_measurements, reset_all_path_measurements}` must forward wake/roam/carrier-change measurement resets into `noq-proto`.
+6. **Per-path live remote socket address accessor (#1288):** Stock `noq 1.7.0` exposes `Connecting::remote_address` only during the handshake (`PathId::ZERO`), not the current live remote `SocketAddr` for an arbitrary active `PathId` on an established multipath `Connection`. Exposing `Connection::path_remote_address(&self, path_id: PathId) -> Option<SocketAddr>` lets Shaman correlate the actual live outer QUIC socket (including after multipath path handoffs) passively against local Tailscale status without relying on saved addresses or hostnames.
 
 ### Exact narrow diff
 
@@ -213,6 +214,7 @@ Only four files are modified:
    - In `State::drive_transmit`, handled `Poll::Ready(Err(e))` by calling `self.inner.on_transmit_failed(now, &t)`, logging the transient send failure, and returning `Ok(false)` so the connection driver stays alive and retransmissions progress within the restored pre-validation budget.
    - In `State::close`, released any unsent `self.buffered_transmit` via `self.inner.on_transmit_failed(now, &t)` before closing.
    - Updated `State::path_stats` to pass `self.runtime.now()` into `self.inner.path_stats_at(path_id, now)` and added `Connection::{reset_path_measurements, reset_all_path_measurements}`.
+   - Added `Connection::path_remote_address(&self, path_id: PathId) -> Option<SocketAddr>` reading `self.0.lock_without_waking("path_remote_address").inner.network_path(path_id).ok().map(|p| p.remote())` (#1288).
    - Added `Connecting::pre_validation_budget`, `Connection::pre_validation_budget`, `Connection::stopped_watcher_count`, `Connection::multipath_capacity`, `Connection::path_progress`, and `Connection::path_ids`.
 2. `patches/noq/src/path.rs`:
    - Added `Path::{announce_status, remote_status, progress, probe, cancel_probe}` and updated `Path::close` to use `state.runtime.now()`.
@@ -244,10 +246,11 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crate
 - `locally_reset_streams_do_not_leak_noq_stopped_watchers`
 - All 15 tests in `multipath_coordination.rs`
 - `crates/shaman-quic/src/lib.rs` (`performance_tests::quic_path_stats_exposes_real_smoothed_rtt_and_excludes_probe_only_traffic`)
+- `crates/shaman-quic/src/pairing/direct_adapter.rs` (`DirectH3Carrier::primary_remote_addr`) and `src/serving/peer_activity.rs` (incoming QUIC socket correlation and path-handoff socket update tests, `#1288`)
 
 ### Conditions for retiring this patch
 
-Retire `patches/noq` and remove the `noq` line from root `Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq` version polls asynchronous `noq-proto` crypto handshakes in `ConnectionDriver`, releases failed/cancelled pre-validation transmit reservations without terminating `ConnectionDriver`, cleans up `State::stopped` entries on local `SendStream::reset` / terminal streams, exposes multipath capacity/progress/probing/status-announcement controls and runtime-clocked path stats / measurement resets, and passes the full `shaman-quic` and Phase 2 regression suites.
+Retire `patches/noq` and remove the `noq` line from root `Cargo.toml`'s `[patch.crates-io]` once a released upstream `noq` version polls asynchronous `noq-proto` crypto handshakes in `ConnectionDriver`, releases failed/cancelled pre-validation transmit reservations without terminating `ConnectionDriver`, cleans up `State::stopped` entries on local `SendStream::reset` / terminal streams, exposes multipath capacity/progress/probing/status-announcement controls, runtime-clocked path stats / measurement resets, and per-path live remote `SocketAddr` lookup (`path_remote_address`), and passes the full `shaman-quic` and Phase 2 regression suites.
 
 ---
 

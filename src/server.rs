@@ -225,6 +225,19 @@ impl std::fmt::Debug for SharedTailscaleStatusProvider {
     }
 }
 
+/// Shared injectable wall+monotonic clock for server-level wake detection
+/// independent of LAN discovery (`#1288`).
+#[derive(Clone)]
+pub struct SharedWakeClock(
+    pub Arc<dyn Fn() -> (std::time::SystemTime, std::time::Instant) + Send + Sync>,
+);
+
+impl std::fmt::Debug for SharedWakeClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedWakeClock(..)")
+    }
+}
+
 /// Wall-clock intervals the server schedules against; injectable so tests can
 /// observe periodic behavior without waiting out production-scale delays.
 #[derive(Clone, Debug)]
@@ -271,6 +284,12 @@ pub struct ServerTimings {
     /// Optional injectable Tailscale status provider for deterministic tests.
     /// When `None`, production uses [`crate::tailscale::SystemTailscaleProvider`].
     pub tailscale_provider: Option<SharedTailscaleStatusProvider>,
+    /// Poll interval for server-level wake detection feeding passive Tailscale
+    /// invalidation independently of `enable_lan_discovery` (`#1288`).
+    pub tailscale_wake_poll_interval: Duration,
+    /// Optional injectable `(SystemTime, Instant)` wake clock for deterministic
+    /// wake-invalidation tests (`#1288`).
+    pub tailscale_wake_clock: Option<SharedWakeClock>,
     pub checkout_observation_interval: Duration,
     /// How long after a discovery of the Repositories within the Workspace
     /// Roots finished the Workspace listings that follow reuse it before one
@@ -674,6 +693,8 @@ impl Default for ServerTimings {
             tailscale_refresh_interval: crate::protocol::DEFAULT_TAILSCALE_REFRESH_INTERVAL,
             tailscale_sample_ttl: crate::protocol::DEFAULT_TAILSCALE_SAMPLE_TTL,
             tailscale_provider: None,
+            tailscale_wake_poll_interval: Duration::from_secs(2),
+            tailscale_wake_clock: None,
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
@@ -3328,8 +3349,9 @@ async fn started(
         }
     });
     // Bounded shared passive Tailscale status collection independent of map
-    // visibility (`#1288`). Watches `networkMap.tailscale` for immediate
-    // opt-out invalidation and stops cleanly on shutdown.
+    // visibility and LAN discovery (`#1288`). Watches `networkMap.tailscale`
+    // for immediate opt-out invalidation, runs server-level wake detection even
+    // when `enable_lan_discovery == false`, and stops cleanly on shutdown.
     {
         let tailscale_bg = Arc::clone(&state.tailscale);
         let tailscale_for_wake = Arc::clone(&state.tailscale);
@@ -3345,12 +3367,48 @@ async fn started(
             .timings
             .tailscale_refresh_interval
             .max(Duration::from_millis(5));
+        let wake_poll_interval = state
+            .timings
+            .tailscale_wake_poll_interval
+            .max(Duration::from_millis(5));
+        let wake_clock: Arc<dyn Fn() -> (std::time::SystemTime, std::time::Instant) + Send + Sync> =
+            state
+                .timings
+                .tailscale_wake_clock
+                .as_ref()
+                .map(|c| Arc::clone(&c.0))
+                .unwrap_or_else(|| {
+                    Arc::new(|| (std::time::SystemTime::now(), std::time::Instant::now()))
+                });
+        let serving_for_live_ips = serving.clone();
+        let live_socket_ips = move || -> std::collections::HashSet<std::net::IpAddr> {
+            let mut ips = std::collections::HashSet::new();
+            for entry in serving_for_live_ips
+                .redeemer()
+                .live_outgoing_connections_with_sockets()
+            {
+                if let Some(addr) = entry.remote_addr {
+                    ips.insert(crate::tailscale::normalize_ip(addr.ip()));
+                }
+            }
+            for entry in serving_for_live_ips.live_incoming_connections_with_sockets() {
+                if let Some(addr) = entry.remote_addr {
+                    ips.insert(crate::tailscale::normalize_ip(addr.ip()));
+                }
+            }
+            ips
+        };
         let mut settings_rx = state.settings.subscribe();
         let mut ts_stopping = shutdown.provider_shutdown.subscribe();
         if let Some(provider) = provider {
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(refresh_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut wake_ticker = tokio::time::interval(wake_poll_interval);
+                wake_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                wake_ticker.tick().await;
+                let (mut last_wall, mut last_mono) = (wake_clock)();
+                let wake_jump_threshold = Duration::from_secs(15);
                 loop {
                     tokio::select! {
                         biased;
@@ -3363,13 +3421,29 @@ async fn started(
                             let was_enabled = tailscale_bg.is_enabled();
                             tailscale_bg.set_enabled(enabled);
                             if enabled && !was_enabled {
-                                tailscale_bg.refresh_once(provider.as_ref()).await;
+                                tailscale_bg.refresh_once(provider.as_ref(), &live_socket_ips).await;
                                 ticker.reset();
+                            }
+                        }
+                        _ = wake_ticker.tick() => {
+                            let (now_wall, now_mono) = (wake_clock)();
+                            let wall_delta = now_wall
+                                .duration_since(last_wall)
+                                .unwrap_or(Duration::ZERO);
+                            let mono_delta = now_mono.saturating_duration_since(last_mono);
+                            last_wall = now_wall;
+                            last_mono = now_mono;
+                            let jumped = wall_delta
+                                > mono_delta.saturating_add(wake_jump_threshold)
+                                || mono_delta
+                                    > wake_poll_interval.saturating_add(wake_jump_threshold);
+                            if jumped {
+                                tailscale_bg.invalidate_on_wake_or_roam();
                             }
                         }
                         _ = ticker.tick() => {
                             if tailscale_bg.is_enabled() {
-                                tailscale_bg.refresh_once(provider.as_ref()).await;
+                                tailscale_bg.refresh_once(provider.as_ref(), &live_socket_ips).await;
                             }
                         }
                     }

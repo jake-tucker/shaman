@@ -1452,7 +1452,7 @@ impl PairingHttpClient {
     ) -> Vec<shaman_protocol::LiveConnectionRecord> {
         self.live_connection_records_with_sockets_at(remote_alias, now)
             .into_iter()
-            .map(|(record, _)| record)
+            .map(|entry| entry.record)
             .collect()
     }
 
@@ -1463,7 +1463,7 @@ impl PairingHttpClient {
         &self,
         remote_alias: &str,
         now: std::time::Instant,
-    ) -> Vec<(shaman_protocol::LiveConnectionRecord, Option<SocketAddr>)> {
+    ) -> Vec<shaman_protocol::LiveConnectionWithSocket> {
         let mut by_id: std::collections::BTreeMap<u64, Arc<CarrierObservation>> =
             std::collections::BTreeMap::new();
         {
@@ -1493,9 +1493,13 @@ impl PairingHttpClient {
         by_id
             .into_values()
             .filter_map(|obs| {
-                let addr = obs.primary_remote_addr();
-                obs.snapshot_at(&peer_fp, remote_alias, now)
-                    .map(|record| (record, addr))
+                let remote_addr = obs.primary_remote_addr();
+                obs.snapshot_at(&peer_fp, remote_alias, now).map(|record| {
+                    shaman_protocol::LiveConnectionWithSocket {
+                        record,
+                        remote_addr,
+                    }
+                })
             })
             .collect()
     }
@@ -6089,19 +6093,22 @@ pub(crate) async fn upgrade_stream_to_carrier(
     }
 }
 
+/// Extracts the actual live remote `SocketAddr` ONLY from an unproxied
+/// [`crate::ObservedSocketStream`] wrapper. Bare `TcpStream` instances (such as
+/// HTTP proxy tunnels) and synthetic/WSL streams intentionally return `None` so
+/// a proxy address is never misattributed as a Tailscale peer match (`#1288`).
+fn observed_remote_addr(connection: &dyn ByteStream) -> Option<SocketAddr> {
+    (connection as &dyn std::any::Any)
+        .downcast_ref::<crate::ObservedSocketStream<tokio::net::TcpStream>>()
+        .map(crate::ObservedSocketStream::remote_addr)
+}
+
 async fn finish_pinned_tls(
     connection: Box<dyn ByteStream>,
     tls: &PinnedTls,
     handshake_timeout: tokio::time::Duration,
 ) -> std::result::Result<PairedConnection, ConnectFailure> {
-    let remote_addr = (&*connection as &dyn std::any::Any)
-        .downcast_ref::<crate::ObservedSocketStream<tokio::net::TcpStream>>()
-        .map(crate::ObservedSocketStream::remote_addr)
-        .or_else(|| {
-            (&*connection as &dyn std::any::Any)
-                .downcast_ref::<tokio::net::TcpStream>()
-                .and_then(|s| s.peer_addr().ok())
-        });
+    let remote_addr = observed_remote_addr(&*connection);
     let attempt_tls = tls
         .for_attempt()
         .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
@@ -11840,5 +11847,42 @@ mod tests {
                 eligible_sent_packets: 105,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn proxied_bare_tcp_stream_omits_remote_addr_while_unproxied_observed_stream_keeps_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect loopback");
+        let _accepted = accept.await.expect("accept task").expect("accept stream");
+
+        // Bare TcpStream (as returned by an HTTP proxy tunnel) must yield None
+        // so the proxy's socket address is never mistaken for the peer (#1288).
+        let bare: Box<dyn ByteStream> = Box::new(stream);
+        assert_eq!(observed_remote_addr(&*bare), None);
+
+        // Unproxied direct TCP wrapped in ObservedSocketStream preserves peer_addr.
+        let accept2 = tokio::spawn(async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            (l, a)
+        })
+        .await
+        .unwrap();
+        let (listener2, addr2) = accept2;
+        let accept2_task = tokio::spawn(async move { listener2.accept().await });
+        let stream2 = tokio::net::TcpStream::connect(addr2)
+            .await
+            .expect("connect loopback 2");
+        let _accepted2 = accept2_task.await.unwrap().unwrap();
+        let peer_addr = stream2.peer_addr().expect("peer addr");
+        let wrapped: Box<dyn ByteStream> =
+            Box::new(crate::ObservedSocketStream::new(stream2, peer_addr));
+        assert_eq!(observed_remote_addr(&*wrapped), Some(peer_addr));
     }
 }

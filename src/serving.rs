@@ -913,6 +913,51 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        self.bind_peer_inner(facts, None)
+    }
+
+    fn bind_peer_with_addr(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        remote_addr: std::net::SocketAddr,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let addr = (!remote_addr.ip().is_unspecified()).then_some(remote_addr);
+        self.bind_peer_inner(facts, addr)
+    }
+
+    fn bind_multipath_peer(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        owner: shaman_quic::RouteOwner,
+        paths: shaman_quic::ServerMultipathHandle,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        self.bind_multipath_peer_inner(facts, owner, paths, None)
+    }
+
+    fn bind_multipath_peer_with_addr(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        owner: shaman_quic::RouteOwner,
+        paths: shaman_quic::ServerMultipathHandle,
+        remote_addr: std::net::SocketAddr,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let addr = (!remote_addr.ip().is_unspecified()
+            && (!owner.is_relay() || !remote_addr.ip().is_loopback()))
+        .then_some(remote_addr);
+        self.bind_multipath_peer_inner(facts, owner, paths, addr)
+    }
+}
+
+type DirectH3BoundService = shaman_quic::H3BoundPeerService<
+    shaman_quic::MapRequestBody<Router, fn(shaman_quic::H3RequestBody) -> axum::body::Body>,
+>;
+
+impl DirectH3Binder {
+    fn bind_peer_inner(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        remote_addr: Option<std::net::SocketAddr>,
+    ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
             facts.enrollment_token().cloned(),
@@ -920,10 +965,11 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         );
         let (router, cut, activity) = self
             .seam
-            .bind_direct_connection_on(
+            .bind_direct_connection_on_socket(
                 verified,
                 self.listener_cut.lock().unwrap().clone(),
                 crate::protocol::ServingPathKind::DirectQuic,
+                remote_addr,
             )
             .into_parts();
         let handle = activity._activity.handle();
@@ -937,12 +983,13 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         )
     }
 
-    fn bind_multipath_peer(
+    fn bind_multipath_peer_inner(
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
         owner: shaman_quic::RouteOwner,
         paths: shaman_quic::ServerMultipathHandle,
-    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        initial_remote_addr: Option<std::net::SocketAddr>,
+    ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
             facts.enrollment_token().cloned(),
@@ -958,7 +1005,12 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         };
         let (router, cut, activity) = self
             .seam
-            .bind_connection_with_cut(verified, None, path_kind(owner))
+            .bind_connection_with_cut_and_socket(
+                verified,
+                None,
+                path_kind(owner),
+                initial_remote_addr,
+            )
             .into_parts();
         {
             let perf_paths = paths.clone();
@@ -1037,14 +1089,21 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                                 "server active client={client} primary={owner:?} route={} relay_udp={local:?}",
                                 route_id.0
                             );
-                            observing.lock().unwrap()._activity.update_paths(
-                                snap.seq,
-                                path_kind(owner),
-                                local,
-                                Some(route_id.0),
-                                backups,
-                                backup_evidence,
-                            );
+                            let active_remote_addr =
+                                paths.path_remote_address(Some(route_id.0), owner.is_relay());
+                            observing
+                                .lock()
+                                .unwrap()
+                                ._activity
+                                .update_paths_with_socket(
+                                    snap.seq,
+                                    path_kind(owner),
+                                    local,
+                                    Some(route_id.0),
+                                    backups,
+                                    backup_evidence,
+                                    active_remote_addr,
+                                );
                             tokio::select! {
                                 changed = observed_paths.changed() => if changed.is_err() {return;} else {break;},
                                 changed = async {udp.as_mut().unwrap().changed().await}, if udp.is_some() => {
@@ -2194,10 +2253,7 @@ impl ServingController {
 
     pub(crate) fn live_incoming_connections_with_sockets(
         &self,
-    ) -> Vec<(
-        crate::protocol::LiveConnectionRecord,
-        Option<std::net::SocketAddr>,
-    )> {
+    ) -> Vec<crate::protocol::LiveConnectionWithSocket> {
         self.peers.live_connections_with_sockets()
     }
 
@@ -6169,7 +6225,12 @@ impl ServingTransportSeam {
     /// Binds one authenticated peer connection's verified facts to the shared
     /// Pairing router, peer activity counter, and revocation lifecycle.
     pub fn bind_connection(&self, facts: VerifiedPeerFacts) -> BoundServingConnection {
-        self.bind_connection_with_cut(facts, None, crate::protocol::ServingPathKind::DirectQuic)
+        self.bind_connection_with_cut_and_socket(
+            facts,
+            None,
+            crate::protocol::ServingPathKind::DirectQuic,
+            None,
+        )
     }
 
     /// Binds one authenticated direct-listener peer connection so disabling or
@@ -6195,20 +6256,39 @@ impl ServingTransportSeam {
         listener_cut: ServingConnectionCut,
         path_kind: crate::protocol::ServingPathKind,
     ) -> BoundServingConnection {
-        self.bind_connection_with_cut(facts, Some(listener_cut.primary), path_kind)
+        self.bind_direct_connection_on_socket(facts, listener_cut, path_kind, None)
     }
 
-    fn bind_connection_with_cut(
+    pub fn bind_direct_connection_on_socket(
+        &self,
+        facts: VerifiedPeerFacts,
+        listener_cut: ServingConnectionCut,
+        path_kind: crate::protocol::ServingPathKind,
+        remote_addr: Option<std::net::SocketAddr>,
+    ) -> BoundServingConnection {
+        self.bind_connection_with_cut_and_socket(
+            facts,
+            Some(listener_cut.primary),
+            path_kind,
+            remote_addr,
+        )
+    }
+
+    fn bind_connection_with_cut_and_socket(
         &self,
         facts: VerifiedPeerFacts,
         listener_revocation: Option<Arc<ConnectionRevocation>>,
         path_kind: crate::protocol::ServingPathKind,
+        remote_addr: Option<std::net::SocketAddr>,
     ) -> BoundServingConnection {
         let pin = facts.peer_fingerprint();
         let connection_revocation = self.controller.external_connections.register();
         self.controller
             .answer_to_peer(pin.to_hex(), &connection_revocation);
-        let activity = self.controller.peers.connected_on(pin, path_kind);
+        let activity = self
+            .controller
+            .peers
+            .connected_on_socket(pin, path_kind, remote_addr);
         let handle = activity.handle();
         let connection = ServingConnectionInfo {
             peer_pin: Some(pin),

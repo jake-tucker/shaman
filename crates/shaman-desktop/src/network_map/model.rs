@@ -892,6 +892,7 @@ pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) tailscale_enabled: bool,
     pub(crate) tailscale_status: TailscaleStatusStanding,
     pub(crate) tailscale_sample_age_ms: Option<u64>,
+    pub(crate) tailscale_sample_ttl_ms: Option<u64>,
 }
 
 /// Coherent local snapshot of this machine's pairings, read passively from existing state.
@@ -957,7 +958,9 @@ impl NetworkMapSnapshot {
         let passive_loaded = evidence.passive_loaded;
         let connectivity_elapsed_ms = evidence.connectivity_elapsed_ms;
         let connectivity_stream_stale = evidence.connectivity_stream_stale;
-        let tailscale_ttl_ms = DEFAULT_TAILSCALE_SAMPLE_TTL.as_millis() as u64;
+        let tailscale_ttl_ms = evidence
+            .tailscale_sample_ttl_ms
+            .unwrap_or(DEFAULT_TAILSCALE_SAMPLE_TTL.as_millis() as u64);
         let tailscale_sample_age_ms = evidence
             .tailscale_sample_age_ms
             .map(|ms| ms.saturating_add(connectivity_elapsed_ms));
