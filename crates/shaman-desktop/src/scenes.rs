@@ -2006,7 +2006,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-remote-access", |w| {
         pose_broker_and_remote_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
     }),
-    // "Paired peers" at the foot of Remote access: one connected, one paused, one too old to be let in.
+    // Paired machines with mutual and one-way access, including a paused peer.
     ("settings-peers", |w| {
         access::pose_peers(w);
     }),

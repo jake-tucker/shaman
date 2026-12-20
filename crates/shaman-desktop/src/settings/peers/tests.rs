@@ -46,7 +46,7 @@ fn settled(rt: &mut Runtime<Window>) {
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
 
-/// The window attached, the settings view open on Remote access at its foot, where "Paired peers" stands, over `peers`.
+/// The window attached, the settings view open on Remote access at its foot, where "Paired machines" stands, over `peers`.
 fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     let mut opened = opened();
     let rt = &mut opened.rt;
@@ -54,6 +54,11 @@ fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     crate::testing::access_snapshot(rt);
     tell(rt, peers);
     rt.update(|window, _| {
+        window
+            .settings
+            .peers
+            .managing
+            .extend(peers.iter().map(|p| p.fingerprint.clone()));
         window.settings.pose_open();
         window.settings.group = SettingGroup::RemoteAccess;
     });
@@ -131,7 +136,7 @@ fn each_peer_says_how_it_stands_and_what_it_may_do_as_the_server_tells_it() {
         ..fixtures::peer("desk", "0f9e", PeerGrant::new([], PostureCeiling::Ask))
     };
     let (Opened { mut rt, .. }, _) = on_paired_peers(&[laptop(), phone(), old.clone()]);
-    assert_eq!(text_of(&rt, HEADING_KEY), "Paired peers");
+    assert_eq!(text_of(&rt, HEADING_KEY), "Paired machines");
     assert_eq!(text_of(&rt, COUNT_KEY), "3");
     let says =
         |rt: &Runtime<Window>, peer: &Peer, part: &str| text_of(rt, &part_key(&peer.id, part));
@@ -652,6 +657,12 @@ fn paired_remotes_show_received_network_read_grant_separate_from_disclosure() {
     let paused = make_remote("nas", Some(PeerGrant::new([], PostureCeiling::Ask)));
 
     let (Opened { mut rt, .. }, _) = on_paired_peers(&[]);
+    rt.update(|w, _| {
+        w.settings
+            .peers
+            .managing
+            .insert("1234567890abcdef".repeat(4));
+    });
     land(
         &mut rt,
         server(ManagedEvent::Remotes(vec![granted, not_granted, paused])),
@@ -714,6 +725,12 @@ fn directed_pairing_sharing_review_names_local_readers_and_withdraws_immediately
 
     let (Opened { mut rt, .. }, mut replies) =
         on_paired_peers(&[reader.clone(), observer.clone(), paused.clone()]);
+    rt.update(|w, _| {
+        w.settings
+            .peers
+            .managing
+            .insert("1234567890abcdef".repeat(4));
+    });
     land(&mut rt, server(ManagedEvent::Remotes(vec![studio.clone()])));
     settled(&mut rt);
 
@@ -952,5 +969,57 @@ fn disconnect_cancels_a_save_and_disables_mutations_until_the_next_snapshot() {
             window.confirm_peer_removal();
         });
         assert!(requests(&mut replies).is_empty());
+    }
+}
+
+#[test]
+fn narrow_machine_row_manages_each_direction_without_contacting_the_remote() {
+    for platform in crate::platform::Platform::ALL {
+        let peer = laptop();
+        let remote = fixtures::remote(
+            "studio",
+            &peer.fingerprint,
+            shaman_protocol::RemoteStatus::Unavailable,
+        );
+        let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[]);
+        rt.set_viewport((520., 750.), 2.);
+        rt.update(|w, _| {
+            w.platform = platform;
+            w.local_machine = "Desk".into();
+        });
+        land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
+        tell(&mut rt, std::slice::from_ref(&peer));
+        let key = |part: &str| part_key(&peer.fingerprint, part);
+        rt.update(|_, tx| {
+            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, key("manage"))
+        });
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, COUNT_KEY), "1");
+        let left = rect(&rt, &key("outbound"));
+        let right = rect(&rt, &key("inbound"));
+        assert!(left.w > 0. && left.right() <= right.x && right.right() <= 520.);
+        assert!(text_of(&rt, &key("outbound")).contains("Unreachable"));
+        assert!(text_of(&rt, &key("inbound")).contains("Connected"));
+        let button = element(&rt, &key("manage"));
+        assert_eq!(button.role, "button");
+        assert_eq!(button.label.as_deref(), Some("Manage studio · ab12cd34"));
+        let _ = asked(&mut replies);
+        press(&mut rt, &key("manage"));
+        settled(&mut rt);
+        assert_eq!(text_of(&rt, &key("from-here")), "Outbound · Desk → studio");
+        assert_eq!(text_of(&rt, &key("to-here")), "Inbound · laptop → Desk");
+        assert!(find(&rt, &key("edit")).is_some());
+        assert!(
+            find(
+                &rt,
+                &crate::settings::serving::remote_part_key("studio", "check")
+            )
+            .is_some()
+        );
+        assert!(asked(&mut replies).is_empty());
+        tell(&mut rt, &[]);
+        assert_eq!(text_of(&rt, &key("inbound")), "Not paired");
+        assert!(find(&rt, &key("edit")).is_none());
+        assert!(find(&rt, &key("from-here")).is_some());
     }
 }

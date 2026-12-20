@@ -29,6 +29,7 @@ shaman-protocol = { path = "../shaman-protocol" }
 shaman-icons = { path = "../shaman-icons" }
 # The model the window draws from, the TUI's too, which lives in Rune's state for the window (ADR-0084).
 shaman-client-model = { path = "../shaman-client-model" }
+shaman-pairing = { path = "../shaman-pairing" }
 # What the window runs on besides its drawing once its Server has attached: it reads the Server's streams on the
 # start's thread and carries out what the model asks, handing each event to the window.
 shaman-client-runtime = { path = "../shaman-client-runtime" }

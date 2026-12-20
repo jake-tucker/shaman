@@ -6616,6 +6616,7 @@ dependencies = [
  "shaman-client-runtime",
  "shaman-icons",
  "shaman-managed-client",
+ "shaman-pairing",
  "shaman-protocol",
  "shaman-release-manifest",
  "tar",

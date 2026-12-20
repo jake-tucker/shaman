@@ -828,6 +828,7 @@ impl Window {
         let before_origins = self.catalog_origins();
         let wsl_status_pushed = matches!(event, ManagedEvent::WslStatus(_));
         let peers_told = matches!(event, ManagedEvent::Peers(_));
+        let pairings_told = peers_told || matches!(event, ManagedEvent::Remotes(_));
         let map_evidence_changed = matches!(
             event,
             ManagedEvent::Remotes(_)
@@ -919,6 +920,17 @@ impl Window {
         }
         if wsl_status_pushed {
             self.sync_wsl_after_update(tx);
+        }
+        if pairings_told {
+            self.settings.peers.managing.retain(|pin| {
+                self.model.peers().iter().any(|p| p.fingerprint == *pin)
+                    || self
+                        .model
+                        .remotes()
+                        .listed()
+                        .iter()
+                        .any(|r| r.fingerprint == *pin)
+            });
         }
         if peers_told {
             self.peers_told(tx);

@@ -55,6 +55,7 @@ enum ReturnView {
 struct ReturnTarget {
     surface: Option<KeySurface>,
     view: ReturnView,
+    pairing: Option<MapSelection>,
 }
 
 /// Host state held on `Window` for the in-place network map and any detached network map windows.
@@ -1060,6 +1061,57 @@ impl Window {
         self.open_network_map_with(selection, true, tx);
     }
 
+    /// Return to the original control, even if the map selection changed.
+    /// Never follow a reused alias to a different machine.
+    fn restore_pairing(&mut self, pairing: MapSelection, tx: &mut Tx) {
+        use crate::settings::{SETTINGS_LIST_KEY, peers, serving};
+        self.show_settings_group(
+            shaman_protocol::settings::SettingGroup::RemoteAccess,
+            false,
+            tx,
+        );
+        let (pin, control) = match pairing {
+            MapSelection::Outgoing { fingerprint, alias } => {
+                let remote = self
+                    .model
+                    .remotes()
+                    .listed()
+                    .iter()
+                    .filter(|r| r.fingerprint == fingerprint)
+                    .min_by_key(|r| r.name != alias);
+                (
+                    fingerprint,
+                    remote.map(|r| serving::remote_part_key(&r.name, "show-on-map")),
+                )
+            }
+            MapSelection::Incoming {
+                fingerprint,
+                peer_id,
+            } => {
+                let peer = self
+                    .model
+                    .peers()
+                    .iter()
+                    .find(|p| p.id == peer_id && p.fingerprint == fingerprint);
+                (
+                    fingerprint,
+                    peer.map(|p| peers::part_key(&p.id, "show-on-map")),
+                )
+            }
+            _ => return,
+        };
+        let key = if let Some(control) = control {
+            self.settings.peers.managing.insert(pin);
+            control
+        } else if self.model.machines().iter().any(|m| m.fingerprint == pin) {
+            peers::part_key(&pin, "manage")
+        } else {
+            peers::SECTION_KEY.to_owned()
+        };
+        tx.scroll_into_view_in(SETTINGS_LIST_KEY, key.clone());
+        tx.focus_when_shown(key, false);
+    }
+
     fn open_network_map_with(&mut self, selection: MapSelection, from_settings: bool, tx: &mut Tx) {
         let previous_view = if from_settings || self.settings.is_open() {
             ReturnView::Settings
@@ -1074,6 +1126,7 @@ impl Window {
             self.network_map.return_to = Some(ReturnTarget {
                 surface: Some(self.model.key_surface()),
                 view: previous_view,
+                pairing: from_settings.then(|| selection.clone()),
             });
         }
         if self.settings.is_open() {
@@ -1115,6 +1168,9 @@ impl Window {
             match target.view {
                 ReturnView::Settings => {
                     self.open_settings(tx);
+                    if let Some(pairing) = target.pairing {
+                        self.restore_pairing(pairing, tx);
+                    }
                     return;
                 }
                 ReturnView::Issues => {
