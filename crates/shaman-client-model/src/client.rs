@@ -4,6 +4,7 @@
 //! Server's answers and gives readings back; a Client draws from those in its
 //! own way, and does what a transition asks of a Server itself.
 
+use crate::access::AccessFlow;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -171,7 +172,7 @@ pub struct ClientModel {
     /// The Peers the Client's own Server last said it has enrolled.
     peers: Vec<shaman_protocol::Peer>,
     peers_heard: bool,
-    access_reading: AccessReading,
+    access_reading: AccessFlow,
     /// How long a Session on its way open says nothing before it says it is
     /// loading.
     opening_loading_delay: Duration,
@@ -332,7 +333,7 @@ impl ClientModel {
             access: KnownAccess::default(),
             peers: Vec::new(),
             peers_heard: false,
-            access_reading: AccessReading::default(),
+            access_reading: AccessFlow::default(),
             opening_loading_delay: OPENING_LOADING_DELAY,
             file_diffs: FileDiffStore::default(),
             diff_sheet: None,
@@ -2055,68 +2056,8 @@ impl ClientModel {
         Ok(taken)
     }
 }
-
-/// Public standing only. The invitation text and login challenges belong
-/// to the workflow that requested them.
-#[derive(Clone, Debug, Default)]
-pub struct AccessReading {
-    pub interactive_busy: bool,
-    pub invite: shaman_protocol::InviteStanding,
-    pub offers: shaman_protocol::PairBackOffers,
-    pub relays: Option<shaman_protocol::RelayListing>,
-    pub ready: bool,
-}
-
 impl ClientModel {
-    pub fn access_reading(&self) -> &AccessReading {
+    pub fn access_reading(&self) -> &AccessFlow {
         &self.access_reading
-    }
-}
-
-/// An edit to incoming access on this machine.
-pub enum PeerChange {
-    Update(String, shaman_protocol::UpdatePeerRequest),
-    Remove(String),
-    RemoveEvery,
-    Share(String, bool),
-}
-
-impl AccessReading {
-    /// Outstanding work visible on both clients, independent of which
-    /// client owns the input or can act on the offer.
-    pub fn outstanding(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if self.invite.serial != 0 && self.invite.state == shaman_protocol::InviteState::Standing {
-            lines.push("An invite is ready to use".to_owned());
-        }
-        if self.interactive_busy {
-            lines.push("Interactive pairing in progress".to_owned());
-        }
-        for offer in &self.offers.held {
-            lines.push(if offer.answer.is_some() {
-                format!("Pairing back with {}", offer.peer)
-            } else {
-                format!("{} offered to pair back", offer.peer)
-            });
-        }
-        for offer in &self.offers.made {
-            lines.push(if offer.withdrawn {
-                format!("Withdrawing offer to {}", offer.remote)
-            } else {
-                format!("Offered to pair back with {}", offer.remote)
-            });
-        }
-        if let Some(listing) = &self.relays {
-            for relay in &listing.relays {
-                if relay
-                    .login
-                    .as_ref()
-                    .is_some_and(|login| !login.outcome.is_settled())
-                {
-                    lines.push(format!("Login in progress at {}", relay.address));
-                }
-            }
-        }
-        lines
     }
 }

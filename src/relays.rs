@@ -482,7 +482,10 @@ impl RelayController {
             .log_in(address, afresh, |held| Box::new(relay(held)))
             .await?;
         let standing = match lead.standing {
-            LoginStanding::UnderWay(login) => RelayLoginStanding::UnderWay { login },
+            LoginStanding::UnderWay(mut login) => {
+                login.instructions = None;
+                RelayLoginStanding::UnderWay { login }
+            }
             LoginStanding::Begun(login) => RelayLoginStanding::Begun { login },
             LoginStanding::Standing(relay) => {
                 // Explicitly retrying login on a standing entry bypasses any
@@ -1213,7 +1216,10 @@ fn relay(held: &Held) -> Relay {
         state: held.state(),
         unreachable: held.unreachable().cloned(),
         account: held.account().cloned(),
-        login: held.login(),
+        login: held.login().map(|mut login| {
+            login.instructions = None;
+            login
+        }),
         serve_through: stored.extension.serve_through && canonical_relay(held.address()),
         login_needed_notice: stored.extension.untold_lapse,
         pinned_in: held.beside.pinned_in.clone(),

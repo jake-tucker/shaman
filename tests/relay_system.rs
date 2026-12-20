@@ -168,7 +168,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         .await
         .expect("reach the Relay, through the system's proxy where it is elsewhere");
     assert!(provider.approve(
-        &login.user_code,
+        &login.instructions.as_ref().unwrap().user_code,
         Identity {
             subject: "583231".to_owned(),
             username: "octocat".to_owned(),
@@ -252,7 +252,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
     redeeming.add_relay(address.clone()).await.unwrap();
     let redeeming_login = redeeming.begin_relay_login(&address).await.unwrap();
     assert!(provider.approve(
-        &redeeming_login.user_code,
+        &redeeming_login.instructions.as_ref().unwrap().user_code,
         Identity {
             subject: "583231".to_owned(),
             username: "octocat".to_owned(),
@@ -314,7 +314,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         .await
         .expect("reach a Relay on the loopback past the proxy");
     assert!(provider.approve(
-        &loopback_login.user_code,
+        &loopback_login.instructions.as_ref().unwrap().user_code,
         Identity {
             subject: "583231".to_owned(),
             username: "octocat".to_owned(),
@@ -341,7 +341,16 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
     // A Relay serving HTTPS itself, from certificate files, whose
     // certificate the machine's trust store trusts, is logged in at as any
     // other.
-    let mut other_material = vec![address, loopback_address, loopback_login.user_code];
+    let mut other_material = vec![
+        address,
+        loopback_address,
+        loopback_login
+            .instructions
+            .as_ref()
+            .unwrap()
+            .user_code
+            .clone(),
+    ];
     if TRUST_IS_GIVEN {
         // The Relay is known by the address of a route to it that carries
         // its TLS untouched, which listens before the Relay does.
@@ -367,7 +376,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
             .await
             .expect("reach a Relay whose certificate the trust store trusts");
         assert!(provider.approve(
-            &login.user_code,
+            &login.instructions.as_ref().unwrap().user_code,
             Identity {
                 subject: "583231".to_owned(),
                 username: "octocat".to_owned(),
@@ -380,7 +389,7 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         );
         assert_eq!(https_relay.store().logins().await.unwrap().len(), 1);
         other_material.push(https_address);
-        other_material.push(login.user_code);
+        other_material.push(login.instructions.as_ref().unwrap().user_code.clone());
         https_relay.shutdown().await.unwrap();
     }
 
@@ -434,8 +443,13 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
         .collect::<String>();
     for material in [
         PROXIED_HOST,
-        login.user_code.as_str(),
-        login.verification_uri.as_str(),
+        login.instructions.as_ref().unwrap().user_code.as_str(),
+        login
+            .instructions
+            .as_ref()
+            .unwrap()
+            .verification_uri
+            .as_str(),
         issued.invite.0.as_str(),
         "octocat",
     ]

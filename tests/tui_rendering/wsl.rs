@@ -462,6 +462,7 @@ fn wsl_identity_consent_confirmations_and_post_setup_handoff_work_end_to_end() {
 fn pair_overlay_shows_wsl_shortcut_on_windows_and_jumps_to_wsl() {
     let dir = workspace_dir();
     let mut app = connected_application(dir.path()).with_platform(Platform::Windows);
+    crate::support::drawn::access_snapshot(&mut app);
     app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
         SemanticCommandId::PairOpen,
     )))

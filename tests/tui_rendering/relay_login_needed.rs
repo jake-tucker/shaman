@@ -48,7 +48,7 @@ const LATER: Uuid = Uuid::from_u128(11);
 
 #[test]
 fn the_relay_list_follows_each_relays_state_as_the_server_pushes_it() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(
         &mut application,
         10,
@@ -109,7 +109,7 @@ fn the_relay_list_follows_each_relays_state_as_the_server_pushes_it() {
 
 #[test]
 fn a_relay_that_needs_a_login_offers_one_and_one_merely_unreachable_does_not() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(
         &mut application,
         1,
@@ -179,7 +179,7 @@ fn a_relay_that_needs_a_login_offers_one_and_one_merely_unreachable_does_not() {
 
 #[test]
 fn a_notice_is_raised_once_for_each_lapse_this_client_is_given() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![logged_in(COMPANY)]);
     rendered_application_rows(&application);
     assert!(application.take_relay_notice_claims().is_empty());
@@ -252,7 +252,7 @@ fn a_notice_is_raised_once_for_each_lapse_this_client_is_given() {
 /// draws a frame that could.
 #[test]
 fn a_client_that_cannot_draw_the_notice_claims_nothing_until_it_can() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![lapsed(COMPANY, Some(FIRST))]);
 
     rendered_application_rows_at(&application, 12, 4);
@@ -273,7 +273,7 @@ fn a_client_that_cannot_draw_the_notice_claims_nothing_until_it_can() {
 /// of the Notice given.
 #[test]
 fn a_notice_another_client_was_given_is_raised_by_none_however_late_this_one_hears() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![logged_in(COMPANY)]);
     push(&mut application, 2, vec![lapsed(COMPANY, Some(FIRST))]);
     rendered_application_rows(&application);
@@ -293,7 +293,7 @@ fn a_notice_another_client_was_given_is_raised_by_none_however_late_this_one_hea
 /// again since — is no lapse to claim a Notice of.
 #[test]
 fn a_lapse_pushed_after_its_relay_was_heard_logged_in_again_raises_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 5, vec![logged_in(COMPANY)]);
     push(&mut application, 3, vec![lapsed(COMPANY, Some(FIRST))]);
 
@@ -309,7 +309,7 @@ fn a_lapse_pushed_after_its_relay_was_heard_logged_in_again_raises_nothing() {
 /// Client claims its Notice claims nothing.
 #[test]
 fn a_lapse_that_ends_before_its_notice_is_claimed_claims_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 2, vec![lapsed(COMPANY, Some(FIRST))]);
     push(&mut application, 3, vec![logged_in(COMPANY)]);
     rendered_application_rows(&application);
@@ -324,7 +324,7 @@ fn a_lapse_that_ends_before_its_notice_is_claimed_claims_nothing() {
 /// is not raised.
 #[test]
 fn a_notice_given_after_its_lapse_was_heard_to_end_is_not_raised() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 2, vec![lapsed(COMPANY, Some(FIRST))]);
     rendered_application_rows(&application);
     assert_eq!(
@@ -342,7 +342,7 @@ fn a_notice_given_after_its_lapse_was_heard_to_end_is_not_raised() {
 /// unshown: there is nothing left to tell its reader.
 #[test]
 fn a_notice_given_whose_lapse_ends_before_it_is_drawn_goes_unshown() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 2, vec![lapsed(COMPANY, Some(FIRST))]);
     rendered_application_rows(&application);
     assert_eq!(
@@ -358,7 +358,7 @@ fn a_notice_given_whose_lapse_ends_before_it_is_drawn_goes_unshown() {
 
 #[test]
 fn a_relay_notice_stands_through_a_settings_snapshot() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![lapsed(COMPANY, Some(FIRST))]);
     given(&mut application, COMPANY, FIRST);
 
@@ -393,7 +393,7 @@ fn a_relay_notice_stands_through_a_settings_snapshot() {
 
 #[test]
 fn a_late_answer_to_an_addition_brings_back_no_relay_removed_since() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     list(&mut application, listing, 1, vec![logged_in(HOME)]);
     press(&mut application, KeyCode::Char('a'));
@@ -422,7 +422,7 @@ fn a_late_answer_to_an_addition_brings_back_no_relay_removed_since() {
 
 #[test]
 fn a_late_answer_to_a_removal_takes_away_no_relay_added_again_since() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     list(&mut application, listing, 1, vec![logged_in(COMPANY)]);
     press(&mut application, KeyCode::Char('x'));
@@ -455,7 +455,7 @@ fn a_late_answer_to_a_removal_takes_away_no_relay_added_again_since() {
 
 #[test]
 fn a_relay_removed_elsewhere_while_its_login_is_shown_resolves_the_display_as_the_login_ends() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let listing = open(&mut application);
     list(&mut application, listing, 1, vec![needing_login(COMPANY)]);
     let ApplicationTransition::BeginRelayLogin { request, .. } =
@@ -507,7 +507,7 @@ fn a_relay_removed_elsewhere_while_its_login_is_shown_resolves_the_display_as_th
 
 #[test]
 fn a_server_started_again_is_heard_whatever_its_revisions_and_an_earlier_ones_listing_is_not() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push_from(&mut application, EARLIER, 500, vec![logged_in(COMPANY)]);
     let listing = open(&mut application);
 
@@ -538,7 +538,7 @@ fn a_client_opened_after_the_notice_was_raised_raises_nothing() {
     // The Server says no Notice is to be raised any more, though the Relay
     // still needs a login, as it does to a Client opened after another
     // raised it.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![lapsed(COMPANY, None)]);
     assert!(
         !rendered_application_rows(&application)
@@ -550,7 +550,7 @@ fn a_client_opened_after_the_notice_was_raised_raises_nothing() {
 
 #[test]
 fn a_relay_that_stops_answering_or_was_never_logged_in_at_raises_no_notice() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(
         &mut application,
         1,
@@ -571,7 +571,7 @@ fn a_relay_that_stops_answering_or_was_never_logged_in_at_raises_no_notice() {
 
 #[test]
 fn the_notice_leads_to_the_login_at_its_relay() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 1, vec![lapsed(COMPANY, Some(FIRST))]);
     given(&mut application, COMPANY, FIRST);
     let buffer = rendered_application_buffer(&application, 120, 20);
@@ -626,7 +626,7 @@ fn the_notice_leads_to_the_login_at_its_relay() {
 
 #[test]
 fn the_login_on_display_ends_only_with_that_login_however_the_relay_is_pushed() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     push(&mut application, 5, vec![lapsed(COMPANY, None)]);
     let listing = open(&mut application);
     list(&mut application, listing, 5, vec![lapsed(COMPANY, None)]);
@@ -986,8 +986,11 @@ fn octocat() -> RelayAccount {
 
 fn pending() -> RelayLogin {
     RelayLogin {
-        verification_uri: "https://github.com/login/device".to_owned(),
-        user_code: CODE.to_owned(),
+        attempt: uuid::Uuid::from_u128(1),
+        instructions: Some(shaman_protocol::RelayLoginInstructions {
+            verification_uri: "https://github.com/login/device".to_owned(),
+            user_code: CODE.to_owned(),
+        }),
         outcome: RelayLoginOutcome::Pending,
     }
 }

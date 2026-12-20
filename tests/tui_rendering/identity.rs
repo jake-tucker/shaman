@@ -137,7 +137,7 @@ pub(super) fn hear(application: &mut Application, standing: IdentityStanding) {
 
 #[test]
 fn a_software_key_hardware_could_keep_is_a_notice_pointing_at_serve_put_away_for_the_run_alone() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear(
         &mut application,
         standing(software(SoftwareFallbackTier::System, true)),
@@ -171,7 +171,7 @@ fn a_software_key_hardware_could_keep_is_a_notice_pointing_at_serve_put_away_for
 
 #[test]
 fn a_notice_too_long_for_the_terminal_keeps_where_to_act_on_it() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear(
         &mut application,
         standing(software(SoftwareFallbackTier::System, true)),
@@ -187,7 +187,7 @@ fn a_notice_too_long_for_the_terminal_keeps_where_to_act_on_it() {
 
 #[test]
 fn serving_blocked_at_startup_and_a_key_refused_while_running_point_at_serve() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut blocked = standing(IdentityBacking::None);
     blocked.startup_serving_blocked = Some(problem(IdentityProblemDisposition::RemediationOnly));
     hear(&mut application, blocked);
@@ -222,7 +222,7 @@ fn serving_blocked_at_startup_and_a_key_refused_while_running_point_at_serve() {
 
 #[test]
 fn serving_blocked_at_startup_by_a_software_key_lost_for_good_says_it_is_lost() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut blocked = standing(IdentityBacking::None);
     let mut lost = problem(IdentityProblemDisposition::ConfirmedPermanentLoss);
     lost.hardware_backend = None;
@@ -247,7 +247,7 @@ fn serving_blocked_at_startup_by_a_software_key_lost_for_good_says_it_is_lost() 
 fn a_software_store_shaman_identity_store_chooses_is_offered_no_move_to_hardware() {
     for tier in [SoftwareFallbackTier::System, SoftwareFallbackTier::File] {
         let told = standing(software(tier, false));
-        let mut application = Application::default();
+        let mut application = super::support::access_application();
         hear(&mut application, told.clone());
         let frame = shown(&application);
         assert!(!frame.contains("move to hardware"), "{frame}");
@@ -267,7 +267,7 @@ fn a_software_store_shaman_identity_store_chooses_is_offered_no_move_to_hardware
 
 #[test]
 fn a_debug_server_raises_no_identity_notice() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut quiet = standing(software(SoftwareFallbackTier::File, true));
     quiet.release_build = false;
     hear(&mut application, quiet);
@@ -277,7 +277,7 @@ fn a_debug_server_raises_no_identity_notice() {
 /// `/serve` opened, its preparation of Serving refused for want of the key as
 /// `problem` says: answers the Application and how a frame shows it.
 fn serve_refused(problem: IdentityKeyProblem) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let request = begin_invite(&mut application);
     application
         .handle_event(ApplicationEvent::ServingPreparationFailed {
@@ -457,7 +457,7 @@ fn a_key_lost_for_good_says_what_a_new_identity_ends_and_starts_again_guarded() 
 
 #[test]
 fn a_redemption_refused_for_want_of_the_key_is_redeemed_again_once_put_right() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/pair");
     press(&mut application, KeyCode::Enter);
     application
@@ -528,7 +528,7 @@ fn a_redemption_refused_for_want_of_the_key_is_redeemed_again_once_put_right() {
 
 #[test]
 fn a_relay_login_refused_for_want_of_the_key_logs_in_again_on_retry() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     type_terminal_text(&mut application, "/relay");
     let ApplicationTransition::ListRelays(request) = press(&mut application, KeyCode::Enter) else {
         panic!("/relay lists the relays");
@@ -576,7 +576,7 @@ const RELAY: &str = "https://relay.company.example";
 
 /// `/serve` open on its picker, the Server having heard `standing`.
 fn serving_with(standing: IdentityStanding) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear(&mut application, standing);
     // The Notice the standing raised is put down by the first key.
     let request = begin_invite(&mut application);
@@ -665,7 +665,7 @@ fn serve_offers_no_move_where_no_hardware_could_keep_the_key_nor_says_anything_o
 
 #[test]
 fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut refused = standing(IdentityBacking::Hardware {
         backend: "TPM 2.0".to_owned(),
         fingerprint: "sha256:hard".to_owned(),
@@ -702,7 +702,7 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
     );
 
     // A debug build is warned of nothing, so /serve opens as ever.
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut quiet = standing(IdentityBacking::None);
     quiet.release_build = false;
     quiet.runtime_permanent_failure =
@@ -714,7 +714,7 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
 
 #[test]
 fn an_invite_refused_for_want_of_the_key_is_issued_again_once_put_right() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     deliver_listener(&mut application, open_at(7777));
     let request = begin_invite(&mut application);
     application
@@ -818,7 +818,7 @@ fn the_modals_buttons_take_a_press_as_their_keys_do() {
 
 #[test]
 fn serve_offers_its_identity_keys_only_while_it_draws_them() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear(
         &mut application,
         standing(software(SoftwareFallbackTier::System, true)),
@@ -871,7 +871,7 @@ fn serve_keeps_the_software_key_notice_dismissed_at_the_server_on_its_own_key() 
 
 #[test]
 fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear(
         &mut application,
         standing(software(SoftwareFallbackTier::System, true)),
@@ -936,7 +936,7 @@ fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
 #[test]
 fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_resumes_on_success()
 {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let _ = run_slash_command(&mut application, "/pair");
     type_terminal_text(&mut application, "shaman-v2-TYPEDINVITE");
     assert!(
@@ -1023,7 +1023,7 @@ fn inline_first_use_step_in_pair_preserves_typed_invite_across_cancellation_and_
 
 #[test]
 fn hardware_first_use_in_serve_shows_preparation_only_then_actual_store_and_algorithm() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let _ = run_slash_command(&mut application, "/serve");
     application
         .handle_event(ApplicationEvent::IdentityFirstUseProbing {
@@ -1085,7 +1085,7 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
         cli_command: "shaman server identity rotate --yes".to_owned(),
         dismissed: false,
     });
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     hear(&mut application, hybrid_standing);
     let _ = run_slash_command(&mut application, "/serve");
     deliver_peers(
@@ -1186,7 +1186,7 @@ fn serve_shows_persistent_local_status_full_fingerprint_copy_peer_details_and_pe
 #[test]
 fn connect_remote_details_show_attributed_storage_full_fingerprint_and_unknown_identity_message() {
     let remote_fp = "aabbccdd11223344".repeat(4);
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let _ = run_slash_command(&mut application, "/connect");
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![
@@ -1291,7 +1291,7 @@ fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa
     // 1. Opening /serve, /pair, /connect, and /relay with Absent identity starts
     //    inline probing ("This machine's identity") in production.
     for command in ["/serve", "/pair", "/connect", "/relay"] {
-        let mut app = Application::default();
+        let mut app = super::support::access_application();
         hear(&mut app, absent_standing.clone());
         let transition = run_slash_command(&mut app, command);
         assert!(
@@ -1332,7 +1332,7 @@ fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa
             folded_summary: "Checked hardware: TPM supports ML-DSA-65".to_owned(),
         }),
     };
-    let mut app65 = Application::default();
+    let mut app65 = super::support::access_application();
     hear(&mut app65, absent_standing.clone());
     let _ = run_slash_command(&mut app65, "/serve");
     let prepare = app65
@@ -1362,7 +1362,7 @@ fn opening_overlays_with_absent_identity_triggers_first_use_step_and_maps_ml_dsa
         }),
         ..status_65
     };
-    let mut app_hybrid = Application::default();
+    let mut app_hybrid = super::support::access_application();
     hear(&mut app_hybrid, absent_standing);
     let _ = run_slash_command(&mut app_hybrid, "/serve");
     let after_probe = app_hybrid

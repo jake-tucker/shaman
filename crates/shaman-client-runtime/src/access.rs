@@ -1,19 +1,70 @@
 //! Local administration shared by both clients.
-use shaman_client_model::client::PeerChange;
+use shaman_client_model::access::{PeerAnswer, PeerAsk};
 use shaman_managed_client::Administration;
 use std::time::Duration;
 
-pub async fn change_peer(commands: &Administration, change: PeerChange) -> anyhow::Result<()> {
-    match change {
-        PeerChange::Update(id, update) => commands.update_peer(&id, &update).await.map(drop),
-        PeerChange::Remove(id) => commands.remove_peer(&id).await,
-        PeerChange::RemoveEvery => commands.remove_every_peer().await.map(drop),
-        PeerChange::Share(id, share) => commands
-            .set_peer_network_sharing(&id, share)
-            .await
-            .map(drop),
+/// Carry the caller's request token unchanged through exactly one local edit.
+pub async fn answer_peer<R, E>(
+    commands: &Administration,
+    ask: PeerAsk<R>,
+    failure: impl FnOnce(anyhow::Error) -> E,
+) -> PeerAnswer<R, E> {
+    match ask {
+        PeerAsk::Update {
+            request_id,
+            peer_id,
+            request,
+        } => PeerAnswer::Updated {
+            request_id,
+            result: commands
+                .update_peer(&peer_id, &request)
+                .await
+                .map(drop)
+                .map_err(failure),
+        },
+        PeerAsk::Remove {
+            request_id,
+            peer_id,
+        } => PeerAnswer::Removed {
+            request_id,
+            result: commands.remove_peer(&peer_id).await.map_err(failure),
+        },
+        PeerAsk::RemoveEvery { request_id } => PeerAnswer::Removed {
+            request_id,
+            result: commands
+                .remove_every_peer()
+                .await
+                .map(drop)
+                .map_err(failure),
+        },
+        PeerAsk::SetNetworkSharing {
+            request_id,
+            peer_id,
+            share,
+        } => PeerAnswer::NetworkSharingSet {
+            request_id,
+            result: commands
+                .set_peer_network_sharing(&peer_id, share)
+                .await
+                .map(drop)
+                .map_err(failure),
+            peer_id,
+        },
     }
 }
+
+pub async fn check_connectivity(
+    commands: &Administration,
+    name: &str,
+) -> anyhow::Result<shaman_protocol::RemoteHealth> {
+    tokio::time::timeout(
+        shaman_client_model::connectivity::CHECK_TOTAL_DEADLINE,
+        commands.probe_remote(name),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Connectivity check timed out."))?
+}
+
 /// How often the Server is told again of a Notice raised that it has yet to
 /// hear of: each wait twice the last, from `first`, up to `longest`.
 #[derive(Clone, Copy, Debug)]

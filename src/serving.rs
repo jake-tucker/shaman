@@ -9864,7 +9864,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("start relay login: {}", e.message));
             let user_code = match lead.standing {
                 RelayLoginStanding::Begun { login } | RelayLoginStanding::UnderWay { login } => {
-                    login.user_code
+                    login.instructions.unwrap().user_code
                 }
                 RelayLoginStanding::Standing { .. } => return,
             };

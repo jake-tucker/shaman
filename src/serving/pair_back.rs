@@ -1395,21 +1395,18 @@ impl PairBack {
         id: Uuid,
         claimant: Uuid,
     ) -> std::result::Result<bool, PairingFailure> {
-        let (_, held) = self
-            .held_offer(|_, offer| offer.id == id)
-            .ok_or_else(offer_not_found)?;
-        match held.notice {
-            Notice::Given(given_to) => Ok(given_to == claimant),
-            Notice::Passed => Ok(false),
-            Notice::Untold => {
-                self.change_held(redeemer, id, |offer| {
-                    if let Some(offer) = offer.as_mut() {
-                        offer.notice = Notice::Given(claimant);
-                    }
-                })?;
-                Ok(true)
+        self.change_held(redeemer, id, |held| {
+            let offer = held.as_mut().expect("change_held matched the offer ID");
+            match offer.notice {
+                Notice::Given(given_to) => given_to == claimant,
+                Notice::Passed => false,
+                Notice::Untold => {
+                    offer.notice = Notice::Given(claimant);
+                    true
+                }
             }
-        }
+        })?
+        .ok_or_else(offer_not_found)
     }
 
     /// A Pairing with `remote` stands by a ceremony of its own, so any offer

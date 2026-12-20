@@ -51,6 +51,7 @@ fn on_paired_peers(peers: &[Peer]) -> (Opened, Replies) {
     let mut opened = opened();
     let rt = &mut opened.rt;
     let mut replies = running(rt);
+    crate::testing::access_snapshot(rt);
     tell(rt, peers);
     rt.update(|window, _| {
         window.settings.pose_open();
@@ -910,4 +911,46 @@ fn named_sharing_scenes_render_review_warning_unsupported_and_refusal() {
         !eligible.contains("vault"),
         "private relationship must stay excluded from local preview: {eligible}"
     );
+}
+
+#[test]
+fn disconnect_cancels_a_save_and_disables_mutations_until_the_next_snapshot() {
+    use shaman_protocol::{ServerShutdown, ShutdownReason};
+    for loss in [
+        ManagedEvent::Recovering(shaman_client_model::events::RecoveryStatus {
+            attempt: 1,
+            retry_in: std::time::Duration::from_millis(1),
+            unreachable: None,
+        }),
+        ManagedEvent::ServerShutdown(ServerShutdown {
+            instance_id: uuid::Uuid::nil(),
+            reason: ShutdownReason::Replacement,
+        }),
+    ] {
+        let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
+        let edit = part_key(&laptop().id, "edit");
+        press(&mut rt, &edit);
+        settled(&mut rt);
+        press(&mut rt, &capability_key(PeerCapability::UsageRead));
+        press(&mut rt, SAVE_KEY);
+        assert_eq!(requests(&mut replies).len(), 1);
+        land(&mut rt, server(loss));
+        settled(&mut rt);
+        assert!(!rt.state.model.access_reading().ready);
+        assert!(find(&rt, SAVE_KEY).is_none());
+        let tree = rt.accessibility_json();
+        for key in [&*edit, &part_key(&laptop().id, "remove"), REMOVE_ALL_KEY] {
+            assert!(
+                a11y_states(a11y_node(&tree, key).unwrap()).contains(&"disabled"),
+                "{key}"
+            );
+        }
+        rt.update(|window, tx| {
+            window.edit_peer(&laptop().id, tx);
+            window.set_peer_network_sharing(&laptop().id, true);
+            window.open_removal_of_every_peer(tx);
+            window.confirm_peer_removal();
+        });
+        assert!(requests(&mut replies).is_empty());
+    }
 }

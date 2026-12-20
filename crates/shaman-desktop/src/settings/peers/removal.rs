@@ -73,6 +73,9 @@ impl Window {
     }
 
     fn open_peer_removal(&mut self, target: Target, tx: &mut Tx) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         self.settings.peers.removal = Some(RemovalDialog::of(target));
         tx.focus_when_shown(CANCEL_KEY, false);
     }
@@ -87,6 +90,9 @@ impl Window {
 
     /// Asks the Server for the removal confirmed.
     pub(crate) fn confirm_peer_removal(&mut self) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let request_id = self.settings.peers.take_request_id();
         let Some(dialog) = self
             .settings

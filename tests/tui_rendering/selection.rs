@@ -113,6 +113,7 @@ fn pickers_and_connection_overlays_copy_their_painted_rows() {
     ] {
         let workspace = workspace_dir();
         let mut application = connected_application(workspace.path());
+        crate::support::drawn::access_snapshot(&mut application);
         release_copy(&mut application);
         application
             .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(

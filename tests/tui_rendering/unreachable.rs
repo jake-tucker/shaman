@@ -498,8 +498,11 @@ fn a_login_the_offer_led_to_has_the_remote_tried_again_at_once_once_done() {
         panic!("the list logs in at the relay");
     };
     let login = RelayLogin {
-        verification_uri: "https://github.com/login/device".to_owned(),
-        user_code: "WDJB-MJHT".to_owned(),
+        attempt: uuid::Uuid::from_u128(1),
+        instructions: Some(shaman_protocol::RelayLoginInstructions {
+            verification_uri: "https://github.com/login/device".to_owned(),
+            user_code: "WDJB-MJHT".to_owned(),
+        }),
         outcome: RelayLoginOutcome::Pending,
     };
     let ApplicationTransition::FollowRelayLogins(follows) = application
@@ -1285,6 +1288,9 @@ fn an_open_panel_leaves_the_frame_when_its_origin_stops_answering() {
 /// Turns the Outlook toward `studio` through the Connect picker, the way a
 /// reader does.
 fn turn_toward_studio(application: &mut Application) {
+    if !application.client_model().access_reading().ready {
+        crate::support::drawn::access_snapshot(application);
+    }
     application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::ConnectOpen,

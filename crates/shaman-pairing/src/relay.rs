@@ -876,8 +876,11 @@ impl<H: RelayHooks> RelayClient<H> {
                 Ok(None) | Err(_) => return Err(stopped_answering()),
             };
         let login = RelayLogin {
-            verification_uri,
-            user_code,
+            attempt: uuid::Uuid::new_v4(),
+            instructions: Some(shaman_protocol::RelayLoginInstructions {
+                verification_uri,
+                user_code,
+            }),
             outcome: RelayLoginOutcome::Pending,
         };
         let budget = expires_in.saturating_add(answer_timeout);
@@ -1680,7 +1683,7 @@ mod tests {
             assert_eq!(login.outcome, RelayLoginOutcome::Pending);
             let mut progress = client.follow_login(&self.address).unwrap();
             assert!(self.provider.approve(
-                &login.user_code,
+                &login.instructions.as_ref().unwrap().user_code,
                 shaman_relay::Identity {
                     subject: format!("subject-{username}"),
                     username: username.to_owned(),
@@ -1823,7 +1826,7 @@ mod tests {
             }
         );
         let approved_late = relay.provider.approve(
-            &login.user_code,
+            &login.instructions.as_ref().unwrap().user_code,
             shaman_relay::Identity {
                 subject: "subject-octocat".to_owned(),
                 username: "octocat".to_owned(),

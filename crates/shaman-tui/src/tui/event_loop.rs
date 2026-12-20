@@ -2016,10 +2016,7 @@ impl RunLoop {
                 error,
                 identity_problem,
             },
-            PairingResult::PeerUpdateAnswered { request, result } => {
-                ApplicationEvent::PeerUpdateAnswered { request, result }
-            }
-            PairingResult::PeersRemoved => ApplicationEvent::PeersRemoved,
+            PairingResult::Peers(answer) => ApplicationEvent::Peers(answer),
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
             PairingResult::RemoteListingFailed(error) => {
                 ApplicationEvent::RemoteListingFailed(error)
@@ -2106,9 +2103,6 @@ impl RunLoop {
             }
             PairingResult::ServingStandingRead(standing) => {
                 ApplicationEvent::ServingStandingRead(standing)
-            }
-            PairingResult::OperationFailed(error) => {
-                ApplicationEvent::ServingOperationFailed(error)
             }
         };
         self.apply(event, asks)

@@ -913,6 +913,9 @@ async fn add(client: &ManagedClient, address: &str, err: &mut dyn Write) -> Resu
 /// code both. Should standard output take nothing, the one running this still
 /// needs it, so standard error has it.
 fn show_login(login: &RelayLogin, out: &mut dyn Write, err: &mut dyn Write) {
+    let Some(login) = &login.instructions else {
+        return;
+    };
     let line = format!(
         "Visit {} and enter the code {}",
         login.verification_uri, login.user_code
@@ -1325,8 +1328,11 @@ mod tests {
 
     fn login(outcome: RelayLoginOutcome) -> RelayLogin {
         RelayLogin {
-            verification_uri: "https://example.com/device".to_owned(),
-            user_code: "WDJB-MJHT".to_owned(),
+            attempt: uuid::Uuid::from_u128(1),
+            instructions: Some(shaman_protocol::RelayLoginInstructions {
+                verification_uri: "https://example.com/device".to_owned(),
+                user_code: "WDJB-MJHT".to_owned(),
+            }),
             outcome,
         }
     }

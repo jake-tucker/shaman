@@ -195,9 +195,24 @@ pub struct RelayAccount {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RelayLogin {
+    pub attempt: Uuid,
+    pub outcome: RelayLoginOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<RelayLoginInstructions>,
+}
+
+/// Only returned when a client explicitly requests login instructions.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RelayLoginInstructions {
     pub verification_uri: String,
     pub user_code: String,
-    pub outcome: RelayLoginOutcome,
+}
+
+impl std::fmt::Debug for RelayLoginInstructions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayLoginInstructions(..)")
+    }
 }
 
 /// Where a login stands.
@@ -373,8 +388,7 @@ impl RelayListing {
         let mut listing = self.clone();
         for relay in &mut listing.relays {
             if let Some(login) = &mut relay.login {
-                login.user_code = String::new();
-                login.verification_uri = String::new();
+                login.instructions = None;
             }
         }
         listing

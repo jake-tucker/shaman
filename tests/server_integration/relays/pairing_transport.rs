@@ -138,7 +138,11 @@ impl NoServer {
             .relays
             .follow_login(&address)
             .expect("follow the login");
-        relay.approve(&login.user_code, "583231", "octocat");
+        relay.approve(
+            &login.instructions.as_ref().unwrap().user_code,
+            "583231",
+            "octocat",
+        );
         let done = timeout(
             PROGRESS_DEADLINE,
             progress.wait_for(|login| login.outcome.is_settled()),

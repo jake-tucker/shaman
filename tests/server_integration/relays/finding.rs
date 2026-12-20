@@ -722,6 +722,7 @@ async fn a_hostname_carrying_terminal_escapes_is_drawn_safely() {
     );
 
     let mut application = shaman::tui::Application::default();
+    crate::support::drawn::access_snapshot(&mut application);
     crate::support::drawn::type_terminal_text(&mut application, "/pair");
     let request = match application
         .take_terminal_event(crossterm::event::Event::Key(

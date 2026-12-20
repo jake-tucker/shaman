@@ -2843,7 +2843,13 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         );
                     }
                 }
-                for el in view_outgoing_diagnostics_sections(out, evidence_stale, target, kit) {
+                for el in view_outgoing_diagnostics_sections(
+                    out,
+                    evidence_stale,
+                    window.model.access_reading().ready,
+                    target,
+                    kit,
+                ) {
                     panel = panel.child(el);
                 }
                 if let Some(el) = view_evidence_limitations_section(snapshot, map, kit) {
@@ -3533,7 +3539,13 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 {
                     let evidence_stale =
                         snapshot.connectivity_stream_stale || snapshot.evidence.is_unavailable();
-                    for el in view_outgoing_diagnostics_sections(out, evidence_stale, target, kit) {
+                    for el in view_outgoing_diagnostics_sections(
+                        out,
+                        evidence_stale,
+                        window.model.access_reading().ready,
+                        target,
+                        kit,
+                    ) {
                         panel = panel.child(el);
                     }
                 }
@@ -3733,7 +3745,13 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 {
                     let evidence_stale =
                         snapshot.connectivity_stream_stale || snapshot.evidence.is_unavailable();
-                    for el in view_outgoing_diagnostics_sections(out, evidence_stale, target, kit) {
+                    for el in view_outgoing_diagnostics_sections(
+                        out,
+                        evidence_stale,
+                        window.model.access_reading().ready,
+                        target,
+                        kit,
+                    ) {
                         panel = panel.child(el);
                     }
                 }
@@ -4306,6 +4324,7 @@ fn view_recent_changes_section(
 fn view_outgoing_diagnostics_sections(
     out: &OutgoingPairing,
     evidence_stale: bool,
+    ready: bool,
     target: &MapTarget,
     kit: &Kit,
 ) -> Vec<El> {
@@ -4359,7 +4378,7 @@ fn view_outgoing_diagnostics_sections(
     })
     .variant(ButtonVariant::Outline)
     .control_size(ControlSize::Small)
-    .disabled(out.check_standing.is_checking())
+    .disabled(!ready || out.check_standing.is_checking())
     .on_press(move |w: &mut Window, tx: &mut Tx| {
         w.check_remote_connectivity(&check_alias);
         if matches!(check_target, MapTarget::Detached(_)) {

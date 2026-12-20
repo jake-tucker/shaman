@@ -656,6 +656,9 @@ impl Window {
     /// Duplicate clicks while a check is already in flight for `name` are
     /// coalesced into the active check.
     pub(crate) fn check_remote_connectivity(&mut self, name: &str) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         if !self
             .settings
             .serving
@@ -768,6 +771,9 @@ impl Window {
     /// Opens or closes the connection-sharing expansion review panel for
     /// outgoing Remote `name`.
     pub(crate) fn open_remote_sharing_review(&mut self, name: &str, tx: &mut Tx) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let view = &mut self.settings.serving;
         if view
             .sharing_review
@@ -805,6 +811,9 @@ impl Window {
     /// dialling; enabling (`share == true`) is only sent after explicit
     /// confirmation.
     pub(crate) fn set_remote_network_sharing(&mut self, name: &str, share: bool) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let request_id = self.settings.serving.take_request_id();
         self.settings.serving.sharing_review = None;
         self.settings.serving.sharing_refusal = None;
@@ -898,8 +907,14 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
                 .wrap(),
         );
 
-    for detail in window.model.access_reading().outstanding() {
-        card = card.child(text(detail).font(kit.ty.small).color(c.text_base).wrap());
+    for (key, detail) in window.model.access_reading().outstanding() {
+        card = card.child(
+            text(detail)
+                .key(format!("{SUMMARY_SECTION_KEY}-{key}"))
+                .font(kit.ty.small)
+                .color(c.text_base)
+                .wrap(),
+        );
     }
 
     if summary.udp_listener != UdpBindStatus::Off {
@@ -1108,6 +1123,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
             .key(remote_part_key(&remote.name, "check"))
     } else {
         Button::new(CHECK_CONNECTIVITY_LABEL)
+            .disabled(!window.model.access_reading().ready)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(move |window: &mut Window, _tx: &mut Tx| {
@@ -1177,6 +1193,7 @@ fn remote_card(window: &Window, remote: &Remote, kit: &Kit) -> El {
             c.text_muted
         });
     let sharing_row = super::sharing::sharing_row(
+        window.model.access_reading().ready,
         super::sharing::SharingTarget::Remote,
         &remote.name,
         &remote.name,

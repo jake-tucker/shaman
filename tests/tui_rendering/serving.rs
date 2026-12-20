@@ -1,5 +1,7 @@
 //! The Serving user's `/serve` command and overlay.
 
+use shaman_client_model::access::{PeerAnswer, PeerAsk};
+
 use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::support::qr_code::{
@@ -38,7 +40,7 @@ fn press_with(
 
 #[test]
 fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -124,12 +126,19 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
         press(&mut application, KeyCode::Char('x')),
         ApplicationTransition::Continue
     );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('x')),
-        ApplicationTransition::RemovePeer("peer-laptop".to_owned())
-    );
+    let ApplicationTransition::Peers(PeerAsk::Remove {
+        request_id,
+        peer_id,
+    }) = press(&mut application, KeyCode::Char('x'))
+    else {
+        panic!("second press removes one peer")
+    };
+    assert_eq!(peer_id, "peer-laptop");
     application
-        .handle_event(ApplicationEvent::PeersRemoved)
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::Removed {
+            request_id,
+            result: Ok(()),
+        }))
         .expect("hear the peer is removed");
     deliver_peers(&mut application, Vec::new());
     assert!(
@@ -145,7 +154,7 @@ fn serving_shows_a_fresh_copyable_invite_and_removes_enrolled_peers() {
 /// where it still cannot.
 #[test]
 fn serve_asks_for_serving_again_where_its_listener_has_failed() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -176,7 +185,7 @@ fn serve_asks_for_serving_again_where_its_listener_has_failed() {
 
 #[test]
 fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.port = 7443;
     deliver_settings(&mut application, settings.clone());
@@ -253,7 +262,7 @@ fn serve_enables_serving_and_invites_only_the_selected_candidate_ways() {
 
 #[test]
 fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -369,7 +378,7 @@ fn serve_lists_scroll_to_keep_the_focused_candidate_and_peer_fully_visible() {
 /// given.
 /// `/serve` showing `invite` alongside `peers`.
 fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -409,7 +418,7 @@ fn showing_an_invite_beside(invite: &str, peers: Vec<Peer>) -> Application {
 /// `/serve` showing an Invite offering this machine's address alone, as serial
 /// `serial` of its Server's.
 fn showing_a_direct_invite(serial: u64) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -512,7 +521,7 @@ fn an_invite_is_ended_only_by_what_is_said_of_it_or_of_a_later_one() {
 /// An Invite told of as ended before the answer issuing it lands is shown ended.
 #[test]
 fn an_invite_said_to_have_ended_before_it_was_shown_is_shown_ended() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     told_invite(&mut application, 9, InviteState::Standing);
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
@@ -639,7 +648,7 @@ fn showing_a_long_invite(theme: Option<(&str, AppearanceMode)>) -> Application {
 /// `/serve` showing `invite_text`, issued as serial 7, in the theme `theme`
 /// asks for, where it asks for one.
 fn showing_an_invite(invite_text: &str, theme: Option<(&str, AppearanceMode)>) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7777;
@@ -983,12 +992,19 @@ fn a_peer_removed_after_it_paired_is_no_longer_said_to_have() {
         press(&mut application, KeyCode::Char('x')),
         ApplicationTransition::Continue
     );
-    assert_eq!(
-        press(&mut application, KeyCode::Char('x')),
-        ApplicationTransition::RemovePeer("peer-phone".to_owned())
-    );
+    let ApplicationTransition::Peers(PeerAsk::Remove {
+        request_id,
+        peer_id,
+    }) = press(&mut application, KeyCode::Char('x'))
+    else {
+        panic!("second press removes one peer")
+    };
+    assert_eq!(peer_id, "peer-phone");
     application
-        .handle_event(ApplicationEvent::PeersRemoved)
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::Removed {
+            request_id,
+            result: Ok(()),
+        }))
         .expect("hear the peer is removed");
     deliver_peers(&mut application, vec![peer("laptop")]);
     let text = rendered_application_rows_at(&application, 120, 60).join("\n");
@@ -1232,7 +1248,7 @@ fn invite_above_qr_capacity_offers_copy_fallback_and_ended_invite_refuses_copy()
 
 #[test]
 fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7443;
@@ -1451,7 +1467,7 @@ fn serve_disclosure_omission_stale_regenerate_and_passive_summary() {
 
 #[test]
 fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7443;
@@ -1526,7 +1542,7 @@ fn serve_invite_with_older_ways_than_live_addresses_immediately_shows_stale() {
 
 #[test]
 fn serve_picker_interactively_adds_and_removes_invite_only_hostname_and_manual_ip() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = true;
     settings.serving.port = 7443;

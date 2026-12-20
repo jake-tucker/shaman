@@ -205,7 +205,24 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
     use shaman_client_model::client::ClientModel;
 
     let tokio = runtime();
-    let local = tokio.block_on(TestServer::start("access-both"));
+    let start = |channel| {
+        tokio.block_on(TestServer::start_with_provider(
+            (
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+            ),
+            channel,
+            Arc::new(Scripted::default()),
+            true,
+            |_, timings| {
+                *timings = timings.clone().with_pair_back_offering_loopback();
+                timings.shutdown_deadline = Duration::from_millis(300);
+            },
+            None,
+        ))
+    };
+    let local = start("access-both");
     let studio = tokio.block_on(TestServer::start("access-other"));
     let address = tokio.block_on(studio.enable_serving());
     tokio.block_on(local.pair_with("studio", &studio, address));
@@ -215,7 +232,7 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
     let mut terminal = Application::default();
     let (mut window, _holder) = on_its_landing(&local);
 
-    let mut converge = |server: &TestServer, expected: &[&str]| {
+    let mut converge = |server: &TestServer, expected: &[&str], populated: bool| {
         let run = server.server.descriptor().identity.instance_id;
         let current = |model: &ClientModel| {
             model
@@ -223,6 +240,15 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
                 .identity()
                 .is_some_and(|identity| identity.instance_id == run)
                 && model.access_reading().ready
+                && model.peers().len() == usize::from(populated)
+                && model.access_reading().offers.held.len() == usize::from(populated)
+                && model.access_reading().offers.made.is_empty()
+                && if populated {
+                    model.access_reading().invite.state == shaman_protocol::InviteState::Standing
+                        && model.access_reading().invite.serial > 0
+                } else {
+                    model.access_reading().invite.serial == 0
+                }
                 && model
                     .remotes()
                     .listed()
@@ -242,25 +268,78 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
             .await
             .expect("terminal receives current access");
         });
+        // Connections and last-seen times can change between the two stream
+        // deliveries. Compare the relationships and access under test.
+        let peer_access = |peer: &Peer| {
+            (
+                peer.id.clone(),
+                peer.name.clone(),
+                peer.fingerprint.clone(),
+                peer.grant.clone(),
+                peer.network_sharing.clone(),
+            )
+        };
         window.until("window receives the same access", |rt| {
             let model = &rt.state.model;
             (current(model)
                 && model.remotes().listed() == terminal.client_model().remotes().listed()
-                && model.peers() == terminal.client_model().peers()
+                && model.peers().iter().map(peer_access).eq(terminal
+                    .client_model()
+                    .peers()
+                    .iter()
+                    .map(peer_access))
                 && model.access_reading().offers == terminal.client_model().access_reading().offers
                 && model.access_reading().invite == terminal.client_model().access_reading().invite)
                 .then_some(())
         });
     };
-    converge(&local, &["studio"]);
+    converge(&local, &["studio"], false);
     tokio
         .block_on(local.user.rename_remote("studio", "desk"))
         .unwrap();
-    converge(&local, &["desk"]);
+    converge(&local, &["desk"], false);
     tokio.block_on(local.user.remove_remote("desk")).unwrap();
-    converge(&local, &[]);
-    let (state, root, data, channel) = tokio.block_on(local.stop_for_replacement());
-    let replacement = tokio.block_on(TestServer::start_in(state, root, data, channel));
-    converge(&replacement, &[]);
+    converge(&local, &[], false);
+    // Leave all four collections populated when the server disappears.
+    let laptop = start("access-laptop");
+    tokio.block_on(async {
+        use shaman_protocol::{IssueInviteRequest, RedeemInviteRequest, Way};
+        local.pair_with("studio", &studio, address).await;
+        let here = local.enable_serving().await;
+        laptop.enable_serving().await;
+        let issue = || {
+            local.user.issue_invite(
+                IssueInviteRequest::offering(vec![Way::Direct(here)])
+                    .granting(PeerGrantPreset::Full.grant()),
+            )
+        };
+        let invite = issue().await.unwrap();
+        laptop
+            .user
+            .redeem_invite(RedeemInviteRequest {
+                invite: invite.invite,
+                name: Some("office".into()),
+                ways: vec![Way::Direct(here)],
+                pair_back: true,
+                network_sharing: None,
+                network_sharing_reviewed: false,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
+            })
+            .await
+            .unwrap();
+        issue().await.unwrap();
+    });
+    converge(&local, &["studio"], true);
+    let (state, root, _data, channel) = tokio.block_on(local.stop_for_replacement());
+    let replacement = tokio.block_on(TestServer::start_in(
+        state,
+        root,
+        tempfile::tempdir().unwrap(),
+        channel,
+    ));
+    converge(&replacement, &[], false);
     window.close();
 }

@@ -211,7 +211,8 @@ fn login_events(
                 },
             }
         }
-        let login = progress.borrow_and_update().clone();
+        let mut login = progress.borrow_and_update().clone();
+        login.instructions = None;
         let event = Event::default()
             .event(RELAY_LOGIN_EVENT)
             .json_data(&login)

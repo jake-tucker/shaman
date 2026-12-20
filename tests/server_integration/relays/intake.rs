@@ -98,10 +98,14 @@ async fn an_account_and_a_user_code_reach_the_client_with_nothing_hostile_left_i
 
     let login = laptop.client.begin_relay_login(&address).await.unwrap();
     assert_eq!(
-        login.user_code, "WDJB-MJHT",
+        login.instructions.as_ref().unwrap().user_code.clone(),
+        "WDJB-MJHT",
         "a code a Relay gave cleanly is the reader's to type as it stands"
     );
-    assert_eq!(login.verification_uri, "https://relay.example/device");
+    assert_eq!(
+        login.instructions.as_ref().unwrap().verification_uri,
+        "https://relay.example/device"
+    );
 
     let ended = laptop.client.follow_relay_login(&address).await.unwrap();
     let RelayLoginOutcome::Done { account } = ended.outcome else {
@@ -228,7 +232,7 @@ async fn a_login_address_is_shown_as_the_relay_gave_it_or_refused() {
     ] {
         addresses.lock().unwrap().push(given.to_owned());
         let login = laptop.client.begin_relay_login(&address).await.unwrap();
-        assert_eq!(login.verification_uri, shown);
+        assert_eq!(login.instructions.as_ref().unwrap().verification_uri, shown);
         // A login under way is left to go on, so this one goes with its entry
         // for the next to begin.
         laptop.client.remove_relay(&address).await.unwrap();

@@ -2200,6 +2200,14 @@ fn relay_login_lines(
 ) -> Vec<Line<'static>> {
     let heading = theme.text.primary.add_modifier(Modifier::BOLD);
     let mut lines = wrapped_lines(&format!("Log in at {address}"), width, heading);
+    let Some(login) = &login.instructions else {
+        lines.extend(wrapped_lines(
+            "Waiting for the login started in another client…",
+            width,
+            theme.text.subdued,
+        ));
+        return lines;
+    };
     if let Some(context) = context {
         lines.extend(wrapped_lines(context, width, theme.text.subdued));
     }

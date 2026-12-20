@@ -1073,6 +1073,7 @@ fn a_drafts_thumbnails_stand_through_the_session_its_prompt_begins() {
 fn turning_the_outlook_drops_the_landings_thumbnails() {
     let workspace = workspace_dir();
     let mut application = connected_application_with_terminal_facts(workspace.path(), kitty());
+    crate::support::drawn::access_snapshot(&mut application);
     type_text(&mut application, "Look at ");
     paste_image(&mut application, screenshot());
     let drawn = frame_with_thumbnails(&mut application);

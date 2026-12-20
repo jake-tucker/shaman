@@ -76,6 +76,7 @@ fn attached_window(platform: Platform) -> (Runtime<Window>, Replies<Desktop>) {
     rt.update(move |window, _| window.platform = platform);
     let replies = running(&mut rt);
     land(&mut rt, answered());
+    crate::testing::access_snapshot(&mut rt);
     land(&mut rt, settings(AppearanceMode::System));
     settled(&mut rt);
     (rt, replies)
@@ -6054,6 +6055,26 @@ fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
 
     // Passive Serving summary separates TCP listener, LAN discovery, hostnames,
     // and all-peer disclosure (including paused peers), with zero UDP claims.
+    land(&mut rt, server(ManagedEvent::InteractiveBusy(true)));
+    land(
+        &mut rt,
+        server(ManagedEvent::InviteStanding(
+            shaman_protocol::InviteStanding {
+                serial: 1,
+                state: shaman_protocol::InviteState::Standing,
+                ..Default::default()
+            },
+        )),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        text_of(&rt, "settings-serving-summary-interactive"),
+        "Interactive pairing in progress"
+    );
+    assert_eq!(
+        text_of(&rt, "settings-serving-summary-invite"),
+        "An invite is ready to use"
+    );
     assert!(text_of(&rt, SUMMARY_TCP_KEY).contains("[::]:7443"));
     let summary_discovery = text_of(&rt, SUMMARY_DISCOVERY_KEY);
     assert!(

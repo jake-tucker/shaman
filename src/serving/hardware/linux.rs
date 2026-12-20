@@ -5506,7 +5506,7 @@ mod tests {
                 };
                 let mut progress = relays.follow_login(&self.address).unwrap();
                 assert!(self.provider.approve(
-                    &login.user_code,
+                    &login.instructions.as_ref().unwrap().user_code,
                     shaman_relay::Identity {
                         subject: "swtpm".to_owned(),
                         username: "swtpm".to_owned(),

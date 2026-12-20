@@ -32,6 +32,7 @@ fn reached(button: El) -> El {
 /// toggle button (`Share connection details` / `Stop sharing`), kept separate
 /// from `network:read`.
 pub(super) fn sharing_row(
+    ready: bool,
     target: SharingTarget,
     id: &str,
     other_name: &str,
@@ -48,6 +49,7 @@ pub(super) fn sharing_row(
     let local_share = sharing.local_share;
     let toggle = reached(
         Button::new(sharing.toggle_action_label())
+            .disabled(!ready)
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press(move |window: &mut Window, tx: &mut Tx| match target {
@@ -191,7 +193,7 @@ pub(super) fn append_sharing_panels(
                             Button::new(review.enable_label)
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .disabled(!confirmed)
+                                .disabled(!window.model.access_reading().ready || !confirmed)
                                 .on_press(move |window: &mut Window, _tx: &mut Tx| match target {
                                     SharingTarget::Peer => {
                                         window.set_peer_network_sharing(&enable_id, true);

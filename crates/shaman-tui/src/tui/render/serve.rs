@@ -147,7 +147,7 @@ pub(super) fn peers_lines(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Li
             gives_way: 2,
             lines: {
                 let mut lines = serving_lines(state, width, theme);
-                for detail in state.model.access_reading().outstanding() {
+                for (_, detail) in state.model.access_reading().outstanding() {
                     lines.extend(wrapped_lines(&detail, width, theme.text.subdued));
                 }
                 lines

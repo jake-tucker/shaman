@@ -2,6 +2,8 @@
 //! it and the Invite that stands, with what each Peer may do edited there and
 //! Peers removed. Opening it turns nothing on and issues nothing.
 
+use shaman_client_model::access::{PeerAnswer, PeerAsk};
+
 use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::tui_rendering::support::{
@@ -78,7 +80,7 @@ fn two_peers() -> Vec<Peer> {
 
 /// An Application whose Server serves, or does not, with `peers` paired.
 fn application(serving: bool, peers: Vec<Peer>) -> Application {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let mut settings = EffectiveSettings::default();
     settings.serving.enabled = serving;
     settings.serving.port = 7777;
@@ -300,11 +302,11 @@ fn esc_goes_back_from_an_invite_to_the_peers() {
 /// The one change `transition` asks for, under its request, of the Peer it
 /// names.
 fn saving(transition: ApplicationTransition) -> (ServeRequest, String, UpdatePeerRequest) {
-    let ApplicationTransition::UpdatePeer {
-        request,
+    let ApplicationTransition::Peers(PeerAsk::Update {
+        request_id: request,
         peer_id,
-        update,
-    } = transition
+        request: update,
+    }) = transition
     else {
         panic!("saving asks for one change: {transition:?}");
     };
@@ -313,7 +315,10 @@ fn saving(transition: ApplicationTransition) -> (ServeRequest, String, UpdatePee
 
 fn answer(application: &mut Application, request: ServeRequest, result: Result<(), String>) {
     application
-        .handle_event(ApplicationEvent::PeerUpdateAnswered { request, result })
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::Updated {
+            request_id: request,
+            result,
+        }))
         .expect("hear what came of the change");
 }
 
@@ -397,7 +402,7 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     // First Enter arms confirmation without saving.
     let first = press(&mut application, KeyCode::Enter);
     assert!(
-        !matches!(first, ApplicationTransition::UpdatePeer { .. }),
+        !matches!(first, ApplicationTransition::Peers(PeerAsk::Update { .. })),
         "first Enter must not save without review confirmation: {first:?}"
     );
     assert_says(
@@ -654,15 +659,20 @@ fn one_peer_is_removed_by_a_key_pressed_twice() {
     assert!(!text.contains("Remove"), "{text}");
 
     press_each(&mut application, [KeyCode::Char('x')]);
-    assert_eq!(
-        press(&mut application, KeyCode::Char('x')),
-        ApplicationTransition::RemovePeer("peer-phone".to_owned())
-    );
+    let ApplicationTransition::Peers(PeerAsk::Remove {
+        request_id,
+        peer_id,
+    }) = press(&mut application, KeyCode::Char('x'))
+    else {
+        panic!("second press removes one peer")
+    };
+    assert_eq!(peer_id, "peer-phone");
     assert_says(&application, "Removing…");
     application
-        .handle_event(ApplicationEvent::ServingOperationFailed(
-            "the server did not answer".to_owned(),
-        ))
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::Removed {
+            request_id,
+            result: Err("the server did not answer".to_owned()),
+        }))
         .expect("hear it failed");
     assert_says(&application, "the server did not answer");
 }
@@ -679,10 +689,14 @@ fn a_removal_armed_is_of_the_peer_it_was_armed_on_wherever_that_moves() {
     deliver_peers(&mut application, peers);
     assert_says(&application, "Remove “desk”?");
     assert_says(&application, "› desk");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('x')),
-        ApplicationTransition::RemovePeer("peer-desk".to_owned())
-    );
+    let ApplicationTransition::Peers(PeerAsk::Remove {
+        request_id: _,
+        peer_id,
+    }) = press(&mut application, KeyCode::Char('x'))
+    else {
+        panic!("second press removes one peer")
+    };
+    assert_eq!(peer_id, "peer-desk");
 }
 
 #[test]
@@ -704,12 +718,16 @@ fn every_peer_is_removed_at_once_by_a_key_pressed_twice_naming_how_many() {
 
     press_each(&mut application, [KeyCode::Char('X')]);
     assert_says(&application, "Remove all 3 peers of this server?");
-    assert_eq!(
-        press(&mut application, KeyCode::Char('X')),
-        ApplicationTransition::RemoveEveryPeer
-    );
+    let ApplicationTransition::Peers(PeerAsk::RemoveEvery { request_id }) =
+        press(&mut application, KeyCode::Char('X'))
+    else {
+        panic!("second press removes all peers")
+    };
     application
-        .handle_event(ApplicationEvent::PeersRemoved)
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::Removed {
+            request_id,
+            result: Ok(()),
+        }))
         .expect("hear they are removed");
     deliver_peers(&mut application, Vec::new());
     assert_says(&application, "No peers paired yet");

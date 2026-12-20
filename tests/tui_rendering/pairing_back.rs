@@ -145,7 +145,7 @@ fn redeemed_offering(transition: ApplicationTransition) -> bool {
 
 #[test]
 fn the_option_is_off_by_default_and_leaving_it_off_offers_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, listening());
     configure_remote(&mut application, false);
 
@@ -159,7 +159,7 @@ fn the_option_is_off_by_default_and_leaving_it_off_offers_nothing() {
 
 #[test]
 fn choosing_the_option_offers_and_says_what_it_lets_that_machine_do() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, listening());
     on_the_option(&mut application, false);
 
@@ -181,7 +181,7 @@ fn choosing_the_option_offers_and_says_what_it_lets_that_machine_do() {
 
 #[test]
 fn with_serving_off_it_says_why_and_turning_it_on_is_a_key_of_its_own_on_what_was_said() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, false, ListenerState::Off);
     on_the_option(&mut application, false);
 
@@ -214,7 +214,7 @@ fn with_serving_off_it_says_why_and_turning_it_on_is_a_key_of_its_own_on_what_wa
 
 #[test]
 fn with_a_relay_to_put_right_it_says_so_and_acts_there_as_serve_does() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, ListenerState::Off);
     relays(&mut application, vec![relay(RelayState::LoginNeeded, true)]);
     on_the_option(&mut application, false);
@@ -233,7 +233,7 @@ fn with_a_relay_to_put_right_it_says_so_and_acts_there_as_serve_does() {
 
 #[test]
 fn serving_through_a_relay_for_it_says_what_that_opens_before_its_key_acts() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, ListenerState::Off);
     relays(&mut application, vec![relay(RelayState::LoggedIn, false)]);
     on_the_option(&mut application, false);
@@ -256,7 +256,7 @@ fn serving_through_a_relay_for_it_says_what_that_opens_before_its_key_acts() {
 
 #[test]
 fn with_no_relay_it_says_so_and_one_can_be_added_over_it() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, ListenerState::Off);
     on_the_option(&mut application, false);
 
@@ -271,7 +271,7 @@ fn with_no_relay_it_says_so_and_one_can_be_added_over_it() {
 
 #[test]
 fn a_machine_that_reaches_this_one_already_is_not_offered_it() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, listening());
     on_the_option(&mut application, true);
 
@@ -320,7 +320,7 @@ fn connect(application: &mut Application, remotes: Vec<Remote>) {
 
 #[test]
 fn an_offer_held_stands_in_connect_until_answered_and_accepting_names_the_remote() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(&mut application, Vec::new());
 
@@ -387,7 +387,7 @@ fn an_offer_held_stands_in_connect_until_answered_and_accepting_names_the_remote
 
 #[test]
 fn accepting_refuses_a_name_taken_and_says_what_the_server_refused() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(
         &mut application,
@@ -428,7 +428,7 @@ fn accepting_refuses_a_name_taken_and_says_what_the_server_refused() {
 
 #[test]
 fn an_offer_gone_while_being_named_says_so() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(&mut application, Vec::new());
     press(&mut application, KeyCode::Down);
@@ -441,7 +441,7 @@ fn an_offer_gone_while_being_named_says_so() {
 
 #[test]
 fn declining_is_asked_twice_as_ending_a_pairing_is() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(&mut application, Vec::new());
     press(&mut application, KeyCode::Down);
@@ -462,7 +462,7 @@ fn declining_is_asked_twice_as_ending_a_pairing_is() {
 
 #[test]
 fn it_says_why_an_accepted_offer_has_not_formed_in_words_of_its_own() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     connect(&mut application, Vec::new());
     for (held_up, said) in [
         (OfferHeldUp::ServingOff, "laptop is not serving"),
@@ -496,7 +496,7 @@ fn it_says_why_an_accepted_offer_has_not_formed_in_words_of_its_own() {
 
 #[test]
 fn a_peers_name_reaches_a_reader_as_what_can_be_shown() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let hostile = "bad\u{1b}[31mname\u{202e}\nnext";
     offers(&mut application, vec![held(hostile, None)], Vec::new());
     connect(&mut application, Vec::new());
@@ -537,7 +537,7 @@ fn studio() -> Remote {
 
 #[test]
 fn an_offer_made_stands_with_its_remote_and_can_be_withdrawn() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, Vec::new(), vec![made(false, None)]);
     connect(&mut application, vec![studio()]);
     assert!(prose(&application).contains("offered to pair back"));
@@ -570,7 +570,7 @@ fn an_offer_made_stands_with_its_remote_and_can_be_withdrawn() {
 
 #[test]
 fn a_notice_of_an_offer_is_claimed_once_and_raised_where_it_was_given() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let noticed = HeldOffer {
         notice: true,
         ..held("laptop", None)
@@ -600,7 +600,7 @@ fn a_notice_of_an_offer_is_claimed_once_and_raised_where_it_was_given() {
 
 #[test]
 fn a_notice_another_client_was_given_is_not_raised_and_one_gone_first_is_not_either() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     let noticed = HeldOffer {
         notice: true,
         ..held("laptop", None)
@@ -616,7 +616,7 @@ fn a_notice_another_client_was_given_is_not_raised_and_one_gone_first_is_not_eit
         .unwrap();
     assert!(!prose(&application).contains("offers to be reached"));
 
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![noticed], Vec::new());
     rendered_application_rows(&application);
     application.take_offer_notice_claims();
@@ -632,7 +632,7 @@ fn a_notice_another_client_was_given_is_not_raised_and_one_gone_first_is_not_eit
 
 #[test]
 fn a_refused_change_of_serving_is_said_on_the_option_that_asked_for_it() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, false, ListenerState::Off);
     on_the_option(&mut application, false);
     prose(&application);
@@ -654,12 +654,13 @@ fn a_refused_change_of_serving_is_said_on_the_option_that_asked_for_it() {
 
 #[test]
 fn a_client_reconnecting_takes_hearing_nothing_to_mean_no_offer_stands() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             crate::tui_rendering::support::ready_health(Uuid::from_u128(5), 1),
         )))
         .unwrap();
+    application = super::support::access_ready(application);
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(&mut application, Vec::new());
     assert!(prose(&application).contains("offers to be reached"));
@@ -675,7 +676,7 @@ fn a_client_reconnecting_takes_hearing_nothing_to_mean_no_offer_stands() {
 
 #[test]
 fn a_reader_naming_an_offer_as_the_client_reconnects_keeps_what_they_have_in_hand() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(&mut application, Vec::new());
     press(&mut application, KeyCode::Down);
@@ -695,7 +696,7 @@ fn a_reader_naming_an_offer_as_the_client_reconnects_keeps_what_they_have_in_han
 /// Each reason stands on the row itself, keys on it or not.
 #[test]
 fn the_row_says_why_it_cannot_be_offered_with_the_keys_elsewhere() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, false, ListenerState::Off);
     configure_remote(&mut application, false);
     assert!(
@@ -704,12 +705,12 @@ fn the_row_says_why_it_cannot_be_offered_with_the_keys_elsewhere() {
         prose(&application)
     );
 
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, ListenerState::Off);
     configure_remote(&mut application, false);
     assert!(prose(&application).contains("reach this machine · no way to offer"));
 
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, listening());
     configure_remote(&mut application, true);
     assert!(prose(&application).contains("reach this machine · already reaches here"));
@@ -719,7 +720,7 @@ fn the_row_says_why_it_cannot_be_offered_with_the_keys_elsewhere() {
 /// what to do rather than let a reader choose it to be refused.
 #[test]
 fn a_listener_on_loopback_reads_as_no_way_to_offer() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(
         &mut application,
         true,
@@ -740,7 +741,7 @@ fn a_listener_on_loopback_reads_as_no_way_to_offer() {
 /// doing nothing with no word as to why.
 #[test]
 fn a_terminal_too_small_to_say_what_the_key_opens_says_so_and_does_nothing() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, false, ListenerState::Off);
     on_the_option(&mut application, false);
 
@@ -767,7 +768,7 @@ fn a_terminal_too_small_to_say_what_the_key_opens_says_so_and_does_nothing() {
 
 #[test]
 fn arming_the_removal_of_a_remote_says_it_ends_the_offer_it_stands_under() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, Vec::new(), vec![made(false, None)]);
     connect(&mut application, vec![studio()]);
     press(&mut application, KeyCode::Down);
@@ -791,7 +792,7 @@ fn accepting_and_declining_are_commands_of_their_own() {
             .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(id)))
             .expect("invoke the command")
     };
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     offers(&mut application, vec![held("laptop", None)], Vec::new());
     connect(&mut application, Vec::new());
     press(&mut application, KeyCode::Down);
@@ -838,7 +839,7 @@ fn accepting_and_declining_are_commands_of_their_own() {
 
 #[test]
 fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
-    let mut application = Application::default();
+    let mut application = super::support::access_application();
     serving(&mut application, true, listening());
     on_the_option(&mut application, false);
 
@@ -878,7 +879,7 @@ fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
     );
 
     // Accepting a held offer shows review details and lets Tab toggle sharing.
-    let mut accepting = Application::default();
+    let mut accepting = super::support::access_application();
     let mut reviewed_offer = held("laptop", None);
     reviewed_offer.proposed_network_read = Some(true);
     reviewed_offer.peer_network_sharing = Some(true);
@@ -907,7 +908,7 @@ fn tui_pair_back_offer_and_acceptance_review_sharing_independently() {
     );
 
     // Legacy offer names the peer to update and never says "version" or "floor".
-    let mut legacy = Application::default();
+    let mut legacy = super::support::access_application();
     let mut legacy_offer = held("old-laptop", None);
     legacy_offer.proposed_network_read = None;
     legacy_offer.peer_network_sharing = None;

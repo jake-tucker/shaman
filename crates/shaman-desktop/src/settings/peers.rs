@@ -162,6 +162,9 @@ pub(super) fn peers_ask(request: PeersRequest) -> Ask {
 impl Window {
     /// Opens the editor of what the Peer `id` may do, letting go of any other's.
     pub(crate) fn edit_peer(&mut self, id: &str, tx: &mut Tx) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let view = &mut self.settings.peers;
         if view.edit.as_ref().is_some_and(PeerEdit::is_saving) {
             return;
@@ -203,6 +206,9 @@ impl Window {
 
     /// Asks the Server for the whole of the edit open, in one request.
     pub(crate) fn save_peer_edit(&mut self) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let request_id = self.settings.peers.take_request_id();
         let view = &mut self.settings.peers;
         let Some((peer_id, request)) = view.edit.as_mut().and_then(|edit| {
@@ -241,6 +247,9 @@ impl Window {
     /// Opens or closes the connection-sharing expansion review panel for
     /// incoming Peer `id`.
     pub(crate) fn open_peer_sharing_review(&mut self, id: &str, tx: &mut Tx) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let view = &mut self.settings.peers;
         if view
             .sharing_review
@@ -277,6 +286,9 @@ impl Window {
     /// (`share == false`) takes effect locally immediately without review;
     /// enabling (`share == true`) is only sent after explicit confirmation.
     pub(crate) fn set_peer_network_sharing(&mut self, id: &str, share: bool) {
+        if !self.model.access_reading().ready {
+            return;
+        }
         let request_id = self.settings.peers.take_request_id();
         self.settings.peers.sharing_review = None;
         self.settings.peers.sharing_refusal = None;
@@ -380,7 +392,7 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
         Button::new(REMOVE_ALL_PEERS)
             .variant(ButtonVariant::Danger)
             .control_size(ControlSize::Small)
-            .disabled(peers.is_empty())
+            .disabled(!window.model.access_reading().ready || peers.is_empty())
             .on_press(Window::open_removal_of_every_peer)
             .build(kit)
             .key(REMOVE_ALL_KEY),
@@ -515,7 +527,8 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(
-                        said.access.is_none()
+                        !window.model.access_reading().ready
+                            || said.access.is_none()
                             || view.edit.as_ref().is_some_and(PeerEdit::is_saving),
                     )
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
@@ -539,6 +552,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         .child(
             reached(
                 Button::new(REMOVE_PEER)
+                    .disabled(!window.model.access_reading().ready)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(move |window: &mut Window, tx: &mut Tx| {
@@ -614,6 +628,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
     facts = facts.child(fingerprint(window, peer, said.fingerprint, kit));
 
     let sharing_row = super::sharing::sharing_row(
+        window.model.access_reading().ready,
         super::sharing::SharingTarget::Peer,
         &peer.id,
         &peer.name,
@@ -997,7 +1012,7 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
             Button::new(SAVE)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Small)
-                .disabled(!edit.can_save())
+                .disabled(!window.model.access_reading().ready || !edit.can_save())
                 .on_press(Window::save_peer_edit)
                 .build(kit)
                 .key(SAVE_KEY),

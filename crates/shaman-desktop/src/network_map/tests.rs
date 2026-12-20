@@ -112,6 +112,7 @@ fn attach_with_pairings(
 ) -> (Runtime<crate::window::Window>, Replies) {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
     land(
         &mut rt,
         server(ManagedEvent::OwnFingerprint(OWN_FP.to_owned())),
