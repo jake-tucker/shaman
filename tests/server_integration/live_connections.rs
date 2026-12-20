@@ -1578,3 +1578,320 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
     .expect("closing/removing paired remote clears live matched connection");
     assert!(after_close.connections.is_empty());
 }
+
+#[tokio::test]
+async fn tailscale_derp_transition_keeps_shaman_direct_and_status_failure_keeps_live_connection() {
+    use shaman::protocol::{
+        IssueInviteRequest, RedeemInviteRequest, SettingMutation, TailscaleAttribution,
+        TailscalePeerCarrier, TailscaleRouteKind, TailscaleStatusStanding, Way,
+    };
+    use shaman::server::{
+        ServerTimings, SharedTailscaleRouteInspector, SharedTailscaleStatusProvider,
+        spawn_with_timings,
+    };
+    use shaman::tailscale::{
+        LocalRouteCorroboration, TailscaleRouteInspector, TailscaleStatusProvider,
+        TailscaleStatusReadError,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct SwitchableProvider {
+        response: Mutex<Result<String, TailscaleStatusReadError>>,
+    }
+
+    impl TailscaleStatusProvider for SwitchableProvider {
+        fn read_status(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<String, TailscaleStatusReadError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let res = self.response.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    struct FixedRouteInspector(LocalRouteCorroboration);
+
+    impl TailscaleRouteInspector for FixedRouteInspector {
+        fn inspect_route(
+            &self,
+            _remote_ip: std::net::IpAddr,
+            _self_tailscale_ips: &[std::net::IpAddr],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalRouteCorroboration> + Send + '_>>
+        {
+            let corrob = self.0;
+            Box::pin(async move { corrob })
+        }
+    }
+
+    // Start with active peer reporting simultaneous UDP + DERP evidence.
+    let initial_udp_and_derp = r#"{
+        "BackendState": "Running",
+        "CurrentTailnet": {"Name": "corp-derp.ts.net"},
+        "Self": {"ID": "self-derp", "PublicKey": "nodekey:selfderp", "TailscaleIPs": ["100.64.0.1"]},
+        "Peer": {
+            "nodekey:studio": {
+                "ID": "peer-studio",
+                "HostName": "secret-studio",
+                "TailscaleIPs": ["127.0.0.1"],
+                "Active": true,
+                "Online": true,
+                "CurAddr": "198.51.100.2:41641",
+                "Relay": "sfo",
+                "PeerRelay": ""
+            }
+        }
+    }"#
+    .to_owned();
+
+    let provider = Arc::new(SwitchableProvider {
+        response: Mutex::new(Ok(initial_udp_and_derp)),
+    });
+
+    // Spawn serving server with direct TCP listener.
+    let serving_state = tempfile::tempdir().expect("serving state");
+    let serving_data = tempfile::tempdir().expect("serving data");
+    let serving_config_dir = tempfile::tempdir().expect("serving config");
+    let serving_cfg = ServerConfig::new(serving_state.path(), "ts-derp-serving")
+        .expect("serving config")
+        .with_data_dir(serving_data.path())
+        .with_config_dir(serving_config_dir.path());
+    let serving = spawn_with_timings(
+        serving_cfg,
+        ServerTimings {
+            enable_lan_discovery: false,
+            allow_loopback_direct_ways: true,
+            ..ServerTimings::default()
+        },
+    )
+    .await
+    .expect("spawn serving server");
+    let mut serving_client = ManagedClient::connect(
+        ManagedClientConfig::new(serving_state.path(), "ts-derp-serving").expect("client cfg"),
+    )
+    .await
+    .expect("attach serving client");
+    receive_initial_state(&mut serving_client).await;
+    serving_client
+        .mutate_setting(SettingMutation::ServingPort { value: Some(0) })
+        .await
+        .expect("set serving port");
+    serving_client
+        .mutate_setting(SettingMutation::ServingBindAddress {
+            value: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        })
+        .await
+        .expect("set serving bind");
+    serving_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .expect("enable serving");
+
+    let serving_addr = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            if let Some(addr) = serving.serving_address() {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("serving listener ready");
+
+    // Spawn connecting server with fast Tailscale refresh cadence.
+    let conn_state = tempfile::tempdir().expect("conn state");
+    let conn_data = tempfile::tempdir().expect("conn data");
+    let conn_config_dir = tempfile::tempdir().expect("conn config");
+    let conn_cfg = ServerConfig::new(conn_state.path(), "ts-derp-connecting")
+        .expect("conn config")
+        .with_data_dir(conn_data.path())
+        .with_config_dir(conn_config_dir.path());
+    let connecting = spawn_with_timings(
+        conn_cfg,
+        ServerTimings {
+            enable_lan_discovery: false,
+            allow_loopback_direct_ways: true,
+            tailscale_refresh_interval: Duration::from_millis(40),
+            tailscale_sample_ttl: Duration::from_secs(60),
+            tailscale_provider: Some(SharedTailscaleStatusProvider(Arc::clone(&provider) as _)),
+            tailscale_route_inspector: Some(SharedTailscaleRouteInspector(Arc::new(
+                FixedRouteInspector(LocalRouteCorroboration::MatchesTailscaleTunnel),
+            ))),
+            ..ServerTimings::default()
+        },
+    )
+    .await
+    .expect("spawn connecting server");
+    let mut conn_client = ManagedClient::connect(
+        ManagedClientConfig::new(conn_state.path(), "ts-derp-connecting").expect("conn client cfg"),
+    )
+    .await
+    .expect("attach connecting client");
+    receive_initial_state(&mut conn_client).await;
+    let admin = conn_client.administration();
+
+    let invite = serving_client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            serving_addr,
+        )]))
+        .await
+        .expect("issue invite");
+    conn_client
+        .redeem_invite(RedeemInviteRequest {
+            invite: invite.invite,
+            name: Some("workstation".to_owned()),
+            ways: vec![Way::Direct(serving_addr)],
+            pair_back: false,
+        })
+        .await
+        .expect("redeem invite");
+
+    // Hold a real live direct connection open via a remote event subscription.
+    let http = support::loopback_client();
+    let _sub = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            connecting.descriptor().base_url
+        ))
+        .bearer_auth(&connecting.descriptor().token)
+        .send()
+        .await
+        .expect("subscribe remote events");
+    let mut viewer = admin.local_connectivity_events().await.expect("viewer");
+
+    // 1. Wait for active peer status with simultaneous UDP + DERP evidence.
+    //    Local socket is 127.0.0.1 != Self.TailscaleIPs (100.64.0.1), so
+    //    attribution stays AddressMatch (never falsely upgraded without local
+    //    Tailscale socket corroboration!).
+    let initial = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer).await;
+            if let Some(conn) = s.connections.iter().find(|c| {
+                c.remote_alias.as_deref() == Some("workstation")
+                    && c.primary
+                        .as_ref()
+                        .and_then(|p| p.tailscale_match.as_ref())
+                        .is_some_and(|m| m.peer_carrier == TailscalePeerCarrier::Direct)
+            }) {
+                let conn = conn.clone();
+                return (s, conn);
+            }
+        }
+    })
+    .await
+    .expect("initial live direct connection reports Tailscale peer Direct with DERP present");
+
+    let initial_path_id = initial.1.primary.as_ref().unwrap().path_id.clone();
+    let initial_kind = initial.1.primary.as_ref().unwrap().kind;
+    assert!(
+        initial_kind.is_direct(),
+        "expected direct Shaman path, got {initial_kind:?}"
+    );
+    let m1 = initial
+        .1
+        .primary
+        .as_ref()
+        .unwrap()
+        .tailscale_match
+        .as_ref()
+        .unwrap();
+    assert_eq!(m1.attribution, TailscaleAttribution::AddressMatch);
+    assert_eq!(m1.route_kind, TailscaleRouteKind::DirectPeer);
+    assert_eq!(m1.peer_carrier, TailscalePeerCarrier::Direct);
+    assert!(m1.derp_also_present);
+    let initial_history_len = initial
+        .0
+        .remotes
+        .iter()
+        .find(|r| r.remote == "workstation")
+        .map(|r| r.history.len())
+        .unwrap_or(0);
+
+    // 2. Transition Tailscale peer to DERP while Shaman stays direct.
+    *provider.response.lock().unwrap() = Ok(r#"{
+        "BackendState": "Running",
+        "CurrentTailnet": {"Name": "corp-derp.ts.net"},
+        "Self": {"ID": "self-derp", "PublicKey": "nodekey:selfderp", "TailscaleIPs": ["100.64.0.1"]},
+        "Peer": {
+            "nodekey:studio": {
+                "ID": "peer-studio",
+                "HostName": "secret-studio",
+                "TailscaleIPs": ["127.0.0.1"],
+                "Active": true,
+                "Online": true,
+                "CurAddr": "",
+                "Relay": "sfo",
+                "PeerRelay": ""
+            }
+        }
+    }"#
+    .to_owned());
+
+    let after_derp = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer).await;
+            if let Some(conn) = s.connections.iter().find(|c| {
+                c.remote_alias.as_deref() == Some("workstation")
+                    && c.primary
+                        .as_ref()
+                        .and_then(|p| p.tailscale_match.as_ref())
+                        .is_some_and(|m| m.peer_carrier == TailscalePeerCarrier::Derp)
+            }) {
+                let conn = conn.clone();
+                return (s, conn);
+            }
+        }
+    })
+    .await
+    .expect("Tailscale peer status transitions to DERP over SSE");
+
+    // Shaman stays strictly Direct with the exact same path_id, zero backups, and zero new history transitions!
+    let p2 = after_derp.1.primary.as_ref().unwrap();
+    assert_eq!(p2.kind, initial_kind);
+    assert_eq!(p2.path_id, initial_path_id);
+    assert!(after_derp.1.backups.is_empty());
+    let after_derp_history_len = after_derp
+        .0
+        .remotes
+        .iter()
+        .find(|r| r.remote == "workstation")
+        .map(|r| r.history.len())
+        .unwrap_or(0);
+    assert_eq!(
+        after_derp_history_len, initial_history_len,
+        "Tailscale DERP transition must never create a false Shaman handoff, relay, or backup event in history"
+    );
+
+    // 3. Status refresh failure transitions Tailscale standing to Stale and clears
+    //    derived Tailscale match while keeping the live Shaman connection valid.
+    *provider.response.lock().unwrap() = Err(TailscaleStatusReadError::Failed);
+    let after_failure = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let s = next_snapshot(&mut viewer).await;
+            if s.tailscale_status == TailscaleStatusStanding::Stale {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("Tailscale status failure transitions standing to Stale");
+    let surviving_conn = after_failure
+        .connections
+        .iter()
+        .find(|c| c.remote_alias.as_deref() == Some("workstation"))
+        .expect("live Shaman connection must remain valid through Tailscale status failure");
+    assert_eq!(surviving_conn.primary.as_ref().unwrap().kind, initial_kind);
+    assert!(
+        surviving_conn
+            .primary
+            .as_ref()
+            .unwrap()
+            .tailscale_match
+            .is_none(),
+        "failed Tailscale status refresh must clear derived tailscale_match"
+    );
+}

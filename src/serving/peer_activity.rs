@@ -50,6 +50,9 @@ struct LiveIncomingConnection {
     /// Actual live remote `SocketAddr` observed on this incoming connection's
     /// current outer socket (`None` for WSL or synthetic/unknown sockets; `#1288`).
     remote_addr: Option<std::net::SocketAddr>,
+    /// Actual live local `SocketAddr` observed on this incoming connection's
+    /// current outer socket (`None` for WSL, wildcard, or synthetic/unknown sockets; `#1289`).
+    local_addr: Option<std::net::SocketAddr>,
     backups: Vec<IncomingBackupPath>,
     backup_evidence: BackupEvidence,
     last_response_at: std::time::Instant,
@@ -419,6 +422,7 @@ impl PeerConnection {
     /// stale Tailscale correlation never carries across a handoff; when
     /// `remote_addr == Some(addr)` (and not WSL), records the new path's live
     /// socket address.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update_paths_with_socket(
         &mut self,
@@ -430,10 +434,37 @@ impl PeerConnection {
         backup_evidence: BackupEvidence,
         remote_addr: Option<std::net::SocketAddr>,
     ) -> bool {
-        let next_remote_addr = if kind == ServingPathKind::DirectWsl {
-            None
+        self.update_paths_with_sockets(
+            observation_seq,
+            kind,
+            udp,
+            route_instance,
+            backups,
+            backup_evidence,
+            remote_addr,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_paths_with_sockets(
+        &mut self,
+        observation_seq: u64,
+        kind: ServingPathKind,
+        udp: Option<bool>,
+        route_instance: Option<u64>,
+        backups: Vec<IncomingBackupPath>,
+        backup_evidence: BackupEvidence,
+        remote_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
+    ) -> bool {
+        let (next_remote_addr, next_local_addr) = if kind == ServingPathKind::DirectWsl {
+            (None, None)
         } else {
-            remote_addr
+            (
+                remote_addr,
+                local_addr.filter(|addr| !addr.ip().is_unspecified()),
+            )
         };
         let local = udp.map(|used| {
             if used {
@@ -464,12 +495,20 @@ impl PeerConnection {
             } else {
                 conn.remote_addr
             };
+            let resolved_local_addr = if next_local_addr.is_some() {
+                next_local_addr
+            } else if primary_changed {
+                None
+            } else {
+                conn.local_addr
+            };
             let same = conn.kind == kind
                 && conn.this_device_carrier == local
                 && conn.route_instance == route_instance
                 && conn.backups == backups
                 && conn.backup_evidence == backup_evidence
-                && conn.remote_addr == resolved_remote_addr;
+                && conn.remote_addr == resolved_remote_addr
+                && conn.local_addr == resolved_local_addr;
             conn.observation_seq = observation_seq;
             let mut resetter_to_call = None;
             let changed = if same {
@@ -553,6 +592,7 @@ impl PeerConnection {
                     resetter_to_call = conn.perf_resetter.clone();
                 }
                 conn.remote_addr = resolved_remote_addr;
+                conn.local_addr = resolved_local_addr;
                 conn.kind = kind;
                 conn.this_device_carrier = local;
                 conn.route_instance = route_instance;
@@ -690,7 +730,7 @@ impl PeerRecords {
     /// answers is let go.
     #[cfg(test)]
     pub(super) fn connected_on(&self, pin: Fingerprint, path: ServingPathKind) -> PeerConnection {
-        self.connected_on_socket_with_correlation(pin, path, None, None)
+        self.connected_on_sockets_with_correlation(pin, path, None, None, None)
     }
 
     /// Like [`Self::connected_on`], also recording the actual live remote
@@ -702,23 +742,27 @@ impl PeerRecords {
         path: ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
     ) -> PeerConnection {
-        self.connected_on_socket_with_correlation(pin, path, remote_addr, None)
+        self.connected_on_sockets_with_correlation(pin, path, remote_addr, None, None)
     }
 
     /// Takes that the holder of `pin` connected over `path`, recording the
-    /// live remote `SocketAddr` (`#1288`) and TLS-derived opaque correlation ID
-    /// (`#1297`).
-    pub(super) fn connected_on_socket_with_correlation(
+    /// live remote and local `SocketAddr` (`#1288`, `#1289`) and TLS-derived
+    /// opaque correlation ID (`#1297`).
+    pub(super) fn connected_on_sockets_with_correlation(
         &self,
         pin: Fingerprint,
         path: ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
         correlation_id: Option<String>,
     ) -> PeerConnection {
-        let remote_addr = if path == ServingPathKind::DirectWsl {
-            None
+        let (remote_addr, local_addr) = if path == ServingPathKind::DirectWsl {
+            (None, None)
         } else {
-            remote_addr
+            (
+                remote_addr,
+                local_addr.filter(|addr| !addr.ip().is_unspecified()),
+            )
         };
         let this_device_carrier =
             (path == ServingPathKind::RelayHttp2WebSocket).then_some(RelayLegCarrier::WebSocket);
@@ -738,6 +782,7 @@ impl PeerRecords {
                     kind: path,
                     this_device_carrier,
                     remote_addr,
+                    local_addr,
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
                     last_response_at: std::time::Instant::now(),
@@ -860,6 +905,7 @@ impl PeerRecords {
                 records.push(LiveConnectionWithSocket {
                     record: conn.to_record(peer_id, peer_id, now),
                     remote_addr: conn.remote_addr,
+                    local_addr: conn.local_addr,
                 });
             }
         }

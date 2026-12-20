@@ -2061,12 +2061,99 @@ impl TailscaleStatusStanding {
     }
 }
 
-/// Passive Tailscale address match for one live path's actual current socket,
-/// kept strictly separate from Shaman's own transport (`#1288`).
+/// Strength of passive local Tailscale attribution for a live Shaman path's
+/// actual current socket (`#1288`, `#1289`, `#1247`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleAttribution {
+    /// Live outer remote socket IP uniquely matches one Tailscale peer's
+    /// `TailscaleIPs`, without corroborated local socket and tunnel evidence.
+    #[default]
+    AddressMatch,
+    /// Corroborated by BOTH the local socket using a local `Self` Tailscale
+    /// address AND local OS tunnel/route evidence confirming egress through
+    /// the Tailscale tunnel interface (with no conflicting route evidence).
+    LikelyViaTailscale,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which supported Tailscale route mechanism was matched for this live socket
+/// (`#1289`, `#1245`, `#1247`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleRouteKind {
+    /// Remote socket IP matched a peer's own `TailscaleIPs`.
+    #[default]
+    DirectPeer,
+    /// Remote socket IP matched a peer's most-specific `PrimaryRoutes` CIDR
+    /// and was corroborated by local socket and OS tunnel routing (advertised-
+    /// only prefixes and conflicting LAN routes are suppressed).
+    SubnetRouter,
+    /// Remote socket was corroborated through the unique selected Tailscale
+    /// exit node (`ExitNode == true`) by local socket and OS tunnel routing
+    /// (exit offers and LAN exceptions are suppressed).
+    ExitNode,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TailscaleRouteKind {
+    /// Plain-English inspector label for the corroborated route mechanism.
+    pub const fn inspector_label(self, attribution: TailscaleAttribution) -> Option<&'static str> {
+        match (attribution, self) {
+            (TailscaleAttribution::LikelyViaTailscale, Self::DirectPeer) => {
+                Some("Corroborated local socket and tunnel")
+            }
+            (TailscaleAttribution::LikelyViaTailscale, Self::SubnetRouter) => {
+                Some("Corroborated subnet router")
+            }
+            (TailscaleAttribution::LikelyViaTailscale, Self::ExitNode) => {
+                Some("Selected exit node")
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Fresh active carrier reported by the matched Tailscale peer in local
+/// `tailscale status --json` (`#1289`, `#1245`, `#1247`).
 ///
-/// Contains NO peer names, IP addresses, profile identifiers, or raw inventory
-/// so redaction holds structurally across snapshots, history, and copies.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Strictly separate from Shaman's own transport: a direct Shaman connection
+/// can coexist with a Tailscale peer reporting DERP, and exact carriage for
+/// this Shaman flow always remains unknown. Idle, offline, conflicting,
+/// incomplete, or expired observations remain [`Self::Unknown`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TailscalePeerCarrier {
+    /// Active peer (`Active == true`, not offline) with non-empty `CurAddr`
+    /// and empty `PeerRelay`.
+    Direct,
+    /// Active peer (`Active == true`, not offline) with non-empty `PeerRelay`
+    /// and empty `CurAddr`.
+    PeerRelay,
+    /// Active peer (`Active == true`, not offline) with empty `CurAddr`,
+    /// explicitly present empty `PeerRelay`, and non-empty `Relay`.
+    Derp,
+    /// Idle peer (never inferred from an idle `Relay` field), offline,
+    /// contradictory (`CurAddr` and `PeerRelay` both set), incomplete schema
+    /// (missing `PeerRelay` key), or expired sample.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Passive Tailscale address match and optional corroborated route / peer
+/// status for one live path's actual current socket, kept strictly separate
+/// from Shaman's own transport (`#1288`, `#1289`).
+///
+/// Contains NO peer names, IP addresses, CIDR prefixes, interface names, DERP
+/// region codes, profile identifiers, or raw inventory so redaction holds
+/// structurally across snapshots, history, and copies.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TailscaleAddressMatch {
     /// Elapsed milliseconds since the local Tailscale status sample used for
@@ -2077,35 +2164,134 @@ pub struct TailscaleAddressMatch {
     /// to the destination machine or far leg.
     #[serde(default)]
     pub relay_local_leg_only: bool,
+    /// Whether attribution is a remote-address match only or corroborated by
+    /// local socket and tunnel/route evidence (`#1289`).
+    #[serde(default)]
+    pub attribution: TailscaleAttribution,
+    /// Which supported Tailscale route mechanism was matched (`#1289`).
+    #[serde(default)]
+    pub route_kind: TailscaleRouteKind,
+    /// Fresh active carrier reported for the matched Tailscale peer, or
+    /// `Unknown` on idle, offline, conflicting, or incomplete observations
+    /// (`#1289`).
+    #[serde(default)]
+    pub peer_carrier: TailscalePeerCarrier,
+    /// `true` when the active peer reports direct UDP (`CurAddr`) while a
+    /// DERP relay field (`Relay`) is simultaneously populated (`#1289`).
+    #[serde(default)]
+    pub derp_also_present: bool,
 }
 
 impl TailscaleAddressMatch {
     /// Short badge label rendered beside (never replacing) Shaman transport.
     pub const fn badge_label(&self) -> &'static str {
-        "Address match"
-    }
-
-    /// Graph/list segment label kept distinct from Shaman transport.
-    pub const fn tag_label(&self) -> &'static str {
-        if self.relay_local_leg_only {
-            "Local leg · Tailscale: Address match"
-        } else {
-            "Tailscale: Address match"
+        match self.attribution {
+            TailscaleAttribution::LikelyViaTailscale => "Likely via Tailscale",
+            TailscaleAttribution::AddressMatch | TailscaleAttribution::Unknown => "Address match",
         }
     }
 
-    /// Inspector explanation distinguishing address correlation from exact flow
-    /// carriage and keeping relay matches scoped to the observed local leg.
+    /// Graph/list segment label kept distinct from Shaman transport.
+    /// Never contains DERP or Shaman relay terms when Shaman is direct.
+    pub const fn tag_label(&self) -> &'static str {
+        match (self.relay_local_leg_only, self.attribution) {
+            (true, TailscaleAttribution::LikelyViaTailscale) => "Local leg · Likely via Tailscale",
+            (false, TailscaleAttribution::LikelyViaTailscale) => "Likely via Tailscale",
+            (true, _) => "Local leg · Tailscale: Address match",
+            (false, _) => "Tailscale: Address match",
+        }
+    }
+
+    /// Inspector label for the corroborated Tailscale route mechanism, when
+    /// local socket and tunnel evidence is corroborated.
+    pub const fn route_label(&self) -> Option<&'static str> {
+        self.route_kind.inspector_label(self.attribution)
+    }
+
+    /// Concise inspector value for the matched Tailscale peer's fresh active
+    /// carrier status.
+    pub const fn peer_status_label(&self) -> &'static str {
+        match self.peer_carrier {
+            TailscalePeerCarrier::Direct if self.derp_also_present => {
+                "Direct (UDP; DERP also present)"
+            }
+            TailscalePeerCarrier::Direct => "Direct (UDP)",
+            TailscalePeerCarrier::PeerRelay => "Peer relay",
+            TailscalePeerCarrier::Derp => "DERP",
+            TailscalePeerCarrier::Unknown => "Unknown",
+        }
+    }
+
+    /// Inspector explanation distinguishing address correlation and
+    /// corroborated tunnel/route evidence from exact flow carriage, and
+    /// keeping relay matches scoped to the observed local leg.
     pub fn inspector_summary(&self) -> String {
         let age = format_elapsed_age(self.sample_age_ms);
-        if self.relay_local_leg_only {
-            format!(
-                "Local relay leg address matches a Tailscale peer · sampled {age}. Far leg and destination machine are unaffected. Exact carriage remains unknown."
-            )
-        } else {
-            format!(
-                "Address matches a Tailscale peer · sampled {age}. Exact carriage remains unknown."
-            )
+        match (self.attribution, self.route_kind, self.relay_local_leg_only) {
+            (TailscaleAttribution::LikelyViaTailscale, TailscaleRouteKind::SubnetRouter, true) => {
+                format!(
+                    "Local relay leg socket and route corroborate a Tailscale subnet router · sampled {age}. Far leg and destination machine are unaffected. Exact carriage remains unknown."
+                )
+            }
+            (TailscaleAttribution::LikelyViaTailscale, TailscaleRouteKind::SubnetRouter, false) => {
+                format!(
+                    "Local socket and route corroborate a Tailscale subnet router · sampled {age}. Exact carriage remains unknown."
+                )
+            }
+            (TailscaleAttribution::LikelyViaTailscale, TailscaleRouteKind::ExitNode, true) => {
+                format!(
+                    "Local relay leg socket and route corroborate the selected Tailscale exit node · sampled {age}. Far leg, onward carriage beyond the exit node, and exact flow carriage remain unknown."
+                )
+            }
+            (TailscaleAttribution::LikelyViaTailscale, TailscaleRouteKind::ExitNode, false) => {
+                format!(
+                    "Local socket and route corroborate the selected Tailscale exit node · sampled {age}. Onward carriage beyond the exit node and exact flow carriage remain unknown."
+                )
+            }
+            (TailscaleAttribution::LikelyViaTailscale, _, true) => {
+                format!(
+                    "Local relay leg socket and tunnel match Tailscale · sampled {age}. Far leg and destination machine are unaffected. Exact carriage remains unknown."
+                )
+            }
+            (TailscaleAttribution::LikelyViaTailscale, _, false) => {
+                format!(
+                    "Local socket and tunnel match this Tailscale peer · sampled {age}. Exact carriage remains unknown."
+                )
+            }
+            (_, _, true) => {
+                format!(
+                    "Local relay leg address matches a Tailscale peer · sampled {age}. Far leg and destination machine are unaffected. Exact carriage remains unknown."
+                )
+            }
+            (_, _, false) => {
+                format!(
+                    "Address matches a Tailscale peer · sampled {age}. Exact carriage remains unknown."
+                )
+            }
+        }
+    }
+
+    /// Inspector explanation for the matched Tailscale peer's fresh active
+    /// status with sample age, explicitly noting simultaneous UDP and DERP
+    /// evidence and never inferring carriage from an idle relay field.
+    pub fn peer_status_summary(&self) -> String {
+        let age = format_elapsed_age(self.sample_age_ms);
+        match self.peer_carrier {
+            TailscalePeerCarrier::Direct if self.derp_also_present => format!(
+                "Tailscale peer reports direct (UDP; DERP also present) · {age}. UDP and DERP may coexist; exact carriage for this Shaman flow remains unknown."
+            ),
+            TailscalePeerCarrier::Direct => format!(
+                "Tailscale peer reports direct (UDP) · {age}. Exact carriage for this Shaman flow remains unknown."
+            ),
+            TailscalePeerCarrier::PeerRelay => format!(
+                "Tailscale peer reports peer relay · {age}. Exact carriage for this Shaman flow remains unknown."
+            ),
+            TailscalePeerCarrier::Derp => format!(
+                "Tailscale peer reports DERP · {age}. UDP and DERP may coexist; exact carriage for this Shaman flow remains unknown."
+            ),
+            TailscalePeerCarrier::Unknown => format!(
+                "Tailscale peer carrier unknown · sampled {age}. Idle, offline, incomplete, or conflicting peer status does not identify a current carrier."
+            ),
         }
     }
 
@@ -2390,13 +2576,14 @@ impl LiveConnectionRecord {
     }
 }
 
-/// One live connection paired with its actual current outer remote socket
-/// address for local server-side passive correlation (`#1288`). Never
-/// serialized on any wire.
+/// One live connection paired with its actual current outer remote and local
+/// socket addresses for local server-side passive correlation (`#1288`,
+/// `#1289`). Never serialized on any wire.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveConnectionWithSocket {
     pub record: LiveConnectionRecord,
     pub remote_addr: Option<SocketAddr>,
+    pub local_addr: Option<SocketAddr>,
 }
 
 /// Bounded redacted connectivity history for one enrolled incoming peer

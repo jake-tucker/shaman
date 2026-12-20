@@ -6099,6 +6099,7 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
         primary.tailscale_match = Some(TailscaleAddressMatch {
             sample_age_ms: 4_500,
             relay_local_leg_only: false,
+            ..Default::default()
         });
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             server_epoch: 1,
@@ -6188,6 +6189,333 @@ fn tailscale_address_match_direct_relay_opt_out_stale_denied_and_scenes() {
     assert!(
         rt_stale.find(view::MAP_CONNECTION_TAILSCALE_KEY).is_none(),
         "absent Tailscale installation must hide enrichment quietly"
+    );
+}
+
+#[test]
+fn tailscale_likely_routes_peer_status_derp_transition_and_discovery_surviving_status_failure() {
+    use crate::testing::pose;
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        LocalConnectivitySnapshot, LocalDiscoveryAssociation, LocalDiscoveryInterfaceGroup,
+        LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
+        LocalDiscoveryStanding, PathInstance, ServingPathKind, TailscaleAddressMatch,
+        TailscaleAttribution, TailscalePeerCarrier, TailscaleRouteKind, TailscaleStatusStanding,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    // 1. Likely via Tailscale + DERP scene: Shaman stays Direct · QUIC with NO Shaman relay node,
+    //    NO false backup, and clear peer status + UDP/DERP coexistence note in inspector.
+    let mut rt_likely = Opening::new().open().rt;
+    pose(&mut rt_likely, "network-map-tailscale-likely");
+    {
+        let map = rt_likely
+            .state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .expect("in-place map");
+        assert!(
+            map.graph
+                .world_position(&rune_kit::GraphNodeId::from(
+                    crate::network_map::model::RELAY_NODE_ID
+                ))
+                .is_none(),
+            "graph must not render a Shaman relay node when Shaman is direct"
+        );
+    }
+    let ts_badge = collect_all_text(&rt_likely, view::MAP_CONNECTION_TAILSCALE_KEY);
+    assert!(
+        ts_badge.contains("Likely via Tailscale"),
+        "corroborated socket and tunnel must show Likely via Tailscale: {ts_badge}"
+    );
+    let ts_route = collect_all_text(&rt_likely, view::MAP_CONNECTION_TAILSCALE_ROUTE_KEY);
+    assert!(
+        ts_route.contains("Corroborated local socket and tunnel"),
+        "inspector must show corroborated local socket and tunnel: {ts_route}"
+    );
+    let ts_peer = collect_all_text(&rt_likely, view::MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY);
+    assert!(
+        ts_peer.contains("DERP"),
+        "inspector must show fresh active peer carrier DERP: {ts_peer}"
+    );
+    let ts_peer_detail =
+        collect_all_text(&rt_likely, view::MAP_CONNECTION_TAILSCALE_PEER_DETAIL_KEY);
+    assert!(
+        ts_peer_detail.contains("Tailscale peer reports DERP · 3s ago")
+            && ts_peer_detail.contains("UDP and DERP may coexist")
+            && ts_peer_detail.contains("exact carriage for this Shaman flow remains unknown"),
+        "inspector peer detail must explain age, coexistence, and unknown flow carriage: {ts_peer_detail}"
+    );
+
+    // 2. Corroborated subnet router scene (simultaneous UDP + DERP evidence).
+    let mut rt_subnet = Opening::new().open().rt;
+    pose(&mut rt_subnet, "network-map-tailscale-subnet-router");
+    assert!(
+        collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_ROUTE_KEY)
+            .contains("Corroborated subnet router")
+    );
+    assert!(
+        collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY)
+            .contains("Direct (UDP; DERP also present)")
+    );
+    assert!(
+        collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_PEER_DETAIL_KEY)
+            .contains("4s ago")
+    );
+
+    // 3. Selected exit node scene (peer relay status + onward carriage unknown).
+    let mut rt_exit = Opening::new().open().rt;
+    pose(&mut rt_exit, "network-map-tailscale-exit-node");
+    assert!(
+        collect_all_text(&rt_exit, view::MAP_CONNECTION_TAILSCALE_ROUTE_KEY)
+            .contains("Selected exit node")
+    );
+    assert!(
+        collect_all_text(&rt_exit, view::MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY)
+            .contains("Peer relay")
+    );
+    assert!(
+        collect_all_text(&rt_exit, view::MAP_CONNECTION_TAILSCALE_DETAIL_KEY)
+            .contains("Onward carriage beyond the exit node")
+    );
+
+    // 4. Live DERP transition while Shaman stays direct: verify NO false Shaman relay,
+    //    backup, or handoff in graph, list, accessibility labels, or history, AND
+    //    preserve node positions and selection. Also verify independent local discovery
+    //    stays valid when Tailscale status subsequently fails!
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map-tailscale-likely");
+    rt.update(|w, _| {
+        w.land_passive_serving_diagnostics(
+            Some(1),
+            Some(1),
+            PassiveStandingUpdate::Loaded(standing_with_discovery(LocalDiscoverySnapshot {
+                standing: LocalDiscoveryStanding::Active,
+                browse_generation: 1,
+                correlation_support: LocalDiscoveryPlatformSupport::PendingHardwareVerification,
+                inferred_groups: Vec::new(),
+                groups: vec![LocalDiscoveryInterfaceGroup {
+                    interface_index: 4,
+                    interface_name: "en0".to_owned(),
+                    interface_kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                    interface_description: Some("Wi-Fi".to_owned()),
+                    wifi_name: Some("StudioNet".to_owned()),
+                    browse_generation: 1,
+                    continuity_generation: 1,
+                    freshest_age_ms: 800,
+                    associations: vec![LocalDiscoveryAssociation {
+                        fingerprint: STUDIO_FP.to_owned(),
+                        remote_name: "Studio".to_owned(),
+                        age_ms: 800,
+                        expires_in_ms: 29_200,
+                    }],
+                }],
+            })),
+            Vec::new(),
+        );
+        let mut initial_primary =
+            PathInstance::new("path-direct-steady", ServingPathKind::DirectQuic);
+        initial_primary.last_response_age_ms = Some(500);
+        initial_primary.tailscale_match = Some(TailscaleAddressMatch {
+            sample_age_ms: 2_000,
+            relay_local_leg_only: false,
+            attribution: TailscaleAttribution::LikelyViaTailscale,
+            route_kind: TailscaleRouteKind::DirectPeer,
+            peer_carrier: TailscalePeerCarrier::Direct,
+            derp_also_present: true,
+        });
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 50,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-ts-likely".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(initial_primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            tailscale_status: TailscaleStatusStanding::Available,
+            tailscale_sample_age_ms: Some(2_000),
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+
+    let studio_pos_before = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .graph
+        .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP))
+        .expect("studio node present");
+    let selection_before = rt
+        .state
+        .network_map
+        .window(&MapTarget::InPlace)
+        .unwrap()
+        .selection
+        .clone();
+
+    // Transition Tailscale peer from Direct (UDP) -> DERP while Shaman stays Direct · QUIC.
+    rt.update(|w, _| {
+        let mut derp_primary = PathInstance::new("path-direct-steady", ServingPathKind::DirectQuic);
+        derp_primary.last_response_age_ms = Some(600);
+        derp_primary.tailscale_match = Some(TailscaleAddressMatch {
+            sample_age_ms: 3_000,
+            relay_local_leg_only: false,
+            attribution: TailscaleAttribution::LikelyViaTailscale,
+            route_kind: TailscaleRouteKind::DirectPeer,
+            peer_carrier: TailscalePeerCarrier::Derp,
+            derp_also_present: false,
+        });
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 51,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-ts-likely".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(derp_primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            tailscale_status: TailscaleStatusStanding::Available,
+            tailscale_sample_age_ms: Some(3_000),
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Graph invariants: no Shaman relay node, node position & selection preserved,
+    // edge label and accessibility label stay Direct · QUIC · Likely via Tailscale · No backup.
+    let after_derp_snap = rt.state.network_map.snapshot().clone();
+    let win = rt.state.network_map.window(&MapTarget::InPlace).unwrap();
+    assert!(
+        win.graph
+            .world_position(&rune_kit::GraphNodeId::from(
+                crate::network_map::model::RELAY_NODE_ID
+            ))
+            .is_none(),
+        "Tailscale DERP transition must not add a Shaman relay node"
+    );
+    assert_eq!(
+        win.graph
+            .world_position(&rune_kit::GraphNodeId::from(STUDIO_FP))
+            .unwrap(),
+        studio_pos_before,
+        "Tailscale DERP transition must preserve node positions"
+    );
+    assert_eq!(
+        win.selection, selection_before,
+        "Tailscale DERP transition must preserve selection"
+    );
+    let studio_node = after_derp_snap.machine(STUDIO_FP).unwrap();
+    let edge_label = crate::network_map::model::connection_edge_label(
+        &studio_node.outgoing[0].connections[0],
+        false,
+    );
+    assert!(
+        edge_label.contains("Direct · QUIC")
+            && edge_label.contains("Likely via Tailscale")
+            && edge_label.contains("No backup")
+            && !edge_label.contains("Relay")
+            && !edge_label.contains("DERP")
+            && !edge_label.contains("Backup ready")
+            && !edge_label.contains("Handoff"),
+        "graph edge label must stay Direct · QUIC with no false relay/backup/handoff: {edge_label}"
+    );
+
+    // Accessibility label on list view: switch to List and verify no false relay/backup/handoff.
+    rt.update(|w, _| {
+        if let Some(map) = w.network_map.window_mut(&MapTarget::InPlace) {
+            map.presentation = MapPresentation::List;
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let conn_row_key = view::list_connection_key("conn-out-ts-likely");
+    let conn_row_text = collect_all_text(&rt, &conn_row_key);
+    assert!(
+        conn_row_text.contains("Direct · QUIC")
+            && conn_row_text.contains("Likely via Tailscale")
+            && conn_row_text.contains("No backup")
+            && !conn_row_text.contains("Relay")
+            && !conn_row_text.contains("DERP")
+            && !conn_row_text.contains("Backup ready")
+            && !conn_row_text.contains("Handoff"),
+        "list connection row must stay Direct · QUIC with no false relay/backup/handoff: {conn_row_text}"
+    );
+    let conn_row = element(&rt, &conn_row_key);
+    let a11y = conn_row.label.as_deref().unwrap_or("");
+    assert!(
+        !a11y.contains("Relay") && !a11y.contains("Backup ready") && !a11y.contains("Handoff"),
+        "accessibility label must not report false Shaman relay/backup/handoff: {a11y}"
+    );
+
+    // History invariant: zero false Shaman transitions recorded on the pairing.
+    assert!(
+        studio_node.outgoing[0].history.is_empty(),
+        "Tailscale DERP transition must record zero false Shaman history transitions"
+    );
+
+    // 5. Tailscale status failure (`Stale`) clears derived Tailscale labels while
+    //    keeping the independent local discovery group and live Shaman connection valid.
+    rt.update(|w, _| {
+        let mut steady_primary =
+            PathInstance::new("path-direct-steady", ServingPathKind::DirectQuic);
+        steady_primary.last_response_age_ms = Some(700);
+        steady_primary.tailscale_match = None;
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            server_epoch: 1,
+            revision: 52,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-ts-likely".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(steady_primary),
+                backups: Vec::new(),
+                backup_evidence: BackupEvidence::Complete,
+                work_state: ConnectionWorkState::CarryingWork,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            tailscale_status: TailscaleStatusStanding::Stale,
+            tailscale_sample_age_ms: None,
+            ..Default::default()
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let after_fail_snap = rt.state.network_map.snapshot();
+    assert_eq!(
+        after_fail_snap.tailscale_status,
+        TailscaleStatusStanding::Stale
+    );
+    assert_eq!(
+        after_fail_snap.discovery_groups.len(),
+        1,
+        "independent local discovery group must remain valid through Tailscale status failure"
+    );
+    assert_eq!(
+        after_fail_snap.discovery_groups[0].display_label,
+        "StudioNet"
+    );
+    assert!(
+        after_fail_snap.machine(STUDIO_FP).unwrap().has_active(),
+        "live Shaman connection must remain active through Tailscale status failure"
     );
 }
 

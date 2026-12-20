@@ -113,9 +113,10 @@ pub use connectivity::{
     MIN_ELIGIBLE_LOSS_PACKETS, MissingConnectionEvidence, PathInstance, PathLatencyReading,
     PathLossReading, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
     RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
-    SubscriptionKind, TailscaleAddressMatch, TailscaleStatusStanding, TrafficRateReading,
-    TrafficRateSampler, TransportByteCounters, UDP_DID_NOT_ANSWER, UdpBindStatus,
-    classify_subscription_path, format_bytes_per_sec, format_check_age, format_elapsed_age,
+    SubscriptionKind, TailscaleAddressMatch, TailscaleAttribution, TailscalePeerCarrier,
+    TailscaleRouteKind, TailscaleStatusStanding, TrafficRateReading, TrafficRateSampler,
+    TransportByteCounters, UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path,
+    format_bytes_per_sec, format_check_age, format_elapsed_age,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,

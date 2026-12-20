@@ -841,6 +841,17 @@ impl Connection {
             .map(|p| p.remote())
     }
 
+    /// Returns the actual live local `IpAddr` for `path_id`, if active and
+    /// reported by the transport (`#1289`).
+    pub fn path_local_ip(&self, path_id: PathId) -> Option<IpAddr> {
+        self.0
+            .lock_without_waking("path_local_ip")
+            .inner
+            .network_path(path_id)
+            .ok()
+            .and_then(|p| p.local_ip())
+    }
+
     /// Resets displayable RTT sample state and the rolling 30-second sending
     /// loss window for `path_id` (e.g. on relay carrier change; `#1252`, `#1282`).
     pub fn reset_path_measurements(&self, path_id: PathId) {

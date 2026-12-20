@@ -165,8 +165,14 @@ pub(crate) const MAP_CONNECTION_PERF_TOGGLE_KEY: &str = "network-map-connection-
 pub(crate) const MAP_CONNECTION_TRAFFIC_KEY: &str = "network-map-connection-traffic";
 pub(crate) const MAP_CONNECTION_LOSS_KEY: &str = "network-map-connection-loss";
 pub(crate) const MAP_CONNECTION_TAILSCALE_KEY: &str = "network-map-connection-tailscale";
+pub(crate) const MAP_CONNECTION_TAILSCALE_ROUTE_KEY: &str =
+    "network-map-connection-tailscale-route";
+pub(crate) const MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY: &str =
+    "network-map-connection-tailscale-peer-status";
 pub(crate) const MAP_CONNECTION_TAILSCALE_DETAIL_KEY: &str =
     "network-map-connection-tailscale-detail";
+pub(crate) const MAP_CONNECTION_TAILSCALE_PEER_DETAIL_KEY: &str =
+    "network-map-connection-tailscale-peer-detail";
 
 pub(crate) fn connection_backup_key(path_id: &str) -> String {
     format!("network-map-connection-backup-{path_id}")
@@ -2863,15 +2869,28 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 if let Some(primary) = &conn.primary
                     && let Some(ts_match) = &primary.tailscale_match
                 {
+                    panel = panel.child(section_label("Tailscale", kit)).child(
+                        inspector_row("Tailscale", ts_match.badge_label(), kit)
+                            .key(MAP_CONNECTION_TAILSCALE_KEY),
+                    );
+                    if let Some(route_label) = ts_match.route_label() {
+                        panel = panel.child(
+                            inspector_row("Tailscale route", route_label, kit)
+                                .key(MAP_CONNECTION_TAILSCALE_ROUTE_KEY),
+                        );
+                    }
                     panel = panel
-                        .child(section_label("Tailscale", kit))
                         .child(
-                            inspector_row("Tailscale", ts_match.badge_label(), kit)
-                                .key(MAP_CONNECTION_TAILSCALE_KEY),
+                            inspector_row("Tailscale peer", ts_match.peer_status_label(), kit)
+                                .key(MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY),
                         )
                         .child(
                             muted_note(&ts_match.inspector_summary(), kit)
                                 .key(MAP_CONNECTION_TAILSCALE_DETAIL_KEY),
+                        )
+                        .child(
+                            muted_note(&ts_match.peer_status_summary(), kit)
+                                .key(MAP_CONNECTION_TAILSCALE_PEER_DETAIL_KEY),
                         );
                 } else if let Some(detail) = snapshot.tailscale_status.detail_words() {
                     panel = panel

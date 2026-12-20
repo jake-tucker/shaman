@@ -480,6 +480,31 @@ impl CustomCarrier for DirectH3Carrier {
         Some(remote)
     }
 
+    fn primary_local_addr(&self) -> Option<std::net::SocketAddr> {
+        if self.is_closed() {
+            return None;
+        }
+        let path_id = if let Some(paths) = self.conn.paths() {
+            paths.handle.observed.borrow().primary_path_id?
+        } else {
+            noq::PathId::ZERO
+        };
+        let local_ip = self.conn.quic_connection().path_local_ip(path_id)?;
+        if local_ip.is_unspecified() {
+            return None;
+        }
+        if let Some(paths) = self.conn.paths() {
+            let snap = paths.handle.observed_paths.borrow().clone();
+            if let Some((_, owner)) = snap.primary
+                && owner.is_relay()
+                && local_ip.is_loopback()
+            {
+                return None;
+            }
+        }
+        Some(std::net::SocketAddr::new(local_ip, 0))
+    }
+
     fn reset_measurements(&self) {
         self.conn.quic_connection().reset_all_path_measurements();
     }

@@ -18,7 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -26,19 +26,25 @@ use std::{
 };
 
 use ring::digest::{Context as Sha256Context, SHA256};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use tokio::sync::watch;
 
 use crate::protocol::{
     DEFAULT_TAILSCALE_SAMPLE_TTL, LiveConnectionWithSocket, ServingPathKind, TailscaleAddressMatch,
-    TailscaleStatusStanding,
+    TailscaleAttribution, TailscalePeerCarrier, TailscaleRouteKind, TailscaleStatusStanding,
 };
 
 /// Default timeout for a single passive `tailscale status --json` invocation.
 pub const DEFAULT_TAILSCALE_CLI_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default timeout for a single passive OS route lookup (`#1289`).
+pub const DEFAULT_TAILSCALE_ROUTE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Maximum bytes accepted from `tailscale status --json` stdout (2 MiB).
 pub const MAX_TAILSCALE_STATUS_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum bytes accepted from a passive OS route lookup (64 KiB).
+pub const MAX_TAILSCALE_ROUTE_BYTES: usize = 64 * 1024;
 
 /// Failure classification from reading local Tailscale status.
 /// Never carries raw stderr, hostnames, IPs, or user/profile strings.
@@ -277,6 +283,321 @@ fn classify_cli_stderr(stderr: &str) -> TailscaleStatusReadError {
     }
 }
 
+/// Result of passively inspecting the local OS routing table and tunnel
+/// interfaces for a live socket destination (`#1289`).
+///
+/// Strictly read-only, bounded, and free of interface names, IP addresses, or
+/// raw OS error strings in any persisted or exported state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalRouteCorroboration {
+    /// Local OS route for `remote_ip` resolves to the same local network
+    /// interface that currently owns one of `Self.TailscaleIPs`.
+    MatchesTailscaleTunnel,
+    /// Local OS route for `remote_ip` resolves to a different (non-Tailscale)
+    /// interface (e.g. a physical LAN interface or another gateway).
+    ConflictsWithTailscaleTunnel,
+    /// Route or tunnel interface could not be determined passively.
+    Unavailable,
+}
+
+/// Asynchronous provider for passive local OS tunnel/route corroboration
+/// (`#1289`). Production uses [`SystemTailscaleRouteInspector`]; tests inject
+/// a deterministic stand-in via `ServerTimings`.
+pub trait TailscaleRouteInspector: Send + Sync {
+    fn inspect_route(
+        &self,
+        remote_ip: IpAddr,
+        self_tailscale_ips: &[IpAddr],
+    ) -> Pin<Box<dyn Future<Output = LocalRouteCorroboration> + Send + '_>>;
+}
+
+/// Platform-native passive local tunnel/route inspector (`#1289`).
+/// Uses `if_addrs::get_if_addrs()` to identify the interface(s) currently
+/// owning `Self.TailscaleIPs` (never guessing from interface names alone) and
+/// runs a bounded read-only OS route query under existing user permissions.
+#[derive(Clone, Debug)]
+pub struct SystemTailscaleRouteInspector {
+    timeout: Duration,
+    max_bytes: usize,
+}
+
+impl Default for SystemTailscaleRouteInspector {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TAILSCALE_ROUTE_TIMEOUT,
+            max_bytes: MAX_TAILSCALE_ROUTE_BYTES,
+        }
+    }
+}
+
+impl SystemTailscaleRouteInspector {
+    pub fn new(timeout: Duration, max_bytes: usize) -> Self {
+        Self { timeout, max_bytes }
+    }
+}
+
+impl TailscaleRouteInspector for SystemTailscaleRouteInspector {
+    fn inspect_route(
+        &self,
+        remote_ip: IpAddr,
+        self_tailscale_ips: &[IpAddr],
+    ) -> Pin<Box<dyn Future<Output = LocalRouteCorroboration> + Send + '_>> {
+        let timeout = self.timeout;
+        let max_bytes = self.max_bytes;
+        let self_ips: HashSet<IpAddr> = self_tailscale_ips
+            .iter()
+            .copied()
+            .map(normalize_ip)
+            .collect();
+        let target = normalize_ip(remote_ip);
+        Box::pin(async move {
+            if self_ips.is_empty() {
+                return LocalRouteCorroboration::Unavailable;
+            }
+            let Ok(ifaces) = if_addrs::get_if_addrs() else {
+                return LocalRouteCorroboration::Unavailable;
+            };
+            let tailscale_ifaces: HashSet<String> = ifaces
+                .into_iter()
+                .filter(|iface| self_ips.contains(&normalize_ip(iface.ip())))
+                .map(|iface| iface.name)
+                .collect();
+            if tailscale_ifaces.is_empty() {
+                // No local OS interface owns Self.TailscaleIPs (e.g. different
+                // Linux network namespace or userspace networking mode).
+                return LocalRouteCorroboration::Unavailable;
+            }
+            inspect_os_route(target, &self_ips, &tailscale_ifaces, timeout, max_bytes).await
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn inspect_os_route(
+    remote_ip: IpAddr,
+    _self_ips: &HashSet<IpAddr>,
+    tailscale_ifaces: &HashSet<String>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> LocalRouteCorroboration {
+    let ip_str = remote_ip.to_string();
+    let args: Vec<&str> = match remote_ip {
+        IpAddr::V4(_) => vec!["-n", "get", &ip_str],
+        IpAddr::V6(_) => vec!["-n", "get", "-inet6", &ip_str],
+    };
+    let Some(stdout) = run_bounded_command(
+        std::path::Path::new("/sbin/route"),
+        &args,
+        timeout,
+        max_bytes,
+    )
+    .await
+    else {
+        return LocalRouteCorroboration::Unavailable;
+    };
+    match parse_macos_route_interface(&stdout) {
+        Some(iface) if tailscale_ifaces.contains(iface) => {
+            LocalRouteCorroboration::MatchesTailscaleTunnel
+        }
+        Some(_) => LocalRouteCorroboration::ConflictsWithTailscaleTunnel,
+        None => LocalRouteCorroboration::Unavailable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn inspect_os_route(
+    remote_ip: IpAddr,
+    _self_ips: &HashSet<IpAddr>,
+    tailscale_ifaces: &HashSet<String>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> LocalRouteCorroboration {
+    let Some(ip_bin) = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| is_executable_file(p))
+    else {
+        return LocalRouteCorroboration::Unavailable;
+    };
+    let ip_str = remote_ip.to_string();
+    let args = ["-o", "route", "get", &ip_str];
+    let Some(stdout) = run_bounded_command(&ip_bin, &args, timeout, max_bytes).await else {
+        return LocalRouteCorroboration::Unavailable;
+    };
+    match parse_linux_route_interface(&stdout) {
+        Some(iface) if tailscale_ifaces.contains(iface) => {
+            LocalRouteCorroboration::MatchesTailscaleTunnel
+        }
+        Some(_) => LocalRouteCorroboration::ConflictsWithTailscaleTunnel,
+        None => LocalRouteCorroboration::Unavailable,
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn inspect_os_route(
+    remote_ip: IpAddr,
+    self_ips: &HashSet<IpAddr>,
+    _tailscale_ifaces: &HashSet<String>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> LocalRouteCorroboration {
+    let Some(route_bin) = std::env::var_os("SystemRoot").map(|root| {
+        let mut p = PathBuf::from(root);
+        p.push("System32");
+        p.push("route.exe");
+        p
+    }) else {
+        return LocalRouteCorroboration::Unavailable;
+    };
+    if !is_executable_file(&route_bin) {
+        return LocalRouteCorroboration::Unavailable;
+    }
+    let args: [&str; 2] = match remote_ip {
+        IpAddr::V4(_) => ["print", "-4"],
+        IpAddr::V6(_) => return LocalRouteCorroboration::Unavailable,
+    };
+    let Some(stdout) = run_bounded_command(&route_bin, &args, timeout, max_bytes).await else {
+        return LocalRouteCorroboration::Unavailable;
+    };
+    match parse_windows_v4_route_interface(&stdout, remote_ip) {
+        Some(iface_ip) if self_ips.contains(&normalize_ip(iface_ip)) => {
+            LocalRouteCorroboration::MatchesTailscaleTunnel
+        }
+        Some(_) => LocalRouteCorroboration::ConflictsWithTailscaleTunnel,
+        None => LocalRouteCorroboration::Unavailable,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+async fn inspect_os_route(
+    _remote_ip: IpAddr,
+    _self_ips: &HashSet<IpAddr>,
+    _tailscale_ifaces: &HashSet<String>,
+    _timeout: Duration,
+    _max_bytes: usize,
+) -> LocalRouteCorroboration {
+    LocalRouteCorroboration::Unavailable
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+async fn run_bounded_command(
+    exe: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let read_fut = async {
+        let cap = max_bytes.saturating_add(1) as u64;
+        let mut reader = stdout.take(cap);
+        let mut buf = Vec::new();
+        let (read_res, status_res) = tokio::join!(reader.read_to_end(&mut buf), child.wait());
+        read_res.ok()?;
+        let status = status_res.ok()?;
+        if !status.success() || buf.len() > max_bytes {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    };
+    match tokio::time::timeout(timeout, read_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            None
+        }
+    }
+}
+
+/// Parses the egress interface name from macOS `route -n get <ip>` output.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_route_interface(stdout: &str) -> Option<&str> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("interface:") {
+            let iface = rest.trim();
+            if !iface.is_empty() {
+                return Some(iface);
+            }
+        }
+    }
+    None
+}
+
+/// Parses the egress interface name from Linux `ip -o route get <ip>` output.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_route_interface(stdout: &str) -> Option<&str> {
+    let mut tokens = stdout.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "dev" {
+            return tokens.next().filter(|iface| !iface.is_empty());
+        }
+    }
+    None
+}
+
+/// Parses the longest-prefix matching route's `Interface` IPv4 address from
+/// Windows `route print -4` output (`Network Destination | Netmask | Gateway |
+/// Interface | Metric`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_v4_route_interface(stdout: &str, remote_ip: IpAddr) -> Option<IpAddr> {
+    let IpAddr::V4(target) = normalize_ip(remote_ip) else {
+        return None;
+    };
+    let target_u32 = u32::from(target);
+    let mut best: Option<(u32, u32, IpAddr)> = None;
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(dest) = cols[0].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(mask) = cols[1].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(iface_ip) = cols[3].parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(metric) = cols[4].parse::<u32>() else {
+            continue;
+        };
+        let mask_u32 = u32::from(mask);
+        let dest_u32 = u32::from(dest);
+        if (target_u32 & mask_u32) != (dest_u32 & mask_u32) {
+            continue;
+        }
+        let prefix_bits = mask_u32.count_ones();
+        let replace = match best {
+            None => true,
+            Some((best_bits, best_metric, _)) => {
+                prefix_bits > best_bits || (prefix_bits == best_bits && metric < best_metric)
+            }
+        };
+        if replace {
+            best = Some((prefix_bits, metric, IpAddr::V4(iface_ip)));
+        }
+    }
+    best.map(|(_, _, ip)| ip)
+}
+
 /// Normalizes an IP address, unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to
 /// its canonical IPv4 form as Shaman already does for direct addresses.
 pub fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -290,18 +611,129 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IpCidr {
+    V4 { network: u32, prefix_len: u8 },
+    V6 { network: u128, prefix_len: u8 },
+}
+
+impl IpCidr {
+    fn parse(raw: &str) -> Option<Self> {
+        let (addr_str, len_str) = raw.trim().split_once('/')?;
+        let ip = normalize_ip(addr_str.parse::<IpAddr>().ok()?);
+        let prefix_len: u8 = len_str.parse().ok()?;
+        match ip {
+            IpAddr::V4(v4) if prefix_len <= 32 => {
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                Some(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) if prefix_len <= 128 => {
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix_len)
+                };
+                Some(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix_len,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn is_default_route(&self) -> bool {
+        self.prefix_len() == 0
+    }
+
+    fn prefix_len(&self) -> u8 {
+        match *self {
+            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => prefix_len,
+        }
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, normalize_ip(ip)) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V4(v4),
+            ) => {
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix_len)
+                };
+                (u32::from(v4) & mask) == network
+            }
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => {
+                let mask = if prefix_len == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix_len)
+                };
+                (u128::from(v6) & mask) == network
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PeerCarrierInfo {
+    carrier: TailscalePeerCarrier,
+    derp_also_present: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MatchedPeerEvidence {
+    route_kind: TailscaleRouteKind,
+    peer_carrier: TailscalePeerCarrier,
+    derp_also_present: bool,
+    route_corroboration: LocalRouteCorroboration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MatchCardinality {
-    Unique,
+    Unique(PeerCarrierInfo),
     Ambiguous,
 }
 
 #[derive(Debug)]
 struct ParsedTailscaleSnapshot {
     profile_hash: [u8; 32],
-    /// Unique peer IPs that matched a current live connection socket at ingest
-    /// time. Unrelated tailnet peer IPs are discarded immediately and never
-    /// retained in memory (`#1288`).
-    matched_ips: HashSet<IpAddr>,
+    self_ips: HashSet<IpAddr>,
+    self_ips_vec: Vec<IpAddr>,
+    /// Live socket IPs that matched a unique Tailscale direct peer, most-
+    /// specific `PrimaryRoutes` subnet router, or unique selected `ExitNode`
+    /// at ingest time. Unrelated tailnet peer IPs and inventory are discarded
+    /// immediately and never retained in memory (`#1288`, `#1289`).
+    matched_peers: HashMap<IpAddr, MatchedPeerEvidence>,
+}
+
+/// Custom deserializer that distinguishes an absent JSON key (`None`) from a
+/// present key with `null` or string value (`Some(Option<String>)`).
+fn deserialize_present_opt_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -330,14 +762,97 @@ struct RawNode {
     public_key: Option<String>,
     #[serde(rename = "TailscaleIPs", default)]
     tailscale_ips: Option<Vec<String>>,
+    #[serde(rename = "PrimaryRoutes", default)]
+    primary_routes: Option<Vec<String>>,
+    #[serde(rename = "ExitNode", default)]
+    exit_node: Option<bool>,
+    #[serde(rename = "Active", default)]
+    active: Option<bool>,
+    #[serde(rename = "Online", default)]
+    online: Option<bool>,
+    #[serde(rename = "CurAddr", default)]
+    cur_addr: Option<String>,
+    #[serde(rename = "Relay", default)]
+    relay: Option<String>,
+    #[serde(
+        rename = "PeerRelay",
+        default,
+        deserialize_with = "deserialize_present_opt_string"
+    )]
+    peer_relay: Option<Option<String>>,
+}
+
+/// Classifies a matched Tailscale peer's fresh active carrier status (`#1289`,
+/// `#1245`, `#1247`).
+///
+/// Rules:
+/// - Idle (`Active != Some(true)`) or offline (`Online == Some(false)`) peers
+///   NEVER infer a current carrier from `Relay`, `CurAddr`, or `PeerRelay`.
+/// - Contradictory `CurAddr` AND `PeerRelay` -> `Unknown`.
+/// - Active with `CurAddr` (and empty `PeerRelay`) -> `Direct`, with
+///   `derp_also_present = true` when `Relay` is simultaneously populated.
+/// - Active with `PeerRelay` (and empty `CurAddr`) -> `PeerRelay`.
+/// - Active with empty `CurAddr`, explicitly present empty `PeerRelay`, and
+///   non-empty `Relay` -> `Derp`. Never defaults a missing `PeerRelay` field
+///   to evidence for DERP.
+fn classify_peer_carrier(node: &RawNode) -> PeerCarrierInfo {
+    if node.active != Some(true) || node.online == Some(false) {
+        return PeerCarrierInfo {
+            carrier: TailscalePeerCarrier::Unknown,
+            derp_also_present: false,
+        };
+    }
+    let has_cur_addr = node
+        .cur_addr
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_relay = node.relay.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let peer_relay_field_present = node.peer_relay.is_some();
+    let has_peer_relay = node
+        .peer_relay
+        .as_ref()
+        .and_then(|opt| opt.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if has_cur_addr && has_peer_relay {
+        // Contradictory direct and peer relay observation -> leave unknown.
+        return PeerCarrierInfo {
+            carrier: TailscalePeerCarrier::Unknown,
+            derp_also_present: false,
+        };
+    }
+    if has_cur_addr {
+        return PeerCarrierInfo {
+            carrier: TailscalePeerCarrier::Direct,
+            derp_also_present: has_relay,
+        };
+    }
+    if has_peer_relay {
+        return PeerCarrierInfo {
+            carrier: TailscalePeerCarrier::PeerRelay,
+            derp_also_present: false,
+        };
+    }
+    if has_relay && peer_relay_field_present {
+        return PeerCarrierInfo {
+            carrier: TailscalePeerCarrier::Derp,
+            derp_also_present: false,
+        };
+    }
+    PeerCarrierInfo {
+        carrier: TailscalePeerCarrier::Unknown,
+        derp_also_present: false,
+    }
 }
 
 /// Parses `tailscale status --json` against the current live socket IP set and
 /// immediately discards all raw peer inventory, names, hostnames, users, keys,
-/// profile strings, and unrelated peer IPs (`#1288`).
+/// endpoints, DERP region codes, CIDRs, profile strings, and unrelated peer
+/// IPs (`#1288`, `#1289`).
 ///
 /// Ambiguity is still checked across the entire peer table and `Self` so two
-/// peers sharing an IP never falsely match.
+/// peers sharing an IP, tying on a subnet prefix, or both marked as exit node
+/// never falsely match.
 fn parse_tailscale_status_json(
     raw_json: &str,
     live_socket_ips: &HashSet<IpAddr>,
@@ -350,7 +865,7 @@ fn parse_tailscale_status_json(
         Some(_) | None => return Err(TailscaleStatusReadError::Absent),
     }
 
-    let mut self_ips: Vec<IpAddr> = parsed
+    let mut self_ips_vec: Vec<IpAddr> = parsed
         .self_node
         .as_ref()
         .and_then(|s| s.tailscale_ips.as_ref())
@@ -358,9 +873,9 @@ fn parse_tailscale_status_json(
         .flatten()
         .filter_map(|raw| raw.parse::<IpAddr>().ok().map(normalize_ip))
         .collect();
-    self_ips.sort();
-    self_ips.dedup();
-    let self_ip_set: HashSet<IpAddr> = self_ips.iter().copied().collect();
+    self_ips_vec.sort();
+    self_ips_vec.dedup();
+    let self_ips: HashSet<IpAddr> = self_ips_vec.iter().copied().collect();
 
     // Compute an opaque profile fingerprint so profile switches invalidate
     // earlier matches without retaining any profile or tailnet name in memory.
@@ -385,7 +900,7 @@ fn parse_tailscale_status_json(
         hasher.update(pk.as_bytes());
     }
     hasher.update(&[0]);
-    for ip in &self_ips {
+    for ip in &self_ips_vec {
         hasher.update(ip.to_string().as_bytes());
         hasher.update(&[0]);
     }
@@ -394,8 +909,13 @@ fn parse_tailscale_status_json(
     profile_hash.copy_from_slice(digest.as_ref());
 
     let mut peer_ips: HashMap<IpAddr, MatchCardinality> = HashMap::new();
+    let mut subnet_routes: Vec<(IpCidr, PeerCarrierInfo)> = Vec::new();
+    let mut selected_exit_node: Option<MatchCardinality> = None;
+
     if let Some(peers) = parsed.peers {
         for (_key, peer) in peers {
+            let carrier_info = classify_peer_carrier(&peer);
+
             let mut this_peer_ips = HashSet::new();
             for raw in peer.tailscale_ips.into_iter().flatten() {
                 if let Ok(ip) = raw.parse::<IpAddr>() {
@@ -403,35 +923,131 @@ fn parse_tailscale_status_json(
                 }
             }
             for ip in this_peer_ips {
-                if self_ip_set.contains(&ip) {
+                if self_ips.contains(&ip) {
                     peer_ips.insert(ip, MatchCardinality::Ambiguous);
                 } else {
                     peer_ips
                         .entry(ip)
                         .and_modify(|c| *c = MatchCardinality::Ambiguous)
-                        .or_insert(MatchCardinality::Unique);
+                        .or_insert(MatchCardinality::Unique(carrier_info));
                 }
+            }
+
+            // Supported subnet routes: PrimaryRoutes only (never merely
+            // advertised AllowedIPs), skipping 0.0.0.0/0 and ::/0 which are
+            // handled via ExitNode selection alone.
+            for raw_cidr in peer.primary_routes.into_iter().flatten() {
+                if let Some(cidr) = IpCidr::parse(&raw_cidr)
+                    && !cidr.is_default_route()
+                {
+                    subnet_routes.push((cidr, carrier_info));
+                }
+            }
+
+            // Selected exit node: ExitNode == true only (ExitNodeOption alone
+            // is an offer and is never sufficient).
+            if peer.exit_node == Some(true) {
+                selected_exit_node = match selected_exit_node {
+                    None => Some(MatchCardinality::Unique(carrier_info)),
+                    Some(_) => Some(MatchCardinality::Ambiguous),
+                };
             }
         }
     }
 
-    let matched_ips: HashSet<IpAddr> = peer_ips
-        .into_iter()
-        .filter_map(|(ip, card)| {
-            (card == MatchCardinality::Unique && live_socket_ips.contains(&ip)).then_some(ip)
-        })
-        .collect();
+    let mut matched_peers: HashMap<IpAddr, MatchedPeerEvidence> = HashMap::new();
+    for &live_ip in live_socket_ips {
+        let ip = normalize_ip(live_ip);
+        if self_ips.contains(&ip) || ip.is_unspecified() {
+            continue;
+        }
+        // 1. Direct peer TailscaleIPs match (highest priority).
+        if let Some(card) = peer_ips.get(&ip) {
+            if let MatchCardinality::Unique(info) = card {
+                matched_peers.insert(
+                    ip,
+                    MatchedPeerEvidence {
+                        route_kind: TailscaleRouteKind::DirectPeer,
+                        peer_carrier: info.carrier,
+                        derp_also_present: info.derp_also_present,
+                        route_corroboration: LocalRouteCorroboration::Unavailable,
+                    },
+                );
+            }
+            // If Ambiguous, suppress completely (do not fall through to subnet/exit).
+            continue;
+        }
+
+        if ip.is_loopback() {
+            continue;
+        }
+
+        // 2. Most-specific PrimaryRoutes subnet router match.
+        let mut best_prefix: Option<u8> = None;
+        let mut best_router: Option<MatchCardinality> = None;
+        for (cidr, info) in &subnet_routes {
+            if !cidr.contains(ip) {
+                continue;
+            }
+            let len = cidr.prefix_len();
+            match best_prefix {
+                None => {
+                    best_prefix = Some(len);
+                    best_router = Some(MatchCardinality::Unique(*info));
+                }
+                Some(prev) if len > prev => {
+                    best_prefix = Some(len);
+                    best_router = Some(MatchCardinality::Unique(*info));
+                }
+                Some(prev) if len == prev => {
+                    best_router = Some(MatchCardinality::Ambiguous);
+                }
+                _ => {}
+            }
+        }
+        if let Some(card) = best_router {
+            if let MatchCardinality::Unique(info) = card {
+                matched_peers.insert(
+                    ip,
+                    MatchedPeerEvidence {
+                        route_kind: TailscaleRouteKind::SubnetRouter,
+                        peer_carrier: info.carrier,
+                        derp_also_present: info.derp_also_present,
+                        route_corroboration: LocalRouteCorroboration::Unavailable,
+                    },
+                );
+            }
+            continue;
+        }
+
+        // 3. Unique selected exit node candidate (still requires local socket
+        //    + OS tunnel route corroboration before any claim is emitted).
+        if let Some(MatchCardinality::Unique(info)) = selected_exit_node {
+            matched_peers.insert(
+                ip,
+                MatchedPeerEvidence {
+                    route_kind: TailscaleRouteKind::ExitNode,
+                    peer_carrier: info.carrier,
+                    derp_also_present: info.derp_also_present,
+                    route_corroboration: LocalRouteCorroboration::Unavailable,
+                },
+            );
+        }
+    }
 
     Ok(ParsedTailscaleSnapshot {
         profile_hash,
-        matched_ips,
+        self_ips,
+        self_ips_vec,
+        matched_peers,
     })
 }
 
 struct AcceptedSample {
     fetched_at: Instant,
     profile_hash: [u8; 32],
-    matched_ips: HashSet<IpAddr>,
+    self_ips: HashSet<IpAddr>,
+    matched_peers: HashMap<IpAddr, MatchedPeerEvidence>,
 }
 
 struct ObserverState {
@@ -570,10 +1186,38 @@ impl TailscaleObserver {
         result: Result<String, TailscaleStatusReadError>,
         live_socket_ips: &HashSet<IpAddr>,
     ) -> bool {
-        let now = (self.clock)();
+        self.finish_refresh_with_routes(token, result, live_socket_ips, &HashMap::new())
+    }
+
+    /// Like [`Self::finish_refresh`], also applying passive OS tunnel/route
+    /// corroboration results for the matched live socket IPs (`#1289`).
+    pub fn finish_refresh_with_routes(
+        &self,
+        token: u64,
+        result: Result<String, TailscaleStatusReadError>,
+        live_socket_ips: &HashSet<IpAddr>,
+        route_corroborations: &HashMap<IpAddr, LocalRouteCorroboration>,
+    ) -> bool {
         let normalized_live: HashSet<IpAddr> =
             live_socket_ips.iter().copied().map(normalize_ip).collect();
-        let parsed = result.and_then(|json| parse_tailscale_status_json(&json, &normalized_live));
+        let parsed = result.and_then(|json| {
+            let mut snap = parse_tailscale_status_json(&json, &normalized_live)?;
+            for (ip, evidence) in &mut snap.matched_peers {
+                if let Some(&corrob) = route_corroborations.get(ip) {
+                    evidence.route_corroboration = corrob;
+                }
+            }
+            Ok(snap)
+        });
+        self.finish_refresh_parsed(token, parsed)
+    }
+
+    fn finish_refresh_parsed(
+        &self,
+        token: u64,
+        parsed: Result<ParsedTailscaleSnapshot, TailscaleStatusReadError>,
+    ) -> bool {
+        let now = (self.clock)();
         let changed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.enabled || state.generation != token {
@@ -583,15 +1227,16 @@ impl TailscaleObserver {
                 Ok(snapshot) => {
                     let prev_standing = state.standing;
                     let prev_hash = state.sample.as_ref().map(|s| s.profile_hash);
-                    let prev_ips = state.sample.as_ref().map(|s| &s.matched_ips);
+                    let prev_peers = state.sample.as_ref().map(|s| &s.matched_peers);
                     let content_changed = prev_standing != TailscaleStatusStanding::Available
                         || prev_hash != Some(snapshot.profile_hash)
-                        || prev_ips != Some(&snapshot.matched_ips);
+                        || prev_peers != Some(&snapshot.matched_peers);
                     state.standing = TailscaleStatusStanding::Available;
                     state.sample = Some(AcceptedSample {
                         fetched_at: now,
                         profile_hash: snapshot.profile_hash,
-                        matched_ips: snapshot.matched_ips,
+                        self_ips: snapshot.self_ips,
+                        matched_peers: snapshot.matched_peers,
                     });
                     content_changed
                 }
@@ -633,17 +1278,51 @@ impl TailscaleObserver {
 
     /// Runs one bounded refresh against `provider` if enabled, filtering
     /// unrelated peer IPs against `live_socket_ips` immediately upon ingest.
+    #[allow(dead_code)]
     pub async fn refresh_once(
         &self,
         provider: &dyn TailscaleStatusProvider,
+        live_socket_ips: impl Fn() -> HashSet<IpAddr>,
+    ) {
+        self.refresh_once_with_routes(provider, None, live_socket_ips)
+            .await;
+    }
+
+    /// Runs one bounded refresh against `provider` and optional passive
+    /// `route_inspector` if enabled, corroborating only matched live socket
+    /// IPs and rejecting late callbacks on generation change (`#1289`).
+    pub async fn refresh_once_with_routes(
+        &self,
+        provider: &dyn TailscaleStatusProvider,
+        route_inspector: Option<&dyn TailscaleRouteInspector>,
         live_socket_ips: impl Fn() -> HashSet<IpAddr>,
     ) {
         let Some(token) = self.begin_refresh() else {
             return;
         };
         let result = provider.read_status().await;
-        let current_live = live_socket_ips();
-        self.finish_refresh(token, result, &current_live);
+        let current_live: HashSet<IpAddr> =
+            live_socket_ips().into_iter().map(normalize_ip).collect();
+        let parsed = match result {
+            Ok(json) => match parse_tailscale_status_json(&json, &current_live) {
+                Ok(mut snap) => {
+                    if let Some(inspector) = route_inspector {
+                        let ips_to_check: Vec<IpAddr> =
+                            snap.matched_peers.keys().copied().collect();
+                        for ip in ips_to_check {
+                            let corrob = inspector.inspect_route(ip, &snap.self_ips_vec).await;
+                            if let Some(ev) = snap.matched_peers.get_mut(&ip) {
+                                ev.route_corroboration = corrob;
+                            }
+                        }
+                    }
+                    Ok(snap)
+                }
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        self.finish_refresh_parsed(token, parsed);
     }
 
     fn clear_matches(connections: &mut [LiveConnectionWithSocket]) {
@@ -654,15 +1333,23 @@ impl TailscaleObserver {
         }
     }
 
-    /// Correlates each live connection's actual current socket address against
-    /// the current fresh Tailscale status sample.
+    /// Correlates each live connection's actual current socket addresses
+    /// against the current fresh Tailscale status sample and passive tunnel/
+    /// route corroboration (`#1288`, `#1289`).
     ///
-    /// Rules enforced (`#1288`):
+    /// Rules enforced:
     /// - Opt-out (`Disabled`), absent (`Unavailable`), `Denied`, or expired
     ///   (`Stale`) samples never produce a match.
     /// - Saved addresses, interfaces, or `100.64.0.0/10` / `fd7a:115c:a1e0::/48`
     ///   prefixes alone never match; an actual live socket `SocketAddr` must
-    ///   uniquely match one peer in the current active profile.
+    ///   uniquely match one peer or supported route in the current profile.
+    /// - **Likely via Tailscale** requires BOTH a live local socket matching
+    ///   `Self.TailscaleIPs` AND corroborated OS tunnel/route evidence
+    ///   (`MatchesTailscaleTunnel`). Direct peer matches without corroboration
+    ///   remain **Address match**.
+    /// - Subnet router (`PrimaryRoutes`) and selected exit node (`ExitNode`)
+    ///   candidates are suppressed completely unless BOTH local socket and OS
+    ///   tunnel/route evidence corroborate them.
     /// - WSL and unknown paths never match.
     /// - Relay paths set `relay_local_leg_only = true` so the match applies
     ///   strictly to the observed local leg to the Shaman relay.
@@ -701,12 +1388,34 @@ impl TailscaleObserver {
                 continue;
             };
             let ip = normalize_ip(addr.ip());
-            if sample.matched_ips.contains(&ip) {
-                primary.tailscale_match = Some(TailscaleAddressMatch {
-                    sample_age_ms: age_ms,
-                    relay_local_leg_only: primary.kind.is_relay(),
-                });
-            }
+            let Some(evidence) = sample.matched_peers.get(&ip) else {
+                continue;
+            };
+            let local_matches_self = entry.local_addr.is_some_and(|local| {
+                let lip = normalize_ip(local.ip());
+                !lip.is_unspecified() && sample.self_ips.contains(&lip)
+            });
+            let tunnel_corroborated = local_matches_self
+                && evidence.route_corroboration == LocalRouteCorroboration::MatchesTailscaleTunnel;
+
+            let attribution = match (evidence.route_kind, tunnel_corroborated) {
+                (TailscaleRouteKind::DirectPeer, true) => TailscaleAttribution::LikelyViaTailscale,
+                (TailscaleRouteKind::DirectPeer, false) => TailscaleAttribution::AddressMatch,
+                (TailscaleRouteKind::SubnetRouter | TailscaleRouteKind::ExitNode, true) => {
+                    TailscaleAttribution::LikelyViaTailscale
+                }
+                (TailscaleRouteKind::SubnetRouter | TailscaleRouteKind::ExitNode, false)
+                | (TailscaleRouteKind::Unknown, _) => continue,
+            };
+
+            primary.tailscale_match = Some(TailscaleAddressMatch {
+                sample_age_ms: age_ms,
+                relay_local_leg_only: primary.kind.is_relay(),
+                attribution,
+                route_kind: evidence.route_kind,
+                peer_carrier: evidence.peer_carrier,
+                derp_also_present: evidence.derp_also_present,
+            });
         }
 
         (TailscaleStatusStanding::Available, Some(age_ms))
@@ -748,6 +1457,15 @@ mod tests {
         kind: ServingPathKind,
         remote_addr: Option<SocketAddr>,
     ) -> LiveConnectionWithSocket {
+        live_conn_with_local(id, kind, remote_addr, None)
+    }
+
+    fn live_conn_with_local(
+        id: &str,
+        kind: ServingPathKind,
+        remote_addr: Option<SocketAddr>,
+        local_addr: Option<SocketAddr>,
+    ) -> LiveConnectionWithSocket {
         LiveConnectionWithSocket {
             record: LiveConnectionRecord {
                 connection_id: id.to_owned(),
@@ -764,6 +1482,7 @@ mod tests {
                 missing_evidence: Vec::new(),
             },
             remote_addr,
+            local_addr,
         }
     }
 
@@ -847,27 +1566,27 @@ mod tests {
             let sample = state.sample.as_ref().expect("sample stored");
             assert!(
                 sample
-                    .matched_ips
-                    .contains(&"100.80.0.9".parse::<IpAddr>().unwrap())
+                    .matched_peers
+                    .contains_key(&"100.80.0.9".parse::<IpAddr>().unwrap())
             );
             assert!(
                 sample
-                    .matched_ips
-                    .contains(&"fd7a:115c:a1e0::9".parse::<IpAddr>().unwrap())
+                    .matched_peers
+                    .contains_key(&"fd7a:115c:a1e0::9".parse::<IpAddr>().unwrap())
             );
             assert!(
                 !sample
-                    .matched_ips
-                    .contains(&"100.80.0.99".parse::<IpAddr>().unwrap()),
+                    .matched_peers
+                    .contains_key(&"100.80.0.99".parse::<IpAddr>().unwrap()),
                 "unrelated tailnet peer IP must be discarded immediately upon ingest"
             );
             assert!(
                 !sample
-                    .matched_ips
-                    .contains(&"100.80.0.50".parse::<IpAddr>().unwrap()),
+                    .matched_peers
+                    .contains_key(&"100.80.0.50".parse::<IpAddr>().unwrap()),
                 "ambiguous peer IP must never be retained"
             );
-            assert_eq!(sample.matched_ips.len(), 2);
+            assert_eq!(sample.matched_peers.len(), 2);
         }
 
         now_ms.store(3_000, Ordering::Release);
@@ -881,6 +1600,10 @@ mod tests {
             Some(TailscaleAddressMatch {
                 sample_age_ms: 3_000,
                 relay_local_leg_only: false,
+                attribution: TailscaleAttribution::AddressMatch,
+                route_kind: TailscaleRouteKind::DirectPeer,
+                peer_carrier: TailscalePeerCarrier::Unknown,
+                derp_also_present: false,
             })
         );
         assert_eq!(
@@ -888,6 +1611,10 @@ mod tests {
             Some(TailscaleAddressMatch {
                 sample_age_ms: 3_000,
                 relay_local_leg_only: false,
+                attribution: TailscaleAttribution::AddressMatch,
+                route_kind: TailscaleRouteKind::DirectPeer,
+                peer_carrier: TailscalePeerCarrier::Unknown,
+                derp_also_present: false,
             })
         );
         assert_eq!(
@@ -895,6 +1622,10 @@ mod tests {
             Some(TailscaleAddressMatch {
                 sample_age_ms: 3_000,
                 relay_local_leg_only: true,
+                attribution: TailscaleAttribution::AddressMatch,
+                route_kind: TailscaleRouteKind::DirectPeer,
+                peer_carrier: TailscalePeerCarrier::Unknown,
+                derp_also_present: false,
             })
         );
         assert!(
@@ -1108,6 +1839,357 @@ mod tests {
         assert_eq!(
             classify_cli_stderr("unexpected transport timeout"),
             TailscaleStatusReadError::Failed
+        );
+    }
+
+    #[test]
+    fn requires_corroborated_socket_and_tunnel_for_likely_via_tailscale_subnet_and_exit_node() {
+        let base = Instant::now();
+        let now_ms = Arc::new(AtomicU64::new(0));
+        let now_clock = Arc::clone(&now_ms);
+        let observer = TailscaleObserver::with_ttl_and_clock(
+            true,
+            Duration::from_secs(30),
+            Arc::new(move || base + Duration::from_millis(now_clock.load(Ordering::Acquire))),
+        );
+
+        let status_json = r#"{
+            "BackendState": "Running",
+            "CurrentTailnet": {"Name": "corp.ts.net"},
+            "Self": {
+                "ID": "self-1",
+                "PublicKey": "nodekey:self-1",
+                "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]
+            },
+            "Peer": {
+                "nodekey:direct": {
+                    "ID": "peer-direct",
+                    "TailscaleIPs": ["100.80.0.9"],
+                    "Active": true,
+                    "Online": true,
+                    "CurAddr": "198.51.100.2:41641",
+                    "Relay": "sfo",
+                    "PeerRelay": ""
+                },
+                "nodekey:router-broad": {
+                    "ID": "peer-router-broad",
+                    "TailscaleIPs": ["100.80.0.20"],
+                    "PrimaryRoutes": ["10.0.0.0/8"],
+                    "Active": true,
+                    "Online": true,
+                    "CurAddr": "",
+                    "Relay": "sfo",
+                    "PeerRelay": ""
+                },
+                "nodekey:router-specific": {
+                    "ID": "peer-router-specific",
+                    "TailscaleIPs": ["100.80.0.21"],
+                    "PrimaryRoutes": ["10.20.0.0/16"],
+                    "Active": true,
+                    "Online": true,
+                    "CurAddr": "198.51.100.21:41641",
+                    "Relay": "sin",
+                    "PeerRelay": ""
+                },
+                "nodekey:exit-offer-only": {
+                    "ID": "peer-exit-offer",
+                    "TailscaleIPs": ["100.80.0.30"],
+                    "ExitNodeOption": true,
+                    "ExitNode": false,
+                    "Active": true,
+                    "Online": true,
+                    "CurAddr": "198.51.100.30:41641",
+                    "Relay": "sfo",
+                    "PeerRelay": ""
+                },
+                "nodekey:exit-selected": {
+                    "ID": "peer-exit-selected",
+                    "TailscaleIPs": ["100.80.0.31"],
+                    "ExitNodeOption": true,
+                    "ExitNode": true,
+                    "Active": true,
+                    "Online": true,
+                    "CurAddr": "",
+                    "Relay": "sfo",
+                    "PeerRelay": "203.0.113.5:40000:1"
+                }
+            }
+        }"#;
+
+        let mut conns = vec![
+            // 0. Direct peer with matching local Tailscale socket + corroborated tunnel -> LikelyViaTailscale.
+            live_conn_with_local(
+                "direct-corroborated",
+                ServingPathKind::DirectQuic,
+                Some("100.80.0.9:7777".parse().unwrap()),
+                Some("100.64.0.1:50000".parse().unwrap()),
+            ),
+            // 1. Direct peer without local socket -> AddressMatch only.
+            live_conn_with_local(
+                "direct-no-local",
+                ServingPathKind::DirectQuic,
+                Some("100.80.0.9:7777".parse().unwrap()),
+                None,
+            ),
+            // 2. Direct peer with non-Tailscale local socket -> AddressMatch only.
+            live_conn_with_local(
+                "direct-lan-local",
+                ServingPathKind::DirectQuic,
+                Some("100.80.0.9:7777".parse().unwrap()),
+                Some("192.168.1.50:50000".parse().unwrap()),
+            ),
+            // 3. Subnet route 10.20.1.9 (matches most-specific /16 router) + corroborated -> LikelyViaTailscale + SubnetRouter.
+            live_conn_with_local(
+                "subnet-corroborated",
+                ServingPathKind::DirectQuic,
+                Some("10.20.1.9:7777".parse().unwrap()),
+                Some("100.64.0.1:50001".parse().unwrap()),
+            ),
+            // 4. Subnet route 10.99.1.9 where local OS route points to LAN (conflict) -> suppressed (None).
+            live_conn_with_local(
+                "subnet-lan-conflict",
+                ServingPathKind::DirectQuic,
+                Some("10.99.1.9:7777".parse().unwrap()),
+                Some("100.64.0.1:50002".parse().unwrap()),
+            ),
+            // 5. Public destination via selected exit node + corroborated -> LikelyViaTailscale + ExitNode.
+            live_conn_with_local(
+                "exit-corroborated",
+                ServingPathKind::DirectQuic,
+                Some("198.51.100.99:7777".parse().unwrap()),
+                Some("100.64.0.1:50003".parse().unwrap()),
+            ),
+            // 6. LAN exception (conflicts with tunnel even with exit node selected) -> suppressed (None).
+            live_conn_with_local(
+                "exit-lan-exception",
+                ServingPathKind::DirectQuic,
+                Some("192.168.1.88:7777".parse().unwrap()),
+                Some("192.168.1.50:50004".parse().unwrap()),
+            ),
+        ];
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "100.80.0.9".parse().unwrap(),
+            LocalRouteCorroboration::MatchesTailscaleTunnel,
+        );
+        routes.insert(
+            "10.20.1.9".parse().unwrap(),
+            LocalRouteCorroboration::MatchesTailscaleTunnel,
+        );
+        routes.insert(
+            "10.99.1.9".parse().unwrap(),
+            LocalRouteCorroboration::ConflictsWithTailscaleTunnel,
+        );
+        routes.insert(
+            "198.51.100.99".parse().unwrap(),
+            LocalRouteCorroboration::MatchesTailscaleTunnel,
+        );
+        routes.insert(
+            "192.168.1.88".parse().unwrap(),
+            LocalRouteCorroboration::ConflictsWithTailscaleTunnel,
+        );
+
+        let live_ips = socket_ip_set(&conns);
+        let tok = observer.begin_refresh().unwrap();
+        assert!(observer.finish_refresh_with_routes(
+            tok,
+            Ok(status_json.to_owned()),
+            &live_ips,
+            &routes,
+        ));
+        now_ms.store(4_000, Ordering::Release);
+
+        let (standing, age) = observer.correlate_connections(&mut conns);
+        assert_eq!(standing, TailscaleStatusStanding::Available);
+        assert_eq!(age, Some(4_000));
+
+        // 0: Corroborated direct peer -> LikelyViaTailscale + simultaneous UDP & DERP.
+        let m0 = conns[0]
+            .record
+            .primary
+            .as_ref()
+            .unwrap()
+            .tailscale_match
+            .as_ref()
+            .unwrap();
+        assert_eq!(m0.attribution, TailscaleAttribution::LikelyViaTailscale);
+        assert_eq!(m0.route_kind, TailscaleRouteKind::DirectPeer);
+        assert_eq!(m0.peer_carrier, TailscalePeerCarrier::Direct);
+        assert!(m0.derp_also_present);
+
+        // 1 & 2: Missing or non-Tailscale local socket -> AddressMatch only.
+        assert_eq!(
+            conns[1]
+                .record
+                .primary
+                .as_ref()
+                .unwrap()
+                .tailscale_match
+                .as_ref()
+                .unwrap()
+                .attribution,
+            TailscaleAttribution::AddressMatch
+        );
+        assert_eq!(
+            conns[2]
+                .record
+                .primary
+                .as_ref()
+                .unwrap()
+                .tailscale_match
+                .as_ref()
+                .unwrap()
+                .attribution,
+            TailscaleAttribution::AddressMatch
+        );
+
+        // 3: Most-specific corroborated subnet router -> LikelyViaTailscale + SubnetRouter + Direct (from /16 router, NOT /8 DERP router).
+        let m3 = conns[3]
+            .record
+            .primary
+            .as_ref()
+            .unwrap()
+            .tailscale_match
+            .as_ref()
+            .unwrap();
+        assert_eq!(m3.attribution, TailscaleAttribution::LikelyViaTailscale);
+        assert_eq!(m3.route_kind, TailscaleRouteKind::SubnetRouter);
+        assert_eq!(m3.peer_carrier, TailscalePeerCarrier::Direct);
+        assert!(m3.derp_also_present);
+
+        // 4: Subnet route conflicting with LAN -> suppressed completely.
+        assert!(
+            conns[4]
+                .record
+                .primary
+                .as_ref()
+                .unwrap()
+                .tailscale_match
+                .is_none()
+        );
+
+        // 5: Corroborated selected exit node -> LikelyViaTailscale + ExitNode + PeerRelay.
+        let m5 = conns[5]
+            .record
+            .primary
+            .as_ref()
+            .unwrap()
+            .tailscale_match
+            .as_ref()
+            .unwrap();
+        assert_eq!(m5.attribution, TailscaleAttribution::LikelyViaTailscale);
+        assert_eq!(m5.route_kind, TailscaleRouteKind::ExitNode);
+        assert_eq!(m5.peer_carrier, TailscalePeerCarrier::PeerRelay);
+        assert!(!m5.derp_also_present);
+
+        // 6: LAN exception -> suppressed completely.
+        assert!(
+            conns[6]
+                .record
+                .primary
+                .as_ref()
+                .unwrap()
+                .tailscale_match
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn classifies_active_peer_carriers_and_never_infers_from_idle_offline_conflict_or_missing_peer_relay()
+     {
+        let status_json = r#"{
+            "BackendState": "Running",
+            "Self": {"ID": "s1", "TailscaleIPs": ["100.64.0.1"]},
+            "Peer": {
+                "p1": {"TailscaleIPs": ["100.80.0.1"], "Active": true, "Online": true, "CurAddr": "198.51.100.1:41641", "Relay": "", "PeerRelay": ""},
+                "p2": {"TailscaleIPs": ["100.80.0.2"], "Active": true, "Online": true, "CurAddr": "198.51.100.2:41641", "Relay": "sfo", "PeerRelay": ""},
+                "p3": {"TailscaleIPs": ["100.80.0.3"], "Active": true, "Online": true, "CurAddr": "", "Relay": "sfo", "PeerRelay": "203.0.113.3:40000:1"},
+                "p4": {"TailscaleIPs": ["100.80.0.4"], "Active": true, "Online": true, "CurAddr": "", "Relay": "sfo", "PeerRelay": ""},
+                "p5": {"TailscaleIPs": ["100.80.0.5"], "Active": false, "Online": true, "CurAddr": "", "Relay": "sfo", "PeerRelay": ""},
+                "p6": {"TailscaleIPs": ["100.80.0.6"], "Active": true, "Online": false, "CurAddr": "", "Relay": "sfo", "PeerRelay": ""},
+                "p7": {"TailscaleIPs": ["100.80.0.7"], "Active": true, "Online": true, "CurAddr": "198.51.100.7:41641", "Relay": "sfo", "PeerRelay": "203.0.113.7:40000:1"},
+                "p8": {"TailscaleIPs": ["100.80.0.8"], "Active": true, "Online": true, "CurAddr": "", "Relay": "sfo"}
+            }
+        }"#;
+        let live_ips: HashSet<IpAddr> = (1..=8)
+            .map(|i| format!("100.80.0.{i}").parse::<IpAddr>().unwrap())
+            .collect();
+        let snap = parse_tailscale_status_json(status_json, &live_ips).unwrap();
+
+        // p1: Active direct UDP only.
+        let e1 = snap.matched_peers[&"100.80.0.1".parse().unwrap()];
+        assert_eq!(e1.peer_carrier, TailscalePeerCarrier::Direct);
+        assert!(!e1.derp_also_present);
+
+        // p2: Active direct UDP + simultaneous DERP Relay field.
+        let e2 = snap.matched_peers[&"100.80.0.2".parse().unwrap()];
+        assert_eq!(e2.peer_carrier, TailscalePeerCarrier::Direct);
+        assert!(e2.derp_also_present);
+
+        // p3: Active peer relay.
+        let e3 = snap.matched_peers[&"100.80.0.3".parse().unwrap()];
+        assert_eq!(e3.peer_carrier, TailscalePeerCarrier::PeerRelay);
+        assert!(!e3.derp_also_present);
+
+        // p4: Active DERP (explicit empty PeerRelay field).
+        let e4 = snap.matched_peers[&"100.80.0.4".parse().unwrap()];
+        assert_eq!(e4.peer_carrier, TailscalePeerCarrier::Derp);
+        assert!(!e4.derp_also_present);
+
+        // p5: Idle with Relay populated -> MUST stay Unknown (never infer DERP!).
+        let e5 = snap.matched_peers[&"100.80.0.5".parse().unwrap()];
+        assert_eq!(e5.peer_carrier, TailscalePeerCarrier::Unknown);
+
+        // p6: Offline with Active+Relay -> MUST stay Unknown.
+        let e6 = snap.matched_peers[&"100.80.0.6".parse().unwrap()];
+        assert_eq!(e6.peer_carrier, TailscalePeerCarrier::Unknown);
+
+        // p7: Contradictory CurAddr and PeerRelay -> MUST stay Unknown.
+        let e7 = snap.matched_peers[&"100.80.0.7".parse().unwrap()];
+        assert_eq!(e7.peer_carrier, TailscalePeerCarrier::Unknown);
+
+        // p8: Missing PeerRelay field -> MUST NOT default to DERP.
+        let e8 = snap.matched_peers[&"100.80.0.8".parse().unwrap()];
+        assert_eq!(e8.peer_carrier, TailscalePeerCarrier::Unknown);
+    }
+
+    #[test]
+    fn parses_platform_route_outputs_for_macos_linux_and_windows() {
+        let mac_utun = "\
+   route to: 100.80.0.9
+destination: 100.64.0.0
+       mask: 255.192.0.0
+  interface: utun4
+      flags: <UP,DONE,CLONING,STATIC>
+";
+        assert_eq!(parse_macos_route_interface(mac_utun), Some("utun4"));
+
+        let linux_ts = "100.80.0.9 dev tailscale0 table 52 src 100.64.0.1 uid 1000 \\    cache";
+        assert_eq!(parse_linux_route_interface(linux_ts), Some("tailscale0"));
+
+        let windows_routes = "\
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50     25
+       100.64.0.0      255.192.0.0         On-link       100.64.0.1      5
+       10.20.0.0      255.255.0.0         On-link       100.64.0.1      5
+      192.168.1.0    255.255.255.0         On-link     192.168.1.50    281
+===========================================================================
+";
+        assert_eq!(
+            parse_windows_v4_route_interface(windows_routes, "100.80.0.9".parse().unwrap()),
+            Some("100.64.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_windows_v4_route_interface(windows_routes, "10.20.1.9".parse().unwrap()),
+            Some("100.64.0.1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_windows_v4_route_interface(windows_routes, "192.168.1.88".parse().unwrap()),
+            Some("192.168.1.50".parse().unwrap())
         );
     }
 }

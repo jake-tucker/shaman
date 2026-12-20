@@ -188,6 +188,25 @@ impl ServerMultipathHandle {
         Some(remote)
     }
 
+    /// Returns the actual live local `SocketAddr` for `route_id` (or
+    /// `PathId::ZERO` when `None`), filtering out unspecified addresses and
+    /// synthetic loopback relay mux addresses (`#1289`).
+    pub fn path_local_address(
+        &self,
+        route_id: Option<u64>,
+        is_relay: bool,
+    ) -> Option<std::net::SocketAddr> {
+        let path_id = match route_id {
+            Some(rid) => *self.route_paths.borrow().get(&rid)?,
+            None => PathId::ZERO,
+        };
+        let local_ip = self.conn.path_local_ip(path_id)?;
+        if local_ip.is_unspecified() || (is_relay && local_ip.is_loopback()) {
+            return None;
+        }
+        Some(std::net::SocketAddr::new(local_ip, 0))
+    }
+
     /// Resets displayable RTT sample state and the rolling 30 s sending loss
     /// window for one route (or `PathId::ZERO` when `route_id` is `None`),
     /// e.g. on relay carrier change (`#1252`, `#1282`).

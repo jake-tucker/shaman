@@ -203,8 +203,9 @@ pub(crate) async fn open_direct_socket(
     };
     let stream = socket.into_inner();
     if let Ok(peer_addr) = stream.peer_addr() {
-        Ok(Box::new(crate::ObservedSocketStream::new(
-            stream, peer_addr,
+        let local_addr = stream.local_addr().ok();
+        Ok(Box::new(crate::ObservedSocketStream::new_with_local(
+            stream, peer_addr, local_addr,
         )))
     } else {
         Ok(Box::new(stream))
@@ -263,8 +264,9 @@ pub(crate) async fn open_direct_socket_on_interface(
     }
     let stream = socket.connect(address).await?;
     if let Ok(peer_addr) = stream.peer_addr() {
-        Ok(Box::new(crate::ObservedSocketStream::new(
-            stream, peer_addr,
+        let local_addr = stream.local_addr().ok();
+        Ok(Box::new(crate::ObservedSocketStream::new_with_local(
+            stream, peer_addr, local_addr,
         )))
     } else {
         Ok(Box::new(stream))
@@ -1494,10 +1496,12 @@ impl PairingHttpClient {
             .into_values()
             .filter_map(|obs| {
                 let remote_addr = obs.primary_remote_addr();
+                let local_addr = obs.primary_local_addr();
                 obs.snapshot_at(&peer_fp, remote_alias, now).map(|record| {
                     shaman_protocol::LiveConnectionWithSocket {
                         record,
                         remote_addr,
+                        local_addr,
                     }
                 })
             })
@@ -4468,6 +4472,9 @@ pub struct CarrierObservation {
     /// Actual live remote `SocketAddr` observed on an unproxied HTTP/2 socket
     /// (`None` for WSL, proxied, synthetic, or custom carriers; `#1288`).
     remote_addr: Option<SocketAddr>,
+    /// Actual live local `SocketAddr` observed on an unproxied HTTP/2 socket
+    /// (`None` for WSL, proxied, wildcard, synthetic, or custom carriers; `#1289`).
+    local_addr: Option<SocketAddr>,
     /// Highest accepted `CustomCarrierPaths` observation sequence and cached
     /// coherent paths, used to reject delayed/out-of-order path updates (`#1279`).
     last_observed: StdMutex<Option<crate::CustomCarrierPaths>>,
@@ -4489,22 +4496,26 @@ pub struct CarrierObservation {
 
 impl CarrierObservation {
     pub fn new_http2(kind: CarrierKind) -> Arc<Self> {
-        Self::new_http2_with_metadata(kind, None, None)
+        Self::new_http2_with_metadata(kind, None, None, None)
     }
 
     pub fn new_http2_with_addr(kind: CarrierKind, remote_addr: Option<SocketAddr>) -> Arc<Self> {
-        Self::new_http2_with_metadata(kind, remote_addr, None)
+        Self::new_http2_with_metadata(kind, remote_addr, None, None)
     }
 
     pub fn new_http2_with_metadata(
         kind: CarrierKind,
         remote_addr: Option<SocketAddr>,
+        local_addr: Option<SocketAddr>,
         correlation_id: Option<String>,
     ) -> Arc<Self> {
-        let remote_addr = if kind == CarrierKind::Http2Wsl {
-            None
+        let (remote_addr, local_addr) = if kind == CarrierKind::Http2Wsl {
+            (None, None)
         } else {
-            remote_addr
+            (
+                remote_addr,
+                local_addr.filter(|addr| !addr.ip().is_unspecified()),
+            )
         };
         Arc::new(Self {
             connection_id: NEXT_OUTGOING_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
@@ -4519,6 +4530,7 @@ impl CarrierObservation {
             invalidated_at: StdMutex::new(None),
             custom: None,
             remote_addr,
+            local_addr,
             last_observed: StdMutex::new(None),
             last_primary_continuity: StdMutex::new(None),
             on_change: StdMutex::new(None),
@@ -4545,6 +4557,7 @@ impl CarrierObservation {
             invalidated_at: StdMutex::new(None),
             custom: Some(Arc::downgrade(custom)),
             remote_addr: None,
+            local_addr: None,
             last_observed: StdMutex::new(None),
             last_primary_continuity: StdMutex::new(None),
             on_change: StdMutex::new(None),
@@ -4565,6 +4578,19 @@ impl CarrierObservation {
             return custom.primary_remote_addr();
         }
         self.remote_addr
+    }
+
+    /// Returns the actual live local `SocketAddr` for the current primary
+    /// path, or `None` when closed, WSL, proxied, wildcard, synthetic, or
+    /// unknown (`#1289`).
+    pub fn primary_local_addr(&self) -> Option<SocketAddr> {
+        if self.is_closed() || self.initial_kind == CarrierKind::Http2Wsl {
+            return None;
+        }
+        if let Some(custom) = self.custom.as_ref().and_then(Weak::upgrade) {
+            return custom.primary_local_addr();
+        }
+        self.local_addr
     }
 
     /// Records an actual transport response (HTTP response headers/frame or
@@ -6115,12 +6141,19 @@ fn observed_remote_addr(connection: &dyn ByteStream) -> Option<SocketAddr> {
         .map(crate::ObservedSocketStream::remote_addr)
 }
 
+fn observed_local_addr(connection: &dyn ByteStream) -> Option<SocketAddr> {
+    (connection as &dyn std::any::Any)
+        .downcast_ref::<crate::ObservedSocketStream<tokio::net::TcpStream>>()
+        .and_then(crate::ObservedSocketStream::local_addr)
+}
+
 async fn finish_pinned_tls(
     connection: Box<dyn ByteStream>,
     tls: &PinnedTls,
     handshake_timeout: tokio::time::Duration,
 ) -> std::result::Result<PairedConnection, ConnectFailure> {
     let remote_addr = observed_remote_addr(&*connection);
+    let local_addr = observed_local_addr(&*connection);
     let attempt_tls = tls
         .for_attempt()
         .map_err(|err| ConnectFailure::connection_failed(std::io::Error::other(err)))?;
@@ -6150,6 +6183,7 @@ async fn finish_pinned_tls(
         stream: paired,
         server,
         remote_addr,
+        local_addr,
     })
 }
 
@@ -6294,6 +6328,7 @@ async fn start_h2_carrier(
         .map(|bytes| shaman_protocol::format_correlation_id(&bytes));
     let server = paired.server.clone();
     let remote_addr = paired.remote_addr;
+    let local_addr = paired.local_addr;
     let (transport, liveness) = Liveness::watch(paired, Preface::of_server());
     // Given up, whatever it holds, unless it comes to stand.
     let unless_standing = GivenUpUnlessKept(Some(liveness.clone()));
@@ -6324,8 +6359,12 @@ async fn start_h2_carrier(
     // what it carries has ended, or as it fails, and its places close
     // with it, so nothing waits on one any longer.
     let places = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE as usize));
-    let observation =
-        CarrierObservation::new_http2_with_metadata(kind, remote_addr, correlation_id);
+    let observation = CarrierObservation::new_http2_with_metadata(
+        kind,
+        remote_addr,
+        local_addr,
+        correlation_id,
+    );
     let closing = places.clone();
     let obs_close = observation.clone();
     tokio::spawn(async move {
@@ -6493,6 +6532,7 @@ pub struct PairedConnection {
     /// Actual connected remote `SocketAddr` observed on an unproxied live
     /// socket, if known (`#1288`).
     pub remote_addr: Option<SocketAddr>,
+    pub local_addr: Option<SocketAddr>,
 }
 
 impl AsyncRead for PairedConnection {

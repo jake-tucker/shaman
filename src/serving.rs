@@ -913,7 +913,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
-        self.bind_peer_inner(facts, None)
+        self.bind_peer_inner(facts, None, None)
     }
 
     fn bind_peer_with_addr(
@@ -922,7 +922,18 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         remote_addr: std::net::SocketAddr,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
         let addr = (!remote_addr.ip().is_unspecified()).then_some(remote_addr);
-        self.bind_peer_inner(facts, addr)
+        self.bind_peer_inner(facts, addr, None)
+    }
+
+    fn bind_peer_with_addrs(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        remote_addr: std::net::SocketAddr,
+        local_addr: Option<std::net::SocketAddr>,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let addr = (!remote_addr.ip().is_unspecified()).then_some(remote_addr);
+        let local = local_addr.filter(|a| !a.ip().is_unspecified());
+        self.bind_peer_inner(facts, addr, local)
     }
 
     fn bind_multipath_peer(
@@ -931,7 +942,7 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         owner: shaman_quic::RouteOwner,
         paths: shaman_quic::ServerMultipathHandle,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
-        self.bind_multipath_peer_inner(facts, owner, paths, None)
+        self.bind_multipath_peer_inner(facts, owner, paths, None, None)
     }
 
     fn bind_multipath_peer_with_addr(
@@ -944,7 +955,23 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         let addr = (!remote_addr.ip().is_unspecified()
             && (!owner.is_relay() || !remote_addr.ip().is_loopback()))
         .then_some(remote_addr);
-        self.bind_multipath_peer_inner(facts, owner, paths, addr)
+        self.bind_multipath_peer_inner(facts, owner, paths, addr, None)
+    }
+
+    fn bind_multipath_peer_with_addrs(
+        &self,
+        facts: shaman_quic::CompletedQuicPeerFacts,
+        owner: shaman_quic::RouteOwner,
+        paths: shaman_quic::ServerMultipathHandle,
+        remote_addr: std::net::SocketAddr,
+        local_addr: Option<std::net::SocketAddr>,
+    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
+        let addr = (!remote_addr.ip().is_unspecified()
+            && (!owner.is_relay() || !remote_addr.ip().is_loopback()))
+        .then_some(remote_addr);
+        let local = local_addr
+            .filter(|a| !a.ip().is_unspecified() && (!owner.is_relay() || !a.ip().is_loopback()));
+        self.bind_multipath_peer_inner(facts, owner, paths, addr, local)
     }
 }
 
@@ -957,6 +984,7 @@ impl DirectH3Binder {
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
         remote_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
     ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
@@ -966,11 +994,12 @@ impl DirectH3Binder {
         .with_correlation_id(facts.correlation_id().map(str::to_owned));
         let (router, cut, activity) = self
             .seam
-            .bind_direct_connection_on_socket(
+            .bind_direct_connection_on_sockets(
                 verified,
                 self.listener_cut.lock().unwrap().clone(),
                 crate::protocol::ServingPathKind::DirectQuic,
                 remote_addr,
+                local_addr,
             )
             .into_parts();
         let handle = activity._activity.handle();
@@ -990,6 +1019,7 @@ impl DirectH3Binder {
         owner: shaman_quic::RouteOwner,
         paths: shaman_quic::ServerMultipathHandle,
         initial_remote_addr: Option<std::net::SocketAddr>,
+        initial_local_addr: Option<std::net::SocketAddr>,
     ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
@@ -1007,11 +1037,12 @@ impl DirectH3Binder {
         };
         let (router, cut, activity) = self
             .seam
-            .bind_connection_with_cut_and_socket(
+            .bind_connection_with_cut_and_sockets(
                 verified,
                 None,
                 path_kind(owner),
                 initial_remote_addr,
+                initial_local_addr,
             )
             .into_parts();
         {
@@ -1093,11 +1124,13 @@ impl DirectH3Binder {
                             );
                             let active_remote_addr =
                                 paths.path_remote_address(Some(route_id.0), owner.is_relay());
+                            let active_local_addr =
+                                paths.path_local_address(Some(route_id.0), owner.is_relay());
                             observing
                                 .lock()
                                 .unwrap()
                                 ._activity
-                                .update_paths_with_socket(
+                                .update_paths_with_sockets(
                                     snap.seq,
                                     path_kind(owner),
                                     local,
@@ -1105,6 +1138,7 @@ impl DirectH3Binder {
                                     backups,
                                     backup_evidence,
                                     active_remote_addr,
+                                    active_local_addr,
                                 );
                             tokio::select! {
                                 changed = observed_paths.changed() => if changed.is_err() {return;} else {break;},
@@ -5114,10 +5148,18 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
-    let (path_kind, remote_addr) = match &stream.from {
-        ArrivedFrom::Direct(addr) => (crate::protocol::ServingPathKind::DirectTcp, Some(*addr)),
-        ArrivedFrom::Wsl { .. } => (crate::protocol::ServingPathKind::DirectWsl, None),
-        ArrivedFrom::Relay(_) => (crate::protocol::ServingPathKind::RelayHttp2WebSocket, None),
+    let (path_kind, remote_addr, local_addr) = match &stream.from {
+        ArrivedFrom::Direct { remote, local } => (
+            crate::protocol::ServingPathKind::DirectTcp,
+            Some(*remote),
+            *local,
+        ),
+        ArrivedFrom::Wsl { .. } => (crate::protocol::ServingPathKind::DirectWsl, None, None),
+        ArrivedFrom::Relay(_) => (
+            crate::protocol::ServingPathKind::RelayHttp2WebSocket,
+            None,
+            None,
+        ),
     };
     let correlation_id = stream
         .stream
@@ -5132,7 +5174,13 @@ async fn serve_connection(
         .map(|bytes| crate::protocol::format_correlation_id(&bytes));
     let revocation = Arc::clone(&stream.connection_revocation);
     let connected = connection.peer_pin.map(|pin| {
-        peers.connected_on_socket_with_correlation(pin, path_kind, remote_addr, correlation_id)
+        peers.connected_on_sockets_with_correlation(
+            pin,
+            path_kind,
+            remote_addr,
+            local_addr,
+            correlation_id,
+        )
     });
     let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
     let draining_handle = connected
@@ -5773,7 +5821,10 @@ struct Arrival {
 #[derive(Clone)]
 enum ArrivedFrom {
     /// Dialled to the Serving listener from this network address.
-    Direct(SocketAddr),
+    Direct {
+        remote: SocketAddr,
+        local: Option<SocketAddr>,
+    },
     /// Accepted on the host-only WSL (AF_HYPERV / AF_VSOCK) listener.
     Wsl { port: u32 },
     /// Carried by the Relay at this address, written the one way, which the log
@@ -5785,7 +5836,7 @@ enum ArrivedFrom {
 impl std::fmt::Display for ArrivedFrom {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Direct(address) => address.fmt(formatter),
+            Self::Direct { remote, .. } => remote.fmt(formatter),
             Self::Wsl { port } => write!(formatter, "WSL vsock {port}"),
             Self::Relay(_) => formatter.write_str("a Relay"),
         }
@@ -5802,9 +5853,13 @@ fn dialled_to(listener: TcpListener) -> Arrivals {
         loop {
             match listener.accept().await {
                 Ok((stream, network_address)) => {
+                    let local_address = stream.local_addr().ok();
                     let arrival = Arrival {
                         stream: Box::new(stream),
-                        from: ArrivedFrom::Direct(network_address),
+                        from: ArrivedFrom::Direct {
+                            remote: network_address,
+                            local: local_address,
+                        },
                         closes_with: None,
                         deadline: None,
                     };
@@ -6247,10 +6302,11 @@ impl ServingTransportSeam {
     /// Binds one authenticated peer connection's verified facts to the shared
     /// Pairing router, peer activity counter, and revocation lifecycle.
     pub fn bind_connection(&self, facts: VerifiedPeerFacts) -> BoundServingConnection {
-        self.bind_connection_with_cut_and_socket(
+        self.bind_connection_with_cut_and_sockets(
             facts,
             None,
             crate::protocol::ServingPathKind::DirectQuic,
+            None,
             None,
         )
     }
@@ -6278,39 +6334,43 @@ impl ServingTransportSeam {
         listener_cut: ServingConnectionCut,
         path_kind: crate::protocol::ServingPathKind,
     ) -> BoundServingConnection {
-        self.bind_direct_connection_on_socket(facts, listener_cut, path_kind, None)
+        self.bind_direct_connection_on_sockets(facts, listener_cut, path_kind, None, None)
     }
 
-    pub fn bind_direct_connection_on_socket(
+    pub fn bind_direct_connection_on_sockets(
         &self,
         facts: VerifiedPeerFacts,
         listener_cut: ServingConnectionCut,
         path_kind: crate::protocol::ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
     ) -> BoundServingConnection {
-        self.bind_connection_with_cut_and_socket(
+        self.bind_connection_with_cut_and_sockets(
             facts,
             Some(listener_cut.primary),
             path_kind,
             remote_addr,
+            local_addr,
         )
     }
 
-    fn bind_connection_with_cut_and_socket(
+    fn bind_connection_with_cut_and_sockets(
         &self,
         facts: VerifiedPeerFacts,
         listener_revocation: Option<Arc<ConnectionRevocation>>,
         path_kind: crate::protocol::ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
+        local_addr: Option<std::net::SocketAddr>,
     ) -> BoundServingConnection {
         let pin = facts.peer_fingerprint();
         let connection_revocation = self.controller.external_connections.register();
         self.controller
             .answer_to_peer(pin.to_hex(), &connection_revocation);
-        let activity = self.controller.peers.connected_on_socket_with_correlation(
+        let activity = self.controller.peers.connected_on_sockets_with_correlation(
             pin,
             path_kind,
             remote_addr,
+            local_addr,
             facts.correlation_id.clone(),
         );
         let handle = activity.handle();
@@ -6372,7 +6432,7 @@ impl PairingAcceptor {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         let arrival_kind = match &arrival.from {
-            ArrivedFrom::Direct(_) => ArrivalKind::Direct,
+            ArrivedFrom::Direct { .. } => ArrivalKind::Direct,
             ArrivedFrom::Wsl { .. } => ArrivalKind::Wsl,
             ArrivedFrom::Relay(_) => ArrivalKind::Relay,
         };
@@ -6404,7 +6464,7 @@ impl PairingAcceptor {
             }
             let sign_ctx = SignContext::inbound().with_budget(initial_remaining);
             let handshake = match &arrival.from {
-                ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => {
+                ArrivedFrom::Direct { .. } | ArrivedFrom::Wsl { .. } => {
                     let accept =
                         pq_tls_accept_with_context(&tls.listener, arrival.stream, sign_ctx);
                     match &arrival.closes_with {
@@ -6633,7 +6693,7 @@ impl RevocableTlsStream {
     fn multiplexed(&self) -> Option<bool> {
         let multiplexed = self.stream.get_ref().1.alpn_protocol() == Some(MULTIPLEXED);
         match self.from {
-            ArrivedFrom::Direct(_) | ArrivedFrom::Wsl { .. } => Some(multiplexed),
+            ArrivedFrom::Direct { .. } | ArrivedFrom::Wsl { .. } => Some(multiplexed),
             ArrivedFrom::Relay(_) => multiplexed.then_some(true),
         }
     }

@@ -2814,6 +2814,15 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-reconciled", |w| {
         pose_network_map_reconciled(w);
     }),
+    ("network-map-tailscale-likely", |w| {
+        pose_network_map_tailscale_likely(w);
+    }),
+    ("network-map-tailscale-subnet-router", |w| {
+        pose_network_map_tailscale_subnet_router(w);
+    }),
+    ("network-map-tailscale-exit-node", |w| {
+        pose_network_map_tailscale_exit_node(w);
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -7839,6 +7848,7 @@ fn pose_network_map_tailscale_match(w: &mut Window) {
     direct_primary.tailscale_match = Some(TailscaleAddressMatch {
         sample_age_ms: 3_000,
         relay_local_leg_only: false,
+        ..Default::default()
     });
     let mut relay_primary = PathInstance::new("path-out-ts-2", ServingPathKind::RelayQuic);
     relay_primary.this_device_carrier = Some(RelayLegCarrier::Udp);
@@ -7846,6 +7856,7 @@ fn pose_network_map_tailscale_match(w: &mut Window) {
     relay_primary.tailscale_match = Some(TailscaleAddressMatch {
         sample_age_ms: 3_000,
         relay_local_leg_only: true,
+        ..Default::default()
     });
     w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
         server_epoch: 1,
@@ -8131,4 +8142,123 @@ fn pose_network_map_reconciled(w: &mut Window) {
             &snap,
         );
     }
+}
+
+fn pose_network_map_tailscale_route_scene(
+    w: &mut Window,
+    revision: u64,
+    connection_id: &str,
+    path_id: &str,
+    ts_match: shaman_protocol::TailscaleAddressMatch,
+) {
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
+        LocalConnectivitySnapshot, PathInstance, ServingPathKind, TailscaleStatusStanding,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+
+    pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
+    let mut direct_primary = PathInstance::new(path_id, ServingPathKind::DirectQuic);
+    direct_primary.last_response_age_ms = Some(1_100);
+    let sample_age_ms = ts_match.sample_age_ms;
+    direct_primary.tailscale_match = Some(ts_match);
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
+        revision,
+        connections: vec![LiveConnectionRecord {
+            connection_id: connection_id.to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: STUDIO_FP.to_owned(),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: Some(direct_primary),
+            backups: Vec::new(),
+            backup_evidence: BackupEvidence::Complete,
+            work_state: ConnectionWorkState::CarryingWork,
+            subscriptions: Vec::new(),
+            missing_evidence: Vec::new(),
+        }],
+        tailscale_status: TailscaleStatusStanding::Available,
+        tailscale_sample_age_ms: Some(sample_age_ms),
+        ..Default::default()
+    });
+    let snap = w.network_map.snapshot().clone();
+    if let Some(map) = w
+        .network_map
+        .window_mut(&crate::network_map::MapTarget::InPlace)
+    {
+        map.select(
+            crate::network_map::model::MapSelection::Connection {
+                fingerprint: STUDIO_FP.to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                pairing_key: "Studio".to_owned(),
+                connection_id: connection_id.to_owned(),
+            },
+            &snap,
+        );
+    }
+}
+
+fn pose_network_map_tailscale_likely(w: &mut Window) {
+    use shaman_protocol::{
+        TailscaleAddressMatch, TailscaleAttribution, TailscalePeerCarrier, TailscaleRouteKind,
+    };
+
+    pose_network_map_tailscale_route_scene(
+        w,
+        32,
+        "conn-out-ts-likely",
+        "path-out-ts-likely-1",
+        TailscaleAddressMatch {
+            sample_age_ms: 3_000,
+            relay_local_leg_only: false,
+            attribution: TailscaleAttribution::LikelyViaTailscale,
+            route_kind: TailscaleRouteKind::DirectPeer,
+            peer_carrier: TailscalePeerCarrier::Derp,
+            derp_also_present: false,
+        },
+    );
+}
+
+fn pose_network_map_tailscale_subnet_router(w: &mut Window) {
+    use shaman_protocol::{
+        TailscaleAddressMatch, TailscaleAttribution, TailscalePeerCarrier, TailscaleRouteKind,
+    };
+
+    pose_network_map_tailscale_route_scene(
+        w,
+        33,
+        "conn-out-ts-subnet",
+        "path-out-ts-subnet-1",
+        TailscaleAddressMatch {
+            sample_age_ms: 4_000,
+            relay_local_leg_only: false,
+            attribution: TailscaleAttribution::LikelyViaTailscale,
+            route_kind: TailscaleRouteKind::SubnetRouter,
+            peer_carrier: TailscalePeerCarrier::Direct,
+            derp_also_present: true,
+        },
+    );
+}
+
+fn pose_network_map_tailscale_exit_node(w: &mut Window) {
+    use shaman_protocol::{
+        TailscaleAddressMatch, TailscaleAttribution, TailscalePeerCarrier, TailscaleRouteKind,
+    };
+
+    pose_network_map_tailscale_route_scene(
+        w,
+        34,
+        "conn-out-ts-exit",
+        "path-out-ts-exit-1",
+        TailscaleAddressMatch {
+            sample_age_ms: 5_000,
+            relay_local_leg_only: false,
+            attribution: TailscaleAttribution::LikelyViaTailscale,
+            route_kind: TailscaleRouteKind::ExitNode,
+            peer_carrier: TailscalePeerCarrier::PeerRelay,
+            derp_also_present: false,
+        },
+    );
 }

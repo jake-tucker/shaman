@@ -244,6 +244,13 @@ pub trait CustomCarrier: Send + Sync + 'static {
         None
     }
 
+    /// Actual live local `SocketAddr` of the current primary path's outer
+    /// socket, or `None` when unknown, unspecified/wildcard, synthetic, or
+    /// unavailable (`#1289`).
+    fn primary_local_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
     /// Resets displayable RTT sample state and rolling 30 s sending loss
     /// windows across all paths on wake or roam (`#1252`, `#1282`).
     fn reset_measurements(&self) {}

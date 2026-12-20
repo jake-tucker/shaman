@@ -225,6 +225,17 @@ impl std::fmt::Debug for SharedTailscaleStatusProvider {
     }
 }
 
+/// Shared injectable passive Tailscale route/tunnel inspector for
+/// [`ServerTimings`] (`#1289`).
+#[derive(Clone)]
+pub struct SharedTailscaleRouteInspector(pub Arc<dyn crate::tailscale::TailscaleRouteInspector>);
+
+impl std::fmt::Debug for SharedTailscaleRouteInspector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedTailscaleRouteInspector(..)")
+    }
+}
+
 /// Shared injectable wall+monotonic clock for server-level wake detection
 /// independent of LAN discovery (`#1288`).
 #[derive(Clone)]
@@ -291,6 +302,10 @@ pub struct ServerTimings {
     /// Optional injectable Tailscale status provider for deterministic tests.
     /// When `None`, production uses [`crate::tailscale::SystemTailscaleProvider`].
     pub tailscale_provider: Option<SharedTailscaleStatusProvider>,
+    /// Optional injectable passive Tailscale tunnel/route inspector for
+    /// deterministic tests (`#1289`). When `None`, production uses
+    /// [`crate::tailscale::SystemTailscaleRouteInspector`].
+    pub tailscale_route_inspector: Option<SharedTailscaleRouteInspector>,
     /// Poll interval for server-level wake detection feeding passive Tailscale
     /// invalidation independently of `enable_lan_discovery` (`#1288`).
     pub tailscale_wake_poll_interval: Duration,
@@ -706,6 +721,7 @@ impl Default for ServerTimings {
             tailscale_refresh_interval: crate::protocol::DEFAULT_TAILSCALE_REFRESH_INTERVAL,
             tailscale_sample_ttl: crate::protocol::DEFAULT_TAILSCALE_SAMPLE_TTL,
             tailscale_provider: None,
+            tailscale_route_inspector: None,
             tailscale_wake_poll_interval: Duration::from_secs(2),
             tailscale_wake_clock: None,
             remote_topology_detail_ref_ttl: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_DETAIL_REF_TTL,
@@ -2297,6 +2313,11 @@ pub fn spawn_on_this_machine(
             crate::tailscale::SystemTailscaleProvider::default(),
         )));
     }
+    if timings.tailscale_route_inspector.is_none() {
+        timings.tailscale_route_inspector = Some(SharedTailscaleRouteInspector(Arc::new(
+            crate::tailscale::SystemTailscaleRouteInspector::default(),
+        )));
+    }
     let pricing = Arc::new(crate::pricing::PricingSource::new(config.data_dir()));
     let runtimes = crate::provider::built_in_runtimes_priced_by(pricing.clone());
     let machine = crate::provider::detection::Machine::this_one(config.home_dir());
@@ -3382,6 +3403,11 @@ async fn started(
             .tailscale_provider
             .as_ref()
             .map(|p| Arc::clone(&p.0));
+        let route_inspector = state
+            .timings
+            .tailscale_route_inspector
+            .as_ref()
+            .map(|r| Arc::clone(&r.0));
         let refresh_interval = state
             .timings
             .tailscale_refresh_interval
@@ -3440,7 +3466,13 @@ async fn started(
                             let was_enabled = tailscale_bg.is_enabled();
                             tailscale_bg.set_enabled(enabled);
                             if enabled && !was_enabled {
-                                tailscale_bg.refresh_once(provider.as_ref(), &live_socket_ips).await;
+                                tailscale_bg
+                                    .refresh_once_with_routes(
+                                        provider.as_ref(),
+                                        route_inspector.as_deref(),
+                                        &live_socket_ips,
+                                    )
+                                    .await;
                                 ticker.reset();
                             }
                         }
@@ -3462,7 +3494,13 @@ async fn started(
                         }
                         _ = ticker.tick() => {
                             if tailscale_bg.is_enabled() {
-                                tailscale_bg.refresh_once(provider.as_ref(), &live_socket_ips).await;
+                                tailscale_bg
+                                    .refresh_once_with_routes(
+                                        provider.as_ref(),
+                                        route_inspector.as_deref(),
+                                        &live_socket_ips,
+                                    )
+                                    .await;
                             }
                         }
                     }
