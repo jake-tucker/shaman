@@ -2565,7 +2565,7 @@ async fn standing_direct_tcp_upgrades_to_quic_in_background_after_backoff() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let upgraded = promoted.expect("standing Direct TCP must upgrade to Direct QUIC");
+    let upgraded = promoted.expect("standing direct TCP must upgrade to direct QUIC");
     let resp = upgraded
         .send(
             Request::get("/v1/after-bg-quic-upgrade")
@@ -2629,7 +2629,7 @@ async fn standing_direct_tcp_background_quic_upgrade_backs_off_and_resets_on_net
     };
     let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
 
-    // 1. Initial dial lands on Direct TCP (QUIC call #1).
+    // 1. Initial dial lands on direct TCP (QUIC call #1).
     let mut asked = Default::default();
     let (_, _, c1, _) = client
         .carrier_staged(&input, &resolver, limits, &mut asked, true, None)
@@ -2720,7 +2720,7 @@ async fn standing_direct_tcp_background_quic_upgrade_backs_off_and_resets_on_net
     }
     assert!(
         promoted.is_some(),
-        "network change must reset backoff and upgrade standing Direct TCP to QUIC immediately"
+        "network change must reset backoff and upgrade standing direct TCP to QUIC immediately"
     );
 }
 
@@ -2933,7 +2933,7 @@ async fn standing_direct_tcp_background_quic_upgrade_cancels_cleanly_and_waits_f
     gate.notify_waiters();
     tokio::time::sleep(Duration::from_millis(25)).await;
 
-    // Standing carrier must still be Direct TCP (cancelled QUIC upgrade must not install).
+    // Standing carrier must still be direct TCP (cancelled QUIC upgrade must not install).
     assert_eq!(
         client
             .over(&Way::Direct(tcp_server.addr))

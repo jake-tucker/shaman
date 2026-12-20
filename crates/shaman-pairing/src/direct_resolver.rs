@@ -713,7 +713,7 @@ pub async fn dial_staged_input_with_upgrade(
 }
 
 /// Dials only direct QUIC/HTTP/3 candidates (saved IPs, hostnames, and LAN)
-/// without launching TCP, WSL, or Relay attempts. Used for background upgrades
+/// without launching TCP, WSL, or relay attempts. Used for background upgrades
 /// from a standing direct TCP connection.
 pub(crate) async fn dial_direct_quic_only_with_permits(
     mut input: StagedDialInput,
