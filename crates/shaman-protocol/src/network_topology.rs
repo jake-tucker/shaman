@@ -3,20 +3,25 @@
 //!
 //! Two distinct wire boundaries live here:
 //!
-//! 1. **Pairing wire (`PROTOCOL_VERSION >= 157`, live connections & heartbeats `>= 158`)**:
-//!    `GET /v1/network/topology` -> [`NetworkTopologySnapshot`] and
+//! 1. **Pairing wire (`PROTOCOL_VERSION >= 157`, live connections & heartbeats `>= 158`,
+//!    on-demand connection details `>= 159`)**:
+//!    `GET /v1/network/topology` -> [`NetworkTopologySnapshot`],
 //!    `GET /v1/network/topology/events` -> SSE stream of [`NetworkTopologyEvent`],
-//!    [`NetworkTopologyHeartbeat`], and [`NetworkTopologyWithdrawn`].
+//!    [`NetworkTopologyHeartbeat`], and [`NetworkTopologyWithdrawn`], and
+//!    `POST /v1/network/topology/connection-details` -> [`DisclosedConnectionDetail`]
+//!    (fetched strictly on explicit reveal via a temporary viewer/subscription/connection-scoped
+//!    opaque reference).
 //!    Every enum that crosses the Pairing wire carries an `Unknown` fallback
 //!    marked `x-unknown-kinds = "tolerated"` and registered in
 //!    `crates/shaman-pairing-wire/src/fallbacks.rs` (ADR-0078).
 //!    No credentials, session content, work activity, grants, posture ceilings,
-//!    addresses, interfaces, or forwarded third-party reports ever cross this
-//!    boundary.
+//!    or forwarded third-party reports ever cross this boundary.
 //! 2. **Loopback administration wire**:
-//!    `GET /v1/pairing/network/remote-topology` -> [`RemoteNetworkTopologySnapshot`]
-//!    and `GET /v1/pairing/network/remote-topology/events` -> SSE stream of
-//!    [`RemoteNetworkTopologySnapshot`].
+//!    `GET /v1/pairing/network/remote-topology` -> [`RemoteNetworkTopologySnapshot`],
+//!    `GET /v1/pairing/network/remote-topology/events` -> SSE stream of
+//!    [`RemoteNetworkTopologySnapshot`], and
+//!    `POST /v1/pairing/network/remote-topology/connection-details` ->
+//!    [`RemoteConnectionDetailResponse`].
 //!    Aggregates this machine's authorised reporters (strictly over existing
 //!    outgoing connections) and source coverage for the local desktop/iPhone
 //!    viewer. Refused to all peers under ADR-0106 (`/v1/pairing/*`).
@@ -91,6 +96,16 @@ pub fn format_correlation_id(bytes: &[u8; 16]) -> String {
     out
 }
 
+/// First pairing protocol version adding on-demand revealed connection details
+/// via temporary scoped opaque references (`POST /v1/network/topology/connection-details`;
+/// ADR-0078, #1298).
+pub const NETWORK_TOPOLOGY_DETAILS_SINCE: u32 = 161;
+
+/// Default lifetime of a temporary opaque connection detail reference issued on
+/// `GET /v1/network/topology/events` (`#1298`). Expired references are rejected
+/// uniformly.
+pub const DEFAULT_REMOTE_TOPOLOGY_DETAIL_REF_TTL: Duration = Duration::from_secs(60);
+
 /// Target end-to-end latency from a remote transport transition to display on
 /// the viewer under normal conditions (`#1250`, `#1296`).
 pub const DEFAULT_REMOTE_DISPLAY_TARGET: Duration = Duration::from_secs(1);
@@ -141,6 +156,12 @@ pub const NETWORK_TOPOLOGY_PATH: &str = "/v1/network/topology";
 /// changes. Requires live `network:read` (`PeerCapability::NetworkRead`).
 pub const NETWORK_TOPOLOGY_EVENTS_PATH: &str = "/v1/network/topology/events";
 
+/// Peer-facing Session API route revealing identifying network details for one
+/// already-disclosed live connection via a temporary viewer/subscription/connection-scoped
+/// opaque reference (`#1298`). Requires live `network:read` (`PeerCapability::NetworkRead`).
+pub const NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH: &str =
+    "/v1/network/topology/connection-details";
+
 /// SSE event name for the initial filtered topology snapshot on
 /// [`NETWORK_TOPOLOGY_EVENTS_PATH`].
 pub const NETWORK_TOPOLOGY_SNAPSHOT_EVENT: &str = "snapshot";
@@ -165,6 +186,12 @@ pub const REMOTE_NETWORK_TOPOLOGY_PATH: &str = "/v1/pairing/network/remote-topol
 /// Loopback-only administration SSE route streaming remote topology reports
 /// and reporter coverage while any network map is open (refused to peers).
 pub const REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH: &str = "/v1/pairing/network/remote-topology/events";
+
+/// Loopback-only administration route requesting on-demand revealed network
+/// details for one currently disclosed remote connection over an existing
+/// outgoing connection (refused to peers; `#1298`).
+pub const REMOTE_NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH: &str =
+    "/v1/pairing/network/remote-topology/connection-details";
 
 /// SSE event name for the initial remote topology snapshot on
 /// [`REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH`].
@@ -876,6 +903,13 @@ pub struct DisclosedConnection {
     /// connection.
     #[serde(default)]
     pub backup_evidence: DisclosedBackupEvidence,
+    /// Temporary opaque reference scoped to this viewer, active SSE
+    /// subscription, and already-disclosed live connection, used ONLY on
+    /// explicit reveal (`POST /v1/network/topology/connection-details`;
+    /// `PROTOCOL_VERSION >= 159`, `#1298`). Omitted on one-shot snapshots and
+    /// stripped before leaving the viewer's local topology hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_ref: Option<String>,
 }
 
 impl DisclosedConnection {
@@ -1015,6 +1049,246 @@ pub enum NetworkTopologyWithdrawalReason {
 pub struct NetworkTopologyWithdrawn {
     #[serde(default)]
     pub reason: NetworkTopologyWithdrawalReason,
+}
+
+/// Request body for `POST /v1/network/topology/connection-details` (crosses the
+/// Pairing wire; `#1298`). Accepts ONLY a temporary opaque reference scoped to
+/// the viewer, active SSE subscription, and already-disclosed connection —
+/// never an identity, peer fingerprint, or arbitrary lookup key.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedConnectionDetailRequest {
+    pub detail_ref: String,
+}
+
+/// Kind of address observed on a revealed remote connection (crosses the
+/// Pairing wire; `#1298`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedAddressKind {
+    Direct,
+    Relay,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DisclosedAddressKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct address",
+            Self::Relay => "Relay address",
+            Self::Unknown => "Address",
+        }
+    }
+}
+
+/// Attribution of where a reporting server obtained a disclosed address,
+/// keeping offered ways strictly separate from live paths (crosses the Pairing
+/// wire; `#1249`, `#1298`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedAddressSource {
+    OfferedWay,
+    ObservedEndpoint,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DisclosedAddressSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OfferedWay => "Offered way",
+            Self::ObservedEndpoint => "Observed endpoint",
+            Self::Unknown => "Source unknown",
+        }
+    }
+}
+
+/// Coarse local interface kind observed on the reporting server (crosses the
+/// Pairing wire; `#1298`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedInterfaceKind {
+    Wifi,
+    Ethernet,
+    Other,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DisclosedInterfaceKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Wifi => "Wi-Fi",
+            Self::Ethernet => "Ethernet",
+            Self::Other => "Network interface",
+            Self::Unknown => "Interface kind unknown",
+        }
+    }
+}
+
+/// Category of an attributed optional observation on a revealed remote
+/// connection (crosses the Pairing wire; `#1249`, `#1298`).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosedObservationKind {
+    Tailscale,
+    LocalDiscovery,
+    TransportDiagnostic,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DisclosedObservationKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tailscale => "Tailscale observation",
+            Self::LocalDiscovery => "Local discovery observation",
+            Self::TransportDiagnostic => "Transport observation",
+            Self::Unknown => "Additional observation",
+        }
+    }
+}
+
+/// Primary path details returned on explicit reveal for one disclosed remote
+/// connection (crosses the Pairing wire; `#1298`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedPathDetail {
+    pub path_id: String,
+    #[serde(default)]
+    pub kind: DisclosedPathKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter_leg_carrier: Option<DisclosedRelayLegCarrier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_leg_carrier: Option<DisclosedRelayLegCarrier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_response_age_ms: Option<u64>,
+    #[serde(default)]
+    pub latency_state: DisclosedLatencyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+/// Backup path details returned on explicit reveal for one disclosed remote
+/// connection (crosses the Pairing wire; `#1298`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedBackupPathDetail {
+    pub path_id: String,
+    #[serde(default)]
+    pub kind: DisclosedPathKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter_leg_carrier: Option<DisclosedRelayLegCarrier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_leg_carrier: Option<DisclosedRelayLegCarrier>,
+    #[serde(default)]
+    pub state: DisclosedBackupState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_validation_age_ms: Option<u64>,
+    #[serde(default)]
+    pub latency_state: DisclosedLatencyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+/// One available address or relay URL attributed to its source on a revealed
+/// remote connection (crosses the Pairing wire; never contains credentials).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedAddress {
+    #[serde(default)]
+    pub kind: DisclosedAddressKind,
+    pub value: String,
+    #[serde(default)]
+    pub source: DisclosedAddressSource,
+}
+
+/// One local network interface on the reporting server passively associated
+/// with this peer (crosses the Pairing wire; `#1298`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedInterface {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_index: Option<u32>,
+    #[serde(default)]
+    pub kind: DisclosedInterfaceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One attributed optional observation on a revealed remote connection (crosses
+/// the Pairing wire; `#1249`, `#1298`). Never inferred when unsupported.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedOptionalObservation {
+    #[serde(default)]
+    pub kind: DisclosedObservationKind,
+    pub attribution: String,
+    pub value: String,
+}
+
+/// Identifying network details returned ONLY on explicit reveal via
+/// `POST /v1/network/topology/connection-details` (crosses the Pairing wire;
+/// `#1298`). Excludes credentials, grants, posture ceilings, sessions, work
+/// activity, and forwarded third-party reports.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisclosedConnectionDetail {
+    pub reporter_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter_name: Option<String>,
+    #[serde(default)]
+    pub direction: DisclosedDirection,
+    pub peer_fingerprint: String,
+    pub peer_name: String,
+    /// Subscription-scoped opaque connection ID (never a process-local ID).
+    pub connection_id: String,
+    #[serde(default)]
+    pub state: DisclosedConnectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<DisclosedPathDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<DisclosedBackupPathDetail>,
+    #[serde(default)]
+    pub backup_evidence: DisclosedBackupEvidence,
+    /// Available addresses (kept strictly separate from live paths).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<DisclosedAddress>,
+    /// Receiving/local interfaces on the reporter where this peer was observed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<DisclosedInterface>,
+    /// Attributed optional observations (e.g. Tailscale, local discovery,
+    /// transport diagnostics). Absent when unsupported or unobserved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<DisclosedOptionalObservation>,
+    /// Replacement single-use opaque reference for the same live connection on
+    /// the same active subscription, stripped by the viewer's local hub before
+    /// returning to the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_detail_ref: Option<String>,
 }
 
 /// Priority class of a filtered topology change for bounded pacing and queue
@@ -1366,6 +1640,45 @@ pub struct RemoteNetworkTopologySnapshot {
     pub reports: Vec<RemoteTopologyReport>,
 }
 
+/// Loopback-only request asking the local Server's shared topology hub to
+/// reveal identifying details for one currently disclosed remote connection
+/// (`POST /v1/pairing/network/remote-topology/connection-details`; `#1298`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteConnectionDetailRequest {
+    pub reporter_fingerprint: String,
+    pub direction: DisclosedDirection,
+    pub peer_fingerprint: String,
+    pub connection_id: String,
+}
+
+/// Outcome standing for a loopback on-demand remote connection detail reveal
+/// (loopback administration only; `#1298`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteConnectionDetailStatus {
+    Loaded,
+    ReferenceExpired,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    NoExistingConnection,
+    #[default]
+    Unavailable,
+}
+
+/// Loopback-only response for
+/// `POST /v1/pairing/network/remote-topology/connection-details` (`#1298`).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteConnectionDetailResponse {
+    #[serde(default)]
+    pub status: RemoteConnectionDetailStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DisclosedConnectionDetail>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,6 +1728,22 @@ mod tests {
         let reason: DisclosedDiagnosticReason =
             serde_json::from_str("\"future_diagnostic\"").expect("unknown diagnostic reason");
         assert_eq!(reason, DisclosedDiagnosticReason::Unknown);
+
+        let addr_kind: DisclosedAddressKind =
+            serde_json::from_str("\"future_addr_kind\"").expect("unknown address kind");
+        assert_eq!(addr_kind, DisclosedAddressKind::Unknown);
+
+        let addr_source: DisclosedAddressSource =
+            serde_json::from_str("\"future_addr_source\"").expect("unknown address source");
+        assert_eq!(addr_source, DisclosedAddressSource::Unknown);
+
+        let iface_kind: DisclosedInterfaceKind =
+            serde_json::from_str("\"future_iface_kind\"").expect("unknown interface kind");
+        assert_eq!(iface_kind, DisclosedInterfaceKind::Unknown);
+
+        let obs_kind: DisclosedObservationKind =
+            serde_json::from_str("\"future_obs_kind\"").expect("unknown observation kind");
+        assert_eq!(obs_kind, DisclosedObservationKind::Unknown);
     }
 
     #[test]
@@ -1469,6 +1798,7 @@ mod tests {
                 latency: Some(DisclosedLatencyReading::measured(42, 4_000)),
             }],
             backup_evidence: DisclosedBackupEvidence::Complete,
+            detail_ref: None,
         };
         let base = NetworkTopologySnapshot {
             reporter_fingerprint: "studio".to_owned(),

@@ -6,13 +6,16 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use shaman::protocol::{
-    ConnectionDirection, ConnectionWorkState, DisclosedBackupEvidence, DisclosedConnection,
-    DisclosedConnectionState, DisclosedConnectivity, DisclosedDirection, DisclosedPath,
-    DisclosedPathKind, DisclosedRelationship, NETWORK_TOPOLOGY_CHANGED_EVENT,
+    ConnectionDirection, ConnectionWorkState, DisclosedAddressKind, DisclosedAddressSource,
+    DisclosedBackupEvidence, DisclosedConnection, DisclosedConnectionDetail,
+    DisclosedConnectionDetailRequest, DisclosedConnectionState, DisclosedConnectivity,
+    DisclosedDirection, DisclosedPath, DisclosedPathKind, DisclosedRelationship,
+    NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH,
     NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_HEARTBEAT_EVENT, NETWORK_TOPOLOGY_PATH,
     NETWORK_TOPOLOGY_SINCE, NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NetworkTopologyEvent,
     NetworkTopologyHeartbeat, NetworkTopologySnapshot, PROTOCOL_FLOOR, PeerCapability,
-    ReporterCoverageState, UpdatePeerRequest,
+    RemoteConnectionDetailRequest, RemoteConnectionDetailStatus, ReporterCoverageState,
+    UpdatePeerRequest,
 };
 use tokio::time::{Duration, Instant, timeout};
 
@@ -1805,6 +1808,7 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                                     backups: Vec::new(),
                                                     backup_evidence:
                                                         DisclosedBackupEvidence::Complete,
+                                                    detail_ref: None,
                                                 }],
                                                 recent_changes: Vec::new(),
                                                 history_truncated: false,
@@ -1873,6 +1877,7 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                                     backups: Vec::new(),
                                                     backup_evidence:
                                                         DisclosedBackupEvidence::Complete,
+                                                    detail_ref: None,
                                                 }],
                                                 recent_changes: Vec::new(),
                                                 history_truncated: false,
@@ -2347,6 +2352,7 @@ async fn heartbeat_after_silence_staleness_never_clears_stale_without_fresh_snap
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
+                                detail_ref: None,
                             }],
                             recent_changes: Vec::new(),
                             history_truncated: false,
@@ -3034,6 +3040,7 @@ async fn reconnect_twice_deduplicates_event_with_original_expiry_and_last_map_cl
                                 }),
                                 backups: Vec::new(),
                                 backup_evidence: DisclosedBackupEvidence::Complete,
+                                detail_ref: None,
                             }],
                             recent_changes: vec![DisclosedHistoryEvent {
                                 event_id: "stable-handoff-id".to_owned(),
@@ -3418,4 +3425,612 @@ async fn correlation_id_matches_across_real_endpoints_never_leaks_local_ids_and_
     })
     .await
     .expect("reconnected Studio -> NAS must agree on a fresh correlation_id");
+}
+
+#[tokio::test]
+async fn remote_connection_details_reveal_enforces_scoped_ref_replay_auth_sharing_and_last_window_cleanup()
+ {
+    let nas = ManagedServer::spawn("nas-details", true).await;
+    let studio = ManagedServer::spawn("studio-details", true).await;
+    let mac = ManagedServer::spawn("mac-details", false).await;
+    let intruder = ManagedServer::spawn("intruder-details", false).await;
+
+    let (nas_fp, studio_on_nas_id) = studio.pair_to(&nas, "NAS").await;
+    let (studio_fp, mac_on_studio_id) = mac.pair_to(&studio, "Studio").await;
+    let (_studio_fp2, intruder_on_studio_id) = intruder.pair_to(&studio, "Studio").await;
+
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_on_studio_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant network:read to Mac");
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &intruder_on_studio_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant network:read to Intruder");
+
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_on_nas_id)
+        .await;
+
+    let http = support::loopback_client();
+    // Open standing connections: Studio -> NAS, Mac -> Studio, Intruder -> Studio.
+    let _studio_nas_standing = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Studio -> NAS standing");
+    let _mac_studio_standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio standing");
+    let _intruder_studio_standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            intruder.server.descriptor().base_url
+        ))
+        .bearer_auth(&intruder.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Intruder -> Studio standing");
+
+    // 1. One-shot GET /v1/network/topology MUST NOT emit detail_ref (refs are
+    //    scoped to an active SSE subscription only).
+    let one_shot: NetworkTopologySnapshot = http
+        .get(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("fetch one-shot topology")
+        .json()
+        .await
+        .expect("decode one-shot topology");
+    let nas_rel = one_shot
+        .relationships
+        .iter()
+        .find(|r| r.peer_fingerprint == nas_fp && r.direction == DisclosedDirection::Outgoing)
+        .expect("Studio -> NAS disclosed");
+    assert!(
+        !nas_rel.connections.is_empty(),
+        "Studio -> NAS should have a live connection"
+    );
+    assert!(
+        nas_rel.connections.iter().all(|c| c.detail_ref.is_none()),
+        "one-shot snapshot must not issue subscription-scoped detail_ref"
+    );
+
+    // 2. Arbitrary lookups (unknown ref, peer fingerprint, opaque conn id) are
+    //    rejected uniformly with 410 Gone.
+    for bogus in ["dref-arbitrary", nas_fp.as_str(), "c1"] {
+        let resp = http
+            .post(format!(
+                "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}",
+                mac.server.descriptor().base_url
+            ))
+            .bearer_auth(&mac.server.descriptor().token)
+            .json(&DisclosedConnectionDetailRequest {
+                detail_ref: bogus.to_owned(),
+            })
+            .send()
+            .await
+            .expect("send bogus detail lookup");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::GONE,
+            "bogus lookup `{bogus}` must be rejected with 410 Gone"
+        );
+    }
+
+    // 3. Open Mac's loopback remote topology SSE stream (simulating an open map
+    //    window) and wait for Studio -> NAS live connection.
+    let mut mac_events = mac
+        .client
+        .administration()
+        .local_remote_topology_events()
+        .await
+        .expect("subscribe Mac remote topology");
+
+    let disclosed_conn_id = timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp && !r.stale)
+                && let Some(rel) = report.relationships.iter().find(|r| {
+                    r.direction == DisclosedDirection::Outgoing && r.peer_fingerprint == nas_fp
+                })
+                && let Some(conn) = rel.connections.first()
+            {
+                // Loopback snapshot MUST strip raw detail_ref tokens.
+                assert!(
+                    conn.detail_ref.is_none(),
+                    "loopback snapshot must not expose raw detail_ref"
+                );
+                return conn.connection_id.clone();
+            }
+        }
+    })
+    .await
+    .expect("Mac observed Studio -> NAS live connection");
+
+    // 4. Explicitly reveal Studio -> NAS details via Mac's loopback endpoint.
+    let reveal = mac
+        .client
+        .administration()
+        .local_remote_connection_details(RemoteConnectionDetailRequest {
+            reporter_fingerprint: studio_fp.clone(),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: nas_fp.clone(),
+            connection_id: disclosed_conn_id.clone(),
+        })
+        .await
+        .expect("reveal remote connection details");
+    assert_eq!(reveal.status, RemoteConnectionDetailStatus::Loaded);
+    let detail = reveal.detail.expect("detail payload present");
+    assert_eq!(detail.reporter_fingerprint, studio_fp);
+    assert_eq!(detail.peer_fingerprint, nas_fp);
+    assert_eq!(detail.direction, DisclosedDirection::Outgoing);
+    assert_eq!(detail.connection_id, disclosed_conn_id);
+    assert!(
+        detail.next_detail_ref.is_none(),
+        "viewer hub must strip next_detail_ref before returning to UI"
+    );
+    let nas_addr = nas.serving_address.expect("NAS address").to_string();
+    assert!(
+        detail.addresses.iter().any(|a| {
+            a.kind == DisclosedAddressKind::Direct
+                && a.source == DisclosedAddressSource::OfferedWay
+                && a.value == nas_addr
+        }),
+        "revealed details must include NAS's direct address attributed as OfferedWay: {:?}",
+        detail.addresses
+    );
+    // Re-reveal via the viewer hub succeeds using the fresh replacement ref
+    // stored internally by the hub (while old ref stayed single-use).
+    let reveal2 = mac
+        .client
+        .administration()
+        .local_remote_connection_details(RemoteConnectionDetailRequest {
+            reporter_fingerprint: studio_fp.clone(),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: nas_fp.clone(),
+            connection_id: disclosed_conn_id.clone(),
+        })
+        .await
+        .expect("second reveal via fresh replacement ref");
+    assert_eq!(reveal2.status, RemoteConnectionDetailStatus::Loaded);
+
+    // 5. Direct Pairing-wire checks: single-use replay protection, cross-viewer
+    //    rejection, and subscription-drop invalidation.
+    async fn read_first_sse_detail_ref(
+        http: &reqwest::Client,
+        base_url: &str,
+        token: &str,
+        nas_fp: &str,
+    ) -> (reqwest::Response, String) {
+        let mut resp = http
+            .get(format!(
+                "{base_url}/v1/remotes/Studio{NETWORK_TOPOLOGY_EVENTS_PATH}"
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("open raw topology SSE");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let mut buf = String::new();
+        let detail_ref = timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = resp.chunk().await.expect("sse chunk") {
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find("\n\n") {
+                    let frame = buf[..pos].to_owned();
+                    buf.drain(..pos + 2);
+                    for line in frame.lines() {
+                        if let Some(data) = line.strip_prefix("data: ")
+                            && let Ok(ev) = serde_json::from_str::<NetworkTopologyEvent>(data)
+                            && let Some(rel) = ev.snapshot.relationships.iter().find(|r| {
+                                r.direction == DisclosedDirection::Outgoing
+                                    && r.peer_fingerprint == nas_fp
+                            })
+                            && let Some(conn) = rel.connections.first()
+                            && let Some(r) = &conn.detail_ref
+                        {
+                            return r.clone();
+                        }
+                    }
+                }
+            }
+            panic!("SSE ended before detail_ref arrived");
+        })
+        .await
+        .expect("read detail_ref from SSE");
+        (resp, detail_ref)
+    }
+
+    // 5a. Cross-viewer theft attempt: Intruder cannot redeem Mac's detail_ref.
+    let (_mac_sse_1, stolen_ref) = read_first_sse_detail_ref(
+        &http,
+        &mac.server.descriptor().base_url,
+        &mac.server.descriptor().token,
+        &nas_fp,
+    )
+    .await;
+    let cross_resp = http
+        .post(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}",
+            intruder.server.descriptor().base_url
+        ))
+        .bearer_auth(&intruder.server.descriptor().token)
+        .json(&DisclosedConnectionDetailRequest {
+            detail_ref: stolen_ref.clone(),
+        })
+        .send()
+        .await
+        .expect("intruder cross-viewer attempt");
+    assert_eq!(
+        cross_resp.status(),
+        reqwest::StatusCode::GONE,
+        "another peer must not redeem Mac's scoped detail_ref"
+    );
+
+    // 5b. Single-use replay rejection + stream-drop invalidation of next_detail_ref.
+    let (mac_sse_2, valid_ref) = read_first_sse_detail_ref(
+        &http,
+        &mac.server.descriptor().base_url,
+        &mac.server.descriptor().token,
+        &nas_fp,
+    )
+    .await;
+    let ok_resp = http
+        .post(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .json(&DisclosedConnectionDetailRequest {
+            detail_ref: valid_ref.clone(),
+        })
+        .send()
+        .await
+        .expect("valid single-use reveal");
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let direct_detail: DisclosedConnectionDetail =
+        ok_resp.json().await.expect("decode direct detail");
+    let replacement_ref = direct_detail
+        .next_detail_ref
+        .expect("replacement ref issued for active subscription");
+
+    // Replaying `valid_ref` must fail with 410 Gone.
+    let replay_resp = http
+        .post(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .json(&DisclosedConnectionDetailRequest {
+            detail_ref: valid_ref,
+        })
+        .send()
+        .await
+        .expect("replay attempt");
+    assert_eq!(
+        replay_resp.status(),
+        reqwest::StatusCode::GONE,
+        "replayed detail_ref must be rejected"
+    );
+
+    // Dropping the SSE stream invalidates `replacement_ref` immediately.
+    drop(mac_sse_2);
+    // Give the server a brief moment to observe the closed SSE stream.
+    let invalidated = timeout(Duration::from_secs(3), async {
+        loop {
+            let r = http
+                .post(format!(
+                    "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}",
+                    mac.server.descriptor().base_url
+                ))
+                .bearer_auth(&mac.server.descriptor().token)
+                .json(&DisclosedConnectionDetailRequest {
+                    detail_ref: replacement_ref.clone(),
+                })
+                .send()
+                .await
+                .expect("post after stream drop");
+            if r.status() == reqwest::StatusCode::GONE {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("subscription drop invalidated replacement_ref");
+    assert!(invalidated);
+
+    // 6. Withdrawing mutual sharing on Studio -> NAS immediately invalidates
+    //    Mac's loopback reveal.
+    studio
+        .client
+        .administration()
+        .set_remote_network_sharing("NAS", false)
+        .await
+        .expect("withdraw Studio -> NAS sharing");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            let nas_gone = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp)
+                .is_none_or(|r| {
+                    r.relationships
+                        .iter()
+                        .all(|rel| rel.peer_fingerprint != nas_fp)
+                });
+            if nas_gone {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Mac observed Studio -> NAS withdrawal");
+    let after_withdraw = mac
+        .client
+        .administration()
+        .local_remote_connection_details(RemoteConnectionDetailRequest {
+            reporter_fingerprint: studio_fp.clone(),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: nas_fp.clone(),
+            connection_id: disclosed_conn_id.clone(),
+        })
+        .await
+        .expect("reveal after sharing withdrawal");
+    assert_eq!(
+        after_withdraw.status,
+        RemoteConnectionDetailStatus::ReferenceExpired
+    );
+    assert!(after_withdraw.detail.is_none());
+
+    // 7. Re-enable sharing, then revoke Mac's `network:read` capability on
+    //    Studio and verify delivery-time authorisation refusal.
+    studio
+        .client
+        .administration()
+        .set_remote_network_sharing("NAS", true)
+        .await
+        .expect("re-enable Studio -> NAS sharing");
+    let conn_id_2 = timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if let Some(report) = snap
+                .reports
+                .iter()
+                .find(|r| r.reporter_fingerprint == studio_fp && !r.stale)
+                && let Some(rel) = report.relationships.iter().find(|r| {
+                    r.direction == DisclosedDirection::Outgoing && r.peer_fingerprint == nas_fp
+                })
+                && let Some(conn) = rel.connections.first()
+            {
+                return conn.connection_id.clone();
+            }
+        }
+    })
+    .await
+    .expect("Mac re-observed Studio -> NAS");
+
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_on_studio_id,
+            &UpdatePeerRequest::holding([PeerCapability::SessionsRead]),
+        )
+        .await
+        .expect("revoke network:read on Studio");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = mac_events
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid snapshot");
+            if snap.coverage.iter().any(|c| {
+                c.reporter_fingerprint == studio_fp
+                    && c.state == ReporterCoverageState::AccessRestricted
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("Mac observed AccessRestricted");
+    let after_revoke = mac
+        .client
+        .administration()
+        .local_remote_connection_details(RemoteConnectionDetailRequest {
+            reporter_fingerprint: studio_fp.clone(),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: nas_fp.clone(),
+            connection_id: conn_id_2.clone(),
+        })
+        .await
+        .expect("reveal after network:read revocation");
+    assert_eq!(
+        after_revoke.status,
+        RemoteConnectionDetailStatus::AccessRestricted
+    );
+    assert!(after_revoke.detail.is_none());
+
+    // 8. Closing the last map window cancels subscriptions and immediately
+    //    rejects any detail request.
+    drop(mac_events);
+    let after_close = timeout(Duration::from_secs(3), async {
+        loop {
+            let resp = mac
+                .client
+                .administration()
+                .local_remote_connection_details(RemoteConnectionDetailRequest {
+                    reporter_fingerprint: studio_fp.clone(),
+                    direction: DisclosedDirection::Outgoing,
+                    peer_fingerprint: nas_fp.clone(),
+                    connection_id: conn_id_2.clone(),
+                })
+                .await
+                .expect("reveal after last window close");
+            if resp.status == RemoteConnectionDetailStatus::Unavailable {
+                return resp;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("last map close cleared hub detail refs");
+    assert!(after_close.detail.is_none());
+}
+
+#[tokio::test]
+async fn remote_connection_details_rejects_expired_references() {
+    let nas = ManagedServer::spawn("nas-expiry", true).await;
+    let studio_timings = ServerTimings {
+        shutdown_grace: Duration::from_millis(5),
+        checkout_observation_interval: Duration::from_millis(15),
+        remote_topology_detail_ref_ttl: Duration::from_millis(80),
+        ..ServerTimings::default()
+    }
+    .without_scheduled_worktree_reclaim();
+    let studio = ManagedServer::spawn_with_timings("studio-expiry", true, studio_timings).await;
+    let mac = ManagedServer::spawn("mac-expiry", false).await;
+
+    let (nas_fp, studio_on_nas_id) = studio.pair_to(&nas, "NAS").await;
+    let (_studio_fp, mac_on_studio_id) = mac.pair_to(&studio, "Studio").await;
+    studio
+        .client
+        .administration()
+        .update_peer(
+            &mac_on_studio_id,
+            &UpdatePeerRequest::holding([
+                PeerCapability::SessionsRead,
+                PeerCapability::NetworkRead,
+            ]),
+        )
+        .await
+        .expect("grant network:read to Mac");
+    studio
+        .establish_confirmed_sharing("NAS", &nas, &studio_on_nas_id)
+        .await;
+
+    let http = support::loopback_client();
+    let _studio_nas_standing = http
+        .get(format!(
+            "{}/v1/remotes/NAS/v1/session-events",
+            studio.server.descriptor().base_url
+        ))
+        .bearer_auth(&studio.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Studio -> NAS standing");
+    let _mac_studio_standing = http
+        .get(format!(
+            "{}/v1/remotes/Studio/v1/session-events",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open Mac -> Studio standing");
+
+    let mut resp = http
+        .get(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_EVENTS_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .send()
+        .await
+        .expect("open topology SSE");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let mut buf = String::new();
+    let detail_ref = timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = resp.chunk().await.expect("chunk") {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find("\n\n") {
+                let frame = buf[..pos].to_owned();
+                buf.drain(..pos + 2);
+                for line in frame.lines() {
+                    if let Some(data) = line.strip_prefix("data: ")
+                        && let Ok(ev) = serde_json::from_str::<NetworkTopologyEvent>(data)
+                        && let Some(rel) = ev.snapshot.relationships.iter().find(|r| {
+                            r.direction == DisclosedDirection::Outgoing
+                                && r.peer_fingerprint == nas_fp
+                        })
+                        && let Some(conn) = rel.connections.first()
+                        && let Some(r) = &conn.detail_ref
+                    {
+                        return r.clone();
+                    }
+                }
+            }
+        }
+        panic!("SSE ended before detail_ref");
+    })
+    .await
+    .expect("captured detail_ref");
+
+    // Wait past the 80ms TTL while keeping the SSE stream open.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let expired_resp = http
+        .post(format!(
+            "{}/v1/remotes/Studio{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}",
+            mac.server.descriptor().base_url
+        ))
+        .bearer_auth(&mac.server.descriptor().token)
+        .json(&DisclosedConnectionDetailRequest { detail_ref })
+        .send()
+        .await
+        .expect("send expired detail_ref");
+    assert_eq!(
+        expired_resp.status(),
+        reqwest::StatusCode::GONE,
+        "expired detail_ref must be rejected with 410 Gone"
+    );
+    drop(resp);
 }

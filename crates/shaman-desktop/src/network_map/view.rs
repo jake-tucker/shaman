@@ -15,20 +15,21 @@ use shaman_client_model::network_topology::{
     REMOTE_LATENCY_LOCAL_ONLY_NOTE, REMOTE_STALE_NOTE, REPORTS_AGREE_LABEL, REPORTS_DIFFER_LABEL,
     ReconciledConnection, ReconciliationAgreement, UNMATCHED_ACCOUNTS_NOTE, coverage_entry_label,
     coverage_status_role, coverage_summary_label, disclosed_connectivity_label,
-    disclosed_direction_label, disclosed_latency_label, reported_by_label, reports_differ_summary,
+    disclosed_detail_latency_label, disclosed_direction_label, disclosed_latency_label,
+    remote_detail_status_note, reported_by_label, reports_differ_summary,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
     ConnectionDirection, DisclosedDiagnosticReason, DisclosedDirection, DisclosedHistoryEvent,
-    LiveConnectionRecord, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
-    LocalDiscoveryStanding, ReporterCoverage, format_elapsed_age,
+    DisclosedRelayLegCarrier, LiveConnectionRecord, LocalDiscoveryInterfaceKind,
+    LocalDiscoveryPlatformSupport, LocalDiscoveryStanding, ReporterCoverage, format_elapsed_age,
 };
 
 use super::model::{
     AttributedRelationship, DiscoveredMachineNode, DiscoveryGroupNode, DiscoveryLabelSource,
     EvidenceStanding, IncomingPairing, MachineDiscoveryAssociation, MachineNode, MapFilter,
     MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing,
-    THIS_MACHINE_NODE_ID, connection_edge_label, short_fingerprint,
+    RemoteConnectionDetailState, THIS_MACHINE_NODE_ID, connection_edge_label, short_fingerprint,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
@@ -73,6 +74,8 @@ pub(crate) const MAP_HISTORY_DETAIL_KEY: &str = "network-map-history-detail";
 pub(crate) const MAP_ENDED_INSPECT_REPLACEMENT_KEY: &str = "network-map-ended-inspect-replacement";
 pub(crate) const MAP_OFFERED_WAYS_KEY: &str = "network-map-offered-ways";
 pub(crate) const MAP_ATTEMPTS_KEY: &str = "network-map-attempts";
+pub(crate) const MAP_REMOTE_DETAILS_KEY: &str = "network-map-remote-details";
+pub(crate) const MAP_REMOTE_DETAILS_STATUS_KEY: &str = "network-map-remote-details-status";
 pub(crate) const MAP_EXPLICIT_CHECK_KEY: &str = "network-map-explicit-check";
 pub(crate) const MAP_CHECK_CONNECTIVITY_KEY: &str = "network-map-check-connectivity";
 pub(crate) const MAP_RECOVERY_KEY: &str = "network-map-recovery";
@@ -3576,6 +3579,41 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                     kit,
                 ));
 
+                match map.remote_detail_state.as_deref() {
+                    None | Some(RemoteConnectionDetailState::Hidden) => {}
+                    Some(RemoteConnectionDetailState::Loading { selection, .. })
+                        if *selection == map.selection =>
+                    {
+                        panel = panel.child(
+                            col()
+                                .key(MAP_REMOTE_DETAILS_STATUS_KEY)
+                                .w_full()
+                                .min_w(0.0)
+                                .pt(4.0)
+                                .child(muted_note("Loading remote network details…", kit)),
+                        );
+                    }
+                    Some(RemoteConnectionDetailState::Unavailable { selection, status })
+                        if *selection == map.selection =>
+                    {
+                        let note = remote_detail_status_note(*status, &rel.reporter_name);
+                        panel = panel.child(
+                            col()
+                                .key(MAP_REMOTE_DETAILS_STATUS_KEY)
+                                .w_full()
+                                .min_w(0.0)
+                                .pt(4.0)
+                                .child(muted_note(&note, kit)),
+                        );
+                    }
+                    Some(RemoteConnectionDetailState::Revealed { selection, detail })
+                        if *selection == map.selection =>
+                    {
+                        panel = panel.child(view_revealed_remote_connection_details(detail, kit));
+                    }
+                    _ => {}
+                }
+
                 let r_fp = rel.reporter_fingerprint.clone();
                 let r_dir = rel.direction;
                 let p_fp = rel.peer_fingerprint.clone();
@@ -4071,6 +4109,116 @@ fn view_remote_recent_changes_section(
     section
 }
 
+fn view_revealed_remote_connection_details(
+    detail: &shaman_protocol::DisclosedConnectionDetail,
+    kit: &Kit,
+) -> El {
+    let mut section = col()
+        .key(MAP_REMOTE_DETAILS_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .pt(4.0)
+        .child(section_label("Revealed network details", kit));
+
+    if let Some(primary) = &detail.primary {
+        let mut parts = vec![primary.kind.label().to_owned()];
+        if primary.kind.is_relay() {
+            let reporter_leg = primary
+                .reporter_leg_carrier
+                .and_then(DisclosedRelayLegCarrier::label)
+                .unwrap_or("Unknown");
+            let peer_leg = primary
+                .peer_leg_carrier
+                .and_then(DisclosedRelayLegCarrier::label)
+                .unwrap_or("Unknown");
+            parts.push(format!("Reporter leg: {reporter_leg}"));
+            parts.push(format!("Peer leg: {peer_leg}"));
+        }
+        parts.push(format!(
+            "Latency: {}",
+            disclosed_detail_latency_label(primary.latency_state, primary.latency_ms)
+        ));
+        if let Some(age_ms) = primary.last_response_age_ms {
+            parts.push(format!("Last response {}", format_elapsed_age(age_ms)));
+        }
+        section = section.child(inspector_row("Primary detail", &parts.join(" · "), kit));
+    }
+
+    for (idx, backup) in detail.backups.iter().enumerate() {
+        let mut parts = vec![
+            backup.state.label().to_owned(),
+            backup.kind.label().to_owned(),
+        ];
+        if backup.kind.is_relay() {
+            let reporter_leg = backup
+                .reporter_leg_carrier
+                .and_then(DisclosedRelayLegCarrier::label)
+                .unwrap_or("Unknown");
+            let peer_leg = backup
+                .peer_leg_carrier
+                .and_then(DisclosedRelayLegCarrier::label)
+                .unwrap_or("Unknown");
+            parts.push(format!("Reporter leg: {reporter_leg}"));
+            parts.push(format!("Peer leg: {peer_leg}"));
+        }
+        parts.push(format!(
+            "Latency: {}",
+            disclosed_detail_latency_label(backup.latency_state, backup.latency_ms)
+        ));
+        if let Some(age_ms) = backup.last_validation_age_ms {
+            parts.push(format!("Validated {}", format_elapsed_age(age_ms)));
+        }
+        section = section.child(inspector_row(
+            &format!("Backup {} detail", idx + 1),
+            &parts.join(" · "),
+            kit,
+        ));
+    }
+
+    if !detail.addresses.is_empty() {
+        section = section.child(section_label("Available addresses", kit));
+        for addr in &detail.addresses {
+            let label = format!("{} · {}", addr.kind.label(), addr.source.label());
+            section = section.child(inspector_row(&label, &addr.value, kit));
+        }
+    }
+
+    if !detail.interfaces.is_empty() {
+        section = section.child(section_label("Interfaces on reporter", kit));
+        for iface in &detail.interfaces {
+            let mut value = iface
+                .interface_name
+                .clone()
+                .unwrap_or_else(|| iface.kind.label().to_owned());
+            if let Some(index) = iface.interface_index {
+                value.push_str(&format!(" (#{index})"));
+            }
+            if let Some(extra) = &iface.detail {
+                value.push_str(&format!(" · {extra}"));
+            }
+            section = section.child(inspector_row(iface.kind.label(), &value, kit));
+        }
+    }
+
+    if !detail.observations.is_empty() {
+        section = section.child(section_label("Attributed observations", kit));
+        for obs in &detail.observations {
+            section = section.child(inspector_row(&obs.attribution, &obs.value, kit));
+        }
+    }
+
+    if detail.addresses.is_empty() && detail.interfaces.is_empty() && detail.observations.is_empty()
+    {
+        section = section.child(muted_note(
+            "No additional addresses, interfaces, or optional observations were reported for this connection.",
+            kit,
+        ));
+    }
+
+    section
+}
+
 fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget, kit: &Kit) -> El {
     let c = &kit.c;
     let revealed = map.network_details_revealed();
@@ -4081,6 +4229,7 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
         MapSelection::ReportedRelationship { .. } | MapSelection::ReportedConnection { .. }
     );
     let mut footer = row()
+        .key("network-map-inspector-footer")
         .w_full()
         .px(12.0)
         .py(8.0)
@@ -4096,9 +4245,7 @@ fn view_inspector_diagnostics_footer(map: &NetworkMapWindow, target: &MapTarget,
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press(move |w: &mut Window, tx: &mut Tx| {
-                mutate_target(w, &toggle_target, tx, |m, snap, _| {
-                    m.toggle_network_details(snap);
-                });
+                w.toggle_network_map_details(&toggle_target, tx);
             })
             .build(kit)
             .key(MAP_NETWORK_DETAILS_TOGGLE_KEY),

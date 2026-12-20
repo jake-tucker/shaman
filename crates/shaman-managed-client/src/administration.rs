@@ -184,6 +184,26 @@ impl Administration {
         Ok(RemoteNetworkTopologyStream::from_response(response))
     }
 
+    /// Requests on-demand identifying network details for one currently
+    /// disclosed remote connection over an existing outgoing connection via the
+    /// local Server's shared topology hub (`#1298`).
+    pub async fn local_remote_connection_details(
+        &self,
+        request: crate::protocol::RemoteConnectionDetailRequest,
+    ) -> Result<crate::protocol::RemoteConnectionDetailResponse> {
+        self.post(
+            &[
+                "pairing",
+                "network",
+                "remote-topology",
+                "connection-details",
+            ],
+            &request,
+            "Remote connection details",
+        )
+        .await
+    }
+
     pub async fn offer_invite(
         &self,
         request: crate::protocol::OfferInviteRequest,

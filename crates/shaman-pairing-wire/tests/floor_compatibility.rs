@@ -1290,3 +1290,85 @@ fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
         Some("0123456789abcdef0123456789abcdef")
     );
 }
+
+#[test]
+fn network_topology_v159_connection_details_are_additive_and_tolerant() {
+    assert_eq!(PROTOCOL_FLOOR, 151);
+    const { assert!(PROTOCOL_VERSION >= shaman_protocol::NETWORK_TOPOLOGY_DETAILS_SINCE) };
+
+    let wire = shaman_pairing_wire::pairing_wire();
+    let api_routes = wire["api"].as_object().expect("api routes");
+    assert!(
+        api_routes.contains_key("POST /v1/network/topology/connection-details"),
+        "v159 connection details route must be registered in pairing wire schema"
+    );
+
+    // An older v158 DisclosedConnection without `detail_ref` still decodes cleanly.
+    let v158_conn: shaman_protocol::DisclosedConnection = serde_json::from_value(json!({
+        "connection_id": "c1",
+        "state": "active"
+    }))
+    .expect("v158 DisclosedConnection without detail_ref decodes");
+    assert_eq!(v158_conn.detail_ref, None);
+
+    // A future DisclosedConnectionDetail with unknown enum kinds and extra fields
+    // decodes tolerantly without losing known data.
+    let detail: shaman_protocol::DisclosedConnectionDetail = serde_json::from_value(json!({
+        "reporter_fingerprint": "aa".repeat(32),
+        "direction": "outgoing",
+        "peer_fingerprint": "bb".repeat(32),
+        "peer_name": "NAS",
+        "connection_id": "c1",
+        "state": "active",
+        "primary": {
+            "path_id": "primary",
+            "kind": "relay_quic",
+            "reporter_leg_carrier": "udp",
+            "peer_leg_carrier": "future_leg",
+            "latency_state": "future_latency",
+            "extra_path": 1
+        },
+        "addresses": [
+            {
+                "kind": "future_addr_kind",
+                "value": "192.0.2.10:4433",
+                "source": "future_source"
+            }
+        ],
+        "interfaces": [
+            {
+                "interface_name": "en0",
+                "kind": "future_iface"
+            }
+        ],
+        "observations": [
+            {
+                "kind": "future_obs",
+                "attribution": "Reported by Studio",
+                "value": "Observed"
+            }
+        ],
+        "future_top_level": true
+    }))
+    .expect("v159 DisclosedConnectionDetail tolerates unknown kinds");
+    assert_eq!(
+        detail.primary.as_ref().unwrap().latency_state,
+        shaman_protocol::DisclosedLatencyState::Unknown
+    );
+    assert_eq!(
+        detail.addresses[0].kind,
+        shaman_protocol::DisclosedAddressKind::Unknown
+    );
+    assert_eq!(
+        detail.addresses[0].source,
+        shaman_protocol::DisclosedAddressSource::Unknown
+    );
+    assert_eq!(
+        detail.interfaces[0].kind,
+        shaman_protocol::DisclosedInterfaceKind::Unknown
+    );
+    assert_eq!(
+        detail.observations[0].kind,
+        shaman_protocol::DisclosedObservationKind::Unknown
+    );
+}

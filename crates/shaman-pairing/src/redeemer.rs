@@ -66,11 +66,12 @@ use super::{
     validate_pairing_update, validate_remote_name, way_to_default_staged_way, write_private_json,
 };
 use crate::protocol::{
-    AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, NETWORK_SHARING_SINCE,
-    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH, NetworkSharingState, NetworkTopologyEvent,
-    NetworkTopologySnapshot, PeerCapability, PeerGrant, RedeemInviteRequest, Remote, RemoteHealth,
-    RemoteRemoval, RemoteStatus, SavedIdentityDetails, SessionError, SessionErrorCode,
-    SessionTimestamp, Way,
+    AUTHOR_HEADER, Author, DisclosedConnectionDetail, DisclosedConnectionDetailRequest,
+    IdentityAlgorithmTag, IdentityStrategyTag, NETWORK_SHARING_SINCE,
+    NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
+    NetworkSharingState, NetworkTopologyEvent, NetworkTopologySnapshot, PeerCapability, PeerGrant,
+    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SavedIdentityDetails,
+    SessionError, SessionErrorCode, SessionTimestamp, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
@@ -1461,6 +1462,66 @@ impl Redeemer {
             TopologyStatus::ReporterNeedsUpdate => ExistingTopologyStreamOpen::ReporterNeedsUpdate,
             TopologyStatus::LocalNeedsUpdate => ExistingTopologyStreamOpen::LocalNeedsUpdate,
             TopologyStatus::Unavailable => ExistingTopologyStreamOpen::Unavailable,
+        }
+    }
+
+    /// Fetches on-demand identifying network details for one already-disclosed
+    /// live connection via a temporary viewer/subscription/connection-scoped
+    /// opaque reference (`POST /v1/network/topology/connection-details`)
+    /// strictly over an already-open standing carrier (never dials, probes, or
+    /// sets packet demand; `#1298`).
+    pub async fn fetch_existing_network_topology_connection_details(
+        &self,
+        server_pin: Fingerprint,
+        detail_ref: String,
+    ) -> ExistingTopologyDetailFetch {
+        let Some(carrier) = self.existing_carrier_for_pin(server_pin) else {
+            return ExistingTopologyDetailFetch::NoExistingConnection;
+        };
+        let Ok(body) = serde_json::to_vec(&DisclosedConnectionDetailRequest { detail_ref }) else {
+            return ExistingTopologyDetailFetch::Unavailable;
+        };
+        let mut request = match Request::post(format!(
+            "{PEER_API_PREFIX}{NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH}"
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(RequestBody::new(Bytes::from(body)))
+        {
+            Ok(req) => req,
+            Err(_) => return ExistingTopologyDetailFetch::Unavailable,
+        };
+        request.headers_mut().extend(self.protocol.stated());
+        let response =
+            match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
+            {
+                Ok(Ok(response)) => response,
+                _ => return ExistingTopologyDetailFetch::Unavailable,
+            };
+        if response.status() == StatusCode::GONE {
+            return ExistingTopologyDetailFetch::ReferenceExpired;
+        }
+        match classify_topology_status(&response, self.protocol) {
+            TopologyStatus::Ok => {}
+            TopologyStatus::AccessRestricted => {
+                return ExistingTopologyDetailFetch::AccessRestricted;
+            }
+            TopologyStatus::ReporterNeedsUpdate => {
+                return ExistingTopologyDetailFetch::ReporterNeedsUpdate;
+            }
+            TopologyStatus::LocalNeedsUpdate => {
+                return ExistingTopologyDetailFetch::LocalNeedsUpdate;
+            }
+            TopologyStatus::Unavailable => return ExistingTopologyDetailFetch::Unavailable,
+        }
+        let Ok(collected) = Limited::new(response.into_body(), PAIRING_ANSWER_BUDGET)
+            .collect()
+            .await
+        else {
+            return ExistingTopologyDetailFetch::Unavailable;
+        };
+        match serde_json::from_slice::<DisclosedConnectionDetail>(&collected.to_bytes()) {
+            Ok(detail) => ExistingTopologyDetailFetch::Detail(Box::new(detail)),
+            Err(_) => ExistingTopologyDetailFetch::Unavailable,
         }
     }
     /// Enables or disables LAN discovery policy (evicting all cached candidates
@@ -7373,6 +7434,19 @@ pub enum ExistingTopologyFetch {
 /// over an already-open standing carrier (`#1295`).
 pub enum ExistingTopologyStreamOpen {
     Stream(NetworkTopologyEventStream),
+    NoExistingConnection,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+/// Outcome of an on-demand `POST /v1/network/topology/connection-details`
+/// reveal over an already-open standing carrier (`#1298`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExistingTopologyDetailFetch {
+    Detail(Box<DisclosedConnectionDetail>),
+    ReferenceExpired,
     NoExistingConnection,
     AccessRestricted,
     ReporterNeedsUpdate,

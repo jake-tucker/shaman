@@ -817,6 +817,13 @@ impl Window {
                 self.land_remote_network_sharing_set(remote, result);
                 return Vec::new();
             }
+            OwnAnswer::RemoteConnectionDetailsLoaded {
+                request_id,
+                response,
+            } => {
+                self.land_remote_connection_details(request_id, response);
+                return Vec::new();
+            }
         };
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {

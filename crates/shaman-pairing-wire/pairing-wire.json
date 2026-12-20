@@ -846,6 +846,18 @@
       }
     },
     "POST /v1/models/warm": {},
+    "POST /v1/network/topology/connection-details": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/DisclosedConnectionDetailRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/DisclosedConnectionDetail"
+        }
+      }
+    },
     "POST /v1/pull-requests/ci-logs": {
       "body": {
         "json": {
@@ -5165,6 +5177,48 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "DisclosedAddress": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DisclosedAddressKind",
+          "default": "unknown"
+        },
+        "value": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/DisclosedAddressSource",
+          "default": "unknown"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "x-always-written": [
+        "kind",
+        "value",
+        "source"
+      ]
+    },
+    "DisclosedAddressKind": {
+      "type": "string",
+      "enum": [
+        "direct",
+        "relay",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedAddressSource": {
+      "type": "string",
+      "enum": [
+        "offered_way",
+        "observed_endpoint",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DisclosedBackupEvidence": {
       "type": "string",
       "enum": [
@@ -5227,6 +5281,71 @@
         "state"
       ]
     },
+    "DisclosedBackupPathDetail": {
+      "type": "object",
+      "properties": {
+        "path_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/DisclosedPathKind",
+          "default": "unknown"
+        },
+        "reporter_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peer_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/DisclosedBackupState",
+          "default": "unknown"
+        },
+        "last_validation_age_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "latency_state": {
+          "$ref": "#/$defs/DisclosedLatencyState",
+          "default": "unknown"
+        },
+        "latency_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path_id"
+      ],
+      "x-always-written": [
+        "path_id",
+        "kind",
+        "state",
+        "latency_state"
+      ]
+    },
     "DisclosedBackupState": {
       "type": "string",
       "enum": [
@@ -5272,6 +5391,12 @@
         "backup_evidence": {
           "$ref": "#/$defs/DisclosedBackupEvidence",
           "default": "incomplete"
+        },
+        "detail_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5281,6 +5406,107 @@
         "connection_id",
         "state",
         "backup_evidence"
+      ]
+    },
+    "DisclosedConnectionDetail": {
+      "type": "object",
+      "properties": {
+        "reporter_fingerprint": {
+          "type": "string"
+        },
+        "reporter_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direction": {
+          "$ref": "#/$defs/DisclosedDirection",
+          "default": "unknown"
+        },
+        "peer_fingerprint": {
+          "type": "string"
+        },
+        "peer_name": {
+          "type": "string"
+        },
+        "connection_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/DisclosedConnectionState",
+          "default": "unknown"
+        },
+        "primary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedPathDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backups": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedBackupPathDetail"
+          }
+        },
+        "backup_evidence": {
+          "$ref": "#/$defs/DisclosedBackupEvidence",
+          "default": "incomplete"
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedAddress"
+          }
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedInterface"
+          }
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedOptionalObservation"
+          }
+        },
+        "next_detail_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reporter_fingerprint",
+        "peer_fingerprint",
+        "peer_name",
+        "connection_id"
+      ],
+      "x-always-written": [
+        "reporter_fingerprint",
+        "direction",
+        "peer_fingerprint",
+        "peer_name",
+        "connection_id",
+        "state",
+        "backup_evidence"
+      ]
+    },
+    "DisclosedConnectionDetailRequest": {
+      "type": "object",
+      "properties": {
+        "detail_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "detail_ref"
       ]
     },
     "DisclosedConnectionState": {
@@ -5441,6 +5667,48 @@
         "elapsed_ms"
       ]
     },
+    "DisclosedInterface": {
+      "type": "object",
+      "properties": {
+        "interface_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "interface_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "kind": {
+          "$ref": "#/$defs/DisclosedInterfaceKind",
+          "default": "unknown"
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "x-always-written": [
+        "kind"
+      ]
+    },
+    "DisclosedInterfaceKind": {
+      "type": "string",
+      "enum": [
+        "wifi",
+        "ethernet",
+        "other",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "DisclosedLatencyReading": {
       "type": "object",
       "properties": {
@@ -5478,6 +5746,40 @@
         "unknown"
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedObservationKind": {
+      "type": "string",
+      "enum": [
+        "tailscale",
+        "local_discovery",
+        "transport_diagnostic",
+        "unknown"
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedOptionalObservation": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DisclosedObservationKind",
+          "default": "unknown"
+        },
+        "attribution": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attribution",
+        "value"
+      ],
+      "x-always-written": [
+        "kind",
+        "attribution",
+        "value"
+      ]
     },
     "DisclosedPath": {
       "type": "object",
@@ -5526,6 +5828,66 @@
       "x-always-written": [
         "path_id",
         "kind"
+      ]
+    },
+    "DisclosedPathDetail": {
+      "type": "object",
+      "properties": {
+        "path_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/DisclosedPathKind",
+          "default": "unknown"
+        },
+        "reporter_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "peer_leg_carrier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DisclosedRelayLegCarrier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_response_age_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "latency_state": {
+          "$ref": "#/$defs/DisclosedLatencyState",
+          "default": "unknown"
+        },
+        "latency_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path_id"
+      ],
+      "x-always-written": [
+        "path_id",
+        "kind",
+        "latency_state"
       ]
     },
     "DisclosedPathKind": {

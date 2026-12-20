@@ -9,10 +9,11 @@ use std::collections::BTreeSet;
 
 use shaman_protocol::{
     ConnectionDirection, ConnectionWorkState, DisclosedBackupEvidence, DisclosedBackupPath,
-    DisclosedBackupState, DisclosedConnection, DisclosedConnectionState, DisclosedConnectivity,
-    DisclosedDirection, DisclosedHistoryEvent, DisclosedLatencyReading, DisclosedPath,
-    DisclosedPathKind, DisclosedRelayLegCarrier, LiveConnectionRecord, ReporterCoverage,
-    ReporterCoverageState, format_elapsed_age,
+    DisclosedBackupState, DisclosedConnection, DisclosedConnectionDetail, DisclosedConnectionState,
+    DisclosedConnectivity, DisclosedDirection, DisclosedHistoryEvent, DisclosedLatencyReading,
+    DisclosedLatencyState, DisclosedPath, DisclosedPathKind, DisclosedRelayLegCarrier,
+    LiveConnectionRecord, RemoteConnectionDetailStatus, ReporterCoverage, ReporterCoverageState,
+    format_elapsed_age,
 };
 
 use crate::status::StatusRole;
@@ -737,6 +738,151 @@ pub fn reconcile_directed_pairing(
     }
 }
 
+/// Plain-English status note when an on-demand remote connection detail reveal
+/// does not return details (`#1298`). Never mentions "version" or "floor".
+pub fn remote_detail_status_note(
+    status: RemoteConnectionDetailStatus,
+    reporter_name: &str,
+) -> String {
+    match status {
+        RemoteConnectionDetailStatus::Loaded => String::new(),
+        RemoteConnectionDetailStatus::ReferenceExpired => {
+            "Connection details are no longer available for this reference.".to_owned()
+        }
+        RemoteConnectionDetailStatus::AccessRestricted => {
+            format!("Access restricted — network read is not allowed on {reporter_name}.")
+        }
+        RemoteConnectionDetailStatus::ReporterNeedsUpdate => {
+            format!("Shaman on {reporter_name} needs updating to reveal connection details.")
+        }
+        RemoteConnectionDetailStatus::LocalNeedsUpdate => {
+            "Shaman on this machine needs updating to reveal connection details.".to_owned()
+        }
+        RemoteConnectionDetailStatus::NoExistingConnection => {
+            format!("No existing connection to {reporter_name}.")
+        }
+        RemoteConnectionDetailStatus::Unavailable => {
+            "Connection details are currently unavailable.".to_owned()
+        }
+    }
+}
+
+/// Plain-English latency label for a revealed remote path (`#1298`).
+pub fn disclosed_detail_latency_label(state: DisclosedLatencyState, ms: Option<u64>) -> String {
+    match (state, ms) {
+        (DisclosedLatencyState::Measured, Some(ms)) => format!("{ms} ms"),
+        (DisclosedLatencyState::AwaitingMeasurement, _) => "Awaiting measurement".to_owned(),
+        _ => "Unavailable".to_owned(),
+    }
+}
+
+/// Formats a strictly redacted diagnostic summary for one reported remote
+/// connection (`#1298`), safe for clipboard copy even after identifying
+/// network details have been revealed.
+///
+/// Strict allowlist: direction category, connection state, report standing and
+/// relative age, transport kinds, relay leg carriers, backup states/evidence,
+/// and (when revealed) measured latency and relative ages. Never includes
+/// addresses, hostnames, relay URLs, interfaces, Wi-Fi names, machine names,
+/// fingerprints, opaque references, credentials, grants, sessions, or raw
+/// errors.
+pub fn format_redacted_remote_connection_diagnostics(
+    direction: DisclosedDirection,
+    connection: &DisclosedConnection,
+    stale: bool,
+    delayed: bool,
+    last_progress_age_ms: Option<u64>,
+    revealed: Option<&DisclosedConnectionDetail>,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("Shaman network diagnostics (redacted)".to_owned());
+    lines.push("Scope: Reported remote connection".to_owned());
+    let dir_label = match direction {
+        DisclosedDirection::Outgoing => "Outgoing (from reporter)",
+        DisclosedDirection::Incoming => "Incoming (to reporter)",
+        DisclosedDirection::Unknown => "Unknown",
+    };
+    lines.push(format!("Direction: {dir_label}"));
+    lines.push(format!("Connection state: {}", connection.state.label()));
+    let standing = if stale {
+        "Stale"
+    } else if delayed {
+        "Current (updates delayed)"
+    } else {
+        "Current"
+    };
+    if let Some(age_ms) = last_progress_age_ms {
+        lines.push(format!(
+            "Report standing: {standing} (last progress {} ago)",
+            format_relative_age_ms(age_ms)
+        ));
+    } else {
+        lines.push(format!("Report standing: {standing}"));
+    }
+
+    lines.push(format!("Primary path: {}", connection.primary_label()));
+    if let Some(detail) = revealed
+        && let Some(primary) = &detail.primary
+    {
+        lines.push(format!(
+            "Primary latency: {}",
+            disclosed_detail_latency_label(primary.latency_state, primary.latency_ms)
+        ));
+        if let Some(age_ms) = primary.last_response_age_ms {
+            lines.push(format!(
+                "Primary last response: {} ago",
+                format_relative_age_ms(age_ms)
+            ));
+        }
+    }
+
+    lines.push(format!("Backups: {}", connection.backup_summary_label()));
+    let evidence_label = match connection.backup_evidence {
+        DisclosedBackupEvidence::Complete => "Complete",
+        DisclosedBackupEvidence::Incomplete => "Incomplete",
+    };
+    lines.push(format!("Backup evidence: {evidence_label}"));
+    if !connection.backups.is_empty() {
+        for (idx, backup) in connection.backups.iter().enumerate() {
+            let mut line = format!(
+                "- Backup {}: {} · {}",
+                idx + 1,
+                backup.state.label(),
+                backup.label()
+            );
+            if let Some(detail) = revealed
+                && let Some(bd) = detail.backups.get(idx)
+            {
+                let lat = disclosed_detail_latency_label(bd.latency_state, bd.latency_ms);
+                line.push_str(&format!(" · latency {lat}"));
+                if let Some(age_ms) = bd.last_validation_age_ms {
+                    line.push_str(&format!(
+                        " · validated {} ago",
+                        format_relative_age_ms(age_ms)
+                    ));
+                }
+            }
+            lines.push(line);
+        }
+    }
+
+    lines.push(
+        "Redaction: Addresses, hostnames, relay URLs, interfaces, machine names, and fingerprints are omitted."
+            .to_owned(),
+    );
+    lines.join("\n")
+}
+
+fn format_relative_age_ms(age_ms: u64) -> String {
+    if age_ms < 1_000 {
+        format!("{age_ms} ms")
+    } else if age_ms < 60_000 {
+        format!("{} s", age_ms / 1_000)
+    } else {
+        format!("{} min", age_ms / 60_000)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,5 +1292,139 @@ mod tests {
             AttributedConnectionAccount::from_local(&record, "local", "This machine", Some(0));
         assert_eq!(account.observation_age_ms, Some(0));
         assert_eq!(account.age_label(), "just now");
+    }
+
+    #[test]
+    fn remote_detail_status_notes_never_mention_version_or_floor() {
+        for status in [
+            RemoteConnectionDetailStatus::Loaded,
+            RemoteConnectionDetailStatus::ReferenceExpired,
+            RemoteConnectionDetailStatus::AccessRestricted,
+            RemoteConnectionDetailStatus::ReporterNeedsUpdate,
+            RemoteConnectionDetailStatus::LocalNeedsUpdate,
+            RemoteConnectionDetailStatus::NoExistingConnection,
+            RemoteConnectionDetailStatus::Unavailable,
+        ] {
+            let note = remote_detail_status_note(status, "Studio");
+            let lower = note.to_ascii_lowercase();
+            assert!(!lower.contains("version"), "note leaked version: {note}");
+            assert!(!lower.contains("floor"), "note leaked floor: {note}");
+        }
+    }
+
+    #[test]
+    fn redacted_remote_connection_diagnostics_excludes_identifiers_even_after_reveal() {
+        use shaman_protocol::{
+            DisclosedAddress, DisclosedAddressKind, DisclosedAddressSource, DisclosedBackupPath,
+            DisclosedBackupPathDetail, DisclosedBackupState, DisclosedConnectionState,
+            DisclosedInterface, DisclosedInterfaceKind, DisclosedObservationKind,
+            DisclosedOptionalObservation, DisclosedPath, DisclosedPathDetail, DisclosedPathKind,
+            DisclosedRelayLegCarrier,
+        };
+
+        let conn = DisclosedConnection {
+            connection_id: "c1".to_owned(),
+            state: DisclosedConnectionState::Active,
+            primary: Some(DisclosedPath {
+                path_id: "p1".to_owned(),
+                kind: DisclosedPathKind::RelayQuic,
+                reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+            }),
+            backups: vec![DisclosedBackupPath {
+                path_id: "p2".to_owned(),
+                kind: DisclosedPathKind::DirectQuic,
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::Ready,
+            }],
+            backup_evidence: DisclosedBackupEvidence::Complete,
+            detail_ref: Some("dref-secret-token-123".to_owned()),
+        };
+        let detail = DisclosedConnectionDetail {
+            reporter_fingerprint: "aa".repeat(32),
+            reporter_name: Some("Studio-Secret".to_owned()),
+            direction: DisclosedDirection::Outgoing,
+            peer_fingerprint: "bb".repeat(32),
+            peer_name: "NAS-Secret".to_owned(),
+            connection_id: "c1".to_owned(),
+            state: DisclosedConnectionState::Active,
+            primary: Some(DisclosedPathDetail {
+                path_id: "primary".to_owned(),
+                kind: DisclosedPathKind::RelayQuic,
+                reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                last_response_age_ms: Some(1200),
+                latency_state: DisclosedLatencyState::Measured,
+                latency_ms: Some(24),
+            }),
+            backups: vec![DisclosedBackupPathDetail {
+                path_id: "backup-1".to_owned(),
+                kind: DisclosedPathKind::DirectQuic,
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::Ready,
+                last_validation_age_ms: Some(5000),
+                latency_state: DisclosedLatencyState::Measured,
+                latency_ms: Some(8),
+            }],
+            backup_evidence: DisclosedBackupEvidence::Complete,
+            addresses: vec![
+                DisclosedAddress {
+                    kind: DisclosedAddressKind::Direct,
+                    value: "192.168.42.99:4433".to_owned(),
+                    source: DisclosedAddressSource::OfferedWay,
+                },
+                DisclosedAddress {
+                    kind: DisclosedAddressKind::Relay,
+                    value: "https://relay.private.example".to_owned(),
+                    source: DisclosedAddressSource::OfferedWay,
+                },
+            ],
+            interfaces: vec![DisclosedInterface {
+                interface_name: Some("en0".to_owned()),
+                interface_index: Some(4),
+                kind: DisclosedInterfaceKind::Wifi,
+                detail: Some("Wi-Fi: CorpOffice5G".to_owned()),
+            }],
+            observations: vec![DisclosedOptionalObservation {
+                kind: DisclosedObservationKind::Tailscale,
+                attribution: "Reported by Studio-Secret · Tailscale".to_owned(),
+                value: "100.64.0.9".to_owned(),
+            }],
+            next_detail_ref: Some("dref-next-456".to_owned()),
+        };
+
+        let text = format_redacted_remote_connection_diagnostics(
+            DisclosedDirection::Outgoing,
+            &conn,
+            false,
+            false,
+            Some(3000),
+            Some(&detail),
+        );
+        assert!(text.contains("Relay · QUIC"));
+        assert!(text.contains("UDP on reporter"));
+        assert!(text.contains("WebSocket on peer"));
+        assert!(text.contains("24 ms"));
+        assert!(text.contains("8 ms"));
+        for forbidden in [
+            "192.168.42.99",
+            "relay.private.example",
+            "en0",
+            "CorpOffice5G",
+            "100.64.0.9",
+            "Studio-Secret",
+            "NAS-Secret",
+            &"aa".repeat(32),
+            &"bb".repeat(32),
+            "dref-secret-token-123",
+            "dref-next-456",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "redacted diagnostics leaked `{forbidden}`:\n{text}"
+            );
+        }
     }
 }

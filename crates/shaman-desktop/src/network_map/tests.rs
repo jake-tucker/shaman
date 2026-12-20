@@ -4848,6 +4848,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                         latency: None,
                     }],
                     backup_evidence: DisclosedBackupEvidence::Complete,
+                    detail_ref: None,
                 }],
                 recent_changes: Vec::new(),
                 history_truncated: false,
@@ -4910,6 +4911,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                     }),
                     backups: Vec::new(),
                     backup_evidence: DisclosedBackupEvidence::Complete,
+                    detail_ref: None,
                 }],
                 recent_changes: Vec::new(),
                 history_truncated: false,
@@ -4976,6 +4978,7 @@ fn remote_connection_follows_promotion_distinguishes_replacement_and_surfaces_st
                     }),
                     backups: Vec::new(),
                     backup_evidence: DisclosedBackupEvidence::Incomplete,
+                    detail_ref: None,
                 }],
                 recent_changes: Vec::new(),
                 history_truncated: false,
@@ -6233,7 +6236,11 @@ fn remote_latency_history_scene_renders_latency_gap_history_redacted_copy_and_pu
         rt.state
             .network_map
             .snapshot()
-            .redacted_diagnostics_for(&map.selection, map.ended_connection.as_deref())
+            .redacted_diagnostics_for(
+                &map.selection,
+                map.ended_connection.as_deref(),
+                map.revealed_remote_detail(),
+            )
             .expect("redacted diagnostics available for reported connection")
     };
     assert!(copied.contains("Shaman network diagnostics (redacted)"));
@@ -6798,4 +6805,341 @@ fn reconciliation_prefers_local_evidence_and_retains_unmatched_accounts_without_
         unmatched_inspector.contains("combined count cannot be confirmed"),
         "unmatched overlapping reports must avoid claiming an exact combined count: {unmatched_inspector}"
     );
+}
+
+#[test]
+fn remote_connection_details_reveal_on_click_copy_redacted_and_release_on_leave_back_late_reply_and_last_window()
+ {
+    use shaman_protocol::{
+        DisclosedAddress, DisclosedAddressKind, DisclosedAddressSource, DisclosedBackupEvidence,
+        DisclosedBackupPathDetail, DisclosedBackupState, DisclosedConnection,
+        DisclosedConnectionDetail, DisclosedConnectionState, DisclosedConnectivity,
+        DisclosedDirection, DisclosedInterface, DisclosedInterfaceKind, DisclosedLatencyState,
+        DisclosedObservationKind, DisclosedOptionalObservation, DisclosedPath, DisclosedPathDetail,
+        DisclosedPathKind, DisclosedRelationship, DisclosedRelayLegCarrier,
+        RemoteConnectionDetailResponse, RemoteConnectionDetailStatus,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IPHONE_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let copied_log = opened.recorded.copied;
+    let mut asks = crate::testing::running(&mut rt);
+
+    crate::testing::pose(&mut rt, "network-map-remote-handoff");
+    rt.frame(1.0 / 60.0);
+
+    // 1. Before clicking "Show network details": no identifying details shown,
+    //    and zero FetchRemoteConnectionDetails requests emitted automatically.
+    assert!(rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none());
+    let before_text = collect_all_text(&rt, view::MAP_INSPECTOR_KEY);
+    assert!(!before_text.contains("relay.shaman.example"));
+    assert!(!before_text.contains("en0"));
+    assert!(!before_text.contains("StudioOffice"));
+    assert!(
+        crate::testing::asked(&mut asks).into_iter().all(|ask| {
+            !matches!(
+                ask,
+                crate::run::Ask::Own(
+                    crate::run::own::OwnRequest::FetchRemoteConnectionDetails { .. }
+                )
+            )
+        }),
+        "must not fetch remote details before explicit reveal"
+    );
+
+    // 2. Click "Show network details": emits exactly one FetchRemoteConnectionDetails
+    //    and shows loading status.
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    let emitted = crate::testing::asked(&mut asks);
+    let req_id_1 = emitted
+        .into_iter()
+        .find_map(|ask| match ask {
+            crate::run::Ask::Own(crate::run::own::OwnRequest::FetchRemoteConnectionDetails {
+                request_id,
+                request,
+            }) => {
+                assert_eq!(request.reporter_fingerprint, STUDIO_FP);
+                assert_eq!(request.direction, DisclosedDirection::Incoming);
+                assert_eq!(request.peer_fingerprint, IPHONE_FP);
+                assert_eq!(request.connection_id, "remote-conn-1");
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("explicit reveal must emit FetchRemoteConnectionDetails");
+    assert!(rt.find(view::MAP_REMOTE_DETAILS_STATUS_KEY).is_some());
+
+    let sample_detail = DisclosedConnectionDetail {
+        reporter_fingerprint: STUDIO_FP.to_owned(),
+        reporter_name: Some("Studio".to_owned()),
+        direction: DisclosedDirection::Incoming,
+        peer_fingerprint: IPHONE_FP.to_owned(),
+        peer_name: "iPhone".to_owned(),
+        connection_id: "remote-conn-1".to_owned(),
+        state: DisclosedConnectionState::Active,
+        primary: Some(DisclosedPathDetail {
+            path_id: "primary".to_owned(),
+            kind: DisclosedPathKind::RelayQuic,
+            reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+            peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+            last_response_age_ms: Some(1_800),
+            latency_state: DisclosedLatencyState::Measured,
+            latency_ms: Some(28),
+        }),
+        backups: vec![DisclosedBackupPathDetail {
+            path_id: "backup-1".to_owned(),
+            kind: DisclosedPathKind::DirectQuic,
+            reporter_leg_carrier: None,
+            peer_leg_carrier: None,
+            state: DisclosedBackupState::AwaitingValidation,
+            last_validation_age_ms: None,
+            latency_state: DisclosedLatencyState::AwaitingMeasurement,
+            latency_ms: None,
+        }],
+        backup_evidence: DisclosedBackupEvidence::Complete,
+        addresses: vec![DisclosedAddress {
+            kind: DisclosedAddressKind::Relay,
+            value: "https://relay.shaman.example".to_owned(),
+            source: DisclosedAddressSource::OfferedWay,
+        }],
+        interfaces: vec![DisclosedInterface {
+            interface_name: Some("en0".to_owned()),
+            interface_index: Some(4),
+            kind: DisclosedInterfaceKind::Wifi,
+            detail: Some("Wi-Fi: StudioOffice".to_owned()),
+        }],
+        observations: vec![DisclosedOptionalObservation {
+            kind: DisclosedObservationKind::LocalDiscovery,
+            attribution: "Reported by Studio · Local discovery".to_owned(),
+            value: "Observed passively on 1 local interface".to_owned(),
+        }],
+        next_detail_ref: None,
+    };
+
+    // 3. Deliver the reply: addresses, interfaces, relay legs, latency, and
+    //    attributed observations appear.
+    rt.update(|w, _| {
+        w.land_remote_connection_details(
+            req_id_1,
+            RemoteConnectionDetailResponse {
+                status: RemoteConnectionDetailStatus::Loaded,
+                detail: Some(sample_detail.clone()),
+            },
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let revealed_text = collect_all_text(&rt, view::MAP_REMOTE_DETAILS_KEY);
+    assert!(revealed_text.contains("https://relay.shaman.example"));
+    assert!(revealed_text.contains("Offered way"));
+    assert!(revealed_text.contains("en0"));
+    assert!(revealed_text.contains("StudioOffice"));
+    assert!(revealed_text.contains("28 ms"));
+    assert!(revealed_text.contains("Reported by Studio · Local discovery"));
+
+    // 4. Copy diagnostics while revealed: strict redacted allowlist excludes
+    //    all addresses, interfaces, names, and fingerprints.
+    press(&mut rt, view::MAP_COPY_DIAGNOSTICS_KEY);
+    let copied = copied_log
+        .borrow()
+        .last()
+        .cloned()
+        .expect("copied redacted diagnostics");
+    assert!(copied.contains("Relay · QUIC"));
+    assert!(copied.contains("UDP on reporter"));
+    assert!(copied.contains("WebSocket on peer"));
+    assert!(copied.contains("28 ms"));
+    for forbidden in [
+        "relay.shaman.example",
+        "en0",
+        "StudioOffice",
+        "Studio",
+        "iPhone",
+        STUDIO_FP,
+        IPHONE_FP,
+    ] {
+        assert!(
+            !copied.contains(forbidden),
+            "copied diagnostics leaked {forbidden:?}:\n{copied}"
+        );
+    }
+
+    // 5. Leaving inspection via parent relationship + pressing Back must NOT
+    //    restore revealed details.
+    press(&mut rt, "network-map-inspect-parent-reported-relationship");
+    assert!(rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none());
+    rt.update(|w, tx| {
+        w.network_map_step_back(&MapTarget::InPlace, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none(),
+        "Back navigation must not restore revealed remote details"
+    );
+
+    // 6. Late reply after hiding details is discarded completely.
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    let req_id_2 = crate::testing::asked(&mut asks)
+        .into_iter()
+        .find_map(|ask| match ask {
+            crate::run::Ask::Own(crate::run::own::OwnRequest::FetchRemoteConnectionDetails {
+                request_id,
+                ..
+            }) => Some(request_id),
+            _ => None,
+        })
+        .expect("second reveal request");
+    // Hide before reply arrives.
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    rt.update(|w, _| {
+        w.land_remote_connection_details(
+            req_id_2,
+            RemoteConnectionDetailResponse {
+                status: RemoteConnectionDetailStatus::Loaded,
+                detail: Some(sample_detail.clone()),
+            },
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none(),
+        "late reply after hiding must not restore revealed details"
+    );
+
+    // 7. Replacement connection invalidates in-flight reveal and drops late reply.
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    let req_id_3 = crate::testing::asked(&mut asks)
+        .into_iter()
+        .find_map(|ask| match ask {
+            crate::run::Ask::Own(crate::run::own::OwnRequest::FetchRemoteConnectionDetails {
+                request_id,
+                ..
+            }) => Some(request_id),
+            _ => None,
+        })
+        .expect("third reveal request");
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+            server_epoch: 1,
+            revision: 99,
+            coverage: vec![ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(10),
+                expires_in_ms: None,
+            }],
+            reports: vec![RemoteTopologyReport {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                stale: false,
+                delayed: false,
+                last_progress_age_ms: Some(10),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: IPHONE_FP.to_owned(),
+                    peer_name: "iPhone".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                    connections: vec![DisclosedConnection {
+                        connection_id: "remote-conn-2".to_owned(),
+                        state: DisclosedConnectionState::Active,
+                        primary: Some(DisclosedPath {
+                            path_id: "direct-2".to_owned(),
+                            kind: DisclosedPathKind::DirectQuic,
+                            reporter_leg_carrier: None,
+                            peer_leg_carrier: None,
+                        }),
+                        backups: Vec::new(),
+                        backup_evidence: DisclosedBackupEvidence::Complete,
+                        detail_ref: None,
+                    }],
+                }],
+            }],
+        });
+        w.land_remote_connection_details(
+            req_id_3,
+            RemoteConnectionDetailResponse {
+                status: RemoteConnectionDetailStatus::Loaded,
+                detail: Some(sample_detail.clone()),
+            },
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none(),
+        "late reply after connection replacement must be dropped"
+    );
+
+    // 8. Stream loss immediately clears revealed details, and last-window close
+    //    clears remote topology and rejects late replies.
+    rt.update(|w, _| w.reset_remote_topology_epoch());
+    crate::testing::pose(&mut rt, "network-map-remote-details-revealed");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(view::MAP_REMOTE_DETAILS_KEY).is_some());
+    rt.update(|w, _| w.land_remote_topology_stream_lost());
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(view::MAP_REMOTE_DETAILS_KEY).is_none(),
+        "stream loss must release revealed details immediately"
+    );
+
+    rt.update(|w, _| w.reset_remote_topology_epoch());
+    crate::testing::pose(&mut rt, "network-map-remote-handoff");
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, view::MAP_NETWORK_DETAILS_TOGGLE_KEY);
+    let req_id_4 = crate::testing::asked(&mut asks)
+        .into_iter()
+        .find_map(|ask| match ask {
+            crate::run::Ask::Own(crate::run::own::OwnRequest::FetchRemoteConnectionDetails {
+                request_id,
+                ..
+            }) => Some(request_id),
+            _ => None,
+        })
+        .expect("fourth reveal request");
+    rt.update(|w, tx| {
+        w.close_network_map(tx);
+        w.land_remote_connection_details(
+            req_id_4,
+            RemoteConnectionDetailResponse {
+                status: RemoteConnectionDetailStatus::Loaded,
+                detail: Some(sample_detail),
+            },
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.network_map.any_open());
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .reported_relationships
+            .is_empty()
+    );
+}
+
+#[test]
+fn remote_connection_details_scenes_render_revealed_and_unavailable_states() {
+    let mut rt = Opening::new().open().rt;
+
+    crate::testing::pose(&mut rt, "network-map-remote-details-revealed");
+    rt.frame(1.0 / 60.0);
+    let revealed = collect_all_text(&rt, view::MAP_REMOTE_DETAILS_KEY);
+    assert!(revealed.contains("https://relay.shaman.example"));
+    assert!(revealed.contains("en0"));
+    assert!(revealed.contains("Reported by Studio · Local discovery"));
+
+    crate::testing::pose(&mut rt, "network-map-remote-details-unavailable");
+    rt.frame(1.0 / 60.0);
+    let status = collect_all_text(&rt, view::MAP_REMOTE_DETAILS_STATUS_KEY);
+    assert!(status.contains("no longer available"));
+    assert!(!status.to_ascii_lowercase().contains("version"));
+    assert!(!status.to_ascii_lowercase().contains("floor"));
 }

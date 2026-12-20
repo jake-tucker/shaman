@@ -15,8 +15,9 @@ use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind}
 use shaman_protocol::{
     AcpChannel, LocalConnectivityHeartbeat, LocalConnectivitySnapshot, ManualAcpProvider,
     ManualAcpProviderSaved, ProviderId, ProviderInventory, RegistryCatalog, RegistryInstall,
-    RegistryInstallRequest, RegistryUpdate, RemoteConnectivitySnapshot, RemoteHealth,
-    RemoteNetworkTopologySnapshot, ServingStanding, SessionError, UpdatePeerRequest,
+    RegistryInstallRequest, RegistryUpdate, RemoteConnectionDetailRequest,
+    RemoteConnectionDetailResponse, RemoteConnectionDetailStatus, RemoteConnectivitySnapshot,
+    RemoteHealth, RemoteNetworkTopologySnapshot, ServingStanding, SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -65,6 +66,13 @@ pub enum OwnRequest {
         request_id: u64,
         remote: String,
         share: bool,
+    },
+    /// `POST /v1/pairing/network/remote-topology/connection-details`: explicitly
+    /// fetches identifying network details for one currently disclosed remote
+    /// connection via its temporary scoped opaque reference (`#1298`).
+    FetchRemoteConnectionDetails {
+        request_id: u64,
+        request: RemoteConnectionDetailRequest,
     },
 }
 
@@ -135,6 +143,13 @@ pub enum OwnAnswer {
         request_id: u64,
         remote: String,
         result: Result<(), ProviderFailure>,
+    },
+    /// Answer to [`OwnRequest::FetchRemoteConnectionDetails`] (`#1298`),
+    /// fenced by `request_id` so late replies after leaving inspection,
+    /// Back navigation, replacement, withdrawal, or stream loss are dropped.
+    RemoteConnectionDetailsLoaded {
+        request_id: u64,
+        response: RemoteConnectionDetailResponse,
     },
 }
 
@@ -405,6 +420,22 @@ pub(crate) fn carry_out(
                     request_id,
                     remote,
                     result,
+                });
+            }
+            OwnRequest::FetchRemoteConnectionDetails {
+                request_id,
+                request,
+            } => {
+                let response = administration
+                    .local_remote_connection_details(request)
+                    .await
+                    .unwrap_or(RemoteConnectionDetailResponse {
+                        status: RemoteConnectionDetailStatus::Unavailable,
+                        detail: None,
+                    });
+                let _ = answers.send(OwnAnswer::RemoteConnectionDetailsLoaded {
+                    request_id,
+                    response,
                 });
             }
             OwnRequest::Peers(request) => {

@@ -58,7 +58,7 @@ impl PeerAccess {
 
 /// Every route of the Session API a Peer may ask, as the Server's route table
 /// spells it, and what asking it takes.
-pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 106] = {
+pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 107] = {
     use PeerAccess::{Enrolled, Requires, RequiresBoth};
     use PeerCapability::{ForgeRead, NetworkRead, SessionsOperate, SessionsRead};
     const READ: PeerAccess = Requires(SessionsRead);
@@ -146,9 +146,10 @@ pub(super) const PEER_ROUTES: [(&str, &str, PeerAccess); 106] = {
         ("POST", "/v1/usage-metrics", USAGE),
         ("POST", "/v1/usage-metrics/insights", USAGE),
         // Filtered network topology disclosed to Peers holding live
-        // `network:read` (ADR-0106, #1295).
+        // `network:read` (ADR-0106, #1295, #1296, #1298).
         ("GET", "/v1/network/topology", NETWORK),
         ("GET", "/v1/network/topology/events", NETWORK),
+        ("POST", "/v1/network/topology/connection-details", NETWORK),
         ("POST", "/v1/sessions", OPERATE),
         ("DELETE", "/v1/sessions/{session_id}", OPERATE),
         ("POST", "/v1/sessions/{session_id}/agent-selection", OPERATE),

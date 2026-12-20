@@ -96,6 +96,10 @@ pub(crate) struct NetworkMapHost {
     /// Shared per-connection local traffic rate sampler across visible map
     /// windows (`#1252`, `#1282`).
     traffic_sampler: shaman_protocol::TrafficRateSampler,
+    /// Monotonic request ID fencing on-demand remote connection detail reveals
+    /// (`#1298`) so late replies after leaving inspection, Back, replacement,
+    /// withdrawal, or stream loss are dropped.
+    next_remote_detail_request_id: u64,
 }
 
 impl Default for NetworkMapHost {
@@ -146,6 +150,7 @@ impl Default for NetworkMapHost {
             remote_topology_revision: 0,
             remote_topology_epoch: 0,
             traffic_sampler: shaman_protocol::TrafficRateSampler::default(),
+            next_remote_detail_request_id: 1,
         }
     }
 }
@@ -171,6 +176,36 @@ impl NetworkMapHost {
             } else {
                 map.hide_and_release_network_details();
             }
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_remote_connection_detail(
+        &mut self,
+        detail: shaman_protocol::DisclosedConnectionDetail,
+    ) {
+        if let Some(map) = self.in_place.as_mut() {
+            let selection = map.selection.clone();
+            map.remote_detail_state =
+                Some(Box::new(model::RemoteConnectionDetailState::Revealed {
+                    selection,
+                    detail: Box::new(detail),
+                }));
+        }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_remote_connection_detail_unavailable(
+        &mut self,
+        status: shaman_protocol::RemoteConnectionDetailStatus,
+    ) {
+        if let Some(map) = self.in_place.as_mut() {
+            let selection = map.selection.clone();
+            map.remote_detail_state =
+                Some(Box::new(model::RemoteConnectionDetailState::Unavailable {
+                    selection,
+                    status,
+                }));
         }
     }
 
@@ -735,13 +770,15 @@ impl Window {
     }
 
     /// Copies a redacted diagnostic summary for the currently inspected pairing
-    /// or connection in `target` using the strict `#1252` / `#1283` allowlist,
-    /// even when technical network details are currently revealed.
+    /// or connection in `target` using the strict `#1252` / `#1283` / `#1298`
+    /// allowlist, even when technical network details are currently revealed.
     pub(crate) fn copy_network_map_diagnostics(&mut self, target: &MapTarget, tx: &mut Tx) {
         let text = self.network_map.window(target).and_then(|map| {
-            self.network_map
-                .snapshot
-                .redacted_diagnostics_for(&map.selection, map.ended_connection.as_deref())
+            self.network_map.snapshot.redacted_diagnostics_for(
+                &map.selection,
+                map.ended_connection.as_deref(),
+                map.revealed_remote_detail(),
+            )
         });
         if let Some(text) = text {
             self.services.clipboard.copy(tx, text);
@@ -751,6 +788,166 @@ impl Window {
             if matches!(target, MapTarget::Detached(_)) {
                 tx.local_only();
             }
+        }
+    }
+
+    /// Toggles on-demand technical network details in `target`. For local
+    /// selections this materializes or drops permitted local details; for an
+    /// inspected reported remote connection (`#1298`) this requests identifying
+    /// details strictly on explicit reveal via the local Server's scoped
+    /// temporary reference, or hides and releases them immediately.
+    pub(crate) fn toggle_network_map_details(&mut self, target: &MapTarget, tx: &mut Tx) {
+        let snapshot = self.network_map.snapshot.clone();
+        let next_request_id = self.network_map.next_remote_detail_request_id;
+        let mut consumed_request_id = false;
+        let remote_request = {
+            let Some(map) = self.network_map.window_mut(target) else {
+                return;
+            };
+            if let MapSelection::ReportedConnection {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+                connection_id,
+            } = map.selection.clone()
+            {
+                if map.network_details_revealed() {
+                    map.hide_and_release_network_details();
+                    None
+                } else {
+                    let live = snapshot
+                        .reported_connection(
+                            &reporter_fingerprint,
+                            direction,
+                            &peer_fingerprint,
+                            &connection_id,
+                        )
+                        .is_some_and(|(rel, _)| !rel.stale);
+                    if !live {
+                        map.remote_detail_state =
+                            Some(Box::new(model::RemoteConnectionDetailState::Unavailable {
+                                selection: map.selection.clone(),
+                                status:
+                                    shaman_protocol::RemoteConnectionDetailStatus::ReferenceExpired,
+                            }));
+                        None
+                    } else {
+                        consumed_request_id = true;
+                        map.remote_detail_state =
+                            Some(Box::new(model::RemoteConnectionDetailState::Loading {
+                                request_id: next_request_id,
+                                selection: map.selection.clone(),
+                            }));
+                        Some((
+                            next_request_id,
+                            shaman_protocol::RemoteConnectionDetailRequest {
+                                reporter_fingerprint,
+                                direction,
+                                peer_fingerprint,
+                                connection_id,
+                            },
+                        ))
+                    }
+                }
+            } else {
+                map.toggle_network_details(&snapshot);
+                None
+            }
+        };
+        if consumed_request_id {
+            self.network_map.next_remote_detail_request_id = self
+                .network_map
+                .next_remote_detail_request_id
+                .saturating_add(1);
+        }
+        if matches!(target, MapTarget::Detached(_)) {
+            tx.local_only();
+        }
+        if let Some((request_id, request)) = remote_request {
+            self.reply(vec![crate::run::Ask::Own(
+                crate::run::own::OwnRequest::FetchRemoteConnectionDetails {
+                    request_id,
+                    request,
+                },
+            )]);
+        }
+    }
+
+    /// Applies an on-demand remote connection detail answer (`#1298`),
+    /// discarding late replies if the window closed, selection moved, Back was
+    /// pressed, details were hidden, or the connection was replaced/withdrawn
+    /// or went stale while the request was in flight.
+    pub(crate) fn land_remote_connection_details(
+        &mut self,
+        request_id: u64,
+        response: shaman_protocol::RemoteConnectionDetailResponse,
+    ) {
+        let snapshot = self.network_map.snapshot.clone();
+        let apply = |map: &mut NetworkMapWindow| {
+            let expected_selection = match map.remote_detail_state.as_deref() {
+                Some(model::RemoteConnectionDetailState::Loading {
+                    request_id: active_id,
+                    selection,
+                }) if *active_id == request_id => selection.clone(),
+                _ => return,
+            };
+            if !map.inspector_open || map.selection != expected_selection {
+                map.remote_detail_state = None;
+                return;
+            }
+            let MapSelection::ReportedConnection {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+                connection_id,
+            } = &expected_selection
+            else {
+                map.remote_detail_state = None;
+                return;
+            };
+            let still_live = snapshot
+                .reported_connection(
+                    reporter_fingerprint,
+                    *direction,
+                    peer_fingerprint,
+                    connection_id,
+                )
+                .is_some_and(|(rel, _)| !rel.stale);
+            if !still_live {
+                map.remote_detail_state = None;
+                return;
+            }
+            if response.status == shaman_protocol::RemoteConnectionDetailStatus::Loaded
+                && let Some(detail) = response.detail.as_ref()
+                && detail.reporter_fingerprint == *reporter_fingerprint
+                && detail.direction == *direction
+                && detail.peer_fingerprint == *peer_fingerprint
+                && detail.connection_id == *connection_id
+            {
+                map.remote_detail_state =
+                    Some(Box::new(model::RemoteConnectionDetailState::Revealed {
+                        selection: expected_selection,
+                        detail: Box::new(detail.clone()),
+                    }));
+            } else {
+                let status =
+                    if response.status == shaman_protocol::RemoteConnectionDetailStatus::Loaded {
+                        shaman_protocol::RemoteConnectionDetailStatus::Unavailable
+                    } else {
+                        response.status
+                    };
+                map.remote_detail_state =
+                    Some(Box::new(model::RemoteConnectionDetailState::Unavailable {
+                        selection: expected_selection,
+                        status,
+                    }));
+            }
+        };
+        if let Some(in_place) = self.network_map.in_place.as_mut() {
+            apply(in_place);
+        }
+        for detached in self.network_map.detached.values_mut() {
+            apply(detached);
         }
     }
 

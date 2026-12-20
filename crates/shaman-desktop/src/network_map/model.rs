@@ -1608,6 +1608,7 @@ impl NetworkMapSnapshot {
         &self,
         selection: &MapSelection,
         ended: Option<&EndedConnectionRecord>,
+        revealed_remote: Option<&shaman_protocol::DisclosedConnectionDetail>,
     ) -> Option<String> {
         let evidence_limitations = self.evidence_limitations_for(selection, ended);
         let evidence_stale = self.connectivity_stream_stale || self.evidence.is_unavailable();
@@ -1824,20 +1825,39 @@ impl NetworkMapSnapshot {
                     peer_fingerprint,
                     connection_id,
                 )?;
-                let history: Vec<DisclosedHistoryEvent> = rel
-                    .connection_history(connection_id)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                Some(
-                    shaman_client_model::network_topology::format_remote_redacted_diagnostics(
-                        true,
-                        rel.stale,
-                        rel.history_gap,
-                        &[conn],
-                        &history,
-                    ),
-                )
+                let matching_detail = revealed_remote.filter(|d| {
+                    d.reporter_fingerprint == *reporter_fingerprint
+                        && d.direction == *direction
+                        && d.peer_fingerprint == *peer_fingerprint
+                        && d.connection_id == *connection_id
+                });
+                if let Some(detail) = matching_detail {
+                    Some(
+                        shaman_client_model::network_topology::format_redacted_remote_connection_diagnostics(
+                            rel.direction,
+                            conn,
+                            rel.stale,
+                            rel.delayed,
+                            rel.last_progress_age_ms,
+                            Some(detail),
+                        ),
+                    )
+                } else {
+                    let history: Vec<DisclosedHistoryEvent> = rel
+                        .connection_history(connection_id)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    Some(
+                        shaman_client_model::network_topology::format_remote_redacted_diagnostics(
+                            true,
+                            rel.stale,
+                            rel.history_gap,
+                            &[conn],
+                            &history,
+                        ),
+                    )
+                }
             }
             _ => None,
         }
@@ -2736,6 +2756,28 @@ pub(crate) struct RevealedNetworkDetails {
     pub(crate) interfaces: Vec<RevealedInterfaceDetail>,
 }
 
+/// Ephemeral on-demand reveal state for one inspected reported remote
+/// connection (`#1298`). Never stored in navigation history; dropped
+/// immediately on leaving inspection, Back/Forward, replacement, withdrawal,
+/// staleness, stream loss, or last-window cleanup.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum RemoteConnectionDetailState {
+    #[default]
+    Hidden,
+    Loading {
+        request_id: u64,
+        selection: MapSelection,
+    },
+    Revealed {
+        selection: MapSelection,
+        detail: Box<shaman_protocol::DisclosedConnectionDetail>,
+    },
+    Unavailable {
+        selection: MapSelection,
+        status: shaman_protocol::RemoteConnectionDetailStatus,
+    },
+}
+
 impl RevealedNetworkDetails {
     pub(crate) fn for_selection(
         selection: &MapSelection,
@@ -2927,6 +2969,10 @@ pub(crate) struct NetworkMapWindow {
     /// on selection change, inspector close, map close, or window switch
     /// (`#1253`, `#1283`).
     pub(crate) revealed_details: Option<RevealedNetworkDetails>,
+    /// Ephemeral on-demand reveal state for one inspected reported remote
+    /// connection (`#1298`), dropped immediately on leaving inspection,
+    /// replacement, withdrawal, staleness, or stream loss.
+    pub(crate) remote_detail_state: Option<Box<RemoteConnectionDetailState>>,
     /// Transient UI confirmation after **Copy diagnostics** for the current
     /// inspection (`#1283`).
     pub(crate) copied_diagnostics: bool,
@@ -2964,6 +3010,7 @@ impl Default for NetworkMapWindow {
             selected_remote_history_event_id: None,
             performance_details_open: false,
             revealed_details: None,
+            remote_detail_state: None,
             copied_diagnostics: false,
             visible: true,
         }
@@ -3123,6 +3170,26 @@ impl NetworkMapWindow {
 
     pub(crate) fn network_details_revealed(&self) -> bool {
         self.revealed_details.is_some()
+            || matches!(
+                self.remote_detail_state.as_deref(),
+                Some(
+                    RemoteConnectionDetailState::Loading { .. }
+                        | RemoteConnectionDetailState::Revealed { .. }
+                )
+            )
+    }
+
+    pub(crate) fn revealed_remote_detail(
+        &self,
+    ) -> Option<&shaman_protocol::DisclosedConnectionDetail> {
+        match self.remote_detail_state.as_deref() {
+            Some(RemoteConnectionDetailState::Revealed { selection, detail })
+                if *selection == self.selection =>
+            {
+                Some(detail.as_ref())
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn reveal_network_details(&mut self, snapshot: &NetworkMapSnapshot) {
@@ -3131,6 +3198,7 @@ impl NetworkMapWindow {
 
     pub(crate) fn hide_and_release_network_details(&mut self) {
         self.revealed_details = None;
+        self.remote_detail_state = None;
     }
 
     pub(crate) fn toggle_network_details(&mut self, snapshot: &NetworkMapSnapshot) {
@@ -3677,6 +3745,39 @@ impl NetworkMapWindow {
                 self.revealed_details =
                     RevealedNetworkDetails::for_selection(&self.selection, snapshot);
             }
+        }
+
+        let remote_still_valid = match self.remote_detail_state.as_deref() {
+            None | Some(RemoteConnectionDetailState::Hidden) => true,
+            Some(
+                RemoteConnectionDetailState::Loading { selection, .. }
+                | RemoteConnectionDetailState::Revealed { selection, .. }
+                | RemoteConnectionDetailState::Unavailable { selection, .. },
+            ) => {
+                if !self.inspector_open || *selection != self.selection {
+                    false
+                } else if let MapSelection::ReportedConnection {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                    connection_id,
+                } = selection
+                {
+                    snapshot
+                        .reported_connection(
+                            reporter_fingerprint,
+                            *direction,
+                            peer_fingerprint,
+                            connection_id,
+                        )
+                        .is_some_and(|(rel, _)| !rel.stale)
+                } else {
+                    false
+                }
+            }
+        };
+        if !remote_still_valid {
+            self.remote_detail_state = None;
         }
 
         self.rebuild_graph(snapshot);

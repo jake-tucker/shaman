@@ -297,6 +297,9 @@ pub struct ServerTimings {
     /// Optional injectable `(SystemTime, Instant)` wake clock for deterministic
     /// wake-invalidation tests (`#1288`).
     pub tailscale_wake_clock: Option<SharedWakeClock>,
+    /// Lifetime of a temporary opaque connection detail reference issued on
+    /// `GET /v1/network/topology/events` (default `60 s`; `#1298`).
+    pub remote_topology_detail_ref_ttl: Duration,
     pub checkout_observation_interval: Duration,
     /// How long after a discovery of the Repositories within the Workspace
     /// Roots finished the Workspace listings that follow reuse it before one
@@ -705,6 +708,7 @@ impl Default for ServerTimings {
             tailscale_provider: None,
             tailscale_wake_poll_interval: Duration::from_secs(2),
             tailscale_wake_clock: None,
+            remote_topology_detail_ref_ttl: crate::protocol::DEFAULT_REMOTE_TOPOLOGY_DETAIL_REF_TTL,
             checkout_observation_interval: Duration::from_secs(1),
             root_discovery_memo: Duration::from_secs(3),
             root_discovery_wait: Duration::from_secs(1),
@@ -2197,6 +2201,10 @@ struct ServerParts {
     /// Shared passive local Tailscale status observer, bounded independently of
     /// network map visibility (`#1288`).
     tailscale: Arc<crate::tailscale::TailscaleObserver>,
+    /// Reporter-side registry of temporary opaque connection detail references
+    /// scoped to viewer, active SSE subscription, and already-disclosed live
+    /// connection (`#1298`).
+    topology_detail_refs: network_topology::TopologyDetailRefRegistry,
     /// Experimental post-quantum interactive pairing bridge bound to
     /// `serving.subscribe_interactive_pairing()` (ADR-0118, #1144).
     interactive_pairing: crate::serving::pq_interactive::InteractivePairingBridge,
@@ -3312,6 +3320,7 @@ async fn started(
         local_connectivity_latest_revision: std::sync::atomic::AtomicU64::new(0),
         local_connectivity_cache: std::sync::Mutex::new(None),
         remote_topology_hub: network_topology::SharedRemoteTopologyHub::new(),
+        topology_detail_refs: network_topology::TopologyDetailRefRegistry::new(),
         interactive_pairing,
         wsl: wsl.clone(),
         wsl_service: wsl_service.clone(),

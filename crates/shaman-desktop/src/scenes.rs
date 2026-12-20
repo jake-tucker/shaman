@@ -2756,6 +2756,19 @@ pub(crate) const SCENES: &[Scene] = &[
     ("network-map-evidence-revealed", |w| {
         pose_network_map_evidence_inspector(w, true);
     }),
+    // Desktop network map inspecting an authorised reported remote connection with
+    // revealed addresses, interfaces, relay legs, and attributed observations (#1298).
+    ("network-map-remote-details-revealed", |w| {
+        pose_network_map_remote_details_revealed(w);
+    }),
+    // Desktop network map inspecting a reported remote connection whose on-demand
+    // detail reference expired or was rejected (#1298).
+    ("network-map-remote-details-unavailable", |w| {
+        pose_network_map_remote_handoff(w);
+        w.network_map.pose_remote_connection_detail_unavailable(
+            shaman_protocol::RemoteConnectionDetailStatus::ReferenceExpired,
+        );
+    }),
     ("network-map-connection-performance", |w| {
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
         // Feed a second sample 1s later so the shared traffic rate sampler shows live rates.
@@ -7517,6 +7530,7 @@ fn pose_network_map_remote_handoff(w: &mut Window) {
                         latency: None,
                     }],
                     backup_evidence: DisclosedBackupEvidence::Complete,
+                    detail_ref: None,
                 }],
                 recent_changes: Vec::new(),
                 history_truncated: false,
@@ -7599,6 +7613,7 @@ fn pose_network_map_remote_latency_history(w: &mut Window) {
                         latency: Some(DisclosedLatencyReading::measured(11, 3_000)),
                     }],
                     backup_evidence: DisclosedBackupEvidence::Complete,
+                    detail_ref: None,
                 }],
                 recent_changes: vec![
                     DisclosedHistoryEvent {
@@ -7647,6 +7662,68 @@ fn pose_network_map_remote_latency_history(w: &mut Window) {
         );
         map.select_remote_history_event("evt-handoff".to_owned());
     }
+}
+
+fn pose_network_map_remote_details_revealed(w: &mut Window) {
+    use shaman_protocol::{
+        DisclosedAddress, DisclosedAddressKind, DisclosedAddressSource, DisclosedBackupEvidence,
+        DisclosedBackupPathDetail, DisclosedBackupState, DisclosedConnectionDetail,
+        DisclosedConnectionState, DisclosedDirection, DisclosedInterface, DisclosedInterfaceKind,
+        DisclosedLatencyState, DisclosedObservationKind, DisclosedOptionalObservation,
+        DisclosedPathDetail, DisclosedPathKind, DisclosedRelayLegCarrier,
+    };
+
+    const STUDIO_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IPHONE_FP: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    pose_network_map_remote_handoff(w);
+    w.network_map
+        .pose_remote_connection_detail(DisclosedConnectionDetail {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: Some("Studio".to_owned()),
+            direction: DisclosedDirection::Incoming,
+            peer_fingerprint: IPHONE_FP.to_owned(),
+            peer_name: "iPhone".to_owned(),
+            connection_id: "remote-conn-1".to_owned(),
+            state: DisclosedConnectionState::Active,
+            primary: Some(DisclosedPathDetail {
+                path_id: "primary".to_owned(),
+                kind: DisclosedPathKind::RelayQuic,
+                reporter_leg_carrier: Some(DisclosedRelayLegCarrier::Udp),
+                peer_leg_carrier: Some(DisclosedRelayLegCarrier::WebSocket),
+                last_response_age_ms: Some(1_800),
+                latency_state: DisclosedLatencyState::Measured,
+                latency_ms: Some(28),
+            }),
+            backups: vec![DisclosedBackupPathDetail {
+                path_id: "backup-1".to_owned(),
+                kind: DisclosedPathKind::DirectQuic,
+                reporter_leg_carrier: None,
+                peer_leg_carrier: None,
+                state: DisclosedBackupState::AwaitingValidation,
+                last_validation_age_ms: None,
+                latency_state: DisclosedLatencyState::AwaitingMeasurement,
+                latency_ms: None,
+            }],
+            backup_evidence: DisclosedBackupEvidence::Complete,
+            addresses: vec![DisclosedAddress {
+                kind: DisclosedAddressKind::Relay,
+                value: "https://relay.shaman.example".to_owned(),
+                source: DisclosedAddressSource::OfferedWay,
+            }],
+            interfaces: vec![DisclosedInterface {
+                interface_name: Some("en0".to_owned()),
+                interface_index: Some(4),
+                kind: DisclosedInterfaceKind::Wifi,
+                detail: Some("Wi-Fi: StudioOffice".to_owned()),
+            }],
+            observations: vec![DisclosedOptionalObservation {
+                kind: DisclosedObservationKind::LocalDiscovery,
+                attribution: "Reported by Studio · Local discovery".to_owned(),
+                value: "Observed passively on 1 local interface".to_owned(),
+            }],
+            next_detail_ref: None,
+        });
 }
 
 fn pose_network_map_evidence_inspector(w: &mut Window, revealed: bool) {
