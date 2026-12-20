@@ -482,10 +482,9 @@ impl RelayController {
             .log_in(address, afresh, |held| Box::new(relay(held)))
             .await?;
         let standing = match lead.standing {
-            LoginStanding::UnderWay(mut login) => {
-                login.instructions = None;
-                RelayLoginStanding::UnderWay { login }
-            }
+            // An explicit login request can reopen the same instructions.
+            // Listings and progress streams expose only the attempt and outcome.
+            LoginStanding::UnderWay(login) => RelayLoginStanding::UnderWay { login },
             LoginStanding::Begun(login) => RelayLoginStanding::Begun { login },
             LoginStanding::Standing(relay) => {
                 // Explicitly retrying login on a standing entry bypasses any
