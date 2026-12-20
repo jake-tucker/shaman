@@ -133,6 +133,13 @@ pub(super) fn pose_edit(window: &mut Window, invalid: bool) {
 
 fn pose_managed_peers(window: &mut Window) {
     pose_peer_list(window);
+    fixtures::remotes(window, Vec::new());
+    let _ = window
+        .model
+        .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+            event: Box::new(fixtures::identity_standing()),
+            moment: std::time::Instant::now(),
+        });
     for peer in window.model.peers() {
         window.settings.peers.manage(peer.fingerprint.clone());
     }
@@ -567,4 +574,13 @@ pub(super) fn pose_forbidden_beginning(window: &mut Window) {
         error: "That approval posture is past what this server allows you.".to_owned(),
     });
     window.show_draft();
+}
+
+pub(super) fn pose_peer_resume(window: &mut Window) {
+    pose_managed_peers(window);
+    let mut peer = window.model.peers()[0].clone();
+    peer.saved_grant = Some(PeerGrantPreset::Observe.grant());
+    peer.grant = PeerGrant::new([], PostureCeiling::Routine).into();
+    fixtures::peers(window, vec![peer.clone()]);
+    window.settings.peers.pose_edit(&peer, |_| {});
 }

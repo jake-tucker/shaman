@@ -82,6 +82,8 @@ fn make_peer(
         name: name.to_owned(),
         behind: false,
         connected,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: paths,
         paired_at: None,
         last_seen_at: None,

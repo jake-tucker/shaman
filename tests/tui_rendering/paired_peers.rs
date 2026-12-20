@@ -49,6 +49,8 @@ fn peer(name: &str, grant: PeerGrant) -> Peer {
         last_seen_at: None,
         grant: grant.into(),
         identity: None,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         network_sharing: Default::default(),
     }
@@ -339,11 +341,13 @@ fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
         assert_says(&application, "[ ] Let its agents act here");
         assert_says(
             &application,
-            "Saving stops whatever its agents have running here.",
+            "Saving stops and deletes this peer's delegated work. Top-level sessions stay.",
         );
         press_each(&mut application, [KeyCode::Down, KeyCode::Left]);
         assert_says(&application, "‹ Contained ›");
 
+        press_each(&mut application, [KeyCode::Enter]);
+        assert_says(&application, "Enter confirm");
         let (request, peer_id, update) = saving(press(&mut application, KeyCode::Enter));
         assert_eq!(peer_id, "peer-desk");
         assert_eq!(
@@ -354,6 +358,7 @@ fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
                     posture_ceiling: Some(PostureCeiling::Contained),
                 },
                 add_capabilities: Vec::new(),
+                expected_revision: Some(0),
                 remove_capabilities: vec![PeerCapability::AgentsRemote],
             }
         );
@@ -383,6 +388,8 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
         name: "studio".to_owned(),
         behind: false,
         connected: true,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         paired_at: None,
         last_seen_at: None,
@@ -557,6 +564,7 @@ fn a_change_refused_says_why_and_is_still_there_to_save() {
     let mut application = opened(true, two_peers());
     press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
     assert_says(&application, "‹ Paused ›");
+    press_each(&mut application, [KeyCode::Enter]);
     let (first, _, asked) = saving(press(&mut application, KeyCode::Enter));
     let why = "the peers could not be written";
     answer(&mut application, first, Err(why.to_owned()));
@@ -577,6 +585,7 @@ fn a_change_refused_says_why_and_is_still_there_to_save() {
 fn a_change_refused_once_its_editor_is_left_says_why_beside_the_peers() {
     let mut application = opened(true, two_peers());
     press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
+    press_each(&mut application, [KeyCode::Enter]);
     let (request, ..) = saving(press(&mut application, KeyCode::Enter));
     press_each(&mut application, [KeyCode::Esc]);
     answer(
@@ -780,4 +789,17 @@ fn the_acts_of_the_view_have_names_of_their_own() {
     ] {
         assert_eq!(command.as_str(), id);
     }
+}
+
+#[test]
+fn a_connected_paused_peer_reviews_saved_access_before_resuming() {
+    let mut peers = two_peers();
+    peers[0].grant = PeerGrant::new([], PostureCeiling::Routine).into();
+    peers[0].saved_grant = Some(PeerGrantPreset::Observe.grant());
+    let mut application = opened(true, peers);
+    press_each(&mut application, [KeyCode::Enter]);
+    assert_says(&application, "Review saved access");
+    let (_, _, update) = saving(press(&mut application, KeyCode::Enter));
+    assert_eq!(update.add_capabilities, vec![PeerCapability::SessionsRead]);
+    assert_eq!(update.grant.posture_ceiling, Some(PostureCeiling::Ask));
 }

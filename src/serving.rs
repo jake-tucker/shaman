@@ -1470,6 +1470,10 @@ enum TokenState {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredPeer {
+    #[serde(default)]
+    grant_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_grant: Option<PeerGrant>,
     id: String,
     #[serde(with = "shaman_relay_protocol::v2::fingerprint_hex")]
     pin: Fingerprint,
@@ -1560,6 +1564,9 @@ impl StoredPeer {
     fn hold(&mut self, grant: &PeerGrant) {
         if self.grant() != *grant {
             self.grant_edits += 1;
+            self.grant_revision = uuid::Uuid::new_v4().as_u64_pair().0;
+            self.saved_grant =
+                (grant.is_paused() && !self.capabilities.is_empty()).then(|| self.grant());
         }
         self.capabilities = grant.capabilities().to_vec();
         self.posture_ceiling = grant.posture_ceiling();
@@ -1574,6 +1581,8 @@ impl StoredPeer {
             name: self.name(),
             behind,
             connected,
+            saved_grant: self.saved_grant.clone(),
+            grant_revision: self.grant_revision,
             active_paths: Vec::new(),
             paired_at: self.paired_at,
             last_seen_at: self.last_seen_at,
@@ -3151,6 +3160,15 @@ impl ServingController {
                 ));
             };
             let before = peer.grant();
+            if request
+                .expected_revision
+                .is_some_and(|revision| revision != peer.grant_revision)
+            {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::InvalidCommand,
+                    "Access changed. Reopen the editor to review the current permissions.",
+                ));
+            }
             let after = edited(before.clone(), request)?;
             peer.hold(&after);
             Ok((before, after, self.peers.listed(peer)))
@@ -4545,6 +4563,8 @@ impl ServingController {
                     last_seen_at: Some(now),
                     identity: identity_details,
                     network_sharing,
+                    saved_grant: None,
+                    grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
                     grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
                 };
                 let paired = enrolled.listed(false, self.peers.is_connected(&id));
@@ -7187,6 +7207,8 @@ mod tests {
             last_seen_at: None,
             identity: None,
             network_sharing: Default::default(),
+            saved_grant: None,
+            grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
             grant_edits: 0,
         }
     }
@@ -11269,6 +11291,7 @@ mod tests {
                 &UpdatePeerRequest {
                     grant: paused_grant.clone().into(),
                     add_capabilities: Vec::new(),
+                    expected_revision: None,
                     remove_capabilities: Vec::new(),
                 },
             )
@@ -12290,6 +12313,7 @@ mod tests {
                 &UpdatePeerRequest {
                     grant: StatedGrant::default(),
                     add_capabilities: vec![PeerCapability::NetworkRead],
+                    expected_revision: None,
                     remove_capabilities: Vec::new(),
                 },
             )
@@ -12319,6 +12343,7 @@ mod tests {
                 &UpdatePeerRequest {
                     grant: PeerGrantPreset::Operate.grant().into(),
                     add_capabilities: Vec::new(),
+                    expected_revision: None,
                     remove_capabilities: Vec::new(),
                 },
             )

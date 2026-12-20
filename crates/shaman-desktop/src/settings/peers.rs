@@ -1043,6 +1043,11 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
     let said = PeerReading::of(peer, window.session_clock.now());
     let key = |part: &str| part_key(&peer.id, part);
     let editing = view.edits(peer);
+    let action = if said.network_read == Some(PeerNetworkReadRight::Paused) {
+        "Resume access"
+    } else {
+        EDIT_ACCESS
+    };
 
     let standing = if said.connected {
         row()
@@ -1109,7 +1114,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
         )
         .child(
             reached(
-                Button::new(EDIT_ACCESS)
+                Button::new(action)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .disabled(
@@ -1132,7 +1137,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
                     .build(kit)
                     .key(key("edit")),
             )
-            .label(format!("{EDIT_ACCESS} of {}", peer.name))
+            .label(format!("{action} of {}", peer.name))
             .expanded(editing.is_some()),
         )
         .child(
@@ -1569,6 +1574,16 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
                 ),
         );
     }
+    let review = edit.review();
+    if !review.is_empty() {
+        panel = panel.child(
+            text(review)
+                .key("settings-peer-changes")
+                .role("status")
+                .font(kit.ty.small)
+                .wrap(),
+        );
+    }
     if let Some(warning) = draft.warning() {
         panel = panel.child(
             text(warning)
@@ -1595,13 +1610,17 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         crate::controls::busy_button("Saving…", ControlSize::Small, kit).key(SAVE_KEY)
     } else {
         reached(
-            Button::new(SAVE)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .disabled(!window.model.access_reading().ready || !edit.can_save())
-                .on_press(Window::save_peer_edit)
-                .build(kit)
-                .key(SAVE_KEY),
+            Button::new(if edit.confirming() {
+                "Confirm changes"
+            } else {
+                SAVE
+            })
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Small)
+            .disabled(!window.model.access_reading().ready || !edit.can_save())
+            .on_press(Window::save_peer_edit)
+            .build(kit)
+            .key(SAVE_KEY),
         )
     };
     panel.child(

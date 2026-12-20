@@ -2779,6 +2779,8 @@ mod tests {
                     last_seen_at: Some(SessionTimestamp::now()),
                     identity: None,
                     network_sharing: Default::default(),
+                    saved_grant: None,
+                    grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
                     grant_edits: 0,
                 });
                 Ok(())
@@ -3522,6 +3524,8 @@ mod tests {
                     last_seen_at: Some(SessionTimestamp::now()),
                     identity: None,
                     network_sharing: Default::default(),
+                    saved_grant: None,
+                    grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
                     grant_edits: 0,
                 });
                 Ok(())

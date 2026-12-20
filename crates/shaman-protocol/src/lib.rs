@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 168;
+pub const PROTOCOL_VERSION: u32 = 169;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -4017,6 +4017,10 @@ impl SessionReference {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Peer {
+    #[serde(default)]
+    pub grant_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_grant: Option<PeerGrant>,
     pub id: String,
     pub fingerprint: String,
     pub name: String,

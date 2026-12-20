@@ -339,6 +339,7 @@ struct PairedPeer {
 /// The editor of a Grant, as a frame draws it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GrantEditorView<'a> {
+    pub(super) edit: Option<&'a PeerEdit>,
     /// The Peer whose Grant it is; none for an Invite's.
     pub(super) peer_id: Option<&'a str>,
     pub(super) draft: &'a GrantDraft,
@@ -1925,6 +1926,7 @@ impl ServeOverlay {
                 peer_id: Some(edit.peer_id()),
                 draft: edit.draft(),
                 focus: *focus,
+                edit: Some(edit),
                 network_read_review: edit.draft().network_read_review(),
                 network_read_review_armed: edit.network_read_reviewed(),
                 refusal: edit.refusal(),
@@ -1937,6 +1939,7 @@ impl ServeOverlay {
                 peer_id: None,
                 draft,
                 focus: *focus,
+                edit: None,
                 network_read_review: draft.network_read_review(),
                 network_read_review_armed: draft.expands_network_read() && *reviewed,
                 refusal: None,
@@ -2013,7 +2016,7 @@ impl ServeOverlay {
                         update,
                     });
                 }
-                if !edit.is_saving() {
+                if !edit.is_saving() && !edit.confirming() {
                     self.cancel_grant();
                 }
                 None
@@ -2553,7 +2556,14 @@ impl ServeOverlay {
         if let Some((edit, _)) = &mut view.editing
             && !edit.follow(peers)
         {
-            view.error = Some("That peer is no longer paired with this machine".to_owned());
+            view.error = Some(
+                if peers.iter().any(|peer| peer.id == edit.peer_id()) {
+                    "Access changed. Reopen the editor to review the current permissions."
+                } else {
+                    "That peer is no longer paired with this machine"
+                }
+                .to_owned(),
+            );
             self.cancel_grant();
         }
     }

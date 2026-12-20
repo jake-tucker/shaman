@@ -2048,6 +2048,11 @@ pub(crate) const SCENES: &[Scene] = &[
         access::pose_peers(w);
     }),
     // A Peer's access being edited, its agents' taken away: the editor, and what saving it stops.
+    ("settings-peer-resume", access::pose_peer_resume),
+    ("settings-peer-confirm", |w| {
+        access::pose_peer_edited(w);
+        w.save_peer_edit();
+    }),
     ("settings-peer-edit", |w| {
         access::pose_peer_edited(w);
     }),
@@ -6493,6 +6498,8 @@ fn pose_network_map_scene(
         name: "Pocket".to_owned(),
         behind: false,
         connected: true,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: vec![PeerActivePath::new(ServingPathKind::DirectQuic, 1)],
         paired_at: None,
         last_seen_at: None,
@@ -6506,6 +6513,8 @@ fn pose_network_map_scene(
         name: "studio.local".to_owned(),
         behind: false,
         connected: false,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         paired_at: None,
         last_seen_at: None,
@@ -6792,6 +6801,8 @@ fn pose_network_map_connections(
         name: "Studio".to_owned(),
         behind: false,
         connected: true,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: vec![PeerActivePath::new(ServingPathKind::RelayQuic, 1)],
         paired_at: None,
         last_seen_at: None,
@@ -7015,6 +7026,8 @@ fn pose_network_map_handoff(w: &mut Window) {
         name: "Studio".to_owned(),
         behind: false,
         connected: false,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         paired_at: None,
         last_seen_at: None,
@@ -8408,6 +8421,8 @@ pub(crate) fn pose_network_map_crowded(
         name: "Studio".to_owned(),
         behind: false,
         connected: false,
+        saved_grant: None,
+        grant_revision: 0,
         active_paths: Vec::new(),
         paired_at: None,
         last_seen_at: None,

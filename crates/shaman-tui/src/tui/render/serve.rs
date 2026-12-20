@@ -531,15 +531,16 @@ pub(super) fn grant_editor_lines(
     let about = GrantRow::ALL[editor.focus.index()]
         .words(editor.draft)
         .about;
-    let enter_hint = if editor.network_read_review_armed {
-        "Enter confirm"
-    } else if editor.network_read_review.is_some() {
-        "Enter review"
-    } else if whose.is_some() {
-        "Enter save"
-    } else {
-        "Enter keep"
-    };
+    let enter_hint =
+        if editor.edit.is_some_and(|edit| edit.confirming()) || editor.network_read_review_armed {
+            "Enter confirm"
+        } else if editor.network_read_review.is_some() {
+            "Enter review"
+        } else if whose.is_some() {
+            "Enter save"
+        } else {
+            "Enter keep"
+        };
     let keys = if editor.saving {
         vec![Line::styled("Saving…", theme.text.subdued)]
     } else {
@@ -589,6 +590,13 @@ pub(super) fn grant_editor_lines(
     }
     if let Some(refusal) = editor.refusal {
         said.extend(wrapped_lines(refusal, width, theme.feedback.error));
+    }
+    // Keep the confirmation keys and the focused permission visible on short terminals.
+    if let Some(edit) = editor.edit {
+        let review = wrapped_lines(&edit.review(), width, theme.text.subdued);
+        if review.len() + said.len() + keys.len() < height {
+            said.extend(review);
+        }
     }
     let mut around = [
         Part {

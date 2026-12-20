@@ -798,6 +798,7 @@ impl GrantDraft {
                 posture_ceiling: self.posture_ceiling,
             },
             add_capabilities: said(true),
+            expected_revision: None,
             remove_capabilities: said(false),
         })
     }
@@ -810,7 +811,9 @@ impl GrantDraft {
             return None;
         }
         if !self.allows(agents) {
-            return Some("Saving stops whatever its agents have running here.");
+            return Some(
+                "Saving stops and deletes this peer's delegated work. Top-level sessions stay.",
+            );
         }
         (self.posture_ceiling().level() < self.held.posture_ceiling().level()).then_some(
             "Saving holds whatever its agents have running here to this limit, and interrupts \
@@ -834,6 +837,9 @@ pub enum PeerEditAnswered {
 /// it is saved or let go of.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerEdit {
+    revision: u64,
+    confirming: bool,
+    restoring: bool,
     peer_id: String,
     draft: GrantDraft,
     /// Whether the owner has explicitly confirmed the deliberate review for
@@ -848,9 +854,21 @@ impl PeerEdit {
     /// An edit of what `peer` may do here; none where the Server did not say
     /// what that is.
     pub fn of(peer: &Peer) -> Option<Self> {
+        let mut draft = GrantDraft::new(peer.grant.grant()?);
+        let restoring = draft.held.is_paused() && peer.saved_grant.is_some();
+        if restoring && let Some(saved) = &peer.saved_grant {
+            draft.capabilities = PeerCapability::ALL
+                .into_iter()
+                .map(|c| (c, saved.allows(c)))
+                .collect();
+            draft.set_posture_ceiling(saved.posture_ceiling());
+        }
         Some(Self {
             peer_id: peer.id.clone(),
-            draft: GrantDraft::new(peer.grant.grant()?),
+            revision: peer.grant_revision,
+            confirming: false,
+            restoring,
+            draft,
             network_read_reviewed: false,
             saving: None,
             refusal: None,
@@ -874,6 +892,7 @@ impl PeerEdit {
             return false;
         }
         change(&mut self.draft);
+        self.confirming = false;
         self.network_read_reviewed = false;
         true
     }
@@ -907,7 +926,54 @@ impl PeerEdit {
     /// Whether this edit is ready to save (has changes and any required
     /// `network:read` review has been confirmed).
     pub fn can_save(&self) -> bool {
+        if self.draft.held.is_paused() && self.draft.grant().is_paused() {
+            return false;
+        }
         self.saving.is_none() && self.draft.request().is_some() && !self.needs_network_read_review()
+    }
+
+    pub fn confirming(&self) -> bool {
+        self.confirming && !self.is_saving()
+    }
+
+    pub fn review(&self) -> String {
+        let held = &self.draft.held;
+        let proposed = self.draft.grant();
+        if proposed.is_paused() {
+            return if held.is_paused() {
+                "Choose permissions to resume access.".into()
+            } else {
+                "Pause access keeps the pairing, offers and reverse access. Connections may stay open for address and discovery updates. Deleted work cannot resume.".into()
+            };
+        }
+        let mut changes = Vec::new();
+        if held.is_paused() {
+            changes.push(if self.restoring {
+                "Review saved access before resuming".to_owned()
+            } else {
+                "Resume access".to_owned()
+            });
+        }
+        for c in PeerCapability::ALL {
+            if held.allows(c) != proposed.allows(c) {
+                changes.push(format!(
+                    "{} {}",
+                    if proposed.allows(c) { "+" } else { "-" },
+                    capability_words(c).label
+                ));
+            }
+        }
+        if held.posture_ceiling() != proposed.posture_ceiling() {
+            changes.push(format!(
+                "{} to {}",
+                ceiling_words(held.posture_ceiling()).label,
+                ceiling_words(proposed.posture_ceiling()).label
+            ));
+            if held.posture_ceiling().level() < proposed.posture_ceiling().level() {
+                changes.push("Running agents keep their limits".into());
+            }
+        }
+        changes.join(" · ")
     }
 
     pub const fn is_saving(&self) -> bool {
@@ -926,6 +992,9 @@ impl PeerEdit {
         let Some(peer) = peers.iter().find(|peer| peer.id == self.peer_id) else {
             return false;
         };
+        if self.revision != peer.grant_revision {
+            return self.is_saving();
+        }
         if let Some(held) = peer.grant.grant() {
             self.draft.held = held;
             if !self.draft.expands_network_read() {
@@ -944,7 +1013,12 @@ impl PeerEdit {
         if !self.can_save() {
             return None;
         }
-        let request = self.draft.request()?;
+        if self.draft.warning().is_some() && !self.confirming {
+            self.confirming = true;
+            return None;
+        }
+        let mut request = self.draft.request()?;
+        request.expected_revision = Some(self.revision);
         self.saving = Some(request_id);
         self.refusal = None;
         Some(request)

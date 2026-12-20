@@ -887,7 +887,30 @@ async fn a_grant_is_edited_whole_or_not_at_all_told_the_peer_and_kept_by_both() 
     servers.workstation.restart().await;
     assert_eq!(servers.peer().await.grant.grant(), Some(expected.clone()));
     servers.laptop.restart().await;
-    assert_eq!(servers.held_by_the_laptop().await, Some(expected));
+    assert_eq!(servers.held_by_the_laptop().await, Some(expected.clone()));
+    let revision = servers.peer().await.grant_revision;
+    let pause = UpdatePeerRequest {
+        expected_revision: Some(revision),
+        ..UpdatePeerRequest::holding([])
+    };
+    let paused = servers.update(pause.clone()).await.unwrap();
+    assert_eq!(paused.saved_grant, Some(expected.clone()));
+    assert!(paused.grant.grant().unwrap().is_paused());
+    servers.workstation.restart().await;
+    let restored = servers.peer().await;
+    assert_eq!(restored.saved_grant, Some(expected.clone()));
+    assert_eq!(restored.grant_revision, paused.grant_revision);
+    let resumed = servers
+        .update(UpdatePeerRequest {
+            expected_revision: Some(restored.grant_revision),
+            grant: expected.clone().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed.saved_grant, None);
+    assert!(servers.update(pause).await.is_err());
+    assert_eq!(servers.peer().await.grant.grant(), Some(expected));
     servers.shutdown().await;
 }
 
