@@ -522,6 +522,7 @@ async fn an_acceptance_cannot_change_while_it_is_being_redeemed() {
             offer.id,
             AnswerOfferRequest::Accept {
                 name: "another-name".to_owned(),
+                network_sharing: None,
             },
         )
         .await
@@ -1083,6 +1084,7 @@ async fn a_look_inside_the_bound_on_tries_is_owed_a_try_when_it_passes() {
             offer.id,
             AnswerOfferRequest::Accept {
                 name: "free-name".to_owned(),
+                network_sharing: None,
             },
         )
         .await

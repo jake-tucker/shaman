@@ -279,6 +279,11 @@ async fn reach_the_relays(proxy: std::net::TcpListener, trust: TrustedCertificat
             name: Some("relayed".to_owned()),
             ways: vec![Way::Relay(address.clone())],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem full v2 invite through the Relay");

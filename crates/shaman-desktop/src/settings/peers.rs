@@ -13,7 +13,7 @@ use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, SegmentedContr
 use shaman_client_model::paired_peers::{
     ALLOWED, CUSTOM_GRANT_ABOUT, ChoiceWords, GrantChoice, GrantDraft, PAUSED_NETWORK_READ_NOTE,
     POSTURE_LIMIT, PRESET, PeerEdit, PeerEditAnswered, PeerNetworkReadRight, PeerReading,
-    RemovalWords, capability_words, ceiling_words,
+    RemovalWords, capability_words, ceiling_words, eligible_relationships_summary,
 };
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{Peer, PeerCapability, PostureCeiling};
@@ -59,6 +59,7 @@ pub(crate) const PRESETS_KEY: &str = "settings-peer-presets";
 pub(crate) const CEILINGS_KEY: &str = "settings-peer-ceilings";
 pub(crate) const WARNING_KEY: &str = "settings-peer-warning";
 pub(crate) const NETWORK_REVIEW_KEY: &str = "settings-peer-network-review";
+pub(crate) const NETWORK_REVIEW_ELIGIBLE_KEY: &str = "settings-peer-network-review-eligible";
 pub(crate) const NETWORK_REVIEW_CONFIRM_KEY: &str = "settings-peer-network-review-confirm";
 pub(crate) const REFUSAL_KEY: &str = "settings-peer-refusal";
 pub(crate) const SAVE_KEY: &str = "settings-peer-save";
@@ -909,6 +910,8 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
             shaman_client_model::network_sharing::format_disclosable_relationships_summary(
                 &disclosable,
             );
+        let eligible_summary =
+            eligible_relationships_summary(window.model.peers(), window.model.remotes().listed());
         panel = panel.child(
             col()
                 .key(NETWORK_REVIEW_KEY)
@@ -938,6 +941,13 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
                     text(review.explanation)
                         .font(kit.ty.small)
                         .color(c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    text(eligible_summary)
+                        .key(NETWORK_REVIEW_ELIGIBLE_KEY)
+                        .font(kit.ty.small)
+                        .color(c.text_base)
                         .wrap(),
                 )
                 .child(

@@ -278,6 +278,11 @@ async fn independent_reverse_pairings_fresh_connection_at_same_address_and_strea
             name: Some("laptop".to_owned()),
             ways: vec![Way::Direct(connecting_serving_addr)],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem reverse invite on serving server");
@@ -1001,6 +1006,11 @@ async fn loopback_connectivity_history_records_changes_while_map_closed_and_clea
             name: Some("workstation".to_owned()),
             ways: vec![Way::Direct(serving_addr)],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("re-pair workstation under the same name");
@@ -1446,6 +1456,11 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
             name: Some("workstation".to_owned()),
             ways: vec![Way::Direct(serving_addr)],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem invite");

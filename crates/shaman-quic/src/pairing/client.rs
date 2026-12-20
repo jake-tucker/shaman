@@ -1136,6 +1136,11 @@ impl H3PairingClient {
             protocol_version: target.config.protocol.version,
             offer: None,
             phase: EnrollmentPhase::Prepare,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
         let (prepare_resp, prepare_connection_id) =
             match Self::prepare_enrolment(target, token.clone(), &prepare_req).await? {
@@ -1154,6 +1159,11 @@ impl H3PairingClient {
             protocol_version: target.config.protocol.version,
             offer: None,
             phase: EnrollmentPhase::Commit,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
         let commit = Self::commit_enrolment(target, token, &commit_req).await?;
 

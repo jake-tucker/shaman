@@ -2018,6 +2018,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-peer-sharing-refusal", |w| {
         access::pose_peer_sharing_refusal(w);
     }),
+    // Granting network:read on a peer: inline disclosure + local eligible-relationships preview.
+    ("settings-peer-network-read-review", |w| {
+        access::pose_peer_network_read_review(w);
+    }),
     // Fleet-wide Network sharing settings, bulk expansion reviews, and refusal.
     ("settings-network-sharing", |w| {
         access::pose_network_sharing(w);

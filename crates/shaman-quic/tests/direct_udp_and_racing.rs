@@ -400,6 +400,11 @@ impl RealServerHarness {
             phase: shaman_pairing::EnrollmentPhase::Commit,
             hostname: Some("test-peer".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         })
         .unwrap();
         let resp = carrier
@@ -670,6 +675,11 @@ async fn real_server_binds_tcp_first_then_udp_supports_explicit_udp_port_rebind_
                 name: Some("rc-server".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .send()
             .await
@@ -1557,6 +1567,11 @@ async fn phase_2_default_direct_http3_reports_per_peer_paths_passive_status_and_
                 name: Some("default-h3".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .send()
             .await
@@ -1832,6 +1847,11 @@ async fn live_floor_151_tcp_only_reader_interoperates_with_live_current_153_dire
                 name: Some("current-153".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .send()
             .await
@@ -1932,6 +1952,11 @@ async fn redeemer_records_production_transitions_tracks_selected_carrier_overlap
                 name: Some("transitions-remote".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .send()
             .await

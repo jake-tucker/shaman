@@ -1382,3 +1382,43 @@ fn network_topology_v161_connection_details_are_additive_and_tolerant() {
         shaman_protocol::DisclosedObservationKind::Unknown
     );
 }
+
+#[test]
+fn v162_enrollment_sharing_review_fields_are_additive_with_floor() {
+    use shaman_pairing::{EnrollmentPhase, EnrollmentRequest, EnrollmentResponse};
+
+    // A floor-era (v151) EnrollmentRequest without any v162 fields deserializes cleanly.
+    let floor_req: EnrollmentRequest = serde_json::from_value(serde_json::json!({
+        "protocol_version": 151,
+        "phase": "prepare"
+    }))
+    .expect("floor EnrollmentRequest deserializes on v162");
+    assert_eq!(floor_req.phase, EnrollmentPhase::Prepare);
+    assert_eq!(floor_req.network_sharing, None);
+    assert_eq!(floor_req.network_sharing_seq, None);
+    assert_eq!(floor_req.acked_serving_share, None);
+    assert_eq!(floor_req.offer_network_read, None);
+    assert_eq!(floor_req.offer_network_sharing, None);
+
+    // A floor-era (v151) EnrollmentResponse without serving_share or network_sharing
+    // deserializes cleanly on v162 with both omitted (stays private).
+    let floor_resp: EnrollmentResponse = serde_json::from_value(serde_json::json!({
+        "hostname": "legacy-studio",
+        "protocol_version": 151
+    }))
+    .expect("floor EnrollmentResponse deserializes on v162");
+    assert_eq!(floor_resp.serving_share, None);
+    assert_eq!(floor_resp.network_sharing, None);
+
+    // A v162 Prepare response carries serving_share and omits discovery_secret and network_sharing.
+    let v162_prepare = EnrollmentResponse::prepare_with_sharing(
+        "studio".to_owned(),
+        shaman_protocol::PROTOCOL_VERSION,
+        shaman_protocol::PeerGrantPreset::Operate.grant().into(),
+        Some(true),
+    );
+    let encoded = serde_json::to_value(&v162_prepare).expect("serialize v162 Prepare");
+    assert_eq!(encoded["serving_share"], serde_json::json!(true));
+    assert!(encoded.get("discovery_secret").is_none());
+    assert!(encoded.get("network_sharing").is_none());
+}

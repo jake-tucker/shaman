@@ -277,6 +277,9 @@ fn held(peer: &str, answer: Option<OfferAcceptance>) -> HeldOffer {
         offered_name: "laptop".to_owned(),
         notice: false,
         answer,
+        proposed_network_read: None,
+        peer_network_sharing: None,
+        supports_network_sharing_review: false,
     }
 }
 
@@ -329,7 +332,8 @@ fn an_offer_held_stands_in_connect_until_answered_and_accepting_names_the_remote
         ApplicationTransition::AnswerOffer {
             id: OFFER,
             answer: AnswerOfferRequest::Accept {
-                name: "lapto2".to_owned()
+                name: "lapto2".to_owned(),
+                network_sharing: None,
             }
         }
     );
@@ -346,6 +350,7 @@ fn an_offer_held_stands_in_connect_until_answered_and_accepting_names_the_remote
             Some(OfferAcceptance {
                 name: "lapto2".to_owned(),
                 held_up: None,
+                network_sharing: None,
             }),
         )],
         Vec::new(),
@@ -457,6 +462,7 @@ fn it_says_why_an_accepted_offer_has_not_formed_in_words_of_its_own() {
                 Some(OfferAcceptance {
                     name: "laptop".to_owned(),
                     held_up: Some(held_up),
+                    network_sharing: None,
                 }),
             )],
             Vec::new(),
@@ -491,6 +497,8 @@ fn made(withdrawn: bool, held_up: Option<OfferHeldUp>) -> MadeOffer {
         made_at: SessionTimestamp(SessionTimestamp::now().0 - 3_600_000),
         withdrawn,
         held_up,
+        grant: None,
+        network_sharing: None,
     }
 }
 

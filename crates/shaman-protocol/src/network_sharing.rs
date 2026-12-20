@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 /// `POST /v1/pairing/network-sharing` (ADR-0078, #1291).
 pub const NETWORK_SHARING_SINCE: u32 = 156;
 
+/// First pairing protocol version supporting two-phase reviewed network
+/// sharing during pairing (`EnrollmentResponse.serving_share`,
+/// `EnrollmentRequest.network_sharing`, and independent reverse pair-back
+/// offer choices; ADR-0078, #1274, #1292).
+pub const PAIRING_SHARING_REVIEW_SINCE: u32 = 162;
+
 /// Persistent per-directed-pairing sharing consent state held independently on
 /// each endpoint of a directed pairing (`Peer` on the Serving Server, `Remote`
 /// on the redeeming machine, keyed by directed endpoint identities).

@@ -1405,6 +1405,27 @@ impl InviteLedger {
     }
 }
 
+/// Network sharing policy recorded when an Invite is issued (#1274, #1292).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct InviteSharingPolicy {
+    /// Whether this invite was created through a reviewed UI flow.
+    pub(super) reviewed: bool,
+    /// Serving-side reviewed sharing preference (`None` when unreviewed).
+    pub(super) local_share: Option<bool>,
+    /// Whether the serving user explicitly toggled sharing during review.
+    pub(super) network_sharing_explicit: bool,
+    /// Whether the serving user explicitly changed `network:read` during review.
+    pub(super) network_read_explicit: bool,
+}
+
+/// Resolved enrollment result for `Prepare` or `Commit` (#1274, #1292).
+#[derive(Clone, Debug)]
+pub(crate) struct EnrollmentOutcome {
+    pub(crate) grant: PeerGrant,
+    pub(crate) serving_share: bool,
+    pub(crate) committed_sharing: Option<shaman_pairing::PairingNetworkSharing>,
+}
+
 struct IssuedToken {
     token: InviteToken,
     expires_at: tokio::time::Instant,
@@ -1415,6 +1436,8 @@ struct IssuedToken {
     bound_to: Option<Fingerprint>,
     /// What whoever redeems it may do here.
     grant: PeerGrant,
+    /// Network sharing review policy recorded when this invite was issued.
+    sharing: InviteSharingPolicy,
 }
 
 impl IssuedToken {
@@ -2536,7 +2559,20 @@ impl ServingController {
         &self,
         request: IssueInviteRequest,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
-        let grant = granted(PeerGrantPreset::Operate.unreviewed_grant(), &request.grant)?;
+        let default_grant = if request.network_sharing_reviewed {
+            PeerGrantPreset::Operate.grant()
+        } else {
+            PeerGrantPreset::Operate.unreviewed_grant()
+        };
+        let grant = granted(default_grant, &request.grant)?;
+        let sharing = InviteSharingPolicy {
+            reviewed: request.network_sharing_reviewed,
+            local_share: request
+                .network_sharing_reviewed
+                .then(|| request.network_sharing.unwrap_or(true)),
+            network_sharing_explicit: request.network_sharing_explicit,
+            network_read_explicit: request.network_read_explicit,
+        };
         {
             let mut active = self.active.lock().await;
             if active.is_none() {
@@ -2656,7 +2692,7 @@ impl ServingController {
                 PairingFailure::new(SessionErrorCode::InvalidInviteWays, err.to_string())
             })?;
             let offer = filter_offer_udp_coverage(offer, advertised_udp);
-            return self.issue_invite_offer(&offer, grant).await;
+            return self.issue_invite_offer(&offer, grant, sharing).await;
         }
 
         let mut ways = Vec::with_capacity(request.ways.len());
@@ -2793,6 +2829,7 @@ impl ServingController {
                 state: TokenState::Outstanding,
                 bound_to: None,
                 grant: grant.clone(),
+                sharing,
             });
             invites.issuing(expires_at)
         };
@@ -2807,10 +2844,11 @@ impl ServingController {
     /// Issues an Invite encoding a validated Phase 1 [`shaman_pairing::StagedOffer`]
     /// (up to 64 IPs, 16 hostnames, 16 Relays, 1 WSL way, TCP-only types `1..=9`,
     /// 32 KiB bound) with `grant`.
-    pub(crate) async fn issue_invite_offer(
+    async fn issue_invite_offer(
         &self,
         offer: &shaman_pairing::StagedOffer,
         grant: PeerGrant,
+        sharing: InviteSharingPolicy,
     ) -> std::result::Result<(IssuedInvite, PeerGrant), PairingFailure> {
         {
             let mut active = self.active.lock().await;
@@ -2859,6 +2897,7 @@ impl ServingController {
                 state: TokenState::Outstanding,
                 bound_to: None,
                 grant: grant.clone(),
+                sharing,
             });
             invites.issuing(expires_at)
         };
@@ -3446,23 +3485,26 @@ impl ServingController {
         phase: EnrollmentPhase,
         peer_pin: Fingerprint,
         hostname: String,
-        grant: PeerGrant,
+        outcome: EnrollmentOutcome,
     ) -> shaman_pairing::EnrollmentResponse {
         match phase {
-            EnrollmentPhase::Prepare => shaman_pairing::EnrollmentResponse::prepare(
+            EnrollmentPhase::Prepare => shaman_pairing::EnrollmentResponse::prepare_with_sharing(
                 hostname,
                 self.protocol.version,
-                grant.into(),
+                outcome.grant.into(),
+                Some(outcome.serving_share),
             ),
             EnrollmentPhase::Commit => {
                 let secret = self
                     .enrolled_peer_grant_and_discovery_secret(peer_pin)
                     .and_then(|(_, secret)| secret);
-                shaman_pairing::EnrollmentResponse::commit(
+                shaman_pairing::EnrollmentResponse::commit_with_sharing(
                     hostname,
                     self.protocol.version,
-                    grant.into(),
+                    outcome.grant.into(),
                     secret,
+                    Some(outcome.serving_share),
+                    outcome.committed_sharing,
                 )
             }
         }
@@ -4321,6 +4363,11 @@ impl ServingController {
                 hostname: Some(name.to_owned()),
                 phase: EnrollmentPhase::Commit,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             },
             pin,
             None,
@@ -4337,7 +4384,7 @@ impl ServingController {
         peer_identity: Option<CanonicalIdentity>,
         enrollment_token: Option<InviteToken>,
         arrived_via_wsl: bool,
-    ) -> std::result::Result<PeerGrant, PairingFailure> {
+    ) -> std::result::Result<EnrollmentOutcome, PairingFailure> {
         if !self.protocol.speaks_with(request.protocol_version) {
             return Err(Behind::Peer.pairing_refused());
         }
@@ -4347,11 +4394,26 @@ impl ServingController {
                 "Invite token is missing from client authentication",
             ));
         };
+        let supports_review =
+            request.protocol_version >= crate::protocol::PAIRING_SHARING_REVIEW_SINCE;
         // A Remote of this very pin already reaches back, so no offer is held.
         let offer = request
             .offer
             .filter(|_| !self.redeemer.holds_remote_of(pin))
-            .map(StoredHeldOffer::taken);
+            .map(|id| {
+                if supports_review
+                    && (request.offer_network_read.is_some()
+                        || request.offer_network_sharing.is_some())
+                {
+                    StoredHeldOffer::taken_reviewed(
+                        id,
+                        request.offer_network_read,
+                        request.offer_network_sharing,
+                    )
+                } else {
+                    StoredHeldOffer::taken(id)
+                }
+            });
         let mut invites = self
             .invites
             .lock()
@@ -4390,70 +4452,89 @@ impl ServingController {
             TokenState::Outstanding => {}
         }
 
+        let id = pin.to_hex();
         if matches!(request.phase, EnrollmentPhase::Prepare) {
-            return Ok(issued.grant.clone());
+            let held_before = self.peers.read().iter().find(|peer| peer.id == id).cloned();
+            let (effective_grant, effective_sharing) =
+                resolve_enrollment_policy(issued, held_before.as_ref(), request.protocol_version);
+            return Ok(EnrollmentOutcome {
+                grant: effective_grant,
+                serving_share: effective_sharing.local_share,
+                committed_sharing: None,
+            });
         }
 
-        let grant = issued.grant.clone();
-        let id = pin.to_hex();
+        let issued_snapshot = (issued.grant.clone(), issued.sharing);
         let identity_details = peer_identity.as_ref().map(saved_identity_details);
         let now = SessionTimestamp::now();
         let serving_pin = self.current_serving_pin();
-        let ((paired, held_before), changed) = self.peers.change_coordinated(
-            None,
-            || Ok(()),
-            || {
-                if let Some(serving_pin) = serving_pin {
-                    let _ = self
-                        .discovery_secret
-                        .secret_for_enrolled_peer(pin, serving_pin);
-                }
-            },
-            |peers| {
-                let others = peers
-                    .iter()
-                    .filter(|peer| peer.id != id)
-                    .map(StoredPeer::name)
-                    .collect::<Vec<_>>();
-                let name = peer_name(
-                    request.hostname.as_deref(),
-                    &id,
-                    others.iter().map(String::as_str),
-                );
-                // Enrolling again is another ceremony, and another Pairing: whatever
-                // offer the last made gives way to what this one makes, if anything.
-                // What it held before goes with the rest of what the last made:
-                // it holds what this Invite grants, and is told so.
-                let held_before = peers.iter().find(|peer| peer.id == id).cloned();
-                let mut network_sharing = held_before
-                    .as_ref()
-                    .map(|peer| peer.network_sharing.retain_local_for_reenrollment())
-                    .unwrap_or_default();
-                if request.protocol_version < crate::protocol::NETWORK_SHARING_SINCE {
-                    network_sharing.mark_remote_supported(false);
-                }
-                let enrolled = StoredPeer {
-                    id: id.clone(),
-                    pin,
-                    name,
-                    offer,
-                    arrived_via_wsl,
-                    capabilities: grant.capabilities().to_vec(),
-                    posture_ceiling: grant.posture_ceiling(),
-                    paired_at: Some(now),
-                    last_seen_at: Some(now),
-                    identity: identity_details,
-                    network_sharing,
-                    grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
-                };
-                let paired = enrolled.listed(false, self.peers.is_connected(&id));
-                match peers.iter_mut().find(|peer| peer.id == id) {
-                    Some(existing) => *existing = enrolled,
-                    None => peers.push(enrolled),
-                }
-                Ok((paired, held_before.map(|peer| peer.grant())))
-            },
-        )?;
+        let ((paired, held_before, committed_grant, committed_sharing), changed) =
+            self.peers.change_coordinated(
+                None,
+                || Ok(()),
+                || {
+                    if let Some(serving_pin) = serving_pin {
+                        let _ = self
+                            .discovery_secret
+                            .secret_for_enrolled_peer(pin, serving_pin);
+                    }
+                },
+                |peers| {
+                    let others = peers
+                        .iter()
+                        .filter(|peer| peer.id != id)
+                        .map(StoredPeer::name)
+                        .collect::<Vec<_>>();
+                    let name = peer_name(
+                        request.hostname.as_deref(),
+                        &id,
+                        others.iter().map(String::as_str),
+                    );
+                    let held_before = peers.iter().find(|peer| peer.id == id).cloned();
+                    let (grant, mut network_sharing) = resolve_enrollment_policy_parts(
+                        &issued_snapshot.0,
+                        issued_snapshot.1,
+                        held_before.as_ref(),
+                        request.protocol_version,
+                    );
+                    if supports_review && let Some(peer_share) = request.network_sharing {
+                        let peer_seq =
+                            request
+                                .network_sharing_seq
+                                .unwrap_or(if peer_share { 1 } else { 0 });
+                        network_sharing.apply_remote_choice(peer_share, peer_seq);
+                        if request.acked_serving_share == Some(network_sharing.local_share) {
+                            network_sharing.apply_ack(network_sharing.local_seq);
+                        }
+                    }
+                    let committed_sharing = network_sharing.clone();
+                    let enrolled = StoredPeer {
+                        id: id.clone(),
+                        pin,
+                        name,
+                        offer,
+                        arrived_via_wsl,
+                        capabilities: grant.capabilities().to_vec(),
+                        posture_ceiling: grant.posture_ceiling(),
+                        paired_at: Some(now),
+                        last_seen_at: Some(now),
+                        identity: identity_details,
+                        network_sharing,
+                        grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
+                    };
+                    let paired = enrolled.listed(false, self.peers.is_connected(&id));
+                    match peers.iter_mut().find(|peer| peer.id == id) {
+                        Some(existing) => *existing = enrolled,
+                        None => peers.push(enrolled),
+                    }
+                    Ok((
+                        paired,
+                        held_before.map(|peer| peer.grant()),
+                        grant,
+                        committed_sharing,
+                    ))
+                },
+            )?;
         if changed {
             self.pair_back.offers_changed(&self.redeemer);
         }
@@ -4464,7 +4545,7 @@ impl ServingController {
                 .insert(pin);
         }
         if let Some(held_before) = held_before {
-            self.grant_replaced(&id, &held_before, &grant);
+            self.grant_replaced(&id, &held_before, &committed_grant);
         }
         // It enrolled speaking with this Server, so it is behind no longer.
         self.peers.note_behind(&id, false);
@@ -4501,8 +4582,97 @@ impl ServingController {
         } else {
             invites.notify_changed();
         }
-        Ok(grant)
+        Ok(EnrollmentOutcome {
+            grant: committed_grant,
+            serving_share: committed_sharing.local_share,
+            committed_sharing: Some(shaman_pairing::PairingNetworkSharing::from_serving_state(
+                &committed_sharing,
+            )),
+        })
     }
+}
+
+/// Resolves the actual effective [`PeerGrant`] and serving-side
+/// [`NetworkSharingState`] for an enrollment (`Prepare` or `Commit`),
+/// enforcing mixed-release privacy, unreviewed privacy, and the narrow
+/// retained-identity exception (including keeping paused peers from gaining
+/// network access from invite defaults; #1274, #1292).
+fn resolve_enrollment_policy(
+    issued: &IssuedToken,
+    held_before: Option<&StoredPeer>,
+    peer_protocol_version: u32,
+) -> (PeerGrant, crate::protocol::NetworkSharingState) {
+    resolve_enrollment_policy_parts(
+        &issued.grant,
+        issued.sharing,
+        held_before,
+        peer_protocol_version,
+    )
+}
+
+fn resolve_enrollment_policy_parts(
+    issued_grant: &PeerGrant,
+    policy: InviteSharingPolicy,
+    held_before: Option<&StoredPeer>,
+    peer_protocol_version: u32,
+) -> (PeerGrant, crate::protocol::NetworkSharingState) {
+    let supports_review = peer_protocol_version >= crate::protocol::PAIRING_SHARING_REVIEW_SINCE;
+    let supports_sharing = peer_protocol_version >= crate::protocol::NETWORK_SHARING_SINCE;
+
+    let effective_grant = if issued_grant.is_paused() {
+        issued_grant.clone()
+    } else {
+        let mut caps: Vec<PeerCapability> = issued_grant
+            .capabilities()
+            .iter()
+            .copied()
+            .filter(|cap| *cap != PeerCapability::NetworkRead)
+            .collect();
+        let allow_network_read = if let Some(existing) = held_before {
+            let existing_reads = existing.grant().reads_network();
+            if policy.network_read_explicit {
+                let desired = issued_grant.reads_network();
+                if desired && !existing_reads && !supports_review {
+                    false
+                } else {
+                    desired
+                }
+            } else {
+                existing_reads
+            }
+        } else if !supports_review {
+            false
+        } else {
+            issued_grant.reads_network()
+        };
+        if allow_network_read {
+            caps.push(PeerCapability::NetworkRead);
+        }
+        PeerGrant::new(caps, issued_grant.posture_ceiling())
+    };
+
+    let mut sharing = if let Some(existing) = held_before {
+        if policy.network_sharing_explicit {
+            let desired = policy.local_share.unwrap_or(false);
+            if desired && !existing.network_sharing.local_share && !supports_review {
+                existing.network_sharing.retain_local_for_reenrollment()
+            } else {
+                existing.network_sharing.for_reenrollment(Some(desired))
+            }
+        } else {
+            existing.network_sharing.retain_local_for_reenrollment()
+        }
+    } else if policy.reviewed && supports_review {
+        let desired = policy.local_share.unwrap_or(false);
+        crate::protocol::NetworkSharingState::default().for_reenrollment(Some(desired))
+    } else {
+        crate::protocol::NetworkSharingState::default()
+    };
+    if !supports_sharing {
+        sharing.mark_remote_supported(false);
+    }
+
+    (effective_grant, sharing)
 }
 
 /// The Grant `held` becomes where `asked` says otherwise of it, refused where
@@ -5714,11 +5884,11 @@ async fn enroll_peer(
         connection.enrollment_token,
         connection.arrived_via_wsl,
     ) {
-        Ok(grant) => Json(state.controller.staged_enrollment_response(
+        Ok(outcome) => Json(state.controller.staged_enrollment_response(
             phase,
             peer_pin,
             state.hostname,
-            grant,
+            outcome,
         ))
         .into_response(),
         Err(error) => failure_response(error),
@@ -8396,6 +8566,7 @@ mod tests {
                 state: TokenState::Outstanding,
                 bound_to: None,
                 grant: PeerGrantPreset::Operate.grant(),
+                sharing: InviteSharingPolicy::default(),
             });
         controller
             .enroll(
@@ -8404,6 +8575,11 @@ mod tests {
                     phase: EnrollmentPhase::Commit,
                     hostname: Some("laptop".to_owned()),
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
                 },
                 pins[2],
                 None,
@@ -8456,6 +8632,7 @@ mod tests {
                     state: TokenState::Outstanding,
                     bound_to: None,
                     grant: PeerGrant::new(PeerCapability::ALL, ceiling),
+                    sharing: InviteSharingPolicy::default(),
                 });
             controller
                 .enroll(
@@ -8464,6 +8641,11 @@ mod tests {
                         phase: EnrollmentPhase::Commit,
                         hostname: Some("laptop".to_owned()),
                         offer: None,
+                        network_sharing: None,
+                        network_sharing_seq: None,
+                        acked_serving_share: None,
+                        offer_network_read: None,
+                        offer_network_sharing: None,
                     },
                     pin,
                     None,
@@ -9297,6 +9479,11 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
         };
         let failure = redeem()
@@ -9407,6 +9594,11 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -9499,6 +9691,11 @@ mod tests {
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         };
 
         let Err(refused) = redeemer.redeem_invite(redeeming(true)).await else {
@@ -9784,6 +9981,11 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -9838,6 +10040,11 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
@@ -10177,6 +10384,7 @@ mod tests {
                     offer_id,
                     AnswerOfferRequest::Accept {
                         name: "laptop".to_owned(),
+                        network_sharing: None,
                     },
                 )
                 .unwrap_or_else(|failure| panic!("accept surviving offer: {}", failure.message));
@@ -10446,6 +10654,11 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: true,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("lost Commit reply must surface PairingOutcomeUnknown");
@@ -10488,6 +10701,11 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("spent invite must be rejected");
@@ -10506,6 +10724,11 @@ mod tests {
                 name: Some("workstation".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .unwrap_or_else(|e| panic!("fresh invite pairs cleanly: {}", e.message));
@@ -10531,6 +10754,11 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 crate::pairing::Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -10574,6 +10802,11 @@ mod tests {
                 name: Some("desk".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("superseded invite rejected");
@@ -10588,6 +10821,11 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 crate::pairing::Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -10600,6 +10838,11 @@ mod tests {
                 name: Some("desk".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             }),
         );
         match (r1, r2) {
@@ -10821,6 +11064,11 @@ mod tests {
                     phase: EnrollmentPhase::Prepare,
                     hostname: None,
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
                 },
                 peer_pin,
                 None,
@@ -10852,6 +11100,11 @@ mod tests {
                     phase: EnrollmentPhase::Commit,
                     hostname: Some(peer_name.to_owned()),
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
                 },
                 peer_pin,
                 None,
@@ -11245,7 +11498,11 @@ mod tests {
                 EnrollmentPhase::Commit,
                 peer_a,
                 "server".to_owned(),
-                grant_reader,
+                EnrollmentOutcome {
+                    grant: grant_reader,
+                    serving_share: false,
+                    committed_sharing: None,
+                },
             );
             (upd, resp)
         });
@@ -11731,6 +11988,10 @@ mod tests {
                 invite_only_hostnames: vec!["edge.example:8443".to_owned()],
                 manual_addresses: vec!["198.51.100.77:9443".to_owned()],
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
             .unwrap_or_else(|e| panic!("structured invite issuance succeeds: {}", e.message));
@@ -11794,6 +12055,10 @@ mod tests {
                 invite_only_hostnames: Vec::new(),
                 manual_addresses: Vec::new(),
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
             .unwrap_or_else(|e| panic!("vanished picker address still encodes: {}", e.message));
@@ -11826,6 +12091,10 @@ mod tests {
                 invite_only_hostnames: Vec::new(),
                 manual_addresses: Vec::new(),
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
         {
@@ -11919,6 +12188,10 @@ mod tests {
                 invite_only_hostnames: Vec::new(),
                 manual_addresses: Vec::new(),
                 grant: Default::default(),
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
             .unwrap_or_else(|e| panic!("default invite issues: {}", e.message));

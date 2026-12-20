@@ -12,8 +12,9 @@
 use std::collections::BTreeMap;
 
 use shaman_protocol::{
-    NetworkSharingState, Peer, PeerCapability, PeerGrant, PeerGrantPreset, PostureCeiling,
-    SessionTimestamp, StatedGrant, UpdatePeerRequest,
+    HeldOffer, NetworkSharingState, Peer, PeerCapability, PeerGrant, PeerGrantPreset,
+    PostureCeiling, PreparedInvite, Remote, RemoteStatus, SessionTimestamp, StatedGrant,
+    UpdatePeerRequest,
 };
 use shaman_text::shown_text::short_fingerprint;
 
@@ -269,6 +270,205 @@ pub const STOP_SHARING_CONNECTION_LABEL: &str = "Stop sharing";
 /// on without first resuming ordinary access (#1290).
 pub const PAUSED_NETWORK_READ_NOTE: &str =
     "Paused peers cannot read network observations. Resume access first to grant it.";
+
+/// Shared plain-language disclosure explaining what authorised network
+/// observations and connection sharing reveal and exclude (#1274, #1292).
+pub const NETWORK_SHARING_DISCLOSURE: &str = "Current and future authorised viewers can learn \
+    machine names, full identity fingerprints, pairing direction, connection state, and path \
+    changes. Inspection can reveal addresses, interfaces, transports, relays, Tailscale \
+    observations, latency, primary paths, backups, and handoffs. Credentials, session content \
+    and activity, grants, and administration are never included.";
+
+/// A currently disclosable directed pairing on this machine (confirmed shared
+/// at both ends and not paused), shown ONLY on the granting device before
+/// granting `network:read` (#1274, #1292). Private relationships are excluded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EligibleRelationship {
+    pub label: String,
+}
+
+/// Lists every currently disclosable directed relationship on this machine
+/// (confirmed shared at both ends and not paused). Never includes private
+/// relationships and is shown on the granting device only (#1274, #1292).
+pub fn eligible_shared_relationships(
+    peers: &[Peer],
+    remotes: &[Remote],
+) -> Vec<EligibleRelationship> {
+    let mut labels = Vec::new();
+    for peer in peers {
+        let paused = peer.grant.grant().is_some_and(|grant| grant.is_paused());
+        if peer.network_sharing.is_confirmed_shared(paused) {
+            labels.push(format!("{} \u{2192} this machine", peer.name));
+        }
+    }
+    for remote in remotes {
+        if remote.status == RemoteStatus::Revoked {
+            continue;
+        }
+        let paused = remote.grant().is_some_and(|grant| grant.is_paused());
+        if remote.network_sharing.is_confirmed_shared(paused) {
+            labels.push(format!("this machine \u{2192} {}", remote.name));
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    labels
+        .into_iter()
+        .map(|label| EligibleRelationship { label })
+        .collect()
+}
+
+/// Summarises the currently disclosable directed relationships on this machine
+/// for the granting device's local preview, noting that future shared
+/// relationships will appear too (#1274, #1292).
+pub fn eligible_relationships_summary(peers: &[Peer], remotes: &[Remote]) -> String {
+    let relationships = eligible_shared_relationships(peers, remotes);
+    if relationships.is_empty() {
+        "Relationships this machine may currently report: none right now. Future shared \
+         relationships will appear too."
+            .to_owned()
+    } else {
+        let joined = relationships
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Relationships this machine may currently report: {joined}. Future shared \
+             relationships will appear too."
+        )
+    }
+}
+
+/// Inline disclosure and local preview shown on the granting device when
+/// creating an invite or offering to pair back (#1274, #1292).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InviteCreationSharingReview {
+    pub heading: &'static str,
+    pub disclosure: &'static str,
+    pub eligible_relationships_summary: Option<String>,
+    pub share_toggle_label: &'static str,
+}
+
+impl InviteCreationSharingReview {
+    /// Builds the granting-side inline review for an invite or reverse offer
+    /// that proposes `grants_network_read`.
+    pub fn of(grants_network_read: bool, peers: &[Peer], remotes: &[Remote]) -> Self {
+        Self {
+            heading: "Network sharing",
+            disclosure: NETWORK_SHARING_DISCLOSURE,
+            eligible_relationships_summary: grants_network_read
+                .then(|| eligible_relationships_summary(peers, remotes)),
+            share_toggle_label: SHARE_CONNECTION_DETAILS_LABEL,
+        }
+    }
+}
+
+/// Post-preparation pairing review presented on the redeeming device before
+/// commit, showing actual proposed access and both sharing choices (#1274,
+/// #1292). Never shows the Serving Server's topology before authorisation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairingPreparationReview {
+    pub proposed_read_access: String,
+    pub other_sharing_line: String,
+    pub local_sharing_label: &'static str,
+    pub disclosure: &'static str,
+    pub cancellation_note: &'static str,
+    pub retained_note: Option<String>,
+    pub supports_review: bool,
+    pub initial_local_share: bool,
+}
+
+impl PairingPreparationReview {
+    /// Builds the post-preparation review for `prepared` against `other_name`.
+    pub fn of(prepared: &PreparedInvite, other_name: &str) -> Self {
+        let proposed_read_access = if !prepared.supports_network_sharing_review {
+            format!("Network read: off (update {other_name})")
+        } else if let Some(grant) = prepared.grant.grant() {
+            PeerNetworkReadRight::of(&grant).label().to_owned()
+        } else {
+            "Network read: off".to_owned()
+        };
+        let other_sharing_line = if !prepared.supports_network_sharing_review {
+            format!("{other_name}\u{2019}s sharing choice: update {other_name}")
+        } else {
+            match prepared.serving_share {
+                Some(true) => format!("{other_name}\u{2019}s sharing choice: on"),
+                Some(false) => format!("{other_name}\u{2019}s sharing choice: off"),
+                None => format!("{other_name}\u{2019}s sharing choice: update {other_name}"),
+            }
+        };
+        let retained_note = prepared.retained_identity.then(|| {
+            format!(
+                "This machine already holds a pairing with {other_name}. Existing network \
+                 choices are preserved unless you change them here."
+            )
+        });
+        Self {
+            proposed_read_access,
+            other_sharing_line,
+            local_sharing_label: SHARE_CONNECTION_DETAILS_LABEL,
+            disclosure: NETWORK_SHARING_DISCLOSURE,
+            cancellation_note: "Cancelling leaves the invite unspent and existing permissions \
+                                unchanged.",
+            retained_note,
+            supports_review: prepared.supports_network_sharing_review,
+            initial_local_share: prepared.initial_local_share,
+        }
+    }
+}
+
+/// Review copy shown on the accepting side of a reverse pair-back offer
+/// (#1274, #1292).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairBackOfferReview {
+    pub proposed_read_access: String,
+    pub other_sharing_line: String,
+    pub local_sharing_label: &'static str,
+    pub disclosure: &'static str,
+    pub legacy_note: Option<&'static str>,
+    pub supports_review: bool,
+    pub initial_local_share: bool,
+}
+
+impl PairBackOfferReview {
+    /// Builds the reverse pair-back review for `offer`.
+    pub fn of(offer: &HeldOffer) -> Self {
+        if !offer.supports_network_sharing_review {
+            return Self {
+                proposed_read_access: "Network read: off".to_owned(),
+                other_sharing_line: format!(
+                    "{}\u{2019}s sharing choice: off (starts private)",
+                    offer.peer
+                ),
+                local_sharing_label: SHARE_CONNECTION_DETAILS_LABEL,
+                disclosure: NETWORK_SHARING_DISCLOSURE,
+                legacy_note: Some(
+                    "This offer came from before network sharing review and starts private.",
+                ),
+                supports_review: false,
+                initial_local_share: false,
+            };
+        }
+        let proposed_read_access = match offer.proposed_network_read {
+            Some(true) => "Network read: allowed".to_owned(),
+            Some(false) | None => "Network read: off".to_owned(),
+        };
+        let other_sharing_line = match offer.peer_network_sharing {
+            Some(true) => format!("{}\u{2019}s sharing choice: on", offer.peer),
+            Some(false) | None => format!("{}\u{2019}s sharing choice: off", offer.peer),
+        };
+        Self {
+            proposed_read_access,
+            other_sharing_line,
+            local_sharing_label: SHARE_CONNECTION_DETAILS_LABEL,
+            disclosure: NETWORK_SHARING_DISCLOSURE,
+            legacy_note: None,
+            supports_review: true,
+            initial_local_share: true,
+        }
+    }
+}
 
 /// What the owner reviews before expanding `network:read` to a Peer that does
 /// not already hold it (Spec #1276 Phase 3, #1274, #1290).

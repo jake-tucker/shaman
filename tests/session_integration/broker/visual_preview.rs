@@ -544,6 +544,11 @@ async fn remote_brokered_subagent_runs_preview_visual_on_owning_serving_server_w
             invite: invite.invite,
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .send()
         .await
@@ -3447,6 +3452,11 @@ async fn remote_file_backed_preview_reads_only_on_owning_server_and_never_opens_
             invite: invite.invite,
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .send()
         .await

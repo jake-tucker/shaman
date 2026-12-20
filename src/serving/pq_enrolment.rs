@@ -1891,6 +1891,11 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             })
             .unwrap(),
         );
@@ -2254,6 +2259,11 @@ mod tests {
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         })
         .unwrap();
         assert!(
@@ -2310,6 +2320,11 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             })
             .unwrap(),
         );
@@ -3020,6 +3035,11 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             })
             .unwrap(),
         );
@@ -3052,6 +3072,11 @@ mod tests {
                 phase: EnrollmentPhase::Commit,
                 hostname: Some("peer-a".to_owned()),
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             })
             .unwrap(),
         );
@@ -3153,6 +3178,11 @@ mod tests {
                     phase: EnrollmentPhase::Commit,
                     hostname: Some("peer-b".to_owned()),
                     offer: None,
+                    network_sharing: None,
+                    network_sharing_seq: None,
+                    acked_serving_share: None,
+                    offer_network_read: None,
+                    offer_network_sharing: None,
                 })
                 .unwrap(),
             ),

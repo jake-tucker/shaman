@@ -28,12 +28,12 @@ use crate::{
         AdmitPromptRequest, AgentSelection, AttachmentDescriptor, AttachmentId,
         CreateSessionRequest, Health, InterruptOutcome, InvitePreview, IssueInviteRequest,
         IssuedInvite, LifecycleState, ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, Peer,
-        Prompt, PromptId, RedeemInviteRequest, Relay, RelayListing, RelayLogin, RelayMachines,
-        RelayRemoval, Remote, RemoteHealth, RemoteRemoval, ResolveWorkspaceRequest,
-        RuntimeDescriptor, SessionApprovalPosture, SessionId, SessionListItem, SessionSnapshot,
-        SessionSummary, SettingMutation, SettingsSnapshot, ShutdownReason, SkillCatalog,
-        SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
-        ViewSessionRequest, WorkspaceId, WorkspaceListing,
+        PrepareInviteRequest, PreparedInvite, Prompt, PromptId, RedeemInviteRequest, Relay,
+        RelayListing, RelayLogin, RelayMachines, RelayRemoval, Remote, RemoteHealth, RemoteRemoval,
+        ResolveWorkspaceRequest, RuntimeDescriptor, SessionApprovalPosture, SessionId,
+        SessionListItem, SessionSnapshot, SessionSummary, SettingMutation, SettingsSnapshot,
+        ShutdownReason, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
+        UpdateApprovalPostureRequest, ViewSessionRequest, WorkspaceId, WorkspaceListing,
     },
 };
 
@@ -842,6 +842,10 @@ impl ManagedClient {
         invite: impl Into<crate::protocol::InviteText>,
     ) -> Result<InvitePreview> {
         self.administration().preview_invite(invite.into()).await
+    }
+
+    pub async fn prepare_invite(&self, request: PrepareInviteRequest) -> Result<PreparedInvite> {
+        self.administration().prepare_invite(request).await
     }
 
     pub async fn redeem_invite(&self, request: RedeemInviteRequest) -> Result<Remote> {

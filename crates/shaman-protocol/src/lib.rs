@@ -130,7 +130,10 @@ pub use direct_hostname::{
     StagedWayDisplay, deduplicate_for_dialling, holdable_serving_hostname,
     holdable_serving_hostnames, parse_serving_hostname,
 };
-pub use network_sharing::{NETWORK_SHARING_SINCE, NetworkSharingState, SetNetworkSharingRequest};
+pub use network_sharing::{
+    NETWORK_SHARING_SINCE, NetworkSharingState, PAIRING_SHARING_REVIEW_SINCE,
+    SetNetworkSharingRequest,
+};
 pub use network_topology::{
     CONNECTION_CORRELATION_EXPORTER_LABEL, DEFAULT_REMOTE_DISPLAY_TARGET,
     DEFAULT_REMOTE_LATENCY_REFRESH_INTERVAL, DEFAULT_REMOTE_TOPOLOGY_DETAIL_REF_TTL,
@@ -165,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 161;
+pub const PROTOCOL_VERSION: u32 = 162;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -3357,11 +3360,29 @@ pub struct IssueInviteRequest {
     /// it paused.
     #[serde(flatten)]
     pub grant: StatedGrant,
+    /// Whether this invite was created in a reviewed UI flow that showed the
+    /// inline disclosure and local eligible-relationships preview (#1274,
+    /// #1292). Unreviewed flows (`false`) stay private without `network:read`
+    /// or sharing.
+    #[serde(default)]
+    pub network_sharing_reviewed: bool,
+    /// The serving side's reviewed sharing choice (`Some(true)` / `Some(false)`
+    /// when `network_sharing_reviewed` is `true`, `None` when unreviewed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Whether the user explicitly changed `network_sharing` during review
+    /// (used for retained-identity preservation).
+    #[serde(default)]
+    pub network_sharing_explicit: bool,
+    /// Whether the user explicitly changed `network:read` during review (used
+    /// for retained-identity preservation).
+    #[serde(default)]
+    pub network_read_explicit: bool,
 }
 
 impl IssueInviteRequest {
     /// An Invite offering `ways`, whoever redeems it holding what a Peer
-    /// does where nothing is said of it.
+    /// does where nothing is said of it. Unreviewed by default (private).
     pub fn offering(ways: Vec<Way>) -> Self {
         Self {
             ways,
@@ -3369,6 +3390,10 @@ impl IssueInviteRequest {
             invite_only_hostnames: Vec::new(),
             manual_addresses: Vec::new(),
             grant: StatedGrant::default(),
+            network_sharing_reviewed: false,
+            network_sharing: None,
+            network_sharing_explicit: false,
+            network_read_explicit: false,
         }
     }
 
@@ -3376,6 +3401,22 @@ impl IssueInviteRequest {
     #[must_use]
     pub fn granting(mut self, grant: PeerGrant) -> Self {
         self.grant = grant.into();
+        self
+    }
+
+    /// Marks this Invite as created through a reviewed UI flow with the given
+    /// serving-side sharing choice and explicit-change flags (#1274, #1292).
+    #[must_use]
+    pub fn with_reviewed_sharing(
+        mut self,
+        share: bool,
+        sharing_explicit: bool,
+        network_read_explicit: bool,
+    ) -> Self {
+        self.network_sharing_reviewed = true;
+        self.network_sharing = Some(share);
+        self.network_sharing_explicit = sharing_explicit;
+        self.network_read_explicit = network_read_explicit;
         self
     }
 }
@@ -3671,6 +3712,53 @@ pub struct PreviewInviteRequest {
     pub invite: InviteText,
 }
 
+/// A pasted Invite to prepare via authenticated `EnrollmentPhase::Prepare`
+/// before commit. Does not spend the invite or change pairing permissions
+/// (#1274, #1292).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrepareInviteRequest {
+    pub invite: InviteText,
+    /// Optional priority-ordered ways (same rules as [`RedeemInviteRequest::ways`]).
+    #[serde(default)]
+    pub ways: Vec<Way>,
+}
+
+/// Actual proposed access and sharing choices returned after authenticated
+/// `EnrollmentPhase::Prepare`, before the user commits or cancels (#1274,
+/// #1292). Never carries the Serving Server's topology.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PreparedInvite {
+    pub hostname: String,
+    pub fingerprint: String,
+    /// Actual proposed grant this machine would hold on Commit (incorporating
+    /// retained-identity and mixed-release rules).
+    #[serde(flatten)]
+    pub grant: StatedGrant,
+    /// Serving Server's proposed sharing choice (`Some(true)` = on,
+    /// `Some(false)` = off, `None` = older server lacks support).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_share: Option<bool>,
+    /// Whether the Serving Server supports reviewed network sharing during
+    /// pairing (`protocol_version >= PAIRING_SHARING_REVIEW_SINCE`).
+    #[serde(default)]
+    pub supports_network_sharing_review: bool,
+    /// Whether this machine already retains a non-revoked Remote for this
+    /// Server's identity.
+    #[serde(default)]
+    pub retained_identity: bool,
+    /// This machine's existing local sharing choice when `retained_identity`
+    /// is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_local_share: Option<bool>,
+    /// Initial local sharing choice for the confirmation screen:
+    /// `existing_local_share` if retained, `true` if fresh and supported,
+    /// `false` otherwise.
+    #[serde(default)]
+    pub initial_local_share: bool,
+}
+
 /// The connecting user's choices when redeeming an Invite. `ways` must be the
 /// Invite's offered ways in the priority order to dial; an empty list keeps
 /// the offered order. `name` defaults to the Serving machine's hostname when
@@ -3684,6 +3772,50 @@ pub struct RedeemInviteRequest {
     /// Whether the ceremony also offers to let the Serving Server reach this
     /// one, as a Pairing of its own, should its user accept (ADR-0066).
     pub pair_back: bool,
+    /// Explicitly reviewed local network sharing choice for this pairing
+    /// (`Some(choice)` when reviewed after Prepare, `None` for unreviewed
+    /// flows which stay private for fresh pairings and preserve existing
+    /// choices for retained pairings; #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// The Serving Server's `serving_share` observed during `Prepare`, echoed
+    /// on `Commit` so mutual agreement confirms only if it has not changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_serving_share: Option<bool>,
+    /// Independently chosen reverse grant for a pair-back offer (`None` uses
+    /// `Operate.unreviewed_grant()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_back_grant: Option<StatedGrant>,
+    /// Independently chosen reverse local sharing preference for a pair-back
+    /// offer (`None` stays private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_back_network_sharing: Option<bool>,
+    /// Whether the reverse pair-back choices were explicitly reviewed.
+    #[serde(default)]
+    pub pair_back_reviewed: bool,
+}
+
+impl RedeemInviteRequest {
+    /// Builds an unreviewed redemption request (private network sharing,
+    /// unreviewed pair-back defaults).
+    pub fn unreviewed(
+        invite: InviteText,
+        name: Option<String>,
+        ways: Vec<Way>,
+        pair_back: bool,
+    ) -> Self {
+        Self {
+            invite,
+            name,
+            ways,
+            pair_back,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
+        }
+    }
 }
 
 /// A durable paired Serving Server as the connecting Server knows it.

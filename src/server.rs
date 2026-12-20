@@ -4410,6 +4410,23 @@ async fn preview_invite(State(state): State<AppState>, request: Request) -> Resp
     }
 }
 
+async fn prepare_invite(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<crate::protocol::PrepareInviteRequest>(
+        &state,
+        request,
+        "Invite preparation",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    match state.serving.redeemer().prepare_invite(request).await {
+        Ok(prepared) => Json(prepared).into_response(),
+        Err(error) => own_pairing_error_response(&state, error),
+    }
+}
+
 async fn redeem_invite(State(state): State<AppState>, request: Request) -> Response {
     let request =
         match decode_session_command::<RedeemInviteRequest>(&state, request, "Invite redemption")
@@ -5109,6 +5126,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/settings", mutate_setting)
         .post("/v1/pairing/invites", issue_invite)
         .post("/v1/pairing/invites/preview", preview_invite)
+        .post("/v1/pairing/invites/prepare", prepare_invite)
         .get("/v1/pairing/remotes", list_remotes)
         .post("/v1/pairing/remotes", redeem_invite)
         .post("/v1/pairing/remotes/{name}/health", probe_remote)

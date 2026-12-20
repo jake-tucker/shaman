@@ -17,8 +17,8 @@ use shaman_protocol::AgentSelection;
 
 use crate::{
     ActError, Draft, DraftListener, LandingListener, ListingListener, NoticeListener, OpenSession,
-    OutlookListener, PairingOutcome, Subscription, ThinClient, TryInstead, WorkspacesListener,
-    beginning, frame,
+    OutlookListener, PairingOutcome, PreparePairingOutcome, Subscription, ThinClient, TryInstead,
+    WorkspacesListener, beginning, frame,
     listing::ListingView,
     models::{Choosing, Offer, OptionSet},
     notices::WindowNotices,
@@ -692,6 +692,24 @@ impl ThinClientWindow {
     ) -> PairingOutcome {
         self.confirm_pairing_inner(invite, remote_name, device_name, None)
             .await
+    }
+
+    /// Runs authenticated `Prepare` on `invite` without spending the invite or
+    /// modifying local pairing state, returning actual proposed access and both
+    /// sharing choices for review before commit (#1274, #1292).
+    pub async fn prepare_pairing(&self, invite: String) -> PreparePairingOutcome {
+        let inner = self.device.inner.clone();
+        let under_way = inner.acts.begin();
+        let prepared = self.device.run(async move {
+            let _under_way = under_way;
+            pairing::prepare(&inner, &invite).await
+        });
+        prepared
+            .await
+            .unwrap_or_else(|error| PreparePairingOutcome::Failed {
+                message: error.to_string(),
+                again: TryInstead::TryAgain,
+            })
     }
 
     /// Pairs with the Server `invite` is from after the user reviewed the

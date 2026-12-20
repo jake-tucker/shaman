@@ -115,6 +115,11 @@ impl ManagedServer {
                 name: Some(alias.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect("redeem invite");
@@ -722,6 +727,11 @@ async fn passive_coverage_never_dials_when_no_existing_connection_and_checks_sna
             name: Some("Studio".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem invite");
@@ -1120,6 +1130,8 @@ async fn mixed_releases_old_peer_v156_and_older_reporter_404_preserve_ordinary_w
                                             protocol_version: old_protocol.version,
                                             grant: old_grant,
                                             discovery_secret: None,
+                                            serving_share: None,
+                                            network_sharing: None,
                                         })
                                         .unwrap(),
                                     )))
@@ -1209,6 +1221,11 @@ async fn mixed_releases_old_peer_v156_and_older_reporter_404_preserve_ordinary_w
             name: Some("OldStudio".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem invite to older v156 reporter");
@@ -1746,6 +1763,8 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
                                 protocol_version: proto.version,
                                 grant,
                                 discovery_secret: None,
+                                serving_share: None,
+                                network_sharing: None,
                             })
                             .unwrap();
                             return Ok::<_, std::convert::Infallible>(mk_resp(
@@ -1932,6 +1951,11 @@ async fn sequence_gap_withdraws_live_claims_resnapshots_and_surfaces_delayed_rep
             name: Some("GapStudio".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem invite");
@@ -2155,6 +2179,8 @@ impl ScriptedMockReporter {
                                     protocol_version: proto.version,
                                     grant,
                                     discovery_secret: None,
+                                    serving_share: None,
+                                    network_sharing: None,
                                 })
                                 .unwrap();
                                 return Ok(mk_resp(http::StatusCode::OK, body));
@@ -2410,6 +2436,11 @@ async fn heartbeat_after_silence_staleness_never_clears_stale_without_fresh_snap
             name: Some("SilentStudio".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem invite");
@@ -2537,6 +2568,11 @@ async fn mixed_release_v157_reporter_stays_healthy_without_v158_heartbeats() {
             name: Some("StudioV157".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem v157 invite");
@@ -2691,6 +2727,11 @@ async fn traffic_budgets_priority_ordering_and_staggered_initial_subscriptions()
                 name: Some(alias.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect("redeem invite");
@@ -3098,6 +3139,11 @@ async fn reconnect_twice_deduplicates_event_with_original_expiry_and_last_map_cl
             name: Some("ReconnStudio".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem invite");

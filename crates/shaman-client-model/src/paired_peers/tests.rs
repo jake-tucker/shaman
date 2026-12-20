@@ -517,3 +517,179 @@ fn toggling_network_read_never_resumes_a_paused_peer() {
     assert!(!draft.allows(PeerCapability::NetworkRead));
     assert_eq!(draft.request(), None);
 }
+
+#[test]
+fn eligible_relationships_preview_excludes_private_paused_and_revoked_pairings() {
+    use super::{InviteCreationSharingReview, eligible_relationships_summary};
+    use shaman_protocol::{NetworkSharingState, Remote, RemoteStatus};
+
+    let mut shared_peer = laptop(PeerGrantPreset::Operate.grant());
+    shared_peer.name = "macbook".to_owned();
+    shared_peer.network_sharing.set_local_share(true);
+    shared_peer.network_sharing.apply_remote_choice(true, 1);
+    shared_peer.network_sharing.apply_ack(1);
+
+    let mut paused_shared_peer = laptop(PeerGrant::new([], PostureCeiling::Routine));
+    paused_shared_peer.name = "paused-box".to_owned();
+    paused_shared_peer.network_sharing.set_local_share(true);
+    paused_shared_peer
+        .network_sharing
+        .apply_remote_choice(true, 1);
+    paused_shared_peer.network_sharing.apply_ack(1);
+
+    let mut private_peer = laptop(PeerGrantPreset::Operate.grant());
+    private_peer.name = "secret-peer".to_owned();
+
+    let mut shared_remote = Remote {
+        name: "studio".to_owned(),
+        fingerprint: "aa".repeat(32),
+        ways: Vec::new(),
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: Some(PeerGrantPreset::Operate.grant().capabilities().to_vec()),
+        posture_ceiling: Some(PostureCeiling::Routine),
+        identity: None,
+        network_sharing: NetworkSharingState::default(),
+    };
+    shared_remote.network_sharing.set_local_share(true);
+    shared_remote.network_sharing.apply_remote_choice(true, 1);
+    shared_remote.network_sharing.apply_ack(1);
+
+    let mut revoked_remote = shared_remote.clone();
+    revoked_remote.name = "revoked-box".to_owned();
+    revoked_remote.status = RemoteStatus::Revoked;
+
+    let mut private_remote = shared_remote.clone();
+    private_remote.name = "vault".to_owned();
+    private_remote.network_sharing = NetworkSharingState::default();
+
+    let peers = vec![shared_peer, paused_shared_peer, private_peer];
+    let remotes = vec![shared_remote, revoked_remote, private_remote];
+    let summary = eligible_relationships_summary(&peers, &remotes);
+    assert!(summary.contains("macbook \u{2192} this machine"));
+    assert!(summary.contains("this machine \u{2192} studio"));
+    assert!(summary.contains("Future shared relationships will appear too."));
+    assert!(!summary.contains("paused-box"));
+    assert!(!summary.contains("secret-peer"));
+    assert!(!summary.contains("revoked-box"));
+    assert!(!summary.contains("vault"));
+
+    // Invite creation review includes eligible preview only when network:read is granted.
+    let with_read = InviteCreationSharingReview::of(true, &peers, &remotes);
+    assert!(with_read.eligible_relationships_summary.is_some());
+    assert!(with_read.disclosure.contains("full identity fingerprints"));
+    assert!(with_read.disclosure.contains("never included"));
+    let without_read = InviteCreationSharingReview::of(false, &peers, &remotes);
+    assert!(without_read.eligible_relationships_summary.is_none());
+}
+
+#[test]
+fn pairing_preparation_and_pair_back_reviews_name_side_to_update_without_version_or_floor() {
+    use super::{PairBackOfferReview, PairingPreparationReview};
+    use shaman_protocol::{HeldOffer, PreparedInvite};
+
+    let supported = PreparedInvite {
+        hostname: "Studio".to_owned(),
+        fingerprint: "bb".repeat(32),
+        grant: PeerGrantPreset::Operate.grant().into(),
+        serving_share: Some(true),
+        supports_network_sharing_review: true,
+        retained_identity: false,
+        existing_local_share: None,
+        initial_local_share: true,
+    };
+    let review = PairingPreparationReview::of(&supported, "Studio");
+    assert_eq!(review.proposed_read_access, "Network read: allowed");
+    assert_eq!(
+        review.other_sharing_line,
+        "Studio\u{2019}s sharing choice: on"
+    );
+    assert!(review.initial_local_share);
+    assert!(review.retained_note.is_none());
+    assert!(review.cancellation_note.contains("unspent"));
+
+    let older = PreparedInvite {
+        hostname: "Studio".to_owned(),
+        fingerprint: "bb".repeat(32),
+        grant: PeerGrantPreset::Operate.unreviewed_grant().into(),
+        serving_share: None,
+        supports_network_sharing_review: false,
+        retained_identity: false,
+        existing_local_share: None,
+        initial_local_share: false,
+    };
+    let older_review = PairingPreparationReview::of(&older, "Studio");
+    assert!(older_review.proposed_read_access.contains("update Studio"));
+    assert!(older_review.other_sharing_line.contains("update Studio"));
+    assert!(!older_review.initial_local_share);
+    assert!(
+        !older_review
+            .proposed_read_access
+            .to_lowercase()
+            .contains("version")
+    );
+    assert!(
+        !older_review
+            .proposed_read_access
+            .to_lowercase()
+            .contains("floor")
+    );
+    assert!(
+        !older_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("version")
+    );
+    assert!(
+        !older_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("floor")
+    );
+
+    // Legacy pair-back offer starts private.
+    let legacy_offer = HeldOffer {
+        id: uuid::Uuid::new_v4(),
+        peer: "Mac".to_owned(),
+        fingerprint: "cc".repeat(32),
+        made_at: SessionTimestamp(0),
+        offered_name: "mac".to_owned(),
+        notice: false,
+        answer: None,
+        proposed_network_read: None,
+        peer_network_sharing: None,
+        supports_network_sharing_review: false,
+    };
+    let legacy_review = PairBackOfferReview::of(&legacy_offer);
+    assert!(!legacy_review.supports_review);
+    assert!(!legacy_review.initial_local_share);
+    assert!(legacy_review.legacy_note.is_some());
+    assert!(
+        !legacy_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("version")
+    );
+    assert!(
+        !legacy_review
+            .other_sharing_line
+            .to_lowercase()
+            .contains("floor")
+    );
+
+    // Reviewed pair-back offer reflects peer's independent choices.
+    let reviewed_offer = HeldOffer {
+        proposed_network_read: Some(false),
+        peer_network_sharing: Some(true),
+        supports_network_sharing_review: true,
+        ..legacy_offer
+    };
+    let reviewed = PairBackOfferReview::of(&reviewed_offer);
+    assert!(reviewed.supports_review);
+    assert_eq!(reviewed.proposed_read_access, "Network read: off");
+    assert_eq!(
+        reviewed.other_sharing_line,
+        "Mac\u{2019}s sharing choice: on"
+    );
+    assert!(reviewed.initial_local_share);
+}

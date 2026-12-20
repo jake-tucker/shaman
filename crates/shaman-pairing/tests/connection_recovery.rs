@@ -1421,6 +1421,11 @@ async fn real_enrollment_commit_lost_reply_never_replays_across_ways() {
         hostname: Some("phone".to_owned()),
         offer: None,
         phase: EnrollmentPhase::Commit,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
     };
 
     let err = unwrap_err(

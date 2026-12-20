@@ -112,6 +112,7 @@ pub(super) fn pose_peer_sharing_refusal(window: &mut Window) {
         .pose_sharing_refusal(target_id, "Shaman's server isn't answering.".to_owned());
 }
 
+<<<<<<< HEAD
 /// "Network sharing" fleet review section showing mixed incoming and outgoing
 /// directed pairings (online, offline, private, shared, paused, unsupported,
 /// pending offline withdrawal warning, and outgoing aliases).
@@ -198,6 +199,38 @@ pub(super) fn pose_network_sharing_refusal(window: &mut Window) {
             "Shaman's server isn't answering.".to_owned(),
         );
     }
+}
+
+/// "Paired peers" expanding `network:read` on a peer, showing the inline
+/// disclosure and local preview of currently eligible shared relationships
+/// (excluding private relationships; #1274, #1292).
+pub(super) fn pose_peer_network_read_review(window: &mut Window) {
+    pose_peers(window);
+    let mut peers = window.model.peers().to_vec();
+    // Ensure the edited peer starts without `network:read` so toggling it on
+    // opens the inline expansion review panel with the local eligible preview.
+    if let Some(target_peer) = peers.first_mut() {
+        target_peer.grant = PeerGrantPreset::Operate.unreviewed_grant().into();
+    }
+    // Mark one peer as confirmed shared (appears in local eligible preview)
+    // and keep another private (excluded from preview).
+    if let Some(shared_peer) = peers.get_mut(1) {
+        shared_peer.network_sharing.set_local_share(true);
+        shared_peer.network_sharing.apply_remote_choice(true, 1);
+        shared_peer.network_sharing.apply_ack(1);
+    }
+    let mut shared_remote = fixtures::granting("studio", PeerGrantPreset::Operate.grant());
+    shared_remote.network_sharing.set_local_share(true);
+    shared_remote.network_sharing.apply_remote_choice(true, 1);
+    shared_remote.network_sharing.apply_ack(1);
+    let private_remote = fixtures::granting("vault", PeerGrantPreset::Operate.grant());
+    fixtures::remotes(window, vec![shared_remote, private_remote]);
+    fixtures::peers(window, peers);
+    let target = window.model.peers()[0].clone();
+    window
+        .settings
+        .peers
+        .pose_edit(&target, |draft| draft.toggle(PeerCapability::NetworkRead));
 }
 
 /// The Remote every scene below is turned toward or lists.

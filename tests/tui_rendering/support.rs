@@ -402,6 +402,7 @@ pub fn begin_invite(application: &mut Application) -> shaman::tui::ServeRequest 
 pub fn offering(ways: Vec<shaman::protocol::Way>) -> shaman::protocol::IssueInviteRequest {
     shaman::protocol::IssueInviteRequest::offering(ways)
         .granting(shaman::protocol::PeerGrantPreset::Operate.grant())
+        .with_reviewed_sharing(true, false, false)
 }
 
 /// Sizes a surface is read at: roomy, ordinary, and narrow.

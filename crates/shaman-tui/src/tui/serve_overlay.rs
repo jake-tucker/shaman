@@ -532,6 +532,13 @@ struct Choice {
     granting: Option<(GrantDraft, GrantFocus, bool)>,
     /// Inline text entry for adding a one-invite hostname or manual IP.
     adding_extra: Option<DirectExtraPrompt>,
+    /// Serving-side reviewed connection-sharing choice (`true` by default on
+    /// ordinary fresh supported pairings; #1274, #1292).
+    network_sharing: bool,
+    /// Whether the user explicitly toggled `network_sharing` in this flow.
+    network_sharing_explicit: bool,
+    /// Whether the user explicitly changed `network:read` in this flow.
+    network_read_explicit: bool,
 }
 
 impl Default for Choice {
@@ -549,9 +556,12 @@ impl Default for Choice {
             error: None,
             relay_note: None,
             turned_serving_on: false,
-            grant: GrantDraft::new(PeerGrantPreset::Operate.unreviewed_grant()),
+            grant: GrantDraft::new(PeerGrantPreset::Operate.grant()),
             granting: None,
             adding_extra: None,
+            network_sharing: true,
+            network_sharing_explicit: false,
+            network_read_explicit: false,
         }
     }
 }
@@ -1959,7 +1969,10 @@ impl ServeOverlay {
                     return None;
                 }
                 if let Some((draft, _, _)) = choice.granting.take() {
-                    choice.grant = draft;
+                    if choice.grant.grant().reads_network() != draft.grant().reads_network() {
+                        choice.network_read_explicit = true;
+                    }
+                    choice.grant = GrantDraft::new(draft.grant());
                     self.window.open();
                 }
                 None
@@ -2129,6 +2142,10 @@ impl ServeOverlay {
             invite_only_hostnames,
             manual_addresses,
             grant: choice.grant.grant().into(),
+            network_sharing_reviewed: true,
+            network_sharing: Some(choice.network_sharing),
+            network_sharing_explicit: choice.network_sharing_explicit,
+            network_read_explicit: choice.network_read_explicit,
         };
         self.state = ServeOverlayState::Issuing { request, choice };
         Some((request, issuance))

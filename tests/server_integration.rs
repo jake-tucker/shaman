@@ -862,6 +862,11 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
                 Way::Direct(unavailable_address),
             ],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("redeem Invite through the connecting Server");
@@ -900,6 +905,11 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
             name: None,
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("default the Remote name from the Serving hostname");
@@ -917,6 +927,11 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
             name: None,
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("a duplicate hostname default is rejected before enrollment commits");
@@ -930,6 +945,11 @@ async fn two_servers_form_a_pairing_and_reconnect_using_only_their_keys() {
             name: Some("other-workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("a rejected default name neither spends the Invite nor enrolls a Peer");
@@ -1227,6 +1247,11 @@ async fn paired_servers_with(name: &str, options: PairOptions<'_>) -> PairedServ
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("form Pairing");
@@ -2285,6 +2310,11 @@ async fn catalog_subscriptions_hold_independent_interest_in_two_remotes() {
             name: Some("laptop".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("pair the connecting Server with the laptop");
@@ -3360,6 +3390,11 @@ async fn a_serving_server_that_no_longer_speaks_with_its_peer_is_status_and_refu
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("form Pairing");
@@ -3524,6 +3559,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
                 name: Some("unused".to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
             .expect_err("invalid Invite is rejected");
@@ -3544,6 +3584,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
             name: Some("superseded".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("older Invite is superseded");
@@ -3558,6 +3603,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
             name: Some("first".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("first redemption spends Invite");
@@ -3583,6 +3633,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
             name: Some("second".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("second redemption is rejected");
@@ -3644,6 +3699,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
             name: Some("expired".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("expired Invite is rejected");
@@ -3679,6 +3739,11 @@ async fn malformed_foreign_superseded_spent_and_expired_invites_have_precise_err
             name: Some("incompatible".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("a Server whose floor this one is below refuses the Pairing");
@@ -3801,6 +3866,11 @@ async fn an_invite_offering_no_address_or_one_twice_is_refused_in_the_words_it_a
             name: Some("elsewhere".to_owned()),
             ways: vec![Way::Direct(elsewhere.local_addr().unwrap())],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("an order naming an address the Invite does not offer is refused");
@@ -3890,6 +3960,11 @@ async fn serving_persistence_failure_does_not_leave_an_authorized_peer() {
             name: Some("must-not-pair".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("Serving-side persistence failure aborts enrollment");
@@ -4042,6 +4117,11 @@ async fn removing_a_peer_that_withdrew_and_paired_again_closes_what_it_kept_open
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("pair the same key again");
@@ -4093,6 +4173,11 @@ async fn removing_a_peer_paired_again_closes_what_it_opened_while_it_was_removed
             name: Some("workstation-again".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("pair the removed key again");
@@ -4135,6 +4220,11 @@ async fn pair_again(pair: &PairedServers, name: &str) {
             name: Some(name.to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("pair the removed key again");
@@ -4274,6 +4364,11 @@ async fn pairing_records_survive_restart_and_removing_the_peer_ends_the_pairing(
             name: Some("durable".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("form Pairing");
@@ -4837,6 +4932,11 @@ async fn an_invite_address_presenting_the_wrong_server_key_fails_closed() {
             name: Some("impostor".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("address with the wrong pinned key is refused");
@@ -5021,6 +5121,11 @@ async fn redeeming_an_invite_never_shows_its_token_over_tls_1_2() {
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("a Server speaking TLS 1.2 alone is not paired with");
@@ -5192,6 +5297,11 @@ async fn an_https_proxy_is_sent_nothing_and_its_way_fails() {
             name: Some("workstation".to_owned()),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect_err("a way named an `https` proxy is not dialled");

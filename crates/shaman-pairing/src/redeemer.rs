@@ -69,9 +69,10 @@ use crate::protocol::{
     AUTHOR_HEADER, Author, DisclosedConnectionDetail, DisclosedConnectionDetailRequest,
     IdentityAlgorithmTag, IdentityStrategyTag, NETWORK_SHARING_SINCE,
     NETWORK_TOPOLOGY_CONNECTION_DETAILS_PATH, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
-    NetworkSharingState, NetworkTopologyEvent, NetworkTopologySnapshot, PeerCapability, PeerGrant,
-    RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus, SavedIdentityDetails,
-    SessionError, SessionErrorCode, SessionTimestamp, Way,
+    NetworkSharingState, NetworkTopologyEvent, NetworkTopologySnapshot,
+    PAIRING_SHARING_REVIEW_SINCE, PeerCapability, PeerGrant, PeerGrantPreset, PrepareInviteRequest,
+    PreparedInvite, RedeemInviteRequest, Remote, RemoteHealth, RemoteRemoval, RemoteStatus,
+    SavedIdentityDetails, SessionError, SessionErrorCode, SessionTimestamp, StatedGrant, Way,
 };
 
 /// The file under its directory a redeemer keeps its Remotes' records in.
@@ -238,22 +239,50 @@ pub struct Redemption {
     /// on retained re-pairing). Clamped to private whenever the serving server
     /// does not support network sharing (#1274, #1294).
     pub reviewed_network_sharing: Option<bool>,
+    /// Serving Server's `serving_share` observed during `Prepare`, echoed on
+    /// `Commit` so mutual agreement confirms only if it did not change (#1292).
+    pub acked_serving_share: Option<bool>,
 }
 
 /// Computes the persisted [`NetworkSharingState`] for a newly committed or
 /// re-enrolled pairing, applying an explicitly reviewed choice only when the
-/// serving server supports per-pairing network sharing (#1274, #1294).
+/// serving server supports reviewed network sharing during pairing, and
+/// preserving retained local choices unless explicitly changed (#1274, #1292,
+/// #1294).
 fn apply_redemption_sharing(
-    base: NetworkSharingState,
+    base: Option<NetworkSharingState>,
     reviewed: Option<bool>,
     server_protocol_version: u32,
 ) -> NetworkSharingState {
-    if server_protocol_version < NETWORK_SHARING_SINCE {
+    let supports_sharing = server_protocol_version >= NETWORK_SHARING_SINCE;
+    let supports_review = server_protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
+    if !supports_sharing {
         let mut state = NetworkSharingState::default();
         state.mark_remote_supported(false);
         return state;
     }
-    base.for_reenrollment(reviewed)
+    match base {
+        Some(existing) => {
+            // Retained identity: preserve existing local choice unless
+            // explicitly changed in review. When the server lacks pairing-time
+            // review support, never expand a previously private retained choice
+            // from pairing defaults.
+            let applied = match reviewed {
+                Some(true) if !existing.local_share && !supports_review => None,
+                other => other,
+            };
+            existing.for_reenrollment(applied)
+        }
+        None => {
+            // Fresh pairing: only enable sharing when reviewed AND the server
+            // supports pairing-time sharing review (#1274, #1292).
+            if supports_review {
+                NetworkSharingState::default().for_reenrollment(reviewed)
+            } else {
+                NetworkSharingState::default()
+            }
+        }
+    }
 }
 
 /// Shared default Phase 1 Check connectivity concurrency limit for direct
@@ -430,6 +459,18 @@ pub struct StoredMadeOffer {
     /// Whether this Server's user withdrew it, for the Remote to hear of next.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// Independently chosen reverse grant for this pair-back offer (`None` for
+    /// legacy/unreviewed offers, which default to `Operate.unreviewed_grant()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<StatedGrant>,
+    /// Independently chosen reverse local sharing preference (`None` for
+    /// legacy/unreviewed offers, which stay private).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Whether the reverse choices were explicitly reviewed when the offer was
+    /// made (`false` for legacy offers, keeping them private across upgrades).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
 }
 
 /// The redeeming side of Pairing: what redeems Invites, and owns the Remotes
@@ -3981,6 +4022,101 @@ impl Redeemer {
             "Remote was removed from this machine",
         )
     }
+    /// Runs authenticated `EnrollmentPhase::Prepare` against the Serving Server
+    /// without spending the invite or modifying local pairing records, so the
+    /// user can review actual proposed access and both sharing choices before
+    /// committing or cancelling (#1274, #1292).
+    pub async fn prepare_invite(
+        &self,
+        request: PrepareInviteRequest,
+    ) -> std::result::Result<PreparedInvite, PairingFailure> {
+        let invite = parse_invite(&request.invite)?;
+        self.prepare_parsed_invite(invite, request.ways).await
+    }
+
+    /// Runs authenticated `EnrollmentPhase::Prepare` for an already-parsed
+    /// `invite` without spending the invite or modifying local pairing records.
+    pub async fn prepare_parsed_invite(
+        &self,
+        invite: ParsedInvite,
+        requested_ways: Vec<Way>,
+    ) -> std::result::Result<PreparedInvite, PairingFailure> {
+        let policy = self.timings.direct_address_policy;
+        let offered = policy.sanitize_ways(&invite.ways);
+        if offered.is_empty() {
+            return Err(PairingFailure::new(
+                SessionErrorCode::InvalidInviteWays,
+                "This invite offers no usable direct, WSL, or relay way",
+            ));
+        }
+        let chosen = if requested_ways.is_empty() {
+            Vec::new()
+        } else {
+            let chosen = policy.sanitize_ways(&requested_ways);
+            if chosen.is_empty() {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::InvalidInviteWays,
+                    "ordered addresses must contain each offered address exactly once",
+                ));
+            }
+            chosen
+        };
+        let ways = ordered_ways(&offered, &chosen)?;
+        let raw_staged: Vec<StagedWay> = if invite.staged_ways.is_empty() {
+            ways.iter().filter_map(way_to_default_staged_way).collect()
+        } else {
+            invite.staged_ways.clone()
+        };
+        let staged_ways = reorder_staged_ways_to_match(&raw_staged, &ways);
+        let identity = self.identity.material().await?;
+        let prepare = EnrollmentRequest {
+            protocol_version: self.protocol.version,
+            phase: EnrollmentPhase::Prepare,
+            hostname: None,
+            offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
+        };
+        let (enrolled, _) = dial_enrollment_staged(
+            &staged_ways,
+            invite.server_pin,
+            &invite.token,
+            &identity,
+            self.way_dialer(invite.server_pin),
+            Arc::clone(&self.host_resolver),
+            self.direct_dial_limits,
+            self.protocol,
+            &prepare,
+        )
+        .await?;
+        if !self.protocol.speaks_with(enrolled.protocol_version) {
+            return Err(Behind::Server.pairing_refused());
+        }
+        let supports_review = enrolled.protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
+        let existing = self.network_sharing_for_pin(invite.server_pin);
+        let retained_identity = existing.is_some();
+        let existing_local_share = existing.as_ref().map(|state| state.local_share);
+        let initial_local_share = existing_local_share.unwrap_or(supports_review);
+        let grant = enrolled
+            .grant
+            .grant_spoken_at(enrolled.protocol_version)
+            .map(StatedGrant::from)
+            .unwrap_or_default();
+        Ok(PreparedInvite {
+            hostname: enrolled.hostname,
+            fingerprint: invite.server_pin.to_hex(),
+            grant,
+            serving_share: supports_review.then_some(enrolled.serving_share).flatten(),
+            supports_network_sharing_review: supports_review,
+            retained_identity,
+            existing_local_share,
+            initial_local_share,
+        })
+    }
+
     pub async fn redeem_invite(
         &self,
         request: RedeemInviteRequest,
@@ -4047,7 +4183,22 @@ impl Redeemer {
         }
         let offer = request
             .pair_back
-            .then(|| self.new_offer(invite.server_pin, &ways))
+            .then(|| {
+                self.new_offer(invite.server_pin, &ways).map(|mut offer| {
+                    if request.pair_back_reviewed {
+                        let reverse_grant = request
+                            .pair_back_grant
+                            .as_ref()
+                            .and_then(StatedGrant::grant)
+                            .unwrap_or_else(|| PeerGrantPreset::Operate.grant());
+                        offer.grant = Some(reverse_grant.into());
+                        offer.network_sharing =
+                            Some(request.pair_back_network_sharing.unwrap_or(true));
+                        offer.reviewed = true;
+                    }
+                    offer
+                })
+            })
             .transpose()?;
         // Taken before the key is, so a key given up from here on ends this
         // redemption rather than leaving a record made under it.
@@ -4058,6 +4209,11 @@ impl Redeemer {
             phase: EnrollmentPhase::Prepare,
             hostname: None,
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
         let (enrolled, prepared_identity) = dial_enrollment_staged(
             &staged_ways,
@@ -4074,17 +4230,43 @@ impl Redeemer {
         if !self.protocol.speaks_with(enrolled.protocol_version) {
             return Err(Behind::Server.pairing_refused());
         }
+        let supports_review = enrolled.protocol_version >= PAIRING_SHARING_REVIEW_SINCE;
         let grant = enrolled.grant.grant_spoken_at(enrolled.protocol_version);
         let name = request.name.unwrap_or(enrolled.hostname).trim().to_owned();
         validate_remote_name(&name)?;
         self.ensure_remote_name_free(&name, replaced)?;
-        let reviewed_sharing = redemption.reviewed_network_sharing;
+        let reviewed_sharing = redemption
+            .reviewed_network_sharing
+            .or(request.network_sharing);
+        let acked_serving_share = redemption
+            .acked_serving_share
+            .or(request.acked_serving_share)
+            .or(enrolled.serving_share);
+        let existing_sharing = self.network_sharing_for_pin(invite.server_pin);
         let network_sharing = apply_redemption_sharing(
-            self.network_sharing_for_pin(invite.server_pin)
-                .unwrap_or_default(),
+            existing_sharing.clone(),
             reviewed_sharing,
             enrolled.protocol_version,
         );
+        let commit_share = supports_review.then_some(network_sharing.local_share);
+        let commit_share_seq = supports_review.then_some(network_sharing.local_seq);
+        let commit_acked_serving_share = supports_review
+            .then_some(acked_serving_share)
+            .flatten()
+            .filter(|_| reviewed_sharing.is_some());
+        let (offer_network_read, offer_network_sharing) = match offer.as_ref() {
+            Some(offer) if offer.reviewed && supports_review => (
+                Some(
+                    offer
+                        .grant
+                        .as_ref()
+                        .and_then(StatedGrant::grant)
+                        .is_some_and(|g| g.reads_network()),
+                ),
+                offer.network_sharing,
+            ),
+            _ => (None, None),
+        };
         let mut remote = Remote {
             name: name.clone(),
             fingerprint: invite.server_pin.to_hex(),
@@ -4094,7 +4276,7 @@ impl Redeemer {
             capabilities: None,
             posture_ceiling: None,
             identity: Some(saved_identity_details(&prepared_identity)),
-            network_sharing,
+            network_sharing: network_sharing.clone(),
         };
         remote.hear_grant(grant);
         // Stored ahead of the commit, marked uncommitted, so in-flight
@@ -4119,6 +4301,11 @@ impl Redeemer {
             phase: EnrollmentPhase::Commit,
             hostname: Some(redemption.peer_name.unwrap_or_else(machine_hostname)),
             offer: offer_id,
+            network_sharing: commit_share.filter(|_| reviewed_sharing.is_some()),
+            network_sharing_seq: commit_share_seq.filter(|_| reviewed_sharing.is_some()),
+            acked_serving_share: commit_acked_serving_share,
+            offer_network_read,
+            offer_network_sharing,
         };
         let (enrolled, committed_identity) = match dial_enrollment_staged(
             &staged_ways,
@@ -4147,20 +4334,36 @@ impl Redeemer {
         // stands, and is answered as made — unless the key it was made under
         // was given up meanwhile, which took its record with it.
         let replaced = self.committed(generation, replaced, epoch, grant, saved_identity)?;
+        let committed_ns = enrolled.network_sharing;
         let _ = self.change_remotes(|remotes| {
             for stored in remotes.iter_mut().filter(|stored| {
                 !stored.uncommitted
                     && stored.server_pin == invite.server_pin
                     && stored.remote.status != RemoteStatus::Revoked
             }) {
-                stored.remote.network_sharing = apply_redemption_sharing(
-                    stored.remote.network_sharing.clone(),
-                    reviewed_sharing,
-                    enrolled.protocol_version,
-                );
+                let mut updated = if stored.generation == generation {
+                    network_sharing.clone()
+                } else {
+                    apply_redemption_sharing(
+                        Some(stored.remote.network_sharing.clone()),
+                        reviewed_sharing,
+                        enrolled.protocol_version,
+                    )
+                };
+                if let Some(ns) = committed_ns {
+                    updated.apply_remote_choice(ns.serving_share, ns.serving_seq);
+                    updated.apply_ack(ns.ack_peer_seq);
+                }
+                stored.remote.network_sharing = updated;
             }
             Ok(())
         });
+        if let Some(ns) = committed_ns {
+            remote
+                .network_sharing
+                .apply_remote_choice(ns.serving_share, ns.serving_seq);
+            remote.network_sharing.apply_ack(ns.ack_peer_seq);
+        }
         let committed_stored = self
             .remotes
             .read()
@@ -7857,6 +8060,11 @@ mod tests {
                 name: Some(name.to_owned()),
                 ways: Vec::new(),
                 pair_back: false,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             },
             Redemption {
                 peer_name: Some("Pocket".to_owned()),
@@ -8623,6 +8831,11 @@ mod tests {
                 phase: EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             },
         )
         .await;
@@ -10279,6 +10492,11 @@ mod tests {
                         name: Some("workstation".to_owned()),
                         ways: Vec::new(),
                         pair_back: false,
+                        network_sharing: None,
+                        acked_serving_share: None,
+                        pair_back_grant: None,
+                        pair_back_network_sharing: None,
+                        pair_back_reviewed: false,
                     },
                     Redemption::default(),
                 )
@@ -10567,6 +10785,9 @@ mod tests {
                 id: Uuid::new_v4(),
                 made_at: SessionTimestamp::now(),
                 withdrawn: false,
+                grant: None,
+                network_sharing: None,
+                reviewed: false,
             })
         }
 
@@ -10617,6 +10838,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -10660,6 +10886,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption::default(),
             )
@@ -10678,6 +10909,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -10714,6 +10950,11 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -10768,6 +11009,11 @@ mod tests {
                     name: Some("studio".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -10811,6 +11057,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption::default(),
             )
@@ -10829,6 +11080,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption::default(),
             )
@@ -10848,6 +11104,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("peer-a".to_owned()),
@@ -10862,6 +11123,11 @@ mod tests {
                     name: Some("desk".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("peer-b".to_owned()),
@@ -10952,6 +11218,11 @@ mod tests {
                     name: Some("office".to_owned()),
                     ways: Vec::new(),
                     pair_back: true,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some("laptop".to_owned()),
@@ -11129,6 +11400,11 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
             )
             .await
@@ -11199,6 +11475,11 @@ mod tests {
                     name: Some("workstation".to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
             )
             .await

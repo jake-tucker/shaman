@@ -133,7 +133,10 @@ pub use network_sharing::{
     network_sharing_selected_count, network_sharing_words, pairing_sharing_note_for,
 };
 pub use notices::Notice;
-pub use pairing::{InviteReading, OfferedWay, PairingOutcome, ReadInvite, ScanWords, TryInstead};
+pub use pairing::{
+    InviteReading, OfferedWay, PairingOutcome, PreparePairingOutcome, PreparedPairing, ReadInvite,
+    ScanWords, TryInstead,
+};
 pub use picker::{WorkspacePicker, WorkspaceRow, WorkspaceSection};
 use pq_identity::{BlobStoreLegacyDeleter, LazyPhoneIdentity};
 pub use pq_identity::{
@@ -3462,6 +3465,8 @@ mod tests {
             )
             .into(),
             discovery_secret: Some(secret.clone()),
+            serving_share: None,
+            network_sharing: None,
         };
         assert_eq!(
             core.inner.redeemer.apply_staged_commit_discovery(
@@ -3917,6 +3922,8 @@ mod tests {
             )
             .into(),
             discovery_secret: Some(secret.clone()),
+            serving_share: None,
+            network_sharing: None,
         };
         assert_eq!(
             core.inner.redeemer.apply_staged_commit_discovery(

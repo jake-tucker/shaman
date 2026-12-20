@@ -891,4 +891,23 @@ fn named_sharing_scenes_render_review_warning_unsupported_and_refusal() {
         text_of(&rt, &part_key(&first_id, "sharing-refusal")),
         "Shaman's server isn't answering."
     );
+
+    // 4. settings-peer-network-read-review poses granting network:read with the
+    //    local preview of eligible shared relationships (excluding private ones).
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "settings-peer-network-read-review");
+    assert!(find(&rt, NETWORK_REVIEW_KEY).is_some());
+    let eligible = text_of(&rt, NETWORK_REVIEW_ELIGIBLE_KEY);
+    assert!(
+        eligible.contains("this machine \u{2192} studio"),
+        "shared outgoing relationship must appear in local preview: {eligible}"
+    );
+    assert!(
+        eligible.contains("Future shared relationships will appear too."),
+        "local preview must note future shared relationships: {eligible}"
+    );
+    assert!(
+        !eligible.contains("vault"),
+        "private relationship must stay excluded from local preview: {eligible}"
+    );
 }

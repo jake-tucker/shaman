@@ -1,5 +1,5 @@
 {
-  "protocol_version": 161,
+  "protocol_version": 162,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -6032,6 +6032,38 @@
             "null"
           ],
           "format": "uuid"
+        },
+        "network_sharing": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "network_sharing_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "acked_serving_share": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "offer_network_read": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "offer_network_sharing": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -6073,6 +6105,22 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "serving_share": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "network_sharing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PairingNetworkSharing"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },

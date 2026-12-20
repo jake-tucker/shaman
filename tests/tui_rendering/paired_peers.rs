@@ -202,8 +202,8 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
 
     press_each(&mut application, [KeyCode::Char('g')]);
     assert_says(&application, "What whoever redeems the invite may do here");
-    assert_says(&application, "› Preset  ‹ Custom ›");
-    press_each(&mut application, [KeyCode::Right]);
+    assert_says(&application, "› Preset  ‹ Operate ›");
+    press_each(&mut application, [KeyCode::Left]);
     assert_says(&application, "[x] Read sessions [ ] Operate sessions");
     // Reading what agents used, and work up to the contained limit, besides.
     press_each(&mut application, [KeyCode::Down; 4]);
@@ -223,7 +223,12 @@ fn an_invite_is_begun_by_a_key_of_its_own_and_gives_what_is_chosen() {
         [PeerCapability::SessionsRead, PeerCapability::UsageRead],
         PostureCeiling::Contained,
     );
-    assert_eq!(issuance, offering(vec![way.clone()]).granting(grant));
+    assert_eq!(
+        issuance,
+        offering(vec![way.clone()])
+            .granting(grant)
+            .with_reviewed_sharing(true, false, true)
+    );
     application
         .handle_event(ApplicationEvent::InviteIssued {
             request,
@@ -406,8 +411,10 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
             .contains(&PeerCapability::NetworkRead)
     );
 
-    // 2. Invite editor: enabling network:read on an invite shows the review
-    //    text and requires confirmation before keeping the grant.
+    // 2. Invite editor: ordinary fresh invites start with Operate (including
+    //    network:read) and sharing on (#1292). Switching to Observe removes
+    //    network:read; re-enabling network:read shows the review text and
+    //    requires confirmation before keeping the grant.
     let mut invite_app = self::application(true, Vec::new());
     let way = Way::Direct("192.168.1.20:7777".parse().unwrap());
     let request = begin_invite(&mut invite_app);
@@ -420,11 +427,18 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
             addresses_unavailable: None,
         })
         .expect("load the ways");
+    // Default fresh invite starts with Operate (network:read on) and sharing on.
     press_each(&mut invite_app, [KeyCode::Char('g')]);
-    // Selecting Operate or Full (or toggling network:read) expands network:read.
+    // Switch from Operate to Observe (removes network:read) and keep it.
+    press_each(&mut invite_app, [KeyCode::Left, KeyCode::Enter]);
+    // Re-open grant editor and expand network:read -> requires review confirmation.
+    press_each(&mut invite_app, [KeyCode::Char('g')]);
     press_each(&mut invite_app, [KeyCode::Down; 7]);
     press_each(&mut invite_app, [KeyCode::Char(' ')]);
     assert_says(&invite_app, "Review network read access");
+    assert!(
+        said(&invite_app, (140, 40)).contains("Relationships this machine may currently report:")
+    );
     assert_says(&invite_app, "Enter review");
 
     // First Enter keeps the editor open and arms confirmation.
@@ -446,8 +460,10 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
         !issuance.grant.grant().unwrap().reads_network(),
         "cancelled invite review must not grant network:read"
     );
+    assert!(issuance.network_sharing_reviewed);
+    assert_eq!(issuance.network_sharing, Some(true));
 
-    // Re-open, toggle network:read, confirm twice, and verify the issued invite carries it.
+    // Fresh default invite without edits starts with Operate + network:read + sharing on.
     let mut confirmed_app = self::application(true, Vec::new());
     let request = begin_invite(&mut confirmed_app);
     deliver_listener(&mut confirmed_app, open_at(7777));
@@ -459,15 +475,13 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
             addresses_unavailable: None,
         })
         .expect("load the ways");
-    press_each(&mut confirmed_app, [KeyCode::Char('g')]);
-    press_each(&mut confirmed_app, [KeyCode::Down; 7]);
-    press_each(&mut confirmed_app, [KeyCode::Char(' ')]);
-    press_each(&mut confirmed_app, [KeyCode::Enter, KeyCode::Enter]);
     let ApplicationTransition::IssueInvite { issuance, .. } =
         press(&mut confirmed_app, KeyCode::Enter)
     else {
-        panic!("Enter issues the invite after confirmed review");
+        panic!("Enter issues the default reviewed invite");
     };
+    assert!(issuance.network_sharing_reviewed);
+    assert_eq!(issuance.network_sharing, Some(true));
     assert!(issuance.grant.grant().unwrap().reads_network());
 }
 

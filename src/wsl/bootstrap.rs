@@ -1621,6 +1621,11 @@ impl WslService {
                     name: Some(remote_name.clone()),
                     ways: enabled.ways,
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 &cancel_rx,
             )

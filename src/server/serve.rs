@@ -824,6 +824,10 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
                 invite_only_hostnames: request.hostnames,
                 manual_addresses: request.manual_addresses,
                 grant: request.grant,
+                network_sharing_reviewed: false,
+                network_sharing: None,
+                network_sharing_explicit: false,
+                network_read_explicit: false,
             })
             .await
         {

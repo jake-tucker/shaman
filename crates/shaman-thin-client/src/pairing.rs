@@ -232,6 +232,147 @@ fn build_read_invite(
     }
 }
 
+/// Post-preparation review details for the phone's pairing confirmation screen
+/// after authenticated `Prepare` and before `Commit` (#1274, #1292). Never
+/// includes the Serving Server's topology.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PreparedPairing {
+    /// Server hostname reported in authenticated `Prepare`.
+    pub hostname: String,
+    /// Full fingerprint of the Serving Server's identity key.
+    pub fingerprint: String,
+    /// Actual proposed `network:read` status line (e.g. `"Network read: allowed"`).
+    pub proposed_read_access: String,
+    /// Serving Server's sharing choice line (e.g. `"Studio’s sharing choice: on"`).
+    pub other_sharing_line: String,
+    /// Core-owned label for this phone's sharing toggle.
+    pub local_sharing_label: String,
+    /// Core-owned disclosure explaining what is revealed and excluded.
+    pub disclosure: String,
+    /// Core-owned cancellation assurance (invite stays unspent, permissions unchanged).
+    pub cancellation_note: String,
+    /// Optional note when this phone already retains a pairing with this server.
+    pub retained_note: Option<String>,
+    /// Whether the Serving Server supports reviewed network sharing during pairing.
+    pub supports_review: bool,
+    /// Initial value for this phone's sharing toggle.
+    pub initial_local_share: bool,
+}
+
+/// What came of running authenticated `Prepare` before commit on the phone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PreparePairingOutcome {
+    Prepared {
+        prepared: PreparedPairing,
+    },
+    Failed {
+        message: String,
+        again: TryInstead,
+    },
+    LoginNeeded {
+        message: String,
+        login: LoginOffer,
+        try_again: String,
+    },
+}
+
+/// Runs authenticated `EnrollmentPhase::Prepare` for `text` without spending
+/// the invite or modifying local pairing records (#1274, #1292).
+pub(crate) async fn prepare(inner: &Arc<Inner>, text: &str) -> PreparePairingOutcome {
+    let mut invite = match shaman_pairing::invite_v2::parse_staged_user_invite_v2(text) {
+        Ok(invite) => ParsedInvite::from(invite),
+        Err(error) => {
+            return PreparePairingOutcome::Failed {
+                message: unread_v2(&error),
+                again: TryInstead::ScanAgain,
+            };
+        }
+    };
+    let policy = inner.timings.redeemer.direct_address_policy;
+    invite.ways = policy
+        .sanitize_ways(&invite.ways)
+        .into_iter()
+        .filter(|way| dialled(way, policy))
+        .collect();
+    invite
+        .staged_ways
+        .retain(|way| !matches!(way, shaman_pairing::StagedWay::Wsl { .. }));
+    if invite.ways.is_empty() {
+        return PreparePairingOutcome::Failed {
+            message: "This invite offers no way a phone can dial.".to_owned(),
+            again: TryInstead::ScanAgain,
+        };
+    }
+    let ways = invite.ways.clone();
+    let held_name = held_as(inner, &invite);
+    match inner
+        .redeemer
+        .prepare_parsed_invite(invite, Vec::new())
+        .await
+    {
+        Ok(prepared) => {
+            let display_name = held_name.as_deref().unwrap_or(&prepared.hostname);
+            let review = shaman_client_model::paired_peers::PairingPreparationReview::of(
+                &prepared,
+                display_name,
+            );
+            PreparePairingOutcome::Prepared {
+                prepared: PreparedPairing {
+                    hostname: prepared.hostname,
+                    fingerprint: prepared.fingerprint,
+                    proposed_read_access: review.proposed_read_access,
+                    other_sharing_line: review.other_sharing_line,
+                    local_sharing_label: review.local_sharing_label.to_owned(),
+                    disclosure: review.disclosure.to_owned(),
+                    cancellation_note: review.cancellation_note.to_owned(),
+                    retained_note: review.retained_note,
+                    supports_review: review.supports_review,
+                    initial_local_share: review.initial_local_share,
+                },
+            }
+        }
+        Err(failure) => {
+            let relay_hint = refused_at(&failure).or_else(|| inner.relays.hint(&ways));
+            match relay_hint {
+                Some(hint)
+                    if (failure.code == SessionErrorCode::PairingConnectionFailed
+                        && !failure.said_by_the_other)
+                        || matches!(
+                            failure.code,
+                            SessionErrorCode::RelayLoginNeeded
+                                | SessionErrorCode::RelayDifferentAccounts
+                        ) =>
+                {
+                    match login_needed(&hint) {
+                        PairingOutcome::LoginNeeded {
+                            message,
+                            login,
+                            try_again,
+                        } => PreparePairingOutcome::LoginNeeded {
+                            message,
+                            login,
+                            try_again,
+                        },
+                        _ => PreparePairingOutcome::Failed {
+                            message: failure.message,
+                            again: TryInstead::TryAgain,
+                        },
+                    }
+                }
+                _ => match failed(failure) {
+                    PairingOutcome::Failed { message, again } => {
+                        PreparePairingOutcome::Failed { message, again }
+                    }
+                    _ => PreparePairingOutcome::Failed {
+                        message: "Pairing preparation failed.".to_owned(),
+                        again: TryInstead::TryAgain,
+                    },
+                },
+            }
+        }
+    }
+}
+
 /// Confirms the pairing `text` invites to, naming the Remote `remote_name`
 /// and this phone `device_name`: redeems it, replacing any Remote of the
 /// same Server, keeps the phone's name and turns the Outlook of `window`,
@@ -389,11 +530,17 @@ async fn keep_dialling(
                     name: Some(remote_name.to_owned()),
                     ways: Vec::new(),
                     pair_back: false,
+                    network_sharing: reviewed_network_sharing,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 },
                 Redemption {
                     peer_name: Some(device_name.to_owned()),
                     replacing: true,
                     reviewed_network_sharing,
+                    acked_serving_share: None,
                 },
             )
             .await;

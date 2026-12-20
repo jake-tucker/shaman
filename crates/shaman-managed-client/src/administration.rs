@@ -11,12 +11,12 @@ use tokio::sync::watch;
 use crate::protocol::{
     AddRelayRequest, ForgeAdministration, ForgeHostConfig, ForgeHostDiagnostics, ForgeTokenCheck,
     ForgeTokenRequest, InvitePreview, IssueInviteRequest, IssuedInvite, ManualAcpProvider,
-    ManualAcpProviderSaved, Peer, PeersRemoved, PreviewInviteRequest, ProviderId,
-    ProviderInventory, RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
-    RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
-    RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
-    SetNetworkSharingRequest, SetRemoteIconRequest, SettingMutation, SettingsSnapshot,
-    UpdatePeerRequest,
+    ManualAcpProviderSaved, Peer, PeersRemoved, PrepareInviteRequest, PreparedInvite,
+    PreviewInviteRequest, ProviderId, ProviderInventory, RedeemInviteRequest, RegistryCatalog,
+    RegistryCatalogQuery, RegistryInstall, RegistryInstallRequest, RegistryUpdate, Relay,
+    RelayListing, RelayLogin, RelayMachines, RelayRemoval, RelayServeThroughRequest, Remote,
+    RemoteHealth, RemoteRemoval, RuntimeDescriptor, SetNetworkSharingRequest, SetRemoteIconRequest,
+    SettingMutation, SettingsSnapshot, UpdatePeerRequest,
 };
 
 use crate::protocol::interactive_pairing::{
@@ -328,6 +328,15 @@ impl Administration {
             &["pairing", "invites", "preview"],
             &PreviewInviteRequest { invite },
             "Invite preview command",
+        )
+        .await
+    }
+
+    pub async fn prepare_invite(&self, request: PrepareInviteRequest) -> Result<PreparedInvite> {
+        self.post(
+            &["pairing", "invites", "prepare"],
+            &request,
+            "Invite preparation command",
         )
         .await
     }

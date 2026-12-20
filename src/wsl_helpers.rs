@@ -403,6 +403,11 @@ async fn run_wsl_redeem_io(
             name: Some(target_name),
             ways: Vec::new(),
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await?;
     write_json_line(stdout, &remote)

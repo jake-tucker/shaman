@@ -1037,6 +1037,11 @@ impl ConnectOverlay {
             name: Some(draft.name.trim().to_owned()),
             ways: draft.ways.clone(),
             pair_back: draft.pair_back.chosen(),
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         };
         self.logged_in_at = None;
         self.left_login = None;

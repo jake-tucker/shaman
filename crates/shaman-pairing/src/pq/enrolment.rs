@@ -593,6 +593,11 @@ pub async fn dial_enroll_prepare_direct(
         phase: EnrollmentPhase::Prepare,
         hostname: None,
         offer: None,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
     };
     send_enrollment_phase_direct(addr, invite, signer, protocol, &req).await
 }
@@ -611,6 +616,11 @@ pub async fn dial_enroll_commit_direct(
         phase: EnrollmentPhase::Commit,
         hostname,
         offer,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
     };
     send_enrollment_phase_direct(addr, invite, signer, protocol, &req).await
 }
@@ -690,6 +700,11 @@ pub async fn dial_enroll_prepare_carried(
         phase: EnrollmentPhase::Prepare,
         hostname: None,
         offer: None,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
     };
     send_enrollment_phase_carried(
         dialer,
@@ -723,6 +738,11 @@ pub async fn dial_enroll_commit_carried(
         phase: EnrollmentPhase::Commit,
         hostname,
         offer,
+        network_sharing: None,
+        network_sharing_seq: None,
+        acked_serving_share: None,
+        offer_network_read: None,
+        offer_network_sharing: None,
     };
     send_enrollment_phase_carried(
         dialer,

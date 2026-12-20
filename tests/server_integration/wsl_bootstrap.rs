@@ -472,6 +472,11 @@ impl WslHost for PairedBootstrapHost {
                     name: Some(target_name),
                     ways: preview.ways,
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .unwrap();
@@ -1021,6 +1026,11 @@ async fn unsupported_host_disables_wsl_routes_and_peers_are_refused() {
             name: Some("host".to_owned()),
             ways: invite.ways,
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .unwrap();

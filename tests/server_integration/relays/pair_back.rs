@@ -56,6 +56,11 @@ impl TestServer {
                 name: Some(REMOTE.to_owned()),
                 ways: Vec::new(),
                 pair_back: true,
+                network_sharing: None,
+                acked_serving_share: None,
+                pair_back_grant: None,
+                pair_back_network_sharing: None,
+                pair_back_reviewed: false,
             })
             .await
     }
@@ -116,6 +121,7 @@ impl TestServer {
                 offer.id,
                 AnswerOfferRequest::Accept {
                     name: LAPTOP.to_owned(),
+                    network_sharing: None,
                 },
             )
             .await
@@ -652,6 +658,7 @@ async fn a_failed_redemption_says_why_there_and_is_tried_again_at_a_bounded_pace
             offer.id,
             AnswerOfferRequest::Accept {
                 name: "free-name".to_owned(),
+                network_sharing: None,
             },
         )
         .await
@@ -1088,6 +1095,11 @@ async fn pairing_again_replaces_what_the_last_ceremony_offered_on_both() {
             name: Some("second-name".to_owned()),
             ways: Vec::new(),
             pair_back: true,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         })
         .await
         .expect("pair again");

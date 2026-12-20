@@ -809,6 +809,11 @@ fn redeeming_through_a_relay_this_server_is_not_logged_in_at_logs_in_there_and_c
             name: Some("studio".to_owned()),
             ways: vec![Way::Relay(COMPANY.to_owned())],
             pair_back: false,
+            network_sharing: None,
+            acked_serving_share: None,
+            pair_back_grant: None,
+            pair_back_network_sharing: None,
+            pair_back_reviewed: false,
         }
     );
 

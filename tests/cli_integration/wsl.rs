@@ -567,6 +567,11 @@ impl WslHost for CliFakeWslHost {
                     name: Some(target_name),
                     ways: preview.ways,
                     pair_back: false,
+                    network_sharing: None,
+                    acked_serving_share: None,
+                    pair_back_grant: None,
+                    pair_back_network_sharing: None,
+                    pair_back_reviewed: false,
                 })
                 .await
                 .unwrap();

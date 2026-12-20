@@ -9085,6 +9085,11 @@ mod tests {
                 phase: crate::EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             },
         )
         .await
@@ -9168,6 +9173,11 @@ mod tests {
                 phase: crate::EnrollmentPhase::Prepare,
                 hostname: None,
                 offer: None,
+                network_sharing: None,
+                network_sharing_seq: None,
+                acked_serving_share: None,
+                offer_network_read: None,
+                offer_network_sharing: None,
             },
         )
         .await
@@ -9356,6 +9366,11 @@ mod tests {
             phase: crate::EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
 
         let err = dial_enrollment(
@@ -9586,6 +9601,11 @@ mod tests {
             phase: crate::EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
 
         let err = dial_enrollment(
@@ -9663,6 +9683,11 @@ mod tests {
             phase: crate::EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
 
         let (enrolled, proven) = dial_enrollment(
@@ -9816,6 +9841,11 @@ mod tests {
             phase: crate::EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
 
         let err = dial_enrollment(
@@ -9920,6 +9950,11 @@ mod tests {
             phase: crate::EnrollmentPhase::Commit,
             hostname: Some("laptop".to_owned()),
             offer: None,
+            network_sharing: None,
+            network_sharing_seq: None,
+            acked_serving_share: None,
+            offer_network_read: None,
+            offer_network_sharing: None,
         };
 
         let err = dial_enrollment(

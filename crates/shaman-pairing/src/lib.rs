@@ -587,6 +587,29 @@ pub struct EnrollmentRequest {
     /// (ADR-0066).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<Uuid>,
+    /// Redeeming side's reviewed local network sharing choice, sent ONLY on
+    /// `Commit` when reviewed against a supporting server (`>= 162`; ADR-0078,
+    /// #1274, #1292). Always omitted on `Prepare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<bool>,
+    /// Monotonic local sequence number for [`Self::network_sharing`], sent
+    /// ONLY on `Commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing_seq: Option<u64>,
+    /// Serving side's `serving_share` observed during `Prepare`, sent ONLY on
+    /// `Commit` so the Serving Server confirms receipt only if unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_serving_share: Option<bool>,
+    /// Whether the redeeming side's reverse pair-back offer proposes
+    /// `network:read`, sent ONLY on `Commit` alongside [`Self::offer`] when
+    /// reviewed (`>= 162`; #1274, #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_network_read: Option<bool>,
+    /// Redeeming side's reverse pair-back sharing preference, sent ONLY on
+    /// `Commit` alongside [`Self::offer`] when reviewed (`>= 162`; #1274,
+    /// #1292).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_network_sharing: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -616,16 +639,39 @@ pub struct EnrollmentResponse {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub discovery_secret: Option<discovery::DiscoverySecret>,
+    /// Serving Server's proposed (`Prepare`) or committed (`Commit`) local
+    /// network sharing choice for this directed pairing (`>= 162`; ADR-0078,
+    /// #1274, #1292). `None` from older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_share: Option<bool>,
+    /// Serving Server's committed per-pairing network sharing snapshot, sent
+    /// ONLY on `Commit` (`>= 162`; #1274, #1292). Always omitted on `Prepare`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sharing: Option<PairingNetworkSharing>,
 }
 
 impl EnrollmentResponse {
-    /// Builds a `Prepare` response, which NEVER carries a discovery secret.
+    /// Builds a `Prepare` response, which NEVER carries a discovery secret or
+    /// committed sharing snapshot.
     pub fn prepare(hostname: String, protocol_version: u32, grant: StatedGrant) -> Self {
+        Self::prepare_with_sharing(hostname, protocol_version, grant, None)
+    }
+
+    /// Builds a `Prepare` response carrying the Serving Server's proposed
+    /// `serving_share` choice.
+    pub fn prepare_with_sharing(
+        hostname: String,
+        protocol_version: u32,
+        grant: StatedGrant,
+        serving_share: Option<bool>,
+    ) -> Self {
         Self {
             hostname,
             protocol_version,
             grant,
             discovery_secret: None,
+            serving_share,
+            network_sharing: None,
         }
     }
 
@@ -636,11 +682,33 @@ impl EnrollmentResponse {
         grant: StatedGrant,
         discovery_secret: Option<discovery::DiscoverySecret>,
     ) -> Self {
+        Self::commit_with_sharing(
+            hostname,
+            protocol_version,
+            grant,
+            discovery_secret,
+            None,
+            None,
+        )
+    }
+
+    /// Builds a `Commit` response carrying `discovery_secret`, `serving_share`,
+    /// and the committed `network_sharing` snapshot.
+    pub fn commit_with_sharing(
+        hostname: String,
+        protocol_version: u32,
+        grant: StatedGrant,
+        discovery_secret: Option<discovery::DiscoverySecret>,
+        serving_share: Option<bool>,
+        network_sharing: Option<PairingNetworkSharing>,
+    ) -> Self {
         Self {
             hostname,
             protocol_version,
             grant,
             discovery_secret,
+            serving_share,
+            network_sharing,
         }
     }
 }
@@ -655,6 +723,8 @@ impl std::fmt::Debug for EnrollmentResponse {
                 "discovery_secret",
                 &self.discovery_secret.as_ref().map(|_| "[redacted]"),
             )
+            .field("serving_share", &self.serving_share)
+            .field("network_sharing", &self.network_sharing)
             .finish()
     }
 }

@@ -11999,7 +11999,10 @@ impl Application {
                 if let Some((id, name)) = self.state.connect_overlay.accept_offer() {
                     return Ok(ApplicationTransition::AnswerOffer {
                         id,
-                        answer: crate::protocol::AnswerOfferRequest::Accept { name },
+                        answer: crate::protocol::AnswerOfferRequest::Accept {
+                            name,
+                            network_sharing: None,
+                        },
                     });
                 }
                 if self.state.connect_overlay.accepting().is_some() {
