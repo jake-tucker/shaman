@@ -17,10 +17,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -219,7 +216,6 @@ enum TakeDetailRefOutcome {
 struct SharedHubControl {
     watcher_count: usize,
     backgrounded: bool,
-    low_data_mode: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
     tx: watch::Sender<RemoteNetworkTopologySnapshot>,
     live_refs: Arc<Mutex<LiveDetailRefStore>>,
@@ -241,7 +237,6 @@ impl SharedHubControl {
                 let tx = self.tx.clone();
                 let live_refs = Arc::clone(&self.live_refs);
                 let reconcile_notify = Arc::clone(&self.reconcile_notify);
-                let low_data_mode = Arc::clone(&self.low_data_mode);
                 let redeemer = self.redeemer.clone();
                 let remotes = self.remotes.clone();
                 let timings = self.timings;
@@ -250,7 +245,6 @@ impl SharedHubControl {
                         redeemer,
                         remotes,
                         reconcile_notify,
-                        low_data_mode,
                         tx,
                         live_refs,
                         timings,
@@ -317,7 +311,6 @@ impl ThinRemoteTopologyHub {
             control: Arc::new(Mutex::new(SharedHubControl {
                 watcher_count: 0,
                 backgrounded: false,
-                low_data_mode: Arc::new(AtomicBool::new(false)),
                 task: None,
                 tx,
                 live_refs: Arc::new(Mutex::new(LiveDetailRefStore::default())),
@@ -399,14 +392,6 @@ impl ThinRemoteTopologyHub {
         if guard.should_run() {
             guard.reconcile_notify.notify_one();
         }
-    }
-
-    /// Updates Low Data Mode (`NWPath.isConstrained`) so routine background
-    /// ticks slow down while topology, handoff, and withdrawal events remain
-    /// immediate (`#1251`, `#1304`).
-    pub(crate) fn set_low_data_mode(&self, enabled: bool) {
-        let guard = self.control.lock().unwrap_or_else(|e| e.into_inner());
-        guard.low_data_mode.store(enabled, Ordering::Release);
     }
 
     /// Called when the app genuinely leaves the foreground: cancels all
@@ -1426,7 +1411,6 @@ async fn run_thin_topology_hub(
     redeemer: Redeemer,
     remotes: Remotes,
     reconcile_notify: Arc<Notify>,
-    low_data_mode: Arc<AtomicBool>,
     tx: watch::Sender<RemoteNetworkTopologySnapshot>,
     live_refs: Arc<Mutex<LiveDetailRefStore>>,
     timings: ThinRemoteTopologyTimings,
@@ -1453,7 +1437,6 @@ async fn run_thin_topology_hub(
         .min(Duration::from_secs(5));
     let mut tick = tokio::time::interval(tick_period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut low_data_skip_tick = false;
 
     loop {
         tokio::select! {
@@ -1464,14 +1447,6 @@ async fn run_thin_topology_hub(
                 runner.handle_worker_message(msg);
             }
             _ = tick.tick() => {
-                if low_data_mode.load(Ordering::Acquire) {
-                    low_data_skip_tick = !low_data_skip_tick;
-                    if low_data_skip_tick {
-                        continue;
-                    }
-                } else {
-                    low_data_skip_tick = false;
-                }
                 runner.check_staleness_and_expiry();
             }
         }

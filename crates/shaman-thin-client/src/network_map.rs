@@ -2484,16 +2484,15 @@ impl TrackerInner {
         self.deferred_deadline = None;
     }
 
-    /// Decides whether `candidate` should publish immediately or be held as
-    /// `deferred_snapshot` until `low_data_measurement_min_interval` elapses.
-    /// Returns `(Some(snapshot), false)` when publishing immediately, or
-    /// `(None, true)` when held for deferred flush.
+    /// Decides whether `candidate` should publish immediately (`Some(snapshot)`)
+    /// or be held as `deferred_snapshot` until `low_data_measurement_min_interval`
+    /// elapses (`None`).
     fn admit(
         &mut self,
         prev: &NetworkMapSnapshot,
         candidate: NetworkMapSnapshot,
         now: Instant,
-    ) -> (Option<NetworkMapSnapshot>, bool) {
+    ) -> Option<NetworkMapSnapshot> {
         if self.projector.is_low_data_mode() && is_routine_measurement_only_change(prev, &candidate)
         {
             if let Some(last) = self.last_routine_measurement_publish {
@@ -2501,18 +2500,18 @@ impl TrackerInner {
                 if elapsed < self.low_data_measurement_min_interval {
                     self.deferred_snapshot = Some(candidate);
                     self.deferred_deadline = Some(last + self.low_data_measurement_min_interval);
-                    return (None, true);
+                    return None;
                 }
             }
             self.clear_deferred();
             self.last_routine_measurement_publish = Some(now);
-            (Some(candidate), false)
+            Some(candidate)
         } else {
             self.clear_deferred();
             if self.projector.is_low_data_mode() {
                 self.last_routine_measurement_publish = Some(now);
             }
-            (Some(candidate), false)
+            Some(candidate)
         }
     }
 }
@@ -2923,11 +2922,12 @@ impl NetworkMapTracker {
                 remote_snapshot,
                 can_reveal,
             );
-            let (maybe_snapshot, deferred) = inner.admit(&prev, candidate, now);
-            if let Some(snapshot) = maybe_snapshot {
+            if let Some(snapshot) = inner.admit(&prev, candidate, now) {
                 self.shown.send_replace(snapshot);
+                false
+            } else {
+                true
             }
-            deferred
         };
         if deferred {
             self.deferred_notify.notify_one();
@@ -2996,11 +2996,12 @@ impl NetworkMapTracker {
                 remote_snapshot,
                 can_reveal,
             );
-            let (maybe_snapshot, deferred) = inner.admit(&prev, candidate, now);
-            if let Some(snapshot) = maybe_snapshot {
+            if let Some(snapshot) = inner.admit(&prev, candidate, now) {
                 self.shown.send_replace(snapshot);
+                false
+            } else {
+                true
             }
-            deferred
         };
         if deferred {
             self.deferred_notify.notify_one();
