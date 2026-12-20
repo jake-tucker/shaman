@@ -83,7 +83,7 @@ fn attached_window(platform: Platform) -> (Runtime<Window>, Replies<Desktop>) {
 }
 
 /// Wheels the settings list until the row keyed `key` stands wholly within it.
-fn scroll_list_to(rt: &mut Runtime<Window>, key: &str) {
+pub(super) fn scroll_list_to(rt: &mut Runtime<Window>, key: &str) {
     let list = rect(rt, SETTINGS_LIST_KEY);
     let (x, y) = (list.x + list.w * 0.5, list.y + list.h * 0.5);
     for _ in 0..32 {
@@ -3165,6 +3165,129 @@ fn relay_command_opens_this_machines_entries() {
     rt.frame(0.);
     assert_eq!(rt.state.settings.group, SettingGroup::RemoteAccess);
     assert!(find(&rt, "relay-entry-address").is_some());
+}
+
+#[test]
+fn renewal_opens_only_on_request_and_browser_failure_keeps_both_secrets_usable() {
+    let opened = Opening::new().open();
+    let mut rt = opened.rt;
+    let recorded = opened.recorded;
+    crate::testing::pose(&mut rt, "settings-relay-login");
+    settled(&mut rt);
+    assert!(recorded.opened.borrow().is_empty());
+    assert!(rect(&rt, "relay-login-warning").h > rect(&rt, "relay-login-code").h);
+    assert!(text_of(&rt, "relay-login-warning").contains("alex"));
+    recorded.fail_links.set(true);
+    scroll_list_to(&mut rt, "relay-login-browser");
+    press(&mut rt, "relay-login-browser");
+    assert_eq!(
+        recorded.opened.borrow().as_slice(),
+        ["https://example.org/device"]
+    );
+    assert!(text_of(&rt, "relay-login-browser-error").contains("any device"));
+    for key in ["relay-copy-website", "relay-copy-code", "relay-login-back"] {
+        scroll_list_to(&mut rt, key);
+        press(&mut rt, key);
+    }
+    assert_eq!(
+        recorded.copied.borrow().as_slice(),
+        ["https://example.org/device", "SAMP-LE42"]
+    );
+    assert!(find(&rt, "relay-login-code").is_none());
+    crate::testing::pose(&mut rt, "settings-relay-browser-failed");
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "relay-login-code"), "SAMP-LE42");
+}
+
+#[test]
+fn expired_renewal_preserves_the_working_account_and_offers_no_automatic_retry() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-relay-expired");
+    settled(&mut rt);
+    assert!(find(&rt, "relay-login-code").is_none());
+    assert!(text_of(&rt, "relay-summary-https://relay.example").contains("alex"));
+    assert!(find(&rt, "relay-entry-notice").is_none());
+    assert!(text_of(&rt, "relay-failure-https://relay.example").contains("Code expired"));
+    assert!(!rt.state.model.access_reading().entries.busy());
+}
+
+#[test]
+fn a_login_started_elsewhere_needs_a_press_and_settlement_retires_late_replies() {
+    use shaman_client_model::relays::{Answer, LoginAnswer, Operation, Outcome};
+    use shaman_protocol::{
+        RelayLogin, RelayLoginInstructions, RelayLoginOutcome, RelayLoginStanding,
+    };
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    crate::testing::access_snapshot(&mut rt);
+    crate::testing::pose(&mut rt, "settings-relays");
+    settled(&mut rt);
+    let mut listing = rt.state.model.access_reading().relays.clone().unwrap();
+    let login = RelayLogin {
+        attempt: uuid::Uuid::from_u128(77),
+        outcome: RelayLoginOutcome::Pending,
+        instructions: Some(RelayLoginInstructions {
+            verification_uri: "https://example.org/device".into(),
+            user_code: "SAMP-LE42".into(),
+        }),
+    };
+    listing.revision += 1;
+    let address = listing.relays[0].address.clone();
+    listing.relays[0].login = Some(login.clone());
+    land(
+        &mut rt,
+        server(ManagedEvent::Relays(listing.public_progress())),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, "relay-login-code").is_none());
+    let key = "relay-login-https://relay.example";
+    scroll_list_to(&mut rt, key);
+    press(&mut rt, key);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::RelayEntries(request)) => Some(request),
+            _ => None,
+        })
+        .expect("deliberately reveal the pending renewal");
+    assert!(matches!(
+        request.operation,
+        Operation::Login { afresh: false, .. }
+    ));
+    let reply = Answer {
+        ticket: request.ticket,
+        outcome: Outcome::Login(Box::new(LoginAnswer {
+            address,
+            problem: None,
+            refreshed: Some(listing.public_progress()),
+            result: Ok(RelayLoginStanding::UnderWay { login }),
+        })),
+    };
+    crate::testing::hand(&mut rt, RuntimeEvent::RelayEntries(reply.clone()));
+    settled(&mut rt);
+    assert_eq!(text_of(&rt, "relay-login-code"), "SAMP-LE42");
+    assert!(asked(&mut replies).into_iter().any(|ask| {
+        matches!(ask, Ask::Runtime(RuntimeRequest::RelayEntries(request))
+            if matches!(request.operation, Operation::Follow(..)))
+    }));
+    listing.revision += 1;
+    let row = &mut listing.relays[0];
+    let mut account = row.account.clone().unwrap();
+    account.username = "jules".into();
+    row.account = Some(account.clone());
+    row.login.as_mut().unwrap().outcome = RelayLoginOutcome::Done { account };
+    land(
+        &mut rt,
+        server(ManagedEvent::Relays(listing.public_progress())),
+    );
+    crate::testing::hand(&mut rt, RuntimeEvent::RelayEntries(reply));
+    settled(&mut rt);
+    assert!(find(&rt, "relay-login-code").is_none());
+    assert!(text_of(&rt, "relay-summary-https://relay.example").contains("jules"));
+    assert!(!asked(&mut replies).iter().any(|ask| matches!(
+        ask,
+        Ask::Runtime(RuntimeRequest::RelayEntries(_) | RuntimeRequest::MutateSetting { .. })
+    )));
 }
 
 #[test]

@@ -1,8 +1,116 @@
-//! Local relay entry management. No login or serving side effects.
+//! Local relay management. Public listings carry progress, never instructions.
+use shaman_protocol::{
+    IdentityKeyProblem, RelayLogin, RelayLoginOutcome, RelayLoginRefusal, RelayLoginStanding,
+};
 use shaman_protocol::{Relay, RelayListing, RelayRemoval, RelayReview, RelayState};
 
 use crate::{access::AccessFlow, client::ClientModel};
 use uuid::Uuid;
+
+/// What is said of a login that ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoginEnded {
+    pub text: String,
+    /// Whether it says the login formed no Login.
+    pub failed: bool,
+}
+
+/// What is said of a login at `address` that ended in `outcome`; nothing of one
+/// still under way.
+pub fn login_ended(address: &str, outcome: &RelayLoginOutcome) -> Option<LoginEnded> {
+    let refused = |text: String| LoginEnded { text, failed: true };
+    Some(match outcome {
+        RelayLoginOutcome::Pending => return None,
+        RelayLoginOutcome::Done { account } => LoginEnded {
+            text: format!("Logged in at {address} as {}", account.username),
+            failed: false,
+        },
+        RelayLoginOutcome::Refused {
+            reason: RelayLoginRefusal::NotAdmitted,
+            ..
+        } => refused(format!(
+            "You are not admitted to {address}; ask the relay's operator to admit you"
+        )),
+        RelayLoginOutcome::Refused {
+            reason: RelayLoginRefusal::LoginsCapReached { limit },
+            ..
+        } => refused(format!(
+            "Your account already has {} logged in at {address}, as many as the relay's \
+             operator allows; remove the relay from a server that no longer needs it, or ask \
+             the operator to raise the cap",
+            servers(*limit)
+        )),
+        RelayLoginOutcome::Refused { reason, message } => {
+            let help = match reason {
+                RelayLoginRefusal::Expired => "Code expired. Start new login.",
+                RelayLoginRefusal::Denied => "Login denied. Log in again when ready.",
+                RelayLoginRefusal::Interrupted => {
+                    "Login interrupted. Check the refreshed status before trying again."
+                }
+                RelayLoginRefusal::Unavailable => "Login temporarily unavailable. Try again later.",
+                RelayLoginRefusal::Unrecorded => {
+                    "The login may exist at the relay. Fix the local save failure before logging in again."
+                }
+                _ => unreachable!(),
+            };
+            refused(format!("The login at {address} ended: {message}. {help}"))
+        }
+    })
+}
+
+pub fn servers(count: u32) -> String {
+    if count == 1 {
+        "1 server".to_owned()
+    } else {
+        format!("{count} servers")
+    }
+}
+
+pub const APPROVAL: &str = "Approve only a code you requested for this machine.";
+pub const BROWSER_FAILED: &str =
+    "Could not open the browser. Visit the website on any device and enter the code.";
+
+pub fn login_label(row: &Relay) -> &'static str {
+    match row.login.as_ref().map(|l| &l.outcome) {
+        Some(RelayLoginOutcome::Pending) => "Show login",
+        Some(RelayLoginOutcome::Refused {
+            reason: RelayLoginRefusal::Expired,
+            ..
+        }) => "Start new login",
+        _ if row.state == RelayState::LoginNeeded => "Log in",
+        _ => "Log in again",
+    }
+}
+
+pub fn login_warning(row: &Relay, serving: bool) -> String {
+    let mut message = String::new();
+    if let Some(account) = &row.account {
+        message = format!(
+            "Current account · {} ({}). Renewing can restore its other machines. Approving a different account moves this login and can interrupt connections to machines on the previous account. ",
+            account.username, account.provider
+        );
+    }
+    if serving && row.serve_through {
+        message.push_str("Serving through this relay can resume. ");
+    }
+    message.push_str(APPROVAL);
+    message
+}
+
+#[derive(Clone, Debug)]
+pub struct LoginAnswer {
+    pub address: String,
+    pub result: Result<RelayLoginStanding, String>,
+    pub problem: Option<Box<IdentityKeyProblem>>,
+    pub refreshed: Option<RelayListing>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Display {
+    pub address: String,
+    pub login: RelayLogin,
+    pub browser_failed: bool,
+}
 
 pub const CHANGED: &str = "Relays changed. Review the entry again.";
 pub fn already_listed(address: &str) -> String {
@@ -13,6 +121,12 @@ pub fn already_listed(address: &str) -> String {
 pub enum Operation {
     List,
     Add(String),
+    Login {
+        address: String,
+        afresh: bool,
+        revision: u64,
+    },
+    Follow(String, Uuid),
     Remove(String, RelayReview),
 }
 
@@ -31,7 +145,12 @@ pub struct Request {
 #[derive(Clone, Debug)]
 pub enum Outcome {
     List(Result<RelayListing, String>),
-    Added(Result<Box<Relay>, String>),
+    Login(Box<LoginAnswer>),
+    Followed {
+        result: Result<RelayLogin, String>,
+        refreshed: Option<RelayListing>,
+    },
+    Added(Result<Box<Relay>, String>, Option<RelayListing>),
     Removed(Result<RelayRemoval, String>),
 }
 
@@ -140,11 +259,18 @@ pub struct Entries {
     pub review: Option<(String, RelayReview)>,
     pub notice: String,
     pending: Option<Pending>,
+    followers: Vec<Pending>,
+    display: Option<Display>,
+    add_login: Option<String>,
+    identity_login: Option<(String, Uuid, u64)>,
     queued: Option<Request>,
     next: u64,
 }
 
 impl Entries {
+    pub fn display(&self) -> Option<&Display> {
+        self.display.as_ref()
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -185,7 +311,7 @@ impl AccessFlow {
         if let Some(pending) = &mut entries.pending {
             let present = |address: &str| listing.relays.iter().any(|r| r.address == address);
             let observed = match &pending.operation {
-                Operation::List => None,
+                Operation::List | Operation::Login { .. } | Operation::Follow(..) => None,
                 Operation::Add(address) => Some(present(address)),
                 Operation::Remove(address, _) => Some(!present(address)),
             };
@@ -197,11 +323,29 @@ impl AccessFlow {
                         .is_some_and(|old| listing.revision > old.revision.saturating_add(1))
                 {
                     entries.pending = None;
+                    entries.add_login = None;
                     entries.queued = None;
                     entries.notice = CHANGED.into();
                 } else {
                     pending.observed = observed;
                 }
+            }
+        }
+        if let Some(display) = &entries.display {
+            let held = listing
+                .relays
+                .iter()
+                .find(|r| r.address == display.address)
+                .and_then(|r| r.login.as_ref())
+                .filter(|l| l.attempt == display.login.attempt);
+            if held.is_none_or(|l| l.outcome.is_settled()) {
+                entries.notice = held
+                    .and_then(|l| login_ended(&display.address, &l.outcome))
+                    .map_or_else(
+                        || "Login ended or was replaced. Review the relay again.".into(),
+                        |end| end.text,
+                    );
+                entries.display = None;
             }
         }
         self.relays = Some(listing.public_progress());
@@ -218,6 +362,65 @@ impl ClientModel {
         {
             self.access_reading.receive_relays(listing);
         }
+    }
+    pub fn hide_relay_login(&mut self) -> bool {
+        let entries = &mut self.access_reading.entries;
+        let mut hidden = entries.display.take().is_some()
+            | entries.add_login.take().is_some()
+            | entries.identity_login.take().is_some();
+        if matches!(
+            entries.pending.as_ref().map(|p| &p.operation),
+            Some(Operation::Login { .. })
+        ) {
+            entries.pending = None;
+            entries.queued = None;
+            hidden = true;
+        }
+        hidden
+    }
+    pub fn relay_browser_failed(&mut self) {
+        if let Some(display) = &mut self.access_reading.entries.display {
+            display.browser_failed = true;
+        }
+    }
+    pub fn relay_login_operation(&self, address: &str, renew: bool) -> Option<Operation> {
+        let list = self.access_reading.relays.as_ref()?;
+        let row = list
+            .relays
+            .iter()
+            .find(|r| r.address == address && usable(r))?;
+        Some(Operation::Login {
+            address: address.into(),
+            revision: list.revision,
+            afresh: renew
+                && row.state != RelayState::LoginNeeded
+                && !row.login.as_ref().is_some_and(|l| !l.outcome.is_settled()),
+        })
+    }
+    pub fn defer_relay_login(&mut self, address: &str) {
+        if let Some(list) = &self.access_reading.relays {
+            self.access_reading.entries.identity_login =
+                Some((address.into(), list.instance, list.revision));
+        }
+    }
+    pub fn resume_relay_login(&mut self, address: &str) -> Option<Operation> {
+        let expected = self.access_reading.entries.identity_login.take()?;
+        let list = self.access_reading.relays.as_ref()?;
+        if expected != (address.to_owned(), list.instance, list.revision) {
+            self.access_reading.entries.notice = CHANGED.into();
+            return None;
+        }
+        self.relay_login_operation(address, false)
+    }
+    pub fn add_then_login(&mut self, input: &str) -> Option<Operation> {
+        let Operation::Add(address) = self.relay_addition(input)? else {
+            return None;
+        };
+        self.access_reading.entries.add_login = Some(address.clone());
+        Some(Operation::Add(address))
+    }
+    pub fn take_added_login(&mut self, address: &str) -> bool {
+        self.access_reading.entries.add_login.take().as_deref() == Some(address)
     }
     pub fn cancel_relay_review(&mut self) -> bool {
         self.access_reading.entries.review.take().is_some()
@@ -275,6 +478,20 @@ impl ClientModel {
             id: entries.next,
             instance,
         };
+        if let Operation::Follow(address, _) = &operation {
+            entries
+                .followers
+                .retain(|p| !matches!(&p.operation,Operation::Follow(a,_) if a==address));
+            entries.followers.push(Pending {
+                ticket,
+                caller,
+                operation: operation.clone(),
+                observed: false,
+            });
+            entries.queued = Some(Request { ticket, operation });
+            return;
+        }
+        entries.display = None;
         entries.review = None;
         entries.notice.clear();
         entries.pending = Some(Pending {
@@ -290,25 +507,265 @@ impl ClientModel {
     }
     pub fn take_relay_answer(&mut self, answer: Answer) -> Option<(u64, Outcome)> {
         let entries = &mut self.access_reading.entries;
+        if let Outcome::Followed { result, refreshed } = &answer.outcome {
+            let index = entries
+                .followers
+                .iter()
+                .position(|p| p.ticket == answer.ticket)?;
+            let follower = entries.followers.remove(index);
+            let Operation::Follow(address, attempt) = follower.operation else {
+                return None;
+            };
+            if let Some(list) = refreshed {
+                self.relay_listing(list);
+            }
+            let entries = &mut self.access_reading.entries;
+            if entries
+                .display
+                .as_ref()
+                .is_some_and(|d| d.address == address && d.login.attempt == attempt)
+            {
+                match result {
+                    Ok(login) if login.attempt == attempt => {
+                        if let Some(end) = login_ended(&address, &login.outcome) {
+                            entries.display = None;
+                            entries.notice = end.text;
+                        }
+                    }
+                    Err(_) if refreshed.is_some() => {}
+                    _ => {
+                        entries.display = None;
+                        entries.notice =
+                            "Login progress interrupted. Refresh relays to check the login.".into();
+                    }
+                }
+            }
+            if result.as_ref().is_ok_and(|login| login.attempt != attempt) {
+                return Some((
+                    follower.caller,
+                    Outcome::Followed {
+                        result: Err(CHANGED.into()),
+                        refreshed: refreshed.clone(),
+                    },
+                ));
+            }
+            return Some((follower.caller, answer.outcome));
+        }
         let pending = entries.pending.as_ref()?;
         if pending.ticket != answer.ticket {
             return None;
         }
+        if let Outcome::Login(reply) = &answer.outcome
+            && !matches!(&pending.operation,Operation::Login{address,..} if address==&reply.address)
+        {
+            return None;
+        }
         let caller = pending.caller;
+        if let Outcome::Added(_, Some(list)) = &answer.outcome {
+            self.relay_listing(list);
+            if self.access_reading.entries.pending.as_ref()?.ticket != answer.ticket {
+                return None;
+            }
+        }
+        let entries = &mut self.access_reading.entries;
         entries.pending = None;
         match &answer.outcome {
+            Outcome::Followed { .. } => unreachable!(),
+            Outcome::Login(reply) => {
+                if let Some(list) = &reply.refreshed {
+                    self.relay_listing(list);
+                }
+                let access = &mut self.access_reading;
+                let current = access
+                    .relays
+                    .as_ref()
+                    .filter(|l| l.instance == answer.ticket.instance)
+                    .and_then(|l| l.relays.iter().find(|r| r.address == reply.address));
+                let entries = &mut access.entries;
+                match &reply.result {
+                    Ok(
+                        RelayLoginStanding::Begun { login }
+                        | RelayLoginStanding::UnderWay { login },
+                    ) => {
+                        let progress = current
+                            .and_then(|r| r.login.as_ref())
+                            .filter(|l| l.attempt == login.attempt);
+                        if progress.is_none_or(|l| l.outcome.is_settled()) {
+                            entries.notice = progress
+                                .and_then(|l| login_ended(&reply.address, &l.outcome))
+                                .map_or_else(|| CHANGED.into(), |l| l.text);
+                            let mut ended = reply.clone();
+                            ended.result = Err(entries.notice.clone());
+                            return Some((caller, Outcome::Login(ended)));
+                        }
+                        entries.display = Some(Display {
+                            address: reply.address.clone(),
+                            login: login.clone(),
+                            browser_failed: false,
+                        });
+                    }
+                    Ok(RelayLoginStanding::Standing { .. }) => {
+                        entries.notice = "Already logged in.".into()
+                    }
+                    Err(error) => entries.notice = error.clone(),
+                }
+            }
             Outcome::List(Ok(list)) => {
                 if list.instance != answer.ticket.instance && !answer.ticket.instance.is_nil() {
                     return None;
                 }
                 self.access_reading.receive_relays(list);
             }
-            Outcome::Added(Ok(entry)) => entries.notice = format!("Added {}", entry.address),
+            Outcome::Added(Ok(entry), _) => entries.notice = format!("Added {}", entry.address),
             Outcome::Removed(Ok(result)) => entries.notice = removal_message(result),
-            Outcome::List(Err(error))
-            | Outcome::Added(Err(error))
-            | Outcome::Removed(Err(error)) => entries.notice.clone_from(error),
+            Outcome::Added(Err(error), _) => {
+                entries.add_login = None;
+                entries.notice.clone_from(error);
+            }
+            Outcome::List(Err(error)) | Outcome::Removed(Err(error)) => {
+                entries.notice.clone_from(error)
+            }
         }
         Some((caller, answer.outcome))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shaman_protocol::{RelayAccount, RelayLoginInstructions};
+    fn example() -> (RelayListing, RelayLogin) {
+        let address = "https://example.org";
+        let login = RelayLogin {
+            attempt: Uuid::from_u128(2),
+            instructions: Some(RelayLoginInstructions {
+                user_code: "PRIVATE".into(),
+                verification_uri: "https://example.org/device".into(),
+            }),
+            outcome: RelayLoginOutcome::Pending,
+        };
+        let listing = RelayListing {
+            instance: Uuid::from_u128(1),
+            revision: 1,
+            relays: vec![Relay {
+                address: address.into(),
+                login: None,
+                state: RelayState::LoginNeeded,
+                account: None,
+                serve_through: false,
+                unreachable: None,
+                pinned_in: None,
+                login_needed_notice: None,
+            }],
+        };
+        (listing, login)
+    }
+
+    #[test]
+    fn lost_reply_refreshes_progress_and_cancelled_reveal_cannot_reopen() {
+        let (mut listing, login) = example();
+        let address = listing.relays[0].address.clone();
+        let mut client = crate::fixtures::model();
+        client.relay_listing(&listing);
+        let operation = client.relay_login_operation(&address, false).unwrap();
+        client.ask_relay(operation, 7);
+        let ticket = client.take_relay_request().unwrap().ticket;
+        listing.revision += 1;
+        listing.relays[0].login = Some(login.clone());
+        let mut reply = LoginAnswer {
+            address: address.clone(),
+            problem: None,
+            refreshed: Some(listing.public_progress()),
+            result: Err("No reply".into()),
+        };
+        client.take_relay_answer(Answer {
+            ticket,
+            outcome: Outcome::Login(Box::new(reply.clone())),
+        });
+        assert!(client.take_relay_request().is_none());
+        assert!(client.access_reading().entries.display().is_none());
+        let row = &client.access_reading().relays.as_ref().unwrap().relays[0];
+        assert_eq!(login_label(row), "Show login");
+        assert!(row.login.as_ref().unwrap().instructions.is_none());
+        reply.result = Ok(RelayLoginStanding::UnderWay { login });
+        for cancel in [true, false] {
+            let op = client.relay_login_operation(&address, true).unwrap();
+            assert!(matches!(op, Operation::Login { afresh: false, .. }));
+            client.ask_relay(op, 7);
+            let ticket = client.take_relay_request().unwrap().ticket;
+            if cancel {
+                assert!(client.hide_relay_login());
+            } else {
+                listing.revision += 1;
+                listing.relays[0].login.as_mut().unwrap().attempt = Uuid::from_u128(42);
+                client.relay_listing(&listing);
+            }
+            client.take_relay_answer(Answer {
+                ticket,
+                outcome: Outcome::Login(Box::new(reply.clone())),
+            });
+            assert!(client.access_reading().entries.display().is_none());
+            assert!(client.take_relay_request().is_none());
+        }
+    }
+
+    #[test]
+    fn either_client_can_reveal_one_login_and_only_once_until_settlement() {
+        let (mut listing, login) = example();
+        let address = "https://example.org";
+        let mut clients = [crate::fixtures::model(), crate::fixtures::model()];
+        for (index, client) in clients.iter_mut().enumerate() {
+            client.relay_listing(&listing);
+            assert!(client.access_reading().entries.display().is_none());
+            let op = client.relay_login_operation(address, false).unwrap();
+            client.ask_relay(op, 7);
+            let ticket = client.take_relay_request().unwrap().ticket;
+            listing.revision = 2;
+            listing.relays[0].login = Some(login.clone());
+            let standing = if index == 0 {
+                RelayLoginStanding::Begun {
+                    login: login.clone(),
+                }
+            } else {
+                RelayLoginStanding::UnderWay {
+                    login: login.clone(),
+                }
+            };
+            let answer = Answer {
+                ticket,
+                outcome: Outcome::Login(Box::new(LoginAnswer {
+                    address: address.into(),
+                    problem: None,
+                    refreshed: Some(listing.public_progress()),
+                    result: Ok(standing),
+                })),
+            };
+            assert!(client.take_relay_answer(answer.clone()).is_some());
+            assert!(client.take_relay_answer(answer).is_none());
+            assert_eq!(
+                client.access_reading().entries.display().unwrap().login,
+                login
+            );
+        }
+        assert!(clients[0].hide_relay_login());
+        let older = listing.clone();
+        listing.revision += 1;
+        let account = RelayAccount {
+            username: "alex".into(),
+            provider: "github".into(),
+        };
+        listing.relays[0].account = Some(account.clone());
+        listing.relays[0].state = RelayState::LoggedIn;
+        listing.relays[0].login.as_mut().unwrap().outcome = RelayLoginOutcome::Done { account };
+        for client in &mut clients {
+            client.relay_listing(&listing);
+            client.relay_listing(&older);
+            assert!(client.access_reading().entries.display().is_none());
+            assert!(client.take_relay_request().is_none());
+            assert_eq!(
+                client.access_reading().relays,
+                Some(listing.public_progress())
+            );
+        }
     }
 }

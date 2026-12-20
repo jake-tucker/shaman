@@ -915,6 +915,12 @@ pub(super) fn command_for_relay_overlay_event(
         | (RelayInputMode::Address, KeyCode::Enter, KeyModifiers::NONE) => {
             SemanticCommandId::RelayAdd
         }
+        (RelayInputMode::Address, KeyCode::Enter, KeyModifiers::CONTROL) => {
+            SemanticCommandId::RelayAddLogin
+        }
+        (RelayInputMode::Login, KeyCode::Char('o'), KeyModifiers::NONE) => {
+            SemanticCommandId::RelayOpenBrowser
+        }
         (RelayInputMode::List, KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::RelayLogin,
         (RelayInputMode::List, KeyCode::Char('x'), KeyModifiers::NONE) => {
             SemanticCommandId::RelayRemove
@@ -1008,6 +1014,9 @@ pub(super) fn command_for_connect_overlay_event(
         ) => Some(CommandId::InvokeSemantic(
             SemanticCommandId::ConnectPageDown,
         )),
+        (ConnectInputMode::Login, KeyCode::Char('o'), KeyModifiers::NONE) => Some(
+            CommandId::InvokeSemantic(SemanticCommandId::RelayOpenBrowser),
+        ),
         (ConnectInputMode::Login, KeyCode::Char('a'), KeyModifiers::NONE) => Some(
             CommandId::InvokeSemantic(SemanticCommandId::RelayCopyAddress),
         ),

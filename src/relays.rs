@@ -477,10 +477,27 @@ impl RelayController {
         &self,
         address: &str,
         afresh: bool,
+        reviewed: Option<(Uuid, u64)>,
     ) -> std::result::Result<RelayLoginLead, RelayFailure> {
         let lead = self
             .client
-            .log_in(address, afresh, |held| Box::new(relay(held)))
+            .log_in_checked(
+                address,
+                afresh,
+                || {
+                    let listing = self.layer().published.borrow();
+                    if reviewed
+                        .is_some_and(|expected| expected != (listing.instance, listing.revision))
+                    {
+                        return Err(RelayFailure::new(
+                            SessionErrorCode::InvalidCommand,
+                            "Relays changed. Review the entry again.",
+                        ));
+                    }
+                    Ok(())
+                },
+                |held| Box::new(relay(held)),
+            )
             .await?;
         let standing = match lead.standing {
             // An explicit login request can reopen the same instructions.
@@ -1345,7 +1362,7 @@ mod tests {
         let relays = relays();
         let address = unanswered_address();
         relays.add(&address).unwrap();
-        let Err(failure) = relays.log_in(&address, false).await else {
+        let Err(failure) = relays.log_in(&address, false, None).await else {
             panic!("no login is begun without the identity key");
         };
         assert_eq!(failure.code, SessionErrorCode::RelayRefused);

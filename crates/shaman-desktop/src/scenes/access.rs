@@ -80,7 +80,11 @@ pub(super) fn pose_relays(window: &mut Window, pinned: bool, review: bool) {
             pinned_in: None,
         });
     }
-    let instance = uuid::Uuid::from_u128(1323);
+    let instance = window
+        .model
+        .connection()
+        .identity()
+        .map_or(uuid::Uuid::from_u128(1323), |i| i.instance_id);
     fixtures::relay_listing(
         window,
         RelayListing {
@@ -583,4 +587,51 @@ pub(super) fn pose_peer_resume(window: &mut Window) {
     peer.grant = PeerGrant::new([], PostureCeiling::Routine).into();
     fixtures::peers(window, vec![peer.clone()]);
     window.settings.peers.pose_edit(&peer, |_| {});
+}
+
+pub(super) fn pose_login(window: &mut Window, failed: bool) {
+    use shaman_client_model::relays::{Answer, LoginAnswer, Outcome};
+    use shaman_protocol::{
+        RelayLogin, RelayLoginInstructions, RelayLoginOutcome, RelayLoginStanding,
+    };
+    pose_relays(window, true, false);
+    let mut list = window.model.access_reading().relays.clone().unwrap();
+    let address = list.relays[0].address.clone();
+    let operation = window.model.relay_login_operation(&address, true).unwrap();
+    window.model.ask_relay(operation, 0);
+    let ticket = window.model.take_relay_request().unwrap().ticket;
+    let login = RelayLogin {
+        attempt: uuid::Uuid::from_u128(1324),
+        outcome: RelayLoginOutcome::Pending,
+        instructions: Some(RelayLoginInstructions {
+            verification_uri: "https://example.org/device".into(),
+            user_code: "SAMP-LE42".into(),
+        }),
+    };
+    list.revision += 1;
+    list.relays[0].login = Some(login.clone());
+    window.model.take_relay_answer(Answer {
+        ticket,
+        outcome: Outcome::Login(Box::new(LoginAnswer {
+            address,
+            problem: None,
+            refreshed: Some(list.public_progress()),
+            result: Ok(RelayLoginStanding::Begun { login }),
+        })),
+    });
+    if failed {
+        window.model.relay_browser_failed();
+    }
+}
+
+pub(super) fn pose_expired_login(window: &mut Window) {
+    pose_login(window, false);
+    let mut listing = window.model.access_reading().relays.clone().unwrap();
+    listing.revision += 1;
+    listing.relays[0].login.as_mut().unwrap().outcome =
+        shaman_protocol::RelayLoginOutcome::Refused {
+            reason: shaman_protocol::RelayLoginRefusal::Expired,
+            message: "The code was not entered in time".into(),
+        };
+    fixtures::relay_listing(window, listing);
 }

@@ -80,7 +80,11 @@ async fn log_in_at_relay(
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.relays.log_in(&address, request.afresh).await {
+    match state
+        .relays
+        .log_in(&address, request.afresh, request.reviewed)
+        .await
+    {
         Ok(lead) => Json(lead).into_response(),
         Err(mut failure) => {
             failure.identity_problem = failure

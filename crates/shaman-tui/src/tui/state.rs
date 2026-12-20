@@ -603,9 +603,6 @@ pub struct TuiState {
     /// The Remotes out of reach for want of a login at a Relay now logged in
     /// at again, to be tried again at once.
     relay_retries: Vec<Outlook>,
-    /// The redemption a login at a Relay was awaited for, now that it is
-    /// done, to be asked afresh at once.
-    resumed_redemption: Option<(ConnectRequest, crate::protocol::RedeemInviteRequest)>,
     pub(super) transcript_cache: TranscriptCache,
     /// Thumbnails of the open Session's Attachments, and what each frame
     /// wanted, reserved, and drew of them (ADR 0038).
@@ -873,7 +870,7 @@ impl TuiState {
             offer_notices_claiming: HashSet::new(),
             relay_notices_claiming: HashSet::new(),
             relay_retries: Vec::new(),
-            resumed_redemption: None,
+
             transcript_cache: TranscriptCache::default(),
             attachment_previews: AttachmentPreviews::default(),
             visual_previews: VisualPreviews::default(),
@@ -2298,7 +2295,15 @@ impl TuiState {
     /// was given. Relays pushed before what the list holds say nothing of a
     /// lapse now, and claim nothing. A later lapse is another, whether or not
     /// this Client heard the earlier one end.
-    fn receive_relays(&mut self, listing: crate::protocol::RelayListing) {
+    pub(super) fn receive_relays(&mut self, listing: crate::protocol::RelayListing) {
+        if self
+            .model
+            .connection()
+            .identity()
+            .is_some_and(|run| run.instance_id != listing.instance)
+        {
+            return;
+        }
         if self.relay_overlay.takes_pushed(&listing) {
             for relay in &listing.relays {
                 if let Some(lapse) = relay.login_needed_notice
@@ -2635,26 +2640,24 @@ impl TuiState {
         let Some(relay) = self.connect_overlay.watched_relay().map(str::to_owned) else {
             return;
         };
-        let Some(pictured) = self.relay_overlay.held(&relay).cloned() else {
+        let Some(pictured) = self.relay_overlay.held(&relay) else {
+            self.connect_overlay
+                .login_lost(&relay, "The relay was removed.");
             return;
         };
-        if pictured.state == RelayState::LoggedIn {
-            self.carry_on_redemption(|connect| connect.relay_logged_in(&relay));
-        } else if let Some(login) = pictured.login.filter(|login| login.outcome.is_settled()) {
-            self.carry_on_redemption(|connect| connect.login_ended(&relay, &login));
-        }
-    }
-
-    /// Queues the redemption `carry` carries on, where it carries one on, to
-    /// be asked once the event that moved it is taken.
-    fn carry_on_redemption(
-        &mut self,
-        carry: impl FnOnce(
-            &mut ConnectOverlay,
-        ) -> Option<(ConnectRequest, crate::protocol::RedeemInviteRequest)>,
-    ) {
-        if let Some(resumed) = carry(&mut self.connect_overlay) {
-            self.resumed_redemption = Some(resumed);
+        if let Some(login) = &pictured.login
+            && self
+                .connect_overlay
+                .awaited_login()
+                .is_some_and(|(_, shown)| {
+                    shown.attempt != login.attempt || login.outcome.is_settled()
+                })
+        {
+            self.connect_overlay.login_ended(&relay, login);
+        } else if pictured.state == RelayState::LoggedIn {
+            self.connect_overlay.relay_logged_in(&relay);
+        } else if let Some(login) = &pictured.login {
+            self.connect_overlay.login_ended(&relay, login);
         }
     }
 
@@ -7059,9 +7062,11 @@ impl Application {
                         afresh: false,
                     });
                 }
-                Ok(ApplicationTransition::ListRelays(
-                    self.state.relay_overlay.relay_added(request, &relay),
-                ))
+                let list = self.state.relay_overlay.relay_added(request, &relay);
+                if self.state.model.take_added_login(&relay.address) {
+                    self.state.relay_overlay.login_after_listing(relay.address);
+                }
+                Ok(ApplicationTransition::ListRelays(list))
             }
             ApplicationEvent::RelayAdditionFailed { request, error } => {
                 self.state.connect_overlay.addition_failed(request, &error);
@@ -7090,12 +7095,9 @@ impl Application {
                     .connect_overlay
                     .awaited_beginning(request)
                     .is_some()
-                    && let Some((request, redemption)) = self.state.connect_overlay.carry_on()
                 {
-                    return Ok(ApplicationTransition::RedeemInvite {
-                        request,
-                        redemption,
-                    });
+                    self.state.connect_overlay.review_after_login();
+                    return Ok(ApplicationTransition::Continue);
                 }
                 Ok(self
                     .state
@@ -7160,8 +7162,7 @@ impl Application {
                 else {
                     return Ok(ApplicationTransition::Continue);
                 };
-                self.state
-                    .carry_on_redemption(|connect| connect.followed_login_ended(&address, &login));
+                self.state.connect_overlay.login_ended(&address, &login);
                 Ok(ApplicationTransition::ListRelays(listing))
             }
             ApplicationEvent::RelayLoginLost { request, error } => {
@@ -8106,6 +8107,12 @@ impl Application {
         resume: IdentityUse,
     ) -> ApplicationTransition {
         self.state.identity_step_notice = None;
+        if let IdentityUse::LoginSelected(address, _)
+        | IdentityUse::LoginFromServe(address)
+        | IdentityUse::LoginFromConnect(address) = &resume
+        {
+            self.state.model.defer_relay_login(address);
+        }
         let serving = self.state.settings().serving.enabled;
         let action = self.state.identity_step.start(
             overlay,
@@ -8211,6 +8218,13 @@ impl Application {
                     ApplicationTransition::StartInteractiveLaptop,
                 )
             }
+            IdentityUse::LoginSelected(ref address, _)
+            | IdentityUse::LoginFromServe(ref address)
+            | IdentityUse::LoginFromConnect(ref address)
+                if self.state.model.resume_relay_login(address).is_none() =>
+            {
+                ApplicationTransition::Continue
+            }
             IdentityUse::LoginSelected(address, afresh) => {
                 relay_login_transition(self.state.relay_overlay.resume_login(address, afresh))
             }
@@ -8263,13 +8277,14 @@ impl Application {
         {
             return ApplicationTransition::Continue;
         }
-        if self.state.relay_overlay.held_state(&relay) == Some(RelayState::LoggedIn)
-            && let Some((request, redemption)) = self.state.connect_overlay.redeem_resumed(request)
-        {
-            return ApplicationTransition::RedeemInvite {
-                request,
-                redemption,
-            };
+        if self.state.relay_overlay.held_state(&relay) == Some(RelayState::LoggedIn) {
+            self.state.connect_overlay.await_login(
+                relay,
+                refusal,
+                LoginStep::Stopped(String::new()),
+            );
+            self.state.connect_overlay.review_after_login();
+            return ApplicationTransition::Continue;
         }
         self.lead_redemption_to_login(relay, refusal)
     }
@@ -8281,11 +8296,8 @@ impl Application {
         if self.state.relay_overlay.held_state(relay) != Some(RelayState::LoggedIn) {
             return None;
         }
-        let (request, redemption) = self.state.connect_overlay.carry_on()?;
-        Some(ApplicationTransition::RedeemInvite {
-            request,
-            redemption,
-        })
+        self.state.connect_overlay.review_after_login();
+        Some(ApplicationTransition::Continue)
     }
 
     /// Has the redemption awaited, refused as `refusal` for want of a login
@@ -8303,11 +8315,8 @@ impl Application {
                 follow_relay_logins(follow.into_iter().collect()),
             ),
             RedemptionLoginLead::Add(request) => (
-                LoginStep::Adding(request),
-                ApplicationTransition::AddRelay {
-                    request,
-                    address: relay.clone(),
-                },
+                LoginStep::ConfirmAdd(request),
+                ApplicationTransition::Continue,
             ),
             RedemptionLoginLead::Begin(request) => (
                 LoginStep::Beginning(request),
@@ -12344,6 +12353,9 @@ impl Application {
                 } else if self.state.connect_overlay.choose_machine() {
                     return Ok(ApplicationTransition::Continue);
                 }
+                if let Some((request, address)) = self.state.connect_overlay.confirm_add() {
+                    return Ok(ApplicationTransition::AddRelay { request, address });
+                }
                 if let Some((request, redemption)) = self
                     .state
                     .connect_overlay
@@ -12496,6 +12508,7 @@ impl Application {
             }
             SemanticCommandId::ConnectClose => {
                 self.state.model.remote_editor().close();
+                self.state.model.hide_relay_login();
                 if let Some(live_owner) = self.state.connect_overlay.leave_interactive() {
                     return Ok(
                         live_owner.map_or(ApplicationTransition::Continue, |owner_id| {
@@ -12992,10 +13005,13 @@ impl Application {
                 self.state.relay_overlay.select_next();
                 Ok(ApplicationTransition::Continue)
             }
-            SemanticCommandId::RelayAdd => Ok(self
+            action @ (SemanticCommandId::RelayAddLogin | SemanticCommandId::RelayAdd) => Ok(self
                 .state
                 .relay_overlay
-                .add(&mut self.state.model)
+                .add(
+                    &mut self.state.model,
+                    action == SemanticCommandId::RelayAddLogin,
+                )
                 .map_or(ApplicationTransition::Continue, |(request, address)| {
                     ApplicationTransition::AddRelay { request, address }
                 })),
@@ -13021,6 +13037,15 @@ impl Application {
             // The login on display is copied from whichever surface shows
             // it: the Relay list, drawn over all else, or the pairing that
             // waits on it.
+            SemanticCommandId::RelayOpenBrowser => Ok(self
+                .state
+                .relay_overlay
+                .copy_address()
+                .or_else(|| self.state.connect_overlay.copy_login_address())
+                .map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::OpenHyperlink,
+                )),
             SemanticCommandId::RelayCopyAddress => Ok(self
                 .state
                 .relay_overlay
@@ -13053,6 +13078,7 @@ impl Application {
                 self.state.relay_overlay.toggle_serve_through(),
             )),
             SemanticCommandId::RelayClose => {
+                self.state.model.hide_relay_login();
                 self.state.relay_overlay.back();
                 Ok(ApplicationTransition::Continue)
             }
@@ -15392,23 +15418,12 @@ impl Application {
 
     /// Every Remote out of reach for want of a login at a Relay the Client
     /// has since heard is logged in at again, tried again at once — each
-    /// once, and only while it still is out of reach — and the redemption
-    /// that waited on a login at a Relay, carried on once it is done.
+    /// once, and only while it still is out of reach.
     pub fn take_relay_retries(&mut self) -> Vec<ApplicationTransition> {
         let waiting = std::mem::take(&mut self.state.relay_retries)
             .into_iter()
             .filter(|outlook| self.state.is_unreachable(outlook))
             .collect::<Vec<_>>();
-        let resumed = self
-            .state
-            .resumed_redemption
-            .take()
-            .map(
-                |(request, redemption)| ApplicationTransition::RedeemInvite {
-                    request,
-                    redemption,
-                },
-            );
         waiting
             .into_iter()
             .map(|outlook| {
@@ -15416,7 +15431,6 @@ impl Application {
                     self.state.model.sidebar_mut().retry_origin(outlook),
                 )
             })
-            .chain(resumed)
             .collect()
     }
 

@@ -798,9 +798,22 @@ impl<H: RelayHooks> RelayClient<H> {
         afresh: bool,
         standing: impl FnOnce(&HeldRelay<H>) -> T,
     ) -> std::result::Result<LoginLead<T>, RelayFailure> {
+        self.log_in_checked(address, afresh, || Ok(()), standing)
+            .await
+    }
+
+    /// Check the listing under the entry lock, before deciding whether to
+    /// begin a new attempt. A stale reveal must never generate a new code.
+    pub async fn log_in_checked<T>(
+        &self,
+        address: &str,
+        afresh: bool,
+        check: impl FnOnce() -> std::result::Result<(), RelayFailure>,
+        standing: impl FnOnce(&HeldRelay<H>) -> T,
+    ) -> std::result::Result<LoginLead<T>, RelayFailure> {
         let address = relay_address(address)?;
         let operations = self.operations(&address)?;
-        self.log_in_holding(address, afresh, operations, standing)
+        self.log_in_holding(address, afresh, operations, check, standing)
             .await
     }
 
@@ -811,6 +824,7 @@ impl<H: RelayHooks> RelayClient<H> {
         address: String,
         afresh: bool,
         operations: Arc<AsyncMutex<()>>,
+        check: impl FnOnce() -> std::result::Result<(), RelayFailure>,
         standing: impl FnOnce(&HeldRelay<H>) -> T,
     ) -> std::result::Result<LoginLead<T>, RelayFailure> {
         let _serialised = operations.lock().await;
@@ -819,6 +833,7 @@ impl<H: RelayHooks> RelayClient<H> {
             // A removal this waited on has taken the entry with it, whatever
             // has been added at its address since.
             let held = owning(&mut relays, &address, &operations).ok_or_else(relay_not_found)?;
+            check()?;
             let under_way = held.login().filter(|login| !login.outcome.is_settled());
             match under_way {
                 Some(login) => Some(LoginStanding::UnderWay(login)),
@@ -2024,7 +2039,7 @@ mod tests {
             Some(SessionErrorCode::RelayNotFound)
         );
         let stale_login = relays
-            .log_in_holding(address.clone(), false, removed_entry, |_| ())
+            .log_in_holding(address.clone(), false, removed_entry, || Ok(()), |_| ())
             .await;
         assert_eq!(
             stale_login.err().map(|failure| failure.code),

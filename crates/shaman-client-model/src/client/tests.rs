@@ -2370,6 +2370,11 @@ fn relay_answers_match_the_request_and_attachment_even_when_an_address_is_reused
     assert!(client.access_reading().entries.notice.is_empty());
     let second = SessionId::new();
     hear(&mut client, ManagedEvent::Connected(health(second)));
+    hear(&mut client, list(500, vec![entry.clone()]));
+    assert!(
+        client.access_reading().relays.is_none(),
+        "a late push cannot revive the old run"
+    );
     client.ask_relay(Operation::List, 3);
     let new = client.take_relay_request().unwrap();
     assert_ne!(new.ticket.instance, old.ticket.instance);
@@ -2377,7 +2382,7 @@ fn relay_answers_match_the_request_and_attachment_even_when_an_address_is_reused
         client
             .take_relay_answer(Answer {
                 ticket: old.ticket,
-                outcome: Outcome::Added(Ok(Box::new(entry)))
+                outcome: Outcome::Added(Ok(Box::new(entry)), None)
             })
             .is_none()
     );

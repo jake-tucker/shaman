@@ -308,6 +308,10 @@ impl RelayOverlay {
         self.ask_for_listing()
     }
 
+    pub(super) fn login_after_listing(&mut self, address: String) {
+        self.log_in_at = Some(address);
+    }
+
     /// Logs in at the Relay at `address`: at once, where the list is open
     /// and holds it, and otherwise by opening the list and logging in there
     /// once it lands — or, where the Server holds no entry for it, by
@@ -582,6 +586,22 @@ impl RelayOverlay {
             .relays
             .get(self.selected)
             .map(|relay| relay.address.clone());
+        let replaced = self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.instance != listing.instance);
+        if replaced {
+            self.followers.clear();
+            self.log_in_at = None;
+            if matches!(
+                self.state,
+                RelayOverlayState::LoginDisplay { .. } | RelayOverlayState::BeginningLogin { .. }
+            ) {
+                self.state = Self::listing(Some(ListNote::failed(
+                    shaman_client_model::relays::CHANGED.into(),
+                )));
+            }
+        }
         self.held = Some(listing.review());
         self.relays = listing.relays;
         self.pictures_taken += 1;
@@ -597,6 +617,22 @@ impl RelayOverlay {
             self.selected = index;
         }
         self.clamp_selection();
+        let relays = &self.relays;
+        if let RelayOverlayState::LoginDisplay { address, login } = &self.state
+            && relays
+                .iter()
+                .find(|r| r.address == *address)
+                .and_then(|r| r.login.as_ref())
+                .is_some_and(|held| held.attempt != login.attempt)
+        {
+            let address = address.clone();
+            self.returned(
+                &address,
+                Some(ListNote::failed(
+                    "Login replaced. Open the current login to continue.".to_owned(),
+                )),
+            );
+        }
         let relays = &self.relays;
         if let RelayOverlayState::LoginDisplay { address, .. } = &self.state
             && !relays.iter().any(|entry| entry.address == *address)
@@ -615,7 +651,7 @@ impl RelayOverlay {
                 && !relays.iter().any(|relay| {
                     &relay.address == address
                         && relay.login.as_ref().is_some_and(|login| {
-                            login.attempt == follower.login.attempt && login.outcome.is_settled()
+                            login.attempt != follower.login.attempt || login.outcome.is_settled()
                         })
                 })
         });
@@ -680,6 +716,7 @@ impl RelayOverlay {
     pub(super) fn add(
         &mut self,
         model: &mut shaman_client_model::client::ClientModel,
+        login: bool,
     ) -> Option<(RelayRequest, String)> {
         match &mut self.state {
             RelayOverlayState::Listing { .. } => {
@@ -690,13 +727,21 @@ impl RelayOverlay {
                 None
             }
             RelayOverlayState::AddressEntry { address, error } => {
+                if login && self.asked_by.is_some() {
+                    return None;
+                }
                 let address = address.trim().to_owned();
                 if address.is_empty() {
                     *error = Some("Type a relay's address first".to_owned());
                     return None;
                 }
                 let address = if self.asked_by.is_none() {
-                    match model.relay_addition(&address) {
+                    let operation = if login {
+                        model.add_then_login(&address)
+                    } else {
+                        model.relay_addition(&address)
+                    };
+                    match operation {
                         Some(shaman_client_model::relays::Operation::Add(address)) => address,
                         _ => {
                             let notice = model.access_reading().entries.notice.clone();
@@ -1253,9 +1298,7 @@ impl RelayOverlay {
     }
 
     /// What Enter does on the Relay the keys are on, where it does anything
-    /// worth offering: shows again a login under way there, or logs in at a
-    /// Relay that needs a login. One merely Unreachable, or logged in, is
-    /// offered no login.
+    /// worth offering. An outage alone does not call for a new login.
     pub(super) fn selected_offer(&self) -> Option<&'static str> {
         let relay = self.relays().get(self.selected)?;
         if !shaman_client_model::relays::usable(relay) {
@@ -1263,8 +1306,18 @@ impl RelayOverlay {
         }
         if is_pending(relay.login.as_ref()) || self.under_way(&relay.address).is_some() {
             Some("Enter show login")
+        } else if matches!(
+            relay.login.as_ref().map(|l| &l.outcome),
+            Some(RelayLoginOutcome::Refused {
+                reason: shaman_protocol::RelayLoginRefusal::Expired,
+                ..
+            })
+        ) {
+            Some("Enter start new login")
         } else if relay.state == RelayState::LoginNeeded {
             Some("Enter log in")
+        } else if relay.state == RelayState::LoggedIn {
+            Some("Enter log in again")
         } else {
             None
         }

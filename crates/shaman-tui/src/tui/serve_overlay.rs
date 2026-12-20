@@ -1742,8 +1742,11 @@ impl ServeOverlay {
         };
         let address = address.clone();
         match candidate.action {
-            Some(WayAction::BeginLogin) => self.want_offered(&Way::Relay(address.clone())),
-            Some(WayAction::ShowLogin) => {}
+            Some(WayAction::BeginLogin | WayAction::ShowLogin) => {
+                if let ServeOverlayState::Choosing(choice) = &mut self.state {
+                    choice.left_out.insert(Way::Relay(address.clone()));
+                }
+            }
             Some(WayAction::ToggleOffered | WayAction::ServeThrough | WayAction::RemoveExtra)
             | None => return None,
         }

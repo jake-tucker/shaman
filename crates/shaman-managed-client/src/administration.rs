@@ -718,11 +718,20 @@ impl Administration {
         address: &str,
         afresh: bool,
     ) -> Result<crate::protocol::RelayLoginLead> {
+        self.reviewed_relay_login(address, afresh, None).await
+    }
+
+    pub async fn reviewed_relay_login(
+        &self,
+        address: &str,
+        afresh: bool,
+        reviewed: Option<(uuid::Uuid, u64)>,
+    ) -> Result<crate::protocol::RelayLoginLead> {
         let response = self
             .send(
                 reqwest::Method::PUT,
                 &["relays", address, "login"],
-                Some(&crate::protocol::RelayLoginRequest { afresh }),
+                Some(&crate::protocol::RelayLoginRequest { afresh, reviewed }),
             )
             .await
             .context("ask for a Relay login")?;

@@ -1505,6 +1505,7 @@ impl Window {
         self.model.remote_editor().close();
         self.settings.remote_icon_query = TextEdit::new("");
         self.settings.remote_name = TextEdit::new("");
+        self.model.hide_relay_login();
         self.model.cancel_relay_review();
         if !self.settings.open {
             return;
@@ -1620,6 +1621,7 @@ impl Window {
         let was = self.settings.group;
         if was != group {
             self.model.remote_editor().close();
+            self.model.hide_relay_login();
             self.model.cancel_relay_review();
         }
         self.settings.group = group;
@@ -2558,6 +2560,8 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 .map(str::to_owned)
             {
                 window.revert_text_draft(&setting_key, tx);
+            } else if window.model.hide_relay_login() {
+                tx.focus_when_shown("relay-entry-address", true);
             } else if !window.back_in_access(tx) && !window.step_back_in_settings(tx) {
                 window.close_settings(tx);
             }

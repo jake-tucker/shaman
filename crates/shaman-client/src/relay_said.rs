@@ -50,44 +50,7 @@ impl RelayWithheld {
 /// its address is one nothing is asked at any longer, so it was not told.
 pub use shaman_client_model::relays::removed_untold;
 
-/// What is said of a login that ended.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LoginEnded {
-    pub text: String,
-    /// Whether it says the login formed no Login.
-    pub failed: bool,
-}
-
-/// What is said of a login at `address` that ended in `outcome`; nothing of one
-/// still under way.
-pub fn login_ended(address: &str, outcome: &RelayLoginOutcome) -> Option<LoginEnded> {
-    let refused = |text: String| LoginEnded { text, failed: true };
-    Some(match outcome {
-        RelayLoginOutcome::Pending => return None,
-        RelayLoginOutcome::Done { account } => LoginEnded {
-            text: format!("Logged in at {address} as {}", account.username),
-            failed: false,
-        },
-        RelayLoginOutcome::Refused {
-            reason: RelayLoginRefusal::NotAdmitted,
-            ..
-        } => refused(format!(
-            "You are not admitted to {address}; ask the relay's operator to admit you"
-        )),
-        RelayLoginOutcome::Refused {
-            reason: RelayLoginRefusal::LoginsCapReached { limit },
-            ..
-        } => refused(format!(
-            "Your account already has {} logged in at {address}, as many as the relay's \
-             operator allows; remove the relay from a server that no longer needs it, or ask \
-             the operator to raise the cap",
-            servers(*limit)
-        )),
-        RelayLoginOutcome::Refused { message, .. } => {
-            refused(format!("The login at {address} ended: {message}"))
-        }
-    })
-}
+pub use shaman_client_model::relays::{LoginEnded, login_ended, servers};
 
 /// How a Relay stands, as its row says it, leaving out a login under way there,
 /// which each surface says in its own way.
@@ -170,13 +133,4 @@ pub fn serve_through_said(relay: &Relay, serving: bool, turning_on: &str) -> Str
         (false, true) => String::new(),
     };
     format!("This server serves through {address}{once}")
-}
-
-/// `count` Servers, said as a reader says it.
-fn servers(count: u32) -> String {
-    if count == 1 {
-        "1 server".to_owned()
-    } else {
-        format!("{count} servers")
-    }
 }

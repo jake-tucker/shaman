@@ -809,7 +809,10 @@ impl TestRelay {
         let lead: shaman::protocol::RelayLoginLead = http
             .put(self.route_of(server, &["login"]))
             .bearer_auth(&server.token)
-            .json(&shaman::protocol::RelayLoginRequest { afresh: false })
+            .json(&shaman::protocol::RelayLoginRequest {
+                afresh: false,
+                reviewed: None,
+            })
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)

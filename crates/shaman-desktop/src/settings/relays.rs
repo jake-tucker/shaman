@@ -24,7 +24,7 @@ impl Window {
             self.ask_relays(Operation::List);
         }
     }
-    fn ask_relays(&mut self, operation: Operation) {
+    pub(super) fn ask_relays(&mut self, operation: Operation) {
         if !self.model.access_reading().entries.busy() {
             self.model.ask_relay(operation, 0);
             self.reply(Vec::new());
@@ -35,9 +35,35 @@ impl Window {
             .take_relay_request()
             .map(|request| Ask::Runtime(RuntimeRequest::RelayEntries(request)))
     }
-    fn add_entry(&mut self, tx: &mut Tx) {
+    fn start_relay_login(&mut self, address: &str, renew: bool) {
+        if !self.model.access_reading().ready {
+            return;
+        }
+        let Some(operation) = self.model.relay_login_operation(address, renew) else {
+            return;
+        };
+        if self.model.identity_standing().is_some_and(|s| {
+            matches!(
+                s.record,
+                Some(shaman_protocol::LocalIdentityRecordState::Absent)
+            )
+        }) {
+            self.model.defer_relay_login(address);
+            self.start_identity(shaman_client_model::identity_step::IdentityUse::RelayLogin(
+                address.into(),
+            ));
+        } else {
+            self.ask_relays(operation);
+        }
+    }
+    fn add_entry(&mut self, tx: &mut Tx, login: bool) {
         let input = &self.settings.relay_input.text;
-        if let Some(operation) = self.model.relay_addition(input) {
+        let operation = if login {
+            self.model.add_then_login(input)
+        } else {
+            self.model.relay_addition(input)
+        };
+        if let Some(operation) = operation {
             self.ask_relays(operation);
         } else if let Some(address) = holdable_relay_address(input.trim()) {
             tx.scroll_into_view_in(SETTINGS_LIST_KEY, action_key(&address));
@@ -45,7 +71,22 @@ impl Window {
         }
     }
     pub(crate) fn relay_answer(&mut self, answer: Answer, tx: &mut Tx) {
-        if let Some((_, Outcome::Added(Ok(entry)))) = self.model.take_relay_answer(answer) {
+        let Some((_, outcome)) = self.model.take_relay_answer(answer) else {
+            return;
+        };
+        if matches!(outcome, Outcome::Login(_))
+            && let Some(display) = self.model.access_reading().entries.display()
+        {
+            tx.scroll_into_view_in(SETTINGS_LIST_KEY, "relay-login-warning");
+            tx.focus_when_shown("relay-login-browser", true);
+            self.model.ask_relay(
+                Operation::Follow(display.address.clone(), display.login.attempt),
+                0,
+            );
+        } else if let Outcome::Added(Ok(entry), _) = outcome {
+            if self.model.take_added_login(&entry.address) {
+                self.start_relay_login(&entry.address, false);
+            }
             if holdable_relay_address(self.settings.relay_input.text.trim()).as_ref()
                 == Some(&entry.address)
             {
@@ -61,7 +102,7 @@ impl Window {
 pub(super) fn section(window: &Window, kit: &Kit) -> El {
     let access = window.model.access_reading();
     let entries = &access.entries;
-    let help = "Adding an address does not log in or open access. Removing a configuration pin keeps the entry, login and serving choice.";
+    let help = "Adding an address saves it here. Logging in lets machines on the same account find each other. Pairing and serving are separate choices.";
     let mut section = col()
         .key("relay-entries")
         .role("group")
@@ -80,6 +121,7 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
         )
         .child(
             text(help)
+                .wrap()
                 .key("relay-entries-help")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted),
@@ -96,9 +138,16 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
         .child(
             Button::new("Add relay")
                 .disabled(entries.busy())
-                .on_press(Window::add_entry)
+                .on_press(|w: &mut Window, tx: &mut Tx| w.add_entry(tx, false))
                 .build(kit)
                 .key("relay-entry-add"),
+        )
+        .child(
+            Button::new("Add and log in")
+                .disabled(!access.ready || entries.busy())
+                .on_press(|w: &mut Window, tx: &mut Tx| w.add_entry(tx, true))
+                .build(kit)
+                .key("relay-entry-add-login"),
         )
         .child(
             Button::new("Refresh relays")
@@ -107,9 +156,24 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                 .build(kit)
                 .key("relay-entry-refresh"),
         );
-    if !entries.notice.is_empty() {
+    let notice_on_entry = access
+        .relays
+        .iter()
+        .flat_map(|list| &list.relays)
+        .any(|row| {
+            shaman_client_model::relays::usable(row)
+                && row
+                    .login
+                    .as_ref()
+                    .and_then(|login| {
+                        shaman_client_model::relays::login_ended(&row.address, &login.outcome)
+                    })
+                    .is_some_and(|end| end.failed && end.text == entries.notice)
+        });
+    if !entries.notice.is_empty() && !notice_on_entry {
         section = section.child(
             text(entries.notice.clone())
+                .wrap()
                 .key("relay-entry-notice")
                 .role("status")
                 .color(kit.c.text_base),
@@ -139,16 +203,53 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
             .w_full()
             .child(
                 text(address.clone())
+                    .wrap()
                     .key(format!("relay-address-{address}"))
                     .font(kit.ty.ui_medium)
                     .color(kit.c.text_base),
             )
             .child(
                 text(summary(entry))
+                    .wrap()
                     .key(format!("relay-summary-{address}"))
                     .font(kit.ty.small)
                     .color(kit.c.text_muted),
             );
+        use shaman_client_model::relays;
+        if relays::usable(entry) {
+            if let Some(login) = &entry.login
+                && let Some(end) = relays::login_ended(&address, &login.outcome)
+                && end.failed
+            {
+                row = row.child(
+                    text(end.text)
+                        .wrap()
+                        .key(format!("relay-failure-{address}"))
+                        .role("status")
+                        .color(kit.c.text_base),
+                );
+            }
+            if let Some(display) = entries.display().filter(|d| d.address == address)
+                && let Some(instructions) = &display.login.instructions
+            {
+                row = row.child(login_panel(
+                    entry,
+                    display,
+                    instructions,
+                    window.model.settings().serving.enabled,
+                    kit,
+                ));
+            } else {
+                let target = address.clone();
+                row = row.child(
+                    Button::new(relays::login_label(entry))
+                        .disabled(entries.busy() || !access.ready)
+                        .on_press(move |w: &mut Window| w.start_relay_login(&target, true))
+                        .build(kit)
+                        .key(format!("relay-login-{address}")),
+                );
+            }
+        }
         let key = action_key(&address);
         if entry.pinned_in.is_some() {
             row = row.child(
@@ -166,6 +267,7 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
                 row = row
                     .child(
                         text(warning)
+                            .wrap()
                             .key(format!("relay-warning-{address}"))
                             .role("alert")
                             .color(kit.c.text_base),
@@ -200,4 +302,141 @@ pub(super) fn section(window: &Window, kit: &Kit) -> El {
         section = section.child(row);
     }
     section
+}
+
+fn login_panel(
+    entry: &shaman_protocol::Relay,
+    display: &shaman_client_model::relays::Display,
+    instructions: &shaman_protocol::RelayLoginInstructions,
+    serving: bool,
+    kit: &Kit,
+) -> El {
+    use shaman_client_model::relays;
+    let attempt = display.login.attempt;
+    let mut row = col()
+        .key("relay-login-instructions")
+        .role("group")
+        .label("Login instructions")
+        .gap(4.)
+        .w_full()
+        .child(
+            text(relays::login_warning(entry, serving))
+                .wrap()
+                .key("relay-login-warning")
+                .role("status")
+                .color(kit.c.text_base),
+        )
+        .child(
+            text(instructions.verification_uri.clone())
+                .wrap()
+                .key("relay-login-website")
+                .role("text")
+                .label(format!(
+                    "Verification website {}",
+                    instructions.verification_uri
+                ))
+                .color(kit.c.text_base),
+        )
+        .child(
+            text(instructions.user_code.clone())
+                .wrap()
+                .key("relay-login-code")
+                .role("text")
+                .label(format!("Login code {}", instructions.user_code))
+                .color(kit.c.text_base),
+        )
+        .child(
+            Button::new("Open browser")
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    let Some(display) = w
+                        .model
+                        .access_reading()
+                        .entries
+                        .display()
+                        .filter(|d| d.login.attempt == attempt)
+                    else {
+                        return;
+                    };
+                    let Some(i) = &display.login.instructions else {
+                        return;
+                    };
+
+                    let failed = move |window: &mut Window| {
+                        if window
+                            .model
+                            .access_reading()
+                            .entries
+                            .display()
+                            .is_some_and(|d| d.login.attempt == attempt)
+                        {
+                            window.model.relay_browser_failed();
+                        }
+                    };
+                    if !w
+                        .services
+                        .links
+                        .try_open(tx, &i.verification_uri, Some(Box::new(failed)))
+                    {
+                        w.model.relay_browser_failed();
+                    }
+                })
+                .build(kit)
+                .key("relay-login-browser"),
+        );
+    if display.browser_failed {
+        row = row.child(
+            text(relays::BROWSER_FAILED)
+                .wrap()
+                .key("relay-login-browser-error")
+                .role("alert")
+                .color(kit.c.text_base),
+        );
+    }
+    for (name, key, code) in [
+        ("Copy website", "relay-copy-website", false),
+        ("Copy code", "relay-copy-code", true),
+    ] {
+        row = row.child(
+            Button::new(name)
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    if let Some(i) = w
+                        .model
+                        .access_reading()
+                        .entries
+                        .display()
+                        .filter(|d| d.login.attempt == attempt)
+                        .and_then(|d| d.login.instructions.as_ref())
+                    {
+                        w.services.clipboard.copy(
+                            tx,
+                            if code {
+                                i.user_code.clone()
+                            } else {
+                                i.verification_uri.clone()
+                            },
+                        );
+                    }
+                })
+                .build(kit)
+                .key(key),
+        );
+    }
+    row = row.child(
+        Button::new("Back")
+            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                if let Some(d) = w
+                    .model
+                    .access_reading()
+                    .entries
+                    .display()
+                    .filter(|d| d.login.attempt == attempt)
+                {
+                    tx.focus_when_shown(format!("relay-login-{}", d.address), true);
+                    w.model.hide_relay_login();
+                }
+            })
+            .build(kit)
+            .key("relay-login-back"),
+    );
+    row
 }

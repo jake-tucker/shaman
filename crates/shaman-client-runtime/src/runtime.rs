@@ -1586,7 +1586,7 @@ impl<C: Client> Runtime<C> {
                 });
             }
             RuntimeRequest::RelayEntries(request) => {
-                let local = self.managed.administration();
+                let local = self.managed.attached_administration(self.server_run);
                 let arrivals = self.arrivals.clone();
                 tokio::spawn(async move {
                     let answer = crate::relays::run(local, request).await;

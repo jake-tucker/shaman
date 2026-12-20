@@ -5500,7 +5500,7 @@ mod tests {
             /// A device login exercises the relay's challenge and proof over a
             /// fresh connection. Check the pin the relay itself authenticated.
             async fn log_in(&self, relays: &RelayController, pin: &str) {
-                let lead = relays.log_in(&self.address, false).await.unwrap();
+                let lead = relays.log_in(&self.address, false, None).await.unwrap();
                 let RelayLoginStanding::Begun { login } = lead.standing else {
                     panic!("expected a fresh login");
                 };

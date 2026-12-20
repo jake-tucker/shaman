@@ -75,6 +75,14 @@ impl ClientModel {
 
     /// Takes an event of the Client's own Server's lifecycle stream.
     pub(crate) fn take_lifecycle_event(&mut self, event: &ManagedEvent, now: Instant) -> Applied {
+        if let ManagedEvent::Relays(listing) = event
+            && self
+                .connection()
+                .identity()
+                .is_some_and(|run| run.instance_id != listing.instance)
+        {
+            return Applied::default();
+        }
         if self.access_reading.hear(event) {
             self.remotes.forget_own_fingerprint();
             self.peers_heard = false;
