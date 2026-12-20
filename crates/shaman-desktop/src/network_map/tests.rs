@@ -3937,6 +3937,9 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                         this_device_carrier: Some(RelayLegCarrier::Udp),
                         remote_carrier: None,
                         last_response_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                        loss: shaman_protocol::PathLossReading::Unavailable,
+                        traffic_counters: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4049,6 +4052,9 @@ fn recent_changes_timeline_separates_a_and_b_keeps_graph_live_and_links_replacem
                         this_device_carrier: Some(RelayLegCarrier::WebSocket),
                         remote_carrier: None,
                         last_response_age_ms: None,
+                        latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                        loss: shaman_protocol::PathLossReading::Unavailable,
+                        traffic_counters: None,
                     }),
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
@@ -4255,6 +4261,10 @@ fn recent_changes_scene_renders_expanded_timeline_and_selected_detail() {
     assert!(
         detail_text.contains("Graph continues showing live connectivity."),
         "{detail_text}"
+    );
+}
+
+#[test]
 fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_isolation() {
     use shaman_protocol::{
         BackupEvidence, BackupPathObservation, BackupPathState, ConnectionDirection,
@@ -4361,6 +4371,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                 conn_b.clone(),
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
         let snap = w.network_map.snapshot().clone();
         w.network_map
@@ -4431,6 +4442,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                 conn_b.clone(),
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);
@@ -4469,6 +4481,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                 conn_b.clone(),
             ],
             remotes: Vec::new(),
+            incoming_history: Vec::new(),
         });
     });
     rt.frame(1.0 / 60.0);

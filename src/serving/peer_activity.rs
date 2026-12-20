@@ -23,7 +23,7 @@ use crate::protocol::{
 
 pub(super) type IncomingPathPerfReader =
     Arc<dyn Fn(Option<u64>) -> Option<shaman_pairing::CustomPathPerformance> + Send + Sync>;
-pub(super) type IncomingPerfResetter = Arc<dyn Fn() + Send + Sync>;
+pub(super) type IncomingPerfResetter = Arc<dyn Fn(Option<u64>) + Send + Sync>;
 
 static NEXT_INCOMING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INCOMING_PATH_ID: AtomicU64 = AtomicU64::new(1);
@@ -514,7 +514,7 @@ impl PeerConnection {
         };
         let (changed, resetter_to_call) = changed;
         if let Some(resetter) = resetter_to_call {
-            resetter();
+            resetter(route_instance);
         }
         if changed {
             for event in history_events {
@@ -739,7 +739,7 @@ impl PeerRecords {
             }
         }
         for resetter in resetters {
-            resetter();
+            resetter(None);
         }
         if any {
             self.tell_connectivity();
@@ -1119,7 +1119,7 @@ mod tests {
             let resets_clone = Arc::clone(&resets);
             conn.attach_perf_reader(
                 Arc::new(move |_| Some(*perf_read.lock().unwrap())),
-                Arc::new(move || {
+                Arc::new(move |_| {
                     resets_clone.fetch_add(1, Ordering::AcqRel);
                     let mut p = perf_reset.lock().unwrap();
                     p.smoothed_rtt = None;

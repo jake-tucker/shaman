@@ -960,7 +960,10 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             let reset_paths = paths.clone();
             activity._activity.attach_perf_reader(
                 Arc::new(move |route_id| perf_paths.path_performance(route_id)),
-                Arc::new(move || reset_paths.reset_all_path_measurements()),
+                Arc::new(move |route_id| match route_id {
+                    Some(rid) => reset_paths.reset_path_measurements(Some(rid)),
+                    None => reset_paths.reset_all_path_measurements(),
+                }),
             );
         }
         let direct = self.listener_cut.lock().unwrap().clone();

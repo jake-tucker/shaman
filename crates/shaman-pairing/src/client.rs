@@ -5143,21 +5143,23 @@ impl CarrierObservation {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64
         });
-        let continuity_changed = {
+        let carrier_changed = {
             let next_key = (path_id.clone(), kind, this_device_carrier);
             let mut prev = self
                 .last_primary_continuity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let changed = prev.as_ref().is_some_and(|old| old != &next_key);
+            let changed = prev.as_ref().is_some_and(|old| {
+                old.0 == next_key.0 && old.1 == next_key.1 && old.2 != next_key.2
+            });
             *prev = Some(next_key);
             changed
         };
-        if continuity_changed && let Some(custom) = &custom {
-            custom.reset_measurements();
+        if carrier_changed && let Some(custom) = &custom {
+            custom.reset_primary_measurements();
         }
         let primary_perf = custom.as_ref().and_then(|c| c.primary_performance());
-        let primary_invalidated = continuity_changed
+        let primary_invalidated = carrier_changed
             || invalidated_at.is_some_and(|inv| primary_last_response.is_none_or(|at| at < inv));
         let primary_latency = if primary_invalidated {
             resolve_latency(kind, None, invalidated_at)
@@ -11374,6 +11376,8 @@ mod tests {
             }),
             "upgrade must not emit unscoped PathChanged or duplicate Connected: {entries:?}"
         );
+    }
+
     #[test]
     fn carrier_observation_reports_performance_and_withdraws_on_invalidation() {
         use shaman_protocol::{
@@ -11597,5 +11601,171 @@ mod tests {
             PathLossReading::Unavailable
         );
         assert_eq!(rec_ws.primary.as_ref().unwrap().traffic_counters, None);
+    }
+
+    #[test]
+    fn promoting_validated_backup_preserves_its_measured_latency_without_reset() {
+        use shaman_protocol::{
+            BackupPathState, PathLatencyReading, PathLossReading, ServingPathKind,
+            TransportByteCounters,
+        };
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct PromoCarrier {
+            observed: Mutex<crate::CustomCarrierPaths>,
+            primary_perf: Mutex<crate::CustomPathPerformance>,
+            backups: Mutex<Vec<crate::CustomBackupObservation>>,
+            resets: AtomicUsize,
+        }
+
+        impl crate::CustomCarrier for PromoCarrier {
+            fn send(
+                &self,
+                _request: http::Request<crate::RequestBody>,
+            ) -> futures_util::future::BoxFuture<
+                'static,
+                std::result::Result<http::Response<crate::BoxAnswerBody>, crate::CustomUnanswered>,
+            > {
+                Box::pin(async {
+                    Err(crate::CustomUnanswered {
+                        delivered: false,
+                        stale: false,
+                    })
+                })
+            }
+
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn give_up(&self) {}
+
+            fn kind(&self) -> CarrierKind {
+                self.observed.lock().unwrap().primary_kind
+            }
+
+            fn observed_paths(&self) -> Option<crate::CustomCarrierPaths> {
+                Some(self.observed.lock().unwrap().clone())
+            }
+
+            fn primary_performance(&self) -> Option<crate::CustomPathPerformance> {
+                Some(*self.primary_perf.lock().unwrap())
+            }
+
+            fn backup_observations(&self) -> Vec<crate::CustomBackupObservation> {
+                self.backups.lock().unwrap().clone()
+            }
+
+            fn reset_measurements(&self) {
+                self.resets.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn reset_primary_measurements(&self) {
+                self.resets.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let t0 = Instant::now();
+        let t_primary = t0 + Duration::from_secs(1);
+        let t_backup = t0 + Duration::from_secs(2);
+        let carrier = Arc::new(PromoCarrier {
+            observed: Mutex::new(crate::CustomCarrierPaths {
+                observation_seq: 1,
+                primary_route_id: Some(1),
+                primary_kind: CarrierKind::Http3DirectQuic,
+                primary_local_relay_udp: None,
+                validated_backups: vec![crate::ObservedBackupPath {
+                    route_id: 2,
+                    kind: CarrierKind::Http3Relay,
+                    local_relay_udp: Some(true),
+                }],
+                backup_evidence_complete: true,
+            }),
+            primary_perf: Mutex::new(crate::CustomPathPerformance {
+                smoothed_rtt: Some((Duration::from_millis(12), t_primary)),
+                loss_window: Some((150, 0)),
+                traffic_counters: Some(TransportByteCounters {
+                    bytes_sent: 10_000,
+                    bytes_received: 20_000,
+                    sampled_at_ms: 0,
+                }),
+            }),
+            backups: Mutex::new(vec![crate::CustomBackupObservation {
+                route_id: 2,
+                kind: CarrierKind::Http3Relay,
+                local_relay_udp: Some(true),
+                state: BackupPathState::Ready,
+                last_validation_at: Some(t_backup),
+                smoothed_rtt: Some((Duration::from_millis(44), t_backup)),
+            }]),
+            resets: AtomicUsize::new(0),
+        });
+        let custom_dyn: Arc<dyn crate::CustomCarrier> = carrier.clone();
+        let obs = CarrierObservation::new_custom(&custom_dyn);
+        let fp = "c".repeat(64);
+
+        // Before promotion: direct primary has 12 ms, relay backup has 44 ms.
+        let t_before = t0 + Duration::from_secs(5);
+        let before = obs.snapshot_at(&fp, "Studio", t_before).unwrap();
+        assert_eq!(
+            before.primary.as_ref().unwrap().latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 12,
+                sample_age_ms: 4_000,
+            }
+        );
+        assert_eq!(
+            before.backups[0].latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 44,
+                sample_age_ms: 3_000,
+            }
+        );
+
+        // Promote backup route 2 to primary with its own 44 ms reading.
+        *carrier.observed.lock().unwrap() = crate::CustomCarrierPaths {
+            observation_seq: 2,
+            primary_route_id: Some(2),
+            primary_kind: CarrierKind::Http3Relay,
+            primary_local_relay_udp: Some(true),
+            validated_backups: Vec::new(),
+            backup_evidence_complete: true,
+        };
+        *carrier.primary_perf.lock().unwrap() = crate::CustomPathPerformance {
+            smoothed_rtt: Some((Duration::from_millis(44), t_backup)),
+            loss_window: Some((105, 1)),
+            traffic_counters: Some(TransportByteCounters {
+                bytes_sent: 4_000,
+                bytes_received: 5_000,
+                sampled_at_ms: 0,
+            }),
+        };
+        carrier.backups.lock().unwrap().clear();
+
+        let t_after = t0 + Duration::from_secs(6);
+        let promoted = obs.snapshot_at(&fp, "Studio", t_after).unwrap();
+        let p = promoted.primary.as_ref().unwrap();
+        assert_eq!(p.kind, ServingPathKind::RelayQuic);
+        assert_eq!(
+            carrier.resets.load(Ordering::Acquire),
+            0,
+            "promoting a validated backup must NOT reset its valid readings"
+        );
+        assert_eq!(
+            p.latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 44,
+                sample_age_ms: 4_000,
+            }
+        );
+        assert_eq!(
+            p.loss,
+            PathLossReading::Measured {
+                lost_packets: 1,
+                eligible_sent_packets: 105,
+            }
+        );
     }
 }

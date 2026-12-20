@@ -438,6 +438,18 @@ impl CustomCarrier for DirectH3Carrier {
         self.conn.quic_connection().reset_all_path_measurements();
     }
 
+    fn reset_primary_measurements(&self) {
+        let path_id = if let Some(paths) = self.conn.paths() {
+            match paths.handle.observed.borrow().primary_path_id {
+                Some(pid) => pid,
+                None => return,
+            }
+        } else {
+            noq::PathId::ZERO
+        };
+        self.conn.quic_connection().reset_path_measurements(path_id);
+    }
+
     fn has_validated_backup(&self) -> bool {
         self.conn.paths().is_some_and(|p| p.has_validated_backup())
     }

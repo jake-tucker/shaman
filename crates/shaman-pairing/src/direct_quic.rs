@@ -231,8 +231,15 @@ pub trait CustomCarrier: Send + Sync + 'static {
     }
 
     /// Resets displayable RTT sample state and rolling 30 s sending loss
-    /// windows on wake, roam, or relay-carrier change (`#1252`, `#1282`).
+    /// windows across all paths on wake or roam (`#1252`, `#1282`).
     fn reset_measurements(&self) {}
+
+    /// Resets displayable RTT sample state and rolling 30 s sending loss
+    /// window for the current primary path only (e.g. on a `UDP <-> WebSocket`
+    /// relay carrier change without disturbing other paths; `#1252`, `#1282`).
+    fn reset_primary_measurements(&self) {
+        self.reset_measurements();
+    }
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {
         false

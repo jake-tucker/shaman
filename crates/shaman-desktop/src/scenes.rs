@@ -2749,6 +2749,7 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("network-map-recent-changes", |w| {
         pose_network_map_recent_changes(w);
+    }),
     ("network-map-connection-performance", |w| {
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, true);
         // Feed a second sample 1s later so the shared traffic rate sampler shows live rates.
@@ -7265,6 +7266,9 @@ fn pose_network_map_recent_changes(w: &mut Window) {
                     this_device_carrier: Some(RelayLegCarrier::WebSocket),
                     remote_carrier: None,
                     last_response_age_ms: None,
+                    latency: shaman_protocol::PathLatencyReading::AwaitingMeasurement,
+                    loss: shaman_protocol::PathLossReading::Unavailable,
+                    traffic_counters: None,
                 }),
                 backups: Vec::new(),
                 backup_evidence: BackupEvidence::Complete,
