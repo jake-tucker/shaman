@@ -164,8 +164,29 @@ impl ServerMultipathHandle {
             traffic_counters: Some(shaman_protocol::TransportByteCounters {
                 bytes_sent: stats.udp_tx.bytes,
                 bytes_received: stats.udp_rx.bytes,
+                sampled_at_ms: 0,
             }),
         })
+    }
+
+    /// Resets displayable RTT sample state and the rolling 30 s sending loss
+    /// window for one route (or `PathId::ZERO` when `route_id` is `None`),
+    /// e.g. on relay carrier change (`#1252`, `#1282`).
+    pub fn reset_path_measurements(&self, route_id: Option<u64>) {
+        let path_id = match route_id {
+            Some(rid) => match self.route_paths.borrow().get(&rid).copied() {
+                Some(pid) => pid,
+                None => return,
+            },
+            None => PathId::ZERO,
+        };
+        self.conn.reset_path_measurements(path_id);
+    }
+
+    /// Resets displayable RTT sample state and rolling 30 s sending loss
+    /// windows across all active paths on wake or roam (`#1252`, `#1282`).
+    pub fn reset_all_path_measurements(&self) {
+        self.conn.reset_all_path_measurements();
     }
     /// Last scheduler choice, independent of route offers and handshakes.
     pub fn primary(&self) -> tokio::sync::watch::Receiver<RouteOwner> {

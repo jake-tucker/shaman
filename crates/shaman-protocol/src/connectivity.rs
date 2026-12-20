@@ -56,11 +56,8 @@ pub const DEFAULT_LOCAL_STREAM_STALE_AFTER: Duration = Duration::from_secs(30);
 /// `#1252`, `#1282`).
 pub const DEFAULT_LATENCY_HISTORICAL_AFTER: Duration = Duration::from_secs(30);
 
-/// Rolling sending-path packet loss window on QUIC paths (`#1252`, `#1282`).
-pub const DEFAULT_LOSS_WINDOW: Duration = Duration::from_secs(30);
-
-/// Minimum eligible non-probe packets sent on a QUIC path within
-/// [`DEFAULT_LOSS_WINDOW`] before displaying an estimated loss percentage
+/// Minimum eligible non-probe packets sent on a QUIC path within the rolling
+/// 30-second sending-path window before displaying an estimated loss percentage
 /// (`#1252`, `#1282`).
 pub const MIN_ELIGIBLE_LOSS_PACKETS: u64 = 100;
 
@@ -816,6 +813,10 @@ impl PathLossReading {
 pub struct TransportByteCounters {
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// Server-side monotonic sample timestamp in milliseconds since Server
+    /// start when these counters were read (`#1252`, `#1282`).
+    #[serde(default)]
+    pub sampled_at_ms: u64,
 }
 
 /// Local send and receive transport byte rates computed from counter
@@ -867,6 +868,7 @@ impl TrafficRateReading {
 /// keeps independent connections strictly separate.
 #[derive(Clone, Debug, Default)]
 pub struct TrafficRateSampler {
+    last_server_epoch: u64,
     entries: HashMap<String, TrafficRateState>,
 }
 
@@ -886,9 +888,26 @@ impl TrafficRateSampler {
     /// gap and waiting for a fresh valid interval.
     pub const MAX_VALID_GAP_MS: u64 = 5_000;
 
-    /// Updates all connection rate baselines from `connections` at monotonic
-    /// millisecond timestamp `now_ms`.
-    pub fn sample_all(&mut self, now_ms: u64, connections: &[LiveConnectionRecord]) {
+    /// Updates all connection rate baselines from `connections`, preferring
+    /// each counter's server-side monotonic `sampled_at_ms` when present
+    /// (falling back to `fallback_now_ms` otherwise). Restarts cleanly on a
+    /// new `server_epoch`, non-monotonic timestamps, counter resets, path or
+    /// carrier changes, or continuity gaps.
+    pub fn sample_all(
+        &mut self,
+        server_epoch: u64,
+        fallback_now_ms: u64,
+        connections: &[LiveConnectionRecord],
+    ) {
+        if server_epoch != 0
+            && self.last_server_epoch != 0
+            && server_epoch != self.last_server_epoch
+        {
+            self.entries.clear();
+        }
+        if server_epoch != 0 {
+            self.last_server_epoch = server_epoch;
+        }
         self.entries.retain(|conn_id, _| {
             connections
                 .iter()
@@ -903,6 +922,11 @@ impl TrafficRateSampler {
                 self.entries.remove(&conn.connection_id);
                 continue;
             };
+            let sample_ms = if counters.sampled_at_ms > 0 {
+                counters.sampled_at_ms
+            } else {
+                fallback_now_ms
+            };
             let continuity_key = (
                 primary.path_id.clone(),
                 primary.kind,
@@ -911,18 +935,18 @@ impl TrafficRateSampler {
             match self.entries.get_mut(&conn.connection_id) {
                 Some(state)
                     if state.continuity_key == continuity_key
-                        && now_ms >= state.last_sample_at_ms
+                        && sample_ms >= state.last_sample_at_ms
                         && counters.bytes_sent >= state.last_counters.bytes_sent
                         && counters.bytes_received >= state.last_counters.bytes_received =>
                 {
-                    let dt_ms = now_ms - state.last_sample_at_ms;
+                    let dt_ms = sample_ms - state.last_sample_at_ms;
                     if dt_ms < Self::MIN_VALID_INTERVAL_MS {
-                        // Too close to prior sample; preserve current reading and baseline.
+                        // Non-advancing or too close to prior sample; preserve current reading.
                         continue;
                     }
                     if dt_ms > Self::MAX_VALID_GAP_MS {
                         // Continuity gap: restart baseline and wait for a valid interval.
-                        state.last_sample_at_ms = now_ms;
+                        state.last_sample_at_ms = sample_ms;
                         state.last_counters = counters;
                         state.latest = TrafficRateReading::AwaitingMeasurement;
                         continue;
@@ -934,7 +958,7 @@ impl TrafficRateSampler {
                         .min(u128::from(u64::MAX)) as u64;
                     let recv_bps = ((u128::from(d_recv) * 1000 + dt / 2) / dt)
                         .min(u128::from(u64::MAX)) as u64;
-                    state.last_sample_at_ms = now_ms;
+                    state.last_sample_at_ms = sample_ms;
                     state.last_counters = counters;
                     state.latest = TrafficRateReading::Measured {
                         send_bytes_per_sec: send_bps,
@@ -948,7 +972,7 @@ impl TrafficRateSampler {
                         conn.connection_id.clone(),
                         TrafficRateState {
                             continuity_key,
-                            last_sample_at_ms: now_ms,
+                            last_sample_at_ms: sample_ms,
                             last_counters: counters,
                             latest: TrafficRateReading::AwaitingMeasurement,
                         },
@@ -2812,6 +2836,7 @@ mod tests {
                 Some(TransportByteCounters {
                     bytes_sent: 1_000,
                     bytes_received: 2_000,
+                    sampled_at_ms: 1_000,
                 }),
             ),
             make_conn(
@@ -2822,7 +2847,7 @@ mod tests {
                 None,
             ),
         ];
-        sampler.sample_all(1_000, &snap1);
+        sampler.sample_all(1, 0, &snap1);
         assert_eq!(
             sampler.reading_for("conn-a"),
             TrafficRateReading::AwaitingMeasurement
@@ -2832,7 +2857,8 @@ mod tests {
             TrafficRateReading::Unavailable
         );
 
-        // Actual elapsed time = 2.0 s -> 4000 B / 2 s = 2000 B/s tx, 1000 B / 2 s = 500 B/s rx.
+        // Inter-poll SSE arrival: UI clock hasn't moved (fallback_now_ms = 0), but server-side
+        // sampled_at_ms advanced by 2.0 s -> exact 2000 B/s tx, 500 B/s rx.
         let snap2 = vec![
             make_conn(
                 "conn-a",
@@ -2842,6 +2868,7 @@ mod tests {
                 Some(TransportByteCounters {
                     bytes_sent: 5_000,
                     bytes_received: 3_000,
+                    sampled_at_ms: 3_000,
                 }),
             ),
             make_conn(
@@ -2852,7 +2879,7 @@ mod tests {
                 None,
             ),
         ];
-        sampler.sample_all(3_000, &snap2);
+        sampler.sample_all(1, 0, &snap2);
         assert_eq!(
             sampler.reading_for("conn-a"),
             TrafficRateReading::Measured {
@@ -2870,9 +2897,10 @@ mod tests {
             Some(TransportByteCounters {
                 bytes_sent: 100,
                 bytes_received: 3_500,
+                sampled_at_ms: 4_000,
             }),
         )];
-        sampler.sample_all(4_000, &snap3);
+        sampler.sample_all(1, 0, &snap3);
         assert_eq!(
             sampler.reading_for("conn-a"),
             TrafficRateReading::AwaitingMeasurement
@@ -2887,9 +2915,10 @@ mod tests {
             Some(TransportByteCounters {
                 bytes_sent: 1_100,
                 bytes_received: 4_500,
+                sampled_at_ms: 5_000,
             }),
         )];
-        sampler.sample_all(5_000, &snap4);
+        sampler.sample_all(1, 0, &snap4);
         assert_eq!(
             sampler.reading_for("conn-a"),
             TrafficRateReading::Measured {
@@ -2907,9 +2936,28 @@ mod tests {
             Some(TransportByteCounters {
                 bytes_sent: 2_000,
                 bytes_received: 5_000,
+                sampled_at_ms: 6_000,
             }),
         )];
-        sampler.sample_all(6_000, &snap5);
+        sampler.sample_all(1, 0, &snap5);
+        assert_eq!(
+            sampler.reading_for("conn-a"),
+            TrafficRateReading::AwaitingMeasurement
+        );
+
+        // New server_epoch restarts baselines cleanly even if counters continue increasing.
+        let snap6 = vec![make_conn(
+            "conn-a",
+            "path-a-r2",
+            ServingPathKind::RelayQuic,
+            Some(RelayLegCarrier::Udp),
+            Some(TransportByteCounters {
+                bytes_sent: 3_000,
+                bytes_received: 6_000,
+                sampled_at_ms: 7_000,
+            }),
+        )];
+        sampler.sample_all(2, 0, &snap6);
         assert_eq!(
             sampler.reading_for("conn-a"),
             TrafficRateReading::AwaitingMeasurement

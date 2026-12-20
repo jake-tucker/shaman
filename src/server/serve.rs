@@ -86,8 +86,21 @@ fn assemble_local_connectivity_snapshot(
     state: &AppState,
     revision: u64,
 ) -> LocalConnectivitySnapshot {
+    let sampled_at_ms = state
+        .local_connectivity_started_at
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX))
+        .max(1) as u64;
     let mut connections = state.serving.redeemer().live_outgoing_connections();
     connections.extend(state.serving.live_incoming_connections());
+    for conn in &mut connections {
+        if let Some(primary) = &mut conn.primary
+            && let Some(counters) = &mut primary.traffic_counters
+        {
+            counters.sampled_at_ms = sampled_at_ms;
+        }
+    }
     connections.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
     let remotes = state.serving.redeemer().all_connectivity_snapshots();
     let incoming_history = state.serving.incoming_peer_history_snapshots();

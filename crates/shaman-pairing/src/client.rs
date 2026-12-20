@@ -4431,6 +4431,16 @@ pub struct CarrierObservation {
     /// Highest accepted `CustomCarrierPaths` observation sequence and cached
     /// coherent paths, used to reject delayed/out-of-order path updates (`#1279`).
     last_observed: StdMutex<Option<crate::CustomCarrierPaths>>,
+    /// Last observed primary `(path_id, kind, this_device_carrier)` so relay
+    /// carrier switches (`UDP <-> WebSocket`) or path changes reset the QUIC
+    /// loss window and display RTT cleanly (`#1252`, `#1282`).
+    last_primary_continuity: StdMutex<
+        Option<(
+            String,
+            shaman_protocol::ServingPathKind,
+            Option<shaman_protocol::RelayLegCarrier>,
+        )>,
+    >,
     on_change: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     history_observer: StdMutex<Option<ConnectivityObserver>>,
     established_recorded: AtomicBool,
@@ -4451,6 +4461,7 @@ impl CarrierObservation {
             invalidated_at: StdMutex::new(None),
             custom: None,
             last_observed: StdMutex::new(None),
+            last_primary_continuity: StdMutex::new(None),
             on_change: StdMutex::new(None),
             history_observer: StdMutex::new(None),
             established_recorded: AtomicBool::new(false),
@@ -4474,6 +4485,7 @@ impl CarrierObservation {
             invalidated_at: StdMutex::new(None),
             custom: Some(Arc::downgrade(custom)),
             last_observed: StdMutex::new(None),
+            last_primary_continuity: StdMutex::new(None),
             on_change: StdMutex::new(None),
             history_observer: StdMutex::new(None),
             established_recorded: AtomicBool::new(false),
@@ -4509,6 +4521,9 @@ impl CarrierObservation {
             if slot.is_none_or(|prev| now >= prev) {
                 *slot = Some(now);
             }
+        }
+        if let Some(custom) = self.custom.as_ref().and_then(Weak::upgrade) {
+            custom.reset_measurements();
         }
         self.notify();
     }
@@ -5128,9 +5143,22 @@ impl CarrierObservation {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64
         });
+        let continuity_changed = {
+            let next_key = (path_id.clone(), kind, this_device_carrier);
+            let mut prev = self
+                .last_primary_continuity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let changed = prev.as_ref().is_some_and(|old| old != &next_key);
+            *prev = Some(next_key);
+            changed
+        };
+        if continuity_changed && let Some(custom) = &custom {
+            custom.reset_measurements();
+        }
         let primary_perf = custom.as_ref().and_then(|c| c.primary_performance());
-        let primary_invalidated =
-            invalidated_at.is_some_and(|inv| primary_last_response.is_none_or(|at| at < inv));
+        let primary_invalidated = continuity_changed
+            || invalidated_at.is_some_and(|inv| primary_last_response.is_none_or(|at| at < inv));
         let primary_latency = if primary_invalidated {
             resolve_latency(kind, None, invalidated_at)
         } else {
@@ -11355,9 +11383,12 @@ mod tests {
         use std::time::{Duration, Instant};
 
         struct StubPerfCarrier {
+            kind: Mutex<CarrierKind>,
+            local_udp: Mutex<Option<bool>>,
             primary_last_response: Mutex<Option<Instant>>,
             primary_perf: Mutex<Option<crate::CustomPathPerformance>>,
             backups: Mutex<Vec<crate::CustomBackupObservation>>,
+            resets: std::sync::atomic::AtomicUsize,
         }
 
         impl crate::CustomCarrier for StubPerfCarrier {
@@ -11383,7 +11414,11 @@ mod tests {
             fn give_up(&self) {}
 
             fn kind(&self) -> CarrierKind {
-                CarrierKind::Http3DirectQuic
+                *self.kind.lock().unwrap()
+            }
+
+            fn local_relay_udp(&self) -> Option<bool> {
+                *self.local_udp.lock().unwrap()
             }
 
             fn primary_last_response_at(&self) -> Option<Instant> {
@@ -11394,6 +11429,15 @@ mod tests {
                 *self.primary_perf.lock().unwrap()
             }
 
+            fn reset_measurements(&self) {
+                self.resets
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if let Some(perf) = self.primary_perf.lock().unwrap().as_mut() {
+                    perf.smoothed_rtt = None;
+                    perf.loss_window = Some((0, 0));
+                }
+            }
+
             fn backup_observations(&self) -> Vec<crate::CustomBackupObservation> {
                 self.backups.lock().unwrap().clone()
             }
@@ -11402,6 +11446,8 @@ mod tests {
         let t0 = Instant::now();
         let t_sample = t0 + Duration::from_secs(2);
         let carrier = Arc::new(StubPerfCarrier {
+            kind: Mutex::new(CarrierKind::Http3DirectQuic),
+            local_udp: Mutex::new(None),
             primary_last_response: Mutex::new(Some(t_sample)),
             primary_perf: Mutex::new(Some(crate::CustomPathPerformance {
                 smoothed_rtt: Some((Duration::from_millis(24), t_sample)),
@@ -11409,6 +11455,7 @@ mod tests {
                 traffic_counters: Some(TransportByteCounters {
                     bytes_sent: 10_000,
                     bytes_received: 20_000,
+                    sampled_at_ms: 0,
                 }),
             })),
             backups: Mutex::new(vec![crate::CustomBackupObservation {
@@ -11419,6 +11466,7 @@ mod tests {
                 last_validation_at: Some(t_sample),
                 smoothed_rtt: Some((Duration::from_millis(48), t_sample)),
             }]),
+            resets: std::sync::atomic::AtomicUsize::new(0),
         });
         let custom_dyn: Arc<dyn crate::CustomCarrier> = carrier.clone();
         let obs = CarrierObservation::new_custom(&custom_dyn);
@@ -11474,6 +11522,7 @@ mod tests {
         );
 
         // 3. Fresh post-invalidation sample restores readings (100 sends -> Measured 0.0%).
+        assert_eq!(carrier.resets.load(std::sync::atomic::Ordering::Acquire), 1);
         let t_post = t_wake + Duration::from_secs(2);
         *carrier.primary_last_response.lock().unwrap() = Some(t_post);
         *carrier.primary_perf.lock().unwrap() = Some(crate::CustomPathPerformance {
@@ -11482,6 +11531,7 @@ mod tests {
             traffic_counters: Some(TransportByteCounters {
                 bytes_sent: 12_000,
                 bytes_received: 24_000,
+                sampled_at_ms: 0,
             }),
         });
         let rec_post = obs
@@ -11503,5 +11553,49 @@ mod tests {
             }
         );
         assert!(post_primary.traffic_counters.is_some());
+
+        // 4. Relay carrier switch (UDP -> WebSocket) resets measurements cleanly so UDP-era
+        //    losses never leak into the WebSocket carrier.
+        *carrier.kind.lock().unwrap() = CarrierKind::Http3Relay;
+        *carrier.local_udp.lock().unwrap() = Some(true);
+        let _ = obs.snapshot_at(&fp, "Studio", t_post + Duration::from_secs(4));
+        *carrier.primary_perf.lock().unwrap() = Some(crate::CustomPathPerformance {
+            smoothed_rtt: Some((Duration::from_millis(35), t_post + Duration::from_secs(5))),
+            loss_window: Some((120, 6)),
+            traffic_counters: Some(TransportByteCounters {
+                bytes_sent: 15_000,
+                bytes_received: 28_000,
+                sampled_at_ms: 0,
+            }),
+        });
+        let rec_udp = obs
+            .snapshot_at(&fp, "Studio", t_post + Duration::from_secs(6))
+            .unwrap();
+        assert_eq!(
+            rec_udp.primary.as_ref().unwrap().loss,
+            PathLossReading::Measured {
+                lost_packets: 6,
+                eligible_sent_packets: 120,
+            }
+        );
+        let resets_before = carrier.resets.load(std::sync::atomic::Ordering::Acquire);
+        *carrier.local_udp.lock().unwrap() = Some(false);
+        let rec_ws = obs
+            .snapshot_at(&fp, "Studio", t_post + Duration::from_secs(7))
+            .unwrap();
+        assert_eq!(
+            carrier.resets.load(std::sync::atomic::Ordering::Acquire),
+            resets_before + 1,
+            "UDP -> WebSocket carrier change must trigger measurement reset"
+        );
+        assert_eq!(
+            rec_ws.primary.as_ref().unwrap().latency,
+            PathLatencyReading::AwaitingMeasurement
+        );
+        assert_eq!(
+            rec_ws.primary.as_ref().unwrap().loss,
+            PathLossReading::Unavailable
+        );
+        assert_eq!(rec_ws.primary.as_ref().unwrap().traffic_counters, None);
     }
 }

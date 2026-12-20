@@ -2761,11 +2761,12 @@ pub(crate) const SCENES: &[Scene] = &[
                 {
                     counters.bytes_sent = counters.bytes_sent.saturating_add(12_800);
                     counters.bytes_received = counters.bytes_received.saturating_add(49_152);
+                    counters.sampled_at_ms = counters.sampled_at_ms.saturating_add(1_000);
                 }
                 c
             })
             .collect();
-        w.network_map.sample_traffic_rates(Some(1.0), &bumped);
+        w.network_map.sample_traffic_rates(1, Some(1.0), &bumped);
         w.reconcile_network_map();
         if let Some(map) = w
             .network_map
@@ -6687,6 +6688,7 @@ fn pose_network_map_connections(
                     traffic_counters: Some(shaman_protocol::TransportByteCounters {
                         bytes_sent: 100_000,
                         bytes_received: 250_000,
+                        sampled_at_ms: 1_000,
                     }),
                 }),
                 backups: vec![
@@ -6797,6 +6799,7 @@ fn pose_network_map_connections(
                     traffic_counters: Some(shaman_protocol::TransportByteCounters {
                         bytes_sent: 10_000,
                         bytes_received: 12_000,
+                        sampled_at_ms: 1_000,
                     }),
                 }),
                 backups: Vec::new(),

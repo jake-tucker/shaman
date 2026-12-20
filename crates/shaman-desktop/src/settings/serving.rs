@@ -429,8 +429,11 @@ impl Window {
                 .insert(peer.peer_id, peer.history);
         }
         self.settings.serving.passive_diagnostics_loaded = true;
-        self.network_map
-            .sample_traffic_rates(clock, &self.settings.serving.live_connections);
+        self.network_map.sample_traffic_rates(
+            self.settings.serving.local_connectivity_epoch,
+            clock,
+            &self.settings.serving.live_connections,
+        );
         self.reconcile_network_map();
     }
 
@@ -468,8 +471,11 @@ impl Window {
                 .insert(remote.remote.clone(), remote);
         }
         self.settings.serving.passive_diagnostics_loaded = true;
-        self.network_map
-            .sample_traffic_rates(clock, &self.settings.serving.live_connections);
+        self.network_map.sample_traffic_rates(
+            self.settings.serving.local_connectivity_epoch,
+            clock,
+            &self.settings.serving.live_connections,
+        );
         self.reconcile_network_map();
     }
 

@@ -23,6 +23,7 @@ use crate::protocol::{
 
 pub(super) type IncomingPathPerfReader =
     Arc<dyn Fn(Option<u64>) -> Option<shaman_pairing::CustomPathPerformance> + Send + Sync>;
+pub(super) type IncomingPerfResetter = Arc<dyn Fn() + Send + Sync>;
 
 static NEXT_INCOMING_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INCOMING_PATH_ID: AtomicU64 = AtomicU64::new(1);
@@ -48,9 +49,11 @@ struct LiveIncomingConnection {
     backups: Vec<IncomingBackupPath>,
     backup_evidence: BackupEvidence,
     last_response_at: std::time::Instant,
+    invalidated_at: Option<std::time::Instant>,
     draining: bool,
     subscriptions: Vec<BoundSubscription>,
     perf_reader: Option<IncomingPathPerfReader>,
+    perf_resetter: Option<IncomingPerfResetter>,
 }
 
 impl LiveIncomingConnection {
@@ -75,6 +78,7 @@ impl LiveIncomingConnection {
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64,
         );
+        let invalidated_at = self.invalidated_at;
         let resolve_latency = |path_kind: ServingPathKind,
                                smoothed_rtt: Option<(std::time::Duration, std::time::Instant)>|
          -> PathLatencyReading {
@@ -85,33 +89,46 @@ impl LiveIncomingConnection {
                 return PathLatencyReading::Unavailable;
             }
             match smoothed_rtt {
-                Some((rtt, sample_at)) => PathLatencyReading::Measured {
-                    smoothed_ms: rtt.as_millis().min(u128::from(u64::MAX)) as u64,
-                    sample_age_ms: now
-                        .saturating_duration_since(sample_at)
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                },
-                None => PathLatencyReading::AwaitingMeasurement,
+                Some((rtt, sample_at)) if invalidated_at.is_none_or(|inv| sample_at >= inv) => {
+                    PathLatencyReading::Measured {
+                        smoothed_ms: rtt.as_millis().min(u128::from(u64::MAX)) as u64,
+                        sample_age_ms: now
+                            .saturating_duration_since(sample_at)
+                            .as_millis()
+                            .min(u128::from(u64::MAX))
+                            as u64,
+                    }
+                }
+                _ => PathLatencyReading::AwaitingMeasurement,
             }
         };
         let primary_perf = self
             .perf_reader
             .as_ref()
             .and_then(|reader| reader(self.route_instance));
-        let primary_latency = resolve_latency(self.kind, primary_perf.and_then(|p| p.smoothed_rtt));
-        let primary_loss = if matches!(
+        let primary_invalidated = invalidated_at.is_some_and(|inv| self.last_response_at < inv);
+        let primary_latency = if primary_invalidated {
+            resolve_latency(self.kind, None)
+        } else {
+            resolve_latency(self.kind, primary_perf.and_then(|p| p.smoothed_rtt))
+        };
+        let primary_loss = if !matches!(
             self.kind,
             ServingPathKind::DirectQuic | ServingPathKind::RelayQuic
-        ) {
+        ) || primary_invalidated
+        {
+            PathLossReading::Unavailable
+        } else {
             primary_perf
                 .and_then(|p| p.loss_window)
                 .map(|(sent, lost)| PathLossReading::from_quic_window(sent, lost))
                 .unwrap_or(PathLossReading::Unavailable)
-        } else {
-            PathLossReading::Unavailable
         };
-        let primary_traffic_counters = primary_perf.and_then(|p| p.traffic_counters);
+        let primary_traffic_counters = if primary_invalidated {
+            None
+        } else {
+            primary_perf.and_then(|p| p.traffic_counters)
+        };
         let primary = if self.kind == ServingPathKind::Unknown {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
             None
@@ -350,14 +367,19 @@ impl PeerConnection {
         self.handle().mark_draining();
     }
 
-    /// Attaches a passive per-path performance reader for an incoming QUIC
-    /// connection (`#1252`, `#1282`).
-    pub(super) fn attach_perf_reader(&self, reader: IncomingPathPerfReader) {
+    /// Attaches a passive per-path performance reader and measurement resetter
+    /// for an incoming QUIC connection (`#1252`, `#1282`).
+    pub(super) fn attach_perf_reader(
+        &self,
+        reader: IncomingPathPerfReader,
+        resetter: IncomingPerfResetter,
+    ) {
         let mut connections = self.peers.connections();
         if let Some(peer_conns) = connections.get_mut(&self.id)
             && let Some(conn) = peer_conns.get_mut(&self.connection_id)
         {
             conn.perf_reader = Some(reader);
+            conn.perf_resetter = Some(resetter);
         }
     }
 
@@ -400,7 +422,8 @@ impl PeerConnection {
                 && conn.backups == backups
                 && conn.backup_evidence == backup_evidence;
             conn.observation_seq = observation_seq;
-            if same {
+            let mut resetter_to_call = None;
+            let changed = if same {
                 false
             } else {
                 let prev_kind = conn.kind;
@@ -470,8 +493,15 @@ impl PeerConnection {
                     }
                 }
 
+                let carrier_changed = conn.kind == kind
+                    && conn.route_instance == route_instance
+                    && conn.this_device_carrier != local;
                 if route_instance.is_none() && conn.kind != kind {
                     conn.path_id = NEXT_INCOMING_PATH_ID.fetch_add(1, Ordering::Relaxed);
+                }
+                if carrier_changed {
+                    conn.invalidated_at = Some(std::time::Instant::now());
+                    resetter_to_call = conn.perf_resetter.clone();
                 }
                 conn.kind = kind;
                 conn.this_device_carrier = local;
@@ -479,8 +509,13 @@ impl PeerConnection {
                 conn.backups = backups;
                 conn.backup_evidence = backup_evidence;
                 true
-            }
+            };
+            (changed, resetter_to_call)
         };
+        let (changed, resetter_to_call) = changed;
+        if let Some(resetter) = resetter_to_call {
+            resetter();
+        }
         if changed {
             for event in history_events {
                 self.peers.record_incoming_event(&self.id, event);
@@ -623,9 +658,11 @@ impl PeerRecords {
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
                     last_response_at: std::time::Instant::now(),
+                    invalidated_at: None,
                     draining: false,
                     subscriptions: Vec::new(),
                     perf_reader: None,
+                    perf_resetter: None,
                 },
             );
         }
@@ -675,6 +712,38 @@ impl PeerRecords {
                 active
             })
             .collect()
+    }
+
+    /// Withdraws current measurements across all live incoming connections on
+    /// system wake or network change until fresh post-invalidation samples
+    /// arrive (`#1252`, `#1282`).
+    pub(super) fn invalidate_measurements(&self) {
+        self.invalidate_measurements_at(std::time::Instant::now());
+    }
+
+    pub(super) fn invalidate_measurements_at(&self, now: std::time::Instant) {
+        let mut resetters = Vec::new();
+        let mut any = false;
+        {
+            let mut connections = self.connections();
+            for peer_conns in connections.values_mut() {
+                for conn in peer_conns.values_mut() {
+                    if conn.invalidated_at.is_none_or(|prev| now >= prev) {
+                        conn.invalidated_at = Some(now);
+                        any = true;
+                    }
+                    if let Some(resetter) = &conn.perf_resetter {
+                        resetters.push(Arc::clone(resetter));
+                    }
+                }
+            }
+        }
+        for resetter in resetters {
+            resetter();
+        }
+        if any {
+            self.tell_connectivity();
+        }
     }
 
     /// Individual live incoming connections across all enrolled peers (`#1278`).
@@ -1017,5 +1086,123 @@ mod tests {
             ServingPathKind::RelayQuic
         );
         assert!(after_delayed[0].backups.is_empty());
+    }
+
+    #[test]
+    fn incoming_measurements_withdraw_on_wake_and_relay_carrier_change() {
+        use crate::protocol::{PathLatencyReading, PathLossReading, TransportByteCounters};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        let pin = Fingerprint::from_bytes([0x66; 32]);
+        let peers = peers_with_one(pin);
+        let mut conn = peers.connected_on(pin, ServingPathKind::RelayQuic);
+        let handle = conn.handle();
+
+        let t0 = Instant::now();
+        let t_sample = t0 + Duration::from_secs(2);
+        handle.note_activity_at(t_sample);
+
+        let perf_state = Arc::new(StdMutex::new(shaman_pairing::CustomPathPerformance {
+            smoothed_rtt: Some((Duration::from_millis(22), t_sample)),
+            loss_window: Some((120, 3)),
+            traffic_counters: Some(TransportByteCounters {
+                bytes_sent: 50_000,
+                bytes_received: 75_000,
+                sampled_at_ms: 0,
+            }),
+        }));
+        let resets = Arc::new(AtomicUsize::new(0));
+        {
+            let perf_read = Arc::clone(&perf_state);
+            let perf_reset = Arc::clone(&perf_state);
+            let resets_clone = Arc::clone(&resets);
+            conn.attach_perf_reader(
+                Arc::new(move |_| Some(*perf_read.lock().unwrap())),
+                Arc::new(move || {
+                    resets_clone.fetch_add(1, Ordering::AcqRel);
+                    let mut p = perf_reset.lock().unwrap();
+                    p.smoothed_rtt = None;
+                    p.loss_window = Some((0, 0));
+                }),
+            );
+        }
+        assert!(conn.update_paths(
+            1,
+            ServingPathKind::RelayQuic,
+            Some(true),
+            Some(1),
+            Vec::new(),
+            BackupEvidence::Complete,
+        ));
+
+        // 1. Before invalidation: measured RTT, loss, and counters are visible.
+        let before = peers.live_connections_at(t_sample + Duration::from_secs(3));
+        let p_before = before[0].primary.as_ref().unwrap();
+        assert_eq!(
+            p_before.latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 22,
+                sample_age_ms: 3_000,
+            }
+        );
+        assert_eq!(
+            p_before.loss,
+            PathLossReading::Measured {
+                lost_packets: 3,
+                eligible_sent_packets: 120,
+            }
+        );
+        assert!(p_before.traffic_counters.is_some());
+
+        // 2. Wake/roam invalidation withdraws latency, loss, and counters and invokes resetter.
+        let t_wake = t_sample + Duration::from_secs(5);
+        peers.invalidate_measurements_at(t_wake);
+        assert_eq!(resets.load(Ordering::Acquire), 1);
+        let after_wake = peers.live_connections_at(t_wake + Duration::from_secs(1));
+        let p_wake = after_wake[0].primary.as_ref().unwrap();
+        assert_eq!(p_wake.latency, PathLatencyReading::AwaitingMeasurement);
+        assert_eq!(p_wake.loss, PathLossReading::Unavailable);
+        assert_eq!(p_wake.traffic_counters, None);
+
+        // 3. Fresh post-wake activity & sample restore readings.
+        let t_post = t_wake + Duration::from_secs(2);
+        handle.note_activity_at(t_post);
+        *perf_state.lock().unwrap() = shaman_pairing::CustomPathPerformance {
+            smoothed_rtt: Some((Duration::from_millis(18), t_post)),
+            loss_window: Some((100, 0)),
+            traffic_counters: Some(TransportByteCounters {
+                bytes_sent: 60_000,
+                bytes_received: 85_000,
+                sampled_at_ms: 0,
+            }),
+        };
+        let restored = peers.live_connections_at(t_post + Duration::from_secs(2));
+        let p_restored = restored[0].primary.as_ref().unwrap();
+        assert_eq!(
+            p_restored.latency,
+            PathLatencyReading::Measured {
+                smoothed_ms: 18,
+                sample_age_ms: 2_000,
+            }
+        );
+        assert_eq!(
+            p_restored.loss,
+            PathLossReading::Measured {
+                lost_packets: 0,
+                eligible_sent_packets: 100,
+            }
+        );
+
+        // 4. Relay carrier change (UDP -> WebSocket) on the same route_instance resets measurements.
+        assert!(conn.update_paths(
+            2,
+            ServingPathKind::RelayQuic,
+            Some(false),
+            Some(1),
+            Vec::new(),
+            BackupEvidence::Complete,
+        ));
+        assert_eq!(resets.load(Ordering::Acquire), 2);
     }
 }

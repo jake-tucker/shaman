@@ -229,6 +229,10 @@ pub trait CustomCarrier: Send + Sync + 'static {
     fn primary_performance(&self) -> Option<CustomPathPerformance> {
         None
     }
+
+    /// Resets displayable RTT sample state and rolling 30 s sending loss
+    /// windows on wake, roam, or relay-carrier change (`#1252`, `#1282`).
+    fn reset_measurements(&self) {}
     fn set_packet_demand(&self, _demand: PacketDemand) {}
     fn has_validated_backup(&self) -> bool {
         false

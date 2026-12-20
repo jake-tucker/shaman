@@ -188,11 +188,6 @@ impl NetworkMapHost {
         self.detached.keys().cloned().collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn close_detached_for_test(&mut self, key: &str) {
-        self.close_detached(key);
-    }
-
     pub(crate) fn clear_selected_connection_continuity(&mut self) {
         if let Some(in_place) = &mut self.in_place {
             in_place.last_selected_connection = None;
@@ -206,13 +201,15 @@ impl NetworkMapHost {
 
     pub(crate) fn sample_traffic_rates(
         &mut self,
+        server_epoch: u64,
         clock: Option<f64>,
         connections: &[shaman_protocol::LiveConnectionRecord],
     ) {
-        let now_ms = clock
+        let fallback_now_ms = clock
             .map(|c| (c.max(0.0) * 1000.0).round() as u64)
             .unwrap_or(0);
-        self.traffic_sampler.sample_all(now_ms, connections);
+        self.traffic_sampler
+            .sample_all(server_epoch, fallback_now_ms, connections);
     }
 
     pub(crate) fn invalidate_traffic_rates(&mut self) {
@@ -378,13 +375,19 @@ fn detached_closed(window: &mut Window, tx: &mut Tx) {
     }
 }
 
+fn detached_visibility(window: &mut Window, visible: bool, tx: &mut Tx) {
+    if let Some(key) = tx.window_key().map(str::to_owned) {
+        window.set_detached_network_map_visible(&key, visible);
+    }
+}
+
 /// Drives live discovery age ticks, local TTL expiry, and passive loopback
 /// refreshes while any network map window (in-place or detached) is open
 /// (`#1286`). Performs zero work when all map windows are closed.
 pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     window.network_map.last_clock = Some(clock);
     let any_visible = (window.network_map.is_open_in_place() && tx.window_visible())
-        || !window.network_map.detached.is_empty();
+        || window.network_map.detached.values().any(|w| w.visible);
     if !any_visible {
         window.network_map.last_passive_refresh_at = None;
         window.network_map.last_discovery_tick_sec = None;
@@ -662,6 +665,19 @@ impl Window {
         )]);
     }
 
+    pub(crate) fn set_detached_network_map_visible(&mut self, key: &str, visible: bool) {
+        if let Some(detached) = self.network_map.detached.get_mut(key) {
+            detached.visible = visible;
+        }
+        if !visible
+            && !self.network_map.is_open_in_place()
+            && !self.network_map.detached.values().any(|w| w.visible)
+        {
+            self.network_map.last_passive_refresh_at = None;
+            self.network_map.invalidate_traffic_rates();
+        }
+    }
+
     fn sync_local_connectivity_subscription(&mut self) {
         if !self.network_map.any_open() {
             // Clear all remotely obtained topology, coverage, and selection
@@ -827,7 +843,8 @@ impl Window {
         let spec =
             SharedWindowSpec::new(key.clone(), "Network map", (1120.0, 740.0), detached_view)
                 .min_size((640.0, 480.0))
-                .on_key(detached_on_key);
+                .on_key(detached_on_key)
+                .on_visibility(detached_visibility);
         let spec = SharedWindowSpec::on_close(spec, detached_closed);
         let handle = tx.open_shared_window(spec);
         if handle.is_closed() || handle.failure().is_some() {

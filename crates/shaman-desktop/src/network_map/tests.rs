@@ -4355,6 +4355,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                     Some(TransportByteCounters {
                         bytes_sent: 10_000,
                         bytes_received: 20_000,
+                        sampled_at_ms: 1_000,
                     }),
                 ),
                 conn_b.clone(),
@@ -4405,10 +4406,9 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
         "99 sends must not display 0%: {loss99:?}"
     );
 
-    // 3. Advance actual elapsed time by ~2.033 s (two 1/60 s frames + 2.0 s) and land sample
-    //    with 100 eligible sends (0 lost) and +4000 B tx / +2000 B rx.
-    //    Rate uses actual elapsed time (~1967 B/s = 1.9 KiB/s tx, ~984 B/s rx), never assuming 1 s.
-    rt.frame(2.0);
+    // 3. Inter-poll SSE arrival: land sample with server-side sampled_at_ms = 3_000 (exact 2.0 s
+    //    server delta) WITHOUT advancing UI poll clock -> must compute exact 2000 B/s (~2.0 KiB/s)
+    //    tx and 1000 B/s rx from server-side sampled_at_ms, not UI poll clock.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             server_epoch: 1,
@@ -4425,6 +4425,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                     Some(TransportByteCounters {
                         bytes_sent: 14_000,
                         bytes_received: 22_000,
+                        sampled_at_ms: 3_000,
                     }),
                 ),
                 conn_b.clone(),
@@ -4435,8 +4436,8 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
     rt.frame(1.0 / 60.0);
     let traffic2 = collect_all_text(rt, view::MAP_CONNECTION_TRAFFIC_KEY);
     assert!(
-        traffic2.contains("1.9 KiB/s") && traffic2.contains("984 B/s"),
-        "expected rates computed from actual ~2.033 s elapsed time, got {traffic2:?}"
+        traffic2.contains("2.0 KiB/s") && traffic2.contains("1000 B/s"),
+        "expected exact rates from server-side 2.0 s sampled_at_ms delta, got {traffic2:?}"
     );
     let loss100 = collect_all_text(rt, view::MAP_CONNECTION_LOSS_KEY);
     assert!(
@@ -4462,6 +4463,7 @@ fn connection_performance_shows_latency_ages_historical_expanded_rates_loss_and_
                     Some(TransportByteCounters {
                         bytes_sent: 500,
                         bytes_received: 22_500,
+                        sampled_at_ms: 4_000,
                     }),
                 ),
                 conn_b.clone(),
@@ -4556,11 +4558,30 @@ fn shared_performance_sampler_runs_once_across_two_windows_and_stops_when_hidden
         "two open map windows must share one 1s passive sampler"
     );
 
-    // Close both map windows (hidden/closed): routine sampling must stop completely.
+    // Hide the main window while detached window stays visible: sampling continues once/sec.
     let detached_key = rt.state.network_map.detached_keys().pop().unwrap();
-    rt.update(|w, tx| {
-        w.close_network_map(tx);
-        w.network_map.close_detached_for_test(&detached_key);
+    rt.set_live_visible(false);
+    rt.frame(1.0);
+    let detached_only_refreshes = asked(&mut asks)
+        .into_iter()
+        .filter(|ask| {
+            matches!(
+                ask,
+                crate::run::Ask::Own(
+                    crate::run::own::OwnRequest::ReadPassiveServingDiagnostics { .. }
+                )
+            )
+        })
+        .count();
+    assert_eq!(
+        detached_only_refreshes, 1,
+        "visible detached window must keep shared 1s sampling active while main window is hidden"
+    );
+
+    // Hide the detached window too (WITHOUT closing either window): routine sampling must stop
+    // completely and traffic rate baselines must be invalidated.
+    rt.update(|w, _| {
+        w.set_detached_network_map_visible(&detached_key, false);
     });
     let _ = asked(&mut asks);
     rt.frame(1.0);
@@ -4579,6 +4600,27 @@ fn shared_performance_sampler_runs_once_across_two_windows_and_stops_when_hidden
         .count();
     assert_eq!(
         hidden_refreshes, 0,
-        "routine 1s sampling must stop when all map windows are hidden/closed"
+        "routine 1s sampling must stop when both in-place and detached map windows are hidden"
+    );
+
+    // Show the main window again: routine 1s sampling resumes cleanly.
+    rt.set_live_visible(true);
+    rt.frame(1.0 / 60.0);
+    let _ = asked(&mut asks);
+    rt.frame(1.0);
+    let resumed_refreshes = asked(&mut asks)
+        .into_iter()
+        .filter(|ask| {
+            matches!(
+                ask,
+                crate::run::Ask::Own(
+                    crate::run::own::OwnRequest::ReadPassiveServingDiagnostics { .. }
+                )
+            )
+        })
+        .count();
+    assert_eq!(
+        resumed_refreshes, 1,
+        "routine 1s sampling must resume cleanly when a map window becomes visible again"
     );
 }

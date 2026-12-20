@@ -3262,6 +3262,27 @@ impl Connection {
         Some(stats)
     }
 
+    /// Resets displayable RTT sample state and the rolling 30-second sending
+    /// loss window for `path_id` (e.g. on relay carrier change or path
+    /// invalidation) without disturbing internal QUIC recovery state (`#1252`,
+    /// `#1282`).
+    pub fn reset_path_measurements(&mut self, path_id: PathId) {
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            path.data.rtt.clear_display_sample();
+            path.data.loss_window.reset();
+        }
+    }
+
+    /// Resets displayable RTT sample state and the rolling 30-second sending
+    /// loss window across all active paths (e.g. on system wake or network
+    /// roam; `#1252`, `#1282`).
+    pub fn reset_all_path_measurements(&mut self) {
+        for path in self.paths.values_mut() {
+            path.data.rtt.clear_display_sample();
+            path.data.loss_window.reset();
+        }
+    }
+
     /// Ping the remote endpoint
     ///
     /// Causes an ACK-eliciting packet to be transmitted on the connection.
@@ -3624,7 +3645,7 @@ impl Connection {
             let next_pn = self.spaces[space].for_path(path).next_packet_number;
             let path_data = self.path_data_mut(path);
             // TODO(@divma): should be a method of path, should be contained in a single place
-            path_data.rtt.update(now, ack_delay, rtt);
+            path_data.rtt.update_at(now, ack_delay, rtt);
             if path_data.first_packet_after_rtt_sample.is_none() {
                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
             }

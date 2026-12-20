@@ -312,6 +312,9 @@ impl CustomCarrier for DirectH3Carrier {
             let changed = current
                 .as_ref()
                 .is_some_and(|old| old.network != demand.network);
+            if changed {
+                self.conn.quic_connection().reset_all_path_measurements();
+            }
             if changed || current.as_ref().is_none_or(|old| old.foreground) != demand.foreground {
                 paths.refresh_ports(demand.foreground, changed);
             }
@@ -426,8 +429,13 @@ impl CustomCarrier for DirectH3Carrier {
             traffic_counters: Some(shaman_protocol::TransportByteCounters {
                 bytes_sent: stats.udp_tx.bytes,
                 bytes_received: stats.udp_rx.bytes,
+                sampled_at_ms: 0,
             }),
         })
+    }
+
+    fn reset_measurements(&self) {
+        self.conn.quic_connection().reset_all_path_measurements();
     }
 
     fn has_validated_backup(&self) -> bool {

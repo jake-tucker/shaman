@@ -1935,6 +1935,9 @@ pub(crate) struct NetworkMapWindow {
     /// QUIC packet loss) are expanded in this window's connection inspector
     /// (`#1252`, `#1282`).
     pub(crate) performance_details_open: bool,
+    /// Whether this window is currently visible (not hidden/minimised/occluded;
+    /// updated via Rune's `on_visibility` for detached windows, `#1282`).
+    pub(crate) visible: bool,
 }
 
 impl Default for NetworkMapWindow {
@@ -1964,6 +1967,7 @@ impl Default for NetworkMapWindow {
             recent_changes_expanded: false,
             selected_history_sequence: None,
             performance_details_open: false,
+            visible: true,
         }
     }
 }

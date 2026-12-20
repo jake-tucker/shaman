@@ -2085,6 +2085,9 @@ struct ServerParts {
     /// clients preserve a strict monotonic revision floor across reconnects to
     /// the same Server while accepting revision 1 from a restarted Server (`#1280`).
     local_connectivity_epoch: u64,
+    /// Monotonic Server start instant used to stamp `TransportByteCounters::sampled_at_ms`
+    /// for exact server-side rate intervals (`#1252`, `#1282`).
+    local_connectivity_started_at: std::time::Instant,
     /// Latest connectivity snapshot revision published by this Server process,
     /// used by local delivery heartbeats so forward revision gaps are detected (`#1280`).
     local_connectivity_latest_revision: std::sync::atomic::AtomicU64,
@@ -3190,6 +3193,7 @@ async fn started(
         settings,
         serving: serving.clone(),
         local_connectivity_epoch: (uuid::Uuid::new_v4().as_u128() as u64) | 1,
+        local_connectivity_started_at: std::time::Instant::now(),
         local_connectivity_latest_revision: std::sync::atomic::AtomicU64::new(0),
         local_connectivity_cache: std::sync::Mutex::new(None),
         interactive_pairing,

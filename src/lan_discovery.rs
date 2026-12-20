@@ -2556,6 +2556,7 @@ impl LiveLanDiscovery {
                             // Interface IP set changed while listener stayed open:
                             // rotate per-interface ads and reconcile browser interfaces
                             // while preserving unaffected surviving interfaces (#1286).
+                            controller_bg.invalidate_incoming_measurements();
                             advertiser_bg.on_network_change().await;
                             browser_bg.reconcile_interfaces().await;
                             if controller_bg.redeemer().has_discovery_eligible_remotes() {
@@ -2614,6 +2615,7 @@ impl LiveLanDiscovery {
                             // System resumed from sleep/hibernate: rotate
                             // advertisements and evict cached LAN candidates +
                             // restart browsing on a fresh generation (ADR-0120).
+                            controller_bg.invalidate_incoming_measurements();
                             advertiser_bg.on_wake().await;
                             browser_bg.on_wake().await;
                             if controller_bg.redeemer().has_discovery_eligible_remotes() {
@@ -2640,6 +2642,7 @@ impl LiveLanDiscovery {
                                 // Independent of serving listener / DirectAddressMonitor:
                                 // reconcile per-interface changes so unaffected surviving
                                 // interfaces preserve their group & generation (#1286).
+                                controller_bg.invalidate_incoming_measurements();
                                 browser_bg.reconcile_interfaces().await;
                                 if last_listener.is_some() {
                                     advertiser_bg.on_network_change().await;

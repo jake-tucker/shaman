@@ -830,6 +830,25 @@ impl Connection {
         self.0.lock_without_waking("path_stats").path_stats(path_id)
     }
 
+    /// Resets displayable RTT sample state and the rolling 30-second sending
+    /// loss window for `path_id` (e.g. on relay carrier change; `#1252`, `#1282`).
+    pub fn reset_path_measurements(&self, path_id: PathId) {
+        self.0
+            .lock_without_waking("reset_path_measurements")
+            .inner
+            .reset_path_measurements(path_id);
+    }
+
+    /// Resets displayable RTT sample state and the rolling 30-second sending
+    /// loss window across all active paths (e.g. on system wake or network
+    /// roam; `#1252`, `#1282`).
+    pub fn reset_all_path_measurements(&self) {
+        self.0
+            .lock_without_waking("reset_all_path_measurements")
+            .inner
+            .reset_all_path_measurements();
+    }
+
     /// Current state of the congestion control algorithm, for debugging purposes
     pub fn congestion_state(&self, path_id: PathId) -> Option<Box<dyn Controller>> {
         self.0

@@ -930,6 +930,16 @@ impl PathLossWindow {
     pub(super) fn latest_time(&self) -> Option<Instant> {
         self.latest
     }
+
+    /// Resets the rolling loss window cleanly (e.g. on wake, roam, or relay
+    /// carrier change) so pre-change sends and late losses from before the
+    /// reset are never mixed into post-change loss percentages (`#1252`,
+    /// `#1282`).
+    pub(super) fn reset(&mut self) {
+        self.origin = None;
+        self.latest = None;
+        self.buckets.clear();
+    }
 }
 
 /// RTT estimation for a particular network path
@@ -1023,10 +1033,16 @@ impl RttEstimator {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
     }
 
-    /// Records an RTT sample.
-    pub(crate) fn update(&mut self, now: Instant, ack_delay: Duration, rtt: Duration) {
-        self.latest = rtt;
+    /// Records an RTT sample along with its monotonic sample timestamp (`#1252`,
+    /// `#1282`).
+    pub(crate) fn update_at(&mut self, now: Instant, ack_delay: Duration, rtt: Duration) {
         self.last_sample_at = Some(now);
+        self.update(ack_delay, rtt);
+    }
+
+    /// Records an RTT sample.
+    pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
+        self.latest = rtt;
         // https://www.rfc-editor.org/rfc/rfc9002.html#section-5.2-3:
         // min_rtt does not adjust for ack_delay to avoid underestimating.
         self.min = cmp::min(self.min, self.latest);
@@ -1543,7 +1559,7 @@ mod tests {
         assert_eq!(rtt.last_sample_at(), None);
 
         let t1 = Instant::now();
-        rtt.update(t1, Duration::ZERO, Duration::from_millis(24));
+        rtt.update_at(t1, Duration::ZERO, Duration::from_millis(24));
         assert_eq!(rtt.measured_smoothed(), Some(Duration::from_millis(24)));
         assert_eq!(rtt.last_sample_at(), Some(t1));
 
@@ -1587,5 +1603,14 @@ mod tests {
         let t31 = t0 + Duration::from_secs(31);
         win.record_loss(t0, t31);
         assert_eq!(win.snapshot(t31), (5, 0));
+
+        // Resetting the window (wake, roam, or relay carrier change) clears prior counts and
+        // ignores late losses for pre-reset sends even after post-reset sends arrive.
+        let t32 = t0 + Duration::from_secs(32);
+        win.reset();
+        assert_eq!(win.snapshot(t32), (0, 0));
+        win.record_send(t32);
+        win.record_loss(t29, t32);
+        assert_eq!(win.snapshot(t32), (1, 0));
     }
 }

@@ -957,11 +957,11 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .into_parts();
         {
             let perf_paths = paths.clone();
-            activity
-                ._activity
-                .attach_perf_reader(Arc::new(move |route_id| {
-                    perf_paths.path_performance(route_id)
-                }));
+            let reset_paths = paths.clone();
+            activity._activity.attach_perf_reader(
+                Arc::new(move |route_id| perf_paths.path_performance(route_id)),
+                Arc::new(move || reset_paths.reset_all_path_measurements()),
+            );
         }
         let direct = self.listener_cut.lock().unwrap().clone();
         let router = router.layer(axum::Extension(paths.clone()));
@@ -2181,6 +2181,12 @@ impl ServingController {
 
     pub(crate) fn live_incoming_connections(&self) -> Vec<crate::protocol::LiveConnectionRecord> {
         self.peers.live_connections()
+    }
+
+    /// Withdraws current measurements across live incoming connections on
+    /// system wake or network roam (`#1252`, `#1282`).
+    pub(crate) fn invalidate_incoming_measurements(&self) {
+        self.peers.invalidate_measurements();
     }
 
     pub(crate) fn incoming_connectivity_changes(&self) -> watch::Receiver<u64> {

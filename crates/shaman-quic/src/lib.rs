@@ -135,7 +135,7 @@ mod performance_tests {
             }
         );
 
-        // Sending an on-path PATH_CHALLENGE probe must NOT inflate eligible_sent_packets_30s.
+        // Sending an on-path PATH_CHALLENGE probe + PING must NOT inflate eligible_sent_packets_30s.
         let before_eligible = stats.eligible_sent_packets_30s;
         let before_tx_bytes = stats.udp_tx.bytes;
         let path0 = pair
@@ -144,19 +144,38 @@ mod performance_tests {
             .expect("primary path handle");
         let _ = path0.probe();
         let _ = path0.ping();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let after_probe = pair
-            .client_conn
-            .path_stats(noq::PathId::ZERO)
-            .expect("primary path stats after probe");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let after_probe = loop {
+            let current = pair
+                .client_conn
+                .path_stats(noq::PathId::ZERO)
+                .expect("primary path stats after probe");
+            if current.udp_tx.bytes > before_tx_bytes || tokio::time::Instant::now() >= deadline {
+                break current;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
         assert!(
             after_probe.udp_tx.bytes > before_tx_bytes,
-            "PATH_CHALLENGE probe should transmit UDP bytes"
+            "PATH_CHALLENGE/PING probe should transmit UDP bytes"
         );
         assert_eq!(
             after_probe.eligible_sent_packets_30s, before_eligible,
-            "PATH_CHALLENGE probe must be excluded from eligible loss window count"
+            "PATH_CHALLENGE/PING probes must be excluded from eligible loss window count"
         );
+
+        // Resetting path measurements (e.g. wake, roam, or relay carrier change) must withdraw
+        // smoothed_rtt/rtt_sample_at and restart the rolling 30 s loss window cleanly.
+        pair.client_conn.reset_path_measurements(noq::PathId::ZERO);
+        let after_reset = pair
+            .client_conn
+            .path_stats(noq::PathId::ZERO)
+            .expect("primary path stats after reset");
+        assert_eq!(after_reset.smoothed_rtt, None);
+        assert_eq!(after_reset.rtt_sample_at, None);
+        assert_eq!(after_reset.eligible_sent_packets_30s, 0);
+        assert_eq!(after_reset.eligible_lost_packets_30s, 0);
 
         pair.client_conn.close(0u32.into(), b"done");
         pair.server_conn.close(0u32.into(), b"done");
