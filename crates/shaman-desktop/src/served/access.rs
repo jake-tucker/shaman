@@ -365,16 +365,49 @@ fn terminal_and_window_trade_offline_remote_edits() {
         .unwrap();
     let mut terminal = Application::default();
     let (mut window, _holder) = on_its_landing(&local);
-    window.until("remote listed", |rt| {
-        rt.state.model.remotes().named("studio").map(|_| ())
+    let pin = window.until("remote listed", |rt| {
+        let model = &rt.state.model;
+        model
+            .remotes()
+            .named("studio")
+            .filter(|_| model.access_reading().ready)
+            .map(|r| r.fingerprint.clone())
     });
-    window.rt.update(|w, _| {
-        let remote = w.model.remotes().named("studio").unwrap().clone();
-        w.model.remote_editor().open(&remote);
-        w.model.remote_editor().draft.as_mut().unwrap().name = "desk".into();
-        assert!(w.model.save_remote());
-        w.model.remote_editor().close();
-        w.reply(Vec::new());
+    press(&mut window.rt, crate::settings::GEAR_BUTTON_KEY);
+    window
+        .rt
+        .update(|w, _| w.settings.group = SettingGroup::RemoteAccess);
+    let manage = peers::part_key(&pin, "manage");
+    let click = |window: &mut Served, key: &str| {
+        window.until("control appears", |rt| find(rt, key));
+        let target = key.to_owned();
+        window.rt.update(move |_, tx| {
+            tx.scroll_into_view_in(crate::settings::SETTINGS_LIST_KEY, target)
+        });
+        for _ in 0..40 {
+            window.pump();
+        }
+        press(&mut window.rt, key);
+    };
+    click(&mut window, &manage);
+    click(&mut window, &format!("remote-edit-{pin}-studio-open"));
+    window.until("name focused", |rt| {
+        rt.state.settings.remote_name.focused.then_some(())
+    });
+    for key in std::iter::once(Key::End)
+        .chain("studio".chars().map(|_| Key::Backspace))
+        .chain("desk".chars().map(|ch| Key::Text(ch.to_string())))
+    {
+        window.rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        window.pump();
+    }
+    assert_eq!(window.rt.state.settings.remote_name.text, "desk");
+    click(&mut window, "remote-edit-save");
+    window.until("saved and returned to the same machine", |rt| {
+        find(rt, &manage).filter(|e| e.focused && rt.state.model.remotes().named("desk").is_some())
     });
     let mut follow = |terminal: &mut Application, name: &str| {
         tokio.block_on(async {
@@ -407,22 +440,39 @@ fn terminal_and_window_trade_offline_remote_edits() {
         &mut terminal,
         CommandId::InvokeSemantic(SemanticCommandId::ConnectNext),
     );
-    invoke(&mut terminal, CommandId::EditRemote);
-    invoke(&mut terminal, CommandId::RemoteEditInsert(" two".into()));
-    invoke(&mut terminal, CommandId::RemoteEditCycle(true));
-    invoke(&mut terminal, CommandId::RemoteEditSave);
+    invoke(
+        &mut terminal,
+        CommandId::InvokeSemantic(SemanticCommandId::ConnectEditRemote),
+    );
+    invoke(
+        &mut terminal,
+        CommandId::InvokeSemanticText(SemanticCommandId::RemoteEditInsert, " two".into()),
+    );
+    invoke(
+        &mut terminal,
+        CommandId::InvokeSemantic(SemanticCommandId::RemoteEditNextIcon),
+    );
+    invoke(
+        &mut terminal,
+        CommandId::InvokeSemantic(SemanticCommandId::RemoteEditSave),
+    );
     let edit = terminal.take_remote_edit().unwrap();
     assert_eq!(edit.name, "desk two");
     let id = edit.id;
-    let admin = local.user.administration();
-    let _lost = tokio
-        .block_on(admin.remote_edit(shaman_protocol::RemoteEditRequest::Apply(edit)))
-        .unwrap();
-    assert_eq!(
-        tokio
-            .block_on(admin.remote_edit(shaman_protocol::RemoteEditRequest::Lookup(id)))
-            .unwrap(),
-        Some(Ok(()))
+    let event = tokio.block_on(lose_apply_reply(&local, edit));
+    let shaman_client_runtime::RuntimeEvent::RemoteEdit(answer) = event else {
+        panic!("remote edit answer")
+    };
+    assert_eq!(answer, (id, Ok(())));
+    terminal.finish_remote_edit(answer);
+    assert!(!terminal.client_model().access_reading().editor.busy());
+    assert!(
+        terminal
+            .client_model()
+            .access_reading()
+            .editor
+            .draft()
+            .is_none()
     );
     follow(&mut terminal, "desk two");
     window.until("terminal edit received", |rt| {
@@ -433,4 +483,63 @@ fn terminal_and_window_trade_offline_remote_edits() {
             .and_then(|r| r.icon.clone())
     });
     window.close();
+}
+
+/// Forward both requests to the real server, breaking the HTTP response body
+/// only after the first commit. A second apply must fail this test even if the
+/// server deduplicates it.
+async fn lose_apply_reply(
+    local: &TestServer,
+    edit: shaman_protocol::RemoteEdit,
+) -> shaman_client_runtime::RuntimeEvent {
+    use axum::{
+        Json, Router,
+        body::{Body, Bytes},
+        response::IntoResponse,
+        routing::post,
+    };
+    use shaman_protocol::RemoteEditRequest;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut descriptor = local.server.descriptor().clone();
+    descriptor.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut seen) = tokio_mpsc::unbounded_channel();
+    let real = local.user.administration();
+    let router = Router::new().route(
+        "/v1/pairing/remote-edit",
+        post(move |Json(request): Json<RemoteEditRequest>| {
+            let real = real.clone();
+            let tx = tx.clone();
+            async move {
+                let apply = matches!(request, RemoteEditRequest::Apply(_));
+                tx.send(request.clone()).unwrap();
+                let receipt = real.remote_edit(request).await.unwrap();
+                if apply {
+                    let broken = futures_util::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("lost edit reply"))
+                    });
+                    Body::from_stream(broken).into_response()
+                } else {
+                    Json(receipt).into_response()
+                }
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let admin = shaman_managed_client::Administration::new(
+        shaman::managed_client::loopback_http_client(),
+        tokio::sync::watch::channel(descriptor).1,
+    );
+    let answer = tokio::time::timeout(
+        PROGRESS_DEADLINE,
+        shaman_client_runtime::access::edit_remote(&admin, edit.clone()),
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert!(matches!(seen.try_recv(),Ok(RemoteEditRequest::Apply(actual)) if actual==edit));
+    assert!(matches!(seen.try_recv(),Ok(RemoteEditRequest::Lookup(id)) if id==edit.id));
+    assert!(seen.try_recv().is_err());
+    answer
 }

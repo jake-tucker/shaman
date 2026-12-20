@@ -4915,12 +4915,6 @@ pub enum ApplicationEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandId {
-    EditRemote,
-    RemoteEditInsert(String),
-    RemoteEditDelete,
-    RemoteEditCycle(bool),
-    RemoteEditSave,
-    RemoteEditCancel,
     Palette(PaletteInput),
     QuestionnaireInsert(String),
     QuestionnaireDelete,
@@ -5587,6 +5581,11 @@ impl Application {
         &self.state.model
     }
 
+    pub fn finish_remote_edit(&mut self, answer: shaman_client_model::remote_edit::Answer) {
+        if let Some(error) = self.state.model.remote_editor().finish(answer) {
+            self.state.model.say(error);
+        }
+    }
     pub fn take_remote_edit(&mut self) -> Option<crate::protocol::RemoteEdit> {
         self.state.model.remote_editor().take()
     }
@@ -7669,39 +7668,6 @@ impl Application {
                 self.invoke_semantic(SemanticCommandId::TextSelectionClear)?;
                 Ok(transition)
             }
-            CommandId::EditRemote => {
-                if let Some(super::pair_back::PickerRow::Remote(remote)) =
-                    self.state.connect_overlay.selected_row()
-                {
-                    self.state.model.remote_editor().open(remote);
-                }
-                Ok(ApplicationTransition::Continue)
-            }
-            CommandId::RemoteEditCancel => {
-                self.state.model.remote_editor().close();
-                Ok(ApplicationTransition::Continue)
-            }
-            CommandId::RemoteEditSave => {
-                self.state.model.save_remote();
-                Ok(ApplicationTransition::Continue)
-            }
-            CommandId::RemoteEditCycle(forward) => {
-                self.state.model.remote_editor().cycle(forward);
-                Ok(ApplicationTransition::Continue)
-            }
-            CommandId::RemoteEditInsert(_) | CommandId::RemoteEditDelete => {
-                let editor = self.state.model.remote_editor();
-                if !editor.busy()
-                    && let Some(edit) = &mut editor.draft
-                {
-                    if let CommandId::RemoteEditInsert(text) = command {
-                        edit.name.push_str(&text);
-                    } else {
-                        edit.name.pop();
-                    }
-                }
-                Ok(ApplicationTransition::Continue)
-            }
             CommandId::Palette(input) => self.handle_palette(input),
             CommandId::QuestionnaireInsert(text) => {
                 if let Some(questionnaire) = self.state.open_questionnaire().cloned() {
@@ -8760,7 +8726,7 @@ impl Application {
                     self.choose_icon()
                 }
                 None => {
-                    self.state.icon_picker.close();
+                    self.close_icon_picker();
                     ApplicationTransition::Continue
                 }
             });
@@ -11211,6 +11177,23 @@ impl Application {
     /// whatever lists Everywhere; nothing is said of either.
     fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
         let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
+        if matches!(
+            self.state.icon_picker.target(),
+            Some(IconPickerTarget::Remote(_))
+        ) && self.state.model.access_reading().editor.draft().is_none()
+        {
+            if let Some(notice) = self
+                .state
+                .model
+                .access_reading()
+                .editor
+                .notice()
+                .map(str::to_owned)
+            {
+                self.state.model.say(notice);
+            }
+            self.close_icon_picker();
+        }
 
         self.state.know_remote_icons(&remotes);
         let changed = applied.remotes.unwrap_or_default();
@@ -11943,6 +11926,9 @@ impl Application {
                 command,
                 SemanticCommandId::ServeOpen
                     | SemanticCommandId::ConnectOpen
+                    | SemanticCommandId::ConnectEditRemote
+                    | SemanticCommandId::RemoteIconChoose
+                    | SemanticCommandId::RemoteEditSave
                     | SemanticCommandId::PairOpen
                     | SemanticCommandId::RelayOpen
             )
@@ -12437,6 +12423,40 @@ impl Application {
                     },
                 ))
             }
+            SemanticCommandId::ConnectEditRemote => {
+                if let Some(super::pair_back::PickerRow::Remote(remote)) =
+                    self.state.connect_overlay.selected_row()
+                {
+                    self.state.model.remote_editor().open(remote);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::RemoteEditInsert
+            | SemanticCommandId::RemoteEditDelete
+            | SemanticCommandId::RemoteEditPreviousIcon
+            | SemanticCommandId::RemoteEditNextIcon
+            | SemanticCommandId::RemoteEditSave
+            | SemanticCommandId::RemoteEditCancel => {
+                let model = &mut self.state.model;
+                match command {
+                    SemanticCommandId::RemoteEditInsert => {
+                        if let SemanticSubject::Text(text) = invocation.subject {
+                            model.remote_editor().insert(&text);
+                        }
+                    }
+                    SemanticCommandId::RemoteEditDelete => model.remote_editor().delete_backward(),
+                    SemanticCommandId::RemoteEditNextIcon
+                    | SemanticCommandId::RemoteEditPreviousIcon => model
+                        .remote_editor()
+                        .cycle_icon(command == SemanticCommandId::RemoteEditNextIcon),
+                    SemanticCommandId::RemoteEditSave => {
+                        model.save_remote();
+                    }
+                    SemanticCommandId::RemoteEditCancel => model.remote_editor().close(),
+                    _ => unreachable!(),
+                }
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::ConnectRemoveRemote => {
                 Ok(self.state.connect_overlay.remove_remote().map_or(
                     ApplicationTransition::Continue,
@@ -12475,6 +12495,7 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ConnectClose => {
+                self.state.model.remote_editor().close();
                 if let Some(live_owner) = self.state.connect_overlay.leave_interactive() {
                     return Ok(
                         live_owner.map_or(ApplicationTransition::Continue, |owner_id| {
@@ -14779,6 +14800,16 @@ impl Application {
         })
     }
 
+    fn close_icon_picker(&mut self) {
+        if matches!(
+            self.state.icon_picker.target(),
+            Some(IconPickerTarget::Remote(_))
+        ) {
+            self.state.model.remote_editor().close();
+        }
+        self.state.icon_picker.close();
+    }
+
     /// Handles the Icon Picker commands routed here. Guarded by `is_open`
     /// even though every route that reaches these commands already scopes
     /// them to the picker being open — `command_for_icon_picker_event` binds
@@ -14806,15 +14837,7 @@ impl Application {
                 }
             }
             SemanticCommandId::IconPickerSearchDelete => self.state.icon_picker.delete_backward(),
-            SemanticCommandId::IconPickerClose => {
-                if matches!(
-                    self.state.icon_picker.target(),
-                    Some(IconPickerTarget::Remote(_))
-                ) {
-                    self.state.model.remote_editor().close();
-                }
-                self.state.icon_picker.close();
-            }
+            SemanticCommandId::IconPickerClose => self.close_icon_picker(),
             SemanticCommandId::IconPickerChoose => return self.choose_icon(),
             _ => {}
         }
@@ -14860,16 +14883,16 @@ impl Application {
                 icon,
             },
             IconPickerTarget::Remote(_) => {
-                if let Some(edit) = &mut self.state.model.remote_editor().draft {
-                    edit.icon = Some(icon);
+                if self.state.model.remote_editor().draft().is_some() {
+                    self.state.model.remote_editor().choose_icon(icon);
                     if !self.state.model.save_remote() {
                         let error = self
                             .state
                             .model
                             .access_reading()
                             .editor
-                            .error
-                            .clone()
+                            .error()
+                            .map(str::to_owned)
                             .unwrap_or_default();
                         self.state.model.remote_editor().close();
                         return self.state.refuse(&error);
@@ -15543,26 +15566,42 @@ impl Application {
             return super::keymap::command_for_blocking_overlay_event(event);
         }
         if self.state.connect_overlay.is_open()
-            && self.state.model.access_reading().editor.draft.is_some()
+            && self.state.model.access_reading().editor.draft().is_some()
         {
             return match event {
                 InputEvent::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                    KeyCode::Esc => Some(CommandId::RemoteEditCancel),
-                    KeyCode::Enter => Some(CommandId::RemoteEditSave),
-                    KeyCode::Left | KeyCode::Right => {
-                        Some(CommandId::RemoteEditCycle(key.code == KeyCode::Right))
+                    KeyCode::Esc => Some(CommandId::InvokeSemantic(
+                        SemanticCommandId::RemoteEditCancel,
+                    )),
+                    KeyCode::Enter => {
+                        Some(CommandId::InvokeSemantic(SemanticCommandId::RemoteEditSave))
                     }
-                    KeyCode::Backspace => Some(CommandId::RemoteEditDelete),
+                    KeyCode::Left | KeyCode::Right => {
+                        Some(CommandId::InvokeSemantic(if key.code == KeyCode::Right {
+                            SemanticCommandId::RemoteEditNextIcon
+                        } else {
+                            SemanticCommandId::RemoteEditPreviousIcon
+                        }))
+                    }
+                    KeyCode::Backspace => Some(CommandId::InvokeSemantic(
+                        SemanticCommandId::RemoteEditDelete,
+                    )),
                     KeyCode::Char(ch)
                         if !key
                             .modifiers
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                     {
-                        Some(CommandId::RemoteEditInsert(ch.to_string()))
+                        Some(CommandId::InvokeSemanticText(
+                            SemanticCommandId::RemoteEditInsert,
+                            ch.to_string(),
+                        ))
                     }
                     _ => None,
                 },
-                InputEvent::Paste(text) => Some(CommandId::RemoteEditInsert(text)),
+                InputEvent::Paste(text) => Some(CommandId::InvokeSemanticText(
+                    SemanticCommandId::RemoteEditInsert,
+                    text,
+                )),
                 _ => None,
             };
         }

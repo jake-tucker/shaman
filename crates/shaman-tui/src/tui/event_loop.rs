@@ -1660,9 +1660,7 @@ impl RunLoop {
                 self.apply(ApplicationEvent::Update(answer), asks)?;
             }
             RuntimeEvent::RemoteEdit(answer) => {
-                if let Some(error) = self.application.state.model.remote_editor().finish(answer) {
-                    self.application.state.model.say(error);
-                }
+                self.application.finish_remote_edit(answer);
                 self.needs_redraw = true;
             }
             RuntimeEvent::RelayEntries(answer) => {

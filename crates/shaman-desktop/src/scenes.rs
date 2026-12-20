@@ -2050,7 +2050,7 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("settings-remote-saving", |w| {
         access::pose_edit(w, false);
-        w.model.remote_editor().cycle(true);
+        w.model.remote_editor().cycle_icon(true);
         w.model.save_remote();
     }),
     ("settings-remote-icons", |w| {

@@ -2592,10 +2592,17 @@ fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == RuneKey::Enter && bare(ev.mods) {
         let focused = tx.focused();
+        if tx.focus_within("remote-edit-name") {
+            if !tx.key_repeat() {
+                window.save_remote_edit(tx);
+            }
+            return true;
+        }
         let allow_return = tx.focus_within(SETTINGS_RAIL_KEY)
             || (is_master_detail(window.settings.group) && focused != Some(SETTINGS_CLOSE_KEY))
             || focused.is_some_and(|key| {
                 key.starts_with(ROW_COPY_KEY_PREFIX)
+                    || key.starts_with("remote-edit-")
                     || key.starts_with(peers::KEY_PREFIX)
                     || key.starts_with(identity::KEY_PREFIX)
                     || key.starts_with(ROW_NUMERIC_INPUT_PREFIX)

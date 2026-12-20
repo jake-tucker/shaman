@@ -233,6 +233,13 @@ impl Window {
         self.model.note_new_instance_asked();
     }
 
+    fn remote_edit_ask(&mut self) -> Option<Ask> {
+        self.model
+            .remote_editor()
+            .take()
+            .map(|edit| Ask::Runtime(shaman_client_runtime::RuntimeRequest::RemoteEdit(edit)))
+    }
+
     /// Hands the run what the reader's act asks, at once, as the act is applied. With no run, there is no Server to
     /// ask anything of, and nothing is.
     pub(crate) fn reply(&mut self, mut asks: Vec<Ask>) {
@@ -243,9 +250,7 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
-        asks.extend(self.model.remote_editor().take().map(|edit| {
-            crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RemoteEdit(edit))
-        }));
+        asks.extend(self.remote_edit_ask());
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
         asks.extend(self.work_asks());
@@ -290,9 +295,7 @@ impl Window {
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
-        asks.extend(self.model.remote_editor().take().map(|edit| {
-            crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RemoteEdit(edit))
-        }));
+        asks.extend(self.remote_edit_ask());
         asks.extend(self.forge_asks());
         // Before the issues', which carry the statuses of the pull requests it shows.
         asks.extend(self.work_asks());
@@ -573,13 +576,7 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::RemoteEdit(answer) => {
-                if let Some(error) = self.model.remote_editor().finish(answer) {
-                    self.model.say(error);
-                }
-                if self.model.access_reading().editor.error.is_some() {
-                    self.settings.remote_name.focused = true;
-                    tx.focus_when_shown("remote-edit-name", true);
-                }
+                self.remote_edit_answer(answer, tx);
                 return Vec::new();
             }
             RuntimeEvent::RelayEntries(answer) => {

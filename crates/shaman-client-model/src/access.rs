@@ -122,6 +122,7 @@ pub struct AccessFlow {
     pub editor: crate::remote_edit::Editor,
     pub entries: crate::relays::Entries,
     pub ready: bool,
+    run: Option<uuid::Uuid>,
     peers_received: bool,
     remotes_received: bool,
 }
@@ -136,8 +137,17 @@ impl AccessFlow {
             | ManagedEvent::ServerShutdown(_)
             | ManagedEvent::Fatal(_)
             | ManagedEvent::Connected(_) => {
+                if let ManagedEvent::Connected(health) = event {
+                    if self.run.is_some_and(|run| run != health.instance_id) {
+                        self.editor = Default::default();
+                    }
+                    self.run = Some(health.instance_id);
+                }
+                self.editor.close();
                 self.entries.reset();
                 *self = Self {
+                    run: self.run,
+                    editor: std::mem::take(&mut self.editor),
                     entries: std::mem::take(&mut self.entries),
                     ..Self::default()
                 };

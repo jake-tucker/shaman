@@ -112,6 +112,12 @@ pub(super) fn pose_peers(window: &mut Window) {
 
 pub(super) fn pose_edit(window: &mut Window, invalid: bool) {
     pose_peers(window);
+    let _ = window
+        .model
+        .apply(shaman_client_model::entrance::ClientEvent::Lifecycle {
+            event: Box::new(fixtures::identity_standing()),
+            moment: std::time::Instant::now(),
+        });
     window.settings.peers.preview_machines = false;
     window.settings.peers.preview_editor = true;
     let remote = window.model.remotes().listed()[0].clone();
@@ -120,7 +126,7 @@ pub(super) fn pose_edit(window: &mut Window, invalid: bool) {
     let name = if invalid { "Everywhere" } else { "studio" };
     window.settings.remote_name = rune::TextEdit::new(name);
     if invalid {
-        window.model.remote_editor().draft.as_mut().unwrap().name = name.into();
+        window.model.remote_editor().set_name(name);
         window.model.save_remote();
     }
 }

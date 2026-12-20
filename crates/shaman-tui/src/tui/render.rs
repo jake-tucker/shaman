@@ -764,7 +764,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         main.height.saturating_sub(2).min(22),
     );
     let editor = &state.model.access_reading().editor;
-    if let Some(edit) = &editor.draft {
+    if let Some(edit) = editor.draft() {
         let lines = vec![
             Line::raw(format!("Local name: {}▏", edit.name)),
             Line::raw(format!(
@@ -772,7 +772,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 edit.icon.as_deref().unwrap_or("Default")
             )),
             Line::styled(
-                editor.error.clone().unwrap_or_default(),
+                editor.error().unwrap_or_default().to_owned(),
                 theme.feedback.warning,
             ),
             Line::raw(if editor.busy() {
@@ -1330,7 +1330,11 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         "Paired remotes",
         theme.text.primary.add_modifier(Modifier::BOLD),
     )];
-    let note_rows = usize::from(overlay.picker_note().is_some());
+    let note = editor
+        .notice()
+        .map(|text| (text, true))
+        .or_else(|| overlay.picker_note());
+    let note_rows = usize::from(note.is_some());
     // Why the selected Remote cannot be reached, where it says more than its
     // row has room for, is laid out first, wrapped whole, so the list is given
     // only the Rows it and the keys beneath leave it.
@@ -1653,7 +1657,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     lines.extend(through);
     lines.extend(offer_detail);
     lines.extend(remote_identity_detail);
-    if let Some((note, failed)) = overlay.picker_note() {
+    if let Some((note, failed)) = note {
         lines.push(Line::styled(
             note.to_owned(),
             if failed {

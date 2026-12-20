@@ -436,17 +436,7 @@ pub(crate) fn access_snapshot(rt: &mut Runtime<Window>) {
     for event in [
         ManagedEvent::Peers(vec![]),
         ManagedEvent::Remotes(vec![]),
-        ManagedEvent::IdentityStanding(shaman_protocol::IdentityStanding {
-            backing: shaman_protocol::IdentityBacking::None,
-            allow_software: None,
-            release_build: false,
-            blast_radius: Default::default(),
-            startup_serving_blocked: None,
-            runtime_permanent_failure: None,
-            record: None,
-            upgrade_offer: None,
-            software_consent: None,
-        }),
+        crate::fixtures::identity_standing(),
     ] {
         land(rt, server(event));
     }

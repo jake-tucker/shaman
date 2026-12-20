@@ -355,6 +355,35 @@ fn the_remotes_icon_in_the_session_header_chooses_the_remotes_icon() {
     assert!(!header.contains(MONITOR), "{header}");
 }
 
+#[test]
+fn pressing_outside_a_remote_icon_picker_drops_its_review() {
+    let workspace = workspace_dir();
+    let mut application = remote_session(workspace.path());
+    let mut remote = super::support::remote_granting("studio", None);
+    remote.fingerprint = "studio-fingerprint".into();
+    super::support::deliver_remotes(&mut application, vec![remote]);
+    let cell = highest_cell(&application, &MONITOR.to_string());
+    press_at(&mut application, cell);
+    assert!(
+        application
+            .client_model()
+            .access_reading()
+            .editor
+            .draft()
+            .is_some()
+    );
+    press_at(&mut application, (0, 0));
+    assert!(!picker_is_drawn(&application));
+    assert!(
+        application
+            .client_model()
+            .access_reading()
+            .editor
+            .draft()
+            .is_none()
+    );
+}
+
 /// The Icons the Server keeps for its Remotes are drawn from its listing.
 #[test]
 fn a_listing_of_the_remotes_says_which_icon_each_is_drawn_beside() {

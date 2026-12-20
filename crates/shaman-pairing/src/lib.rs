@@ -1544,23 +1544,14 @@ pub async fn small_answer<T: DeserializeOwned>(
 /// that names every Server at once wherever an Origin is named, so a Remote
 /// by that name, named back as its Origin, would name every Server instead.
 pub fn validate_remote_name(name: &str) -> std::result::Result<(), PairingFailure> {
-    if name.trim().is_empty() || name != name.trim() {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidRemoteName,
-            "A remote's name must contain non-whitespace characters without outer whitespace",
-        ));
-    }
-    if crate::protocol::names_everywhere(name) {
-        return Err(PairingFailure::new(
-            SessionErrorCode::InvalidRemoteName,
-            format!(
-                "`{}` names every server at once, so no remote may be named so; choose another \
-                 name",
-                crate::protocol::EVERYWHERE
-            ),
-        ));
-    }
-    Ok(())
+    use crate::protocol::RemoteNameError;
+    crate::protocol::validate_remote_name(name).map_err(|error|{
+ let message=match error{
+ RemoteNameError::Blank|RemoteNameError::OuterWhitespace=>"A remote's name must contain non-whitespace characters without outer whitespace".to_owned(),
+ RemoteNameError::Reserved=>format!("`{}` names every server at once, so no remote may be named so; choose another name",crate::protocol::EVERYWHERE)
+ };
+ PairingFailure::new(SessionErrorCode::InvalidRemoteName,message)
+ })
 }
 
 pub fn internal_pairing_failure(_error: anyhow::Error) -> PairingFailure {

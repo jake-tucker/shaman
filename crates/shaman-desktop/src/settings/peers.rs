@@ -290,6 +290,10 @@ impl Window {
         if self.settings.group != shaman_protocol::settings::SettingGroup::RemoteAccess {
             return false;
         }
+        if self.model.access_reading().editor.draft().is_some() {
+            self.cancel_remote_edit(tx);
+            return true;
+        }
         if self.cancel_peer_edit(tx) {
             return true;
         }
@@ -320,14 +324,7 @@ impl Window {
         }
         view.opened_here.retain(|opened| opened != pin);
 
-        if self
-            .model
-            .access_reading()
-            .editor
-            .draft
-            .as_ref()
-            .is_some_and(|e| e.fingerprint == pin)
-        {
+        if self.model.access_reading().editor.editing(pin) {
             self.model.remote_editor().close();
         }
         // Closing one machine abandons only its private drafts. An accepted
@@ -658,6 +655,17 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
             tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, SECTION_KEY);
         });
     }
+    if let Some(message) = window.model.access_reading().editor.notice() {
+        list = list.child(
+            text(message.to_owned())
+                .key("remote-edit-notice")
+                .role("status")
+                .label(message.to_owned())
+                .font(kit.ty.small)
+                .color(c.text_base)
+                .wrap(),
+        );
+    }
     if machines.is_empty() {
         return list.child(
             text(NONE_PAIRED)
@@ -674,6 +682,63 @@ pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     list
 }
 
+impl Window {
+    pub(super) fn save_remote_edit(&mut self, tx: &mut Tx) {
+        if !self.model.access_reading().ready || self.model.access_reading().editor.busy() {
+            return;
+        }
+        self.model
+            .remote_editor()
+            .set_name(&self.settings.remote_name.text);
+        if self.model.save_remote() {
+            self.reply(Vec::new());
+        } else {
+            self.settings.remote_name.focused = true;
+            tx.focus_when_shown("remote-edit-name", true);
+        }
+    }
+    pub(super) fn cancel_remote_edit(&mut self, tx: &mut Tx) {
+        if let Some(remote) = self
+            .model
+            .access_reading()
+            .editor
+            .row(self.model.remotes().listed())
+        {
+            let key = if self.model.access_reading().editor.busy() {
+                part_key(&remote.fingerprint, "manage")
+            } else {
+                format!("remote-edit-{}-{}-open", remote.fingerprint, remote.name)
+            };
+            tx.focus_when_shown(key, true);
+        }
+        self.model.remote_editor().close();
+        self.settings.remote_name = rune::TextEdit::new("");
+        self.settings.remote_icon_query = rune::TextEdit::new("");
+    }
+    pub(crate) fn remote_edit_answer(
+        &mut self,
+        answer: shaman_client_model::remote_edit::Answer,
+        tx: &mut Tx,
+    ) {
+        let editor = &self.model.access_reading().editor;
+        if !editor.accepts(answer.0) {
+            return;
+        }
+        if answer.1.is_ok()
+            && let Some(edit) = editor.draft()
+        {
+            tx.focus_when_shown(part_key(&edit.fingerprint, "manage"), true);
+        }
+        if let Some(error) = self.model.remote_editor().finish(answer) {
+            self.model.say(error);
+        }
+        if self.model.access_reading().editor.error().is_some() {
+            self.settings.remote_name.focused = true;
+            tx.focus_when_shown("remote-edit-name", true);
+        }
+    }
+}
+
 fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit) -> El {
     let editor = &window.model.access_reading().editor;
     let key = format!("remote-edit-{}-{}", remote.fingerprint, remote.name);
@@ -682,22 +747,12 @@ fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit)
         .role("group")
         .label(format!("Local appearance of {}", remote.name))
         .gap(6.);
-    let Some(edit) = editor.draft.as_ref().filter(|e| {
-        e.fingerprint == remote.fingerprint
-            && (e.reviewed_name == remote.name
-                || (window.model.remotes().named(&e.reviewed_name).is_none()
-                    && window
-                        .model
-                        .remotes()
-                        .listed()
-                        .iter()
-                        .find(|r| r.fingerprint == e.fingerprint)
-                        == Some(remote)))
-    }) else {
+    let disabled = editor.busy() || !window.model.access_reading().ready;
+    let Some(edit) = editor.for_row(remote, window.model.remotes().listed()) else {
         let target = remote.clone();
-        return controls.child(
+        return controls.child(reached(
             Button::new("Edit name and icon")
-                .disabled(editor.busy())
+                .disabled(disabled)
                 .on_press(move |w: &mut Window, tx: &mut Tx| {
                     w.model.remote_editor().open(&target);
                     w.settings.remote_icon_query = rune::TextEdit::new("");
@@ -708,26 +763,26 @@ fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit)
                 .build(kit)
                 .key(format!("{key}-open"))
                 .label(format!("Edit name and icon for {}", remote.name)),
-        );
+        ));
     };
     controls = controls.child(
         rune_kit::TextInput::new(&window.settings.remote_name)
             .label("Local name")
             .placeholder("Local name")
-            .invalid(editor.error.is_some())
+            .invalid(editor.error().is_some())
             .width(None)
             .on_edit(|w: &mut Window| &mut w.settings.remote_name)
             .build(kit)
             .key("remote-edit-name"),
     );
-    if let Some(message) = &editor.error {
+    if let Some(message) = editor.error() {
         controls = controls.child(
-            text(message.clone())
+            text(message.to_owned())
                 .key("remote-edit-error")
                 .font(kit.ty.small_medium)
                 .color(theme::role(kit, StatusRole::Warning))
                 .role("alert")
-                .label(message.clone())
+                .label(message.to_owned())
                 .wrap(),
         );
     }
@@ -783,19 +838,17 @@ fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit)
                         crate::icons::glyph(entry.glyph, 18., kit.c.icon_base)
                             .key(format!("remote-edit-glyph-{name}")),
                     )
-                    .child(
+                    .child(reached(
                         Button::new(name)
-                            .disabled(editor.busy())
+                            .disabled(disabled)
                             .on_press(move |w: &mut Window| {
-                                if let Some(edit) = &mut w.model.remote_editor().draft {
-                                    edit.icon = Some(name.into());
-                                }
+                                w.model.remote_editor().choose_icon(name.into());
                                 w.settings.remote_icon_query = rune::TextEdit::new("");
                             })
                             .build(kit)
                             .key(format!("remote-edit-choose-{name}"))
                             .label(format!("Choose {name}")),
-                    ),
+                    )),
             );
         }
     } else {
@@ -803,39 +856,29 @@ fn remote_controls(window: &Window, remote: &shaman_protocol::Remote, kit: &Kit)
             (false, "Previous icon", "remote-edit-prev"),
             (true, "Next icon", "remote-edit-next"),
         ] {
-            controls = controls.child(
+            controls = controls.child(reached(
                 Button::new(label)
-                    .disabled(editor.busy())
-                    .on_press(move |w: &mut Window| w.model.remote_editor().cycle(forward))
+                    .disabled(disabled)
+                    .on_press(move |w: &mut Window| w.model.remote_editor().cycle_icon(forward))
                     .build(kit)
                     .key(key),
-            );
+            ));
         }
     }
     controls
-        .child(
+        .child(reached(
             Button::new(if editor.busy() { "Saving…" } else { "Save" })
-                .disabled(editor.busy())
-                .on_press(|w: &mut Window, tx: &mut Tx| {
-                    if let Some(edit) = &mut w.model.remote_editor().draft {
-                        edit.name.clone_from(&w.settings.remote_name.text);
-                    }
-                    if w.model.save_remote() {
-                        w.reply(Vec::new());
-                    } else {
-                        w.settings.remote_name.focused = true;
-                        tx.focus_when_shown("remote-edit-name", true);
-                    }
-                })
+                .disabled(disabled)
+                .on_press(Window::save_remote_edit)
                 .build(kit)
                 .key("remote-edit-save"),
-        )
-        .child(
+        ))
+        .child(reached(
             Button::new(if editor.busy() { "Close" } else { "Cancel" })
-                .on_press(|w: &mut Window| w.model.remote_editor().close())
+                .on_press(Window::cancel_remote_edit)
                 .build(kit)
                 .key("remote-edit-cancel"),
-        )
+        ))
 }
 
 fn machine_row(window: &Window, machine: MachineAccess<'_>, stacked: bool, kit: &Kit) -> El {

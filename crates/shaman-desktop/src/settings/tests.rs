@@ -6523,6 +6523,53 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
 }
 
 #[test]
+fn remote_editor_tracks_a_relabelled_pin_and_explains_removal() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-remote-edit");
+    settled(&mut rt);
+    rt.update(|w, _| {
+        let mut current = w.model.remotes().named("studio").unwrap().clone();
+        let mut replacement = current.clone();
+        replacement.fingerprint = "different-pin".into();
+        current.name = "desk".into();
+        fixtures::remotes(w, vec![replacement, current]);
+    });
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, "remote-edit-error"),
+        shaman_client_model::remote_edit::CHANGED
+    );
+    assert_eq!(rt.state.settings.remote_name.text, "studio");
+    rt.update(|w, _| fixtures::remotes(w, vec![]));
+    settled(&mut rt);
+    assert!(rt.state.model.access_reading().editor.draft().is_none());
+    assert!(text_of(&rt, "remote-edit-notice").contains("removed"));
+}
+
+#[test]
+fn remote_editor_escape_returns_to_the_opener_and_enter_reopens_it() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "settings-remote-edit");
+    settled(&mut rt);
+    let pin = rt
+        .state
+        .model
+        .remotes()
+        .named("studio")
+        .unwrap()
+        .fingerprint
+        .clone();
+    send_key(&mut rt, Key::Escape, BARE);
+    settled(&mut rt);
+    assert!(rt.state.settings.is_open());
+    assert!(rt.state.model.access_reading().editor.draft().is_none());
+    assert_eq!(focused(&rt), Some(format!("remote-edit-{pin}-studio-open")));
+    send_key(&mut rt, Key::Enter, BARE);
+    settled(&mut rt);
+    assert!(rt.state.model.access_reading().editor.editing(&pin));
+}
+
+#[test]
 fn remote_edit_close_keeps_pending_work() {
     let mut rt = Opening::new().open().rt;
     crate::testing::pose(&mut rt, "settings-remote-saving");
@@ -6530,7 +6577,7 @@ fn remote_edit_close_keeps_pending_work() {
     scroll_list_to(&mut rt, "remote-edit-cancel");
     press(&mut rt, "remote-edit-cancel");
     let editor = &rt.state.model.access_reading().editor;
-    assert!(editor.busy() && editor.draft.is_none());
+    assert!(editor.busy() && editor.draft().is_none());
 }
 
 #[test]
@@ -6546,8 +6593,7 @@ fn remote_icon_search_only_changes_the_private_draft() {
             .model
             .access_reading()
             .editor
-            .draft
-            .as_ref()
+            .draft()
             .unwrap()
             .icon
             .as_deref(),
