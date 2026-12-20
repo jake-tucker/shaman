@@ -801,6 +801,14 @@ impl Window {
                 self.land_local_connectivity_stream_lost();
                 return Vec::new();
             }
+            OwnAnswer::RemoteTopologyUpdated { snapshot } => {
+                self.land_remote_topology_snapshot(snapshot);
+                return Vec::new();
+            }
+            OwnAnswer::RemoteTopologyStreamLost => {
+                self.land_remote_topology_stream_lost();
+                return Vec::new();
+            }
             OwnAnswer::RemoteNetworkSharingSet {
                 request_id: _,
                 remote,

@@ -33,6 +33,7 @@ const READ: &str = "sessions:read";
 const OPERATE: &str = "sessions:operate";
 const FILES: &str = "filesystem:read";
 const USAGE: &str = "usage:read";
+const NETWORK: &str = "network:read";
 const AGENTS: &str = "agents:remote";
 const FORGE: &str = "forge:read";
 const FORGE_WRITE: &str = "forge:write";
@@ -40,7 +41,7 @@ const FORGE_WRITE: &str = "forge:write";
 /// Every route a Peer may ask past the one any may, and the Capability it
 /// takes, as the decisions that gave them say (ADR-0106, ADR-0114): one
 /// taking two under the first, which a Peer holding neither is refused for.
-const ROUTES: [(&str, &[&str]); 7] = [
+const ROUTES: [(&str, &[&str]); 8] = [
     (
         READ,
         &[
@@ -118,6 +119,13 @@ const ROUTES: [(&str, &[&str]); 7] = [
     (
         USAGE,
         &["POST /v1/usage-metrics", "POST /v1/usage-metrics/insights"],
+    ),
+    (
+        NETWORK,
+        &[
+            "GET /v1/network/topology",
+            "GET /v1/network/topology/events",
+        ],
     ),
     (
         OPERATE,
@@ -344,7 +352,7 @@ async fn a_paused_peer_is_refused_every_route_naming_what_it_takes_and_its_pairi
         wire.iter().map(String::as_str).collect::<Vec<_>>(),
         "every route on the Pairing wire is swept"
     );
-    assert_eq!(named.len(), 104);
+    assert_eq!(named.len(), 106);
 
     let servers = Granted::holding("grants-paused", &paused()).await;
     let mut peer = hostile(&servers.laptop, &servers.workstation).await;

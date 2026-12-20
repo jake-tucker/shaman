@@ -25,7 +25,9 @@ use shaman_protocol::{
     CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FORGE_MEDIA_PATH,
     FORGE_STATUS_PATH, FileChangeDiffs, ForgeMediaQuery, ForgeStatus, Health, InsightsQuery,
     InsightsReport, InterruptOutcome, ListDirectoryRequest, ListSessionsQuery, MODEL_CATALOG_EVENT,
-    ModelCatalog, MoveOutcome, MoveSessionRequest, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
+    ModelCatalog, MoveOutcome, MoveSessionRequest, NETWORK_TOPOLOGY_CHANGED_EVENT,
+    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH, NETWORK_TOPOLOGY_SNAPSHOT_EVENT,
+    NetworkTopologyEvent, NetworkTopologySnapshot, PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR,
     PROTOCOL_VERSION, PrepareCheckoutRequest, PrepareCheckoutResult, Prompt, PromptAdmission,
     PublishedVisualSummary, QuestionnaireSubmission, REMOTE_PARENT_POSTURE_PATH,
     RemoveCheckoutRequest, RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
@@ -227,6 +229,13 @@ fn workspaces(wire: &mut WireSchema) {
     wire.api(&format!("POST {PULL_REQUEST_CI_LOGS_PATH}"))
         .body::<PullRequestCiLogsRequest>()
         .answer::<PullRequestCiLogs>();
+    // Authorised filtered network topology reported by this Server to Peers
+    // holding live `network:read` (ADR-0106, #1295).
+    wire.api(&format!("GET {NETWORK_TOPOLOGY_PATH}"))
+        .answer::<NetworkTopologySnapshot>();
+    wire.api(&format!("GET {NETWORK_TOPOLOGY_EVENTS_PATH}"))
+        .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_SNAPSHOT_EVENT)
+        .event::<NetworkTopologyEvent>(NETWORK_TOPOLOGY_CHANGED_EVENT);
 }
 
 /// Copy written for a Worktree's changes, and a commit, push and pull request

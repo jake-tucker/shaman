@@ -1496,6 +1496,12 @@ impl PairingHttpClient {
         !self.live_carriers().is_empty()
     }
 
+    /// Returns one already-open standing carrier without dialling, probing, or
+    /// prolonging any connection (`#1295`).
+    pub(crate) fn existing_standing_carrier(&self) -> Option<Carrier> {
+        self.live_carriers().into_iter().next()
+    }
+
     /// Snapshot leases without marking a request as carried or opening a way.
     fn live_carriers(&self) -> Vec<Carrier> {
         let mut live: Vec<_> = self

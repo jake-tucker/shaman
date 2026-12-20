@@ -67,7 +67,8 @@ use super::{
 };
 use crate::protocol::{
     AUTHOR_HEADER, Author, IdentityAlgorithmTag, IdentityStrategyTag, NETWORK_SHARING_SINCE,
-    NetworkSharingState, PeerCapability, PeerGrant, RedeemInviteRequest, Remote, RemoteHealth,
+    NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH, NetworkSharingState, NetworkTopologyEvent,
+    NetworkTopologySnapshot, PeerCapability, PeerGrant, RedeemInviteRequest, Remote, RemoteHealth,
     RemoteRemoval, RemoteStatus, SavedIdentityDetails, SessionError, SessionErrorCode,
     SessionTimestamp, Way,
 };
@@ -1277,6 +1278,106 @@ impl Redeemer {
         }
         records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
         records
+    }
+
+    /// Returns an already-open standing carrier to `server_pin`, if any exists,
+    /// without dialling, probing, starting recovery, or prolonging the carrier
+    /// (`#1295`).
+    fn existing_carrier_for_pin(&self, server_pin: Fingerprint) -> Option<Carrier> {
+        let clients: Vec<Arc<PairingHttpClient>> = {
+            let guard = self
+                .remote_clients
+                .lock()
+                .expect("remote_clients lock is not poisoned");
+            guard
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|client| client.tls.expected_pin() == server_pin)
+                .collect()
+        };
+        clients
+            .into_iter()
+            .find_map(|client| client.existing_standing_carrier())
+    }
+
+    /// Fetches a single filtered [`NetworkTopologySnapshot`] from `server_pin`
+    /// strictly over an already-open standing carrier (never dials, probes, or
+    /// sets packet demand; `#1295`).
+    pub async fn fetch_existing_network_topology(
+        &self,
+        server_pin: Fingerprint,
+    ) -> ExistingTopologyFetch {
+        let Some(carrier) = self.existing_carrier_for_pin(server_pin) else {
+            return ExistingTopologyFetch::NoExistingConnection;
+        };
+        let mut request = match Request::get(format!("{PEER_API_PREFIX}{NETWORK_TOPOLOGY_PATH}"))
+            .body(RequestBody::new(Bytes::new()))
+        {
+            Ok(req) => req,
+            Err(_) => return ExistingTopologyFetch::Unavailable,
+        };
+        request.headers_mut().extend(self.protocol.stated());
+        let response =
+            match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
+            {
+                Ok(Ok(response)) => response,
+                _ => return ExistingTopologyFetch::Unavailable,
+            };
+        match classify_topology_status(&response, self.protocol) {
+            TopologyStatus::Ok => {}
+            TopologyStatus::AccessRestricted => return ExistingTopologyFetch::AccessRestricted,
+            TopologyStatus::ReporterNeedsUpdate => {
+                return ExistingTopologyFetch::ReporterNeedsUpdate;
+            }
+            TopologyStatus::LocalNeedsUpdate => return ExistingTopologyFetch::LocalNeedsUpdate,
+            TopologyStatus::Unavailable => return ExistingTopologyFetch::Unavailable,
+        }
+        let Ok(collected) = Limited::new(response.into_body(), PAIRING_ANSWER_BUDGET)
+            .collect()
+            .await
+        else {
+            return ExistingTopologyFetch::Unavailable;
+        };
+        match serde_json::from_slice::<NetworkTopologySnapshot>(&collected.to_bytes()) {
+            Ok(snapshot) => ExistingTopologyFetch::Snapshot(snapshot),
+            Err(_) => ExistingTopologyFetch::Unavailable,
+        }
+    }
+
+    /// Opens a live SSE subscription to `GET /v1/network/topology/events` on
+    /// `server_pin` strictly over an already-open standing carrier (never
+    /// dials, probes, or sets packet demand; `#1295`).
+    pub async fn open_existing_network_topology_events(
+        &self,
+        server_pin: Fingerprint,
+    ) -> ExistingTopologyStreamOpen {
+        let Some(carrier) = self.existing_carrier_for_pin(server_pin) else {
+            return ExistingTopologyStreamOpen::NoExistingConnection;
+        };
+        let mut request =
+            match Request::get(format!("{PEER_API_PREFIX}{NETWORK_TOPOLOGY_EVENTS_PATH}"))
+                .header(http::header::ACCEPT, "text/event-stream")
+                .body(RequestBody::new(Bytes::new()))
+            {
+                Ok(req) => req,
+                Err(_) => return ExistingTopologyStreamOpen::Unavailable,
+            };
+        request.headers_mut().extend(self.protocol.stated());
+        let response =
+            match tokio::time::timeout(self.timings.handshake_timeout, carrier.send(request)).await
+            {
+                Ok(Ok(response)) => response,
+                _ => return ExistingTopologyStreamOpen::Unavailable,
+            };
+        match classify_topology_status(&response, self.protocol) {
+            TopologyStatus::Ok => ExistingTopologyStreamOpen::Stream(
+                NetworkTopologyEventStream::new(response.into_body()),
+            ),
+            TopologyStatus::AccessRestricted => ExistingTopologyStreamOpen::AccessRestricted,
+            TopologyStatus::ReporterNeedsUpdate => ExistingTopologyStreamOpen::ReporterNeedsUpdate,
+            TopologyStatus::LocalNeedsUpdate => ExistingTopologyStreamOpen::LocalNeedsUpdate,
+            TopologyStatus::Unavailable => ExistingTopologyStreamOpen::Unavailable,
+        }
     }
     /// Enables or disables LAN discovery policy (evicting all cached candidates
     /// and bumping `browse_generation` on change).
@@ -7168,6 +7269,154 @@ fn remote_answer(response: Answer, client: StrongClient) -> http::Response<Remot
     let (mut parts, body) = compression::decoded(response).into_parts();
     remove_hop_by_hop_headers(&mut parts.headers);
     http::Response::from_parts(parts, RemoteBody::coming(body, client))
+}
+
+/// Outcome of a passive one-shot fetch of `GET /v1/network/topology` over an
+/// already-open standing carrier (`#1295`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExistingTopologyFetch {
+    Snapshot(NetworkTopologySnapshot),
+    NoExistingConnection,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+/// Outcome of opening a passive `GET /v1/network/topology/events` SSE stream
+/// over an already-open standing carrier (`#1295`).
+pub enum ExistingTopologyStreamOpen {
+    Stream(NetworkTopologyEventStream),
+    NoExistingConnection,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+enum TopologyStatus {
+    Ok,
+    AccessRestricted,
+    ReporterNeedsUpdate,
+    LocalNeedsUpdate,
+    Unavailable,
+}
+
+fn classify_topology_status(
+    response: &http::Response<AnswerBody>,
+    protocol: PairingProtocol,
+) -> TopologyStatus {
+    let status = response.status();
+    if status.is_success() {
+        return TopologyStatus::Ok;
+    }
+    if status == StatusCode::FORBIDDEN {
+        return TopologyStatus::AccessRestricted;
+    }
+    if status == StatusCode::NOT_FOUND {
+        return TopologyStatus::ReporterNeedsUpdate;
+    }
+    if status == StatusCode::UPGRADE_REQUIRED {
+        if let Some(remote_version) = stated_version(response.headers())
+            && !protocol.speaks_with(remote_version)
+        {
+            return TopologyStatus::ReporterNeedsUpdate;
+        }
+        return TopologyStatus::LocalNeedsUpdate;
+    }
+    TopologyStatus::Unavailable
+}
+
+/// Bounded SSE reader for `GET /v1/network/topology/events` over an existing
+/// standing carrier (`#1295`). Drops cleanly when the consumer stops listening.
+pub struct NetworkTopologyEventStream {
+    body: AnswerBody,
+    buffer: Vec<u8>,
+    ended: bool,
+}
+
+impl NetworkTopologyEventStream {
+    fn new(body: AnswerBody) -> Self {
+        Self {
+            body,
+            buffer: Vec::new(),
+            ended: false,
+        }
+    }
+
+    /// Reads the next valid [`NetworkTopologyEvent`] from the SSE stream, or
+    /// returns `None` when the stream closes or errors.
+    pub async fn next_event(&mut self) -> Option<NetworkTopologyEvent> {
+        loop {
+            if let Some(frame) = take_sse_frame(&mut self.buffer) {
+                if let Some(event) = parse_topology_sse_frame(&frame) {
+                    return Some(event);
+                }
+                continue;
+            }
+            if self.ended {
+                return None;
+            }
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if self.buffer.len().saturating_add(data.len()) > PAIRING_ANSWER_BUDGET {
+                            self.ended = true;
+                            return None;
+                        }
+                        self.buffer.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(_)) | None => {
+                    self.ended = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn take_sse_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    // Look for `\n\n` or `\r\n\r\n` frame delimiter.
+    let mut i = 0;
+    while i + 1 < buffer.len() {
+        if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
+            let frame = buffer[..i].to_vec();
+            buffer.drain(..i + 2);
+            return Some(frame);
+        }
+        if i + 3 < buffer.len()
+            && buffer[i] == b'\r'
+            && buffer[i + 1] == b'\n'
+            && buffer[i + 2] == b'\r'
+            && buffer[i + 3] == b'\n'
+        {
+            let frame = buffer[..i].to_vec();
+            buffer.drain(..i + 4);
+            return Some(frame);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_topology_sse_frame(frame: &[u8]) -> Option<NetworkTopologyEvent> {
+    let text = std::str::from_utf8(frame).ok()?;
+    let mut data_lines = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    let payload = data_lines.join("\n");
+    serde_json::from_str::<NetworkTopologyEvent>(&payload).ok()
 }
 
 #[cfg(test)]

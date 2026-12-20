@@ -1,5 +1,5 @@
 {
-  "protocol_version": 156,
+  "protocol_version": 157,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -288,6 +288,25 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/ModelCatalog"
+        }
+      }
+    },
+    "GET /v1/network/topology": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/NetworkTopologySnapshot"
+        }
+      }
+    },
+    "GET /v1/network/topology/events": {
+      "answer": {
+        "events": {
+          "changed": {
+            "$ref": "#/$defs/NetworkTopologyEvent"
+          },
+          "snapshot": {
+            "$ref": "#/$defs/NetworkTopologyEvent"
+          }
         }
       }
     },
@@ -5139,6 +5158,77 @@
         }
       ],
       "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedConnectivity": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "connected"
+        },
+        {
+          "type": "string",
+          "const": "idle"
+        },
+        {
+          "type": "string",
+          "const": "unavailable"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedDirection": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unknown"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "outgoing"
+        },
+        {
+          "type": "string",
+          "const": "incoming"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "DisclosedRelationship": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "$ref": "#/$defs/DisclosedDirection"
+        },
+        "peer_fingerprint": {
+          "type": "string"
+        },
+        "peer_name": {
+          "type": "string"
+        },
+        "connectivity": {
+          "$ref": "#/$defs/DisclosedConnectivity",
+          "default": "unknown"
+        }
+      },
+      "required": [
+        "direction",
+        "peer_fingerprint",
+        "peer_name"
+      ],
+      "x-always-written": [
+        "direction",
+        "peer_fingerprint",
+        "peer_name",
+        "connectivity"
+      ]
     },
     "EnrollmentPhase": {
       "type": "string",
@@ -10073,6 +10163,46 @@
         "serving_share",
         "serving_seq",
         "ack_peer_seq"
+      ]
+    },
+    "NetworkTopologyEvent": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "snapshot": {
+          "$ref": "#/$defs/NetworkTopologySnapshot"
+        }
+      },
+      "required": [
+        "seq",
+        "snapshot"
+      ]
+    },
+    "NetworkTopologySnapshot": {
+      "type": "object",
+      "properties": {
+        "reporter_fingerprint": {
+          "type": "string"
+        },
+        "reporter_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relationships": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DisclosedRelationship"
+          }
+        }
+      },
+      "required": [
+        "reporter_fingerprint"
       ]
     },
     "OfferAnswer": {

@@ -5,17 +5,22 @@ use rune::{Cursor, El, LiveRegion, ScrollSpec, TextStyle, Tx, col, el, row, text
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, NodeGraph, NodeGraphChange, PortTone, SegmentedControl,
 };
+use shaman_client_model::network_topology::{
+    DISCOVERED_MACHINE_BADGE, DISCOVERED_NO_ACCESS_NOTE, PARTIAL_COVERAGE_NOTE,
+    coverage_state_label, coverage_status_role, coverage_summary_label,
+    disclosed_connectivity_label, disclosed_direction_label, reported_by_label,
+};
 use shaman_client_model::status::StatusRole;
 use shaman_protocol::{
-    ConnectionDirection, LiveConnectionRecord, LocalDiscoveryInterfaceKind,
-    LocalDiscoveryPlatformSupport, LocalDiscoveryStanding, format_elapsed_age,
+    ConnectionDirection, DisclosedDirection, LiveConnectionRecord, LocalDiscoveryInterfaceKind,
+    LocalDiscoveryPlatformSupport, LocalDiscoveryStanding, ReporterCoverage, format_elapsed_age,
 };
 
 use super::model::{
-    DiscoveryGroupNode, DiscoveryLabelSource, EvidenceStanding, IncomingPairing,
-    MachineDiscoveryAssociation, MachineNode, MapFilter, MapPresentation, MapSelection,
-    NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing, THIS_MACHINE_NODE_ID,
-    connection_edge_label, short_fingerprint,
+    AttributedRelationship, DiscoveredMachineNode, DiscoveryGroupNode, DiscoveryLabelSource,
+    EvidenceStanding, IncomingPairing, MachineDiscoveryAssociation, MachineNode, MapFilter,
+    MapPresentation, MapSelection, NetworkMapSnapshot, NetworkMapWindow, OutgoingPairing,
+    THIS_MACHINE_NODE_ID, connection_edge_label, short_fingerprint,
 };
 use super::{MapTarget, mutate_target};
 use crate::theme;
@@ -50,6 +55,9 @@ pub(crate) const MAP_GROUP_RENAME_INPUT_KEY: &str = "network-map-group-rename-in
 pub(crate) const MAP_GROUP_RENAME_SAVE_KEY: &str = "network-map-group-rename-save";
 pub(crate) const MAP_GROUP_RENAME_CANCEL_KEY: &str = "network-map-group-rename-cancel";
 pub(crate) const MAP_GROUP_RENAME_RESET_KEY: &str = "network-map-group-rename-reset";
+pub(crate) const MAP_COVERAGE_BANNER_KEY: &str = "network-map-coverage-banner";
+pub(crate) const MAP_LIST_COVERAGE_KEY: &str = "network-map-list-coverage";
+pub(crate) const MAP_LIST_DISCOVERED_KEY: &str = "network-map-list-discovered";
 
 pub(crate) const DISCOVERY_UNCERTAINTY_SHORT: &str =
     "Local discovery only · does not establish physical LAN membership or active route";
@@ -172,6 +180,32 @@ pub(crate) fn inspector_connection_key(connection_id: &str) -> String {
     format!("network-map-inspect-conn-{connection_id}")
 }
 
+pub(crate) fn list_discovered_machine_key(fingerprint: &str) -> String {
+    format!("network-map-list-discovered-{fingerprint}")
+}
+
+pub(crate) fn list_reported_relationship_key(
+    reporter_fp: &str,
+    direction: DisclosedDirection,
+    peer_fp: &str,
+) -> String {
+    format!(
+        "network-map-list-remote-{reporter_fp}-{}-{peer_fp}",
+        AttributedRelationship::direction_tag(direction)
+    )
+}
+
+pub(crate) fn inspector_reported_relationship_key(
+    reporter_fp: &str,
+    direction: DisclosedDirection,
+    peer_fp: &str,
+) -> String {
+    format!(
+        "network-map-inspect-remote-{reporter_fp}-{}-{peer_fp}",
+        AttributedRelationship::direction_tag(direction)
+    )
+}
+
 /// Draws the main pane of the network map (toolbar + graph or equivalent searchable list).
 pub(crate) fn view_main(window: &Window, target: &MapTarget, kit: &Kit) -> El {
     let snapshot = window.network_map.snapshot();
@@ -197,6 +231,10 @@ pub(crate) fn view_main(window: &Window, target: &MapTarget, kit: &Kit) -> El {
 
     if snapshot.connectivity_stream_stale {
         root = root.child(stale_stream_banner(kit));
+    }
+
+    if !snapshot.coverage.is_empty() {
+        root = root.child(coverage_banner(&snapshot.coverage, kit));
     }
 
     if let Some(notice) = &map.notice {
@@ -532,6 +570,45 @@ fn evidence_banner(evidence: EvidenceStanding, kit: &Kit) -> El {
             text(message)
                 .font(kit.ty.small)
                 .color(theme::role(kit, StatusRole::Warning))
+                .wrap(),
+        )
+}
+
+fn coverage_banner(coverage: &[ReporterCoverage], kit: &Kit) -> El {
+    let c = &kit.c;
+    let summary = coverage_summary_label(coverage);
+    let mut details = row().w_full().min_w(0.0).gap(10.0).center_y();
+    details = details.child(
+        text(summary.clone())
+            .font(kit.ty.small_medium)
+            .color(c.text_base)
+            .nowrap(),
+    );
+    for entry in coverage {
+        let state_words = coverage_state_label(entry.state, &entry.reporter_name);
+        let role = coverage_status_role(entry.state);
+        details = details.child(
+            text(format!("{} · {state_words}", entry.reporter_name))
+                .font(kit.ty.small)
+                .color(theme::role(kit, role))
+                .nowrap(),
+        );
+    }
+    col()
+        .key(MAP_COVERAGE_BANNER_KEY)
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(4.0)
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(details)
+        .child(
+            text(PARTIAL_COVERAGE_NOTE)
+                .font(kit.ty.small)
+                .color(c.text_muted)
                 .wrap(),
         )
 }
@@ -1042,7 +1119,50 @@ fn list_surface(
         .filter(|m| m.matches_query(&map.search.text) && m.matches_filter(map.filter))
         .collect();
 
-    if visible.is_empty() {
+    let visible_discovered: Vec<&DiscoveredMachineNode> = snapshot
+        .discovered_machines
+        .iter()
+        .filter(|m| m.matches_query(&map.search.text) && m.matches_filter(map.filter))
+        .collect();
+
+    if !snapshot.coverage.is_empty() {
+        let mut coverage_section = col()
+            .key(MAP_LIST_COVERAGE_KEY)
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .gap(6.0)
+            .radius(kit.radius.lg)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(
+                text(format!(
+                    "Source coverage · {}",
+                    coverage_summary_label(&snapshot.coverage)
+                ))
+                .font(kit.ty.small_medium)
+                .color(c.text_base),
+            );
+        for entry in &snapshot.coverage {
+            let state_words = coverage_state_label(entry.state, &entry.reporter_name);
+            let role = coverage_status_role(entry.state);
+            coverage_section = coverage_section.child(
+                text(format!("{} · {state_words}", entry.reporter_name))
+                    .font(kit.ty.small)
+                    .color(theme::role(kit, role))
+                    .wrap(),
+            );
+        }
+        coverage_section = coverage_section.child(
+            text(PARTIAL_COVERAGE_NOTE)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+        list = list.child(coverage_section);
+    }
+
+    if visible.is_empty() && visible_discovered.is_empty() {
         return list.child(
             col()
                 .key("network-map-list-no-matches")
@@ -1064,7 +1184,179 @@ fn list_surface(
         list = list.child(list_machine_card(machine, map, target, kit));
     }
 
+    if !visible_discovered.is_empty() {
+        let mut discovered_section = col()
+            .key(MAP_LIST_DISCOVERED_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                text("Discovered through other machines")
+                    .font(kit.ty.small_medium)
+                    .color(c.text_muted),
+            );
+        for discovered in visible_discovered {
+            discovered_section = discovered_section
+                .child(list_discovered_machine_card(discovered, map, target, kit));
+        }
+        list = list.child(discovered_section);
+    }
+
     list
+}
+
+fn list_discovered_machine_card(
+    discovered: &DiscoveredMachineNode,
+    map: &NetworkMapWindow,
+    target: &MapTarget,
+    kit: &Kit,
+) -> El {
+    let c = &kit.c;
+    let selected = matches!(
+        &map.selection,
+        MapSelection::DiscoveredMachine { fingerprint } if fingerprint == &discovered.fingerprint
+    );
+    let fp = discovered.fingerprint.clone();
+    let d_target = target.clone();
+    let header = row()
+        .key(list_discovered_machine_key(&discovered.fingerprint))
+        .role("button")
+        .label(format!(
+            "{} · {}",
+            discovered.primary_name,
+            discovered.subtitle()
+        ))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .on_press(move |w: &mut Window, tx: &mut Tx| {
+            let sel = MapSelection::DiscoveredMachine {
+                fingerprint: fp.clone(),
+            };
+            mutate_target(w, &d_target, tx, |m, snap, _| {
+                m.select(sel, snap);
+            });
+        })
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(discovered.primary_name.clone())
+                        .font(kit.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        short_fingerprint(&discovered.fingerprint),
+                        discovered.subtitle()
+                    ))
+                    .font(kit.ty.small)
+                    .color(c.text_muted),
+                ),
+        )
+        .child(
+            text(DISCOVERED_MACHINE_BADGE)
+                .font(kit.ty.small_medium)
+                .color(c.text_muted)
+                .nowrap(),
+        );
+
+    let mut card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(kit.radius.lg)
+        .fill(if selected { c.layer_02 } else { c.layer_01 })
+        .border(
+            if selected { 2.0 } else { 1.0 },
+            if selected {
+                c.border_focus
+            } else {
+                c.border_base
+            },
+        )
+        .child(header);
+
+    for rel in &discovered.relationships {
+        let rel_selected = matches!(
+            &map.selection,
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+            } if reporter_fingerprint == &rel.reporter_fingerprint
+                && *direction == rel.direction
+                && peer_fingerprint == &rel.peer_fingerprint
+        );
+        let r_fp = rel.reporter_fingerprint.clone();
+        let r_dir = rel.direction;
+        let p_fp = rel.peer_fingerprint.clone();
+        let r_target = target.clone();
+        let dir_words =
+            disclosed_direction_label(rel.direction, &rel.reporter_name, &rel.peer_name);
+        let conn_words = disclosed_connectivity_label(rel.connectivity);
+        let attr_words = reported_by_label(&rel.reporter_name);
+        card = card.child(
+            row()
+                .key(list_reported_relationship_key(
+                    &rel.reporter_fingerprint,
+                    rel.direction,
+                    &rel.peer_fingerprint,
+                ))
+                .role("button")
+                .label(format!("{dir_words} · {conn_words} · {attr_words}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(kit.radius.md)
+                .fill(if rel_selected { c.layer_03 } else { c.bg_base })
+                .border(
+                    1.0,
+                    if rel_selected {
+                        c.border_focus
+                    } else {
+                        c.border_base
+                    },
+                )
+                .on_press(move |w: &mut Window, tx: &mut Tx| {
+                    let sel = MapSelection::ReportedRelationship {
+                        reporter_fingerprint: r_fp.clone(),
+                        direction: r_dir,
+                        peer_fingerprint: p_fp.clone(),
+                    };
+                    mutate_target(w, &r_target, tx, |m, snap, _| {
+                        m.select(sel, snap);
+                    });
+                })
+                .child(
+                    text(format!("{dir_words} · {conn_words}"))
+                        .font(kit.ty.small_medium)
+                        .color(tone_ink(kit, rel.tone()))
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(attr_words)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .nowrap(),
+                ),
+        );
+    }
+
+    card
 }
 
 fn list_discovery_group_card(
@@ -2480,6 +2772,102 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                         .build(kit)
                         .key("network-map-inspect-parent-pairing"),
                 );
+            }
+        }
+        MapSelection::DiscoveredMachine { fingerprint } => {
+            if let Some(discovered) = snapshot.discovered_machine(fingerprint) {
+                panel = panel
+                    .child(inspector_heading(&discovered.primary_name, kit))
+                    .child(inspector_row("Standing", DISCOVERED_MACHINE_BADGE, kit))
+                    .child(inspector_row("Identity", &discovered.fingerprint, kit))
+                    .child(inspector_row(
+                        "Reported by",
+                        &discovered.reporters.join(", "),
+                        kit,
+                    ))
+                    .child(muted_note(DISCOVERED_NO_ACCESS_NOTE, kit));
+
+                if discovered.attributed_names.len() > 1 {
+                    panel = panel.child(section_label("Attributed names", kit));
+                    for (reporter, name) in &discovered.attributed_names {
+                        panel = panel.child(inspector_row(reporter, name, kit));
+                    }
+                }
+
+                panel = panel.child(section_label("Reported relationships", kit));
+                for rel in &discovered.relationships {
+                    let r_fp = rel.reporter_fingerprint.clone();
+                    let r_dir = rel.direction;
+                    let p_fp = rel.peer_fingerprint.clone();
+                    let t = target.clone();
+                    let label = format!(
+                        "{} · {} · {}",
+                        disclosed_direction_label(
+                            rel.direction,
+                            &rel.reporter_name,
+                            &rel.peer_name
+                        ),
+                        disclosed_connectivity_label(rel.connectivity),
+                        reported_by_label(&rel.reporter_name),
+                    );
+                    panel = panel.child(
+                        Button::new(label)
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |w: &mut Window, tx: &mut Tx| {
+                                let sel = MapSelection::ReportedRelationship {
+                                    reporter_fingerprint: r_fp.clone(),
+                                    direction: r_dir,
+                                    peer_fingerprint: p_fp.clone(),
+                                };
+                                mutate_target(w, &t, tx, |m, snap, _| {
+                                    m.select(sel, snap);
+                                });
+                            })
+                            .build(kit)
+                            .key(inspector_reported_relationship_key(
+                                &rel.reporter_fingerprint,
+                                rel.direction,
+                                &rel.peer_fingerprint,
+                            )),
+                    );
+                }
+            }
+        }
+        MapSelection::ReportedRelationship {
+            reporter_fingerprint,
+            direction,
+            peer_fingerprint,
+        } => {
+            if let Some(rel) =
+                snapshot.reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)
+            {
+                let heading =
+                    disclosed_direction_label(rel.direction, &rel.reporter_name, &rel.peer_name);
+                panel = panel
+                    .child(inspector_heading(&heading, kit))
+                    .child(inspector_row(
+                        "Source",
+                        &reported_by_label(&rel.reporter_name),
+                        kit,
+                    ))
+                    .child(inspector_row(
+                        "Reporter identity",
+                        &rel.reporter_fingerprint,
+                        kit,
+                    ))
+                    .child(inspector_row(
+                        "Connectivity",
+                        disclosed_connectivity_label(rel.connectivity),
+                        kit,
+                    ))
+                    .child(inspector_row("Peer name", &rel.peer_name, kit))
+                    .child(inspector_row("Peer identity", &rel.peer_fingerprint, kit))
+                    .child(muted_note(PARTIAL_COVERAGE_NOTE, kit));
+
+                if rel.peer_is_discovered {
+                    panel = panel.child(muted_note(DISCOVERED_NO_ACCESS_NOTE, kit));
+                }
             }
         }
     }

@@ -16,7 +16,7 @@ use shaman_protocol::{
     AcpChannel, LocalConnectivityHeartbeat, LocalConnectivitySnapshot, ManualAcpProvider,
     ManualAcpProviderSaved, ProviderId, ProviderInventory, RegistryCatalog, RegistryInstall,
     RegistryInstallRequest, RegistryUpdate, RemoteConnectivitySnapshot, RemoteHealth,
-    ServingStanding, SessionError, UpdatePeerRequest,
+    RemoteNetworkTopologySnapshot, ServingStanding, SessionError, UpdatePeerRequest,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -122,6 +122,15 @@ pub enum OwnAnswer {
     /// window must withdraw live connection claims until a fresh snapshot
     /// arrives after reconnect (`#1278`).
     LocalConnectivityStreamLost,
+    /// Coherent revisioned remote network topology & source coverage snapshot
+    /// delivered by the loopback SSE stream (`#1295`).
+    RemoteTopologyUpdated {
+        snapshot: RemoteNetworkTopologySnapshot,
+    },
+    /// The loopback remote topology SSE stream dropped or errored; the window
+    /// must immediately purge remote observations until a fresh snapshot
+    /// arrives (`#1295`).
+    RemoteTopologyStreamLost,
     RemoteNetworkSharingSet {
         request_id: u64,
         remote: String,

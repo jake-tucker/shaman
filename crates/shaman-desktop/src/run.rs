@@ -42,11 +42,15 @@ pub use own::{OwnAnswer, OwnRequest};
 #[derive(Debug, Default)]
 pub struct Desktop {
     connectivity_stream: Option<tokio::task::JoinHandle<()>>,
+    remote_topology_stream: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Desktop {
     fn drop(&mut self) {
         if let Some(handle) = self.connectivity_stream.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.remote_topology_stream.take() {
             handle.abort();
         }
     }
@@ -62,70 +66,114 @@ impl Client for Desktop {
         match request {
             OwnRequest::SubscribeLocalConnectivity | OwnRequest::ResnapshotLocalConnectivity => {
                 let resnapshot = matches!(request, OwnRequest::ResnapshotLocalConnectivity);
-                if !resnapshot
-                    && self
+                if resnapshot
+                    || !self
                         .connectivity_stream
                         .as_ref()
                         .is_some_and(|handle| !handle.is_finished())
                 {
-                    return;
-                }
-                if let Some(handle) = self.connectivity_stream.take() {
-                    handle.abort();
-                }
-                let administration = context.managed.administration();
-                let answers = context.answers();
-                self.connectivity_stream = Some(tokio::spawn(async move {
-                    use shaman_managed_client::LocalConnectivityEvent;
+                    if let Some(handle) = self.connectivity_stream.take() {
+                        handle.abort();
+                    }
+                    let administration = context.managed.administration();
+                    let answers = context.answers();
+                    self.connectivity_stream = Some(tokio::spawn(async move {
+                        use shaman_managed_client::LocalConnectivityEvent;
 
-                    const INITIAL_BACKOFF: std::time::Duration =
-                        std::time::Duration::from_millis(250);
-                    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
-                    let mut backoff = INITIAL_BACKOFF;
-                    loop {
-                        if let Ok(mut stream) = administration.local_connectivity_events().await {
-                            while let Some(item) = stream.next().await {
-                                match item {
-                                    Ok(
-                                        LocalConnectivityEvent::Snapshot(snapshot)
-                                        | LocalConnectivityEvent::Changed(snapshot),
-                                    ) => {
-                                        backoff = INITIAL_BACKOFF;
-                                        if answers
-                                            .send(OwnAnswer::LocalConnectivityUpdated { snapshot })
-                                            .is_err()
-                                        {
-                                            return;
+                        const INITIAL_BACKOFF: std::time::Duration =
+                            std::time::Duration::from_millis(250);
+                        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+                        let mut backoff = INITIAL_BACKOFF;
+                        loop {
+                            if let Ok(mut stream) = administration.local_connectivity_events().await
+                            {
+                                while let Some(item) = stream.next().await {
+                                    match item {
+                                        Ok(
+                                            LocalConnectivityEvent::Snapshot(snapshot)
+                                            | LocalConnectivityEvent::Changed(snapshot),
+                                        ) => {
+                                            backoff = INITIAL_BACKOFF;
+                                            if answers
+                                                .send(OwnAnswer::LocalConnectivityUpdated {
+                                                    snapshot,
+                                                })
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
                                         }
-                                    }
-                                    Ok(LocalConnectivityEvent::Heartbeat(heartbeat)) => {
-                                        backoff = INITIAL_BACKOFF;
-                                        if answers
-                                            .send(OwnAnswer::LocalConnectivityHeartbeat {
-                                                heartbeat,
-                                            })
-                                            .is_err()
-                                        {
-                                            return;
+                                        Ok(LocalConnectivityEvent::Heartbeat(heartbeat)) => {
+                                            backoff = INITIAL_BACKOFF;
+                                            if answers
+                                                .send(OwnAnswer::LocalConnectivityHeartbeat {
+                                                    heartbeat,
+                                                })
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
                                         }
+                                        Err(_) => break,
                                     }
-                                    Err(_) => break,
                                 }
                             }
+                            if answers
+                                .send(OwnAnswer::LocalConnectivityStreamLost)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
                         }
-                        if answers
-                            .send(OwnAnswer::LocalConnectivityStreamLost)
-                            .is_err()
-                        {
-                            return;
+                    }));
+                }
+                if !self
+                    .remote_topology_stream
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished())
+                {
+                    let administration = context.managed.administration();
+                    let answers = context.answers();
+                    self.remote_topology_stream = Some(tokio::spawn(async move {
+                        const INITIAL_BACKOFF: std::time::Duration =
+                            std::time::Duration::from_millis(250);
+                        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+                        let mut backoff = INITIAL_BACKOFF;
+                        loop {
+                            if let Ok(mut stream) =
+                                administration.local_remote_topology_events().await
+                            {
+                                while let Some(item) = stream.next().await {
+                                    match item {
+                                        Ok(snapshot) => {
+                                            backoff = INITIAL_BACKOFF;
+                                            if answers
+                                                .send(OwnAnswer::RemoteTopologyUpdated { snapshot })
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            if answers.send(OwnAnswer::RemoteTopologyStreamLost).is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
                         }
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                    }
-                }));
+                    }));
+                }
             }
             OwnRequest::UnsubscribeLocalConnectivity => {
                 if let Some(handle) = self.connectivity_stream.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = self.remote_topology_stream.take() {
                     handle.abort();
                 }
             }

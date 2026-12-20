@@ -130,7 +130,8 @@ pub use reconnect::{
 };
 pub use redeemer::{
     AWAITED_AT_ONCE, Carried, ConnectionCheckOrReplaceOutcome, ConnectionRecoveryOutcome,
-    ConnectionsChecked, Followed, LanProbeMode, LanRecoveryDispatch, LanSuspendedProbeOutcome,
+    ConnectionsChecked, ExistingTopologyFetch, ExistingTopologyStreamOpen, Followed, LanProbeMode,
+    LanRecoveryDispatch, LanSuspendedProbeOutcome, NetworkTopologyEventStream,
     PairingUpdateApplyOutcome, PairingUpdateFence, PhonePacketDemand, REMOTES_FILE, Redeemer,
     RedeemerHooks, RedeemerTimings, Redemption, RemoteProbe, StoredMadeOffer, StoredRemote,
     WayStanding,

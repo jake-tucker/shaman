@@ -83,6 +83,12 @@ pub(crate) struct NetworkMapHost {
     /// Last displayed elapsed-seconds bucket for live connection primary/backup
     /// evidence age ticks (`#1280`).
     last_connectivity_tick_sec: Option<u64>,
+    /// Current remotely obtained topology & source coverage while any map
+    /// window is open. Cleared immediately when the last map closes (`#1295`).
+    remote_topology: shaman_protocol::RemoteNetworkTopologySnapshot,
+    /// Monotonic revision of the last accepted remote topology snapshot (never
+    /// reset on purge/close so delayed replies cannot resurrect withdrawn data).
+    remote_topology_revision: u64,
 }
 
 impl Default for NetworkMapHost {
@@ -90,6 +96,7 @@ impl Default for NetworkMapHost {
         let empty_discovery = shaman_protocol::LocalDiscoverySnapshot::default();
         let empty_labels = HashMap::new();
         let empty_connectivity = HashMap::new();
+        let empty_remote = shaman_protocol::RemoteNetworkTopologySnapshot::default();
         Self {
             in_place: None,
             detached: BTreeMap::new(),
@@ -110,6 +117,7 @@ impl Default for NetworkMapHost {
                     local_discovery: &empty_discovery,
                     discovery_elapsed_ms: 0,
                     local_group_labels: &empty_labels,
+                    remote_topology: &empty_remote,
                 },
             ),
             local_group_labels: HashMap::new(),
@@ -117,6 +125,8 @@ impl Default for NetworkMapHost {
             last_passive_refresh_at: None,
             last_discovery_tick_sec: None,
             last_connectivity_tick_sec: None,
+            remote_topology: empty_remote,
+            remote_topology_revision: 0,
         }
     }
 }
@@ -524,9 +534,38 @@ impl Window {
                 local_discovery: self.settings.serving.passive_local_discovery(),
                 discovery_elapsed_ms: elapsed_ms,
                 local_group_labels: &self.network_map.local_group_labels,
+                remote_topology: &self.network_map.remote_topology,
             },
         );
         self.network_map.refresh_snapshot(snapshot);
+    }
+
+    /// Lands a revisioned remote topology & source coverage snapshot from the
+    /// loopback SSE stream, rejecting delayed/superseded replies and ignoring
+    /// updates when no map window is open (`#1295`).
+    pub(crate) fn land_remote_topology_snapshot(
+        &mut self,
+        snapshot: shaman_protocol::RemoteNetworkTopologySnapshot,
+    ) {
+        if !self.network_map.any_open() {
+            return;
+        }
+        if snapshot.revision <= self.network_map.remote_topology_revision {
+            return;
+        }
+        self.network_map.remote_topology_revision = snapshot.revision;
+        self.network_map.remote_topology = snapshot;
+        self.reconcile_network_map();
+    }
+
+    /// Immediately purges all remotely obtained topology state when the
+    /// loopback remote topology stream drops or errors, keeping the revision
+    /// fence monotonic so delayed replies cannot resurrect withdrawn data
+    /// (`#1295`).
+    pub(crate) fn land_remote_topology_stream_lost(&mut self) {
+        self.network_map.remote_topology =
+            shaman_protocol::RemoteNetworkTopologySnapshot::default();
+        self.reconcile_network_map();
     }
 
     /// Sets or clears a local user label for one current local discovery group without prompting
@@ -563,6 +602,13 @@ impl Window {
 
     fn sync_local_connectivity_subscription(&mut self) {
         if !self.network_map.any_open() {
+            // Clear all remotely obtained topology, coverage, and selection
+            // state immediately when the last network map closes (`#1295`),
+            // while keeping `remote_topology_revision` monotonic to reject
+            // delayed replies.
+            self.network_map.remote_topology =
+                shaman_protocol::RemoteNetworkTopologySnapshot::default();
+            self.reconcile_network_map();
             self.reply(vec![crate::run::Ask::Own(
                 crate::run::own::OwnRequest::UnsubscribeLocalConnectivity,
             )]);

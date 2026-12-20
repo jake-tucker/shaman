@@ -3381,3 +3381,315 @@ fn stalled_sse_goes_stale_despite_1s_discovery_polls_and_rejects_delayed_old_rev
         "incoming connection with MissingConnectionEvidence::Backups must not falsely claim 'No known backups'; got {inspector_text:?}"
     );
 }
+
+#[test]
+fn remote_topology_scenes_display_attributed_identities_directions_coverage_and_no_admin() {
+    use super::view::{
+        MAP_COVERAGE_BANNER_KEY, MAP_INSPECTOR_KEY, MAP_LIST_COVERAGE_KEY, MAP_LIST_DISCOVERED_KEY,
+        list_discovered_machine_key,
+    };
+    use crate::testing::{element, pose};
+
+    const NAS_FP: &str = "dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333";
+
+    // 1. Graph scene renders coverage banner and discovered nodes/edges.
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map-remote-topology");
+    let coverage = element(&rt, MAP_COVERAGE_BANNER_KEY);
+    let coverage_text = collect_all_text(&rt, MAP_COVERAGE_BANNER_KEY);
+    assert!(
+        coverage_text.contains("1 of 3 servers reporting"),
+        "expected coverage summary in banner; got {coverage_text:?} (rect={:?})",
+        coverage.rect
+    );
+    assert!(coverage_text.contains("Studio · Reporting"));
+    assert!(coverage_text.contains("Mini · Not connected · no existing connection"));
+    assert!(coverage_text.contains("Lab · Access restricted · network read not allowed"));
+    assert!(!coverage_text.to_ascii_lowercase().contains("version"));
+    assert!(!coverage_text.to_ascii_lowercase().contains("floor"));
+
+    // 2. List scene renders source coverage and discovered machines with attribution.
+    pose(&mut rt, "network-map-remote-topology-list");
+    let list_cov = collect_all_text(&rt, MAP_LIST_COVERAGE_KEY);
+    assert!(list_cov.contains("1 of 3 servers reporting"));
+    let list_disc = collect_all_text(&rt, MAP_LIST_DISCOVERED_KEY);
+    assert!(list_disc.contains("NAS"));
+    assert!(list_disc.contains("Studio → NAS · Idle"));
+    assert!(list_disc.contains("Reported by Studio"));
+    assert!(list_disc.contains("iPhone → Studio · Connected"));
+    let _nas_row = element(&rt, &list_discovered_machine_key(NAS_FP));
+
+    // 3. Discovered inspector shows attributed identity, direction, no-access note,
+    //    and ZERO administration or session actions.
+    pose(&mut rt, "network-map-discovered-inspector");
+    let inspector_text = collect_all_text(&rt, MAP_INSPECTOR_KEY);
+    assert!(inspector_text.contains("NAS"));
+    assert!(inspector_text.contains("Discovered"));
+    assert!(inspector_text.contains(NAS_FP));
+    assert!(inspector_text.contains("Studio"));
+    assert!(inspector_text.contains("No administration or session access"));
+    assert!(
+        !inspector_text.contains("Open in Settings"),
+        "discovered machine must not offer Settings administration: {inspector_text}"
+    );
+    assert!(
+        !inspector_text.contains("Check connectivity"),
+        "discovered machine must not offer connectivity checks: {inspector_text}"
+    );
+    assert!(
+        !inspector_text.contains("Switch outlook"),
+        "discovered machine must not offer session/outlook access: {inspector_text}"
+    );
+}
+
+#[test]
+fn remote_topology_purges_on_withdrawal_preserves_independent_sources_rejects_delayed_replies_and_clears_on_last_close()
+{
+    use crate::testing::pose;
+    use shaman_protocol::{
+        DisclosedConnectivity, DisclosedDirection, DisclosedRelationship,
+        RemoteNetworkTopologySnapshot, RemoteTopologyReport, ReporterCoverage,
+        ReporterCoverageState,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+    const LAPTOP_FP: &str = "bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111";
+    const NAS_FP: &str = "dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333";
+
+    let mut rt = Opening::new().open().rt;
+    pose(&mut rt, "network-map");
+
+    // 1. Land revision 1 where BOTH Studio and Laptop report NAS independently.
+    let rev1 = RemoteNetworkTopologySnapshot {
+        revision: 1,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: LAPTOP_FP.to_owned(),
+                reporter_name: "Laptop".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+            },
+        ],
+        reports: vec![
+            RemoteTopologyReport {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Outgoing,
+                    peer_fingerprint: NAS_FP.to_owned(),
+                    peer_name: "NAS".to_owned(),
+                    connectivity: DisclosedConnectivity::Idle,
+                }],
+            },
+            RemoteTopologyReport {
+                reporter_fingerprint: LAPTOP_FP.to_owned(),
+                reporter_name: "Laptop".to_owned(),
+                relationships: vec![DisclosedRelationship {
+                    direction: DisclosedDirection::Outgoing,
+                    peer_fingerprint: NAS_FP.to_owned(),
+                    peer_name: "NAS".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                }],
+            },
+        ],
+    };
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(rev1.clone());
+        let snap = w.network_map.snapshot().clone();
+        let map = w.network_map.window_mut(&MapTarget::InPlace).unwrap();
+        map.select(
+            MapSelection::DiscoveredMachine {
+                fingerprint: NAS_FP.to_owned(),
+            },
+            &snap,
+        );
+        map.select(
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                direction: DisclosedDirection::Outgoing,
+                peer_fingerprint: NAS_FP.to_owned(),
+            },
+            &snap,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 2. Studio withdraws (revision 2), while Laptop still independently reports NAS.
+    let rev2 = RemoteNetworkTopologySnapshot {
+        revision: 2,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::AccessRestricted,
+                disclosed_relationship_count: 0,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: LAPTOP_FP.to_owned(),
+                reporter_name: "Laptop".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 1,
+            },
+        ],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: LAPTOP_FP.to_owned(),
+            reporter_name: "Laptop".to_owned(),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Outgoing,
+                peer_fingerprint: NAS_FP.to_owned(),
+                peer_name: "NAS".to_owned(),
+                connectivity: DisclosedConnectivity::Connected,
+            }],
+        }],
+    };
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(rev2.clone());
+    });
+    rt.frame(1.0 / 60.0);
+
+    {
+        let w = &rt.state;
+        let snap = w.network_map.snapshot();
+        // NAS is preserved via Laptop's independent authorised report.
+        let nas = snap
+            .discovered_machine(NAS_FP)
+            .expect("NAS preserved via Laptop");
+        assert_eq!(nas.reporters, vec!["Laptop".to_owned()]);
+        // Studio -> NAS was immediately purged from selection and navigation history.
+        let map = w.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(map.selection, MapSelection::ThisMachine);
+        assert!(
+            !map.history.iter().any(|entry| matches!(
+                &entry.selection,
+                MapSelection::ReportedRelationship { reporter_fingerprint, .. }
+                    if reporter_fingerprint == STUDIO_FP
+            )),
+            "withdrawn Studio -> NAS must be purged from navigation history"
+        );
+    }
+
+    // Select NAS again, then withdraw Laptop's report too (revision 3).
+    let rev3 = RemoteNetworkTopologySnapshot {
+        revision: 3,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::AccessRestricted,
+                disclosed_relationship_count: 0,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: LAPTOP_FP.to_owned(),
+                reporter_name: "Laptop".to_owned(),
+                state: ReporterCoverageState::NoExistingConnection,
+                disclosed_relationship_count: 0,
+            },
+        ],
+        reports: Vec::new(),
+    };
+    rt.update(|w, _| {
+        let snap = w.network_map.snapshot().clone();
+        let map = w.network_map.window_mut(&MapTarget::InPlace).unwrap();
+        map.select(
+            MapSelection::DiscoveredMachine {
+                fingerprint: NAS_FP.to_owned(),
+            },
+            &snap,
+        );
+        w.land_remote_topology_snapshot(rev3);
+    });
+    rt.frame(1.0 / 60.0);
+
+    {
+        let w = &rt.state;
+        let snap = w.network_map.snapshot();
+        assert!(snap.discovered_machines.is_empty());
+        assert!(snap.reported_relationships.is_empty());
+        let map = w.network_map.window(&MapTarget::InPlace).unwrap();
+        assert_eq!(map.selection, MapSelection::ThisMachine);
+        assert!(
+            !map.history
+                .iter()
+                .any(|entry| matches!(entry.selection, MapSelection::DiscoveredMachine { .. })),
+            "purged NAS must be removed from navigation history"
+        );
+    }
+
+    // 3. Delayed replies (rev1, rev2) MUST be rejected and cannot resurrect NAS!
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(rev1);
+        w.land_remote_topology_snapshot(rev2);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .network_map
+            .snapshot()
+            .discovered_machines
+            .is_empty(),
+        "delayed replies must never resurrect purged discovered machines"
+    );
+
+    // 4. Land rev4 with NAS, then close the last map window -> remote state is
+    //    immediately cleared and subsequent updates while closed are ignored!
+    let rev4 = RemoteNetworkTopologySnapshot {
+        revision: 4,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+        }],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            relationships: vec![DisclosedRelationship {
+                direction: DisclosedDirection::Outgoing,
+                peer_fingerprint: NAS_FP.to_owned(),
+                peer_name: "NAS".to_owned(),
+                connectivity: DisclosedConnectivity::Idle,
+            }],
+        }],
+    };
+    rt.update(|w, tx| {
+        w.land_remote_topology_snapshot(rev4);
+        assert_eq!(w.network_map.snapshot().discovered_machines.len(), 1);
+        w.close_network_map(tx);
+    });
+    rt.frame(1.0 / 60.0);
+
+    {
+        let w = &rt.state;
+        assert!(!w.network_map.any_open());
+        assert!(
+            w.network_map.snapshot().discovered_machines.is_empty(),
+            "closing last map must clear discovered machines"
+        );
+        assert!(
+            w.network_map.snapshot().coverage.is_empty(),
+            "closing last map must clear remote coverage"
+        );
+    }
+
+    // A late snapshot arriving after last map close must also be rejected.
+    let rev5 = RemoteNetworkTopologySnapshot {
+        revision: 5,
+        coverage: vec![ReporterCoverage {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            state: ReporterCoverageState::Reporting,
+            disclosed_relationship_count: 1,
+        }],
+        reports: Vec::new(),
+    };
+    rt.update(|w, _| {
+        w.land_remote_topology_snapshot(rev5);
+    });
+    assert!(rt.state.network_map.snapshot().coverage.is_empty());
+}

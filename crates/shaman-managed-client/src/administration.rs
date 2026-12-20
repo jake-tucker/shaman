@@ -152,6 +152,38 @@ impl Administration {
         Ok(LocalConnectivityStream::from_response(response))
     }
 
+    /// Passively reads this machine's current aggregated remote network
+    /// topology reports and source coverage over existing outgoing connections
+    /// (`#1295`).
+    pub async fn local_remote_topology_snapshot(
+        &self,
+    ) -> Result<crate::protocol::RemoteNetworkTopologySnapshot> {
+        self.get(
+            &["pairing", "network", "remote-topology"],
+            "Remote network topology snapshot",
+        )
+        .await
+    }
+
+    /// Subscribes to the loopback SSE stream of coherent revisioned
+    /// [`crate::protocol::RemoteNetworkTopologySnapshot`] updates (`#1295`).
+    /// Dropping the returned stream cancels all remote reporter subscriptions
+    /// and clears remotely obtained state.
+    pub async fn local_remote_topology_events(&self) -> Result<RemoteNetworkTopologyStream> {
+        let response = self
+            .send(
+                reqwest::Method::GET,
+                &["pairing", "network", "remote-topology", "events"],
+                Option::<&()>::None,
+            )
+            .await
+            .context("open remote network topology events stream")?;
+        if !response.status().is_success() {
+            return Err(decode_api_error(response, "Remote network topology events").await);
+        }
+        Ok(RemoteNetworkTopologyStream::from_response(response))
+    }
+
     pub async fn offer_invite(
         &self,
         request: crate::protocol::OfferInviteRequest,
@@ -1279,6 +1311,59 @@ impl LocalConnectivityStream {
     }
 
     pub async fn next(&mut self) -> Option<Result<LocalConnectivityEvent>> {
+        use futures_util::StreamExt;
+        self.events.next().await
+    }
+}
+
+/// Passive authenticated loopback SSE stream of coherent revisioned
+/// [`crate::protocol::RemoteNetworkTopologySnapshot`] updates (`#1295`).
+pub struct RemoteNetworkTopologyStream {
+    events: std::pin::Pin<
+        Box<
+            dyn futures_util::Stream<Item = Result<crate::protocol::RemoteNetworkTopologySnapshot>>
+                + Send,
+        >,
+    >,
+}
+
+impl RemoteNetworkTopologyStream {
+    fn from_response(response: TransportResponse) -> Self {
+        use futures_util::StreamExt;
+        use http_body_util::BodyExt;
+        use shaman_client::sse::Eventsource;
+
+        let events = response
+            .into_body()
+            .into_data_stream()
+            .eventsource()
+            .filter_map(|item| async move {
+                match item {
+                    Ok(event)
+                        if event.event
+                            == crate::protocol::REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT
+                            || event.event
+                                == crate::protocol::REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT =>
+                    {
+                        Some(
+                            serde_json::from_str::<crate::protocol::RemoteNetworkTopologySnapshot>(
+                                &event.data,
+                            )
+                            .context("decode remote network topology snapshot"),
+                        )
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        Some(Err(anyhow!("{error}")).context("read remote network topology update"))
+                    }
+                }
+            });
+        Self {
+            events: Box::pin(events),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<Result<crate::protocol::RemoteNetworkTopologySnapshot>> {
         use futures_util::StreamExt;
         self.events.next().await
     }

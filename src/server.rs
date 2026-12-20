@@ -87,6 +87,7 @@ mod git_actions;
 mod identity;
 mod interactive_pairing;
 mod issues;
+mod network_topology;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
@@ -5008,6 +5009,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .merge(identity::routes())
         .merge(providers::routes())
         .merge(serve::routes())
+        .merge(network_topology::routes())
         .merge(interactive_pairing::routes())
         .merge(wsl::routes())
         .merge(forge::routes())

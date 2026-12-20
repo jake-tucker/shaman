@@ -1003,3 +1003,56 @@ fn network_sharing_wire_is_additive_across_floor_and_tolerates_future_fields() {
     assert!(default_state.is_default());
     assert!(!default_state.is_confirmed_shared(false));
 }
+
+#[test]
+fn network_topology_routes_are_additive_tolerant_and_preserve_floor() {
+    use shaman_protocol::{
+        DisclosedConnectivity, DisclosedDirection, NETWORK_TOPOLOGY_SINCE, NetworkTopologyEvent,
+        NetworkTopologySnapshot, PROTOCOL_FLOOR, PROTOCOL_VERSION,
+    };
+
+    // Protocol version advanced additively while PROTOCOL_FLOOR stayed unchanged at 151.
+    const {
+        assert!(PROTOCOL_VERSION >= NETWORK_TOPOLOGY_SINCE);
+        assert!(PROTOCOL_FLOOR == 151);
+        assert!(156 >= PROTOCOL_FLOOR);
+    }
+
+    // Unknown direction and connectivity kinds fall back tolerantly.
+    let event: NetworkTopologyEvent = serde_json::from_value(json!({
+        "seq": 7,
+        "future_event_field": "ignored",
+        "snapshot": {
+            "reporter_fingerprint": "aa".repeat(32),
+            "future_snapshot_field": 42,
+            "relationships": [
+                {
+                    "direction": "future_direction_kind",
+                    "peer_fingerprint": "bb".repeat(32),
+                    "peer_name": "NAS",
+                    "connectivity": "future_connectivity_kind",
+                    "extra_rel_field": true
+                }
+            ]
+        }
+    }))
+    .expect("NetworkTopologyEvent tolerates unknown kinds and future fields");
+    assert_eq!(event.seq, 7);
+    assert_eq!(event.snapshot.relationships.len(), 1);
+    assert_eq!(
+        event.snapshot.relationships[0].direction,
+        DisclosedDirection::Unknown
+    );
+    assert_eq!(
+        event.snapshot.relationships[0].connectivity,
+        DisclosedConnectivity::Unknown
+    );
+
+    // Minimal snapshot with optional fields omitted decodes cleanly.
+    let minimal: NetworkTopologySnapshot = serde_json::from_value(json!({
+        "reporter_fingerprint": "cc".repeat(32)
+    }))
+    .expect("minimal NetworkTopologySnapshot decodes");
+    assert!(minimal.reporter_name.is_none());
+    assert!(minimal.relationships.is_empty());
+}

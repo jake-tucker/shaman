@@ -87,6 +87,7 @@ mod file_change_diffs;
 mod identity;
 pub mod interactive_pairing;
 mod network_sharing;
+pub mod network_topology;
 pub mod questionnaire;
 pub mod session_projection;
 pub mod settings;
@@ -125,12 +126,21 @@ pub use direct_hostname::{
     holdable_serving_hostnames, parse_serving_hostname,
 };
 pub use network_sharing::{NETWORK_SHARING_SINCE, NetworkSharingState, SetNetworkSharingRequest};
+pub use network_topology::{
+    DisclosedConnectivity, DisclosedDirection, DisclosedRelationship,
+    NETWORK_TOPOLOGY_CHANGED_EVENT, NETWORK_TOPOLOGY_EVENTS_PATH, NETWORK_TOPOLOGY_PATH,
+    NETWORK_TOPOLOGY_SINCE, NETWORK_TOPOLOGY_SNAPSHOT_EVENT, NetworkTopologyEvent,
+    NetworkTopologySnapshot, REMOTE_NETWORK_TOPOLOGY_CHANGED_EVENT,
+    REMOTE_NETWORK_TOPOLOGY_EVENTS_PATH, REMOTE_NETWORK_TOPOLOGY_PATH,
+    REMOTE_NETWORK_TOPOLOGY_SNAPSHOT_EVENT, RemoteNetworkTopologySnapshot, RemoteTopologyReport,
+    ReporterCoverage, ReporterCoverageState,
+};
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
 
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 156;
+pub const PROTOCOL_VERSION: u32 = 157;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an

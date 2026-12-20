@@ -2720,6 +2720,33 @@ pub(crate) const SCENES: &[Scene] = &[
         pose_network_map_connections(w, crate::network_map::model::MapPresentation::Graph, false);
         w.land_local_connectivity_stream_lost();
     }),
+    // Desktop network map in Graph presentation showing Mac -> Studio, discovered Studio -> NAS
+    // and iPhone -> Studio, and partial source coverage across paired servers (#1295).
+    ("network-map-remote-topology", |w| {
+        pose_network_map_remote_topology(
+            w,
+            crate::network_map::model::MapPresentation::Graph,
+            false,
+        );
+    }),
+    // Desktop network map in List presentation showing source coverage and attributed discovered
+    // machines and relationships (#1295).
+    ("network-map-remote-topology-list", |w| {
+        pose_network_map_remote_topology(
+            w,
+            crate::network_map::model::MapPresentation::List,
+            false,
+        );
+    }),
+    // Desktop network map inspecting a discovered machine (NAS via Studio) with attributed
+    // identity, direction, source coverage, and zero administration or session actions (#1295).
+    ("network-map-discovered-inspector", |w| {
+        pose_network_map_remote_topology(
+            w,
+            crate::network_map::model::MapPresentation::Graph,
+            true,
+        );
+    }),
 ];
 
 #[derive(Clone, Copy)]
@@ -7000,4 +7027,147 @@ fn pose_network_map_aggregate_backup(w: &mut Window) {
         },
         crate::network_map::model::MapPresentation::List,
     );
+}
+
+fn pose_network_map_remote_topology(
+    w: &mut Window,
+    presentation: crate::network_map::model::MapPresentation,
+    select_discovered: bool,
+) {
+    use shaman_protocol::{
+        BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnectivity,
+        DisclosedDirection, DisclosedRelationship, LiveConnectionRecord, LocalConnectivitySnapshot,
+        PathInstance, PeerGrantPreset, Remote, RemoteNetworkTopologySnapshot, RemoteStatus,
+        RemoteTopologyReport, ReporterCoverage, ReporterCoverageState, ServingPathKind, Way,
+    };
+
+    const STUDIO_FP: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000";
+    const MINI_FP: &str = "bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111";
+    const LAB_FP: &str = "cccc3333dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222";
+    const NAS_FP: &str = "dddd4444eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333";
+    const IPHONE_FP: &str = "eeee5555ffff66667777888899990000aaaa1111bbbb2222cccc3333dddd4444";
+
+    attached(w, Platform::current());
+    let mut studio = Remote {
+        name: "Studio".to_owned(),
+        fingerprint: STUDIO_FP.to_owned(),
+        ways: vec![Way::Direct("192.168.1.40:7443".parse().unwrap())],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    studio.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+    let mut mini = Remote {
+        name: "Mini".to_owned(),
+        fingerprint: MINI_FP.to_owned(),
+        ways: vec![Way::Direct("192.168.1.41:7443".parse().unwrap())],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    mini.hear_grant(Some(PeerGrantPreset::Operate.grant()));
+    let mut lab = Remote {
+        name: "Lab".to_owned(),
+        fingerprint: LAB_FP.to_owned(),
+        ways: vec![Way::Relay("relay.shaman.example".to_owned())],
+        status: RemoteStatus::Available,
+        icon: None,
+        capabilities: None,
+        posture_ceiling: None,
+        identity: None,
+        network_sharing: Default::default(),
+    };
+    lab.hear_grant(Some(PeerGrantPreset::Observe.grant()));
+
+    w.model
+        .know_own_fingerprint("0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff");
+    fixtures::remotes(w, vec![studio, mini, lab]);
+    fixtures::peers(w, Vec::new());
+    w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+        server_epoch: 1,
+        revision: 12,
+        connections: vec![LiveConnectionRecord {
+            connection_id: "conn-studio-1".to_owned(),
+            direction: ConnectionDirection::Outgoing,
+            peer_fingerprint: STUDIO_FP.to_owned(),
+            remote_alias: Some("Studio".to_owned()),
+            peer_id: None,
+            primary: Some(PathInstance::new(
+                "path-studio-1",
+                ServingPathKind::DirectQuic,
+            )),
+            backups: Vec::new(),
+            backup_evidence: BackupEvidence::Complete,
+            work_state: ConnectionWorkState::Idle,
+            subscriptions: Vec::new(),
+            missing_evidence: Vec::new(),
+        }],
+        remotes: Vec::new(),
+    });
+    w.panes.lend_aside_whatever_the_room();
+    w.pose_network_map(
+        crate::network_map::model::MapSelection::ThisMachine,
+        presentation,
+    );
+    w.land_remote_topology_snapshot(RemoteNetworkTopologySnapshot {
+        revision: 1,
+        coverage: vec![
+            ReporterCoverage {
+                reporter_fingerprint: STUDIO_FP.to_owned(),
+                reporter_name: "Studio".to_owned(),
+                state: ReporterCoverageState::Reporting,
+                disclosed_relationship_count: 2,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: MINI_FP.to_owned(),
+                reporter_name: "Mini".to_owned(),
+                state: ReporterCoverageState::NoExistingConnection,
+                disclosed_relationship_count: 0,
+            },
+            ReporterCoverage {
+                reporter_fingerprint: LAB_FP.to_owned(),
+                reporter_name: "Lab".to_owned(),
+                state: ReporterCoverageState::AccessRestricted,
+                disclosed_relationship_count: 0,
+            },
+        ],
+        reports: vec![RemoteTopologyReport {
+            reporter_fingerprint: STUDIO_FP.to_owned(),
+            reporter_name: "Studio".to_owned(),
+            relationships: vec![
+                DisclosedRelationship {
+                    direction: DisclosedDirection::Outgoing,
+                    peer_fingerprint: NAS_FP.to_owned(),
+                    peer_name: "NAS".to_owned(),
+                    connectivity: DisclosedConnectivity::Idle,
+                },
+                DisclosedRelationship {
+                    direction: DisclosedDirection::Incoming,
+                    peer_fingerprint: IPHONE_FP.to_owned(),
+                    peer_name: "iPhone".to_owned(),
+                    connectivity: DisclosedConnectivity::Connected,
+                },
+            ],
+        }],
+    });
+    if select_discovered {
+        let snap = w.network_map.snapshot().clone();
+        if let Some(map) = w
+            .network_map
+            .window_mut(&crate::network_map::MapTarget::InPlace)
+        {
+            map.select(
+                crate::network_map::model::MapSelection::DiscoveredMachine {
+                    fingerprint: NAS_FP.to_owned(),
+                },
+                &snap,
+            );
+        }
+    }
 }

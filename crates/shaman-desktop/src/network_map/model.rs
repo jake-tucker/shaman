@@ -22,11 +22,14 @@ use rune_kit::{
     PortTone, ViewportSnapshot,
 };
 use shaman_client_model::client::ClientModel;
+use shaman_client_model::network_topology::disclosed_edge_label;
 use shaman_protocol::{
-    BackupEvidence, ConnectionDirection, ConnectionWorkState, LiveConnectionRecord,
-    LocalDiscoveryCorroborationKind, LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport,
-    LocalDiscoverySnapshot, LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant,
-    Remote, RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind, SessionTimestamp, Way,
+    BackupEvidence, ConnectionDirection, ConnectionWorkState, DisclosedConnectivity,
+    DisclosedDirection, LiveConnectionRecord, LocalDiscoveryCorroborationKind,
+    LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
+    LocalDiscoveryStanding, Outlook, Peer, PeerActivePath, PeerGrant, Remote,
+    RemoteConnectivitySnapshot, RemoteNetworkTopologySnapshot, RemoteStatus, ReporterCoverage,
+    ServingPathKind, SessionTimestamp, Way,
 };
 
 /// Node ID used in `NodeGraphState` for this machine at the centre of the map.
@@ -43,6 +46,9 @@ pub(crate) const NODE_HEIGHT: f32 = 88.0;
 /// Radius of the default ring around this machine.
 const RING_RADIUS_X: f32 = 310.0;
 const RING_RADIUS_Y: f32 = 210.0;
+/// Outer ring radius for machines discovered through another reporting server.
+const OUTER_RING_RADIUS_X: f32 = 590.0;
+const OUTER_RING_RADIUS_Y: f32 = 370.0;
 
 /// Whether local pairing evidence has arrived from this machine's Server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -617,6 +623,143 @@ impl MachineNode {
     }
 }
 
+/// One attributed directed relationship disclosed by an authorised reporting
+/// server (`#1295`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AttributedRelationship {
+    pub(crate) reporter_fingerprint: String,
+    pub(crate) reporter_name: String,
+    pub(crate) direction: DisclosedDirection,
+    pub(crate) peer_fingerprint: String,
+    pub(crate) peer_name: String,
+    pub(crate) connectivity: DisclosedConnectivity,
+    pub(crate) peer_is_discovered: bool,
+}
+
+impl AttributedRelationship {
+    pub(crate) fn direction_tag(direction: DisclosedDirection) -> &'static str {
+        match direction {
+            DisclosedDirection::Outgoing => "out",
+            DisclosedDirection::Incoming => "in",
+            DisclosedDirection::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn parse_direction_tag(tag: &str) -> Option<DisclosedDirection> {
+        match tag {
+            "out" => Some(DisclosedDirection::Outgoing),
+            "in" => Some(DisclosedDirection::Incoming),
+            "unknown" => Some(DisclosedDirection::Unknown),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn edge_id(&self) -> String {
+        format!(
+            "remote:{}:{}:{}",
+            self.reporter_fingerprint,
+            Self::direction_tag(self.direction),
+            self.peer_fingerprint
+        )
+    }
+
+    pub(crate) fn tone(&self) -> PortTone {
+        match self.connectivity {
+            DisclosedConnectivity::Connected => PortTone::Success,
+            DisclosedConnectivity::Idle | DisclosedConnectivity::Unknown => PortTone::Neutral,
+            DisclosedConnectivity::Unavailable => PortTone::Warning,
+        }
+    }
+
+    pub(crate) fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.reporter_name.to_ascii_lowercase().contains(&q)
+            || self.reporter_fingerprint.to_ascii_lowercase().contains(&q)
+            || self.peer_name.to_ascii_lowercase().contains(&q)
+            || self.peer_fingerprint.to_ascii_lowercase().contains(&q)
+            || (self.peer_is_discovered && "discovered".contains(&q))
+    }
+
+    pub(crate) fn matches_filter(&self, filter: MapFilter) -> bool {
+        match filter {
+            MapFilter::All => true,
+            MapFilter::Active => self.connectivity == DisclosedConnectivity::Connected,
+            MapFilter::Idle => self.connectivity == DisclosedConnectivity::Idle,
+            MapFilter::Paused => false,
+        }
+    }
+}
+
+/// A machine identity discovered ONLY through one or more authorised reporting
+/// servers (never paired directly with this machine; `#1295`).
+///
+/// Offers no administration or session access.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DiscoveredMachineNode {
+    pub(crate) fingerprint: String,
+    pub(crate) primary_name: String,
+    /// `(reporter_name, name_reported_by_that_reporter)` pairs.
+    pub(crate) attributed_names: Vec<(String, String)>,
+    /// Distinct sorted reporter names currently disclosing this identity.
+    pub(crate) reporters: Vec<String>,
+    /// Disclosed relationships involving this discovered identity.
+    pub(crate) relationships: Vec<AttributedRelationship>,
+}
+
+impl DiscoveredMachineNode {
+    pub(crate) fn has_active(&self) -> bool {
+        self.relationships
+            .iter()
+            .any(|r| r.connectivity == DisclosedConnectivity::Connected)
+    }
+
+    pub(crate) fn has_idle(&self) -> bool {
+        self.relationships
+            .iter()
+            .any(|r| r.connectivity == DisclosedConnectivity::Idle)
+    }
+
+    pub(crate) fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if "discovered".contains(&q)
+            || self.primary_name.to_ascii_lowercase().contains(&q)
+            || self.fingerprint.to_ascii_lowercase().contains(&q)
+        {
+            return true;
+        }
+        self.reporters
+            .iter()
+            .any(|r| r.to_ascii_lowercase().contains(&q))
+            || self
+                .attributed_names
+                .iter()
+                .any(|(_, name)| name.to_ascii_lowercase().contains(&q))
+    }
+
+    pub(crate) fn matches_filter(&self, filter: MapFilter) -> bool {
+        match filter {
+            MapFilter::All => true,
+            MapFilter::Active => self.has_active(),
+            MapFilter::Idle => self.has_idle(),
+            MapFilter::Paused => false,
+        }
+    }
+
+    pub(crate) fn subtitle(&self) -> String {
+        match self.reporters.as_slice() {
+            [only] => format!("Discovered · via {only}"),
+            many if !many.is_empty() => format!("Discovered · {} sources", many.len()),
+            _ => "Discovered".to_owned(),
+        }
+    }
+}
+
 /// Information about this machine at the centre of the map.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LocalMachineNode {
@@ -635,6 +778,7 @@ pub(crate) struct LocalNetworkEvidence<'a> {
     pub(crate) local_discovery: &'a LocalDiscoverySnapshot,
     pub(crate) discovery_elapsed_ms: u64,
     pub(crate) local_group_labels: &'a HashMap<String, String>,
+    pub(crate) remote_topology: &'a RemoteNetworkTopologySnapshot,
 }
 
 /// Coherent local snapshot of this machine's pairings, read passively from existing state.
@@ -648,6 +792,12 @@ pub(crate) struct NetworkMapSnapshot {
     pub(crate) discovery_browse_generation: u64,
     pub(crate) discovery_correlation_support: LocalDiscoveryPlatformSupport,
     pub(crate) discovery_groups: Vec<DiscoveryGroupNode>,
+    /// Source coverage across distinct outgoing paired servers (`#1295`).
+    pub(crate) coverage: Vec<ReporterCoverage>,
+    /// Machines discovered only through authorised reporting servers (`#1295`).
+    pub(crate) discovered_machines: Vec<DiscoveredMachineNode>,
+    /// All attributed directed relationships disclosed by authorised reporters (`#1295`).
+    pub(crate) reported_relationships: Vec<AttributedRelationship>,
 }
 
 impl NetworkMapSnapshot {
@@ -830,6 +980,12 @@ impl NetworkMapSnapshot {
             evidence.local_group_labels,
         );
 
+        let (coverage, discovered_machines, reported_relationships) = build_remote_topology(
+            own_fingerprint.as_deref(),
+            &machines,
+            evidence.remote_topology,
+        );
+
         Self {
             this_machine: LocalMachineNode {
                 fingerprint: own_fingerprint,
@@ -842,7 +998,29 @@ impl NetworkMapSnapshot {
             discovery_browse_generation: evidence.local_discovery.browse_generation,
             discovery_correlation_support: evidence.local_discovery.correlation_support,
             discovery_groups,
+            coverage,
+            discovered_machines,
+            reported_relationships,
         }
+    }
+
+    pub(crate) fn discovered_machine(&self, fingerprint: &str) -> Option<&DiscoveredMachineNode> {
+        self.discovered_machines
+            .iter()
+            .find(|m| m.fingerprint == fingerprint)
+    }
+
+    pub(crate) fn reported_relationship(
+        &self,
+        reporter_fingerprint: &str,
+        direction: DisclosedDirection,
+        peer_fingerprint: &str,
+    ) -> Option<&AttributedRelationship> {
+        self.reported_relationships.iter().find(|r| {
+            r.reporter_fingerprint == reporter_fingerprint
+                && r.direction == direction
+                && r.peer_fingerprint == peer_fingerprint
+        })
     }
 
     pub(crate) fn discovery_group(&self, group_id: &str) -> Option<&DiscoveryGroupNode> {
@@ -905,8 +1083,133 @@ impl NetworkMapSnapshot {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.machines.is_empty()
+        self.machines.is_empty() && self.discovered_machines.is_empty()
     }
+}
+
+fn build_remote_topology(
+    own_fingerprint: Option<&str>,
+    local_machines: &[MachineNode],
+    remote_topology: &RemoteNetworkTopologySnapshot,
+) -> (
+    Vec<ReporterCoverage>,
+    Vec<DiscoveredMachineNode>,
+    Vec<AttributedRelationship>,
+) {
+    let mut coverage = remote_topology.coverage.clone();
+    coverage.sort_by(|a, b| {
+        a.reporter_name
+            .to_ascii_lowercase()
+            .cmp(&b.reporter_name.to_ascii_lowercase())
+            .then_with(|| a.reporter_fingerprint.cmp(&b.reporter_fingerprint))
+    });
+
+    let local_fps: std::collections::HashSet<&str> = local_machines
+        .iter()
+        .map(|m| m.fingerprint.as_str())
+        .collect();
+
+    #[derive(Default)]
+    struct DiscoveredAcc {
+        attributed_names: Vec<(String, String)>,
+        reporters: Vec<String>,
+        relationships: Vec<AttributedRelationship>,
+    }
+
+    let mut reported_relationships = Vec::new();
+    let mut discovered_by_fp: BTreeMap<String, DiscoveredAcc> = BTreeMap::new();
+
+    for report in &remote_topology.reports {
+        for rel in &report.relationships {
+            let is_self = own_fingerprint.is_some_and(|fp| fp == rel.peer_fingerprint);
+            let is_local = local_fps.contains(rel.peer_fingerprint.as_str());
+            let peer_is_discovered = !is_self && !is_local;
+
+            let attributed = AttributedRelationship {
+                reporter_fingerprint: report.reporter_fingerprint.clone(),
+                reporter_name: report.reporter_name.clone(),
+                direction: rel.direction,
+                peer_fingerprint: rel.peer_fingerprint.clone(),
+                peer_name: rel.peer_name.clone(),
+                connectivity: rel.connectivity,
+                peer_is_discovered,
+            };
+
+            if peer_is_discovered {
+                let entry = discovered_by_fp
+                    .entry(rel.peer_fingerprint.clone())
+                    .or_default();
+                let name_pair = (report.reporter_name.clone(), rel.peer_name.clone());
+                if !entry.attributed_names.contains(&name_pair) {
+                    entry.attributed_names.push(name_pair);
+                }
+                if !entry.reporters.contains(&report.reporter_name) {
+                    entry.reporters.push(report.reporter_name.clone());
+                }
+                entry.relationships.push(attributed.clone());
+            }
+
+            reported_relationships.push(attributed);
+        }
+    }
+
+    reported_relationships.sort_by(|a, b| {
+        a.reporter_name
+            .to_ascii_lowercase()
+            .cmp(&b.reporter_name.to_ascii_lowercase())
+            .then_with(|| {
+                a.peer_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.peer_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.direction.cmp(&b.direction))
+            .then_with(|| a.peer_fingerprint.cmp(&b.peer_fingerprint))
+    });
+
+    let mut discovered_machines = Vec::with_capacity(discovered_by_fp.len());
+    for (
+        fingerprint,
+        DiscoveredAcc {
+            mut attributed_names,
+            mut reporters,
+            mut relationships,
+        },
+    ) in discovered_by_fp
+    {
+        attributed_names.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+        reporters.sort_by_key(|a| a.to_ascii_lowercase());
+        relationships.sort_by(|a, b| {
+            a.reporter_name
+                .to_ascii_lowercase()
+                .cmp(&b.reporter_name.to_ascii_lowercase())
+                .then_with(|| a.direction.cmp(&b.direction))
+        });
+        let primary_name = attributed_names
+            .first()
+            .map(|(_, name)| name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| short_fingerprint(&fingerprint));
+        discovered_machines.push(DiscoveredMachineNode {
+            fingerprint,
+            primary_name,
+            attributed_names,
+            reporters,
+            relationships,
+        });
+    }
+
+    discovered_machines.sort_by(|a, b| {
+        a.primary_name
+            .to_ascii_lowercase()
+            .cmp(&b.primary_name.to_ascii_lowercase())
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+
+    (coverage, discovered_machines, reported_relationships)
 }
 
 fn outgoing_connectivity(
@@ -1480,6 +1783,14 @@ pub(crate) enum MapSelection {
         pairing_key: String,
         connection_id: String,
     },
+    DiscoveredMachine {
+        fingerprint: String,
+    },
+    ReportedRelationship {
+        reporter_fingerprint: String,
+        direction: DisclosedDirection,
+        peer_fingerprint: String,
+    },
 }
 
 impl MapSelection {
@@ -1489,7 +1800,11 @@ impl MapSelection {
             Self::Machine { fingerprint, .. }
             | Self::Outgoing { fingerprint, .. }
             | Self::Incoming { fingerprint, .. }
-            | Self::Connection { fingerprint, .. } => Some(fingerprint.as_str()),
+            | Self::Connection { fingerprint, .. }
+            | Self::DiscoveredMachine { fingerprint } => Some(fingerprint.as_str()),
+            Self::ReportedRelationship {
+                peer_fingerprint, ..
+            } => Some(peer_fingerprint.as_str()),
         }
     }
 
@@ -1801,7 +2116,32 @@ impl NetworkMapWindow {
         };
         match &self.selection {
             MapSelection::ThisMachine => node_rect(THIS_MACHINE_NODE_ID),
-            MapSelection::Machine { fingerprint, .. } => node_rect(fingerprint),
+            MapSelection::Machine { fingerprint, .. }
+            | MapSelection::DiscoveredMachine { fingerprint } => node_rect(fingerprint),
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint,
+                peer_fingerprint,
+                ..
+            } => {
+                let peer_node = if snapshot.this_machine.fingerprint.as_deref()
+                    == Some(peer_fingerprint.as_str())
+                {
+                    THIS_MACHINE_NODE_ID
+                } else {
+                    peer_fingerprint.as_str()
+                };
+                match (node_rect(reporter_fingerprint), node_rect(peer_node)) {
+                    (Some(a), Some(b)) => {
+                        let min_x = a[0].min(b[0]);
+                        let min_y = a[1].min(b[1]);
+                        let max_x = (a[0] + a[2]).max(b[0] + b[2]);
+                        let max_y = (a[1] + a[3]).max(b[1] + b[3]);
+                        Some([min_x, min_y, max_x - min_x, max_y - min_y])
+                    }
+                    (Some(r), None) | (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                }
+            }
             MapSelection::Outgoing { fingerprint, .. }
             | MapSelection::Incoming { fingerprint, .. }
             | MapSelection::Connection { fingerprint, .. } => {
@@ -1833,8 +2173,16 @@ impl NetworkMapWindow {
     /// Reconciles selection, aliases, removals, and node graph geometry against `snapshot`.
     pub(crate) fn reconcile(&mut self, snapshot: &NetworkMapSnapshot) {
         // Drop manual positions for identities that no longer exist (keep relay waypoint if placed).
-        self.manual_positions
-            .retain(|id, _| id == RELAY_NODE_ID || snapshot.machine(id).is_some());
+        self.manual_positions.retain(|id, _| {
+            id == RELAY_NODE_ID
+                || snapshot.machine(id).is_some()
+                || snapshot.discovered_machine(id).is_some()
+        });
+
+        // Immediately purge withdrawn/unavailable remote observations from
+        // Back/Forward navigation history so removed remote identities or
+        // relationships can never be revisited (`#1295`).
+        self.prune_withdrawn_remote_history(snapshot);
 
         match self.selection.clone() {
             MapSelection::ThisMachine => {}
@@ -2037,6 +2385,34 @@ impl NetworkMapWindow {
                     }
                 }
             }
+            MapSelection::DiscoveredMachine { fingerprint } => {
+                if snapshot.discovered_machine(&fingerprint).is_none() {
+                    if let Some(local) = snapshot.machine(&fingerprint) {
+                        self.selection = MapSelection::Machine {
+                            fingerprint,
+                            alias: Some(local.primary_name.clone()),
+                        };
+                    } else {
+                        self.selection = MapSelection::ThisMachine;
+                        self.notice =
+                            Some("Selected discovered machine is no longer available.".to_owned());
+                    }
+                }
+            }
+            MapSelection::ReportedRelationship {
+                reporter_fingerprint,
+                direction,
+                peer_fingerprint,
+            } => {
+                if snapshot
+                    .reported_relationship(&reporter_fingerprint, direction, &peer_fingerprint)
+                    .is_none()
+                {
+                    self.selection = MapSelection::ThisMachine;
+                    self.notice =
+                        Some("Selected remote relationship is no longer available.".to_owned());
+                }
+            }
         }
 
         if let Some(draft) = &self.group_rename
@@ -2046,6 +2422,42 @@ impl NetworkMapWindow {
         }
 
         self.rebuild_graph(snapshot);
+    }
+
+    fn prune_withdrawn_remote_history(&mut self, snapshot: &NetworkMapSnapshot) {
+        let mut new_history = Vec::with_capacity(self.history.len());
+        let mut new_index = 0usize;
+        for (idx, entry) in self.history.iter().enumerate() {
+            let keep = match &entry.selection {
+                MapSelection::DiscoveredMachine { fingerprint } => {
+                    snapshot.discovered_machine(fingerprint).is_some()
+                }
+                MapSelection::ReportedRelationship {
+                    reporter_fingerprint,
+                    direction,
+                    peer_fingerprint,
+                } => snapshot
+                    .reported_relationship(reporter_fingerprint, *direction, peer_fingerprint)
+                    .is_some(),
+                _ => true,
+            };
+            if keep {
+                if idx <= self.history_index {
+                    new_index = new_history.len();
+                }
+                new_history.push(entry.clone());
+            }
+        }
+        if new_history.is_empty() {
+            new_history.push(NavEntry {
+                selection: MapSelection::ThisMachine,
+                presentation: self.presentation,
+                viewport: None,
+            });
+            new_index = 0;
+        }
+        self.history = new_history;
+        self.history_index = new_index.min(self.history.len().saturating_sub(1));
     }
 
     /// Rebuilds the Rune Kit `NodeGraphState` from `snapshot`, preserving camera and manual node
@@ -2490,15 +2902,152 @@ impl NetworkMapWindow {
                 }
             }
 
-            machine_nodes.push(node);
+            machine_nodes.push((machine.fingerprint.clone(), node));
         }
 
-        graph.add_node(centre_node);
+        // Add machines discovered through authorised reporting servers on an
+        // outer ring, positioned radially near their primary reporter (`#1295`).
+        let visible_discovered: Vec<&DiscoveredMachineNode> = snapshot
+            .discovered_machines
+            .iter()
+            .filter(|m| m.matches_query(&self.search.text) && m.matches_filter(self.filter))
+            .collect();
+
+        let mut node_positions: HashMap<String, [f32; 2]> = HashMap::new();
+        node_positions.insert(
+            THIS_MACHINE_NODE_ID.to_owned(),
+            [-NODE_WIDTH / 2.0, -NODE_HEIGHT / 2.0],
+        );
+        for (id, node) in &machine_nodes {
+            node_positions.insert(id.clone(), node.position);
+        }
+
+        let discovered_count = visible_discovered.len().max(1);
+        let mut discovered_nodes: Vec<(String, GraphNode)> =
+            Vec::with_capacity(visible_discovered.len());
+        for (index, discovered) in visible_discovered.iter().enumerate() {
+            let reporter_angle = discovered
+                .relationships
+                .first()
+                .and_then(|r| node_positions.get(&r.reporter_fingerprint))
+                .map(|pos| (pos[1] + NODE_HEIGHT / 2.0).atan2(pos[0] + NODE_WIDTH / 2.0));
+            let base_angle = reporter_angle.unwrap_or_else(|| {
+                (index as f32 / discovered_count as f32) * TAU - std::f32::consts::FRAC_PI_2
+            });
+            // Fan multiple discovered machines slightly so they never overlap.
+            let spread = if visible_discovered.len() > 1 {
+                let centered = index as f32 - (visible_discovered.len() as f32 - 1.0) / 2.0;
+                centered * 0.32
+            } else {
+                0.0
+            };
+            let angle = base_angle + spread;
+            let default_pos = [
+                angle.cos() * OUTER_RING_RADIUS_X - NODE_WIDTH / 2.0,
+                angle.sin() * OUTER_RING_RADIUS_Y - NODE_HEIGHT / 2.0,
+            ];
+            let pos = self
+                .manual_positions
+                .get(&discovered.fingerprint)
+                .copied()
+                .unwrap_or(default_pos);
+            node_positions.insert(discovered.fingerprint.clone(), pos);
+            discovered_nodes.push((
+                discovered.fingerprint.clone(),
+                GraphNode::new(
+                    discovered.fingerprint.clone(),
+                    &discovered.primary_name,
+                    pos,
+                )
+                .size(NODE_WIDTH, NODE_HEIGHT)
+                .subtitle(discovered.subtitle()),
+            ));
+        }
+
+        // Wire edges for visible attributed relationships between nodes present
+        // in the graph (e.g. Studio -> NAS, iPhone -> Studio).
+        let mut nodes_by_id: HashMap<String, GraphNode> = HashMap::new();
+        nodes_by_id.insert(THIS_MACHINE_NODE_ID.to_owned(), centre_node);
+        for (id, node) in machine_nodes {
+            nodes_by_id.insert(id, node);
+        }
+        for (id, node) in discovered_nodes {
+            nodes_by_id.insert(id, node);
+        }
+
+        let visible_rels: Vec<&AttributedRelationship> = snapshot
+            .reported_relationships
+            .iter()
+            .filter(|r| r.matches_query(&self.search.text) && r.matches_filter(self.filter))
+            .collect();
+        for rel in visible_rels {
+            let peer_node_id = if snapshot.this_machine.fingerprint.as_deref()
+                == Some(rel.peer_fingerprint.as_str())
+            {
+                THIS_MACHINE_NODE_ID.to_owned()
+            } else {
+                rel.peer_fingerprint.clone()
+            };
+            let (from_id, to_id) = match rel.direction {
+                DisclosedDirection::Incoming => (peer_node_id, rel.reporter_fingerprint.clone()),
+                DisclosedDirection::Outgoing | DisclosedDirection::Unknown => {
+                    (rel.reporter_fingerprint.clone(), peer_node_id)
+                }
+            };
+            if from_id == to_id
+                || !nodes_by_id.contains_key(&from_id)
+                || !nodes_by_id.contains_key(&to_id)
+            {
+                continue;
+            }
+            let from_pos = node_positions.get(&from_id).copied().unwrap_or([0.0, 0.0]);
+            let to_pos = node_positions.get(&to_id).copied().unwrap_or([0.0, 0.0]);
+            let (from_side, to_side) =
+                sides_for_vector(to_pos[0] - from_pos[0], to_pos[1] - from_pos[1]);
+            let edge_id = rel.edge_id();
+            let tone = rel.tone();
+            if let Some(from_node) = nodes_by_id.get_mut(&from_id) {
+                from_node.ports.push(
+                    PortSpec::output(edge_id.clone(), "")
+                        .side(from_side)
+                        .offset(0.5)
+                        .tone(tone),
+                );
+            }
+            if let Some(to_node) = nodes_by_id.get_mut(&to_id) {
+                to_node.ports.push(
+                    PortSpec::input(edge_id.clone(), "")
+                        .side(to_side)
+                        .offset(0.5)
+                        .tone(tone),
+                );
+            }
+            let edge = GraphEdge::new(
+                edge_id.clone(),
+                PortEndpoint::new(from_id, edge_id.clone()),
+                PortEndpoint::new(to_id, edge_id),
+            )
+            .tone(tone)
+            .style(EdgeStyle::Straight)
+            .label(disclosed_edge_label(rel.connectivity, &rel.reporter_name));
+            graph.add_edge(edge);
+        }
+
+        if let Some(centre) = nodes_by_id.remove(THIS_MACHINE_NODE_ID) {
+            graph.add_node(centre);
+        }
         if let Some(relay) = relay_node {
             graph.add_node(relay);
         }
-        for node in machine_nodes {
-            graph.add_node(node);
+        for machine in &visible {
+            if let Some(node) = nodes_by_id.remove(&machine.fingerprint) {
+                graph.add_node(node);
+            }
+        }
+        for discovered in &visible_discovered {
+            if let Some(node) = nodes_by_id.remove(&discovered.fingerprint) {
+                graph.add_node(node);
+            }
         }
 
         std::mem::swap(graph.camera_mut(), self.graph.camera_mut());
@@ -2580,6 +3129,22 @@ impl NetworkMapWindow {
                     peer_id: peer_id.to_owned(),
                 });
             }
+        } else if let Some(rest) = edge_id.strip_prefix("remote:") {
+            let mut parts = rest.splitn(3, ':');
+            let reporter_fp = parts.next()?;
+            let dir_tag = parts.next()?;
+            let peer_fp = parts.next()?;
+            let direction = AttributedRelationship::parse_direction_tag(dir_tag)?;
+            if snapshot
+                .reported_relationship(reporter_fp, direction, peer_fp)
+                .is_some()
+            {
+                return Some(MapSelection::ReportedRelationship {
+                    reporter_fingerprint: reporter_fp.to_owned(),
+                    direction,
+                    peer_fingerprint: peer_fp.to_owned(),
+                });
+            }
         }
         None
     }
@@ -2592,10 +3157,15 @@ impl NetworkMapWindow {
         if node_id == THIS_MACHINE_NODE_ID {
             return Some(MapSelection::ThisMachine);
         }
-        let machine = snapshot.machine(node_id)?;
-        Some(MapSelection::Machine {
-            fingerprint: machine.fingerprint.clone(),
-            alias: Some(machine.primary_name.clone()),
+        if let Some(machine) = snapshot.machine(node_id) {
+            return Some(MapSelection::Machine {
+                fingerprint: machine.fingerprint.clone(),
+                alias: Some(machine.primary_name.clone()),
+            });
+        }
+        let discovered = snapshot.discovered_machine(node_id)?;
+        Some(MapSelection::DiscoveredMachine {
+            fingerprint: discovered.fingerprint.clone(),
         })
     }
 }

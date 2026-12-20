@@ -44,6 +44,8 @@ mod directory_listing;
 mod file_change_diffs;
 #[path = "server_integration/live_connections.rs"]
 mod live_connections;
+#[path = "server_integration/network_topology.rs"]
+mod network_topology;
 #[path = "server_integration/onboarding.rs"]
 mod onboarding;
 #[path = "server_integration/preparation_recovery.rs"]
