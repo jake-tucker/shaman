@@ -920,9 +920,13 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                 crate::protocol::ServingPathKind::DirectQuic,
             )
             .into_parts();
+        let handle = activity._activity.handle();
         shaman_quic::H3BoundPeerService::new(
             shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
-            Box::pin(async move { cut.revoked().await }),
+            Box::pin(async move {
+                cut.revoked().await;
+                handle.mark_draining();
+            }),
             Box::new(activity),
         )
     }
@@ -952,9 +956,10 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
             .into_parts();
         let direct = self.listener_cut.lock().unwrap().clone();
         let router = router.layer(axum::Extension(paths.clone()));
-        let mut primary = paths.primary();
+        let mut primary = paths.primary_route();
         let guard = Arc::new(StdMutex::new(activity));
         let observing = guard.clone();
+        let draining_guard = guard.clone();
         shaman_quic::H3BoundPeerService::new(
             shaman_quic::MapRequestBody::new(router, axum::body::Body::new),
             Box::pin(async move {
@@ -970,18 +975,19 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                 };
                 let follow_path = async {
                     loop {
-                        let owner = *primary.borrow_and_update();
+                        let (route_id, owner) = *primary.borrow_and_update();
                         let mut udp = paths.relay_udp(owner);
                         loop {
                             let local = udp.as_mut().map(|rx| *rx.borrow_and_update());
                             shaman_pairing::traversal_event!(
-                                "server active client={client} primary={owner:?} relay_udp={local:?}"
+                                "server active client={client} primary={owner:?} route={} relay_udp={local:?}",
+                                route_id.0
                             );
-                            observing
-                                .lock()
-                                .unwrap()
-                                ._activity
-                                .moved_to(path_kind(owner), local);
+                            observing.lock().unwrap()._activity.moved_to(
+                                path_kind(owner),
+                                local,
+                                Some(route_id.0),
+                            );
                             tokio::select! {
                                 changed = primary.changed() => if changed.is_err() {return;} else {break;},
                                 changed = async {udp.as_mut().unwrap().changed().await}, if udp.is_some() => {
@@ -993,8 +999,12 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
                 };
                 tokio::select! {
                     biased;
-                    () = cut.revoked() => {},
-                    () = direct_cut => {},
+                    () = cut.revoked() => {
+                        draining_guard.lock().unwrap()._activity.mark_draining();
+                    }
+                    () = direct_cut => {
+                        draining_guard.lock().unwrap()._activity.mark_draining();
+                    }
                     () = follow_path => {},
                 }
             }),
@@ -4842,17 +4852,27 @@ async fn serve_connection(
         ArrivedFrom::Wsl { .. } => crate::protocol::ServingPathKind::DirectWsl,
         ArrivedFrom::Relay(_) => crate::protocol::ServingPathKind::RelayHttp2WebSocket,
     };
+    let revocation = Arc::clone(&stream.connection_revocation);
     let connected = connection
         .peer_pin
         .map(|pin| peers.connected_on(pin, path_kind));
     let mut app = app.layer(axum::Extension(ConnectInfo(connection)));
-    if let Some(conn) = &connected {
+    let draining_handle = connected
+        .as_ref()
+        .map(peer_activity::PeerConnection::handle);
+    if let Some(handle) = &draining_handle {
         app = app.layer(axum::middleware::from_fn_with_state(
-            conn.handle(),
+            handle.clone(),
             track_incoming_subscriptions,
         ));
     }
     let _connected = connected;
+    let drain_watcher = draining_handle.map(|handle| {
+        tokio::spawn(async move {
+            revocation.revoked().await;
+            handle.mark_draining();
+        })
+    });
     // However the connection ends — closed, revoked, failing, or given up —
     // there is nothing more to do with it.
     if multiplexed {
@@ -4862,6 +4882,9 @@ async fn serve_connection(
             .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
             .with_upgrades()
             .await;
+    }
+    if let Some(watcher) = drain_watcher {
+        watcher.abort();
     }
 }
 

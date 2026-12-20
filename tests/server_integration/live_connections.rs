@@ -237,3 +237,248 @@ async fn loopback_connectivity_snapshot_and_events_track_live_connections_subscr
                 || (c.work_state == ConnectionWorkState::Idle && c.subscriptions.is_empty()))
     );
 }
+
+#[tokio::test]
+async fn independent_reverse_pairings_fresh_connection_at_same_address_and_stream_loss_continuity()
+{
+    let mut pair = paired_servers_with_runtime("live-connections-reverse-fresh", false, None).await;
+    let connecting_config_root = tempfile::tempdir().expect("create connecting config directory");
+    pair.connecting_config = pair
+        .connecting_config
+        .with_config_dir(connecting_config_root.path());
+    let mut pair = pair.restart_connecting().await;
+    let http = support::loopback_client();
+
+    // 1. Enable serving on `connecting` and pair back from `serving` -> `connecting`
+    //    so both servers hold independent bidirectional pairings.
+    pair.connecting_client
+        .mutate_setting(SettingMutation::ServingPort { value: Some(0) })
+        .await
+        .expect("use ephemeral serving port on connecting server");
+    pair.connecting_client
+        .mutate_setting(SettingMutation::ServingBindAddress {
+            value: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        })
+        .await
+        .expect("bind connecting serving listener on loopback");
+    pair.connecting_client
+        .mutate_setting(SettingMutation::ServingEnabled { value: Some(true) })
+        .await
+        .expect("enable serving on connecting server");
+    let connecting_serving_addr = pair
+        .connecting
+        .serving_address()
+        .expect("connecting server has serving address");
+    let reverse_invite = pair
+        .connecting_client
+        .issue_invite(IssueInviteRequest::offering(vec![Way::Direct(
+            connecting_serving_addr,
+        )]))
+        .await
+        .expect("issue reverse invite");
+    pair.serving_client
+        .redeem_invite(RedeemInviteRequest {
+            invite: reverse_invite.invite,
+            name: Some("laptop".to_owned()),
+            ways: vec![Way::Direct(connecting_serving_addr)],
+            pair_back: false,
+        })
+        .await
+        .expect("redeem reverse invite on serving server");
+
+    let connecting_admin = pair.connecting_client.administration();
+    let serving_admin = pair.serving_client.administration();
+    let mut connecting_stream = connecting_admin
+        .local_connectivity_events()
+        .await
+        .expect("open connecting loopback SSE stream");
+    let _ = timeout(PROGRESS_DEADLINE, connecting_stream.next())
+        .await
+        .expect("initial snapshot")
+        .expect("stream open")
+        .expect("valid snapshot");
+
+    // 2. Open concurrent quiet subscriptions in BOTH directions:
+    //    forward (`connecting -> workstation`) and independent reverse (`serving -> laptop`).
+    let forward_sub = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open forward quiet subscription");
+    assert!(forward_sub.status().is_success());
+
+    let reverse_sub = http
+        .get(format!(
+            "{}/v1/remotes/laptop/v1/session-events",
+            pair.serving.descriptor().base_url
+        ))
+        .bearer_auth(&pair.serving.descriptor().token)
+        .send()
+        .await
+        .expect("open reverse quiet subscription");
+    assert!(reverse_sub.status().is_success());
+
+    // `connecting` sees BOTH its Outgoing (`workstation`) and Incoming (`serving`) connections concurrently.
+    let (fwd_out, rev_in) = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = connecting_stream
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid update");
+            let out_rec = snap.connections.iter().find(|c| {
+                c.direction == ConnectionDirection::Outgoing
+                    && c.remote_alias.as_deref() == Some("workstation")
+                    && c.work_state == ConnectionWorkState::CarryingWork
+            });
+            let in_rec = snap.connections.iter().find(|c| {
+                c.direction == ConnectionDirection::Incoming
+                    && c.work_state == ConnectionWorkState::CarryingWork
+            });
+            if let (Some(o), Some(i)) = (out_rec, in_rec) {
+                return (o.clone(), i.clone());
+            }
+        }
+    })
+    .await
+    .expect("connecting server observes concurrent outgoing and incoming live connections");
+    assert_ne!(fwd_out.connection_id, rev_in.connection_id);
+    assert_ne!(
+        fwd_out.primary.as_ref().unwrap().path_id,
+        rev_in.primary.as_ref().unwrap().path_id
+    );
+
+    // `serving` independently sees BOTH its Outgoing (`laptop`) and Incoming (`connecting`) connections.
+    let srv_snap = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch serving snapshot");
+    let srv_fwd_in = srv_snap
+        .connections
+        .iter()
+        .find(|c| {
+            c.direction == ConnectionDirection::Incoming
+                && c.work_state == ConnectionWorkState::CarryingWork
+        })
+        .expect("serving observes incoming forward connection")
+        .clone();
+    assert!(
+        srv_snap.connections.iter().any(|c| {
+            c.direction == ConnectionDirection::Outgoing
+                && c.remote_alias.as_deref() == Some("laptop")
+                && c.work_state == ConnectionWorkState::CarryingWork
+        }),
+        "serving observes outgoing reverse connection"
+    );
+
+    // 3. Close the forward connection and establish a FRESH connection at the exact SAME address:
+    //    must mint a brand-new opaque connection_id and path_id on BOTH outbound and inbound while
+    //    leaving the independent reverse pairing untouched.
+    drop(forward_sub);
+    pair.wire.set_online(false).await;
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = connecting_stream
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid update");
+            if !snap
+                .connections
+                .iter()
+                .any(|c| c.connection_id == fwd_out.connection_id)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("old forward connection closes when wire drops");
+
+    pair.wire.set_online(true).await;
+    let fresh_forward_sub = http
+        .get(format!(
+            "{}/v1/remotes/workstation/v1/session-events",
+            pair.connecting.descriptor().base_url
+        ))
+        .bearer_auth(&pair.connecting.descriptor().token)
+        .send()
+        .await
+        .expect("open fresh forward subscription at same address");
+    assert!(fresh_forward_sub.status().is_success());
+
+    let fresh_fwd_out = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = connecting_stream
+                .next()
+                .await
+                .expect("stream open")
+                .expect("valid update");
+            if let Some(o) = snap.connections.iter().find(|c| {
+                c.direction == ConnectionDirection::Outgoing
+                    && c.remote_alias.as_deref() == Some("workstation")
+                    && c.work_state == ConnectionWorkState::CarryingWork
+            }) {
+                // Reverse pairing stayed untouched with its original connection_id!
+                assert!(
+                    snap.connections
+                        .iter()
+                        .any(|c| c.connection_id == rev_in.connection_id
+                            && c.direction == ConnectionDirection::Incoming),
+                    "independent reverse pairing must stay untouched"
+                );
+                return o.clone();
+            }
+        }
+    })
+    .await
+    .expect("fresh forward connection appears at same address");
+    assert_ne!(
+        fresh_fwd_out.connection_id, fwd_out.connection_id,
+        "fresh outgoing connection at the same address must get a fresh opaque ID"
+    );
+    assert_ne!(
+        fresh_fwd_out.primary.as_ref().unwrap().path_id,
+        fwd_out.primary.as_ref().unwrap().path_id,
+        "fresh outgoing connection at the same address must get a fresh path instance ID"
+    );
+
+    let srv_snap_after = serving_admin
+        .local_connectivity_snapshot()
+        .await
+        .expect("fetch serving snapshot after fresh connection");
+    let srv_fresh_in = srv_snap_after
+        .connections
+        .iter()
+        .find(|c| {
+            c.direction == ConnectionDirection::Incoming
+                && c.work_state == ConnectionWorkState::CarryingWork
+        })
+        .expect("serving observes fresh incoming connection");
+    assert_ne!(
+        srv_fresh_in.connection_id, srv_fwd_in.connection_id,
+        "fresh incoming connection at the same address must get a fresh opaque ID"
+    );
+    assert_ne!(
+        srv_fresh_in.primary.as_ref().unwrap().path_id,
+        srv_fwd_in.primary.as_ref().unwrap().path_id,
+        "fresh incoming connection at the same address must get a fresh path instance ID"
+    );
+
+    // 4. Loss of continuity: shutting down the local server terminates the loopback SSE stream cleanly.
+    drop(fresh_forward_sub);
+    drop(reverse_sub);
+    pair.connecting
+        .shutdown()
+        .await
+        .expect("shutdown connecting server");
+    timeout(PROGRESS_DEADLINE, async {
+        while let Some(Ok(_)) = connecting_stream.next().await {}
+    })
+    .await
+    .expect("loopback connectivity SSE stream ends cleanly on server shutdown");
+}

@@ -7,7 +7,7 @@
 //! the latest, and as the Server stops. A Peer coming or going is told as any
 //! change of the Peers is; one merely heard from again is not.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shaman_identity::Fingerprint;
@@ -29,6 +29,7 @@ type PathKey = (ServingPathKind, Option<RelayLegCarrier>);
 struct LiveIncomingConnection {
     connection_id: u64,
     path_id: u64,
+    route_instance: Option<u64>,
     kind: ServingPathKind,
     this_device_carrier: Option<RelayLegCarrier>,
     draining: bool,
@@ -48,8 +49,12 @@ impl LiveIncomingConnection {
             missing_evidence.push(MissingConnectionEvidence::PrimaryPath);
             None
         } else {
+            let path_id = match self.route_instance {
+                Some(route_id) => format!("path-in-{}-r{route_id}", self.path_id),
+                None => format!("path-in-{}", self.path_id),
+            };
             Some(PathInstance {
-                path_id: format!("path-in-{}", self.path_id),
+                path_id,
                 kind: self.kind,
                 this_device_carrier: self.this_device_carrier,
                 remote_carrier: None,
@@ -115,6 +120,19 @@ pub(super) struct IncomingConnectionHandle {
 }
 
 impl IncomingConnectionHandle {
+    pub(super) fn mark_draining(&self) {
+        let changed = {
+            let mut connections = self.peers.connections();
+            connections
+                .get_mut(&self.id)
+                .and_then(|peer_conns| peer_conns.get_mut(&self.connection_id))
+                .is_some_and(|conn| !std::mem::replace(&mut conn.draining, true))
+        };
+        if changed {
+            self.peers.tell_connectivity();
+        }
+    }
+
     pub(super) fn bind_subscription(
         &self,
         kind: SubscriptionKind,
@@ -193,9 +211,22 @@ impl PeerConnection {
         }
     }
 
+    /// Marks this incoming connection as draining (finishing existing work
+    /// while no longer accepting new work) until actual closure.
+    pub(super) fn mark_draining(&self) {
+        self.handle().mark_draining();
+    }
+
     /// Move exactly one open connection without reporting a disconnect or
-    /// changing the last time the peer made a request.
-    pub(super) fn moved_to(&mut self, kind: ServingPathKind, udp: Option<bool>) {
+    /// changing the last time the peer made a request. When `route_instance`
+    /// is supplied (e.g. a multipath QUIC `RouteId`), moves between distinct
+    /// paths of the same transport kind produce distinct path instance IDs.
+    pub(super) fn moved_to(
+        &mut self,
+        kind: ServingPathKind,
+        udp: Option<bool>,
+        route_instance: Option<u64>,
+    ) {
         let local = udp.map(|used| {
             if used {
                 RelayLegCarrier::Udp
@@ -211,14 +242,18 @@ impl PeerConnection {
             let Some(conn) = peer_conns.get_mut(&self.connection_id) else {
                 return;
             };
-            if conn.kind == kind && conn.this_device_carrier == local {
+            if conn.kind == kind
+                && conn.this_device_carrier == local
+                && conn.route_instance == route_instance
+            {
                 false
             } else {
-                if conn.kind != kind {
+                if route_instance.is_none() && conn.kind != kind {
                     conn.path_id = NEXT_INCOMING_PATH_ID.fetch_add(1, Ordering::Relaxed);
                 }
                 conn.kind = kind;
                 conn.this_device_carrier = local;
+                conn.route_instance = route_instance;
                 true
             }
         };
@@ -284,6 +319,7 @@ impl PeerRecords {
                 LiveIncomingConnection {
                     connection_id,
                     path_id,
+                    route_instance: None,
                     kind: path,
                     this_device_carrier,
                     draining: false,
@@ -334,15 +370,11 @@ impl PeerRecords {
 
     /// Individual live incoming connections across all enrolled peers (`#1278`).
     pub(super) fn live_connections(&self) -> Vec<LiveConnectionRecord> {
-        let enrolled: HashMap<String, String> = self
-            .read()
-            .iter()
-            .map(|peer| (peer.id.clone(), peer.id.clone()))
-            .collect();
+        let enrolled: HashSet<String> = self.read().iter().map(|peer| peer.id.clone()).collect();
         let connections = self.connections();
         let mut records = Vec::new();
         for (peer_id, peer_conns) in connections.iter() {
-            if !enrolled.contains_key(peer_id) {
+            if !enrolled.contains(peer_id) {
                 continue;
             }
             for conn in peer_conns.values() {
@@ -474,5 +506,131 @@ impl PeerListing {
             changes: Arc::new(watch::Sender::new(0)),
             ceilings: Default::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{PeerCapability, PostureCeiling};
+
+    fn peers_with_one(pin: Fingerprint) -> PeerRecords {
+        let records = PeerListing::empty().0;
+        let stored = StoredPeer {
+            id: pin.to_hex(),
+            pin,
+            name: "Studio".to_owned(),
+            offer: None,
+            arrived_via_wsl: false,
+            capabilities: vec![PeerCapability::SessionsRead],
+            posture_ceiling: PostureCeiling::Routine,
+            paired_at: None,
+            last_seen_at: None,
+            identity: None,
+            grant_edits: 0,
+        };
+        records.records.write().unwrap().push(stored);
+        records
+    }
+
+    #[test]
+    fn incoming_draining_connection_appears_beside_replacement_until_closure() {
+        let pin = Fingerprint::from_bytes([0x42; 32]);
+        let peers = peers_with_one(pin);
+
+        let conn1 = peers.connected_on(pin, ServingPathKind::DirectTcp);
+        let sub = conn1
+            .handle()
+            .bind_subscription(SubscriptionKind::SessionEvents, Some("sess-1".to_owned()));
+        let before = peers.live_connections();
+        assert_eq!(before.len(), 1);
+        let id1 = before[0].connection_id.clone();
+        assert_eq!(before[0].work_state, ConnectionWorkState::CarryingWork);
+        assert_eq!(before[0].subscriptions.len(), 1);
+
+        // Mark conn1 draining and open a fresh replacement connection for the same peer.
+        conn1.mark_draining();
+        let conn2 = peers.connected_on(pin, ServingPathKind::DirectTcp);
+        let overlapping = peers.live_connections();
+        assert_eq!(overlapping.len(), 2);
+        let draining = overlapping
+            .iter()
+            .find(|c| c.connection_id == id1)
+            .expect("draining incoming connection visible");
+        assert_eq!(draining.work_state, ConnectionWorkState::Draining);
+        assert_eq!(draining.subscriptions.len(), 1);
+
+        let replacement = overlapping
+            .iter()
+            .find(|c| c.connection_id != id1)
+            .expect("replacement incoming connection visible");
+        assert_eq!(replacement.work_state, ConnectionWorkState::Idle);
+        assert_ne!(
+            replacement.primary.as_ref().unwrap().path_id,
+            draining.primary.as_ref().unwrap().path_id
+        );
+
+        // Actual closure removes the draining connection while leaving replacement live.
+        drop(sub);
+        drop(conn1);
+        let after_close = peers.live_connections();
+        assert_eq!(after_close.len(), 1);
+        assert_eq!(after_close[0].connection_id, replacement.connection_id);
+        drop(conn2);
+        assert!(peers.live_connections().is_empty());
+    }
+
+    #[test]
+    fn incoming_quic_same_kind_path_move_updates_path_instance_without_changing_connection_id() {
+        let pin = Fingerprint::from_bytes([0x77; 32]);
+        let peers = peers_with_one(pin);
+
+        let mut conn = peers.connected_on(pin, ServingPathKind::DirectQuic);
+        conn.moved_to(ServingPathKind::DirectQuic, None, Some(1));
+        let first = peers.live_connections();
+        assert_eq!(first.len(), 1);
+        let conn_id = first[0].connection_id.clone();
+        let path1 = first[0].primary.as_ref().unwrap().path_id.clone();
+
+        // Moving to a different DirectQuic path instance (route 2) changes path_id while keeping connection_id.
+        conn.moved_to(ServingPathKind::DirectQuic, None, Some(2));
+        let second = peers.live_connections();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].connection_id, conn_id);
+        let path2 = second[0].primary.as_ref().unwrap().path_id.clone();
+        assert_ne!(
+            path2, path1,
+            "same-kind move to a distinct path instance must change path_id"
+        );
+
+        // Moving to RelayQuic route 3 with UDP, then switching only local leg carrier to WebSocket on route 3
+        // keeps the same path_id and connection_id; moving to relay route 4 changes path_id.
+        conn.moved_to(ServingPathKind::RelayQuic, Some(true), Some(3));
+        let r3_udp = peers.live_connections();
+        let path_r3 = r3_udp[0].primary.as_ref().unwrap().path_id.clone();
+        assert_eq!(
+            r3_udp[0].primary.as_ref().unwrap().this_device_carrier,
+            Some(RelayLegCarrier::Udp)
+        );
+        conn.moved_to(ServingPathKind::RelayQuic, Some(false), Some(3));
+        let r3_ws = peers.live_connections();
+        assert_eq!(r3_ws[0].connection_id, conn_id);
+        assert_eq!(
+            r3_ws[0].primary.as_ref().unwrap().path_id,
+            path_r3,
+            "local relay leg carrier change on the same route keeps path_id intact"
+        );
+        assert_eq!(
+            r3_ws[0].primary.as_ref().unwrap().this_device_carrier,
+            Some(RelayLegCarrier::WebSocket)
+        );
+        conn.moved_to(ServingPathKind::RelayQuic, Some(true), Some(4));
+        let r4 = peers.live_connections();
+        assert_eq!(r4[0].connection_id, conn_id);
+        assert_ne!(
+            r4[0].primary.as_ref().unwrap().path_id,
+            path_r3,
+            "switching to a distinct relay route instance must change path_id"
+        );
     }
 }

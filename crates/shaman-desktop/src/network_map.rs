@@ -363,7 +363,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             .get_or_insert(clock);
         if clock - last_refresh >= interval {
             window.network_map.last_passive_refresh_at = Some(clock);
-            window.request_passive_connectivity_snapshot();
+            window.read_passive_serving_diagnostics();
             next_wake = Some(window.timings.network_map_refresh);
         } else {
             let remaining = (interval - (clock - last_refresh)).max(0.001);

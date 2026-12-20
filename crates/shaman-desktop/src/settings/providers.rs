@@ -793,6 +793,10 @@ impl Window {
                 self.land_local_connectivity_snapshot(snapshot);
                 return Vec::new();
             }
+            OwnAnswer::LocalConnectivityStreamLost => {
+                self.land_local_connectivity_stream_lost();
+                return Vec::new();
+            }
         };
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {

@@ -101,6 +101,10 @@ pub enum OwnAnswer {
     LocalConnectivityUpdated {
         snapshot: LocalConnectivitySnapshot,
     },
+    /// The passive loopback connectivity SSE stream dropped or errored; the
+    /// window must withdraw live connection claims until a fresh snapshot
+    /// arrives after reconnect (`#1278`).
+    LocalConnectivityStreamLost,
 }
 
 /// What the settings view asks of this machine's Server about its Peers, each under the request number its answer names.

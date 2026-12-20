@@ -147,6 +147,12 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
                 ));
             }
             loop {
+                let connectivity_changed = async {
+                    tokio::select! {
+                        r = outgoing_changes.changed() => r,
+                        r = incoming_changes.changed() => r,
+                    }
+                };
                 tokio::select! {
                     biased;
                     changed = shutdown.changed() => {
@@ -154,22 +160,7 @@ async fn local_connectivity_events(State(state): State<AppState>, headers: Heade
                             return None;
                         }
                     }
-                    changed = outgoing_changes.changed() => {
-                        if changed.is_err() {
-                            return None;
-                        }
-                        let snapshot = build_local_connectivity_snapshot(&state);
-                        if let Ok(json) = serde_json::to_string(&snapshot) {
-                            let event = Event::default()
-                                .event(LOCAL_CONNECTIVITY_CHANGED_EVENT)
-                                .data(json);
-                            return Some((
-                                Ok(event),
-                                (None, state, outgoing_changes, incoming_changes, shutdown),
-                            ));
-                        }
-                    }
-                    changed = incoming_changes.changed() => {
+                    changed = connectivity_changed => {
                         if changed.is_err() {
                             return None;
                         }

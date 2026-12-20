@@ -1114,6 +1114,13 @@ impl ConnectionDirection {
             Self::Incoming => "Incoming",
         }
     }
+
+    pub const fn arrow(self) -> &'static str {
+        match self {
+            Self::Outgoing => "→",
+            Self::Incoming => "←",
+        }
+    }
 }
 
 /// Work standing of one live authenticated connection, derived strictly from

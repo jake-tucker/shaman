@@ -324,6 +324,14 @@ impl Window {
         self.reconcile_network_map();
     }
 
+    /// Withdraws live connection claims when the loopback connectivity stream
+    /// drops or errors, resetting the revision floor so the fresh snapshot on
+    /// reconnect is accepted cleanly (`#1278`).
+    pub(crate) fn land_local_connectivity_stream_lost(&mut self) {
+        self.settings.serving.reset_passive_connectivity();
+        self.reconcile_network_map();
+    }
+
     /// Toggles the passive details panel for paired remote `name` without
     /// initiating any network probe.
     pub(crate) fn toggle_remote_details(&mut self, name: &str) {

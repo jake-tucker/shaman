@@ -1408,14 +1408,10 @@ fn list_connection_row(
             && sel_key == pairing_key
             && connection_id == &conn.connection_id
     );
-    let arrow = match conn.direction {
-        ConnectionDirection::Outgoing => "→",
-        ConnectionDirection::Incoming => "←",
-    };
     let mut line = format!(
         "{} · {}",
         conn.connection_id,
-        connection_edge_label(arrow, conn, paused)
+        connection_edge_label(conn, paused)
     );
     if !conn.missing_evidence.is_empty() {
         let missing = conn
@@ -1743,7 +1739,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             Button::new(format!(
                                 "{} · {}",
                                 conn.connection_id,
-                                connection_edge_label("→", conn, out.access.is_paused())
+                                connection_edge_label(conn, out.access.is_paused())
                             ))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
@@ -1832,7 +1828,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                             Button::new(format!(
                                 "{} · {}",
                                 conn.connection_id,
-                                connection_edge_label("←", conn, inc.access.is_paused())
+                                connection_edge_label(conn, inc.access.is_paused())
                             ))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)

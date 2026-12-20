@@ -71,21 +71,35 @@ impl Client for Desktop {
                 let administration = context.managed.administration();
                 let answers = context.answers();
                 self.connectivity_stream = Some(tokio::spawn(async move {
-                    let Ok(mut stream) = administration.local_connectivity_events().await else {
-                        return;
-                    };
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            Ok(snapshot) => {
-                                if answers
-                                    .send(OwnAnswer::LocalConnectivityUpdated { snapshot })
-                                    .is_err()
-                                {
-                                    break;
+                    const INITIAL_BACKOFF: std::time::Duration =
+                        std::time::Duration::from_millis(250);
+                    const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+                    let mut backoff = INITIAL_BACKOFF;
+                    loop {
+                        if let Ok(mut stream) = administration.local_connectivity_events().await {
+                            while let Some(item) = stream.next().await {
+                                match item {
+                                    Ok(snapshot) => {
+                                        backoff = INITIAL_BACKOFF;
+                                        if answers
+                                            .send(OwnAnswer::LocalConnectivityUpdated { snapshot })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => break,
                                 }
                             }
-                            Err(_) => break,
                         }
+                        if answers
+                            .send(OwnAnswer::LocalConnectivityStreamLost)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
                     }
                 }));
             }

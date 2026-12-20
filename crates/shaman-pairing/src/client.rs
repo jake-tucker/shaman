@@ -4189,13 +4189,13 @@ enum AnswerBodyInner {
 pub struct AnswerBody {
     inner: AnswerBodyInner,
     pub _place: Option<tokio::sync::OwnedSemaphorePermit>,
-    pub _observation: Option<Arc<CarrierObservation>>,
-    pub _subscription: Option<SubscriptionGuard>,
+    pub observation: Option<Arc<CarrierObservation>>,
+    pub subscription: Option<SubscriptionGuard>,
 }
 
 impl Drop for AnswerBody {
     fn drop(&mut self) {
-        if let Some(obs) = self._observation.take() {
+        if let Some(obs) = self.observation.take() {
             obs.release_body();
         }
     }
@@ -4601,8 +4601,8 @@ impl Carrier {
                     Ok(response.map(|body| AnswerBody {
                         inner: AnswerBodyInner::Http2(body),
                         _place: place,
-                        _observation: Some(observation),
-                        _subscription: subscription,
+                        observation: Some(observation),
+                        subscription,
                     }))
                 }
                 Err(mut error) => {
@@ -4628,8 +4628,8 @@ impl Carrier {
                     Ok(response.map(|body| AnswerBody {
                         inner: AnswerBodyInner::Custom(body),
                         _place: place,
-                        _observation: Some(observation),
-                        _subscription: subscription,
+                        observation: Some(observation),
+                        subscription,
                     }))
                 }
                 Err(err) => Err(Unanswered {

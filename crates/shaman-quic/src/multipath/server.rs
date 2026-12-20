@@ -134,6 +134,7 @@ enum ServerCommand {
 pub struct ServerMultipathHandle {
     pub(crate) probes: Option<Arc<crate::packet::traversal::Responder>>,
     primary: tokio::sync::watch::Receiver<RouteOwner>,
+    primary_route: tokio::sync::watch::Receiver<(RouteId, RouteOwner)>,
     cmd_tx: mpsc::Sender<ServerCommand>,
     event_tx: broadcast::Sender<MultipathEvent>,
 }
@@ -142,6 +143,12 @@ impl ServerMultipathHandle {
     /// Last scheduler choice, independent of route offers and handshakes.
     pub fn primary(&self) -> tokio::sync::watch::Receiver<RouteOwner> {
         self.primary.clone()
+    }
+
+    /// Last scheduler choice with its distinct path-instance [`RouteId`],
+    /// allowing observers to distinguish moves between paths of the same kind.
+    pub fn primary_route(&self) -> tokio::sync::watch::Receiver<(RouteId, RouteOwner)> {
+        self.primary_route.clone()
     }
 
     /// Explicitly rejects server-side path opening: only the QUIC client opens paths
@@ -247,6 +254,7 @@ impl BoundedPendingRemoteStatus {
 /// Bounded driver task coordinating the server's QUIC multipath scheduler.
 pub struct ServerMultipathDriver {
     primary: tokio::sync::watch::Sender<RouteOwner>,
+    primary_route: tokio::sync::watch::Sender<(RouteId, RouteOwner)>,
     conn: Connection,
     pub(crate) initiate_idle_ping: bool,
     path_events: noq::PathEvents,
@@ -333,14 +341,18 @@ impl ServerMultipathCoordinator {
         let pending_cap = config.max_managed_routes;
 
         let (primary, observed) = tokio::sync::watch::channel(initial_owner);
+        let (primary_route, observed_route) =
+            tokio::sync::watch::channel((RouteId(1), initial_owner));
         let handle = ServerMultipathHandle {
             probes: None,
             primary: observed,
+            primary_route: observed_route,
             cmd_tx,
             event_tx: event_tx.clone(),
         };
         let driver = ServerMultipathDriver {
             primary,
+            primary_route,
             initiate_idle_ping: true,
             conn: connection,
             path_events,
@@ -794,14 +806,14 @@ impl ServerMultipathDriver {
             }
         }
 
-        let owner = if let Some(entry) = self.routes.get_mut(&target_id) {
+        let (route_id, owner) = if let Some(entry) = self.routes.get_mut(&target_id) {
             entry.local_status = PathStatus::Available;
             entry.role = PathRole::Primary;
             entry.dead = false;
             entry
                 .liveness
                 .reset_healthy(now, self.conn.path_progress(target_id));
-            entry.owner
+            (entry.route_id, entry.owner)
         } else {
             return;
         };
@@ -811,6 +823,7 @@ impl ServerMultipathDriver {
             "server QUIC promoted path={target_id:?} owner={owner:?} reason={reason:?}"
         );
         self.primary.send_replace(owner);
+        self.primary_route.send_replace((route_id, owner));
         self.promotions += 1;
         let _ = self.event_tx.send(MultipathEvent::PathPromoted {
             from: old_primary,

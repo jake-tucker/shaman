@@ -5,14 +5,13 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::ManagedEvent;
 use shaman_protocol::settings::SettingGroup;
 use shaman_protocol::{
-    ActiveConnectionDetail, BoundSubscription, ConnectionDirection, ConnectionWorkState,
-    ListenerState, LiveConnectionRecord, LocalConnectivitySnapshot, LocalDiscoveryAssociation,
+    ActiveConnectionDetail, ConnectionDirection, ConnectionWorkState, ListenerState,
+    LiveConnectionRecord, LocalConnectivitySnapshot, LocalDiscoveryAssociation,
     LocalDiscoveryCorroborationKind, LocalDiscoveryInferredGroup, LocalDiscoveryInterfaceGroup,
     LocalDiscoveryInterfaceKind, LocalDiscoveryPlatformSupport, LocalDiscoverySnapshot,
-    LocalDiscoveryStanding, MissingConnectionEvidence, Outlook, PathInstance, Peer, PeerActivePath,
-    PeerGrant, PeerGrantPreset, PostureCeiling, RelayLegCarrier, Remote,
-    RemoteConnectivitySnapshot, RemoteStatus, ServingPathKind, ServingStanding, StatedGrant,
-    SubscriptionKind, UdpBindStatus, Way,
+    LocalDiscoveryStanding, Outlook, PathInstance, Peer, PeerActivePath, PeerGrant,
+    PeerGrantPreset, PostureCeiling, Remote, RemoteConnectivitySnapshot, RemoteStatus,
+    ServingPathKind, ServingStanding, StatedGrant, UdpBindStatus, Way,
 };
 
 use super::model::{
@@ -1000,10 +999,11 @@ fn local_discovery_groups_coexist_with_relay_path_and_keep_one_machine_with_all_
     );
     let (mut rt, mut replies) = attach_with_pairings(vec![studio, pocket], Vec::new());
 
-    // Open the network map: must only read passive local diagnostics (no probes or discovery).
+    // Open the network map: must only read passive local diagnostics and subscribe to the
+    // passive loopback connectivity stream (no probes or discovery).
     press(&mut rt, NETWORK_MAP_BUTTON_KEY);
     let asks = asked(&mut replies);
-    assert_eq!(asks.len(), 1);
+    assert_eq!(asks.len(), 2);
     assert_only_passive_local_reads(&asks);
 
     // Deliver a passive loopback snapshot where Studio is actively using a Shaman relay
@@ -1519,7 +1519,7 @@ fn open_map_expires_local_discovery_groups_advances_age_and_refreshes_passively_
 
     press(&mut rt, NETWORK_MAP_BUTTON_KEY);
     let initial_asks = asked(&mut replies);
-    assert_eq!(initial_asks.len(), 1);
+    assert_eq!(initial_asks.len(), 2);
     assert_only_passive_local_reads(&initial_asks);
 
     let short_ttl = LocalDiscoverySnapshot {
@@ -2296,119 +2296,8 @@ fn inferred_group_splits_on_expiry_contradiction_and_roam_preserving_selection_a
 
 #[test]
 fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_evidence() {
-    let studio_out = make_remote(
-        "Studio",
-        STUDIO_FP,
-        RemoteStatus::Available,
-        Some(operate_grant()),
-    );
-    let studio_in = make_peer(
-        STUDIO_FP,
-        "Studio",
-        STUDIO_FP,
-        true,
-        vec![PeerActivePath::new(ServingPathKind::RelayQuic, 1)],
-        operate_grant(),
-    );
-    let (mut rt, mut replies) = attach_with_pairings(vec![studio_out], vec![studio_in]);
-
-    press(&mut rt, NETWORK_MAP_BUTTON_KEY);
-    let asks = asked(&mut replies);
-    assert_only_passive_local_reads(&asks);
-
-    // Land a coherent snapshot with:
-    // - Two simultaneous same-kind Outgoing DirectQuic connections (one CarryingWork with 2 subs, one Idle)
-    // - One Outgoing Draining DirectTcp connection
-    // - One Outgoing connection with missing primary path evidence
-    // - One concurrent Incoming RelayQuic connection on the independent reverse pairing with missing relay leg evidence
-    let snapshot = LocalConnectivitySnapshot {
-        revision: 10,
-        connections: vec![
-            LiveConnectionRecord {
-                connection_id: "conn-out-1".to_owned(),
-                direction: ConnectionDirection::Outgoing,
-                peer_fingerprint: STUDIO_FP.to_owned(),
-                remote_alias: Some("Studio".to_owned()),
-                peer_id: None,
-                primary: Some(PathInstance::new("path-out-1", ServingPathKind::DirectQuic)),
-                work_state: ConnectionWorkState::CarryingWork,
-                subscriptions: vec![
-                    BoundSubscription {
-                        subscription_id: "sub-out-1".to_owned(),
-                        kind: SubscriptionKind::SessionEvents,
-                        session_id: Some("sess-quiet".to_owned()),
-                    },
-                    BoundSubscription {
-                        subscription_id: "sub-out-2".to_owned(),
-                        kind: SubscriptionKind::BrokeredSubagentEvents,
-                        session_id: Some("subagent-9".to_owned()),
-                    },
-                ],
-                missing_evidence: Vec::new(),
-            },
-            LiveConnectionRecord {
-                connection_id: "conn-out-2".to_owned(),
-                direction: ConnectionDirection::Outgoing,
-                peer_fingerprint: STUDIO_FP.to_owned(),
-                remote_alias: Some("Studio".to_owned()),
-                peer_id: None,
-                primary: Some(PathInstance::new("path-out-2", ServingPathKind::DirectQuic)),
-                work_state: ConnectionWorkState::Idle,
-                subscriptions: Vec::new(),
-                missing_evidence: Vec::new(),
-            },
-            LiveConnectionRecord {
-                connection_id: "conn-out-3".to_owned(),
-                direction: ConnectionDirection::Outgoing,
-                peer_fingerprint: STUDIO_FP.to_owned(),
-                remote_alias: Some("Studio".to_owned()),
-                peer_id: None,
-                primary: Some(PathInstance::new("path-out-3", ServingPathKind::DirectTcp)),
-                work_state: ConnectionWorkState::Draining,
-                subscriptions: vec![BoundSubscription {
-                    subscription_id: "sub-out-3".to_owned(),
-                    kind: SubscriptionKind::SessionEvents,
-                    session_id: Some("sess-draining".to_owned()),
-                }],
-                missing_evidence: Vec::new(),
-            },
-            LiveConnectionRecord {
-                connection_id: "conn-out-4".to_owned(),
-                direction: ConnectionDirection::Outgoing,
-                peer_fingerprint: STUDIO_FP.to_owned(),
-                remote_alias: Some("Studio".to_owned()),
-                peer_id: None,
-                primary: None,
-                work_state: ConnectionWorkState::Unknown,
-                subscriptions: Vec::new(),
-                missing_evidence: vec![
-                    MissingConnectionEvidence::PrimaryPath,
-                    MissingConnectionEvidence::WorkState,
-                ],
-            },
-            LiveConnectionRecord {
-                connection_id: "conn-in-1".to_owned(),
-                direction: ConnectionDirection::Incoming,
-                peer_fingerprint: STUDIO_FP.to_owned(),
-                remote_alias: None,
-                peer_id: Some(STUDIO_FP.to_owned()),
-                primary: Some(PathInstance {
-                    path_id: "path-in-1".to_owned(),
-                    kind: ServingPathKind::RelayQuic,
-                    this_device_carrier: Some(RelayLegCarrier::Udp),
-                    remote_carrier: None,
-                }),
-                work_state: ConnectionWorkState::Idle,
-                subscriptions: Vec::new(),
-                missing_evidence: vec![MissingConnectionEvidence::RemoteRelayCarrier],
-            },
-        ],
-        remotes: Vec::new(),
-    };
-
-    rt.update(|w, _| {
-        w.land_local_connectivity_snapshot(snapshot);
-    });
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "network-map-connections");
     rt.frame(1.0 / 60.0);
 
     // 1. Graph has 5 distinct selectable edges (4 outgoing + 1 incoming) for Studio.
@@ -2429,12 +2318,9 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
         .is_some()
     );
 
-    // 2. Switch to List view: every live connection has its own selectable row.
-    rt.update(|w, tx| {
-        super::mutate_target(w, &MapTarget::InPlace, tx, |m, snap, _| {
-            m.set_presentation(MapPresentation::List, snap);
-        });
-    });
+    // 2. Pose the named connection-inspector scene in List presentation: every live connection has
+    //    its own selectable row and conn-out-1 is selected in the inspector.
+    crate::testing::pose(&mut rt, "network-map-connection-inspector");
     rt.frame(1.0 / 60.0);
     for id in [
         "conn-out-1",
@@ -2448,9 +2334,6 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
             "list must render individual row for {id}"
         );
     }
-
-    // 3. Select conn-out-1 -> inspector shows opaque ID, path instance, Carrying work, and both subs.
-    press(&mut rt, &view::list_connection_key("conn-out-1"));
     assert_eq!(
         rt.state
             .network_map
@@ -2465,7 +2348,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
         }
     );
 
-    // 4. Stale revision (9 < 10) must be rejected without clobbering revision 10.
+    // 3. Stale revision (9 < 10) must be rejected without clobbering revision 10.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             revision: 9,
@@ -2475,7 +2358,7 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
     });
     assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 5);
 
-    // 5. Newer revision (11) where conn-out-1 closes -> selection falls back to parent Outgoing pairing with notice.
+    // 4. Newer revision (11) where conn-out-1 closes -> selection falls back to parent Outgoing pairing with notice.
     rt.update(|w, _| {
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             revision: 11,
@@ -2492,4 +2375,77 @@ fn live_connections_render_concurrent_same_kind_draining_quiet_subs_and_missing_
         }
     );
     assert_eq!(map.notice.as_deref(), Some("Selected connection closed."));
+}
+
+#[test]
+fn loopback_stream_drop_withdraws_live_claims_and_accepts_fresh_snapshot_after_reconnect() {
+    let mut rt = Opening::new().open().rt;
+    crate::testing::pose(&mut rt, "network-map-connection-inspector");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 5);
+
+    // Stream drops/errors -> live connection claims are withdrawn immediately and outgoing
+    // connectivity reverts to Unknown (not yet observed) rather than leaving stale connections live.
+    rt.update(|w, _| {
+        w.land_local_connectivity_stream_lost();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 0);
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .unwrap()
+            .connectivity,
+        OutgoingConnectivity::Unknown
+    );
+    assert_eq!(
+        rt.state
+            .network_map
+            .window(&MapTarget::InPlace)
+            .unwrap()
+            .selection,
+        MapSelection::Outgoing {
+            fingerprint: STUDIO_FP.to_owned(),
+            alias: "Studio".to_owned(),
+        }
+    );
+
+    // After reconnect (even if the restarted server's revision starts back at 1 < previous 10),
+    // the fresh snapshot is accepted cleanly and restores live connections.
+    rt.update(|w, _| {
+        w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
+            revision: 1,
+            connections: vec![LiveConnectionRecord {
+                connection_id: "conn-out-fresh".to_owned(),
+                direction: ConnectionDirection::Outgoing,
+                peer_fingerprint: STUDIO_FP.to_owned(),
+                remote_alias: Some("Studio".to_owned()),
+                peer_id: None,
+                primary: Some(PathInstance::new(
+                    "path-out-fresh",
+                    ServingPathKind::DirectQuic,
+                )),
+                work_state: ConnectionWorkState::Idle,
+                subscriptions: Vec::new(),
+                missing_evidence: Vec::new(),
+            }],
+            remotes: Vec::new(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.network_map.snapshot().live_connection_count(), 1);
+    assert_eq!(
+        rt.state
+            .network_map
+            .snapshot()
+            .outgoing(STUDIO_FP, "Studio")
+            .unwrap()
+            .connectivity,
+        OutgoingConnectivity::Connected {
+            path_summary: "Direct · QUIC".to_owned(),
+            is_relay: false,
+        }
+    );
 }

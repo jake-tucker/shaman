@@ -922,7 +922,7 @@ fn outgoing_connectivity(
         };
         let is_relay = live_connections
             .iter()
-            .any(|c| c.primary_path.as_ref().is_some_and(|p| p.kind.is_relay()));
+            .any(|c| c.primary.as_ref().is_some_and(|p| p.kind.is_relay()));
         return OutgoingConnectivity::Connected {
             path_summary,
             is_relay,
@@ -2097,11 +2097,7 @@ impl NetworkMapWindow {
                         )
                         .tone(tone)
                         .style(EdgeStyle::Straight)
-                        .label(connection_edge_label(
-                            "→",
-                            conn,
-                            out.access.is_paused(),
-                        ));
+                        .label(connection_edge_label(conn, out.access.is_paused()));
                         graph.add_edge(edge);
                     }
                 }
@@ -2166,11 +2162,7 @@ impl NetworkMapWindow {
                         )
                         .tone(tone)
                         .style(EdgeStyle::Straight)
-                        .label(connection_edge_label(
-                            "←",
-                            conn,
-                            inc.access.is_paused(),
-                        ));
+                        .label(connection_edge_label(conn, inc.access.is_paused()));
                         graph.add_edge(edge);
                     }
                 }
@@ -2280,13 +2272,9 @@ fn lane_offset(lane: usize, total: usize) -> f32 {
     }
 }
 
-pub(crate) fn connection_edge_label(
-    arrow: &str,
-    conn: &LiveConnectionRecord,
-    paused: bool,
-) -> String {
+pub(crate) fn connection_edge_label(conn: &LiveConnectionRecord, paused: bool) -> String {
     let mut parts = vec![
-        format!("{arrow} {}", conn.primary_label()),
+        format!("{} {}", conn.direction.arrow(), conn.primary_label()),
         conn.work_state.label().to_owned(),
     ];
     if !conn.subscriptions.is_empty() {

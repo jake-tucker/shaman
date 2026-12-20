@@ -106,8 +106,7 @@ pub use connectivity::{
     PathInstance, PeerActivePath, RedactedHistoryEntry, RelayLegCarrier, RemoteAttemptDetail,
     RemoteConnectivitySnapshot, RemoteDiagnosticReason, ServingForwardingWarning, ServingPathKind,
     SubscriptionKind, UDP_DID_NOT_ANSWER, UdpBindStatus, classify_subscription_path,
-    format_check_age,
-    format_elapsed_age,
+    format_check_age, format_elapsed_age,
 };
 pub use direct_address::{
     DirectAddressPolicy, DirectAddressRejection, MAX_DIRECT_ADDRESSES, is_local_network_direct_ip,
