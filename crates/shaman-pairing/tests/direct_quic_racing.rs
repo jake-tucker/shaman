@@ -3015,3 +3015,206 @@ async fn standing_direct_tcp_upgrades_to_quic_on_timer_without_new_requests() {
         "background timer must upgrade standing direct TCP to direct QUIC without new requests"
     );
 }
+
+#[tokio::test]
+async fn standing_direct_tcp_timer_refreshes_stale_promotion_hook_and_retries() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let tcp_server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(1),
+            error: QuicDialError::udp_reachability("initial udp blocked"),
+        },
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(tcp_server.addr, tcp_server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(50),
+        direct_attempt_timeout: Duration::from_secs(2),
+        quic_upgrade_backoff: [
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+        ],
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // 1. Initial dial lands on direct TCP with a stale/rejecting hook.
+    let stale_rejections = Arc::new(AtomicUsize::new(0));
+    let stale_counter = Arc::clone(&stale_rejections);
+    let stale_hook: shaman_pairing::ConnectionUpgradedHook = Arc::new(move |_client, winner| {
+        stale_counter.fetch_add(1, Ordering::AcqRel);
+        winner.carrier.give_up();
+        None
+    });
+    let mut asked = Default::default();
+    let (_, _, c1, _) = client
+        .carrier_staged(
+            &input,
+            &resolver,
+            limits,
+            &mut asked,
+            true,
+            Some(&stale_hook),
+        )
+        .await
+        .unwrap()
+        .expect("TCP wins initial dial");
+    assert_eq!(c1.kind(), CarrierKind::Http2Tcp);
+
+    // 2. UDP recovers; first timer probe hits the stale hook and is rejected.
+    *quic.inner.default_behavior.lock().unwrap() = QuicBehavior::SucceedAfter {
+        delay: Duration::from_millis(5),
+        tag: "quic-after-hook-refresh",
+    };
+    for _ in 0..30 {
+        if stale_rejections.load(Ordering::Acquire) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        stale_rejections.load(Ordering::Acquire),
+        1,
+        "stale promotion hook must reject first winner"
+    );
+    assert_eq!(
+        client
+            .over(&Way::Direct(tcp_server.addr))
+            .standing()
+            .expect("standing TCP remains after stale rejection")
+            .kind(),
+        CarrierKind::Http2Tcp
+    );
+
+    // 3. Refresh the promotion hook via a subsequent carrier_staged call; the
+    //    still-running timer must pick up the fresh hook and promote to QUIC!
+    let fresh_hook: shaman_pairing::ConnectionUpgradedHook = Arc::new(|client, winner| {
+        let (_, direct_key, _) = client.install_upgraded_direct_winner(winner);
+        Some(direct_key)
+    });
+    let mut asked2 = Default::default();
+    let _ = client
+        .carrier_staged(
+            &input,
+            &resolver,
+            limits,
+            &mut asked2,
+            true,
+            Some(&fresh_hook),
+        )
+        .await
+        .unwrap();
+
+    let mut promoted = false;
+    for _ in 0..40 {
+        if client
+            .over(&Way::Direct(tcp_server.addr))
+            .standing()
+            .is_some_and(|c| c.kind() == CarrierKind::Http3DirectQuic)
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        promoted,
+        "timer loop must pick up refreshed promotion hook and upgrade standing direct TCP to QUIC"
+    );
+}
+
+#[tokio::test]
+async fn install_replaced_winner_with_direct_tcp_arms_backoff_against_immediate_redial() {
+    let server_id = fresh_identity();
+    let client_id = fresh_identity();
+    let tcp_server = TestH2Server::start(server_id.clone(), Duration::ZERO).await;
+
+    let quic = ScriptedQuicHarness::new(
+        server_id.clone(),
+        QuicBehavior::FailAfter {
+            delay: Duration::from_millis(1),
+            error: QuicDialError::udp_reachability("udp blocked"),
+        },
+    );
+    let dialer = base_dialer(
+        server_id.fingerprint(),
+        DirectQuicConfig::with_dialer(quic.clone()),
+        DirectProxies::given("", ""),
+        GivenRelays::default(),
+        Arc::new(UnsupportedWslTransport),
+        Duration::from_secs(5),
+    );
+    let tls = PinnedTls::new(server_id.fingerprint(), &client_id, None).unwrap();
+    let mut client = PairingHttpClient::asking_over(tls, dialer);
+    client.health_protocol = Some(PairingProtocol::CURRENT);
+    let client = Arc::new(client);
+
+    let input = StagedDialInput {
+        unproven_direct: vec![dual_ip_way(tcp_server.addr, tcp_server.addr.port())],
+        ..Default::default()
+    };
+    let limits = DirectDialLimits {
+        quic_tcp_head_start: Duration::from_millis(50),
+        direct_attempt_timeout: Duration::from_secs(2),
+        quic_upgrade_backoff: [
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_millis(800),
+            Duration::from_millis(1600),
+        ],
+        ..DirectDialLimits::default()
+    };
+    let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
+
+    // Dial TCP directly (without installing through carrier_staged) and install
+    // via install_replaced_winner, mirroring Redeemer::check / replacement paths.
+    let mut asked = Default::default();
+    let (_, _, _, unverified) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked, false, None)
+        .await
+        .unwrap()
+        .expect("TCP wins health-probe dial");
+    let winner = unverified.expect("require_health=false returns unverified winner");
+    assert_eq!(winner.carrier.kind(), CarrierKind::Http2Tcp);
+    assert_eq!(quic.calls(), 1);
+
+    // Clear any prior backoff (simulating a fresh install_replaced_winner path)
+    // and install the TCP winner.
+    client.install_replaced_winner(winner);
+
+    // Immediate follow-up request must NOT fire a 0s duplicate QUIC dial.
+    let mut asked2 = Default::default();
+    let (_, _, c2, _) = client
+        .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
+        .await
+        .unwrap()
+        .expect("standing TCP answers immediately");
+    assert_eq!(c2.kind(), CarrierKind::Http2Tcp);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        quic.calls(),
+        1,
+        "install_replaced_winner must arm initial backoff and prevent 0s duplicate QUIC probe"
+    );
+}

@@ -801,6 +801,31 @@ pub async fn verify_connection_health(
         .unwrap_or(ConnectionHealthResult::Failed)
 }
 
+/// Verifies `GET /health` on `winner` when `verify_health` is `Some`, attaching
+/// the verified health snapshot on success and returning `false` on rejection,
+/// failure, or exhausted budget.
+async fn verify_staged_winner_health(
+    winner: &mut StagedDialWinner,
+    verify_health: Option<PairingProtocol>,
+    budget: std::time::Duration,
+) -> bool {
+    let Some(protocol) = verify_health else {
+        return true;
+    };
+    if budget.is_zero() {
+        return false;
+    }
+    match verify_connection_health(&winner.carrier, protocol, budget).await {
+        ConnectionHealthResult::Compatible(health) => {
+            winner.carrier.verified_health = Some(Arc::new(*health));
+            true
+        }
+        ConnectionHealthResult::Revoked
+        | ConnectionHealthResult::Incompatible(_)
+        | ConnectionHealthResult::Failed => false,
+    }
+}
+
 /// Returns `true` if `input` contains at least one permitted candidate way.
 pub(crate) fn has_any_staged_way(input: &StagedDialInput) -> bool {
     !input.wsl_ports.is_empty()
@@ -1139,16 +1164,9 @@ pub struct PairingHttpClient {
     /// Coalesced bounded active direct retry triggered by changed
     /// `PairingUpdate` offers during active Relay use (Spec #1168, #507).
     pub changed_offer_retry: Arc<StdMutex<ChangedOfferRetry>>,
-    /// Cancellation handle for the single bounded late direct QUIC upgrade
-    /// permitted after TCP answers first (Spec #1168, ADR-0121, #1189).
-    pub late_upgrade_cancel: Arc<StdMutex<Option<watch::Sender<()>>>>,
-    /// Tracks the active bounded late direct QUIC upgrade ID (`0` = none),
-    /// preventing an older superseded task's drop guard from clearing a newer
-    /// late upgrade's in-flight state.
-    pub(crate) late_upgrade_active_id: Arc<AtomicU64>,
-    /// Notified when an in-flight bounded late direct QUIC upgrade finishes so
-    /// a sleeping background timer task can re-check without polling.
-    pub(crate) late_upgrade_done: Arc<tokio::sync::Notify>,
+    /// Coordinates the single bounded late direct QUIC upgrade permitted after
+    /// TCP answers first (Spec #1168, ADR-0121, #1189).
+    pub(crate) late_upgrade: Arc<LateUpgradeSlot>,
     /// How many bounded active direct retry loops were started on changed offers.
     pub direct_retries_started: AtomicU64,
     /// How many rapid changed-offer retry requests coalesced into an in-flight retry.
@@ -1423,6 +1441,20 @@ impl PairingHttpClient {
             }
         }
 
+        // If a standing direct TCP carrier survived a network change, wake, or
+        // foreground/Low Data Mode transition with no new HTTP requests, resume
+        // its timer-driven background QUIC upgrade with a fresh promotion hook.
+        if demand.foreground
+            && demand.upgrades
+            && self.speculative_upgrades_allowed()
+            && self.tls.enrollment_token().is_none()
+            && live.iter().any(|c| c.kind() == CarrierKind::Http2Tcp)
+        {
+            self.resume_direct_quic_upgrade_if_standing(upgrade_hook());
+            self.cancel_relay_upgrade();
+            return;
+        }
+
         // HTTP/2 cannot coordinate probes. Give an eligible byte fallback one
         // packet-only retry after the initial race, keeping HTTP/2 in use
         // until the new connection proves both its identity and its health.
@@ -1638,13 +1670,7 @@ impl PairingHttpClient {
     /// without starting any network I/O (ADR-0124, #1190).
     pub fn active_attempts(&self) -> Vec<shaman_protocol::RemoteAttemptDetail> {
         let mut attempts = Vec::new();
-        if self
-            .late_upgrade_cancel
-            .lock()
-            .expect("late_upgrade_cancel lock is not poisoned")
-            .as_ref()
-            .is_some_and(|tx| !tx.is_closed())
-        {
+        if self.late_upgrade.is_active() {
             attempts.push(shaman_protocol::RemoteAttemptDetail {
                 label: "Trying direct HTTP/3".to_owned(),
             });
@@ -1941,8 +1967,12 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
-        let replaced_path = winner.carrier.kind().to_serving_path_kind();
-        self.note_active_work_carrier(winner.carrier.kind());
+        let replaced_kind = winner.carrier.kind();
+        let replaced_path = replaced_kind.to_serving_path_kind();
+        self.note_active_work_carrier(replaced_kind);
+        if replaced_kind == CarrierKind::Http2Tcp {
+            self.arm_direct_quic_upgrade_if_unarmed();
+        }
         let installed = if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             *self
@@ -2011,12 +2041,16 @@ impl PairingHttpClient {
         &self,
         winner: StagedDialWinner,
     ) -> (Way, Option<DirectEndpointKey>, Carrier) {
-        let upgraded_path = winner.carrier.kind().to_serving_path_kind();
+        let upgraded_kind = winner.carrier.kind();
+        let upgraded_path = upgraded_kind.to_serving_path_kind();
         let prev_path = *self
             .active_work_path
             .lock()
             .expect("active_work_path lock is not poisoned");
-        self.note_active_work_carrier(winner.carrier.kind());
+        self.note_active_work_carrier(upgraded_kind);
+        if upgraded_kind == CarrierKind::Http2Tcp {
+            self.arm_direct_quic_upgrade_if_unarmed();
+        }
         let installed = if let Some(lan_key) = winner.lan_candidate {
             let way = Way::Direct(lan_key.tcp_socket_addr());
             self.install_standing_lan(lan_key, winner.carrier.clone());
@@ -2500,13 +2534,98 @@ pub struct DirectRetry {
 }
 
 #[derive(Default)]
+pub(crate) struct LateUpgradeSlot {
+    cancel: StdMutex<Option<watch::Sender<()>>>,
+    active_id: AtomicU64,
+    done: tokio::sync::Notify,
+}
+
+impl LateUpgradeSlot {
+    fn begin(&self) -> (u64, watch::Receiver<()>) {
+        let (cancel_tx, cancel_rx) = watch::channel(());
+        let mut slot = self
+            .cancel
+            .lock()
+            .expect("late upgrade cancel lock is not poisoned");
+        // Cancel any superseded late upgrade before installing this one.
+        drop(slot.replace(cancel_tx));
+        let prev = self.active_id.load(Ordering::Acquire);
+        let next = prev.wrapping_add(1).max(1);
+        self.active_id.store(next, Ordering::Release);
+        (next, cancel_rx)
+    }
+
+    fn finish(&self, id: u64) {
+        let _ = self
+            .active_id
+            .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+        self.done.notify_waiters();
+    }
+
+    fn cancel(&self) {
+        let mut slot = self
+            .cancel
+            .lock()
+            .expect("late upgrade cancel lock is not poisoned");
+        drop(slot.take());
+    }
+
+    fn is_active(&self) -> bool {
+        self.cancel
+            .lock()
+            .expect("late upgrade cancel lock is not poisoned")
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    fn is_in_flight(&self) -> bool {
+        self.active_id.load(Ordering::Acquire) != 0
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.done.notified()
+    }
+}
+
+#[derive(Clone)]
+struct DirectQuicUpgradeContext {
+    standing_tcp_ip: std::net::IpAddr,
+    input: StagedDialInput,
+    resolver: Arc<dyn HostResolver>,
+    limits: DirectDialLimits,
+    on_upgraded: Option<ConnectionUpgradedHook>,
+}
+
+enum NextRetryAction {
+    StalePass,
+    ProbeNow,
+    WaitUntil(tokio::time::Instant),
+}
+
 pub(crate) struct DirectQuicUpgrade {
     network_generation: u64,
     failures: usize,
     next_retry_at: Option<tokio::time::Instant>,
+    backoff: [std::time::Duration; 4],
     trying: bool,
     generation: u64,
     cancel_current: Option<watch::Sender<()>>,
+    latest_context: Option<DirectQuicUpgradeContext>,
+}
+
+impl Default for DirectQuicUpgrade {
+    fn default() -> Self {
+        Self {
+            network_generation: 0,
+            failures: 0,
+            next_retry_at: None,
+            backoff: crate::DEFAULT_QUIC_UPGRADE_BACKOFF,
+            trying: false,
+            generation: 0,
+            cancel_current: None,
+            latest_context: None,
+        }
+    }
 }
 
 impl DirectQuicUpgrade {
@@ -2520,19 +2639,52 @@ impl DirectQuicUpgrade {
         backoff: [std::time::Duration; 4],
     ) {
         self.network_generation = network_generation;
+        self.backoff = backoff;
         self.failures = 1;
         self.next_retry_at = Some(tokio::time::Instant::now() + backoff[0]);
     }
 
-    /// Starts a timer-driven background upgrade task if none is running for
-    /// `network_generation`. If `network_generation` changed, cancels any old
-    /// sleeping task and resets backoff immediately so the new task probes
-    /// without waiting out the previous network's backoff.
+    /// Arms `backoff[0]` when a direct TCP carrier is installed outside
+    /// `carrier_staged` (e.g. `install_replaced_winner`, `install_standing_lan`,
+    /// or `install_upgraded_direct_winner`) and no backoff is armed yet.
+    fn arm_if_unarmed(&mut self, network_generation: u64) {
+        if self.next_retry_at.is_none() || self.network_generation != network_generation {
+            let backoff = self.backoff;
+            self.arm_after_tcp_install(network_generation, backoff);
+        }
+    }
+
+    /// Updates the latest upgrade context and starts a timer-driven background
+    /// upgrade task if none is running for `network_generation`. If
+    /// `network_generation` changed, cancels any old sleeping task and resets
+    /// backoff immediately so the new task probes without waiting out the
+    /// previous network's backoff.
+    fn update_and_try_begin_timer(
+        &mut self,
+        network_generation: u64,
+        context: DirectQuicUpgradeContext,
+    ) -> Option<(u64, watch::Receiver<()>)> {
+        self.backoff = context.limits.quic_upgrade_backoff;
+        self.latest_context = Some(context);
+        self.try_begin_timer(network_generation)
+    }
+
+    /// Refreshes the `on_upgraded` promotion hook in the stored context (e.g.
+    /// after a network change, wake, or foreground transition) and starts the
+    /// timer task if a context was previously recorded.
+    fn refresh_hook_and_try_begin_timer(
+        &mut self,
+        network_generation: u64,
+        on_upgraded: ConnectionUpgradedHook,
+    ) -> Option<(u64, watch::Receiver<()>)> {
+        let context = self.latest_context.as_mut()?;
+        context.on_upgraded = Some(on_upgraded);
+        self.try_begin_timer(network_generation)
+    }
+
     fn try_begin_timer(&mut self, network_generation: u64) -> Option<(u64, watch::Receiver<()>)> {
         if self.network_generation != network_generation {
-            self.generation = self.generation.wrapping_add(1);
-            self.trying = false;
-            drop(self.cancel_current.take());
+            self.cancel_in_flight();
             self.network_generation = network_generation;
             self.failures = 0;
             self.next_retry_at = None;
@@ -2551,22 +2703,28 @@ impl DirectQuicUpgrade {
         self.generation == pass_gen
     }
 
-    /// Returns the earliest instant the current pass may probe next, resetting
-    /// backoff if `network_generation` advanced while the task was alive.
-    fn next_retry_deadline(
-        &mut self,
-        pass_gen: u64,
-        network_generation: u64,
-    ) -> Option<Option<tokio::time::Instant>> {
+    fn latest_context(&self) -> Option<DirectQuicUpgradeContext> {
+        self.latest_context.clone()
+    }
+
+    /// Decides whether `pass_gen` should probe now, sleep until a backoff
+    /// deadline, or exit because it was superseded. Resets backoff immediately
+    /// if `network_generation` advanced while the task was alive.
+    fn next_retry_action(&mut self, pass_gen: u64, network_generation: u64) -> NextRetryAction {
         if self.generation != pass_gen {
-            return None;
+            return NextRetryAction::StalePass;
         }
         if self.network_generation != network_generation {
             self.network_generation = network_generation;
             self.failures = 0;
             self.next_retry_at = None;
         }
-        Some(self.next_retry_at)
+        match self.next_retry_at {
+            Some(deadline) if tokio::time::Instant::now() < deadline => {
+                NextRetryAction::WaitUntil(deadline)
+            }
+            _ => NextRetryAction::ProbeNow,
+        }
     }
 
     /// Finishes `pass_gen`, returning `true` if the pass is still current.
@@ -2585,6 +2743,7 @@ impl DirectQuicUpgrade {
     }
 
     fn record_failure(&mut self, backoff: [std::time::Duration; 4]) {
+        self.backoff = backoff;
         let delay = backoff[self.failures.min(backoff.len() - 1)];
         self.failures = self.failures.saturating_add(1);
         self.next_retry_at = Some(tokio::time::Instant::now() + delay);
@@ -3137,13 +3296,13 @@ impl PairingHttpClient {
                     _ => None,
                 })
             {
-                self.retry_direct_quic_upgrade(
-                    tcp_ip,
-                    &filtered,
-                    resolver,
+                self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
+                    standing_tcp_ip: tcp_ip,
+                    input: filtered,
+                    resolver: Arc::clone(resolver),
                     limits,
-                    on_upgraded.cloned(),
-                );
+                    on_upgraded: on_upgraded.cloned(),
+                });
             }
             (way, direct_key, carrier, None)
         } else {
@@ -3367,23 +3526,8 @@ impl PairingHttpClient {
         on_upgraded: Option<ConnectionUpgradedHook>,
         quic_upgrade_backoff: [std::time::Duration; 4],
     ) {
-        let (cancel_tx, mut cancel_rx) = watch::channel(());
-        let my_late_id = {
-            let mut slot = self
-                .late_upgrade_cancel
-                .lock()
-                .expect("late upgrade cancel lock is not poisoned");
-            // Cancel any superseded late upgrade before installing this one.
-            drop(slot.replace(cancel_tx));
-            // Reserve a non-zero monotonic ID so an older superseded task's
-            // Drop guard can never clear this newer late upgrade's active state.
-            let prev = self.late_upgrade_active_id.load(Ordering::Acquire);
-            let next = prev.wrapping_add(1).max(1);
-            self.late_upgrade_active_id.store(next, Ordering::Release);
-            next
-        };
-        let late_upgrade_active_id = Arc::clone(&self.late_upgrade_active_id);
-        let late_upgrade_done = Arc::clone(&self.late_upgrade_done);
+        let (my_late_id, mut cancel_rx) = self.late_upgrade.begin();
+        let late_upgrade = Arc::clone(&self.late_upgrade);
         let weak_client = Arc::downgrade(self);
         let suppression = Arc::clone(&self.dialer.direct_quic.suppression);
         let suppression_key = pending.suppression_key;
@@ -3393,24 +3537,16 @@ impl PairingHttpClient {
         let (combined_cancel_tx, combined_cancel_rx) = watch::channel(());
         tokio::spawn(async move {
             struct ClearInFlight {
-                active_id: Arc<AtomicU64>,
-                done: Arc<tokio::sync::Notify>,
+                slot: Arc<LateUpgradeSlot>,
                 my_id: u64,
             }
             impl Drop for ClearInFlight {
                 fn drop(&mut self) {
-                    let _ = self.active_id.compare_exchange(
-                        self.my_id,
-                        0,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    self.done.notify_waiters();
+                    self.slot.finish(self.my_id);
                 }
             }
             let _in_flight_guard = ClearInFlight {
-                active_id: late_upgrade_active_id,
-                done: late_upgrade_done,
+                slot: late_upgrade,
                 my_id: my_late_id,
             };
             let outcome = tokio::select! {
@@ -3437,16 +3573,7 @@ impl PairingHttpClient {
                         let suppressed = suppression
                             .record_udp_reachability_failure_with_working_tcp(suppression_key);
                         if let Some(client) = weak_client.upgrade() {
-                            let kind = if suppressed {
-                                shaman_protocol::ConnectivityTransitionKind::UdpSuppressed
-                            } else {
-                                shaman_protocol::ConnectivityTransitionKind::Fallback
-                            };
-                            client.record_transition(
-                                kind,
-                                Some(shaman_protocol::ServingPathKind::DirectTcp),
-                                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
-                            );
+                            client.record_udp_reachability_fallback(suppressed);
                         }
                     }
                     if let Some(client) = weak_client.upgrade() {
@@ -3456,21 +3583,12 @@ impl PairingHttpClient {
                 }
             };
             suppression.record_quic_success(suppression_key);
-            if let Some(protocol) = verify_health {
-                match verify_connection_health(&winner.carrier, protocol, health_budget).await {
-                    ConnectionHealthResult::Compatible(health) => {
-                        winner.carrier.verified_health = Some(Arc::new(*health));
-                    }
-                    ConnectionHealthResult::Revoked
-                    | ConnectionHealthResult::Incompatible(_)
-                    | ConnectionHealthResult::Failed => {
-                        winner.carrier.give_up();
-                        if let Some(client) = weak_client.upgrade() {
-                            client.arm_direct_quic_upgrade_after_tcp(quic_upgrade_backoff);
-                        }
-                        return;
-                    }
+            if !verify_staged_winner_health(&mut winner, verify_health, health_budget).await {
+                winner.carrier.give_up();
+                if let Some(client) = weak_client.upgrade() {
+                    client.arm_direct_quic_upgrade_after_tcp(quic_upgrade_backoff);
                 }
+                return;
             }
             if cancel_rx.has_changed().is_err() {
                 winner.carrier.give_up();
@@ -3488,6 +3606,19 @@ impl PairingHttpClient {
         });
     }
 
+    fn record_udp_reachability_fallback(&self, suppressed: bool) {
+        let kind = if suppressed {
+            shaman_protocol::ConnectivityTransitionKind::UdpSuppressed
+        } else {
+            shaman_protocol::ConnectivityTransitionKind::Fallback
+        };
+        self.record_transition(
+            kind,
+            Some(shaman_protocol::ServingPathKind::DirectTcp),
+            shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
+        );
+    }
+
     /// Arms the initial exponential-backoff delay for background direct QUIC
     /// upgrades after a standing direct TCP connection was installed (or after
     /// its bounded late upgrade failed), avoiding an immediate duplicate dial.
@@ -3497,6 +3628,14 @@ impl PairingHttpClient {
             .lock()
             .expect("direct QUIC upgrade lock is not poisoned")
             .arm_after_tcp_install(current_network, backoff);
+    }
+
+    fn arm_direct_quic_upgrade_if_unarmed(&self) {
+        let current_network = self.dialer.direct_quic.current_network_generation();
+        self.direct_quic_upgrade
+            .lock()
+            .expect("direct QUIC upgrade lock is not poisoned")
+            .arm_if_unarmed(current_network);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3514,13 +3653,13 @@ impl PairingHttpClient {
             return;
         }
         let filtered = filter_staged_input_for_asked(input, asked_failed);
-        self.retry_direct_quic_upgrade(
+        self.ensure_direct_quic_upgrade_timer(DirectQuicUpgradeContext {
             standing_tcp_ip,
-            &filtered,
-            resolver,
+            input: filtered,
+            resolver: Arc::clone(resolver),
             limits,
-            on_upgraded.cloned(),
-        );
+            on_upgraded: on_upgraded.cloned(),
+        });
     }
 
     fn has_standing_direct_tcp(&self) -> bool {
@@ -3529,46 +3668,63 @@ impl PairingHttpClient {
             .any(|carrier| carrier.kind() == CarrierKind::Http2Tcp)
     }
 
-    /// Timer-driven, exponentially backed-off background QUIC-only upgrade loop
-    /// while a standing direct TCP connection (`Http2Tcp`) carries work.
-    ///
-    /// Runs even when no new requests arrive (for example while passively
-    /// watching a long-lived SSE stream), and exits automatically once the
-    /// standing carrier upgrades, closes, speculative upgrades are disabled,
-    /// or the pass is cancelled.
-    fn retry_direct_quic_upgrade(
+    /// Resumes the timer-driven background QUIC upgrade task when a standing
+    /// direct TCP connection survives a network change, wake, or foreground
+    /// transition without requiring a new `carrier_staged` request.
+    fn resume_direct_quic_upgrade_if_standing(
         self: &Arc<Self>,
-        standing_tcp_ip: std::net::IpAddr,
-        input: &StagedDialInput,
-        resolver: &Arc<dyn HostResolver>,
-        limits: DirectDialLimits,
-        on_upgraded: Option<ConnectionUpgradedHook>,
+        on_upgraded: ConnectionUpgradedHook,
     ) {
+        if !self.speculative_upgrades_allowed() || self.dialer.direct_quic.dialer().is_none() {
+            return;
+        }
+        let current_network = self.dialer.direct_quic.current_network_generation();
+        let Some((pass_gen, cancel_rx)) = self
+            .direct_quic_upgrade
+            .lock()
+            .expect("direct QUIC upgrade lock is not poisoned")
+            .refresh_hook_and_try_begin_timer(current_network, on_upgraded)
+        else {
+            return;
+        };
+        self.spawn_direct_quic_upgrade_timer(pass_gen, cancel_rx);
+    }
+
+    /// Updates the latest direct QUIC upgrade context and ensures the
+    /// timer-driven, exponentially backed-off background QUIC-only upgrade
+    /// loop is running while a standing direct TCP connection (`Http2Tcp`)
+    /// carries work.
+    fn ensure_direct_quic_upgrade_timer(self: &Arc<Self>, context: DirectQuicUpgradeContext) {
         if !self.speculative_upgrades_allowed()
             || self.dialer.direct_quic.dialer().is_none()
-            || !has_any_quic_staged_way(input)
+            || !has_any_quic_staged_way(&context.input)
         {
             return;
         }
         let current_network = self.dialer.direct_quic.current_network_generation();
-        let Some((pass_gen, mut cancel_rx)) = self
+        let Some((pass_gen, cancel_rx)) = self
             .direct_quic_upgrade
             .lock()
             .expect("direct QUIC upgrade lock is not poisoned")
-            .try_begin_timer(current_network)
+            .update_and_try_begin_timer(current_network, context)
         else {
             return;
         };
-        let direct_only = input.clone();
+        self.spawn_direct_quic_upgrade_timer(pass_gen, cancel_rx);
+    }
+
+    fn spawn_direct_quic_upgrade_timer(
+        self: &Arc<Self>,
+        pass_gen: u64,
+        mut cancel_rx: watch::Receiver<()>,
+    ) {
         let weak_client = Arc::downgrade(self);
         let upgrade_state = Arc::clone(&self.direct_quic_upgrade);
         let tls = self.tls.clone();
         let dialer = self.dialer.clone();
         let health_protocol = self.health_protocol;
-        let resolver = Arc::clone(resolver);
         let mut interest = self.interest.subscribe();
         let mut carrier_installed = self.carrier_installed.subscribe();
-        let backoff = limits.quic_upgrade_backoff;
         tokio::spawn(async move {
             struct FinishPass {
                 state: Arc<StdMutex<DirectQuicUpgrade>>,
@@ -3604,10 +3760,10 @@ impl PairingHttpClient {
 
                 // Never overlap with an in-flight bounded PendingLateUpgrade;
                 // wait for it to settle and then re-evaluate standing state.
-                if client.late_upgrade_active_id.load(Ordering::Acquire) != 0 {
-                    let late_upgrade_done = Arc::clone(&client.late_upgrade_done);
-                    let notified = late_upgrade_done.notified();
-                    if client.late_upgrade_active_id.load(Ordering::Acquire) != 0 {
+                if client.late_upgrade.is_in_flight() {
+                    let late_upgrade = Arc::clone(&client.late_upgrade);
+                    let notified = late_upgrade.notified();
+                    if late_upgrade.is_in_flight() {
                         drop(client);
                         tokio::select! {
                             biased;
@@ -3620,32 +3776,43 @@ impl PairingHttpClient {
                 }
 
                 let net_gen = dialer.direct_quic.current_network_generation();
-                let Some(next_retry_at) = upgrade_state
-                    .lock()
-                    .expect("direct QUIC upgrade lock is not poisoned")
-                    .next_retry_deadline(pass_gen, net_gen)
-                else {
-                    break;
+                let (action, context) = {
+                    let mut guard = upgrade_state
+                        .lock()
+                        .expect("direct QUIC upgrade lock is not poisoned");
+                    (
+                        guard.next_retry_action(pass_gen, net_gen),
+                        guard.latest_context(),
+                    )
                 };
-                if let Some(deadline) = next_retry_at
-                    && tokio::time::Instant::now() < deadline
-                {
-                    drop(client);
-                    tokio::select! {
-                        biased;
-                        () = async { while interest.changed().await.is_ok() {} } => break,
-                        () = async { while cancel_rx.changed().await.is_ok() {} } => break,
-                        changed = carrier_installed.changed() => {
-                            if changed.is_err() {
-                                break;
+                match action {
+                    NextRetryAction::StalePass => break,
+                    NextRetryAction::WaitUntil(deadline) => {
+                        drop(client);
+                        tokio::select! {
+                            biased;
+                            () = async { while interest.changed().await.is_ok() {} } => break,
+                            () = async { while cancel_rx.changed().await.is_ok() {} } => break,
+                            changed = carrier_installed.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
+                            () = tokio::time::sleep_until(deadline) => continue,
                         }
-                        () = tokio::time::sleep_until(deadline) => continue,
                     }
+                    NextRetryAction::ProbeNow => {}
                 }
 
-                let permits = client.direct_attempt_permits(limits.max_concurrent_direct_attempts);
+                let Some(context) = context else {
+                    break;
+                };
+                if !has_any_quic_staged_way(&context.input) {
+                    break;
+                }
+                let permits =
+                    client.direct_attempt_permits(context.limits.max_concurrent_direct_attempts);
                 drop(client);
 
                 let (pass_wanted_tx, pass_wanted_rx) = watch::channel(());
@@ -3661,46 +3828,30 @@ impl PairingHttpClient {
                         BgOutcome::Cancelled
                     }
                     (dialed, failed_udp_keys) = dial_direct_quic_only_with_permits(
-                        direct_only.clone(),
+                        context.input,
                         tls.clone(),
                         dialer.clone(),
-                        Arc::clone(&resolver),
-                        limits,
+                        context.resolver,
+                        context.limits,
                         Wanted(pass_wanted_rx),
                         Some(permits),
                     ) => {
                         drop(pass_wanted_tx);
                         match dialed {
                             Ok(mut winner) => {
-                                if let Some(protocol) = health_protocol {
-                                    let health_budget = total_deadline
-                                        .saturating_duration_since(tokio::time::Instant::now());
-                                    if health_budget.is_zero() {
-                                        winner.carrier.give_up();
-                                        BgOutcome::Failed(failed_udp_keys)
-                                    } else {
-                                        match verify_connection_health(
-                                            &winner.carrier,
-                                            protocol,
-                                            health_budget,
-                                        )
-                                        .await
-                                        {
-                                            ConnectionHealthResult::Compatible(health) => {
-                                                winner.carrier.verified_health =
-                                                    Some(Arc::new(*health));
-                                                BgOutcome::Winner(Box::new(winner))
-                                            }
-                                            ConnectionHealthResult::Revoked
-                                            | ConnectionHealthResult::Incompatible(_)
-                                            | ConnectionHealthResult::Failed => {
-                                                winner.carrier.give_up();
-                                                BgOutcome::Failed(failed_udp_keys)
-                                            }
-                                        }
-                                    }
-                                } else {
+                                let health_budget = total_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now());
+                                if verify_staged_winner_health(
+                                    &mut winner,
+                                    health_protocol,
+                                    health_budget,
+                                )
+                                .await
+                                {
                                     BgOutcome::Winner(Box::new(winner))
+                                } else {
+                                    winner.carrier.give_up();
+                                    BgOutcome::Failed(failed_udp_keys)
                                 }
                             }
                             Err(_) => BgOutcome::Failed(failed_udp_keys),
@@ -3710,29 +3861,46 @@ impl PairingHttpClient {
 
                 match outcome {
                     BgOutcome::Winner(winner) => {
-                        let candidate = {
-                            let mut guard = upgrade_state
+                        let (still_current, latest_hook) = {
+                            let guard = upgrade_state
                                 .lock()
                                 .expect("direct QUIC upgrade lock is not poisoned");
-                            if guard.is_current(pass_gen)
-                                && let Some(client) = weak_client.upgrade()
-                                && client.has_standing_direct_tcp()
-                            {
-                                guard.record_success();
-                                Some((client, *winner))
-                            } else {
-                                winner.carrier.give_up();
-                                None
-                            }
+                            (
+                                guard.is_current(pass_gen),
+                                guard
+                                    .latest_context()
+                                    .and_then(|ctx| ctx.on_upgraded)
+                                    .or(context.on_upgraded),
+                            )
                         };
-                        if let Some((client, winner)) = candidate {
-                            if let Some(cb) = &on_upgraded {
-                                let _ = cb(&client, winner);
-                            } else {
-                                let _ = client.install_upgraded_direct_winner(winner);
+                        let Some(client) = weak_client
+                            .upgrade()
+                            .filter(|c| still_current && c.has_standing_direct_tcp())
+                        else {
+                            winner.carrier.give_up();
+                            break;
+                        };
+                        let promoted = if let Some(cb) = latest_hook {
+                            cb(&client, *winner).is_some()
+                        } else {
+                            let _ = client.install_upgraded_direct_winner(*winner);
+                            true
+                        };
+                        let mut guard = upgrade_state
+                            .lock()
+                            .expect("direct QUIC upgrade lock is not poisoned");
+                        if promoted {
+                            if guard.is_current(pass_gen) {
+                                guard.record_success();
                             }
+                            break;
                         }
-                        break;
+                        // A stale promotion fence rejected the winner: do NOT
+                        // mark success; back off and retry if TCP still stands.
+                        if !guard.is_current(pass_gen) {
+                            break;
+                        }
+                        guard.record_failure(context.limits.quic_upgrade_backoff);
                     }
                     BgOutcome::Failed(failed_udp_keys) => {
                         let still_current = {
@@ -3740,7 +3908,7 @@ impl PairingHttpClient {
                                 .lock()
                                 .expect("direct QUIC upgrade lock is not poisoned");
                             if guard.is_current(pass_gen) {
-                                guard.record_failure(backoff);
+                                guard.record_failure(context.limits.quic_upgrade_backoff);
                                 true
                             } else {
                                 false
@@ -3754,7 +3922,7 @@ impl PairingHttpClient {
                         // false suppression of an unreachable IP).
                         let matching_udp_keys: Vec<_> = failed_udp_keys
                             .into_iter()
-                            .filter(|key| key.udp_address.ip() == standing_tcp_ip)
+                            .filter(|key| key.udp_address.ip() == context.standing_tcp_ip)
                             .collect();
                         let mut suppressed = false;
                         let had_udp_failure = !matching_udp_keys.is_empty();
@@ -3768,16 +3936,7 @@ impl PairingHttpClient {
                             }
                         }
                         if had_udp_failure && let Some(client) = weak_client.upgrade() {
-                            let kind = if suppressed {
-                                shaman_protocol::ConnectivityTransitionKind::UdpSuppressed
-                            } else {
-                                shaman_protocol::ConnectivityTransitionKind::Fallback
-                            };
-                            client.record_transition(
-                                kind,
-                                Some(shaman_protocol::ServingPathKind::DirectTcp),
-                                shaman_protocol::RemoteDiagnosticReason::UdpDidNotAnswer,
-                            );
+                            client.record_udp_reachability_fallback(suppressed);
                         }
                     }
                     BgOutcome::Cancelled => break,
@@ -4004,10 +4163,14 @@ impl PairingHttpClient {
     /// Installs an already-authenticated ephemeral LAN discovery carrier for
     /// future requests (never persisted to `remotes.json`).
     pub fn install_standing_lan(&self, key: DiscoveryCandidateKey, carrier: Carrier) {
+        let is_tcp = carrier.kind() == CarrierKind::Http2Tcp;
         *self
             .standing_direct_lan
             .lock()
             .expect("standing LAN direct lock is not poisoned") = Some((key, carrier));
+        if is_tcp {
+            self.arm_direct_quic_upgrade_if_unarmed();
+        }
         self.carrier_installed.send_replace(());
     }
 
@@ -4181,13 +4344,7 @@ impl PairingHttpClient {
             .lock()
             .expect("direct QUIC upgrade lock is not poisoned")
             .cancel_in_flight();
-        {
-            let mut slot = self
-                .late_upgrade_cancel
-                .lock()
-                .expect("late upgrade cancel lock is not poisoned");
-            drop(slot.take());
-        }
+        self.late_upgrade.cancel();
         {
             let mut retry = self
                 .changed_offer_retry
@@ -6376,9 +6533,7 @@ impl PairingHttpClient {
             carrier_installed: watch::Sender::new(()),
             relay_upgrade: StdMutex::default(),
             changed_offer_retry: Arc::default(),
-            late_upgrade_cancel: Arc::default(),
-            late_upgrade_active_id: Arc::new(AtomicU64::new(0)),
-            late_upgrade_done: Arc::new(tokio::sync::Notify::new()),
+            late_upgrade: Arc::default(),
             direct_retries_started: AtomicU64::default(),
             direct_retries_coalesced: AtomicU64::default(),
             following: watch::Sender::new(Following::Unfollowed),
