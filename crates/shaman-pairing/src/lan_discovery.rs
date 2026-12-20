@@ -409,17 +409,20 @@ impl Default for CrossInterfaceCorrelationPolicy {
 impl CrossInterfaceCorrelationPolicy {
     /// Default policy for the current build target (`#1287`, `#1273`).
     pub const fn for_current_platform() -> Self {
-        #[cfg(target_os = "ios")]
+        #[cfg(target_os = "linux")]
         {
-            // No equivalent independent corroboration signal was established
-            // on iPhone (#1273).
-            Self::unsupported()
-        }
-        #[cfg(not(target_os = "ios"))]
-        {
-            // Corroborated installed-hardware examples are required before
-            // enabling cross-interface merging on each desktop platform (#1287).
+            // Linux has a passive physical-interface and rtnetlink
+            // `NUD_REACHABLE` gateway collector implemented; merging stays
+            // disabled until corroborated installed-hardware examples are
+            // recorded (#1287).
             Self::pending_hardware_verification()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Windows, macOS, and iOS do not yet supply an implemented passive
+            // independent-corroboration collector (Windows/macOS collector
+            // pending; no equivalent established on iPhone per #1273).
+            Self::unsupported()
         }
     }
 
@@ -1320,42 +1323,29 @@ fn evaluate_interface_pair(
         return None;
     }
 
-    // Test 1: Matching current announcements (same paired identity, rotating
-    // instance, canonical address, and TCP/UDP ports) with no contradictions.
-    type AnnouncementSig<'a> = (Fingerprint, u64, &'a str, IpAddr, DirectPorts);
-    let sigs_a: HashSet<AnnouncementSig<'_>> = cands_a
-        .iter()
-        .map(|c| {
-            (
-                c.server_pin,
-                c.pairing_generation,
-                c.instance_name.as_str(),
-                c.ip,
-                c.ports,
-            )
-        })
-        .collect();
-    let shared: Vec<AnnouncementSig<'_>> = cands_b
-        .iter()
-        .map(|c| {
-            (
-                c.server_pin,
-                c.pairing_generation,
-                c.instance_name.as_str(),
-                c.ip,
-                c.ports,
-            )
-        })
-        .filter(|sig| sigs_a.contains(sig))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    if shared.is_empty() {
-        return None;
+    // Test 1: Matching current announcements grouped by `(identity,
+    // rotating_instance)` across their on-link `(address, tcp_port, udp_port)`
+    // tuples so multi-address (e.g. dual-stack IPv4 + IPv6) announcements from
+    // the same rotating instance do not self-contradict, while genuine
+    // contradictions (conflicting identity, address, or port) still reject.
+    type InstanceKey<'a> = (Fingerprint, u64, &'a str);
+    let mut by_inst_a: HashMap<InstanceKey<'_>, HashSet<(IpAddr, DirectPorts)>> = HashMap::new();
+    for c in cands_a {
+        by_inst_a
+            .entry((c.server_pin, c.pairing_generation, c.instance_name.as_str()))
+            .or_default()
+            .insert((c.ip, c.ports));
+    }
+    let mut by_inst_b: HashMap<InstanceKey<'_>, HashSet<(IpAddr, DirectPorts)>> = HashMap::new();
+    for c in cands_b {
+        by_inst_b
+            .entry((c.server_pin, c.pairing_generation, c.instance_name.as_str()))
+            .or_default()
+            .insert((c.ip, c.ports));
     }
 
-    // Contradiction check: identical IP or identical rotating instance seen
-    // across the two interfaces with disagreeing identity/instance/IP/ports.
+    // Contradiction check A: identical IP or identical rotating instance seen
+    // across the two interfaces with disagreeing identity/instance/ports.
     for ca in cands_a {
         for cb in cands_b {
             if ca.ip == cb.ip
@@ -1374,20 +1364,57 @@ fn evaluate_interface_pair(
                 return None;
             }
             if ca.instance_name == cb.instance_name
-                && (ca.server_pin, ca.pairing_generation, ca.ip, ca.ports)
-                    != (cb.server_pin, cb.pairing_generation, cb.ip, cb.ports)
+                && (ca.server_pin, ca.pairing_generation, ca.ports)
+                    != (cb.server_pin, cb.pairing_generation, cb.ports)
             {
                 return None;
             }
         }
     }
 
-    // Test 2: Compatible physical prefixes and scopes for every shared
-    // announcement IP.
-    for &(_, _, _, ip, _) in &shared {
-        if !shares_canonical_prefix_for_ip(&ev_a.on_link_prefixes, &ev_b.on_link_prefixes, ip) {
-            return None;
+    // Contradiction check B & shared-announcement count: for every rotating
+    // instance seen on both interfaces, every endpoint whose IP is on-link for
+    // the opposite interface must also be present on the opposite interface
+    // with identical ports, and every matched endpoint IP must lie on a shared
+    // canonical prefix (Test 2).
+    let mut shared_instances = 0u32;
+    for (inst_key, endpoints_a) in &by_inst_a {
+        let Some(endpoints_b) = by_inst_b.get(inst_key) else {
+            continue;
+        };
+        for &(ip, ports) in endpoints_a {
+            if ev_b.on_link_prefixes.iter().any(|p| p.contains(ip))
+                && !endpoints_b.contains(&(ip, ports))
+            {
+                return None;
+            }
         }
+        for &(ip, ports) in endpoints_b {
+            if ev_a.on_link_prefixes.iter().any(|p| p.contains(ip))
+                && !endpoints_a.contains(&(ip, ports))
+            {
+                return None;
+            }
+        }
+        let mut matched_any_on_shared_prefix = false;
+        for &(ip, ports) in endpoints_a {
+            if endpoints_b.contains(&(ip, ports)) {
+                if !shares_canonical_prefix_for_ip(
+                    &ev_a.on_link_prefixes,
+                    &ev_b.on_link_prefixes,
+                    ip,
+                ) {
+                    return None;
+                }
+                matched_any_on_shared_prefix = true;
+            }
+        }
+        if matched_any_on_shared_prefix {
+            shared_instances = shared_instances.saturating_add(1);
+        }
+    }
+    if shared_instances == 0 {
+        return None;
     }
 
     // Test 3: Independent corroboration with zero conflicting evidence.
@@ -1469,7 +1496,7 @@ fn evaluate_interface_pair(
         corroboration,
         corroboration_age_ms,
         corroboration_expires_in_ms,
-        shared_announcement_count: shared.len().min(u32::MAX as usize) as u32,
+        shared_announcement_count: shared_instances,
     })
 }
 
@@ -2655,6 +2682,202 @@ mod tests {
         assert_eq!(
             wsl_snap.groups[0].interface_kind,
             LocalDiscoveryInterfaceKind::Wsl
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cross_interface_correlation_handles_dual_stack_multi_address_ambiguous_three_way_and_incompatible_prefixes()
+     {
+        let no_proxy = DirectProxies::given("", "");
+        let studio = matched_remote("Studio", 0x33, 1);
+        let t0 = tokio::time::Instant::now();
+        let v4_prefix = IpPrefix::v4("192.168.10.0".parse().unwrap(), 24).unwrap();
+        let v6_prefix = IpPrefix::v6("fd00:1234::".parse().unwrap(), 64).unwrap();
+        let gw_ok = GatewayLinkLayerEvidence {
+            gateway_ip: "192.168.10.1".parse().unwrap(),
+            gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            observed_at: t0,
+            expires_at: t0 + Duration::from_secs(60),
+            ambiguous: false,
+        };
+
+        // 1. Dual-stack (IPv4 + IPv6) under one rotating instance: matching sets merge cleanly.
+        let cache_ds =
+            LanDiscoveryCache::with_ttl_bounds(Duration::from_secs(1), Duration::from_secs(120));
+        cache_ds.set_correlation_policy(CrossInterfaceCorrelationPolicy::enabled());
+        let gen0 = cache_ds.browse_generation();
+        let eth_ds = DiscoveryInterface {
+            index: 4,
+            name: "eth0".to_owned(),
+            on_link_prefixes: vec![v4_prefix, v6_prefix],
+        };
+        let wifi_ds = DiscoveryInterface {
+            index: 9,
+            name: "wlan0".to_owned(),
+            on_link_prefixes: vec![v4_prefix, v6_prefix],
+        };
+        for (idx, kind) in [
+            (4, LocalDiscoveryInterfaceKind::PhysicalEthernet),
+            (9, LocalDiscoveryInterfaceKind::PhysicalWifi),
+        ] {
+            cache_ds.set_interface_correlation_evidence(
+                idx,
+                InterfaceCorrelationEvidence {
+                    kind,
+                    on_link_prefixes: vec![v4_prefix, v6_prefix],
+                    identified_network: None,
+                    gateway: Some(gw_ok.clone()),
+                    conflicting_evidence: false,
+                },
+            );
+        }
+        let v4_ip: IpAddr = "192.168.10.42".parse().unwrap();
+        let v6_ip: IpAddr = "fd00:1234::42".parse().unwrap();
+        for iface in [&eth_ds, &wifi_ds] {
+            cache_ds.ingest_matched(
+                &ObservedLanService {
+                    instance_name: "inst-dual-stack".to_owned(),
+                    tcp_port: 7443,
+                    udp_port: NonZeroU16::new(7443),
+                    addresses: vec![v4_ip, v6_ip],
+                    interface: iface.clone(),
+                    ttl: Duration::from_secs(90),
+                    browse_generation: gen0,
+                },
+                std::slice::from_ref(&studio),
+                DirectAddressPolicy::STANDARD,
+                &no_proxy,
+                t0,
+            );
+        }
+        let merged_ds = cache_ds.snapshot_at(&no_proxy, t0);
+        assert_eq!(merged_ds.inferred_groups.len(), 1);
+        assert_eq!(merged_ds.inferred_groups[0].interface_indices, vec![4, 9]);
+        assert_eq!(merged_ds.inferred_groups[0].shared_announcement_count, 1);
+
+        // Dual-stack contradiction: conflicting IPv6 address on the same rotating instance splits.
+        cache_ds.ingest_matched(
+            &ObservedLanService {
+                instance_name: "inst-dual-stack".to_owned(),
+                tcp_port: 7443,
+                udp_port: NonZeroU16::new(7443),
+                addresses: vec!["fd00:1234::99".parse().unwrap()],
+                interface: wifi_ds.clone(),
+                ttl: Duration::from_secs(90),
+                browse_generation: gen0,
+            },
+            std::slice::from_ref(&studio),
+            DirectAddressPolicy::STANDARD,
+            &no_proxy,
+            t0,
+        );
+        assert!(
+            cache_ds
+                .snapshot_at(&no_proxy, t0)
+                .inferred_groups
+                .is_empty(),
+            "conflicting address on the same dual-stack instance must not merge"
+        );
+
+        // 2. Ambiguous three-interface pairs (1 Ethernet matching 2 Wi-Fi adapters): 1:1
+        //    disambiguation refuses to guess or transitively chain.
+        let cache_3 =
+            LanDiscoveryCache::with_ttl_bounds(Duration::from_secs(1), Duration::from_secs(120));
+        cache_3.set_correlation_policy(CrossInterfaceCorrelationPolicy::enabled());
+        let gen3 = cache_3.browse_generation();
+        let eth = test_interface(4, "eth0", ("192.168.10.0", 24));
+        let wifi_a = test_interface(9, "wlan0", ("192.168.10.0", 24));
+        let wifi_b = test_interface(10, "wlan1", ("192.168.10.0", 24));
+        for (idx, kind) in [
+            (4, LocalDiscoveryInterfaceKind::PhysicalEthernet),
+            (9, LocalDiscoveryInterfaceKind::PhysicalWifi),
+            (10, LocalDiscoveryInterfaceKind::PhysicalWifi),
+        ] {
+            cache_3.set_interface_correlation_evidence(
+                idx,
+                InterfaceCorrelationEvidence {
+                    kind,
+                    on_link_prefixes: vec![v4_prefix],
+                    identified_network: None,
+                    gateway: Some(gw_ok.clone()),
+                    conflicting_evidence: false,
+                },
+            );
+        }
+        for iface in [&eth, &wifi_a, &wifi_b] {
+            cache_3.ingest_matched(
+                &ObservedLanService {
+                    instance_name: "inst-3way".to_owned(),
+                    tcp_port: 7443,
+                    udp_port: None,
+                    addresses: vec![v4_ip],
+                    interface: iface.clone(),
+                    ttl: Duration::from_secs(90),
+                    browse_generation: gen3,
+                },
+                std::slice::from_ref(&studio),
+                DirectAddressPolicy::STANDARD,
+                &no_proxy,
+                t0,
+            );
+        }
+        let snap_3 = cache_3.snapshot_at(&no_proxy, t0);
+        assert_eq!(snap_3.groups.len(), 3);
+        assert!(
+            snap_3.inferred_groups.is_empty(),
+            "ambiguous 3-interface correlation must stay separate"
+        );
+
+        // 3. Incompatible prefixes (/24 vs /16 covering the same IP): must stay separate.
+        let cache_pfx =
+            LanDiscoveryCache::with_ttl_bounds(Duration::from_secs(1), Duration::from_secs(120));
+        cache_pfx.set_correlation_policy(CrossInterfaceCorrelationPolicy::enabled());
+        let gen_pfx = cache_pfx.browse_generation();
+        let wifi_16_prefix = IpPrefix::v4("192.168.0.0".parse().unwrap(), 16).unwrap();
+        let wifi_16 = test_interface(9, "wlan0", ("192.168.0.0", 16));
+        cache_pfx.set_interface_correlation_evidence(
+            4,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalEthernet,
+                on_link_prefixes: vec![v4_prefix],
+                identified_network: None,
+                gateway: Some(gw_ok.clone()),
+                conflicting_evidence: false,
+            },
+        );
+        cache_pfx.set_interface_correlation_evidence(
+            9,
+            InterfaceCorrelationEvidence {
+                kind: LocalDiscoveryInterfaceKind::PhysicalWifi,
+                on_link_prefixes: vec![wifi_16_prefix],
+                identified_network: None,
+                gateway: Some(gw_ok),
+                conflicting_evidence: false,
+            },
+        );
+        for iface in [&eth, &wifi_16] {
+            cache_pfx.ingest_matched(
+                &ObservedLanService {
+                    instance_name: "inst-pfx".to_owned(),
+                    tcp_port: 7443,
+                    udp_port: None,
+                    addresses: vec![v4_ip],
+                    interface: iface.clone(),
+                    ttl: Duration::from_secs(90),
+                    browse_generation: gen_pfx,
+                },
+                std::slice::from_ref(&studio),
+                DirectAddressPolicy::STANDARD,
+                &no_proxy,
+                t0,
+            );
+        }
+        assert!(
+            cache_pfx
+                .snapshot_at(&no_proxy, t0)
+                .inferred_groups
+                .is_empty(),
+            "incompatible prefixes (/24 vs /16) must not merge"
         );
     }
 }

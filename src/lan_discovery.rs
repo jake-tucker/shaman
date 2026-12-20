@@ -153,7 +153,8 @@ impl LanInterfaceScanner for OsLanInterfaceScanner {
 
 fn scan_os_lan_interfaces() -> std::io::Result<Vec<HostLanInterface>> {
     let raw = if_addrs::get_if_addrs()?;
-    let passive_gateways = passive_os_gateway_evidence();
+    let passive_routes = passive_os_default_routes();
+    let passive_neighbors = passive_os_reachable_neighbors();
     let mut grouped: BTreeMap<(u32, String), HostLanInterface> = BTreeMap::new();
     for iface in raw {
         let Some(index) = iface.index.filter(|idx| *idx != 0) else {
@@ -174,7 +175,12 @@ fn scan_os_lan_interfaces() -> std::io::Result<Vec<HostLanInterface>> {
             .or_insert_with(|| {
                 let meta = passive_os_interface_metadata(&iface.name);
                 let kind = passive_os_interface_kind(&iface.name);
-                let gateway_evidence = passive_gateways.get(&iface.name).cloned();
+                let gateway_evidence = combine_linux_gateway_evidence_for_iface(
+                    &passive_routes,
+                    &passive_neighbors,
+                    &iface.name,
+                    index,
+                );
                 HostLanInterface {
                     index,
                     name: iface.name.clone(),
@@ -259,19 +265,19 @@ fn passive_os_interface_kind(name: &str) -> LocalDiscoveryInterfaceKind {
     }
 }
 
-/// Passively reads default IPv4 gateway IP + link-layer MAC per interface on
-/// Linux from `/proc/net/route` and `/proc/net/arp` without spawning
-/// subprocesses, opening sockets, or prompting (`#1287`, `#1273`).
-fn passive_os_gateway_evidence() -> HashMap<String, PassiveGatewaySample> {
+type LinuxRouteTable = HashMap<String, (Option<Ipv4Addr>, bool)>;
+type LinuxNeighTable = HashMap<(u32, Ipv4Addr), (Option<[u8; 6]>, bool)>;
+
+/// Passively reads default IPv4 routes per interface on Linux from
+/// `/proc/net/route` without spawning subprocesses, opening network sockets,
+/// or prompting (`#1287`, `#1273`).
+fn passive_os_default_routes() -> LinuxRouteTable {
     #[cfg(target_os = "linux")]
     {
         let Ok(route_text) = std::fs::read_to_string("/proc/net/route") else {
             return HashMap::new();
         };
-        let Ok(arp_text) = std::fs::read_to_string("/proc/net/arp") else {
-            return HashMap::new();
-        };
-        combine_linux_gateway_evidence(&route_text, &arp_text)
+        parse_linux_proc_net_route(&route_text)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -280,62 +286,243 @@ fn passive_os_gateway_evidence() -> HashMap<String, PassiveGatewaySample> {
     }
 }
 
-/// Pure parser combining `/proc/net/route` and `/proc/net/arp` text into
-/// per-interface [`PassiveGatewaySample`]s (compiled on all platforms for unit
-/// testing; `#1287`).
-#[cfg(any(target_os = "linux", test))]
-fn combine_linux_gateway_evidence(
-    route_text: &str,
-    arp_text: &str,
-) -> HashMap<String, PassiveGatewaySample> {
-    let routes = parse_linux_proc_net_route(route_text);
-    let arp = parse_linux_proc_net_arp(arp_text);
+/// Passively reads freshly confirmed (`NUD_REACHABLE`) IPv4 neighbor entries on
+/// Linux via `rtnetlink` (`RTM_GETNEIGH`) without spawning subprocesses,
+/// sending network probes, or prompting (`#1287`, `#1273`). `STALE`, `DELAY`,
+/// `PROBE`, `INCOMPLETE`, and `FAILED` entries are intentionally rejected so
+/// stale kernel ARP caches are never mislabeled as fresh corroboration.
+fn passive_os_reachable_neighbors() -> LinuxNeighTable {
+    #[cfg(target_os = "linux")]
+    {
+        query_linux_rtnetlink_ipv4_neighbors().unwrap_or_default()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        HashMap::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn query_linux_rtnetlink_ipv4_neighbors() -> std::io::Result<LinuxNeighTable> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const RTM_GETNEIGH: u16 = 30;
+    const NLM_F_REQUEST: u16 = 0x0001;
+    const NLM_F_DUMP: u16 = 0x0300;
+    const NLMSG_DONE: u16 = 3;
+    const NLMSG_ERROR: u16 = 2;
+
+    // SAFETY: standard Linux AF_NETLINK/NETLINK_ROUTE socket creation with
+    // CLOEXEC; fd is immediately wrapped in OwnedFd for RAII cleanup.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // Bound recv wait so a passive snapshot can never hang.
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+
+    // Request: nlmsghdr (16 bytes) + ndmsg (12 bytes) = 28 bytes.
+    let mut req = [0u8; 28];
+    req[0..4].copy_from_slice(&28u32.to_ne_bytes()); // nlmsg_len
+    req[4..6].copy_from_slice(&RTM_GETNEIGH.to_ne_bytes()); // nlmsg_type
+    req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes()); // nlmsg_flags
+    req[8..12].copy_from_slice(&1u32.to_ne_bytes()); // nlmsg_seq
+    req[16] = libc::AF_INET as u8; // ndm_family
+
+    let sent = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            req.as_ptr().cast::<libc::c_void>(),
+            req.len(),
+            0,
+        )
+    };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
     let mut out = HashMap::new();
-    for (iface, (gw_opt, route_ambiguous)) in routes {
-        if route_ambiguous {
-            out.insert(
-                iface,
-                PassiveGatewaySample {
-                    gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    gateway_mac: [0; 6],
-                    ambiguous: true,
-                },
-            );
-            continue;
-        }
-        let Some(gw_ip) = gw_opt else {
-            continue;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
         };
-        if let Some((mac_opt, arp_ambiguous)) = arp.get(&(iface.clone(), gw_ip)) {
-            if *arp_ambiguous {
-                out.insert(
-                    iface,
-                    PassiveGatewaySample {
-                        gateway_ip: IpAddr::V4(gw_ip),
-                        gateway_mac: [0; 6],
-                        ambiguous: true,
-                    },
-                );
-            } else if let Some(mac) = *mac_opt {
-                out.insert(
-                    iface,
-                    PassiveGatewaySample {
-                        gateway_ip: IpAddr::V4(gw_ip),
-                        gateway_mac: mac,
-                        ambiguous: false,
-                    },
-                );
+        if n <= 0 {
+            break;
+        }
+        let slice = &buf[..n as usize];
+        let done = parse_linux_rtnetlink_neigh_messages(slice, &mut out);
+        if done
+            || slice.len() >= 16 && {
+                let msg_type = u16::from_ne_bytes([slice[4], slice[5]]);
+                msg_type == NLMSG_DONE || msg_type == NLMSG_ERROR
             }
+        {
+            break;
         }
     }
-    out
+    Ok(out)
+}
+
+/// Pure combiner matching one interface's `/proc/net/route` default gateway
+/// against freshly confirmed (`NUD_REACHABLE`) `rtnetlink` neighbor entries
+/// (`#1287`).
+fn combine_linux_gateway_evidence_for_iface(
+    routes: &LinuxRouteTable,
+    neighbors: &LinuxNeighTable,
+    iface_name: &str,
+    ifindex: u32,
+) -> Option<PassiveGatewaySample> {
+    let (gw_opt, route_ambiguous) = routes.get(iface_name)?;
+    if *route_ambiguous {
+        return Some(PassiveGatewaySample {
+            gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            gateway_mac: [0; 6],
+            ambiguous: true,
+        });
+    }
+    let gw_ip = (*gw_opt)?;
+    let (mac_opt, neigh_ambiguous) = neighbors.get(&(ifindex, gw_ip))?;
+    if *neigh_ambiguous {
+        return Some(PassiveGatewaySample {
+            gateway_ip: IpAddr::V4(gw_ip),
+            gateway_mac: [0; 6],
+            ambiguous: true,
+        });
+    }
+    let mac = (*mac_opt)?;
+    Some(PassiveGatewaySample {
+        gateway_ip: IpAddr::V4(gw_ip),
+        gateway_mac: mac,
+        ambiguous: false,
+    })
+}
+
+/// Pure parser for Linux `rtnetlink` `RTM_NEWNEIGH` dump messages (compiled on
+/// all platforms for deterministic unit testing; `#1287`).
+///
+/// Accepts ONLY `NUD_REACHABLE` (`0x02`) IPv4 neighbor entries with valid
+/// unicast 6-byte link-layer addresses (`NDA_LLADDR`), rejecting `NUD_STALE`,
+/// `NUD_DELAY`, `NUD_PROBE`, `NUD_FAILED`, and `NUD_INCOMPLETE` so stale ARP
+/// cache entries are never treated as fresh corroboration. Returns `true` if
+/// `NLMSG_DONE` or `NLMSG_ERROR` was encountered.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_rtnetlink_neigh_messages(buf: &[u8], out: &mut LinuxNeighTable) -> bool {
+    const NLMSG_ERROR: u16 = 2;
+    const NLMSG_DONE: u16 = 3;
+    const RTM_NEWNEIGH: u16 = 28;
+    const AF_INET_U8: u8 = 2;
+    const NUD_REACHABLE: u16 = 0x02;
+    const NDA_DST: u16 = 1;
+    const NDA_LLADDR: u16 = 2;
+
+    let mut offset = 0usize;
+    while offset + 16 <= buf.len() {
+        let msg_len = u32::from_ne_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        if msg_len < 16 || offset + msg_len > buf.len() {
+            break;
+        }
+        let msg_type = u16::from_ne_bytes([buf[offset + 4], buf[offset + 5]]);
+        if msg_type == NLMSG_DONE || msg_type == NLMSG_ERROR {
+            return true;
+        }
+        if msg_type == RTM_NEWNEIGH && msg_len >= 28 {
+            let ndm = &buf[offset + 16..offset + msg_len];
+            let family = ndm[0];
+            let ifindex = i32::from_ne_bytes([ndm[4], ndm[5], ndm[6], ndm[7]]);
+            let state = u16::from_ne_bytes([ndm[8], ndm[9]]);
+            if family == AF_INET_U8 && ifindex > 0 && (state & NUD_REACHABLE) != 0 {
+                let mut dst: Option<Ipv4Addr> = None;
+                let mut lladdr: Option<[u8; 6]> = None;
+                let mut attr_off = 12usize;
+                while attr_off + 4 <= ndm.len() {
+                    let rta_len = u16::from_ne_bytes([ndm[attr_off], ndm[attr_off + 1]]) as usize;
+                    let rta_type =
+                        u16::from_ne_bytes([ndm[attr_off + 2], ndm[attr_off + 3]]) & 0x3fff;
+                    if rta_len < 4 || attr_off + rta_len > ndm.len() {
+                        break;
+                    }
+                    let payload = &ndm[attr_off + 4..attr_off + rta_len];
+                    match rta_type {
+                        NDA_DST if payload.len() == 4 => {
+                            dst = Some(Ipv4Addr::new(
+                                payload[0], payload[1], payload[2], payload[3],
+                            ));
+                        }
+                        NDA_LLADDR if payload.len() == 6 => {
+                            let mac = [
+                                payload[0], payload[1], payload[2], payload[3], payload[4],
+                                payload[5],
+                            ];
+                            if GatewayLinkLayerEvidence::is_valid_unicast_mac(mac) {
+                                lladdr = Some(mac);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let aligned = (rta_len + 3) & !3;
+                    if aligned == 0 {
+                        break;
+                    }
+                    attr_off = attr_off.saturating_add(aligned);
+                }
+                if let (Some(ip), Some(mac)) = (dst, lladdr) {
+                    out.entry((ifindex as u32, ip))
+                        .and_modify(|(existing, ambiguous)| match *existing {
+                            Some(prev) if prev != mac => *ambiguous = true,
+                            None => *existing = Some(mac),
+                            _ => {}
+                        })
+                        .or_insert((Some(mac), false));
+                }
+            }
+        }
+        let aligned = (msg_len + 3) & !3;
+        if aligned == 0 {
+            break;
+        }
+        offset = offset.saturating_add(aligned);
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_linux_proc_net_route(text: &str) -> HashMap<String, (Option<Ipv4Addr>, bool)> {
+fn parse_linux_proc_net_route(text: &str) -> LinuxRouteTable {
     const RTF_UP: u32 = 0x0001;
     const RTF_GATEWAY: u32 = 0x0002;
-    let mut out: HashMap<String, (Option<Ipv4Addr>, bool)> = HashMap::new();
+    let mut out: LinuxRouteTable = HashMap::new();
     for line in text.lines().skip(1) {
         let mut cols = line.split_whitespace();
         let (Some(iface), Some(dest), Some(gw_hex), Some(flags_hex)) =
@@ -368,63 +555,6 @@ fn parse_linux_proc_net_route(text: &str) -> HashMap<String, (Option<Ipv4Addr>, 
             .or_insert((Some(gw_ip), false));
     }
     out
-}
-
-#[cfg(any(target_os = "linux", test))]
-type LinuxArpTable = HashMap<(String, Ipv4Addr), (Option<[u8; 6]>, bool)>;
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_linux_proc_net_arp(text: &str) -> LinuxArpTable {
-    const ATF_COM: u32 = 0x02;
-    let mut out: LinuxArpTable = HashMap::new();
-    for line in text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        let Ok(ip) = cols[0].parse::<Ipv4Addr>() else {
-            continue;
-        };
-        let flags_str = cols[2].trim_start_matches("0x").trim_start_matches("0X");
-        let Ok(flags) = u32::from_str_radix(flags_str, 16) else {
-            continue;
-        };
-        if (flags & ATF_COM) == 0 {
-            continue;
-        }
-        let Some(mac) = parse_colon_mac(cols[3]) else {
-            continue;
-        };
-        if !GatewayLinkLayerEvidence::is_valid_unicast_mac(mac) {
-            continue;
-        }
-        let iface = cols[5].to_owned();
-        out.entry((iface, ip))
-            .and_modify(|(existing, ambiguous)| match *existing {
-                Some(prev) if prev != mac => *ambiguous = true,
-                None => *existing = Some(mac),
-                _ => {}
-            })
-            .or_insert((Some(mac), false));
-    }
-    out
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_colon_mac(text: &str) -> Option<[u8; 6]> {
-    let mut parts = text.split(':');
-    let mut mac = [0u8; 6];
-    for slot in &mut mac {
-        let hex = parts.next()?;
-        if hex.len() != 2 {
-            return None;
-        }
-        *slot = u8::from_str_radix(hex, 16).ok()?;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(mac)
 }
 
 /// Passively reads human-readable interface metadata from OS state already
@@ -1809,27 +1939,7 @@ impl LanBrowser {
             .map(|iface| {
                 (
                     iface.index,
-                    InterfaceCorrelationEvidence {
-                        kind: iface.kind,
-                        on_link_prefixes: iface.on_link_prefixes.clone(),
-                        identified_network: iface.identified_network_id.as_ref().map(|id| {
-                            IdentifiedNetworkEvidence {
-                                network_id: id.clone(),
-                                observed_at: now,
-                                expires_at: evidence_expires,
-                            }
-                        }),
-                        gateway: iface.gateway_evidence.as_ref().map(|gw| {
-                            GatewayLinkLayerEvidence {
-                                gateway_ip: gw.gateway_ip,
-                                gateway_mac: gw.gateway_mac,
-                                observed_at: now,
-                                expires_at: evidence_expires,
-                                ambiguous: gw.ambiguous,
-                            }
-                        }),
-                        conflicting_evidence: false,
-                    },
+                    build_interface_correlation_evidence(iface, now, evidence_expires),
                 )
             })
             .collect();
@@ -1947,6 +2057,37 @@ impl LanBrowser {
             let _ = self.redeemer.set_lan_discovery_os_permission_denied(false);
         } else if saw_permission_denied && eligible_count > 0 {
             let _ = self.redeemer.set_lan_discovery_os_permission_denied(true);
+        }
+    }
+
+    /// Refreshes passively observed interface metadata and correlation evidence
+    /// on currently active browsed interfaces when the interface/prefix
+    /// signature is unchanged (`#1287`). Keeps valid corroboration fresh on a
+    /// stable network and detects gateway/corroboration changes behind the
+    /// same prefixes without restarting browsers or bumping `browse_generation`.
+    pub(crate) fn refresh_passive_evidence(&self, scanned: &[HostLanInterface]) {
+        let active_indices: HashSet<u32> = self.lock_state().active.keys().copied().collect();
+        if active_indices.is_empty() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let expires_at = now + DEFAULT_CORRELATION_EVIDENCE_TTL;
+        let cache = self.redeemer.lan_discovery_cache();
+        for iface in scanned {
+            if iface.index == 0 || !active_indices.contains(&iface.index) {
+                continue;
+            }
+            cache.set_interface_metadata(
+                iface.index,
+                DiscoveryInterfaceMetadata {
+                    description: iface.description.clone(),
+                    wifi_name: iface.wifi_name.clone(),
+                },
+            );
+            cache.set_interface_correlation_evidence(
+                iface.index,
+                build_interface_correlation_evidence(iface, now, expires_at),
+            );
         }
     }
 
@@ -2239,18 +2380,57 @@ fn error_is_permission_denied(err: &anyhow::Error) -> bool {
 /// of `DirectAddressMonitor`.
 type BrowserInterfaceSignature = Vec<DiscoveryInterface>;
 
-async fn scan_browser_interface_signature(
-    scanner: &Arc<dyn LanInterfaceScanner>,
+fn build_interface_correlation_evidence(
+    iface: &HostLanInterface,
+    now: tokio::time::Instant,
+    expires_at: tokio::time::Instant,
+) -> InterfaceCorrelationEvidence {
+    InterfaceCorrelationEvidence {
+        kind: iface.kind,
+        on_link_prefixes: iface.on_link_prefixes.clone(),
+        identified_network: iface.identified_network_id.as_ref().map(|id| {
+            IdentifiedNetworkEvidence {
+                network_id: id.clone(),
+                observed_at: now,
+                expires_at,
+            }
+        }),
+        gateway: iface
+            .gateway_evidence
+            .as_ref()
+            .map(|gw| GatewayLinkLayerEvidence {
+                gateway_ip: gw.gateway_ip,
+                gateway_mac: gw.gateway_mac,
+                observed_at: now,
+                expires_at,
+                ambiguous: gw.ambiguous,
+            }),
+        conflicting_evidence: iface
+            .gateway_evidence
+            .as_ref()
+            .is_some_and(|gw| gw.ambiguous),
+    }
+}
+
+fn browser_interface_signature_from_scanned(
+    scanned: &[HostLanInterface],
     policy: DirectAddressPolicy,
-) -> Option<BrowserInterfaceSignature> {
-    let scanned = scanner.scan().await.ok()?;
-    let mut sig = select_browsable_interfaces(&scanned, policy);
+) -> BrowserInterfaceSignature {
+    let mut sig = select_browsable_interfaces(scanned, policy);
     for iface in &mut sig {
         iface.on_link_prefixes.sort();
         iface.on_link_prefixes.dedup();
     }
     sig.sort_by(|a, b| a.index.cmp(&b.index).then_with(|| a.name.cmp(&b.name)));
-    Some(sig)
+    sig
+}
+
+async fn scan_browser_interface_signature(
+    scanner: &Arc<dyn LanInterfaceScanner>,
+    policy: DirectAddressPolicy,
+) -> Option<BrowserInterfaceSignature> {
+    let scanned = scanner.scan().await.ok()?;
+    Some(browser_interface_signature_from_scanned(&scanned, policy))
 }
 
 /// Live desktop LAN discovery coordinator pairing one [`LanAdvertiser`] and
@@ -2449,11 +2629,11 @@ impl LiveLanDiscovery {
                             last_browser_sig = None;
                             continue;
                         }
-                        let Some(current_sig) =
-                            scan_browser_interface_signature(&scanner_bg, policy).await
-                        else {
+                        let Ok(scanned) = scanner_bg.scan().await else {
                             continue;
                         };
+                        let current_sig =
+                            browser_interface_signature_from_scanned(&scanned, policy);
                         match &last_browser_sig {
                             Some(prev) if prev != &current_sig => {
                                 last_browser_sig = Some(current_sig);
@@ -2469,7 +2649,12 @@ impl LiveLanDiscovery {
                                 last_browser_sig = Some(current_sig);
                                 browser_bg.sync().await;
                             }
-                            Some(_) => {}
+                            Some(_) => {
+                                // Stable network: refresh passive correlation evidence and
+                                // detect gateway/corroboration changes behind unchanged
+                                // prefixes without restarting browsers (#1287).
+                                browser_bg.refresh_passive_evidence(&scanned);
+                            }
                         }
                     }
                 }
@@ -5157,6 +5342,38 @@ mod tests {
 
     #[test]
     fn linux_proc_gateway_parser_extracts_valid_gateway_and_flags_ambiguity() {
+        fn build_rtm_newneigh(ifindex: i32, state: u16, ip: [u8; 4], mac: [u8; 6]) -> Vec<u8> {
+            const RTM_NEWNEIGH: u16 = 28;
+            const AF_INET_U8: u8 = 2;
+            const NDA_DST: u16 = 1;
+            const NDA_LLADDR: u16 = 2;
+
+            // NDA_DST: 4-byte header + 4-byte IPv4 = 8 bytes (already 4-byte aligned)
+            // NDA_LLADDR: 4-byte header + 6-byte MAC = 10 bytes, padded to 12 bytes
+            let total_len: u32 = 16 + 12 + 8 + 12;
+            let mut msg = vec![0u8; total_len as usize];
+            msg[0..4].copy_from_slice(&total_len.to_ne_bytes());
+            msg[4..6].copy_from_slice(&RTM_NEWNEIGH.to_ne_bytes());
+            msg[16] = AF_INET_U8;
+            msg[20..24].copy_from_slice(&ifindex.to_ne_bytes());
+            msg[24..26].copy_from_slice(&state.to_ne_bytes());
+
+            // NDA_DST attribute at offset 28
+            msg[28..30].copy_from_slice(&8u16.to_ne_bytes());
+            msg[30..32].copy_from_slice(&NDA_DST.to_ne_bytes());
+            msg[32..36].copy_from_slice(&ip);
+
+            // NDA_LLADDR attribute at offset 36
+            msg[36..38].copy_from_slice(&10u16.to_ne_bytes());
+            msg[38..40].copy_from_slice(&NDA_LLADDR.to_ne_bytes());
+            msg[40..46].copy_from_slice(&mac);
+            msg
+        }
+
+        const NUD_REACHABLE: u16 = 0x02;
+        const NUD_STALE: u16 = 0x04;
+        const NUD_DELAY: u16 = 0x08;
+
         let gw1 = format!("{:08X}", u32::from_ne_bytes([192, 168, 10, 1]));
         let gw2 = format!("{:08X}", u32::from_ne_bytes([192, 168, 10, 2]));
         let route = format!(
@@ -5165,31 +5382,209 @@ mod tests {
              wlan0\t00000000\t{gw1}\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
              eth1\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
              eth1\t00000000\t{gw2}\t0003\t0\t0\t200\t00000000\t0\t0\t0\n\
-             eth2\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+             eth2\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             eth3\t00000000\t{gw1}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
         );
-        let arp = "\
-IP address       HW type     Flags       HW address            Mask     Device
-192.168.10.1     0x1         0x2         00:11:22:33:44:55     *        eth0
-192.168.10.1     0x1         0x2         00:11:22:33:44:55     *        wlan0
-192.168.10.1     0x1         0x0         00:11:22:33:44:55     *        eth2
-";
-        let combined = combine_linux_gateway_evidence(&route, arp);
+        let routes = parse_linux_proc_net_route(&route);
+
+        let mut neigh_stream = Vec::new();
+        // eth0 (ifindex 4): NUD_REACHABLE -> accepted as fresh
+        neigh_stream.extend(build_rtm_newneigh(
+            4,
+            NUD_REACHABLE,
+            [192, 168, 10, 1],
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ));
+        // wlan0 (ifindex 9): NUD_REACHABLE -> accepted as fresh
+        neigh_stream.extend(build_rtm_newneigh(
+            9,
+            NUD_REACHABLE,
+            [192, 168, 10, 1],
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ));
+        // eth2 (ifindex 12): NUD_STALE -> MUST NOT be accepted as fresh corroboration
+        neigh_stream.extend(build_rtm_newneigh(
+            12,
+            NUD_STALE,
+            [192, 168, 10, 1],
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ));
+        // eth3 (ifindex 13): NUD_DELAY -> MUST NOT be accepted as fresh corroboration
+        neigh_stream.extend(build_rtm_newneigh(
+            13,
+            NUD_DELAY,
+            [192, 168, 10, 1],
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ));
+
+        let mut neighbors = HashMap::new();
+        assert!(!parse_linux_rtnetlink_neigh_messages(
+            &neigh_stream,
+            &mut neighbors
+        ));
+
+        let eth0 = combine_linux_gateway_evidence_for_iface(&routes, &neighbors, "eth0", 4);
         assert_eq!(
-            combined.get("eth0"),
-            Some(&PassiveGatewaySample {
+            eth0,
+            Some(PassiveGatewaySample {
                 gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 10, 1)),
                 gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
                 ambiguous: false,
             })
         );
-        assert_eq!(combined.get("wlan0"), combined.get("eth0"));
+        assert_eq!(
+            combine_linux_gateway_evidence_for_iface(&routes, &neighbors, "wlan0", 9),
+            eth0
+        );
         assert!(
-            combined.get("eth1").is_some_and(|sample| sample.ambiguous),
+            combine_linux_gateway_evidence_for_iface(&routes, &neighbors, "eth1", 11)
+                .is_some_and(|sample| sample.ambiguous),
             "multiple distinct default gateways on one interface must be flagged ambiguous"
         );
-        assert!(
-            !combined.contains_key("eth2"),
-            "incomplete ARP entries (Flags=0x0) must be ignored"
+        assert_eq!(
+            combine_linux_gateway_evidence_for_iface(&routes, &neighbors, "eth2", 12),
+            None,
+            "NUD_STALE neighbor entries must NOT be accepted as fresh corroboration"
         );
+        assert_eq!(
+            combine_linux_gateway_evidence_for_iface(&routes, &neighbors, "eth3", 13),
+            None,
+            "NUD_DELAY neighbor entries must NOT be accepted as fresh corroboration"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_lan_discovery_correlation_feeds_refreshes_on_stable_network_and_splits_on_gateway_change()
+     {
+        use crate::serving::{IdentityKey, ServingController};
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote_id = IdentityMaterial::fresh();
+        let remote_secret = DiscoverySecret::from_bytes([0x91; 32]);
+        let _ = seed_remote(dir.path(), "studio", remote_id.fingerprint());
+
+        let controller = ServingController::for_tests(
+            dir.path(),
+            IdentityKey::new(dir.path()),
+            "http://127.0.0.1:9",
+        );
+        controller
+            .redeemer()
+            .lan_discovery_cache()
+            .set_correlation_policy(shaman_pairing::CrossInterfaceCorrelationPolicy::enabled());
+        let stored = controller.redeemer().stored_remote("studio").ok().unwrap();
+        let seq = controller.redeemer().next_discovery_update_seq();
+        controller.redeemer().apply_staged_update_discovery(
+            &stored,
+            controller.redeemer().identity_epoch(),
+            seq,
+            &PairingUpdate {
+                direct: DirectListenerOffer::Closed,
+                relays: vec![],
+                offer: None,
+                grant: PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Ask).into(),
+                discovery_secret: Some(remote_secret.clone()),
+                transport_support: TransportSupport::empty(),
+            },
+        );
+
+        let gw_same = PassiveGatewaySample {
+            gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 10, 1)),
+            gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            ambiguous: false,
+        };
+        let mut eth = iface_v4(4, "eth0", "192.168.10.10", 24, true);
+        eth.kind = LocalDiscoveryInterfaceKind::PhysicalEthernet;
+        eth.gateway_evidence = Some(gw_same.clone());
+        let mut wifi = iface_v4(9, "wlan0", "192.168.10.11", 24, true);
+        wifi.kind = LocalDiscoveryInterfaceKind::PhysicalWifi;
+        wifi.gateway_evidence = Some(gw_same);
+
+        let scanner = ScriptedLanScanner::new(vec![eth.clone(), wifi.clone()]);
+        let backend = FakeMdnsBackend::new();
+        let live = LiveLanDiscovery::start_with_parts(
+            &controller,
+            Arc::clone(&scanner) as Arc<dyn LanInterfaceScanner>,
+            Arc::clone(&backend) as Arc<dyn MdnsBackend>,
+            DirectAddressPolicy::STANDARD,
+            LiveLanDiscoveryConfig {
+                rotation_interval: Duration::from_secs(3600),
+                wake_poll_interval: Duration::from_secs(3600),
+                wake_jump_threshold: Duration::from_secs(15),
+                browser_interface_poll_interval: Duration::from_millis(25),
+                wake_clock: default_wake_clock(),
+            },
+        )
+        .await;
+
+        let nonce = DiscoveryNonce::from_bytes([0x5a; 16]);
+        let inst =
+            DiscoveryInstance::for_announcement(&remote_secret, &remote_id.fingerprint(), nonce);
+        for iface_idx in [4u32, 9u32] {
+            backend.inject_event(
+                iface_idx,
+                BrowseBackendEvent::Resolved {
+                    interface_index: iface_idx,
+                    instance_name: inst.encode(),
+                    srv_target: "studio.local.".to_owned(),
+                    tcp_port: 7443,
+                    txt_properties: vec![],
+                    addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 10, 42))],
+                    ttl: Duration::from_secs(120),
+                },
+            );
+        }
+
+        // 1. Initial sync feeds passive interface kind + gateway evidence -> inferred group forms.
+        let initial = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = controller.redeemer().local_discovery_snapshot();
+                if snap.inferred_groups.len() == 1 {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sync should feed passive correlation evidence through to an inferred merge");
+        assert_eq!(initial.inferred_groups[0].interface_indices, vec![4, 9]);
+        let gen_before = initial.browse_generation;
+
+        // 2. Stable-network poll tick refreshes passive corroboration without bumping browse_generation.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let refreshed = controller.redeemer().local_discovery_snapshot();
+        assert_eq!(refreshed.browse_generation, gen_before);
+        assert_eq!(refreshed.inferred_groups.len(), 1);
+        assert!(
+            refreshed.inferred_groups[0].corroboration_age_ms < 60,
+            "stable-network poll tick must refresh corroboration age (got {} ms)",
+            refreshed.inferred_groups[0].corroboration_age_ms
+        );
+
+        // 3. Gateway MAC changes on Wi-Fi behind the exact same unchanged prefixes:
+        //    next poll tick detects it and splits immediately without restarting browsers.
+        let mut wifi_changed_gw = wifi;
+        wifi_changed_gw.gateway_evidence = Some(PassiveGatewaySample {
+            gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 10, 1)),
+            gateway_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x99],
+            ambiguous: false,
+        });
+        scanner.set(vec![eth, wifi_changed_gw]);
+
+        let split = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = controller.redeemer().local_discovery_snapshot();
+                if snap.groups.len() == 2 && snap.inferred_groups.is_empty() {
+                    return snap;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("gateway change behind unchanged prefixes must split promptly on poll tick");
+        assert_eq!(split.browse_generation, gen_before);
+
+        live.stop().await;
+        controller.shutdown().await;
     }
 }

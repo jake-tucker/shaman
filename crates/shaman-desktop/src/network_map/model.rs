@@ -1004,11 +1004,9 @@ fn build_discovery_groups(
             if !live_by_idx.contains_key(&idx_a) || !live_by_idx.contains_key(&idx_b) {
                 continue;
             }
-            let Some(group_a) = live_by_idx.remove(&idx_a) else {
-                continue;
-            };
-            let Some(group_b) = live_by_idx.remove(&idx_b) else {
-                live_by_idx.insert(idx_a, group_a);
+            let (Some(group_a), Some(group_b)) =
+                (live_by_idx.remove(&idx_a), live_by_idx.remove(&idx_b))
+            else {
                 continue;
             };
 
@@ -1419,6 +1417,9 @@ pub(crate) struct NetworkMapWindow {
     /// Receiving interface indices of the currently selected discovery group,
     /// used to follow selection cleanly across merge and split (`#1287`).
     pub(crate) selected_group_interfaces: Vec<u32>,
+    /// Whether the currently selected discovery group was an inferred group
+    /// (`#1287`), tracked as typed state instead of parsing group ID prefixes.
+    pub(crate) selected_group_was_inferred: bool,
 }
 
 impl Default for NetworkMapWindow {
@@ -1442,6 +1443,7 @@ impl Default for NetworkMapWindow {
             notice: None,
             group_rename: None,
             selected_group_interfaces: Vec::new(),
+            selected_group_was_inferred: false,
         }
     }
 }
@@ -1511,12 +1513,15 @@ impl NetworkMapWindow {
 
     pub(crate) fn select(&mut self, selection: MapSelection, snapshot: &NetworkMapSnapshot) {
         if self.selection != selection {
-            self.selected_group_interfaces = match &selection {
+            (
+                self.selected_group_interfaces,
+                self.selected_group_was_inferred,
+            ) = match &selection {
                 MapSelection::DiscoveryGroup { group_id } => snapshot
                     .discovery_group(group_id)
-                    .map(DiscoveryGroupNode::interface_indices)
+                    .map(|g| (g.interface_indices(), g.is_inferred()))
                     .unwrap_or_default(),
-                _ => Vec::new(),
+                _ => (Vec::new(), false),
             };
             self.selection = selection;
             self.notice = None;
@@ -1751,8 +1756,9 @@ impl NetworkMapWindow {
             MapSelection::DiscoveryGroup { group_id } => {
                 if let Some(current) = snapshot.discovery_group(&group_id) {
                     self.selected_group_interfaces = current.interface_indices();
+                    self.selected_group_was_inferred = current.is_inferred();
                 } else {
-                    let was_inferred = group_id.starts_with("lan-inferred:");
+                    let was_inferred = self.selected_group_was_inferred;
                     let overlapping: Vec<&DiscoveryGroupNode> = snapshot
                         .discovery_groups
                         .iter()
@@ -1769,6 +1775,7 @@ impl NetworkMapWindow {
                             group_id: survivor.id.clone(),
                         };
                         self.selected_group_interfaces = survivor.interface_indices();
+                        self.selected_group_was_inferred = survivor.is_inferred();
                         self.group_rename = None;
                         self.notice = Some(if overlapping.len() > 1 {
                             "Inferred group split into separate per-interface groups because corroborating evidence changed or expired.".to_owned()
@@ -1782,6 +1789,7 @@ impl NetworkMapWindow {
                             group_id: merged.id.clone(),
                         };
                         self.selected_group_interfaces = merged.interface_indices();
+                        self.selected_group_was_inferred = merged.is_inferred();
                         self.group_rename = None;
                         self.notice = Some(
                             "Interfaces were combined into an inferred local discovery group."
@@ -1790,6 +1798,7 @@ impl NetworkMapWindow {
                     } else {
                         self.selection = MapSelection::ThisMachine;
                         self.selected_group_interfaces.clear();
+                        self.selected_group_was_inferred = false;
                         self.group_rename = None;
                         self.notice = Some(
                             if snapshot.discovery_standing
