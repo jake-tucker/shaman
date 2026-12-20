@@ -672,3 +672,44 @@ fn toggling_new_worktree_for_issues_leaves_an_already_staged_issue_landing_untou
         "disabling the setting does not clear an already-staged new worktree"
     );
 }
+
+#[test]
+fn attaching_an_issue_after_walking_away_from_a_submitted_new_worktree_does_not_reuse_it() {
+    // With worktree.newForIssues off: walking away from an in-flight new-worktree
+    // submission and starting from an issue clears the submitted intent.
+    let mut model = with_an_agent();
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    let submitted = intent();
+    model
+        .landing_mut()
+        .set_new_worktree(Some(submitted.clone()));
+    write(&mut model, "First task");
+    let _ = submit(&mut model, PromptDelivery::Steer);
+    crate::fixtures::open_landing(&mut model);
+    model.begin_from_issue(&start_from_issue("Unrelated issue"));
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "already-submitted worktree intent is not inherited when setting is off"
+    );
+
+    // With worktree.newForIssues on: walking away and starting from an issue
+    // intends a fresh PreparationId rather than reusing the submitted one.
+    let mut model = with_an_agent();
+    set_new_worktree_for_issues(&mut model, true);
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    let submitted = intent();
+    let submitted_id = submitted.id;
+    model.landing_mut().set_new_worktree(Some(submitted));
+    write(&mut model, "First task");
+    let _ = submit(&mut model, PromptDelivery::Steer);
+    crate::fixtures::open_landing(&mut model);
+    model.begin_from_issue(&start_from_issue("Second issue"));
+    let fresh = model
+        .landing()
+        .new_worktree()
+        .expect("setting on intends a fresh worktree");
+    assert_ne!(
+        fresh.id, submitted_id,
+        "must not reuse the already-submitted preparation id"
+    );
+}

@@ -1896,7 +1896,7 @@ fn a_session_begins_from_an_issue_on_a_landing_made_ready_for_it() {
 
     // With nothing written, what it is asked is the issue's own.
     let ApplicationTransition::CreateSession(request) = desk.press(KeyCode::Enter) else {
-        panic!("a session begins directly in the current checkout")
+        panic!("a session begins directly in the current worktree")
     };
     assert_eq!(request.prompt.text, "Work on #12: The menu wobbles");
     assert_eq!(request.linked_issues.len(), 1);

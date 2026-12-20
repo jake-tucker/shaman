@@ -125,6 +125,10 @@ pub struct Landing {
     /// cleared when the Provider changes, when the reader follows the Setting,
     /// or when the Server answers with the created Session; never persisted.
     approval_postures: HashMap<Outlook, ApprovalPosture>,
+    /// The Prompt the current `new_worktree` intent was last sent with, so
+    /// attaching a new issue clears an already-submitted intent while keeping
+    /// an unsubmitted draft selection.
+    new_worktree_sent_with: Option<PromptId>,
     /// The issues the next Session begins from, linked to it as it is
     /// created: kept wherever the Landing goes until the Server answers with
     /// the Session or the reader takes them off.
@@ -187,6 +191,7 @@ impl Landing {
             remembered: HashMap::new(),
             checkouts: HashMap::new(),
             approval_postures: HashMap::new(),
+            new_worktree_sent_with: None,
             issues: Vec::new(),
             worktree_for_issue: false,
             issues_sent_with: None,
@@ -201,12 +206,17 @@ impl Landing {
     }
 
     /// Has the next Session begin from the issue `link` names, and from no
-    /// other, intending a new Worktree where `new_worktree` asks for one and
-    /// keeping any pending Worktree intent already on the Landing.
-    pub(crate) fn attach_issue(&mut self, link: IssueLinkRequest, new_worktree: bool) {
+    /// other, intending a new Worktree where `intend_new_worktree` asks for
+    /// one and keeping any unsubmitted pending Worktree intent already on the
+    /// Landing.
+    pub(crate) fn attach_issue(&mut self, link: IssueLinkRequest, intend_new_worktree: bool) {
+        if self.new_worktree_sent_with.is_some() {
+            self.new_worktree = None;
+            self.new_worktree_sent_with = None;
+        }
         self.issues = vec![link];
         self.issues_sent_with = None;
-        self.worktree_for_issue = new_worktree;
+        self.worktree_for_issue = intend_new_worktree;
     }
 
     /// Has the next Session begin to work on the pull request `link` names,
@@ -255,6 +265,11 @@ impl Landing {
     /// Notes that what the next Session begins from was sent with the Prompt
     /// `prompt_id`, in `instead` of one it stands in for where it does.
     pub(crate) fn sent_with(&mut self, prompt_id: PromptId, instead: Option<PromptId>) {
+        if self.new_worktree.is_some()
+            && (instead.is_none() || self.new_worktree_sent_with == instead)
+        {
+            self.new_worktree_sent_with = Some(prompt_id);
+        }
         for sent in [&mut self.issues_sent_with, &mut self.pull_request_sent_with] {
             if instead.is_none() || *sent == instead {
                 *sent = Some(prompt_id);
@@ -363,11 +378,13 @@ impl Landing {
     pub fn set_new_worktree(&mut self, intent: Option<PrepareCheckoutRequest>) {
         self.worktree_for_issue &= intent.is_some();
         self.new_worktree = intent;
+        self.new_worktree_sent_with = None;
     }
 
     /// Gives up the Worktree intent, answering it where there was one.
     pub fn take_new_worktree(&mut self) -> Option<PrepareCheckoutRequest> {
         self.worktree_for_issue = false;
+        self.new_worktree_sent_with = None;
         self.new_worktree.take()
     }
 
@@ -838,6 +855,7 @@ impl ClientModel {
                 self.landing.worktree_for_issue = false;
             }
             self.landing.new_worktree = None;
+            self.landing.new_worktree_sent_with = None;
             let released = self.leave_worktree_intent();
             if released.is_some() {
                 self.return_landing();
