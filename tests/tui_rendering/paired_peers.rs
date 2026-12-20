@@ -347,6 +347,8 @@ fn what_a_peer_may_do_is_edited_in_place_and_saved_as_one_change() {
         assert_says(&application, "‹ Contained ›");
 
         press_each(&mut application, [KeyCode::Enter]);
+        assert_says(&application, "Enter cancel");
+        press_each(&mut application, [KeyCode::Right]);
         assert_says(&application, "Enter confirm");
         let (request, peer_id, update) = saving(press(&mut application, KeyCode::Enter));
         assert_eq!(peer_id, "peer-desk");
@@ -418,6 +420,7 @@ fn expanding_network_read_in_tui_peer_and_invite_editors_shows_review_and_requir
     );
     assert_says(&application, "Enter confirm");
 
+    assert_says(&application, "+ Read network observations");
     // Second Enter confirms and emits the UpdatePeer request.
     let (_request, peer_id, update) = saving(press(&mut application, KeyCode::Enter));
     assert_eq!(peer_id, "peer-studio");
@@ -565,11 +568,13 @@ fn a_change_refused_says_why_and_is_still_there_to_save() {
     press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
     assert_says(&application, "‹ Paused ›");
     press_each(&mut application, [KeyCode::Enter]);
+    press_each(&mut application, [KeyCode::Right]);
     let (first, _, asked) = saving(press(&mut application, KeyCode::Enter));
     let why = "the peers could not be written";
     answer(&mut application, first, Err(why.to_owned()));
     assert_says(&application, why);
     assert_says(&application, "‹ Paused ›");
+    press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
     let (again, _, asked_again) = saving(press(&mut application, KeyCode::Enter));
     assert_eq!(asked_again, asked);
 
@@ -586,6 +591,7 @@ fn a_change_refused_once_its_editor_is_left_says_why_beside_the_peers() {
     let mut application = opened(true, two_peers());
     press_each(&mut application, [KeyCode::Enter, KeyCode::Right]);
     press_each(&mut application, [KeyCode::Enter]);
+    press_each(&mut application, [KeyCode::Right]);
     let (request, ..) = saving(press(&mut application, KeyCode::Enter));
     press_each(&mut application, [KeyCode::Esc]);
     answer(
@@ -802,4 +808,21 @@ fn a_connected_paused_peer_reviews_saved_access_before_resuming() {
     let (_, _, update) = saving(press(&mut application, KeyCode::Enter));
     assert_eq!(update.add_capabilities, vec![PeerCapability::SessionsRead]);
     assert_eq!(update.grant.posture_ceiling, Some(PostureCeiling::Ask));
+}
+
+#[test]
+fn destructive_confirmation_defaults_to_cancel_and_legacy_pause_requires_selection() {
+    let mut app = opened(true, two_peers());
+    press_each(&mut app, [KeyCode::Enter, KeyCode::Right, KeyCode::Enter]);
+    assert_says(&app, "Enter cancel");
+    press_each(&mut app, [KeyCode::Enter]);
+    assert_says(&app, "Paired peers (2)");
+    let mut peers = two_peers();
+    peers[0].grant = PeerGrant::new([], PostureCeiling::Ask).into();
+    let mut app = opened(true, peers);
+    press_each(&mut app, [KeyCode::Enter]);
+    assert_says(&app, "Choose permissions to resume access");
+    press_each(&mut app, [KeyCode::Enter, KeyCode::Enter, KeyCode::Right]);
+    let (_, _, update) = saving(press(&mut app, KeyCode::Enter));
+    assert_eq!(update.add_capabilities, vec![PeerCapability::SessionsRead]);
 }

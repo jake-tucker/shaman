@@ -64,6 +64,7 @@ pub(crate) const NETWORK_REVIEW_ELIGIBLE_KEY: &str = "settings-peer-network-revi
 pub(crate) const NETWORK_REVIEW_CONFIRM_KEY: &str = "settings-peer-network-review-confirm";
 pub(crate) const REFUSAL_KEY: &str = "settings-peer-refusal";
 pub(crate) const SAVE_KEY: &str = "settings-peer-save";
+pub(crate) const CHANGES_KEY: &str = "settings-peer-changes";
 pub(crate) const CANCEL_KEY: &str = "settings-peer-cancel";
 
 /// The key of the Peer `id`'s row, and of `part` of it.
@@ -1043,7 +1044,7 @@ fn card(window: &Window, peer: &Peer, stacked: bool, kit: &Kit) -> El {
     let said = PeerReading::of(peer, window.session_clock.now());
     let key = |part: &str| part_key(&peer.id, part);
     let editing = view.edits(peer);
-    let action = if said.network_read == Some(PeerNetworkReadRight::Paused) {
+    let action = if said.paused {
         "Resume access"
     } else {
         EDIT_ACCESS
@@ -1578,7 +1579,8 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
     if !review.is_empty() {
         panel = panel.child(
             text(review)
-                .key("settings-peer-changes")
+                .key(CHANGES_KEY)
+                .color(c.text_muted)
                 .role("status")
                 .font(kit.ty.small)
                 .wrap(),
@@ -1612,13 +1614,26 @@ fn editor(window: &Window, edit: &PeerEdit, stacked: bool, kit: &Kit) -> El {
         reached(
             Button::new(if edit.confirming() {
                 "Confirm changes"
+            } else if edit.needs_review() {
+                "Review changes"
             } else {
                 SAVE
             })
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Small)
             .disabled(!window.model.access_reading().ready || !edit.can_save())
-            .on_press(Window::save_peer_edit)
+            .on_press(|window: &mut Window, tx: &mut Tx| {
+                window.save_peer_edit();
+                if window
+                    .settings
+                    .peers
+                    .edit()
+                    .is_some_and(PeerEdit::confirming)
+                {
+                    tx.focus(CANCEL_KEY, true);
+                    tx.scroll_into_view_in(super::SETTINGS_LIST_KEY, CANCEL_KEY);
+                }
+            })
             .build(kit)
             .key(SAVE_KEY),
         )

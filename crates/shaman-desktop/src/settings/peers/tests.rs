@@ -219,6 +219,7 @@ fn an_edit_is_saved_whole_or_let_go_of_whole() {
     );
     press(&mut rt, SAVE_KEY);
     assert!(requests(&mut replies).is_empty());
+    assert_eq!(focused(&rt).as_deref(), Some(CANCEL_KEY));
     press(&mut rt, SAVE_KEY);
     let asked_for = requests(&mut replies);
     let [
@@ -255,6 +256,8 @@ fn an_edit_is_saved_whole_or_let_go_of_whole() {
     settled(&mut rt);
     assert_eq!(text_of(&rt, REFUSAL_KEY), "The peers could not be stored.");
     in_view(&rt, SAVE_KEY);
+    press(&mut rt, SAVE_KEY);
+    assert_eq!(focused(&rt).as_deref(), Some(CANCEL_KEY));
     press(&mut rt, SAVE_KEY);
     let again = requests(&mut replies);
     let [PeersRequest::Update { request_id, .. }] = &again[..] else {
@@ -1342,9 +1345,54 @@ fn vanished_outbound_control_returns_to_the_nearest_machine() {
 fn resume_and_destructive_confirmation_are_reviewable() {
     let mut rt = opened().rt;
     crate::testing::pose(&mut rt, "settings-peer-resume");
-    assert!(text_of(&rt, "settings-peer-changes").contains("Review saved access"));
+    assert!(text_of(&rt, CHANGES_KEY).contains("Review saved access"));
     let mut rt = opened().rt;
     crate::testing::pose(&mut rt, "settings-peer-confirm");
     assert!(text_of(&rt, WARNING_KEY).contains("deletes"));
     assert!(rt.state.settings.peers.edit().unwrap().confirming());
+}
+
+#[test]
+fn a_conflict_preserves_the_edit_and_resets_confirmation_to_cancel() {
+    let mut peer = laptop();
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+    press(&mut rt, &part_key(&peer.id, "edit"));
+    settled(&mut rt);
+    press(&mut rt, &capability_key(PeerCapability::AgentsRemote));
+    press(&mut rt, SAVE_KEY);
+    assert_eq!(focused(&rt).as_deref(), Some(CANCEL_KEY));
+    peer.grant_revision += 1;
+    peer.grant = PeerGrant::new(PeerCapability::ALL, PostureCeiling::Routine).into();
+    tell(&mut rt, &[peer]);
+    let edit = rt.state.settings.peers.edit().unwrap();
+    assert!(!edit.confirming());
+    assert!(!edit.draft().allows(PeerCapability::AgentsRemote));
+    assert!(text_of(&rt, REFUSAL_KEY).contains("Routine"));
+    press(&mut rt, SAVE_KEY);
+    assert_eq!(focused(&rt).as_deref(), Some(CANCEL_KEY));
+    assert!(requests(&mut replies).is_empty());
+    press(&mut rt, SAVE_KEY);
+    assert!(
+        matches!(requests(&mut replies).as_slice(), [PeersRequest::Update { request, .. }] if request.expected_revision == Some(1))
+    );
+}
+
+#[test]
+fn paused_without_saved_terms_requires_a_choice() {
+    let peer = fixtures::peer(
+        "paused",
+        "efbc5678",
+        PeerGrant::new([], PostureCeiling::Ask),
+    );
+    let (Opened { mut rt, .. }, mut replies) = on_paired_peers(std::slice::from_ref(&peer));
+    press(&mut rt, &part_key(&peer.id, "edit"));
+    settled(&mut rt);
+    assert!(text_of(&rt, CHANGES_KEY).contains("Choose permissions"));
+    press(&mut rt, SAVE_KEY);
+    assert!(requests(&mut replies).is_empty());
+    pick(&mut rt, PRESETS_KEY, "Observe");
+    press(&mut rt, SAVE_KEY);
+    assert!(
+        matches!(requests(&mut replies).as_slice(), [PeersRequest::Update { request, .. }] if request.add_capabilities == [PeerCapability::SessionsRead])
+    );
 }

@@ -84,6 +84,65 @@ fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
         served.pump();
     }
 
+    // Hold a confirmed pause in transit while the desktop saves a different edit.
+    use shaman::tui::{
+        Application, ApplicationEvent, ApplicationTransition, CommandId,
+        SemanticCommandId as Action,
+    };
+    use shaman_client_model::access::{PeerAnswer, PeerAsk};
+    let mut stream = tokio
+        .block_on(ManagedClient::connect(studio.client_config()))
+        .unwrap();
+    let mut terminal = Application::default();
+    let mut follow = |app: &mut Application, revision| {
+        tokio.block_on(async {
+            tokio::time::timeout(PROGRESS_DEADLINE, async {
+                while !app.client_model().access_reading().ready
+                    || !app
+                        .client_model()
+                        .peers()
+                        .iter()
+                        .any(|p| p.grant_revision == revision)
+                {
+                    app.handle_event(ApplicationEvent::Managed(stream.next().await.unwrap()))
+                        .unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+    };
+    follow(&mut terminal, peer.grant_revision);
+    let invoke = |app: &mut Application, action| {
+        app.handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(action)))
+            .unwrap()
+    };
+    for command in [
+        Action::PeersOpen,
+        Action::ServeEditPeer,
+        // Full without network read appears as a custom set in the editor.
+        if peer.grant.grant().unwrap().reads_network() {
+            Action::ServeGrantNextChoice
+        } else {
+            Action::ServeGrantPreviousChoice
+        },
+        Action::ServeGrantSave,
+        Action::ServeGrantNextChoice,
+    ] {
+        assert_eq!(
+            invoke(&mut terminal, command),
+            ApplicationTransition::Continue
+        );
+    }
+    let ApplicationTransition::Peers(PeerAsk::Update {
+        request_id,
+        request,
+        ..
+    }) = invoke(&mut terminal, Action::ServeGrantSave)
+    else {
+        panic!("confirmed pause")
+    };
+
     // Saved here, the edit is what the Server holds and what it tells that machine.
     press(&mut served.rt, &part("edit"));
     served.until("the editor opens", |rt| find(rt, peers::SAVE_KEY));
@@ -106,11 +165,31 @@ fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
         (grant_read_by(&tokio, &laptop).as_ref() == Some(&held)).then_some(())
     });
 
-    // Edited by another hand, it is drawn anew.
-    let paused = PeerGrant::new([], PostureCeiling::Ask);
+    let stale = tokio
+        .block_on(studio.user.update_peer(&peer.id, &request))
+        .expect_err("stale pause");
+    follow(&mut terminal, peer_of(&tokio, &studio).grant_revision);
+    terminal
+        .handle_event(ApplicationEvent::Peers(PeerAnswer::Updated {
+            request_id,
+            result: Err(stale.to_string()),
+        }))
+        .unwrap();
+    assert_eq!(peer_of(&tokio, &studio).grant.grant().as_ref(), Some(&held));
+    // Reviewing again must not submit the stale confirmation.
+    assert_eq!(
+        invoke(&mut terminal, Action::ServeGrantSave),
+        ApplicationTransition::Continue
+    );
+    invoke(&mut terminal, Action::ServeGrantNextChoice);
+    let ApplicationTransition::Peers(PeerAsk::Update { request, .. }) =
+        invoke(&mut terminal, Action::ServeGrantSave)
+    else {
+        panic!("reviewed pause")
+    };
     tokio
-        .block_on(studio.user.update_peer(&peer.id, &says(paused)))
-        .expect("pause the Peer from elsewhere");
+        .block_on(studio.user.update_peer(&peer.id, &request))
+        .expect("pause after review");
     served.until("the Peer stands paused", |rt| {
         (text_of(rt, &part("access")) == "Paused").then_some(())
     });

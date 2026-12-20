@@ -1554,6 +1554,10 @@ fn read_peers(file: &std::path::Path) -> Result<Vec<StoredPeer>> {
     Ok(peers)
 }
 
+fn new_grant_revision() -> u64 {
+    uuid::Uuid::new_v4().as_u64_pair().0
+}
+
 impl StoredPeer {
     /// What it may do here.
     fn grant(&self) -> PeerGrant {
@@ -1564,7 +1568,7 @@ impl StoredPeer {
     fn hold(&mut self, grant: &PeerGrant) {
         if self.grant() != *grant {
             self.grant_edits += 1;
-            self.grant_revision = uuid::Uuid::new_v4().as_u64_pair().0;
+            self.grant_revision = crate::serving::new_grant_revision();
             self.saved_grant =
                 (grant.is_paused() && !self.capabilities.is_empty()).then(|| self.grant());
         }
@@ -3166,7 +3170,7 @@ impl ServingController {
             {
                 return Err(PairingFailure::new(
                     SessionErrorCode::InvalidCommand,
-                    "Access changed. Reopen the editor to review the current permissions.",
+                    "Access changed. Review the current permissions before saving again.",
                 ));
             }
             let after = edited(before.clone(), request)?;
@@ -4564,7 +4568,7 @@ impl ServingController {
                     identity: identity_details,
                     network_sharing,
                     saved_grant: None,
-                    grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
+                    grant_revision: crate::serving::new_grant_revision(),
                     grant_edits: held_before.as_ref().map_or(0, |peer| peer.grant_edits + 1),
                 };
                 let paired = enrolled.listed(false, self.peers.is_connected(&id));
@@ -4779,7 +4783,11 @@ fn edited(
             format!("{why}, so nothing was changed"),
         ))
     };
-    if *request == UpdatePeerRequest::default() {
+    if request.grant.capabilities.is_none()
+        && request.grant.posture_ceiling.is_none()
+        && request.add_capabilities.is_empty()
+        && request.remove_capabilities.is_empty()
+    {
         return refused("The request names no capability and no posture ceiling");
     }
     let (added, removed) = (&request.add_capabilities, &request.remove_capabilities);
@@ -7208,7 +7216,7 @@ mod tests {
             identity: None,
             network_sharing: Default::default(),
             saved_grant: None,
-            grant_revision: uuid::Uuid::new_v4().as_u64_pair().0,
+            grant_revision: crate::serving::new_grant_revision(),
             grant_edits: 0,
         }
     }
