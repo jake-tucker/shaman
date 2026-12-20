@@ -8168,6 +8168,7 @@ fn pose_network_map_tailscale_route_scene(
         revision,
         connections: vec![LiveConnectionRecord {
             connection_id: connection_id.to_owned(),
+            correlation_id: None,
             direction: ConnectionDirection::Outgoing,
             peer_fingerprint: STUDIO_FP.to_owned(),
             remote_alias: Some("Studio".to_owned()),
@@ -8216,7 +8217,6 @@ fn pose_network_map_tailscale_likely(w: &mut Window) {
             attribution: TailscaleAttribution::LikelyViaTailscale,
             route_kind: TailscaleRouteKind::DirectPeer,
             peer_carrier: TailscalePeerCarrier::Derp,
-            derp_also_present: false,
         },
     );
 }
@@ -8237,7 +8237,6 @@ fn pose_network_map_tailscale_subnet_router(w: &mut Window) {
             attribution: TailscaleAttribution::LikelyViaTailscale,
             route_kind: TailscaleRouteKind::SubnetRouter,
             peer_carrier: TailscalePeerCarrier::Direct,
-            derp_also_present: true,
         },
     );
 }
@@ -8258,7 +8257,6 @@ fn pose_network_map_tailscale_exit_node(w: &mut Window) {
             attribution: TailscaleAttribution::LikelyViaTailscale,
             route_kind: TailscaleRouteKind::ExitNode,
             peer_carrier: TailscalePeerCarrier::PeerRelay,
-            derp_also_present: false,
         },
     );
 }

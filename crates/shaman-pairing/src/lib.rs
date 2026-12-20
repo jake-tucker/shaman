@@ -316,35 +316,27 @@ pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any + 's
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any + 'static> ByteStream for T {}
 
-/// Wrapper carrying the actual connected remote and local `SocketAddr`
+/// Wrapper carrying the actual connected remote `SocketAddr` and local `IpAddr`
 /// observed on an unproxied live TCP socket, so passive Tailscale correlation
 /// reads the live socket addresses rather than a saved way or hostname
 /// (`#1288`, `#1289`).
 pub struct ObservedSocketStream<S> {
     inner: S,
     remote_addr: std::net::SocketAddr,
-    local_addr: Option<std::net::SocketAddr>,
+    local_ip: Option<std::net::IpAddr>,
 }
 
 impl<S> ObservedSocketStream<S> {
-    pub fn new(inner: S, remote_addr: std::net::SocketAddr) -> Self {
-        Self {
-            inner,
-            remote_addr,
-            local_addr: None,
-        }
-    }
-
-    pub fn new_with_local(
+    pub fn new(
         inner: S,
         remote_addr: std::net::SocketAddr,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> Self {
-        let local_addr = local_addr.filter(|addr| !addr.ip().is_unspecified());
+        let local_ip = local_ip.filter(|ip| !ip.is_unspecified());
         Self {
             inner,
             remote_addr,
-            local_addr,
+            local_ip,
         }
     }
 
@@ -352,8 +344,8 @@ impl<S> ObservedSocketStream<S> {
         self.remote_addr
     }
 
-    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
-        self.local_addr
+    pub fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.local_ip
     }
 }
 

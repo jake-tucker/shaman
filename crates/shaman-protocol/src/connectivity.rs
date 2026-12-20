@@ -18,7 +18,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -2176,10 +2176,6 @@ pub struct TailscaleAddressMatch {
     /// (`#1289`).
     #[serde(default)]
     pub peer_carrier: TailscalePeerCarrier,
-    /// `true` when the active peer reports direct UDP (`CurAddr`) while a
-    /// DERP relay field (`Relay`) is simultaneously populated (`#1289`).
-    #[serde(default)]
-    pub derp_also_present: bool,
 }
 
 impl TailscaleAddressMatch {
@@ -2212,9 +2208,6 @@ impl TailscaleAddressMatch {
     /// carrier status.
     pub const fn peer_status_label(&self) -> &'static str {
         match self.peer_carrier {
-            TailscalePeerCarrier::Direct if self.derp_also_present => {
-                "Direct (UDP; DERP also present)"
-            }
             TailscalePeerCarrier::Direct => "Direct (UDP)",
             TailscalePeerCarrier::PeerRelay => "Peer relay",
             TailscalePeerCarrier::Derp => "DERP",
@@ -2272,14 +2265,12 @@ impl TailscaleAddressMatch {
     }
 
     /// Inspector explanation for the matched Tailscale peer's fresh active
-    /// status with sample age, explicitly noting simultaneous UDP and DERP
-    /// evidence and never inferring carriage from an idle relay field.
+    /// status with sample age, explicitly noting that UDP and DERP may coexist
+    /// when DERP is reported and never inferring carriage from an idle relay
+    /// field.
     pub fn peer_status_summary(&self) -> String {
         let age = format_elapsed_age(self.sample_age_ms);
         match self.peer_carrier {
-            TailscalePeerCarrier::Direct if self.derp_also_present => format!(
-                "Tailscale peer reports direct (UDP; DERP also present) · {age}. UDP and DERP may coexist; exact carriage for this Shaman flow remains unknown."
-            ),
             TailscalePeerCarrier::Direct => format!(
                 "Tailscale peer reports direct (UDP) · {age}. Exact carriage for this Shaman flow remains unknown."
             ),
@@ -2576,14 +2567,14 @@ impl LiveConnectionRecord {
     }
 }
 
-/// One live connection paired with its actual current outer remote and local
-/// socket addresses for local server-side passive correlation (`#1288`,
-/// `#1289`). Never serialized on any wire.
+/// One live connection paired with its actual current outer remote socket
+/// address and local IP address for local server-side passive correlation
+/// (`#1288`, `#1289`). Never serialized on any wire.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveConnectionWithSocket {
     pub record: LiveConnectionRecord,
     pub remote_addr: Option<SocketAddr>,
-    pub local_addr: Option<SocketAddr>,
+    pub local_ip: Option<IpAddr>,
 }
 
 /// Bounded redacted connectivity history for one enrolled incoming peer

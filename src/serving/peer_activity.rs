@@ -50,9 +50,9 @@ struct LiveIncomingConnection {
     /// Actual live remote `SocketAddr` observed on this incoming connection's
     /// current outer socket (`None` for WSL or synthetic/unknown sockets; `#1288`).
     remote_addr: Option<std::net::SocketAddr>,
-    /// Actual live local `SocketAddr` observed on this incoming connection's
+    /// Actual live local `IpAddr` observed on this incoming connection's
     /// current outer socket (`None` for WSL, wildcard, or synthetic/unknown sockets; `#1289`).
-    local_addr: Option<std::net::SocketAddr>,
+    local_ip: Option<std::net::IpAddr>,
     backups: Vec<IncomingBackupPath>,
     backup_evidence: BackupEvidence,
     last_response_at: std::time::Instant,
@@ -405,35 +405,6 @@ impl PeerConnection {
         backups: Vec<IncomingBackupPath>,
         backup_evidence: BackupEvidence,
     ) -> bool {
-        self.update_paths_with_socket(
-            observation_seq,
-            kind,
-            udp,
-            route_instance,
-            backups,
-            backup_evidence,
-            None,
-        )
-    }
-
-    /// Like [`Self::update_paths`], also updating the primary path's actual
-    /// live remote `SocketAddr` when known (`#1288`). On a primary path change
-    /// with `remote_addr == None`, clears the pre-handoff socket address so
-    /// stale Tailscale correlation never carries across a handoff; when
-    /// `remote_addr == Some(addr)` (and not WSL), records the new path's live
-    /// socket address.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn update_paths_with_socket(
-        &mut self,
-        observation_seq: u64,
-        kind: ServingPathKind,
-        udp: Option<bool>,
-        route_instance: Option<u64>,
-        backups: Vec<IncomingBackupPath>,
-        backup_evidence: BackupEvidence,
-        remote_addr: Option<std::net::SocketAddr>,
-    ) -> bool {
         self.update_paths_with_sockets(
             observation_seq,
             kind,
@@ -441,11 +412,16 @@ impl PeerConnection {
             route_instance,
             backups,
             backup_evidence,
-            remote_addr,
+            None,
             None,
         )
     }
 
+    /// Like [`Self::update_paths`], also updating the primary path's actual
+    /// live remote `SocketAddr` and local `IpAddr` when known (`#1288`,
+    /// `#1289`). On a primary path change with `remote_addr == None`, clears
+    /// the pre-handoff socket addresses so stale Tailscale correlation never
+    /// carries across a handoff.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update_paths_with_sockets(
         &mut self,
@@ -456,15 +432,12 @@ impl PeerConnection {
         backups: Vec<IncomingBackupPath>,
         backup_evidence: BackupEvidence,
         remote_addr: Option<std::net::SocketAddr>,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> bool {
-        let (next_remote_addr, next_local_addr) = if kind == ServingPathKind::DirectWsl {
+        let (next_remote_addr, next_local_ip) = if kind == ServingPathKind::DirectWsl {
             (None, None)
         } else {
-            (
-                remote_addr,
-                local_addr.filter(|addr| !addr.ip().is_unspecified()),
-            )
+            (remote_addr, local_ip.filter(|ip| !ip.is_unspecified()))
         };
         let local = udp.map(|used| {
             if used {
@@ -495,12 +468,12 @@ impl PeerConnection {
             } else {
                 conn.remote_addr
             };
-            let resolved_local_addr = if next_local_addr.is_some() {
-                next_local_addr
+            let resolved_local_ip = if next_local_ip.is_some() {
+                next_local_ip
             } else if primary_changed {
                 None
             } else {
-                conn.local_addr
+                conn.local_ip
             };
             let same = conn.kind == kind
                 && conn.this_device_carrier == local
@@ -508,7 +481,7 @@ impl PeerConnection {
                 && conn.backups == backups
                 && conn.backup_evidence == backup_evidence
                 && conn.remote_addr == resolved_remote_addr
-                && conn.local_addr == resolved_local_addr;
+                && conn.local_ip == resolved_local_ip;
             conn.observation_seq = observation_seq;
             let mut resetter_to_call = None;
             let changed = if same {
@@ -592,7 +565,7 @@ impl PeerConnection {
                     resetter_to_call = conn.perf_resetter.clone();
                 }
                 conn.remote_addr = resolved_remote_addr;
-                conn.local_addr = resolved_local_addr;
+                conn.local_ip = resolved_local_ip;
                 conn.kind = kind;
                 conn.this_device_carrier = local;
                 conn.route_instance = route_instance;
@@ -733,36 +706,21 @@ impl PeerRecords {
         self.connected_on_sockets_with_correlation(pin, path, None, None, None)
     }
 
-    /// Like [`Self::connected_on`], also recording the actual live remote
-    /// `SocketAddr` observed on the incoming socket (never for WSL; `#1288`).
-    #[cfg(test)]
-    pub(super) fn connected_on_socket(
-        &self,
-        pin: Fingerprint,
-        path: ServingPathKind,
-        remote_addr: Option<std::net::SocketAddr>,
-    ) -> PeerConnection {
-        self.connected_on_sockets_with_correlation(pin, path, remote_addr, None, None)
-    }
-
     /// Takes that the holder of `pin` connected over `path`, recording the
-    /// live remote and local `SocketAddr` (`#1288`, `#1289`) and TLS-derived
-    /// opaque correlation ID (`#1297`).
+    /// live remote `SocketAddr`, local `IpAddr` (`#1288`, `#1289`), and
+    /// TLS-derived opaque correlation ID (`#1297`).
     pub(super) fn connected_on_sockets_with_correlation(
         &self,
         pin: Fingerprint,
         path: ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
         correlation_id: Option<String>,
     ) -> PeerConnection {
-        let (remote_addr, local_addr) = if path == ServingPathKind::DirectWsl {
+        let (remote_addr, local_ip) = if path == ServingPathKind::DirectWsl {
             (None, None)
         } else {
-            (
-                remote_addr,
-                local_addr.filter(|addr| !addr.ip().is_unspecified()),
-            )
+            (remote_addr, local_ip.filter(|ip| !ip.is_unspecified()))
         };
         let this_device_carrier =
             (path == ServingPathKind::RelayHttp2WebSocket).then_some(RelayLegCarrier::WebSocket);
@@ -782,7 +740,7 @@ impl PeerRecords {
                     kind: path,
                     this_device_carrier,
                     remote_addr,
-                    local_addr,
+                    local_ip,
                     backups: Vec::new(),
                     backup_evidence: BackupEvidence::Complete,
                     last_response_at: std::time::Instant::now(),
@@ -905,7 +863,7 @@ impl PeerRecords {
                 records.push(LiveConnectionWithSocket {
                     record: conn.to_record(peer_id, peer_id, now),
                     remote_addr: conn.remote_addr,
-                    local_addr: conn.local_addr,
+                    local_ip: conn.local_ip,
                 });
             }
         }
@@ -1358,14 +1316,21 @@ mod tests {
         let peers = peers_with_one(pin);
 
         let initial_addr: std::net::SocketAddr = "100.80.0.9:51234".parse().unwrap();
-        let mut conn =
-            peers.connected_on_socket(pin, ServingPathKind::DirectQuic, Some(initial_addr));
+        let initial_local: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+        let mut conn = peers.connected_on_sockets_with_correlation(
+            pin,
+            ServingPathKind::DirectQuic,
+            Some(initial_addr),
+            Some(initial_local),
+            None,
+        );
         let live = peers.live_connections_with_sockets();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].remote_addr, Some(initial_addr));
+        assert_eq!(live[0].local_ip, Some(initial_local));
 
-        // Non-primary update (backup added) preserves the current primary socket address.
-        assert!(conn.update_paths_with_socket(
+        // Non-primary update (backup added) preserves the current primary socket addresses.
+        assert!(conn.update_paths_with_sockets(
             1,
             ServingPathKind::DirectQuic,
             None,
@@ -1377,15 +1342,20 @@ mod tests {
             }],
             BackupEvidence::Complete,
             None,
+            None,
         ));
         assert_eq!(
             peers.live_connections_with_sockets()[0].remote_addr,
             Some(initial_addr)
         );
+        assert_eq!(
+            peers.live_connections_with_sockets()[0].local_ip,
+            Some(initial_local)
+        );
 
         // Handoff to a new direct QUIC path with a new live socket address updates to the new socket.
         let new_addr: std::net::SocketAddr = "100.80.0.15:54321".parse().unwrap();
-        assert!(conn.update_paths_with_socket(
+        assert!(conn.update_paths_with_sockets(
             2,
             ServingPathKind::DirectQuic,
             None,
@@ -1393,14 +1363,15 @@ mod tests {
             Vec::new(),
             BackupEvidence::Complete,
             Some(new_addr),
+            Some(initial_local),
         ));
         assert_eq!(
             peers.live_connections_with_sockets()[0].remote_addr,
             Some(new_addr)
         );
 
-        // Handoff to a relay path without an observed outer socket clears the pre-handoff socket.
-        assert!(conn.update_paths_with_socket(
+        // Handoff to a relay path without an observed outer socket clears the pre-handoff sockets.
+        assert!(conn.update_paths_with_sockets(
             3,
             ServingPathKind::RelayQuic,
             Some(true),
@@ -1408,7 +1379,9 @@ mod tests {
             Vec::new(),
             BackupEvidence::Complete,
             None,
+            None,
         ));
         assert_eq!(peers.live_connections_with_sockets()[0].remote_addr, None);
+        assert_eq!(peers.live_connections_with_sockets()[0].local_ip, None);
     }
 }

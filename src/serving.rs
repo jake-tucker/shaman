@@ -916,23 +916,14 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         self.bind_peer_inner(facts, None, None)
     }
 
-    fn bind_peer_with_addr(
-        &self,
-        facts: shaman_quic::CompletedQuicPeerFacts,
-        remote_addr: std::net::SocketAddr,
-    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
-        let addr = (!remote_addr.ip().is_unspecified()).then_some(remote_addr);
-        self.bind_peer_inner(facts, addr, None)
-    }
-
     fn bind_peer_with_addrs(
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
         remote_addr: std::net::SocketAddr,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
         let addr = (!remote_addr.ip().is_unspecified()).then_some(remote_addr);
-        let local = local_addr.filter(|a| !a.ip().is_unspecified());
+        let local = local_ip.filter(|ip| !ip.is_unspecified());
         self.bind_peer_inner(facts, addr, local)
     }
 
@@ -945,32 +936,19 @@ impl shaman_quic::H3PairingBinder for DirectH3Binder {
         self.bind_multipath_peer_inner(facts, owner, paths, None, None)
     }
 
-    fn bind_multipath_peer_with_addr(
-        &self,
-        facts: shaman_quic::CompletedQuicPeerFacts,
-        owner: shaman_quic::RouteOwner,
-        paths: shaman_quic::ServerMultipathHandle,
-        remote_addr: std::net::SocketAddr,
-    ) -> shaman_quic::H3BoundPeerService<Self::Service> {
-        let addr = (!remote_addr.ip().is_unspecified()
-            && (!owner.is_relay() || !remote_addr.ip().is_loopback()))
-        .then_some(remote_addr);
-        self.bind_multipath_peer_inner(facts, owner, paths, addr, None)
-    }
-
     fn bind_multipath_peer_with_addrs(
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
         owner: shaman_quic::RouteOwner,
         paths: shaman_quic::ServerMultipathHandle,
         remote_addr: std::net::SocketAddr,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> shaman_quic::H3BoundPeerService<Self::Service> {
         let addr = (!remote_addr.ip().is_unspecified()
             && (!owner.is_relay() || !remote_addr.ip().is_loopback()))
         .then_some(remote_addr);
-        let local = local_addr
-            .filter(|a| !a.ip().is_unspecified() && (!owner.is_relay() || !a.ip().is_loopback()));
+        let local =
+            local_ip.filter(|ip| !ip.is_unspecified() && (!owner.is_relay() || !ip.is_loopback()));
         self.bind_multipath_peer_inner(facts, owner, paths, addr, local)
     }
 }
@@ -984,7 +962,7 @@ impl DirectH3Binder {
         &self,
         facts: shaman_quic::CompletedQuicPeerFacts,
         remote_addr: Option<std::net::SocketAddr>,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
@@ -999,7 +977,7 @@ impl DirectH3Binder {
                 self.listener_cut.lock().unwrap().clone(),
                 crate::protocol::ServingPathKind::DirectQuic,
                 remote_addr,
-                local_addr,
+                local_ip,
             )
             .into_parts();
         let handle = activity._activity.handle();
@@ -1019,7 +997,7 @@ impl DirectH3Binder {
         owner: shaman_quic::RouteOwner,
         paths: shaman_quic::ServerMultipathHandle,
         initial_remote_addr: Option<std::net::SocketAddr>,
-        initial_local_addr: Option<std::net::SocketAddr>,
+        initial_local_ip: Option<std::net::IpAddr>,
     ) -> DirectH3BoundService {
         let verified = VerifiedPeerFacts::new(
             facts.peer_identity().clone(),
@@ -1042,7 +1020,7 @@ impl DirectH3Binder {
                 None,
                 path_kind(owner),
                 initial_remote_addr,
-                initial_local_addr,
+                initial_local_ip,
             )
             .into_parts();
         {
@@ -1124,8 +1102,8 @@ impl DirectH3Binder {
                             );
                             let active_remote_addr =
                                 paths.path_remote_address(Some(route_id.0), owner.is_relay());
-                            let active_local_addr =
-                                paths.path_local_address(Some(route_id.0), owner.is_relay());
+                            let active_local_ip =
+                                paths.path_local_ip(Some(route_id.0), owner.is_relay());
                             observing
                                 .lock()
                                 .unwrap()
@@ -1138,7 +1116,7 @@ impl DirectH3Binder {
                                     backups,
                                     backup_evidence,
                                     active_remote_addr,
-                                    active_local_addr,
+                                    active_local_ip,
                                 );
                             tokio::select! {
                                 changed = observed_paths.changed() => if changed.is_err() {return;} else {break;},
@@ -5148,11 +5126,11 @@ async fn serve_connection(
     let Some(multiplexed) = stream.multiplexed() else {
         return;
     };
-    let (path_kind, remote_addr, local_addr) = match &stream.from {
-        ArrivedFrom::Direct { remote, local } => (
+    let (path_kind, remote_addr, local_ip) = match &stream.from {
+        ArrivedFrom::Direct { remote, local_ip } => (
             crate::protocol::ServingPathKind::DirectTcp,
             Some(*remote),
-            *local,
+            *local_ip,
         ),
         ArrivedFrom::Wsl { .. } => (crate::protocol::ServingPathKind::DirectWsl, None, None),
         ArrivedFrom::Relay(_) => (
@@ -5178,7 +5156,7 @@ async fn serve_connection(
             pin,
             path_kind,
             remote_addr,
-            local_addr,
+            local_ip,
             correlation_id,
         )
     });
@@ -5823,7 +5801,7 @@ enum ArrivedFrom {
     /// Dialled to the Serving listener from this network address.
     Direct {
         remote: SocketAddr,
-        local: Option<SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     },
     /// Accepted on the host-only WSL (AF_HYPERV / AF_VSOCK) listener.
     Wsl { port: u32 },
@@ -5853,12 +5831,12 @@ fn dialled_to(listener: TcpListener) -> Arrivals {
         loop {
             match listener.accept().await {
                 Ok((stream, network_address)) => {
-                    let local_address = stream.local_addr().ok();
+                    let local_ip = stream.local_addr().ok().map(|a| a.ip());
                     let arrival = Arrival {
                         stream: Box::new(stream),
                         from: ArrivedFrom::Direct {
                             remote: network_address,
-                            local: local_address,
+                            local_ip,
                         },
                         closes_with: None,
                         deadline: None,
@@ -6343,14 +6321,14 @@ impl ServingTransportSeam {
         listener_cut: ServingConnectionCut,
         path_kind: crate::protocol::ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> BoundServingConnection {
         self.bind_connection_with_cut_and_sockets(
             facts,
             Some(listener_cut.primary),
             path_kind,
             remote_addr,
-            local_addr,
+            local_ip,
         )
     }
 
@@ -6360,7 +6338,7 @@ impl ServingTransportSeam {
         listener_revocation: Option<Arc<ConnectionRevocation>>,
         path_kind: crate::protocol::ServingPathKind,
         remote_addr: Option<std::net::SocketAddr>,
-        local_addr: Option<std::net::SocketAddr>,
+        local_ip: Option<std::net::IpAddr>,
     ) -> BoundServingConnection {
         let pin = facts.peer_fingerprint();
         let connection_revocation = self.controller.external_connections.register();
@@ -6370,7 +6348,7 @@ impl ServingTransportSeam {
             pin,
             path_kind,
             remote_addr,
-            local_addr,
+            local_ip,
             facts.correlation_id.clone(),
         );
         let handle = activity.handle();

@@ -6248,16 +6248,17 @@ fn tailscale_likely_routes_peer_status_derp_transition_and_discovery_surviving_s
         "inspector peer detail must explain age, coexistence, and unknown flow carriage: {ts_peer_detail}"
     );
 
-    // 2. Corroborated subnet router scene (simultaneous UDP + DERP evidence).
+    // 2. Corroborated subnet router scene (plain Direct UDP — home Relay field does not infer DERP).
     let mut rt_subnet = Opening::new().open().rt;
     pose(&mut rt_subnet, "network-map-tailscale-subnet-router");
     assert!(
         collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_ROUTE_KEY)
             .contains("Corroborated subnet router")
     );
+    let subnet_peer = collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY);
     assert!(
-        collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_PEER_STATUS_KEY)
-            .contains("Direct (UDP; DERP also present)")
+        subnet_peer.contains("Direct (UDP)") && !subnet_peer.contains("DERP"),
+        "direct UDP peer must not infer DERP from home Relay field: {subnet_peer}"
     );
     assert!(
         collect_all_text(&rt_subnet, view::MAP_CONNECTION_TAILSCALE_PEER_DETAIL_KEY)
@@ -6323,13 +6324,13 @@ fn tailscale_likely_routes_peer_status_derp_transition_and_discovery_surviving_s
             attribution: TailscaleAttribution::LikelyViaTailscale,
             route_kind: TailscaleRouteKind::DirectPeer,
             peer_carrier: TailscalePeerCarrier::Direct,
-            derp_also_present: true,
         });
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             server_epoch: 1,
             revision: 50,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-ts-likely".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6374,13 +6375,13 @@ fn tailscale_likely_routes_peer_status_derp_transition_and_discovery_surviving_s
             attribution: TailscaleAttribution::LikelyViaTailscale,
             route_kind: TailscaleRouteKind::DirectPeer,
             peer_carrier: TailscalePeerCarrier::Derp,
-            derp_also_present: false,
         });
         w.land_local_connectivity_snapshot(LocalConnectivitySnapshot {
             server_epoch: 1,
             revision: 51,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-ts-likely".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),
@@ -6437,6 +6438,29 @@ fn tailscale_likely_routes_peer_status_derp_transition_and_discovery_surviving_s
             && !edge_label.contains("Handoff"),
         "graph edge label must stay Direct · QUIC with no false relay/backup/handoff: {edge_label}"
     );
+    // Assert directly on the drawn graph edge's accessibility label in the Rune tree:
+    // verify the live drawn graph edge carries Direct · QUIC · Likely via Tailscale · No backup
+    // and never introduces a false Shaman relay, DERP, backup, or handoff label.
+    let drawn_edge_labels: Vec<String> = crate::testing::within(&rt, view::MAP_GRAPH_KEY)
+        .into_iter()
+        .filter_map(|el| el.label.or(el.text))
+        .filter(|text| text.contains("Likely via Tailscale"))
+        .collect();
+    assert!(
+        !drawn_edge_labels.is_empty(),
+        "drawn graph must expose the Direct · QUIC · Likely via Tailscale edge label"
+    );
+    for drawn_label in &drawn_edge_labels {
+        assert!(
+            drawn_label.contains("Direct · QUIC")
+                && drawn_label.contains("No backup")
+                && !drawn_label.contains("Relay")
+                && !drawn_label.contains("DERP")
+                && !drawn_label.contains("Backup ready")
+                && !drawn_label.contains("Handoff"),
+            "drawn graph edge accessibility label must not report false Shaman relay/backup/handoff: {drawn_label}"
+        );
+    }
 
     // Accessibility label on list view: switch to List and verify no false relay/backup/handoff.
     rt.update(|w, _| {
@@ -6482,6 +6506,7 @@ fn tailscale_likely_routes_peer_status_derp_transition_and_discovery_surviving_s
             revision: 52,
             connections: vec![LiveConnectionRecord {
                 connection_id: "conn-out-ts-likely".to_owned(),
+                correlation_id: None,
                 direction: ConnectionDirection::Outgoing,
                 peer_fingerprint: STUDIO_FP.to_owned(),
                 remote_alias: Some("Studio".to_owned()),

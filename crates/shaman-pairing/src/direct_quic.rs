@@ -244,10 +244,10 @@ pub trait CustomCarrier: Send + Sync + 'static {
         None
     }
 
-    /// Actual live local `SocketAddr` of the current primary path's outer
-    /// socket, or `None` when unknown, unspecified/wildcard, synthetic, or
-    /// unavailable (`#1289`).
-    fn primary_local_addr(&self) -> Option<std::net::SocketAddr> {
+    /// Actual live local `IpAddr` of the current primary path's outer socket,
+    /// or `None` when unknown, unspecified/wildcard, synthetic, or unavailable
+    /// (`#1289`).
+    fn primary_local_ip(&self) -> Option<std::net::IpAddr> {
         None
     }
 

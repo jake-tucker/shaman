@@ -182,29 +182,21 @@ impl ServerMultipathHandle {
             None => PathId::ZERO,
         };
         let remote = self.conn.path_remote_address(path_id)?;
-        if remote.ip().is_unspecified() || (is_relay && remote.ip().is_loopback()) {
-            return None;
-        }
+        crate::filter_observed_socket_ip(remote.ip(), is_relay)?;
         Some(remote)
     }
 
-    /// Returns the actual live local `SocketAddr` for `route_id` (or
-    /// `PathId::ZERO` when `None`), filtering out unspecified addresses and
-    /// synthetic loopback relay mux addresses (`#1289`).
-    pub fn path_local_address(
-        &self,
-        route_id: Option<u64>,
-        is_relay: bool,
-    ) -> Option<std::net::SocketAddr> {
+    /// Returns the actual live local `IpAddr` for `route_id` (or
+    /// `PathId::ZERO` when `None`) using stock `noq::Path::local_ip()`,
+    /// filtering out unspecified addresses and synthetic loopback relay mux
+    /// addresses (`#1289`).
+    pub fn path_local_ip(&self, route_id: Option<u64>, is_relay: bool) -> Option<std::net::IpAddr> {
         let path_id = match route_id {
             Some(rid) => *self.route_paths.borrow().get(&rid)?,
             None => PathId::ZERO,
         };
-        let local_ip = self.conn.path_local_ip(path_id)?;
-        if local_ip.is_unspecified() || (is_relay && local_ip.is_loopback()) {
-            return None;
-        }
-        Some(std::net::SocketAddr::new(local_ip, 0))
+        let local_ip = self.conn.path(path_id)?.local_ip().ok().flatten()?;
+        crate::filter_observed_socket_ip(local_ip, is_relay)
     }
 
     /// Resets displayable RTT sample state and the rolling 30 s sending loss

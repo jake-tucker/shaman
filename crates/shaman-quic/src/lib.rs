@@ -15,6 +15,16 @@ mod signing;
 pub mod testing;
 mod tls;
 
+/// Filters an observed outer socket IP for passive local correlation (`#1288`,
+/// `#1289`), rejecting unspecified addresses and synthetic loopback addresses on
+/// relay-muxed paths.
+pub(crate) fn filter_observed_socket_ip(
+    ip: std::net::IpAddr,
+    is_relay: bool,
+) -> Option<std::net::IpAddr> {
+    (!ip.is_unspecified() && (!is_relay || !ip.is_loopback())).then_some(ip)
+}
+
 pub use admission::{
     EstablishedQuicClientConnection, EstablishedQuicConnection, QuicAcceptOptions,
     QuicAddressValidationPolicy, QuicClientConnectError, QuicConnectOptions, QuicIncomingScreen,
@@ -218,6 +228,32 @@ mod performance_tests {
                 .path_remote_address(noq::PathId::from(99u32)),
             None,
             "unknown path_id must return None"
+        );
+        // Stock `noq::Path::local_ip()` returns `Some(ip)` when the platform
+        // exposes `RecvMeta::dst_ip` and `None` otherwise; when present on a
+        // loopback connection it must be a specific loopback IP (never
+        // unspecified).
+        if let Some(local_ip) = pair
+            .client_conn
+            .path(noq::PathId::ZERO)
+            .and_then(|p| p.local_ip().ok().flatten())
+        {
+            assert!(
+                !local_ip.is_unspecified() && local_ip.is_loopback(),
+                "client Path::local_ip() when present on loopback must be a specific loopback IP: {local_ip}"
+            );
+        }
+        assert_eq!(
+            crate::filter_observed_socket_ip("0.0.0.0".parse().unwrap(), false),
+            None
+        );
+        assert_eq!(
+            crate::filter_observed_socket_ip("127.0.0.1".parse().unwrap(), true),
+            None
+        );
+        assert_eq!(
+            crate::filter_observed_socket_ip("100.64.0.1".parse().unwrap(), true),
+            Some("100.64.0.1".parse().unwrap())
         );
 
         pair.client_conn.close(0u32.into(), b"done");

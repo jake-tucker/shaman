@@ -461,26 +461,19 @@ impl CustomCarrier for DirectH3Carrier {
             noq::PathId::ZERO
         };
         let remote = self.conn.quic_connection().path_remote_address(path_id)?;
-        if remote.ip().is_unspecified() {
-            return None;
-        }
-        if let Some(paths) = self.conn.paths() {
-            let snap = paths.handle.observed_paths.borrow().clone();
-            if let Some((_, owner)) = snap.primary
-                && owner.is_relay()
-            {
-                // Packet-relay multipath encapsulates through a local mux
-                // loopback address; never treat a synthetic loopback address
-                // as a Tailscale peer socket (#1288).
-                if remote.ip().is_loopback() {
-                    return None;
-                }
-            }
-        }
+        let is_relay = self.conn.paths().is_some_and(|paths| {
+            paths
+                .handle
+                .observed_paths
+                .borrow()
+                .primary
+                .is_some_and(|(_, owner)| owner.is_relay())
+        });
+        crate::filter_observed_socket_ip(remote.ip(), is_relay)?;
         Some(remote)
     }
 
-    fn primary_local_addr(&self) -> Option<std::net::SocketAddr> {
+    fn primary_local_ip(&self) -> Option<std::net::IpAddr> {
         if self.is_closed() {
             return None;
         }
@@ -489,20 +482,30 @@ impl CustomCarrier for DirectH3Carrier {
         } else {
             noq::PathId::ZERO
         };
-        let local_ip = self.conn.quic_connection().path_local_ip(path_id)?;
-        if local_ip.is_unspecified() {
-            return None;
-        }
-        if let Some(paths) = self.conn.paths() {
-            let snap = paths.handle.observed_paths.borrow().clone();
-            if let Some((_, owner)) = snap.primary
-                && owner.is_relay()
-                && local_ip.is_loopback()
-            {
-                return None;
-            }
-        }
-        Some(std::net::SocketAddr::new(local_ip, 0))
+        let is_relay = self.conn.paths().is_some_and(|paths| {
+            paths
+                .handle
+                .observed_paths
+                .borrow()
+                .primary
+                .is_some_and(|(_, owner)| owner.is_relay())
+        });
+        // Prefer per-path local IP from stock `noq::Path::local_ip()`; when
+        // unavailable on a client connection, fall back ONLY to an owned
+        // endpoint bound to a specific non-unspecified local IP (never
+        // fabricating a local IP for wildcard-bound sockets).
+        let local_ip = self
+            .conn
+            .quic_connection()
+            .path(path_id)
+            .and_then(|p| p.local_ip().ok().flatten())
+            .or_else(|| {
+                self._owned_endpoint
+                    .as_ref()
+                    .and_then(|ep| ep.local_addr().ok())
+                    .map(|addr| addr.ip())
+            })?;
+        crate::filter_observed_socket_ip(local_ip, is_relay)
     }
 
     fn reset_measurements(&self) {

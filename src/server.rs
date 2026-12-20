@@ -3467,7 +3467,7 @@ async fn started(
                             tailscale_bg.set_enabled(enabled);
                             if enabled && !was_enabled {
                                 tailscale_bg
-                                    .refresh_once_with_routes(
+                                    .refresh_once(
                                         provider.as_ref(),
                                         route_inspector.as_deref(),
                                         &live_socket_ips,
@@ -3495,7 +3495,7 @@ async fn started(
                         _ = ticker.tick() => {
                             if tailscale_bg.is_enabled() {
                                 tailscale_bg
-                                    .refresh_once_with_routes(
+                                    .refresh_once(
                                         provider.as_ref(),
                                         route_inspector.as_deref(),
                                         &live_socket_ips,

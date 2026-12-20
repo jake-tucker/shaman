@@ -1802,7 +1802,6 @@ async fn tailscale_derp_transition_keeps_shaman_direct_and_status_failure_keeps_
     assert_eq!(m1.attribution, TailscaleAttribution::AddressMatch);
     assert_eq!(m1.route_kind, TailscaleRouteKind::DirectPeer);
     assert_eq!(m1.peer_carrier, TailscalePeerCarrier::Direct);
-    assert!(m1.derp_also_present);
     let initial_history_len = initial
         .0
         .remotes
