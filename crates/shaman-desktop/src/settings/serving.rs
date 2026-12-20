@@ -1,5 +1,5 @@
 //! Passive Serving status and Paired remotes connectivity sections inside the
-//! `Orchestration` settings group (Spec #1168 Phase 1, ADRs 0119/0120/0124,
+//! `Remote access` settings group (Spec #1168 Phase 1, ADRs 0119/0120/0124,
 //! #1176).
 //!
 //! Opening either section is strictly passive: it reads only what the Server
@@ -74,7 +74,7 @@ struct RemoteObservation {
 }
 
 /// Transient view state for the passive Serving status and Paired remotes
-/// sections inside `Orchestration` settings.
+/// sections inside `Remote access` settings.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServingView {
     /// Remote whose passive details drawer is expanded.
@@ -855,7 +855,7 @@ impl Window {
     }
 }
 
-/// Renders the passive **Serving status** section inside `Orchestration`
+/// Renders the passive **Serving status** section inside `Remote access`
 /// settings showing actual TCP listener state, LAN discovery state, configured
 /// hostnames, and all-peer disclosure (including paused peers). Never makes
 /// UDP claims and never exposes discovery material.
@@ -973,7 +973,7 @@ pub(super) fn summary_section(window: &Window, _stacked: bool, kit: &Kit) -> El 
         .child(card)
 }
 
-/// Renders the passive **Paired remotes** section inside `Orchestration`
+/// Renders the passive **Paired remotes** section inside `Remote access`
 /// settings with separate connection, access, LAN discovery, and ways display
 /// plus explicit bounded coalesced **Check connectivity**.
 pub(super) fn remotes_section(window: &Window, _stacked: bool, kit: &Kit) -> El {

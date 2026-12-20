@@ -54,7 +54,7 @@ fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
     let (mut served, _holder) = on_its_landing(&studio);
     press(&mut served.rt, crate::settings::GEAR_BUTTON_KEY);
     served.rt.update(|window, _| {
-        window.settings.group = SettingGroup::Orchestration;
+        window.settings.group = SettingGroup::RemoteAccess;
     });
     served.until("nobody is paired yet", |rt| find(rt, peers::EMPTY_KEY));
 

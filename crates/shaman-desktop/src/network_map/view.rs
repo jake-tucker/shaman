@@ -2515,7 +2515,7 @@ fn list_backup_row(
 }
 
 /// Button offered in the inspector for locally paired machines to jump straight
-/// to Settings → Orchestration → Network sharing without editing permissions
+/// to Settings → Remote access → Network sharing without editing permissions
 /// (#1274, #1293). Never shown for discovered-only machines.
 fn manage_sharing_button(kit: &Kit) -> El {
     Button::new(shaman_client_model::network_sharing::MANAGE_NETWORK_SHARING_LABEL)

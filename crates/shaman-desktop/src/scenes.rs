@@ -2000,12 +2000,13 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-source-control", |w| {
         pose_settings_source_control(w);
     }),
-    // The settings view's Orchestration group showing pure Numeric Settings (`broker.maxDepth`, `serving.port`),
-    // `serving.bindAddress` with a custom `from config` badge, and plain `TextList` (`serving.relays`).
     ("settings-orchestration", |w| {
-        pose_settings_orchestration(w);
+        pose_access_settings(w, shaman_protocol::settings::SettingGroup::Orchestration);
     }),
-    // "Paired peers" at the foot of Orchestration: one connected, one paused, one too old to be let in.
+    ("settings-remote-access", |w| {
+        pose_access_settings(w, shaman_protocol::settings::SettingGroup::RemoteAccess);
+    }),
+    // "Paired peers" at the foot of Remote access: one connected, one paused, one too old to be let in.
     ("settings-peers", |w| {
         access::pose_peers(w);
     }),
@@ -5961,12 +5962,12 @@ fn pose_settings_diagnostics(w: &mut Window) {
         .expand_info(shaman_protocol::settings::keys::SIDEBAR_INITIAL_VISIBILITY);
 }
 
-/// The settings view open on `Orchestration` showing pure Numeric Settings (`broker.maxDepth`, `serving.port`),
-/// `serving.bindAddress` with a custom `from config` badge, and plain `TextList` (`serving.relays`) together.
-fn pose_settings_orchestration(w: &mut Window) {
+/// The same saved pins viewed from either group.
+fn pose_access_settings(w: &mut Window, group: shaman_protocol::settings::SettingGroup) {
     working(w, Platform::current());
     let config_file = std::path::PathBuf::from("~/.config/shaman/shaman.jsonc");
     let _ = w.model.apply(fixtures::settings_snapshot_event(|snapshot| {
+        snapshot.settings.server.description = "Desk".into();
         snapshot.settings.broker.max_depth = 6;
         snapshot.settings.serving.port = 8443;
         snapshot.settings.serving.bind_address =
@@ -5982,7 +5983,7 @@ fn pose_settings_orchestration(w: &mut Window) {
         }
     }));
     w.settings.pose_open();
-    w.settings.group = shaman_protocol::settings::SettingGroup::Orchestration;
+    w.settings.group = group;
     w.settings.preview_scroll_bottom = true;
 }
 

@@ -217,9 +217,12 @@ fn open_experimental_tab(application: &mut Application) {
     press(application, KeyCode::Left, KeyModifiers::NONE);
 }
 
-/// The panel as it opens, on the Orchestration tab: the one before the
-/// Experimental tab, reached backwards as that one is.
 fn open_orchestration_tab(application: &mut Application) {
+    open_remote_access_tab(application);
+    press(application, KeyCode::Left, KeyModifiers::NONE);
+}
+
+fn open_remote_access_tab(application: &mut Application) {
     open_experimental_tab(application);
     press(application, KeyCode::Left, KeyModifiers::NONE);
 }
@@ -567,6 +570,14 @@ fn the_tab_bar_names_the_active_tab_and_left_and_right_switch_between_them_with_
     );
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(
+        styling(
+            &rendered_application_buffer(&application, 80, 15),
+            "Remote access"
+        ),
+        active
+    );
+    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     let last = rendered_application_buffer(&application, 80, 15);
     assert_eq!(
         styling(&last, "Experimental"),
@@ -608,6 +619,7 @@ fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui() {
         "Transcript",
         "Source control",
         "Orchestration",
+        "Remote access",
         "Experimental",
     ] {
         click_tab(&mut application, tab);
@@ -1020,7 +1032,7 @@ fn the_workspace_roots_list_editor_adds_edits_and_removes_rows_and_saves_them_as
 /// Serving Settings, each entry held to what a Relay's address is, and the list
 /// saved holds each address once, the one way a Relay's is written.
 #[test]
-fn the_orchestration_tab_presents_and_edits_the_relays_pinned() {
+fn the_remote_access_tab_presents_and_edits_the_relays_pinned() {
     const COMPANY: &str = "https://relay.example.com";
     let workspace = workspace_dir();
     let mut application = client_showing(
@@ -1034,7 +1046,7 @@ fn the_orchestration_tab_presents_and_edits_the_relays_pinned() {
         },
         &["serving.relays"],
     );
-    open_orchestration_tab(&mut application);
+    open_remote_access_tab(&mut application);
     focus_setting(&mut application, "serving.relays");
     assert_eq!(shown(&application, "Relays"), format!("{COMPANY} ●"));
 
@@ -1654,22 +1666,21 @@ fn space_cycles_appearance_mode_through_system_dark_and_light_then_wraps() {
     );
 }
 
-/// The Orchestration tab stands just before the Experimental one, past the
-/// Providers, and it is the one surface the Serving Settings reach the reader
-/// from: none of them stands among the General or the Experimental ones, and
-/// the General tab keeps its own.
 #[test]
-fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_serving_settings() {
+fn the_remote_access_tab_stands_before_the_experimental_one_and_presents_the_serving_settings() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_orchestration_tab(&mut application);
-
+    open_remote_access_tab(&mut application);
+    assert_eq!(focused_key(&application), "serving.enabled");
+    assert!(!has_row(&application, "Broker"));
+    assert!(screen(&application).contains("This machine"));
+    assert!(screen(&application).contains("p peers and identity"));
     assert_eq!(
-        focused_key(&application),
-        "broker.enabled",
-        "the Broker's settings head the tab, and the focused setting names the key a config \
-         document would spell"
+        press(&mut application, KeyCode::Char('p'), KeyModifiers::NONE),
+        ApplicationTransition::Continue
     );
+    press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(focused_key(&application), "serving.enabled");
     let serving = shown(&application, "Serving");
     assert_eq!(
         serving, "false",
@@ -1677,7 +1688,7 @@ fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_ser
     );
     assert!(
         !has_row(&application, "Session content width") && !has_row(&application, "Codex"),
-        "the Orchestration tab lists its own settings and nobody else's"
+        "the Remote access tab lists its own settings and nobody else's"
     );
     for (label, key) in [
         ("Serving", "serving.enabled"),
@@ -1689,7 +1700,7 @@ fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_ser
         focus_setting(&mut application, key);
         assert!(
             has_row(&application, label),
-            "the Orchestration tab presents the {label} server setting"
+            "the Remote access tab presents the {label} server setting"
         );
     }
     let listener = shown(&application, "Serving listener");
@@ -1709,7 +1720,7 @@ fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_ser
             .iter()
             .find(|descriptor| descriptor.key == key)
             .unwrap_or_else(|| panic!("the schema does not declare {key}"));
-        assert_eq!(descriptor.group, SettingGroup::Orchestration);
+        assert_eq!(descriptor.group, SettingGroup::RemoteAccess);
         assert_eq!(descriptor.scope, SettingScope::Server);
     }
 
@@ -1723,7 +1734,7 @@ fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_ser
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     assert!(
         !has_row(&application, "Serving") && has_row(&application, "Scheduled compaction"),
-        "an orchestration setting is not also an Experimental one"
+        "a remote access setting is not also an Experimental one"
     );
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     assert!(!has_row(&application, "Serving"), "nor a General one");
@@ -1764,7 +1775,7 @@ fn the_broker_setting_stands_under_the_orchestration_tab_and_is_on_by_default() 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     assert!(
         !has_row(&application, "Broker"),
-        "an orchestration setting is not also an Experimental one"
+        "an orchestration setting is not also an Remote access one"
     );
 }
 
@@ -1824,12 +1835,12 @@ fn a_narrow_panel_keeps_the_tab_being_shown_in_its_bar() {
         "General",
     );
 
-    open_orchestration_tab(&mut application);
+    open_remote_access_tab(&mut application);
     let buffer = rendered_application_buffer(&application, 80, 15);
-    assert_eq!(styling(&buffer, "Orchestration"), active);
+    assert_eq!(styling(&buffer, "Remote access"), active);
     let bar = super::support::buffer_rows(&buffer)
         .into_iter()
-        .find(|row| row.contains("Orchestration"))
+        .find(|row| row.contains("Remote access"))
         .expect("the bar draws the tab being shown");
     assert!(
         bar.contains("Experimental") && bar.contains('…') && !bar.contains("General"),
@@ -1839,7 +1850,7 @@ fn a_narrow_panel_keeps_the_tab_being_shown_in_its_bar() {
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     let buffer = rendered_application_buffer(&application, 80, 15);
     assert_eq!(styling(&buffer, "Experimental"), active);
-    let (column, row) = text_position(&buffer, "Orchestration");
+    let (column, row) = text_position(&buffer, "Remote access");
     click(&mut application, column, row);
     assert!(
         has_row(&application, "Serving"),
@@ -2168,8 +2179,8 @@ fn panel_clicks_keep_prose_and_chrome_inert_and_dismiss_outside() {
     let border = panel_left(&before) as u16;
 
     for (column, row) in [
-        // Past the end of the last tab label, which is tab bar and nothing more.
-        (tabs_column + "Providers".len() as u16 + 1, tabs_row),
+        // The gap between two labels.
+        (tabs_column + "Providers".len() as u16, tabs_row),
         (headline_column, headline_row),
         (footer_column, footer_row),
         // The box's own left border, beside the tab bar and beside a row.
@@ -2403,6 +2414,10 @@ fn entering_the_providers_tab_reads_availability_every_time() {
         press(&mut application, KeyCode::Left, KeyModifiers::NONE),
         ApplicationTransition::Continue,
         "wrapping backwards off the first tab lands on one presenting no provider"
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Left, KeyModifiers::NONE),
+        ApplicationTransition::Continue
     );
     assert!(
         matches!(
@@ -5359,7 +5374,7 @@ fn the_pane_says_where_a_setting_applies_and_why_a_sidekick_may_only_read_it() {
     );
 
     press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
-    open_orchestration_tab(&mut application);
+    open_remote_access_tab(&mut application);
     focus_setting(&mut application, "serving.enabled");
     let details = pane(&application);
     pane_row(&details, "Sidekicks hidden from them");
@@ -5519,7 +5534,7 @@ fn a_setting_a_document_is_ahead_on_shows_the_value_in_force_and_says_so() {
             },
         )))
         .expect("receive the snapshot and its diagnostics");
-    open_orchestration_tab(&mut application);
+    open_remote_access_tab(&mut application);
     // The diagnostic names the key too, wherever focus stands.
     focus_setting_labelled(&mut application, "Serving");
 

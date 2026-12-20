@@ -388,16 +388,16 @@ fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omit
     assert_eq!(modes["value"], "Alpha mode, 1 of 3");
 }
 
-// ---- Criterion 2: All 8 groups, all Fixed Server Settings, no TUI-only Settings, no foot note ----
+// ---- Criterion 2: All 9 groups, all Fixed Server Settings, no TUI-only Settings, no foot note ----
 
 #[test]
-fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_settings() {
+fn real_schema_lists_all_nine_groups_and_all_desktop_fixed_client_and_server_settings() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    // All 8 groups appear in the category rail in PANEL_GROUPS order with sentence-cased labels.
+    // All 9 groups appear in the category rail in PANEL_GROUPS order with sentence-cased labels.
     let rail_labels: Vec<String> = PANEL_GROUPS
         .iter()
         .map(|&group| text_of(&rt, &nav_key(group)))
@@ -412,6 +412,7 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
             "Transcript",
             "Source control",
             "Orchestration",
+            "Remote access",
             "Experimental",
         ]
     );
@@ -425,7 +426,14 @@ fn real_schema_lists_all_eight_groups_and_all_desktop_fixed_client_and_server_se
             continue;
         }
         press(&mut rt, &nav_key(group));
-        assert_eq!(text_of(&rt, &group_key(group)), group.label());
+        assert_eq!(
+            text_of(&rt, &group_key(group)),
+            if group == SettingGroup::RemoteAccess {
+                "Remote access · This machine"
+            } else {
+                group.label()
+            }
+        );
         assert!(
             find(&rt, SETTINGS_FOOT_KEY).is_none(),
             "group {group:?} must omit the footer bar"
@@ -943,6 +951,61 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
         send_key(&mut rt, Key::Escape, BARE);
         assert!(!rt.state.settings.is_open());
         assert!(rt.state.composer.focused);
+    }
+}
+
+#[test]
+fn remote_access_keeps_the_remote_session_and_selected_draft() {
+    for platform in [Platform::Mac, Platform::Windows, Platform::Linux] {
+        let (mut rt, mut replies) = attached_window(platform);
+        crate::testing::pose(&mut rt, "band-remote");
+        rt.update(move |w, _| w.platform = platform);
+        rt.set_viewport((600.0, 700.0), 2.0);
+        settled(&mut rt);
+        let route = rt.state.model.open().route().unwrap().clone();
+        send_text(&mut rt, "unsent draft");
+        rt.update(|w, _| w.composer.set_selection(7, 12));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.selected(), "draft");
+        let _ = asked(&mut replies);
+        send_char(&mut rt, ',', primary_mods(platform));
+        let previous = Mods {
+            ctrl: true,
+            shift: true,
+            ..BARE
+        };
+        send_key(&mut rt, Key::Tab, previous);
+        send_key(&mut rt, Key::Tab, previous);
+        assert_eq!(focused(&rt), Some(row_key("serving.enabled")));
+        assert_eq!(
+            text_of(&rt, &group_key(SettingGroup::RemoteAccess)),
+            "Remote access · This machine"
+        );
+        assert!(matches!(
+            asked(&mut replies).as_slice(),
+            [Ask::Own(
+                crate::run::OwnRequest::ReadPassiveServingDiagnostics { .. }
+            )]
+        ));
+        send_key(&mut rt, Key::Escape, BARE);
+        assert_eq!(rt.state.model.open().route(), Some(&route));
+        assert!(rt.state.composer.focused);
+        assert_eq!(
+            rt.state
+                .model
+                .drafts()
+                .text(&rt.state.model.draft_in_view()),
+            "unsent draft"
+        );
+        assert_eq!(rt.state.composer.selected(), "draft", "{platform:?}");
+        send_text(&mut rt, "replacement");
+        assert_eq!(
+            rt.state
+                .model
+                .drafts()
+                .text(&rt.state.model.draft_in_view()),
+            "unsent replacement"
+        );
     }
 }
 
@@ -2891,8 +2954,8 @@ fn metadata_disclosure_wording_optimistic_pin_a11y_and_close_clears_state() {
         "{density_disc_text}"
     );
 
-    // Check Switch default formatting ("On" / "Off") and Hidden sidekick phrasing on `serving.enabled` in Orchestration.
-    rt.update(|window, tx| window.show_settings_group(SettingGroup::Orchestration, false, tx));
+    // Check Switch default formatting ("On" / "Off") and Hidden sidekick phrasing on `serving.enabled` in Remote access.
+    rt.update(|window, tx| window.show_settings_group(SettingGroup::RemoteAccess, false, tx));
     rt.frame(0.0);
     scroll_list_to(&mut rt, &row_key("serving.enabled"));
     press(&mut rt, &row_info_key("serving.enabled"));
@@ -3223,8 +3286,8 @@ fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and
     assert_eq!(rt.state.settings.list_input(roots_key).text, "");
     assert!(find(&rt, &row_error_key(roots_key)).is_none());
 
-    // 2. Orchestration: `serving.relays` has NO `Browse…`, validates relay URLs, and refuses canonical duplicates.
-    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    // 2. Remote access: `serving.relays` has NO `Browse…`, validates relay URLs, and refuses canonical duplicates.
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
     let relays_key = shaman_protocol::settings::keys::SERVING_RELAYS;
     scroll_list_to(&mut rt, &row_key(relays_key));
     assert!(find(&rt, &row_list_input_key(relays_key)).is_some());
@@ -3234,10 +3297,10 @@ fn text_list_workspace_roots_and_serving_relays_add_remove_validate_announce_and
         "serving.relays does not name directories and must omit Browse…"
     );
 
-    let relays_idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+    let relays_idx = group_rows(SCHEMA, SettingGroup::RemoteAccess)
         .iter()
         .position(|d| d.key == relays_key)
-        .expect("serving.relays in Orchestration");
+        .expect("serving.relays in Remote access");
     rt.update(move |w, tx| w.focus_setting_row(relays_idx, true, tx));
     rt.frame(0.0);
     rt.update(|w, _| {
@@ -3550,7 +3613,7 @@ fn text_list_keyboard_gating_removal_focus_shift_input_isolation_two_step_escape
     let roots_a11y = a11y_node(&tree, &row_key(roots_key)).expect("workspace.roots a11y");
     assert_eq!(roots_a11y["value"], "3 folders");
 
-    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
     let tree = rt.accessibility_json();
     let relays_a11y = a11y_node(&tree, &row_key(relays_key)).expect("serving.relays a11y");
     assert_eq!(relays_a11y["value"], "1 entry");
@@ -3940,19 +4003,22 @@ fn pure_numeric_settings_live_preview_enter_blur_invalid_escape_reset_and_failed
         vec![SettingMutation::CompactionScheduledMinimumPenalty { value: None }]
     );
 
-    // 2. Orchestration: the other three pure numeric rows render inline inputs without redundant previews.
+    // Check pure numeric rows across both groups.
     press(&mut rt, &nav_key(SettingGroup::Orchestration));
     for (key, expected_label) in [
         ("broker.maxDepth", "Sessions deep"),
         ("broker.maxConcurrentSubagents", "Subagents at once"),
         ("serving.port", "Serving port"),
     ] {
+        if key == "serving.port" {
+            press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
+        }
         assert!(find(&rt, &row_numeric_input_key(key)).is_some(), "{key}");
         assert!(
             find(&rt, &row_numeric_preview_key(key)).is_none(),
             "integer-only {key} must omit redundant preview"
         );
-        let idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+        let idx = group_rows(SCHEMA, rt.state.settings.group)
             .iter()
             .position(|d| d.key == key)
             .unwrap();
@@ -3965,7 +4031,7 @@ fn pure_numeric_settings_live_preview_enter_blur_invalid_escape_reset_and_failed
     }
 
     // Invalid port on blur keeps draft visible and reports schema bounds error.
-    let port_idx = group_rows(SCHEMA, SettingGroup::Orchestration)
+    let port_idx = group_rows(SCHEMA, SettingGroup::RemoteAccess)
         .iter()
         .position(|d| d.key == "serving.port")
         .unwrap();
@@ -4250,7 +4316,7 @@ fn serving_bind_address_custom_config_badge_replacement_and_reset() {
     rt.frame(0.0);
     let _ = asked(&mut replies);
 
-    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
     let bind_key = "serving.bindAddress";
     scroll_list_to(&mut rt, &row_key(bind_key));
 
@@ -4323,7 +4389,7 @@ fn open_numeric_tab_gating_key_isolation_and_two_step_escape() {
     let _ = asked(&mut replies);
 
     // Switch to Orchestration: row 0 (`broker.enabled`, Fixed) is selected while `broker.maxDepth`,
-    // `broker.maxConcurrentSubagents`, and `serving.port` are unselected Open numeric rows.
+    // and `broker.maxConcurrentSubagents` are unselected numeric rows.
     press(&mut rt, &nav_key(SettingGroup::Orchestration));
     assert_eq!(focused(&rt).as_deref(), Some("settings-row-broker.enabled"));
 
@@ -5086,8 +5152,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 
     let list_r = rect(&rt, SETTINGS_LIST_KEY);
 
-    // Pure numeric Settings (`broker.maxDepth`, `serving.port`), `serving.bindAddress` custom badge, and plain
-    // `TextList` (`serving.relays`, including its entry and add input) all sit unclipped inside the initial viewport.
+    // The broker input belongs only to Orchestration.
     let depth_key = shaman_protocol::settings::keys::BROKER_MAX_DEPTH;
     let port_key = shaman_protocol::settings::keys::SERVING_PORT;
     let bind_key = shaman_protocol::settings::keys::SERVING_BIND_ADDRESS;
@@ -5100,6 +5165,13 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
     assert!(find(&rt, &row_numeric_input_key(depth_key)).is_some());
     assert!(find(&rt, &row_dot_key(depth_key)).is_some());
     assert!(find(&rt, &row_reset_key(depth_key)).is_some());
+    assert!(find(&rt, &row_key(port_key)).is_none());
+    crate::testing::pose(&mut rt, "settings-remote-access");
+    assert!(find(&rt, &row_key(depth_key)).is_none());
+    assert_eq!(
+        text_of(&rt, &group_key(SettingGroup::RemoteAccess)),
+        "Remote access · This machine · Desk"
+    );
 
     assert!(find(&rt, &row_numeric_input_key(port_key)).is_some());
     assert_eq!(
@@ -5117,7 +5189,6 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
     assert!(find(&rt, &row_list_browse_key(relays_key)).is_none());
 
     for (name, key) in [
-        ("broker.maxDepth", row_key(depth_key)),
         ("serving.port", row_key(port_key)),
         ("serving.bindAddress", row_key(bind_key)),
         ("serving.relays", row_key(relays_key)),
@@ -5135,7 +5206,7 @@ fn debug_scene_settings_orchestration_renders_numeric_bind_address_and_relays() 
 }
 
 #[test]
-fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicates_or_tui_only() {
+fn all_in_scope_schema_settings_render_across_all_nine_groups_with_no_duplicates_or_tui_only() {
     use shaman_protocol::{ClientKind, ProviderId, settings::keys};
 
     let expected_in_scope: std::collections::BTreeSet<&'static str> = SCHEMA
@@ -5307,7 +5378,7 @@ fn all_in_scope_schema_settings_render_across_all_eight_groups_with_no_duplicate
 
     assert_eq!(
         updates_mode_total_rows, 1,
-        "updates.mode must render exactly once across all 8 groups"
+        "updates.mode must render exactly once across all 9 groups"
     );
     assert_eq!(
         seen_across_groups, expected_in_scope,
@@ -5353,19 +5424,19 @@ fn open_control_families_compose_with_inline_diagnostics_and_info_disclosures_ac
             "changed outside Shaman; takes effect at the next start",
         ),
         (
-            SettingGroup::Orchestration,
+            SettingGroup::RemoteAccess,
             keys::SERVING_BIND_ADDRESS,
             SettingsDiagnosticSeverity::Warning,
             "ignored invalid fallback address",
         ),
         (
-            SettingGroup::Orchestration,
+            SettingGroup::RemoteAccess,
             keys::SERVING_RELAYS,
             SettingsDiagnosticSeverity::AtNextStart,
             "changed outside Shaman; takes effect at the next start",
         ),
         (
-            SettingGroup::Orchestration,
+            SettingGroup::RemoteAccess,
             keys::SERVING_HOSTNAMES,
             SettingsDiagnosticSeverity::AtNextStart,
             "changed outside Shaman; takes effect at the next start",
@@ -5731,7 +5802,7 @@ fn serving_hostnames_and_discovery_settings_validate_and_mutate() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
-    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
     let _ = asked(&mut replies);
 
     // Toggle `serving.discovery` (defaults to true -> switching off pins false).
@@ -5830,7 +5901,7 @@ fn preview_browser_policy_setting_edits_and_resets_from_general_tab() {
 }
 
 #[test]
-fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
+fn remote_access_shows_passive_serving_summary_and_coalesced_remote_check() {
     use crate::run::own::{OwnAnswer, OwnRequest};
     use crate::settings::serving::{
         SUMMARY_DISCLOSURE_KEY, SUMMARY_DISCOVERY_KEY, SUMMARY_HOSTNAMES_KEY, SUMMARY_TCP_KEY,
@@ -5874,7 +5945,7 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
 
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
-    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
     rt.frame(0.0);
 
     // Strictly passive on open: zero connectivity checks emitted automatically.
@@ -5883,7 +5954,7 @@ fn orchestration_shows_passive_serving_summary_and_coalesced_remote_check() {
         !initial_asks
             .iter()
             .any(|ask| matches!(ask, Ask::Own(OwnRequest::CheckRemoteConnectivity { .. }))),
-        "opening Orchestration must never auto-probe remotes: {initial_asks:?}"
+        "opening Remote access must never auto-probe remotes: {initial_asks:?}"
     );
 
     // Passive Serving summary separates TCP listener, LAN discovery, hostnames,
@@ -6171,7 +6242,7 @@ fn phase_2_desktop_serving_udp_diagnostics_carrying_paths_and_redacted_history_c
 
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
-    press(&mut rt, &nav_key(SettingGroup::Orchestration));
+    press(&mut rt, &nav_key(SettingGroup::RemoteAccess));
     rt.frame(0.0);
 
     rt.update(|w, _| {

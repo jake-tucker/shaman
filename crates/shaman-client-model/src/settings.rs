@@ -12,7 +12,7 @@ use shaman_protocol::{
 /// Every Setting group in the order the settings panel's tabs and category
 /// rail present them (`General` first, followed by `Providers`, then the
 /// remaining groups).
-pub const PANEL_GROUPS: [SettingGroup; 8] = [
+pub const PANEL_GROUPS: [SettingGroup; 9] = [
     SettingGroup::General,
     SettingGroup::Providers,
     SettingGroup::Integrations,
@@ -20,8 +20,17 @@ pub const PANEL_GROUPS: [SettingGroup; 8] = [
     SettingGroup::Transcript,
     SettingGroup::SourceControl,
     SettingGroup::Orchestration,
+    SettingGroup::RemoteAccess,
     SettingGroup::Experimental,
 ];
+
+/// Identify the local server even while the reader has a remote session open.
+pub fn local_machine_label(settings: &shaman_protocol::EffectiveSettings) -> String {
+    match settings.server.description.trim() {
+        "" => "This machine".to_owned(),
+        description => format!("This machine · {description}"),
+    }
+}
 
 /// Position of `group` inside [`PANEL_GROUPS`].
 pub fn panel_group_index(group: SettingGroup) -> usize {
@@ -279,6 +288,7 @@ mod tests {
                 SettingGroup::Transcript,
                 SettingGroup::SourceControl,
                 SettingGroup::Orchestration,
+                SettingGroup::RemoteAccess,
                 SettingGroup::Experimental,
             ]
         );

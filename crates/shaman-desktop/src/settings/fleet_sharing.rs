@@ -1,4 +1,4 @@
-//! "Network sharing", beneath the Orchestration settings group: fleet-wide
+//! "Network sharing", beneath the Remote access settings group: fleet-wide
 //! individual and bulk review of incoming and outgoing directed pairings on
 //! this machine (Spec #1276 Phase 3, #1274, #1293).
 //!
@@ -92,7 +92,7 @@ struct InFlightFleetRequest {
 }
 
 /// Transient UI state for the Network sharing fleet-review section inside
-/// `Orchestration` settings.
+/// `Remote access` settings.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FleetSharingView {
     /// Multi-selected directed pairings, keyed by `(direction, fingerprint)`.
@@ -452,7 +452,7 @@ fn ask_for_target(action: FleetBulkAction, request_id: u64, target: FleetBulkTar
     }
 }
 
-/// Renders the Network sharing fleet-review section inside `Orchestration`
+/// Renders the Network sharing fleet-review section inside `Remote access`
 /// settings.
 pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;

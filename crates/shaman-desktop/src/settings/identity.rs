@@ -1,4 +1,4 @@
-//! "This machine's identity", beneath the Serving rows of the settings view's Orchestration group:
+//! "This machine's identity", beneath the Serving rows of the settings view's Remote access group:
 //! quiet persistent local status (actual storage then algorithm, distinguishing absent, unreadable,
 //! unusable, and unsupported), full 64-hex fingerprint reveal and copy, persistent protection warning
 //! ONLY for software alone, and voluntary strongest-upgrade offers with persistent per-`(fingerprint,
@@ -201,7 +201,7 @@ impl Window {
     }
 }
 
-/// Renders the quiet persistent local identity section inside `Orchestration`
+/// Renders the quiet persistent local identity section inside `Remote access`
 /// settings (reads `ClientModel::identity_standing` with zero hardware probes).
 pub(super) fn section(window: &Window, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;
@@ -461,7 +461,7 @@ mod tests {
         }
     }
 
-    fn open_orchestration_with(standing: IdentityStanding) -> (Opened, Replies) {
+    fn open_remote_access_with(standing: IdentityStanding) -> (Opened, Replies) {
         let mut opened = opened();
         let mut replies = running(&mut opened.rt);
         land(
@@ -470,7 +470,7 @@ mod tests {
         );
         opened.rt.update(|window, _| {
             window.settings.pose_open();
-            window.settings.group = shaman_protocol::settings::SettingGroup::Orchestration;
+            window.settings.group = shaman_protocol::settings::SettingGroup::RemoteAccess;
             window.settings.preview_scroll_bottom = true;
         });
         settled(&mut opened.rt);
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn desktop_settings_shows_hybrid_without_warning_and_copies_full_64_hex_fingerprint() {
         let full_fp = "0123456789abcdef".repeat(4);
-        let (mut opened, _replies) = open_orchestration_with(standing_with(
+        let (mut opened, _replies) = open_remote_access_with(standing_with(
             LocalIdentityRecordState::Present {
                 kind: IdentityKindId::HybridMlDsa65EcdsaP256Sha512,
                 storage: "Split between the TPM and Windows credential store".to_owned(),
@@ -532,7 +532,7 @@ mod tests {
                 "Update Shaman on this machine to recognise this identity.",
             ),
         ] {
-            let (opened, _replies) = open_orchestration_with(standing_with(record, None));
+            let (opened, _replies) = open_remote_access_with(standing_with(record, None));
             let text = text_of(&opened.rt, STATUS_KEY);
             assert!(text.contains(expected_substr), "got {text:?}");
             // Opening settings must NEVER emit any hardware probe or first-use chooser request!
@@ -544,7 +544,7 @@ mod tests {
     fn desktop_settings_warns_only_software_dismisses_upgrade_and_preserves_state_on_failed_replace()
      {
         let full_fp = "fedcba9876543210".repeat(4);
-        let (mut opened, mut replies) = open_orchestration_with(standing_with(
+        let (mut opened, mut replies) = open_remote_access_with(standing_with(
             LocalIdentityRecordState::Present {
                 kind: IdentityKindId::SoftwareMlDsa87,
                 storage: "In the login keychain alone".to_owned(),
@@ -585,7 +585,7 @@ mod tests {
         assert!(find(&opened.rt, DIALOG_KEY).is_some());
         assert_eq!(
             opened.rt.state.settings.group,
-            shaman_protocol::settings::SettingGroup::Orchestration
+            shaman_protocol::settings::SettingGroup::RemoteAccess
         );
         opened.rt.key(rune::KeyEvent {
             key: rune::Key::Tab,
@@ -597,7 +597,7 @@ mod tests {
         settled(&mut opened.rt);
         assert_eq!(
             opened.rt.state.settings.group,
-            shaman_protocol::settings::SettingGroup::Orchestration,
+            shaman_protocol::settings::SettingGroup::RemoteAccess,
             "Ctrl+Tab must not switch settings tabs beneath an open upgrade confirmation dialog"
         );
         assert!(find(&opened.rt, DIALOG_KEY).is_some());

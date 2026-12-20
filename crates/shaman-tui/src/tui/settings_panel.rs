@@ -117,6 +117,7 @@ pub(super) enum SettingsTab {
     Integrations,
     SourceControl,
     Orchestration,
+    RemoteAccess,
     Experimental,
 }
 
@@ -132,6 +133,7 @@ impl SettingsTab {
         Self::from_group(PANEL_GROUPS[5]),
         Self::from_group(PANEL_GROUPS[6]),
         Self::from_group(PANEL_GROUPS[7]),
+        Self::from_group(PANEL_GROUPS[8]),
     ];
 
     const fn from_group(group: SettingGroup) -> Self {
@@ -143,6 +145,7 @@ impl SettingsTab {
             SettingGroup::Integrations => Self::Integrations,
             SettingGroup::SourceControl => Self::SourceControl,
             SettingGroup::Orchestration => Self::Orchestration,
+            SettingGroup::RemoteAccess => Self::RemoteAccess,
             SettingGroup::Experimental => Self::Experimental,
         }
     }
@@ -161,6 +164,7 @@ impl SettingsTab {
             Self::Integrations => SettingGroup::Integrations,
             Self::SourceControl => SettingGroup::SourceControl,
             Self::Orchestration => SettingGroup::Orchestration,
+            Self::RemoteAccess => SettingGroup::RemoteAccess,
             Self::Experimental => SettingGroup::Experimental,
         }
     }
@@ -299,6 +303,7 @@ pub(super) enum PanelKeys {
     /// The rows of the tab being shown.
     #[default]
     Rows,
+    RemoteAccess,
     /// The focused Provider's own Settings.
     ProviderSettings,
 }
@@ -1298,6 +1303,8 @@ impl SettingsPanel {
     pub(super) fn keys(&self) -> PanelKeys {
         if self.open && self.tab == SettingsTab::Providers && self.provider_place.entered {
             PanelKeys::ProviderSettings
+        } else if self.open && self.tab == SettingsTab::RemoteAccess {
+            PanelKeys::RemoteAccess
         } else {
             PanelKeys::Rows
         }
@@ -1762,6 +1769,17 @@ impl SettingsPanel {
             return None;
         };
         self.reading(provider, settings)
+    }
+
+    pub(super) fn title(&self, settings: &EffectiveSettings) -> String {
+        if self.tab == SettingsTab::RemoteAccess {
+            format!(
+                " Settings · {} ",
+                shaman_client_model::settings::local_machine_label(settings)
+            )
+        } else {
+            " Settings ".into()
+        }
     }
 
     /// The tab bar: every tab, always, with the one being shown marked as such.
@@ -2253,6 +2271,7 @@ impl SettingsPanel {
             | SettingsTab::Integrations
             | SettingsTab::SourceControl
             | SettingsTab::Orchestration
+            | SettingsTab::RemoteAccess
             | SettingsTab::Experimental => {
                 let offered = group_descriptors(SCHEMA, tab.group(), ClientKind::Tui, &[]);
                 if tab != SettingsTab::General {

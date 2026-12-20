@@ -12322,6 +12322,10 @@ impl Application {
             SemanticCommandId::ServeOpen => {
                 self.state.close_composer_mode();
                 self.state.serve_overlay.open();
+                // Inspect saved peers from Settings without starting identity setup.
+                if self.state.settings_panel.is_open() {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 // A key the hardware refused for good while a release build
                 // ran is what its Notice sends the reader here to recover
                 // from, so recovery is offered first, over the view.
