@@ -1497,13 +1497,16 @@ async fn dial_direct_side(
                         server_pin: ctx.dialer.server,
                         udp_address,
                     };
-                    match ctx
+                    let plan = ctx
                         .dialer
                         .direct_quic
                         .suppression
-                        .take_dial_plan(suppression_key, limits.allow_suppressed_active_retry)
-                    {
-                        UdpSuppressionDecision::TryQuicFirst => {
+                        .take_dial_plan(suppression_key, limits.allow_suppressed_active_retry);
+                    match plan {
+                        UdpSuppressionDecision::TryQuicFirst
+                        | UdpSuppressionDecision::PreferTcpWithOneActiveRetry
+                            if ctx.quic_only || plan == UdpSuppressionDecision::TryQuicFirst =>
+                        {
                             let target_id = next_target_id;
                             next_target_id = next_target_id.wrapping_add(1);
                             spawn_quic(
@@ -1525,69 +1528,47 @@ async fn dial_direct_side(
                             }
                         }
                         UdpSuppressionDecision::PreferTcpWithOneActiveRetry => {
-                            if ctx.quic_only {
-                                let target_id = next_target_id;
-                                next_target_id = next_target_id.wrapping_add(1);
-                                spawn_quic(
-                                    &mut in_flight_quics,
-                                    target_id,
-                                    &target,
-                                    udp_address,
-                                    suppression_key,
-                                    permit,
-                                    quic_dialer,
-                                    ctx,
-                                    limits.direct_attempt_timeout,
-                                    &quic_done_tx,
-                                );
-                            } else {
-                                // Prefer TCP immediately at t=0; run 1 active QUIC
-                                // retry in parallel without delaying TCP.
-                                let retry_target = target.clone();
-                                spawn_tcp(
-                                    &mut tcp_attempts,
-                                    target,
-                                    permit,
-                                    ctx,
-                                    &direct_cancel_tx,
-                                    limits.direct_attempt_timeout,
-                                );
-                                pending_active_quic_retries.push_back((
-                                    retry_target,
-                                    udp_address,
-                                    suppression_key,
-                                ));
-                            }
+                            // Prefer TCP immediately at t=0; run 1 active QUIC
+                            // retry in parallel without delaying TCP.
+                            let retry_target = target.clone();
+                            spawn_tcp(
+                                &mut tcp_attempts,
+                                target,
+                                permit,
+                                ctx,
+                                &direct_cancel_tx,
+                                limits.direct_attempt_timeout,
+                            );
+                            pending_active_quic_retries.push_back((
+                                retry_target,
+                                udp_address,
+                                suppression_key,
+                            ));
                         }
+                        UdpSuppressionDecision::PreferTcpOnly if ctx.quic_only => drop(permit),
                         UdpSuppressionDecision::PreferTcpOnly => {
-                            if ctx.quic_only {
-                                drop(permit);
-                            } else {
-                                spawn_tcp(
-                                    &mut tcp_attempts,
-                                    target,
-                                    permit,
-                                    ctx,
-                                    &direct_cancel_tx,
-                                    limits.direct_attempt_timeout,
-                                );
-                            }
+                            spawn_tcp(
+                                &mut tcp_attempts,
+                                target,
+                                permit,
+                                ctx,
+                                &direct_cancel_tx,
+                                limits.direct_attempt_timeout,
+                            );
                         }
+                        UdpSuppressionDecision::TryQuicFirst => unreachable!(),
                     }
                 }
+                None if ctx.quic_only => drop(permit),
                 None => {
-                    if ctx.quic_only {
-                        drop(permit);
-                    } else {
-                        spawn_tcp(
-                            &mut tcp_attempts,
-                            target,
-                            permit,
-                            ctx,
-                            &direct_cancel_tx,
-                            limits.direct_attempt_timeout,
-                        );
-                    }
+                    spawn_tcp(
+                        &mut tcp_attempts,
+                        target,
+                        permit,
+                        ctx,
+                        &direct_cancel_tx,
+                        limits.direct_attempt_timeout,
+                    );
                 }
             }
 

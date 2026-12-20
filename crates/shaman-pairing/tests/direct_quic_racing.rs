@@ -3178,32 +3178,41 @@ async fn install_replaced_winner_with_direct_tcp_arms_backoff_against_immediate_
         quic_tcp_head_start: Duration::from_millis(50),
         direct_attempt_timeout: Duration::from_secs(2),
         quic_upgrade_backoff: [
+            Duration::from_millis(50),
+            Duration::from_millis(100),
             Duration::from_millis(200),
             Duration::from_millis(400),
-            Duration::from_millis(800),
-            Duration::from_millis(1600),
         ],
         ..DirectDialLimits::default()
     };
     let resolver: Arc<dyn shaman_pairing::HostResolver> = Arc::new(OsHostResolver::default());
 
-    // Dial TCP directly (without installing through carrier_staged) and install
-    // via install_replaced_winner, mirroring Redeemer::check / replacement paths.
-    let mut asked = Default::default();
-    let (_, _, _, unverified) = client
-        .carrier_staged(&input, &resolver, limits, &mut asked, false, None)
-        .await
-        .unwrap()
-        .expect("TCP wins health-probe dial");
-    let winner = unverified.expect("require_health=false returns unverified winner");
-    assert_eq!(winner.carrier.kind(), CarrierKind::Http2Tcp);
+    // Dial TCP outside `client` (so `client.direct_quic_upgrade` is completely
+    // fresh and unarmed), then install via `install_replaced_winner`.
+    let (_cancel_tx, cancel_rx) = watch::channel(());
+    let dialed = dial_staged_input_with_upgrade(
+        input.clone(),
+        client.tls.clone(),
+        client.dialer.clone(),
+        Arc::clone(&resolver),
+        limits,
+        Wanted(cancel_rx),
+        None,
+    )
+    .await
+    .expect("TCP wins direct dial");
+    assert_eq!(dialed.winner.carrier.kind(), CarrierKind::Http2Tcp);
     assert_eq!(quic.calls(), 1);
 
-    // Clear any prior backoff (simulating a fresh install_replaced_winner path)
-    // and install the TCP winner.
-    client.install_replaced_winner(winner);
+    // Installing on a fresh client arms `arm_if_unarmed` (default 10s), which
+    // prevents a 0s duplicate QUIC probe on the immediate follow-up request.
+    client.install_replaced_winner(dialed.winner);
 
-    // Immediate follow-up request must NOT fire a 0s duplicate QUIC dial.
+    *quic.inner.default_behavior.lock().unwrap() = QuicBehavior::SucceedAfter {
+        delay: Duration::from_millis(5),
+        tag: "quic-after-clamped-backoff",
+    };
+
     let mut asked2 = Default::default();
     let (_, _, c2, _) = client
         .carrier_staged(&input, &resolver, limits, &mut asked2, true, None)
@@ -3211,10 +3220,29 @@ async fn install_replaced_winner_with_direct_tcp_arms_backoff_against_immediate_
         .unwrap()
         .expect("standing TCP answers immediately");
     assert_eq!(c2.kind(), CarrierKind::Http2Tcp);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(
         quic.calls(),
         1,
         "install_replaced_winner must arm initial backoff and prevent 0s duplicate QUIC probe"
+    );
+
+    // The injected 50ms backoff must clamp the 10s default so the timer fires
+    // promptly instead of waiting out the production 10s delay.
+    let mut promoted = false;
+    for _ in 0..30 {
+        if client
+            .over(&Way::Direct(tcp_server.addr))
+            .standing()
+            .is_some_and(|c| c.kind() == CarrierKind::Http3DirectQuic)
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        promoted,
+        "injected quic_upgrade_backoff must clamp arm_if_unarmed's 10s default and promote to QUIC"
     );
 }

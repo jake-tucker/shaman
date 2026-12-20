@@ -906,6 +906,7 @@ impl Redeemer {
                 network: self.network_generation(),
                 changes: self.connectivity_changes.clone(),
             },
+            || self.staged_dial_input_for(remote),
             || self.connection_upgraded_hook(remote),
         );
     }
